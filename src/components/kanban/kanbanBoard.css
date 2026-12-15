@@ -1540,6 +1540,7 @@
 .kb .menu .swatch:hover, .kb .menu .swatch:focus-visible { background: var(--c, transparent); }
 .kb .menu .swatch:hover { filter: brightness(0.95); }
 .kb .popover.hidden-tray .sec-label { font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); padding: 8px 8px 2px; }
+.kb .popover [data-older-failed] .t .meta { color: var(--color-danger); }
 .kb .popover .row .t .meta .working { color: var(--color-success); font-weight: 600; }
 .kb .popover .row .engine { flex-shrink: 0; margin: 0 6px; }
 @media (pointer: coarse) {

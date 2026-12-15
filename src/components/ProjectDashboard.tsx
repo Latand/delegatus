@@ -2345,6 +2345,7 @@ function ProjectDashboardView({
              agents and its status, on the same stack as the board. A stage or
              an agent opens its conversation above it, and ‹ comes back here. */
           <MobileTaskScreen
+            catalogReady={loaded || cached}
             taskId={mobileTop.id}
             layout={pipelineLayout}
             project={project}

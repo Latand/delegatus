@@ -187,7 +187,11 @@ type CompletionRetry = {
   controller?: AbortController;
 };
 
+type RecordResult = boolean | "missing";
+
 export interface FilesClientCache {
+  /** The server window minus older tasks carried locally after a direct read. */
+  readBoardWindow(): BoardWindow | undefined;
   creationCards(): readonly CreationCard[];
   materializedCreationIds(): readonly string[];
   reserveCreation(): CreationReservation | null;
@@ -225,8 +229,8 @@ export interface FilesClientCache {
   /** Read one task's full record (`/api/tasks?id=`) into the bounded hydrated
       map. The board summary row is shown as that record while both carry the
       same revision (docs/design/board-cold-load-summary.md, "Card open").
-      Resolves false when the read failed or the answer no longer applies. */
-  readTaskRecord(id: string): Promise<boolean>;
+      Resolves "missing" for an absent task and false for a failed or stale read. */
+  readTaskRecord(id: string): Promise<RecordResult>;
   /** The same for one lane (`GET /api/pipelines/:id`), matched on `boardRevision`. */
   readPipelineRecord(id: string): Promise<boolean>;
   /** Layer a freshly admitted launch conversation (the client-built
@@ -721,7 +725,8 @@ export function createFilesClientCache(
   const hydratedPipelines = new Map<string, { pipeline: Pipeline; revision: string }>();
   const mergedTasks = new WeakMap<BoardTask, { full: BoardTask; merged: BoardTask }>();
   const mergedPipelines = new WeakMap<Pipeline, { full: Pipeline; merged: Pipeline }>();
-  const fullReads = new Map<string, Promise<boolean>>();
+  const taskReads = new Map<string, Promise<RecordResult>>();
+  const pipelineReads = new Map<string, Promise<boolean>>();
   /* Bumped on every change to either map: a composition with no other
      overlay is reused while its source rows and this version stand, so an
      opened card does not make every publish re-derive the board. */
@@ -776,6 +781,26 @@ export function createFilesClientCache(
        for: this document treats it as carried. */
     for (const [id, entry] of hydratedTasks) if (entry.insert && !present.has(id)) rows.push(entry.task);
     return rows;
+  };
+
+  // Keep the certified window intact. Recompute from that window on each
+  // summary or hydration change, including eviction and a task rejoining it.
+  let windowMemo: { source: BoardWindow; tasks: readonly BoardTask[]; version: number; value: BoardWindow } | undefined;
+  const readBoardWindow = () => {
+    const source = snapshot.boardWindow;
+    if (!source || !hydratedTasks.size) return source;
+    if (windowMemo?.source === source && windowMemo.tasks === serverTasks && windowMemo.version === hydratedVersion) return windowMemo.value;
+    let value = source;
+    const before = Date.parse(source.retainedAt);
+    for (const { insert, task } of hydratedTasks.values()) {
+      if (!insert || task.status !== "done" || !(Date.parse(task.doneAt ?? task.updatedAt) < before)) continue;
+      const count = value.omitted[task.project]?.tasks;
+      if (!count || serverTasks.some(row => row.id === task.id)) continue;
+      if (value === source) value = { ...source, omitted: { ...source.omitted } };
+      value.omitted[task.project] = { tasks: count - 1 };
+    }
+    windowMemo = { source, tasks: serverTasks, version: hydratedVersion, value };
+    return value;
   };
 
   const pipelinesWithOverlays = (pipelines: readonly Pipeline[]): Pipeline[] => {
@@ -1486,12 +1511,15 @@ export function createFilesClientCache(
 
   /* Coalesce requests only while both the reader and the record match.
      A late reply must leave a newer revision's read and result intact. */
-  const fullRead = (record: string, revision: string | undefined, url: string, accept: (body: unknown) => boolean): Promise<boolean> => {
+  const fullRead = <T extends RecordResult>(
+    fullReads: Map<string, Promise<T | false>>, record: string, revision: string | undefined,
+    url: string, accept: (body: unknown) => T,
+  ): Promise<T | false> => {
     const generation = authorityGeneration;
     const key = JSON.stringify([generation, record, revision]);
     const pending = fullReads.get(key);
     if (pending) return pending;
-    const read = (async () => {
+    const read = (async (): Promise<T | false> => {
       try {
         const response = await fetcher(url, { cache: "no-store" });
         if (!response.ok) { await response.body?.cancel(); return false; }
@@ -1506,10 +1534,13 @@ export function createFilesClientCache(
     return read;
   };
 
-  const readTaskRecord = (id: string): Promise<boolean> => {
+  const readTaskRecord = (id: string): Promise<RecordResult> => {
     const original = serverTasks.find(row => row.id === id);
-    return fullRead(`task:${id}`, revisionOf(original), `/api/tasks?id=${encodeURIComponent(id)}`, (body) => {
-      const task = (body as { tasks?: BoardTask[] } | null)?.tasks?.find(row => row?.id === id);
+    return fullRead<RecordResult>(taskReads, `task:${id}`, revisionOf(original), `/api/tasks?id=${encodeURIComponent(id)}`, (body) => {
+      const tasks = (body as { tasks?: BoardTask[] } | null)?.tasks;
+      if (!Array.isArray(tasks)) return false;
+      if (!tasks.length && !original && !serverTasks.some(row => row.id === id)) return "missing";
+      const task = tasks.find(row => row?.id === id);
       if (!task || task.omitted || typeof revisionOf(task) !== "string") return false;
       const current = serverTasks.find(row => row.id === id);
       if (original && !current) return false;
@@ -1523,7 +1554,7 @@ export function createFilesClientCache(
 
   const readPipelineRecord = (id: string): Promise<boolean> => {
     const revision = serverPipelines.find(row => row.id === id)?.boardRevision;
-    return fullRead(`pipeline:${id}`, revision, `/api/pipelines/${encodeURIComponent(id)}`, (body) => {
+    return fullRead<boolean>(pipelineReads, `pipeline:${id}`, revision, `/api/pipelines/${encodeURIComponent(id)}`, (body) => {
       const answer = body as { pipeline?: Pipeline; revision?: unknown } | null;
       if (!answer?.pipeline || answer.pipeline.id !== id || answer.pipeline.omitted || typeof answer.revision !== "string") return false;
       const current = serverPipelines.find(row => row.id === id);
@@ -1640,7 +1671,7 @@ export function createFilesClientCache(
   };
 
   return { creationCards: () => cards, materializedCreationIds: () => materializedIds, reserveCreation, restoreCreations, reconcileCreations, dismissCreation, attachCreationLink, refreshCreationAuthority,
-    read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, applyPipeline, revertPipeline, applyTask, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readTaskRecord, readPipelineRecord, dispose };
+    read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, applyPipeline, revertPipeline, applyTask, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readBoardWindow, readTaskRecord, readPipelineRecord, dispose };
 }
 
 const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
@@ -1842,7 +1873,7 @@ export function usePipelineRecord(id: string | null | undefined): Pipeline | nul
 /** The board summary's window as the client cache holds it
     (docs/design/board-cold-load-summary.md). Stable while it is unchanged. */
 export function readFilesBoardWindow(): BoardWindow | undefined {
-  return filesClientCache.read().boardWindow;
+  return filesClientCache.readBoardWindow();
 }
 
 /** Subscribe to the cache for {@link readFilesBoardWindow}. */
@@ -1851,7 +1882,7 @@ export function subscribeFilesBoardWindow(notify: () => void): () => void {
 }
 
 /** Whether an opened surface holds the full record it shows. */
-export type FullRecordRead = "ready" | "loading" | "failed";
+export type FullRecordRead = "ready" | "loading" | "failed" | "missing";
 
 /**
  * Keep one row's full record read while `wanted` (docs/design/board-cold-load-summary.md,
@@ -1866,8 +1897,8 @@ function useFullRecord<T extends { id: string }>(
   pick: (data: FilesData, id: string) => T | null,
   partial: (row: T | null) => boolean,
   revision: (row: T | null) => string,
-  read: (id: string) => Promise<boolean>,
-): { record: T | null; read: FullRecordRead } {
+  read: (id: string) => Promise<RecordResult>,
+): { record: T | null; read: FullRecordRead; retry: () => void } {
   /* A closed card subscribes to nothing: a board of many cards must not scan
      the task list once per card on every update. */
   const subscribe = useCallback((notify: () => void) => (wanted ? filesClientCache.subscribe(() => notify()) : () => {}), [wanted]);
@@ -1875,15 +1906,18 @@ function useFullRecord<T extends { id: string }>(
   const record = useSyncExternalStore(subscribe, get, () => null);
   const incomplete = partial(record);
   const key = id ? `${id}@${revision(record)}` : "";
-  const [outcome, setOutcome] = useState<{ key: string; ok: boolean } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [outcome, setOutcome] = useState<{ key: string; ok: RecordResult } | null>(null);
+  const retry = () => { setOutcome(null); setAttempt(value => value + 1); };
   const settled = outcome?.key === key ? outcome : null;
   useEffect(() => {
     if (!id || !wanted || !incomplete) return;
     let live = true;
     void read(id).then((ok) => { if (live) setOutcome({ key, ok }); });
     return () => { live = false; };
-  }, [id, wanted, incomplete, key, read]);
-  return { record, read: !incomplete ? "ready" : settled && !settled.ok ? "failed" : "loading" };
+  }, [id, wanted, incomplete, key, read, attempt]);
+  const state = !incomplete ? "ready" : settled?.ok === "missing" ? "missing" : settled?.ok === false ? "failed" : "loading";
+  return { record, read: state, retry };
 }
 
 const pickTask = (data: FilesData, id: string) => data.tasks.find((task) => task.id === id) ?? null;
@@ -1897,9 +1931,9 @@ const readPipeline = (id: string) => filesClientCache.readPipelineRecord(id);
 
 /** One task's full record for an opened card, editor or link. While not
     `wanted` it reads and subscribes to nothing and answers no record. */
-export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead } {
-  const { record, read } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
-  return { task: record, read };
+export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead; retry: () => void } {
+  const { record, read, retry } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
+  return { task: record, read, retry };
 }
 
 /** One lane's full record while the card holding it, its stage popover or its prompt editor is open. */

@@ -62,7 +62,7 @@ import { showReceipt } from "./MobileReceipt";
 import type { MobileRowActionTarget } from "./MobileRowActions";
 import { MobileSheet, MobileSheetCell, MobileSheetCells, MobileSheetDivider, MobileSheetRow } from "./MobileSheet";
 import { MobileSeatTickSheet } from "./MobileSeatTickSheet";
-import { FullRecordReader } from "@/components/kanban/FullRecordReader";
+import { FullRecordReader, TaskReadNotice } from "@/components/kanban/FullRecordReader";
 import { useTaskRecord } from "@/hooks/useFiles";
 import { MobileShell, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { MobileSwipeRow, type MobileRowAction } from "./MobileSwipeRow";
@@ -131,6 +131,7 @@ function RemoteHostPill({ remote }: { remote: RemoteCard }) {
 }
 
 export interface MobileTaskScreenProps extends PhoneBoardInput {
+  catalogReady?: boolean;
   taskId: string;
   /** The task mutations the phone's screens share; absent, the screen keeps its own. */
   mutations?: TaskMutations;
@@ -619,7 +620,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     }
     return list.sort((a, b) => agentRank(a.file, now) - agentRank(b.file, now) || agentAt(b.file) - agentAt(a.file));
   }, [card, task, files, now]);
-  const notLoadedRefs = card?.notLoadedRefs ?? [];
+  const partialRefs = Boolean(task?.omitted?.recorded);
+  const notLoadedRefs = partialRefs ? [] : card?.notLoadedRefs ?? [];
   const unstarted = card?.unstarted ?? [];
   const asks = agents.filter(({ file }) => {
     const badge = mobileRowState(file, now).badge;
@@ -642,7 +644,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
      stay closed to edits until that record is here
      (docs/design/board-cold-load-summary.md, "Card open"). A restored screen
      whose task the summary left out reads it the same way. */
-  const fullTask = useTaskRecord(taskId, task ? Boolean(task.omitted) : props.allTasks.length > 0);
+  const fullTask = useTaskRecord(taskId, task ? Boolean(task.omitted) : props.catalogReady !== false);
   const detailsOmitted = Boolean(task?.omitted?.details);
   const partialLanes = ordered.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
   const receiptTitle = cleanTitle(title, 48);
@@ -1192,7 +1194,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   /* Back to this task lands where the operator left it (#2105). */
   useMobileScrollMemory(body, { kind: "task", id: taskId }, Boolean(task));
   const context = contextLine(t, status, agents.length, lanes.length);
-  const barTitle = (
+  const barTitle = task && (
     <span className="flex min-w-0 flex-1 flex-col">
       {titleAway ? <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">{title}</span> : null}
       <span data-phone-task-context="" className={`min-w-0 truncate tabular-nums ${titleAway ? "text-label text-muted" : "text-ui text-secondary"}`}>{context}</span>
@@ -1250,7 +1252,11 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     <MobileShell screen="task" screenId={taskId} back title={barTitle} host={props.host} renderSheet={sheets} dock={bottomBar}>
       <div ref={body} data-phone-task-body={taskId} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 pb-4 pt-3">
         {!task ? (
-          <p data-phone-task-gone="" className="m-0 px-1 py-8 text-center text-body text-muted">{t("mobile2.task.gone")}</p>
+          fullTask.read === "missing" ? (
+            <p data-phone-task-gone="" className="m-0 px-1 py-8 text-center text-body text-muted">{t("mobile2.task.gone")}</p>
+          ) : (
+            <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
+          )
         ) : (
           <>
             {/* 1. The title, whole; a tap edits it in place. The wrapper stays
@@ -1441,7 +1447,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       error, and opens its launch view, where Retry lives. Two or
                       more fold behind one summary row. */}
                   {unstarted.length ? <UnstartedLaunches taskId={taskId} title={title} launches={unstarted} onOpen={props.onOpenConversation} /> : null}
-                  {!remote && !agents.length && !unstarted.length && !card?.drafts.length && !notLoadedRefs.length ? (
+                  {!remote && !agents.length && !unstarted.length && !card?.drafts.length && !partialRefs && !notLoadedRefs.length ? (
                     <p className="m-0 px-1 text-ui text-muted">{t("mobile2.kanban.noAgents")}</p>
                   ) : null}
                 </section>
@@ -1515,6 +1521,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   />
                 ) : null}
                 {/* Attempts and rounds are the timeline's; the helpers and the conversations not loaded stay here. */}
+                {partialRefs ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
                 <EarlierAttempts taskId={taskId} lanes={lanes} past={(card?.past ?? []).filter((row) => row.kind === "helper")} elsewhere={notLoadedRefs} files={files} nowMs={nowMs} onOpen={props.onOpenConversation} />
               </div>
             </div>

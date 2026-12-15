@@ -44,7 +44,7 @@ import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/TaskSummaryPanel";
 import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText";
 import { CardDrafts } from "./KanbanDrafts";
-import { FullRecordReader } from "./FullRecordReader";
+import { FullRecordReader, TaskReadNotice } from "./FullRecordReader";
 import { useTaskRecord } from "@/hooks/useFiles";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
@@ -518,6 +518,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
      an opened card reads its full record, and until it arrives the row says
      it is loading and takes no edit, so a save can never start from an empty
      draft. */
+  const partialRefs = Boolean(card.task?.omitted?.recorded);
   const fullTask = useTaskRecord(card.task?.id, !collapsed && Boolean(card.task?.omitted));
   const detailsOmitted = Boolean(card.task?.omitted?.details);
   const partialLanes = collapsed ? [] : card.pipelines.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
@@ -843,7 +844,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             />
           ) : detailsShown && detailsOmitted ? (
             fullTask.read === "failed"
-              ? <p className="details-text notice error" role="alert" data-details-read="failed">{t("kanban.detailsReadFailed")}</p>
+              ? <p className="notice error" role="alert" data-details-read="failed">{t("kanban.detailsReadFailed")}</p>
               : <p className="details-text" aria-busy="true" data-details-read="loading">{t("common.loadingCap")}</p>
           ) : detailsShown ? (
             <button
@@ -955,10 +956,11 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
 
       {/* Attempts and review rounds are the timeline's; the section keeps the
           helper conversations and those this board did not load (§2.3). */}
-      {!collapsed && (card.past.some((row) => row.kind === "helper") || card.notLoadedRefs.length) ? (
+      {!collapsed && partialRefs ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
+      {!collapsed && (card.past.some((row) => row.kind === "helper") || (!partialRefs && card.notLoadedRefs.length)) ? (
         <PastAttempts
           rows={card.past.filter((row) => row.kind === "helper")}
-          elsewhere={card.notLoadedRefs}
+          elsewhere={partialRefs ? [] : card.notLoadedRefs}
           names={new Map(card.pipelines.map((summary) => [summary.pipeline.id, stageNames(t, summary.pipeline)] as const))}
           nowMs={nowMs}
           onOpen={props.onOpenAttempt}

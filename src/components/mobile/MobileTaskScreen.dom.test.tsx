@@ -131,7 +131,7 @@ function Receipt() {
   return receipt ? <div data-test-receipt="">{receipt.text}{receipt.inverse ? <button type="button" data-test-undo="" onClick={() => receipts.undo()}>undo</button> : null}</div> : null;
 }
 
-function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: BoardTask = theTask, extra: { files?: FileEntry[]; onOpen?: (file: FileEntry) => void; pipelines?: Pipeline[]; onOpenPipeline?: (pipeline: Pipeline) => void; conversationDrafts?: ConversationDraftsType } = {}) {
+function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: BoardTask = theTask, extra: { absent?: boolean; files?: FileEntry[]; onOpen?: (file: FileEntry) => void; pipelines?: Pipeline[]; onOpenPipeline?: (pipeline: Pipeline) => void; conversationDrafts?: ConversationDraftsType } = {}) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const root = createRoot(host as unknown as Element);
@@ -152,7 +152,7 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
         flows={[]}
         pipelines={extra.pipelines ?? pipelines}
         tasks={[]}
-        allTasks={[subject]}
+        allTasks={extra.absent ? [] : [subject]}
         drafts={[]}
         now={NOW}
         seatRefs={null}
@@ -757,4 +757,28 @@ test("an accepted creation joins its task without replacing the existing lanes o
     roots = [];
     resetFilesClientCacheForTests(); setTeamViewForTests(null); globalThis.fetch = realFetch;
   }
+});
+
+test("a restored task waits without a guessed column, retries a failed read and shows gone only for an empty answer", async () => {
+  const realFetch = globalThis.fetch;
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((input: string) => String(input).startsWith("/api/tasks?id=")
+    ? new Promise<Response>(resolve => answers.push(resolve))
+    : Promise.resolve(Response.json({}))) as typeof fetch;
+  try {
+    const { host } = mount(taskPorts([]), noPipelinePorts, theTask, { absent: true, pipelines: [] });
+    expect(q(host, "[data-phone-task-context]")).toBeNull();
+    expect(q(host, "[data-task-read=loading][aria-busy=true]")?.textContent).toBe(en("common.loadingCap"));
+    expect(q(host, "[data-phone-task-gone]")).toBeNull();
+    answers.shift()!(new Response(null, { status: 500 }));
+    await sleep(20);
+    expect(q(host, "[data-task-read=failed]")?.textContent).toContain(en("kanban.taskReadFailed"));
+    expect(q(host, "[data-phone-task-gone]")).toBeNull();
+    click(q(host, "[data-task-read=failed] button"));
+    expect(q(host, "[data-task-read=loading]")).not.toBeNull();
+    answers.shift()!(Response.json({ tasks: [] }));
+    await sleep(20);
+    expect(q(host, "[data-phone-task-gone]")?.textContent).toBe(en("mobile2.task.gone"));
+    expect(q(host, "[data-task-read]")).toBeNull();
+  } finally { globalThis.fetch = realFetch; }
 });

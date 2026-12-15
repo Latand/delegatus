@@ -288,13 +288,19 @@ test("a failed full read leaves the card as it is and says the details could not
   const realFetch = globalThis.fetch;
   globalThis.fetch = (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
   try {
-    const view = mount([task("b", "assigned", "Read fails\nThe card stays.", { omitted: { details: true } })]);
+    const view = mount([task("b", "assigned", "Read fails\nThe card stays.", {
+      assignments: [{ state: "linked", path: "/fixture/one", panePid: null, error: null, at: new Date(NOW * 1000).toISOString() }],
+      omitted: { details: true, recorded: 29, assignments: 29 } })]);
+    expect(cardEl(view.host, "b")?.querySelector("[data-task-read=loading]")).not.toBeNull();
+    expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
     click(toggle(view.host, "b"));
     await tick(20);
     view.render();
     const line = cardEl(view.host, "b")?.querySelector("[data-details-read]");
     expect(line?.getAttribute("data-details-read")).toBe("failed");
     expect(line?.getAttribute("role")).toBe("alert");
+    expect(cardEl(view.host, "b")?.querySelector("[data-task-read=failed]")).not.toBeNull();
+    expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
     expect(detailsText(view.host, "b")).toBeNull();
     expect(cardEl(view.host, "b")?.querySelector(".title")?.textContent).toBe("Read fails");
     expect(view.server.patches).toEqual([]);

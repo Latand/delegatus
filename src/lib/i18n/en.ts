@@ -5378,6 +5378,7 @@ export const en = {
   "mobile2.task.draft": "New agent, not started yet",
   "mobile2.task.openPipeline": "Open the pipeline",
   "mobile2.task.openStage": "Open the {stage} conversation",
+  "kanban.taskReadFailed": "The task could not be read.",
   "mobile2.task.gone": "This task is no longer on the board.",
   "mobile2.task.showOnBoard": "Show on board",
   "mobile2.meter.left": "{left}% left",

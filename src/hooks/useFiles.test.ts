@@ -1433,7 +1433,9 @@ test("a failed or refused full read leaves the summary row and says so", async (
     expect(await cache.readTaskRecord("task-1")).toBe(false);
     answer = () => { throw new Error("offline"); };
     expect(await cache.readTaskRecord("task-1")).toBe(false);
+    expect(await cache.readTaskRecord("absent")).toBe(false);
     answer = () => Response.json({ tasks: [] });
+    expect(await cache.readTaskRecord("absent")).toBe("missing");
     expect(await cache.readTaskRecord("task-1")).toBe(false);
     expect(cache.read().tasks[0]!.omitted).toEqual({ details: true });
   } finally { cache.dispose(); }
@@ -1445,8 +1447,10 @@ test("a task the summary left out is carried for this document once read, and on
   let reads = 0;
   const older = summaryTask("older", "task-v1:old", { details: "Old details" }) as Record<string, unknown>;
   delete older.omitted;
+  let carried = false;
+  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120 }, "project-b": { tasks: 7 } } };
   const { cache } = summaryCache({
-    summary: () => ({ files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [], flows: [], workflows: [] }),
+    summary: () => ({ files: [], boardWindow, tasks: [summaryTask("task-1", "task-v1:r1"), ...(carried ? [older] : [])], pipelines: [], flows: [], workflows: [] }),
     tasks: () => { reads++; return Response.json({ tasks: [older] }); },
   });
   try {
@@ -1459,9 +1463,17 @@ test("a task the summary left out is carried for this document once read, and on
     expect(await first).toBe(true);
     expect(reads).toBe(1);
     expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    const adjusted = cache.readBoardWindow();
+    expect(adjusted?.omitted).toEqual({ "project-a": { tasks: 119 }, "project-b": { tasks: 7 } });
+    expect(cache.readBoardWindow()).toBe(adjusted);
+    expect(cache.read().boardWindow).toEqual(boardWindow);
     // The next summary keeps it carried for this document.
     await cache.revalidate();
     expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    expect(cache.readBoardWindow()?.omitted["project-a"]?.tasks).toBe(119);
+    carried = true;
+    await cache.revalidate();
+    expect(cache.readBoardWindow()).toEqual(boardWindow);
   } finally { cache.dispose(); }
 });
 
