@@ -14,7 +14,7 @@ import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from 
 import { readWorktreeProvenance } from "./worktreeProvenance";
 import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
-import type { Pipeline } from "./types";
+import type { Pipeline, PipelinePublicationRecovery } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
@@ -3830,7 +3830,8 @@ test("the shared publisher excludes every previously privacy-refused commit from
     const firstRefused = await box.commit("first.txt", "first refused output\n");
     const secondRefused = await box.commit("second.txt", "second refused output\n");
     const laterAccepted = await box.commit("accepted.txt", "replacement output\n");
-    const record = (sha: string) => [sha, { sha, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true as const }] as const;
+    const record = (sha: string): [string, PipelinePublicationRecovery] =>
+      [sha, { sha, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true }];
     // The publisher reserves against the durable owner, even for a stale caller.
     savePipelines([{ ...box.subject, lastPassedCommit: laterAccepted,
       publicationRecovery: Object.fromEntries([firstRefused, secondRefused].map(record)) }]);
