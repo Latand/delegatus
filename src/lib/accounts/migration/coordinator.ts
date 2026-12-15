@@ -40,6 +40,9 @@ import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structu
 import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
+// Catalog pages bound read memory. Give foreground writers a turn much
+// sooner, keeping a child with any parent first observed later in its page.
+const INVENTORY_WRITE_SIZE = 4;
 
 import { ADVANCEMENT_LEASE_MS, HELD_DRAIN_PASS_BUDGET_MS, requestAccountMigrationTick } from "./controllerSignal";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
@@ -612,10 +615,19 @@ export async function reconcilePagedMigrationInventory(
     .filter(row => row.firstNativePath).map(row => row.file.path));
   for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
     const observations = await inventory(files.slice(offset, offset + INVENTORY_PAGE_SIZE), registry, null, onTranscriptRead, startedAt);
-    if (!observations.length) continue;
-    await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
-      registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true, firstNativePaths: first }));
-    await yieldToRuntime();
+    const positions = new Map(observations.map((row, index) => [row.path, index]));
+    for (let start = 0; start < observations.length;) {
+      let end = Math.min(start + INVENTORY_WRITE_SIZE, observations.length);
+      for (let i = start; i < end; i++) {
+        const parent = observations[i]!.parentArtifactPath;
+        if (parent) end = Math.max(end, (positions.get(parent) ?? -1) + 1);
+      }
+      const batch = observations.slice(start, end);
+      await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
+        registry.reconcileConversations(batch, { snapshot: false, inventoryPage: true, firstNativePaths: first }));
+      start = end;
+      await yieldToRuntime();
+    }
   }
 }
 
