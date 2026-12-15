@@ -100,7 +100,7 @@ export interface StructuredMessageRequest {
   clientMessageId?: string | null;
   operationId?: string;
   kind?: "send" | "steer" | "inject";
-  policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "interrupt-active";
+  policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "idle-only" | "replace-turn" | "interrupt-active";
   turnId?: string | null;
   onlyIfIdle?: import("./contracts").RuntimeIdleKillFence;
   text: string;
@@ -704,12 +704,14 @@ async function holdDuringRuntimeSynchronization(
    * exists, so nothing is written and the operator can inject again once the
    * runtime is reachable.
    */
-  if (request.kind === "inject") {
+  if (request.kind === "inject" || request.policy === "replace-turn" || request.policy === "idle-only"
+    || (conversation.engine === "codex" && request.origin?.kind === "operator"
+      && (!request.policy || request.policy === "interrupt-active" || request.policy === "steer-if-active" || request.kind === "steer"))) {
     return refusedBeforeReservation({
       ok: false,
       structured: true,
       outcome: "failed",
-      error: "structured delivery ownership is unavailable; injected context cannot be held for a later generation",
+      error: "This operation cannot be held for a later generation while its host is unavailable.",
       status: 503,
     });
   }
@@ -1670,6 +1672,12 @@ export async function enqueueStructuredMessage(
     }
     request = { ...request, policy: "queue", turnId: null, onlyIfIdle: fence };
   }
+  const boundPlacement = request.kind === "inject" || request.policy === "idle-only" || request.policy === "replace-turn"
+    || ((request.kind === "steer" || request.policy === "steer-if-active")
+      && (session?.hostKind === "codex-app-server" || (!session && request.turnId !== undefined)));
+  if (boundPlacement && (!session || session.hostKind !== "codex-app-server")) {
+    return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "stale-turn", status: 409 });
+  }
   recordStructuredRuntimeRecovery(session, dependencies.startupRecovered ?? markStructuredRuntimeSessionRecovered);
   if (!session) {
     const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
@@ -1768,11 +1776,30 @@ export async function enqueueStructuredMessage(
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
     throw new Error("operation-scoped injection acknowledgement is unavailable");
   };
+  // Check journal reads after every handoff, including a replay that already
+  // has an operation. A contradictory receipt cannot release this reservation.
+  type ReceiptOwner = Pick<HeldDelivery, "command" | "runtimeConversationId">;
+  const mismatchedReceipt = (reservation: ReceiptOwner, result: RuntimeOperationResult | null) => {
+    if (!boundPlacement || !result) return false;
+    const { command } = reservation;
+    const { receipt } = result;
+    return result.operationId !== command.operationId || receipt.operationId !== command.operationId
+      || receipt.conversationId !== reservation.runtimeConversationId || receipt.idempotencyKey !== idempotencyKey
+      || receipt.kind !== command.kind
+      || ((command.kind === "inject" || command.kind === "steer" || command.policy === "steer-if-active")
+        && (receipt.status === "delivered" || receipt.status === "steered" || receipt.status === "turn-started")
+        && (receipt.status === "turn-started" || (receipt.turnId ?? null) !== command.turnId));
+  };
+  const unverifiedReceipt = (reservation: ReceiptOwner): StructuredMessageResult => ({
+    ok: false, structured: true, outcome: "failed", error: "delivery receipt identity is unverified",
+    status: 503, operationId: reservation.command.operationId, transportUncertain: true,
+  });
   const liveReplay = async (reservation: HeldDelivery | null): Promise<StructuredMessageResult | null> => {
     if (!reservation || (reservation.state !== "assigned" && reservation.state !== "delivery-uncertain")
       || typeof client.operationStatus !== "function") return null;
     let result: RuntimeOperationResult | null = null;
     try { result = await client.operationStatus(reservation.command.operationId); } catch { /* the queue's standing record still owns its attempt */ }
+    if (mismatchedReceipt(reservation, result)) return unverifiedReceipt(reservation);
     if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
       && ["delivered", "turn-started", "steered"].includes(result.receipt.status)) {
       return { ok: true, structured: true, target: conversation.id, outcome: "delivered",
@@ -1805,6 +1832,7 @@ export async function enqueueStructuredMessage(
       catch { /* Resolve from the journal; a wake failure is not a verdict. */ }
       try { result = await client.operationStatus(reservation.command.operationId); }
       catch { result = null; }
+      if (mismatchedReceipt(reservation, result)) return unverifiedReceipt(reservation);
       if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
         return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
           status: 409, operationId: result.operationId, receipt: result.receipt };
@@ -1815,6 +1843,7 @@ export async function enqueueStructuredMessage(
             reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
           }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
         } catch { try { result = await client.operationStatus(reservation.command.operationId); } catch { result = null; } }
+        if (mismatchedReceipt(reservation, result)) return unverifiedReceipt(reservation);
         if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
           return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? LIVE_CONTEXT_NOT_ACKNOWLEDGED,
             status: 409, operationId: result.operationId, receipt: result.receipt };
@@ -1838,6 +1867,18 @@ export async function enqueueStructuredMessage(
   const generation = conversation.generations.at(-1);
   const activeAccountId = deliveryRoutingAccountId(registry, conversation.engine);
   const needsAccountReseat = activeAccountId && generation?.accountId && generation.accountId !== activeAccountId;
+  if (boundPlacement) {
+    // The session may have changed since HTTP intake. Never recover a
+    // missing recipient or migrate this input to a successor on its behalf.
+    const idle = request.turnId === null && (request.policy === "idle-only" || request.kind === "inject");
+    if (session.host !== "hosted" || needsAccountReseat || deliveryFence(conversation) === "held"
+      || (idle ? session.turn !== "idle" || session.activeTurnId !== null
+        : !request.turnId || session.turn !== "running" || request.turnId !== session.activeTurnId)
+      || (request.kind === "inject" && !session.capabilities.inject)
+      || (!idle && request.policy !== "replace-turn" && !session.capabilities.steer)) {
+      return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "stale-turn", status: 409 });
+    }
+  }
   /* Conflict preflight computes candidate refs and digest before writing.
      A changed payload under an existing client message id rejects with zero
      blob publication, GC, or registry effects. First admissions publish
@@ -2330,7 +2371,7 @@ export async function enqueueStructuredMessage(
            `thread/inject_items` never called. The default stays exactly what it
            was for every other kind. */
         ...(assigned.command.kind === "inject" ? {} : { policy: assigned.command.policy ?? defaultStructuredSendPolicy(request, conversation.engine) }),
-        ...(request.turnId !== undefined ? { turnId: request.turnId } : {}),
+        ...(assigned.command.turnId !== undefined ? { turnId: assigned.command.turnId } : {}),
         ...(request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
         ...(request.runtime ? { runtime: request.runtime } : {}),
         ...(request.selectedContext ? { selectedContext: request.selectedContext } : {}),
@@ -2370,6 +2411,7 @@ export async function enqueueStructuredMessage(
       }
       return acceptedHeld(reservation.command.operationId, recoveredHost ? null : conversation.id, recoveredHost);
     }
+    if (mismatchedReceipt(assigned, admitted)) return unverifiedReceipt(assigned);
     let result = admitted;
     let receipt = result.receipt;
     const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
@@ -2394,6 +2436,7 @@ export async function enqueueStructuredMessage(
       }
       let current: RuntimeOperationResult | null = null;
       try { current = await client.operationStatus(result.operationId); } catch { /* Keep the original answer unknown. */ }
+      if (mismatchedReceipt(assigned, current)) return unverifiedReceipt(assigned);
       if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
         result = current;
         receipt = current.receipt;
@@ -2431,6 +2474,7 @@ export async function enqueueStructuredMessage(
           operationId: result.operationId, transportUncertain: true };
       }
     }
+    if (mismatchedReceipt(assigned, result)) return unverifiedReceipt(assigned);
     if (receipt.status === "rejected" || receipt.status === "failed" || receipt.status === "uncertain") {
       if (claimedReservationId && receipt.status !== "uncertain") {
         /* Off the loop; refused, the reservation stays `delivery-uncertain`

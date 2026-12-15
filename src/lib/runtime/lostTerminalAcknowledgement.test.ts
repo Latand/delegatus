@@ -261,11 +261,12 @@ function fixture(name: string, generation: HostGeneration = {}, options: { injec
         "text",
         [],
         contentDigest,
-        { operationId, kind: "inject" },
+        { operationId, kind: "inject", turnId: null },
       );
       registry.beginDeliveryAttempt(held.id, held.generationId!);
       journal.executeOperation({
         kind: "inject",
+        turnId: null,
         operationId,
         idempotencyKey: clientMessageId,
         conversationId,

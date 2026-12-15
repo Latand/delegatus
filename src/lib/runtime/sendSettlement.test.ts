@@ -242,13 +242,13 @@ function publishInjectionWriter(active: Fixture, writerClaim: string, activeTurn
   });
 }
 
-function acceptContext(active: Fixture, operationId: string) {
+function acceptContext(active: Fixture, operationId: string, turnId = "running-turn") {
   const content = structuredContent(`Synthetic context for ${operationId}`, []);
   const reservation = active.registry.holdDelivery(active.conversationId, content.content.text, operationId, "text", [], null,
-    { operationId, kind: "inject" });
+    { operationId, kind: "inject", turnId });
   expect(active.registry.beginDeliveryAttempt(reservation.id, active.generationId)).not.toBeNull();
   return active.journal.executeOperation({
-    kind: "inject", operationId, conversationId: active.conversationId, idempotencyKey: operationId,
+    kind: "inject", operationId, turnId, conversationId: active.conversationId, idempotencyKey: operationId,
     text: content.content.text, contentDigest: content.contentDigest,
   });
 }
@@ -362,7 +362,7 @@ test("live admission waits for the writer to refuse an ended bound turn", async 
   try {
     const result = await enqueueStructuredMessage({
       path: active.transcriptPath, conversationId: active.conversationId,
-      clientMessageId: "live-turn-race", operationId: "live-turn-race", kind: "inject", text: "preserve this context",
+      clientMessageId: "live-turn-race", operationId: "live-turn-race", kind: "inject", turnId: "turn-live", text: "preserve this context",
     }, {
       enabled: () => true, registry: () => active.registry, client: () => active.client,
       kick: (_fresh, conversationId, operationId) => queue.drainFreshAdmission(conversationId!, operationId),
@@ -378,7 +378,33 @@ test("live admission waits for the writer to refuse an ended bound turn", async 
   } finally { queue.retire(); active.close(); }
 });
 
-test("a recovered canonical injection settles its original receipt before the queued model switch", async () => {
+test("context settlement checks the operation and turn before persisting a recoverable receipt", async () => {
+  const clock = () => Date.parse("2026-01-01T10:00:00Z");
+  const active = fixture("bound-context-query", { now: clock, journalNow: clock });
+  const operationId = "context-read";
+  try {
+    publishInjectionWriter(active, "writer:1", "turn-A");
+    acceptContext(active, operationId, "turn-A");
+    active.journal.transitionOperation(operationId, "delivering", { turnId: "turn-A" });
+    const answer = active.journal.transitionOperation(operationId, "delivered", { turnId: "turn-A" });
+    const binding = { conversationId: active.conversationId, clientMessageId: operationId };
+    for (const mismatch of [{ turnId: "turn-B" }, { operationId: "other" }, { idempotencyKey: "other" }]) {
+      const client = { ...active.client, operationStatus: async () => ({
+        ...answer, receipt: { ...answer.receipt, ...mismatch },
+      }) };
+      expect(await resolveOriginalSend(binding, { registry: active.registry, client, now: clock }))
+        .toMatchObject({ kind: "found", current: { readable: false } });
+      expect(await resolveSendReceipt(operationId, { registry: active.registry, client, now: clock })).toMatchObject({ state: "in-flight" });
+    }
+    const delivered = { operationId, state: "delivered", turnId: "turn-A" };
+    expect(await resolveOriginalSend(binding, { registry: active.registry, client: active.client, now: clock }))
+      .toMatchObject({ kind: "found", current: { readable: true, value: delivered } });
+    expect(await resolveSendReceipt(operationId, { registry: active.registry, client: active.client, now: clock })).toMatchObject(delivered);
+    expect(await resolveSendReceipt(operationId, { registry: active.registry, client: null, now: clock })).toMatchObject(delivered);
+  } finally { active.close(); }
+});
+
+test("a marker without turn and acknowledgement stays uncertain across writer replacement", async () => {
   const active = fixture("canonical-inject-recovery");
   const operationId = "canonical-inject-original";
   const text = `Synthetic context for ${operationId}`;
@@ -386,7 +412,7 @@ test("a recovered canonical injection settles its original receipt before the qu
   const switches: string[] = [];
   try {
     publishInjectionWriter(active, "writer:1", "turn-live");
-    acceptContext(active, operationId);
+    acceptContext(active, operationId, "turn-live");
     active.journal.transitionOperation(operationId, "delivering", {
       turnId: "turn-live", reason: "delivering-owner:old-viewer@writer:1",
     });
@@ -395,7 +421,7 @@ test("a recovered canonical injection settles its original receipt before the qu
     queueModelChange(active);
     publishInjectionWriter(active, "writer:2", null);
     const evidence = await readConfirmedSendEvidence(active.registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }), operationId);
-    expect(evidence).toMatchObject({ source: "canonical", sessionId: active.generationId });
+    expect(evidence).toBeNull();
     const host = {
       ...recordingHost(active.generationId).host,
       health: async () => idleState(active.generationId),
@@ -412,7 +438,7 @@ test("a recovered canonical injection settles its original receipt before the qu
     try {
       await queue.drain();
       expect(injections).toBe(0);
-      expect(active.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      expect(active.journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
       expect(switches).toEqual(["model-change"]);
     } finally { queue.retire(); }
   } finally { active.close(); }
@@ -469,7 +495,7 @@ test("a writer replacement published during the dead-recipient fence keeps a pri
   const active = fixture("replacement-during-pristine-fence", { now: () => now, journalNow: () => now });
   try {
     publishInjectionWriter(active, "writer:1", "turn-live");
-    const admitted = acceptContext(active, "context-replacement-fence");
+    const admitted = acceptContext(active, "context-replacement-fence", "turn-live");
     expect(admitted.receipt.status).toBe("queued");
     now += SETTLEMENT_WINDOW_MS + 1;
     const original = active.registry.readOnlySnapshot().entries[`codex:${active.generationId}`]!;
@@ -1322,7 +1348,7 @@ test("a custody refusal survives an unreadable status reread and leaves the pris
       conversationId: active.conversationId, idempotencyKey: "inject-custody-model-change",
       model: "replacement-model", effort: "high", fast: false });
     const held = active.registry.holdDelivery(active.conversationId, text, clientMessageId, "text", [], null,
-      { operationId, kind: "inject" });
+      { operationId, kind: "inject", turnId: "turn-live" });
     if (held.state !== "assigned") throw new Error("fixture injection was not assigned");
     if (!active.registry.beginDeliveryAttempt(held.id, active.generationId)) throw new Error("fixture injection was not claimed");
     const admission = active.journal.executeOperation({ kind: "inject", operationId,

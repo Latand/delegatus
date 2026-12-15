@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import * as dictation from "@/hooks/useDictation";
 import { act } from "react";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
@@ -29,7 +30,7 @@ import { setConversationComposerRuntimeDependenciesForTests } from "./conversati
 
 /**
  * Context mode, driven through the real composer (docs/design/composer-context-mode.md).
- * Auto is on here, the shipped default: the first turn reading a mount sees is
+ * These cases opt in to automatic switching: the first turn reading a mount sees is
  * adopted with no delay, so a conversation that mounts running shows context
  * mode without a timer. The one-shot action and the ordinary submissions are
  * covered by ConversationComposer.inject, which pins auto off.
@@ -109,7 +110,8 @@ let queueWrites: Record<string, unknown>[] = [];
 let queueEntries: NativeQueueRecord[] = [];
 let sends: Record<string, unknown>[] = [];
 let steerSupported = true;
-let turn: "running" | "idle" = "idle";
+let missingTarget = false;
+let turn: "running" | "idle" | "interrupt_requested" = "idle";
 let nativeQueueCapable = true;
 let injectCapable = true;
 let injections: Record<string, unknown>[] = [];
@@ -179,7 +181,7 @@ function sessionView(): RuntimeSessionView {
            gate. */
         imageInput: { supported: true, mimes: ["image/png"] },
       },
-      activeTurnId: turn === "running" ? "turn-live" : null,
+      activeTurnId: missingTarget || turn === "idle" ? null : "turn-live",
       nativeQueueRevision: 0,
       attentionIds: [],
       recentReceipts: [],
@@ -194,6 +196,8 @@ function sessionView(): RuntimeSessionView {
 }
 
 beforeEach(() => {
+  localStorage.setItem(CONTEXT_AUTO_STORAGE_KEY, "1");
+  missingTarget = false;
   observed = {};
   discoveredSeat = false;
   resetManagerIdentityForTest();
@@ -407,7 +411,8 @@ test("a host without injection shows the toggle disabled and never enters contex
   await type(host, "an ordinary message");
   await settle(() => press(textarea(host), "Enter"));
   await settle(() => {});
-  expect(sends).toHaveLength(1);
+  expect(sends).toEqual([]);
+  expect(textarea(host).value).toBe("an ordinary message");
   expect(injections).toEqual([]);
   root.unmount();
 });
@@ -589,7 +594,7 @@ test("a host with no native queue gets the refusal without the queue route", asy
   root.unmount();
 });
 
-test("after the refusal, Context off sends the picture as an ordinary message and Alt+Enter queues it", async () => {
+test("after the refusal, Alt+Enter queues the picture deliberately", async () => {
   turn = "running";
   const { host, root } = await mount();
   await type(host, "look at this");
@@ -607,7 +612,7 @@ test("after the refusal, Context off sends the picture as an ordinary message an
   root.unmount();
 });
 
-test("after the refusal, turning Context off sends the picture with an ordinary Enter", async () => {
+test("ordinary Enter keeps the picture until the operator explicitly replaces the running turn", async () => {
   turn = "running";
   const { host, root } = await mount();
   await type(host, "look at this");
@@ -616,15 +621,21 @@ test("after the refusal, turning Context off sends the picture with an ordinary 
   await settle(() => {});
   await settle(() => toggle(host)!.click());
   await settle(() => press(textarea(host), "Enter"));
+  expect(sends).toEqual([]);
+  expect(textarea(host).value).toBe("look at this");
+  expect(host.querySelectorAll("img").length).toBeGreaterThan(0);
+  await openSendMenu(host);
+  await settle(() => menuAction(host, "Interrupt and send")!.click());
   await until(() => sends.length > 0);
   await settle(() => {});
   expect(sends).toHaveLength(1);
+  expect(sends[0]).toMatchObject({ policy: "replace-turn", turnId: "turn-live" });
   expect(JSON.stringify(sends[0]?.images ?? [])).toContain("png");
   expect(injections).toEqual([]);
   root.unmount();
 });
 
-test("a manual press turns context off and Enter then sends a normal message", async () => {
+test("a manual press turns context off and Enter keeps the draft on an active turn", async () => {
   turn = "running";
   const { host, root } = await mount();
   await settle(() => toggle(host)!.click());
@@ -633,7 +644,10 @@ test("a manual press turns context off and Enter then sends a normal message", a
   await type(host, "stop and do this instead");
   await settle(() => press(textarea(host), "Enter"));
   await settle(() => {});
-  expect(sends).toHaveLength(1);
+  expect(sends).toEqual([]);
+  expect(textarea(host).value).toBe("stop and do this instead");
+  expect(readOutbox(CARD)).toHaveLength(0);
+  expect(host.textContent).toContain(translate("en", "composer.context.chooseAction"));
   expect(injections).toEqual([]);
   root.unmount();
 });
@@ -684,7 +698,7 @@ test("losing the capability while context is shown blocks Enter with the reason 
   expect(sends).toEqual([]);
   expect(queueWrites).toEqual([]);
   expect(textarea(host).value).toBe("held back");
-  expect(host.textContent).toContain("cannot add context now");
+  expect(host.textContent).toContain(translate("en", "composer.context.blocked"));
   root.unmount();
 });
 
@@ -976,4 +990,115 @@ test("a refused task injection keeps original words and refs together when a lat
     expect(readTaskChips("viewer")).toEqual([LATER_CHIP]);
     expect(contextRows()[0]).toMatchObject({ state: "failed", text: "start this one", selectedContext: { tasks: [CHIP] } });
   } finally { await act(async () => root.unmount()); }
+});
+
+test("a clean profile never interrupts via Enter or Send and fences an ordinary idle send", async () => {
+  localStorage.removeItem(CONTEXT_AUTO_STORAGE_KEY);
+  turn = "running";
+  const { host, root } = await mount();
+  try {
+    expect(modeOf(host)).toBeNull();
+    await type(host, "later");
+    await settle(() => press(textarea(host), "Enter"));
+    await clickSend(host);
+    expect(textarea(host).value).toBe("later");
+    expect(readOutbox(CARD)).toHaveLength(0);
+    expect([sends, injections, queueWrites]).toEqual([[], [], []]);
+    turn = "idle";
+    await rerender(root);
+    await clickSend(host);
+    await until(() => sends.length > 0);
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ policy: "idle-only", turnId: null });
+  } finally { root.unmount(); }
+});
+
+for (const state of ["running", "interrupt_requested"] as const) {
+  test(`an unsafe ${state} snapshot never adopts a target on submit`, async () => {
+    turn = state;
+    missingTarget = state === "running";
+    const { host, root } = await mount();
+    try {
+      expect(toggle(host)!.getAttribute("aria-disabled")).toBe("true");
+      await type(host, "keep this");
+      await openSendMenu(host);
+      await settle(() => menuAction(host, translate("en", "inject.action"))!.click());
+      await settle(() => press(textarea(host), "Enter"));
+      expect([sends, injections, queueWrites, readOutbox(CARD)]).toEqual([[], [], [], []]);
+      expect(textarea(host).value).toBe("keep this");
+    } finally { root.unmount(); }
+  });
+}
+
+test.each(["en", "uk"] as const)("a photo without text explains the refusal on both context routes and preserves the image in %s", async locale => {
+  setLocale(locale);
+  turn = "running";
+  const { host, root } = await mount();
+  try {
+    await pasteImage(host);
+    const original = host.querySelector("img")!.src;
+    await clickSend(host);
+    const reason = translate(locale, "composer.context.imagesBlockedQueue", {
+      toggle: translate(locale, "composer.context.toggle"), queue: translate(locale, "queue.queueMessage"),
+    });
+    expect(refusal(host)?.textContent).toBe(reason);
+    await openSendMenu(host);
+    const item = menuAction(host, translate(locale, "inject.action"))!;
+    expect(item.disabled).toBe(false);
+    await settle(() => item.click());
+    expect(refusal(host)?.textContent).toBe(reason);
+    expect(host.querySelector("img")!.src).toBe(original);
+    expect([sends, injections, queueWrites, readOutbox(CARD)]).toEqual([[], [], [], []]);
+  } finally { root.unmount(); }
+});
+
+test("stop and send preserves the combined draft and photo while a turn is running", async () => {
+  localStorage.removeItem(CONTEXT_AUTO_STORAGE_KEY);
+  turn = "running";
+  setSystemTime(new Date("2026-09-28T10:00:00Z"));
+  const stopped = Promise.withResolvers<string | null>();
+  const recording = spyOn(dictation, "useDictation").mockReturnValue({
+    phase: "rec", elapsed: 3, maxSeconds: 60, remaining: 57, reconnecting: false, capStopped: false,
+    srMessage: "", liveText: "", canvasRef: { current: null }, start: async () => {},
+    stop: () => stopped.promise, discard: () => {},
+  });
+  let view: Awaited<ReturnType<typeof mount>> | undefined;
+  try {
+    view = await mount();
+    const { host } = view;
+    await type(host, "typed");
+    await pasteImage(host);
+    const original = host.querySelector("img")!.src;
+    await settle(() => host.querySelector<HTMLButtonElement>('[data-composer-send="recording"]')!.click());
+    await settle(() => stopped.resolve("spoken"));
+    expect(textarea(host).value).toBe("typed spoken");
+    expect(host.querySelector("img")!.src).toBe(original);
+    expect([sends, injections, queueWrites, readOutbox(CARD)]).toEqual([[], [], [], []]);
+  } finally {
+    view?.root.unmount();
+    recording.mockRestore();
+    setSystemTime();
+  }
+});
+
+test("late refusal leaves a newer selection, whitespace and picture untouched", async () => {
+  turn = "running";
+  holdInjection = true;
+  injectAnswer = { ok: false, status: 409, delivery: "refused", error: "live-context-placement-unavailable" };
+  const { host, root } = await mount();
+  try {
+    await type(host, "first");
+    await clickSend(host);
+    await type(host, "second  ");
+    await pasteImage(host);
+    const original = host.querySelector("img")!.src;
+    textarea(host).setSelectionRange(1, 4);
+    await settle(() => releaseInjection?.());
+    expect(textarea(host).value).toBe("second  ");
+    expect([textarea(host).selectionStart, textarea(host).selectionEnd]).toEqual([1, 4]);
+    expect(host.querySelector("img")!.src).toBe(original);
+    expect(readOutbox(CARD)).toMatchObject([{ state: "failed", text: "first" }]);
+    expect(injections).toHaveLength(1);
+    expect([sends, queueWrites]).toEqual([[], []]);
+  } finally { root.unmount(); }
 });

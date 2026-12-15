@@ -19,7 +19,7 @@ import type { CueRequest } from "./cues";
  *   turn of this tab's launch.
  */
 
-export type ReplyPolicy = "queue" | "steer-if-active" | "interrupt-active" | "launch";
+export type ReplyPolicy = "queue" | "steer-if-active" | "idle-only" | "replace-turn" | "interrupt-active" | "launch";
 
 interface AwaitedReply {
   activeTurnId: string | null;

@@ -12,7 +12,8 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 
 import type { RuntimeHostClient } from "./client";
 import { FakeEngineHost, createFakeDeliveryLedger, type FakeDeliveryLedger } from "./fixtures/fakeEngineHost";
-import { admissionInFlight, handleRuntimeAdmissionQuery, handleRuntimeCommand, type RuntimeHttpDependencies } from "./http";
+import { admissionInFlight, handleRuntimeAdmissionQuery, handleRuntimeOperationQuery, handleRuntimeCommand, type RuntimeHttpDependencies } from "./http";
+import { resolveSendReceipt } from "./sendSettlement";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
@@ -45,7 +46,7 @@ function request(body: Record<string, unknown>): NextRequest {
   return new NextRequest("http://127.0.0.1/api/runtime/inject", {
     method: "POST",
     headers: { host: "127.0.0.1", "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ turnId: null, ...body }),
   });
 }
 
@@ -63,7 +64,7 @@ function chain(name: string, options: { activeTurnRef?: string | null; inject?: 
   const directory = scratch(name);
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
   const conversation = registry.ensureConversation("codex", path.join(directory, "recipient.jsonl"), "default");
-  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true, now: () => 1_800_000_000_000 });
   const activeTurnRef = options.activeTurnRef ?? null;
   journal.append({
     scope: { type: "session", id: conversation.id },
@@ -239,7 +240,7 @@ test("an injection posted while a turn is running joins it without interrupting"
   const response = await handleRuntimeCommand(request({
     conversationId: link.conversationId,
     text: "one more constraint",
-    idempotencyKey: "inject-e2e-active",
+    idempotencyKey: "inject-e2e-active", turnId: "turn-live",
   }), "inject", link.dependencies);
 
   expect(response.status).toBe(200);
@@ -254,6 +255,45 @@ test("an injection posted while a turn is running joins it without interrupting"
   expect(receipt?.turnId).toBe("turn-live");
   link.journal.close();
 });
+
+for (const conflict of ["turn", "operation", "key"] as const) {
+  test(`an incompatible ${conflict} in a context readback stays uncertain on intake and replay`, async () => {
+    const link = chain(`conflict-${conflict}`, { activeTurnRef: "turn-live" });
+    const client = link.dependencies.client()!;
+    const body = { conversationId: link.conversationId, text: "same input",
+      idempotencyKey: "context-readback-key", operationId: "context-readback-operator", turnId: "turn-live" };
+    let original = "";
+    link.dependencies.client = () => ({
+      ...client,
+      operationStatus: async (id: string) => {
+        const result = await client.operationStatus(id);
+        if (!result) return null;
+        original = id;
+        const mismatch = conflict === "operation" ? { operationId: "another-operation" }
+          : conflict === "turn" ? { turnId: "turn-b" } : { idempotencyKey: "another-key" };
+        return { ...result, receipt: { ...result.receipt, status: "delivered" as const, ...mismatch } };
+      },
+    });
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await handleRuntimeCommand(request(body), "inject", link.dependencies);
+        expect(original).toBeTruthy();
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({ delivery: "uncertain", operationId: original });
+      }
+      for (const available of [true, false]) {
+        const answer = await handleRuntimeOperationQuery(original, {
+          rolledBack: () => false, client: () => available ? link.dependencies.client() : null,
+          settle: (id, reader) => resolveSendReceipt(id, { registry: link.registry, client: reader }),
+        });
+        expect(answer.status).toBe(503);
+        expect(await answer.json()).toMatchObject({ operationId: original, delivery: "uncertain" });
+      }
+      expect(link.ledger.injections).toHaveLength(1);
+      expect(link.ledger.writes).toEqual([]);
+    } finally { link.journal.close(); }
+  });
+}
 
 test("a file attachment rides the injection as a path in the text", async () => {
   const link = chain("files");
@@ -482,4 +522,24 @@ test("a lost injection response is resolved through its original admission key w
   await link.drain();
   expect(await (await lookup()).json()).toMatchObject({ outcome: "admitted", receipt: { kind: "inject", status: "delivered" } });
   expect(link.ledger.injections).toHaveLength(1);
+});
+
+test("no reservation or host action for absent and changed Codex click targets", async () => {
+  const link = chain("wrong-target", { activeTurnRef: "turn-b" });
+  try {
+    for (const [index, body] of [
+      { turnId: undefined }, { turnId: "turn-a" }, { turnId: null },
+      { policy: "steer-if-active", turnId: undefined }, { policy: "steer-if-active", turnId: "turn-a" },
+      { policy: "idle-only", turnId: null }, { policy: "replace-turn", turnId: "turn-a" },
+    ].entries()) {
+      const response = await handleRuntimeCommand(request({ ...body, conversationId: link.conversationId,
+        idempotencyKey: `target-${index}`, text: "additional input" }), "policy" in body ? "send" : "inject", link.dependencies);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ delivery: "refused" });
+    }
+    expect(Object.keys(link.registry.readOnlySnapshot().heldDeliveries)).toEqual([]);
+    expect(link.journal.effectBatch(100)).toEqual([]);
+    expect(link.ledger.injections).toEqual([]);
+    expect(link.ledger.writes).toEqual([]);
+  } finally { link.journal.close(); }
 });

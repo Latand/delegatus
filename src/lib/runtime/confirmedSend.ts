@@ -23,7 +23,10 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
   if (!conversation || !generation) return false;
   try {
     if (conversation.engine === "codex") {
-      if (owner.batchId) return false;
+      // A rollout dedup marker alone carries neither an acknowledged steer
+      // response nor its native turn. Never upgrade an unknown live write.
+      if (owner.batchId || owner.command.kind === "steer" || owner.command.policy === "steer-if-active"
+        || (owner.command.kind === "inject" && owner.command.turnId !== null)) return false;
       const text = owner.evidenceText ?? delivery?.text;
       if (text === undefined || text === null) return false;
       const { readCodexConfirmedDelivery } = await import("./codexAppServerHost");

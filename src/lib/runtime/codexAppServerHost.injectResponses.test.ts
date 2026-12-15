@@ -145,7 +145,7 @@ plugins = false
     throw error;
   });
 
-  const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
+  const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true, now: () => 1_800_000_000_000 });
   const binding = { threadId: host.identity.threadId, accountId: null, writerClaim: "fixture-owner:1" };
   let currentBinding = { ...binding };
   journal.append({ scope: { type: "session", id: "fixture-conversation" }, kind: "session-status", payload: {
@@ -176,17 +176,19 @@ plugins = false
     drift: () => { currentBinding = { ...currentBinding, writerClaim: "fixture-owner:2" }; },
     dropAck: () => { dropInjectAck = true; },
     killChild: () => processChild!.kill("SIGKILL"),
-    admit(text = "injected fixture context", turnId?: string | null) {
+    admit(text = "injected fixture context", turnId: string | null = null) {
+      if (turnId) journal.append({ scope: { type: "session", id: "fixture-conversation" }, kind: "session-status",
+        payload: { turn: "running", activeTurnId: turnId } });
       const result = journal.executeOperation({ kind: "inject", conversationId: "fixture-conversation",
-        idempotencyKey: "inject-once", text, contentDigest: structuredContent(text, []).contentDigest,
-        ...(turnId !== undefined ? { turnId } : {}) });
+        idempotencyKey: "inject-once", operationId: "fixture-context-input", text, contentDigest: structuredContent(text, []).contentDigest,
+        turnId });
       return () => journal.operationResult(result.operationId)!.receipt;
     },
     async stop() { releaseFirst(); await host.release(); journal.close(); server.stop(true); fs.rmSync(root, { recursive: true, force: true }); },
   };
 }
 
-test("real Codex: active-turn injection is explicitly refused before the unbound RPC", async () => {
+test("real Codex: the next model input on the original turn carries the additional context once", async () => {
   const f = await fixture();
   try {
     expect(f.host.supportsActiveTurnInject).toBe(false);
@@ -194,13 +196,17 @@ test("real Codex: active-turn injection is explicitly refused before the unbound
     expect(send.outcome).toBe("turn-started");
     await until(() => f.requests.length === 1);
     const at = f.rpcOut.length;
-    const receipt = f.admit("active turn context");
+    if (!("turnId" in send)) throw new Error("opening refused");
+    const receipt = f.admit("active turn context", send.turnId);
     await f.queue.drain();
-    expect(receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
-    expect(f.requests).toHaveLength(1);
+    expect(f.rpcOut.slice(at).filter(r => r.method === "turn/steer")).toHaveLength(1);
+    f.releaseFirst();
+    await until(() => f.requests.length >= 2 && receipt().status !== "delivering");
+    expect(receipt()).toMatchObject({ status: "delivered", operationId: "fixture-context-input", turnId: send.turnId });
+    expect(JSON.stringify(f.requests[1]!.body.input).split("active turn context")).toHaveLength(2);
     expect(f.rpcOut.slice(at).some(r => r.method === "thread/inject_items")).toBe(false);
     expect(f.notes.filter(n => n.method === "turn/started")).toHaveLength(1);
-    expect(f.rpcOut.slice(at).some(r => r.method === "turn/steer" || r.method === "turn/start")).toBe(false);
+    expect(f.rpcOut.slice(at).some(r => r.method === "turn/interrupt" || r.method === "turn/start")).toBe(false);
   } finally { await f.stop(); }
 }, 45_000 + STARTUP_ALLOWANCE_MS);
 
@@ -224,7 +230,7 @@ test("real Codex: live context refusal leaves interrupt independent and writes n
     await until(() => f.requests.length === 1);
     const receipt = f.admit();
     await f.queue.drain();
-    expect(receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
+    expect(receipt()).toMatchObject({ status: "failed", reason: "stale-turn" });
     const interrupted = await f.interrupt((send as { turnId: string }).turnId);
     expect(interrupted.status).toBe("interrupted");
     await f.queue.drain();

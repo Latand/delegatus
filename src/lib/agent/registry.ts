@@ -2372,7 +2372,8 @@ function commitDeliveryDecision(
   }
   if (delivery.payloadKind !== "text" && delivery.payloadKind !== "runtime-images") return "requestLocal";
   if (delivery.command.kind === "inject") return "inject";
-  if (typeof delivery.command.turnId === "string" && delivery.command.policy !== "interrupt-active") return "turn";
+  if (delivery.command.policy === "idle-only"
+    || (typeof delivery.command.turnId === "string" && delivery.command.policy !== "interrupt-active")) return "turn";
   return "carry";
 }
 
@@ -3709,7 +3710,7 @@ function canonicalHeldDeliveryCommand(
   const command: HeldDeliveryCommand = {
     operationId: value?.operationId || deliveryId,
     kind: value?.kind === "steer" ? "steer" : value?.kind === "inject" ? "inject" : "send",
-    policy: value?.policy === "queue" || value?.policy === "context-or-queue" || value?.policy === "steer-if-active" || value?.policy === "steer-or-queue"
+    policy: value?.policy === "idle-only" || value?.policy === "replace-turn" || value?.policy === "queue" || value?.policy === "context-or-queue" || value?.policy === "steer-if-active" || value?.policy === "steer-or-queue"
       ? value.policy
       : "interrupt-active",
   };
@@ -7985,7 +7986,12 @@ export class AgentRegistry {
       const ids = new Set(Object.values(result.heldDeliveries)
         .filter(delivery => options.recipientEvidence || delivery.state === "held")
         .map(delivery => delivery.conversationId));
-      if (options.recipientEvidence && owner) ids.add(owner.conversationId);
+      // A receipt-only read for named input also needs the engine to
+      // distinguish Codex turn identity from other engines' batch IDs.
+      if (owner && (options.recipientEvidence || (owner.command.turnId
+        && (owner.command.kind === "inject" || owner.command.kind === "steer" || owner.command.policy === "steer-if-active")))) {
+        ids.add(owner.conversationId);
+      }
       for (const id of ids) {
         const canonical = resolveConversationAlias(file, id);
         const conversation = file.conversations[canonical];
