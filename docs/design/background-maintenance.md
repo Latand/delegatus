@@ -74,6 +74,8 @@ priority class.
 | Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
 | File scanner | ended above 3 GiB | 5 min per scan |
 | Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
+| Account catalog and reaper | separate workers, each ended above 1.5 GiB and restarted after 15 min | a poll past 30 min restarts its worker |
+| Account quota | ended above 1.5 GiB, restarted after 1 s | per-engine probe deadline |
 | Release retention | ended above 768 MiB | 2 min per pass |
 
 The memory of a process includes its children (Git, the allocation worker). The
@@ -92,7 +94,15 @@ removed before the pause stays recorded, and it runs again within a minute.
 
 ## Back-off
 
-A pass that removed nothing and produced errors, or was ended by a crash, a
+The file scanner waits 30 seconds after a failed generation. Consecutive
+failures double the delay up to 10 minutes. A complete scan clears the wait.
+The Viewer records the generation, trigger, failure reason, sampled peak RSS
+when available and next retry in `state/maintenance/file-scan.json`. All refresh
+callers share the wait, including requests queued before the failure. Polls
+can still read the last validated snapshot. Reader cancellation and a changed
+file that withholds publication leave the failure count alone.
+
+A cleanup pass that removed nothing and produced errors, or was ended by a crash, a
 memory cap, a time cap or unreadable process owners, waits 1 h, then 4 h, 16 h,
 and once a day from then on. A pass that removed something or ended cleanly
 resets the wait. Deferrals and a release handover leave it unchanged. The wait
@@ -101,11 +111,10 @@ failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
 covers its project and mode, and switching the cleaner back on in Settings clears
 it.
 
-A disk that got worse ends a wait early, for every job: a volume that turned
-critical since the failed pass, at once; and, 15 minutes or more after that pass,
-a new pressure episode (the disk recovered in between) or a critical volume
-that lost at least 40% of the free space the pass left. A stable or slowly
-falling disk waits.
+A volume that turns critical after the failed pass ends a cleanup wait
+immediately. After 15 minutes, a new pressure episode following recovery or
+a critical volume losing at least 40% of its remaining free space also ends
+the wait. A stable or slowly falling disk waits.
 
 A disk-cleaner pass that ends before the last scratch page hands its place to the
 next pass of the same project and mode, so every page gets its turn across capped
@@ -124,6 +133,37 @@ candidate is walked, and the back-off applies.
 An archived pipeline owns its checkout under the same settlement rule as a live
 one. A compact archive row records whether its close, teardown and delivery had
 settled, and an unsettled one keeps requiring a verified backup.
+
+### Account worker recovery
+
+- The scanner publishes a line-delimited inventory catalog from its completed
+  scan. One open descriptor gives the inventory worker the same order across
+  pages, even when the scanner publishes again. The first path for a native
+  session travels with each page. The worker writes up to 32 observations per
+  transaction. It reads current archive mappings for delivered timestamps and
+  walks alias and lineage links without keeping the visited rows. Eviction
+  from the 4,096-path acknowledgement cache or a restart rechecks durable
+  turn and ownership facts.
+- The catalog worker handles file and task reconciliation, handoff ownership,
+  compatibility routing and the periodic migration cycle. Its first step
+  scans catalog pages for provider forks. A fork repair finds its source by
+  native identity and rewrites a provisional owner's references in bounded
+  batches within one atomic commit. The resulting fork marker lets a later
+  process finish board placement. Path-pending correlation requires a
+  complete candidate set within its admission bound. Conflicting ownership
+  evidence leaves the affected path eligible for a later pass.
+- The reaper worker handles login transitions, headless cleanup, report
+  publication and registry hygiene. Cleanup reobserves current processes and
+  the reaper writes authorship evidence and reports durably. It publishes the
+  report early, reads authorship evidence by catalog page and selects pending
+  hygiene from registry keys. A stopped migration's durable sweep marker and
+  the outstanding launch and delivery rows supply restart work.
+- The quota worker runs on its own timer and stores observations and probe
+  outcomes in the existing ledgers. The serving Viewer owns request-driven
+  delivery and structured-host retirement.
+
+Deployments explicitly configured to use a legacy JSON registry use the catalog
+worker for the compatibility pass, including inventory and cleanup.
 
 ## The idle disk probe
 

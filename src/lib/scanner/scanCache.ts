@@ -13,9 +13,11 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { primeContextUsage } from "@/lib/scanner/context";
 import { primePersistedLineageFacts } from "@/lib/scanner/links";
 import { QUESTION_CACHE_NAME } from "@/lib/scanner/questions";
+import { fileScanPaused, type ScanTrigger } from "./fileScanPass";
 import { FileScanIncompleteError, isFileScanIncompleteError } from "@/lib/scanner/incompleteScan";
 import { coordinatedFileScan, resetFileScanCoordinatorForTests, runFileCatalogScan } from "@/lib/scanner/scanCoordinator";
 import { catalogMembershipMatchesOpenCode } from "@/lib/scanner/catalogMembership";
+import { publishInventoryCatalog } from "@/lib/scanner/inventoryCatalog";
 import type { Engine, FileEntry, PendingQuestion, TranscriptEngine } from "@/lib/types";
 import type { TurnState } from "@/lib/accounts/migration/contracts";
 
@@ -49,7 +51,7 @@ type FileScanRefresh = {
   settled: boolean;
   cancelBeforeStart?: () => boolean;
 };
-type FileScanReason = "cold" | "ordinary" | "pinned" | "revision" | "generation" | "fresh" | "current" | "membership";
+type FileScanReason = Exclude<ScanTrigger, "controller" | "worker">;
 type FileScanDiagnostic = {
   generation: number;
   reason: FileScanReason;
@@ -101,7 +103,6 @@ export type CachedFileScan = {
 };
 
 const FILE_SCAN_FRESH_MS = 1_000;
-const FILE_SCAN_BOOTSTRAP_RETRY_MS = 5_000;
 /** Poll-driven attempts share the client's fallback cadence, including failures. */
 const FILE_SCAN_ORDINARY_REFRESH_MS = 300_000;
 /** New catalog members coalesce within one board scan interval. */
@@ -400,6 +401,7 @@ function persistFileScanSnapshot(snapshot: FileScanSnapshot, scanned: PersistedF
     target = filename;
     fs.renameSync(temporary, filename);
     fsyncPath(path.dirname(filename));
+    if (snapshot.complete) publishInventoryCatalog(snapshot.files);
   } catch (error) {
     if (temporary !== undefined) {
       try {
@@ -604,17 +606,18 @@ function fileScanRefreshPromise(
     let scanRunnerStarted = false;
     const snapshot = await coordinatedFileScan({
       fresh,
+      trigger: reason,
       join,
       signal,
       onStart: () => {
         scanRunnerStarted = true;
         if (reason === "membership") slot.membershipRefreshStartedAt = Date.now();
       },
-    }, (intent, generationSignal) => {
+    }, (intent, generationSignal, metrics) => {
       return configuredFileScanRunner(intent, {
         persistIndex: canPersistFileScan(),
         ...(onResourceSnapshot ? { onResourceSnapshot, resourceBaseline: slot.snapshot } : {}),
-      }, generationSignal);
+      }, generationSignal, metrics);
     });
     if (!snapshot.complete) throw new FileScanIncompleteError();
     const membershipAfterScan = await probeFileCatalogMembership(slot);
@@ -699,10 +702,12 @@ function beginPinnedFileScanRefresh(
        fences, never adopts a running scan, and never merges with other pending
        callers (their runners cannot reproduce the pin overlay); it still holds
        the process-wide single-generation lease through the coordinator (#287). */
-    const pinnedSnapshot = await coordinatedFileScan({ fresh, join: false, exclusive: true, signal: controller.signal }, (intent, signal) => configuredFileScanRunner(intent, {
+    const pinnedSnapshot = await coordinatedFileScan({
+      fresh, trigger: reason, join: false, exclusive: true, signal: controller.signal,
+    }, (intent, signal, metrics) => configuredFileScanRunner(intent, {
       persistIndex: canPersistFileScan(),
       pin: pinnedPath,
-    }, signal));
+    }, signal, metrics));
     if (!pinnedSnapshot.complete) throw new FileScanIncompleteError();
     const pinOverlayPaths = pinnedSnapshot.pinOverlayPaths ?? [];
     const overlayPathSet = new Set(pinOverlayPaths);
@@ -758,6 +763,7 @@ async function refreshThroughGeneration(
     || slot.snapshotGeneration < requestedGeneration
     || (pinnedPath !== undefined && (slot.pinnedSnapshots?.get(pinnedPath)?.generation ?? -1) < requestedGeneration)
   ) {
+    if (!slot.refresh && fileScanPaused()) throw new FileScanIncompleteError();
     const refresh = slot.refresh ?? (pinnedPath
       ? beginPinnedFileScanRefresh(slot, requestedGeneration, pinnedPath, reason)
       : beginFileScanRefresh(slot, requestedGeneration, reason));
@@ -933,10 +939,16 @@ function probeFileCatalogMembership(slot: FileScanCacheSlot): Promise<string | n
   return probe;
 }
 
-async function membershipFileScanRefresh(slot: FileScanCacheSlot): Promise<FileScanRefresh | undefined> {
+async function membershipFileScanRefresh(
+  slot: FileScanCacheSlot, allowStale = false,
+): Promise<FileScanRefresh | undefined> {
   const membership = await probeFileCatalogMembership(slot);
   if (membership === null || membership === slot.membership) return undefined;
   if (slot.refresh) return slot.refresh;
+  if (fileScanPaused()) {
+    if (allowStale) return undefined;
+    throw new FileScanIncompleteError();
+  }
   const generation = nextGeneration(slot);
   const now = Date.now();
   const delay = Math.max(0, FILE_SCAN_MEMBERSHIP_REFRESH_MS - (now - (slot.membershipRefreshStartedAt ?? 0)));
@@ -1015,9 +1027,16 @@ export async function cachedFileScan(
   const hasCompletedScope = scanPinnedPath === undefined || completedPinned !== undefined;
   const scopeRefreshedAt = completedPinned?.refreshedAt ?? slot.refreshedAt;
 
-  if (slot.snapshot) {
-    const membershipRefresh = await membershipFileScanRefresh(slot);
+  if (slot.snapshot && !fileScanPaused()) {
+    const membershipRefresh = await membershipFileScanRefresh(slot, true);
     if (membershipRefresh) return complete(scanPinnedPath, membershipRefresh.generation);
+  }
+  // Another caller may have failed while the membership probe was pending.
+  if (fileScanPaused()) {
+    if (!slot.snapshot) throw new FileScanIncompleteError();
+    // Reserve a single unsatisfied fence for polling clients, including pins.
+    if (slot.requestedGeneration <= slot.snapshotGeneration) nextGeneration(slot);
+    return complete(scanPinnedPath, slot.requestedGeneration, "stale");
   }
 
   /* Transcript appends can publish many runtime revisions during one full
@@ -1134,6 +1153,10 @@ export async function completedFileScan(
   if (signal?.aborted) throw scanAbortError(signal.reason);
   const slot = globalFileScanSlot();
   slot.requestCount = (slot.requestCount ?? 0) + 1;
+  if (fileScanPaused()) {
+    if (!wait && (revalidate || !slot.snapshot)) return deferFileScan(slot);
+    if (!slot.snapshot) throw new FileScanIncompleteError();
+  }
   if (slot.snapshot) {
     if (revalidate) {
       if (wait) await waitForCatalogMembership(slot, signal);
@@ -1147,6 +1170,7 @@ export async function completedFileScan(
     }
     const now = Date.now();
     if (revalidate
+      && !fileScanPaused()
       && !slot.refresh
       && now - Math.max(slot.refreshedAt, slot.ordinaryRefreshRequestedAt ?? 0) >= FILE_SCAN_ORDINARY_REFRESH_MS) {
       const targetGeneration = nextGeneration(slot);
@@ -1156,12 +1180,6 @@ export async function completedFileScan(
     return completedScan(slot, undefined, slot.snapshotGeneration);
   }
 
-  // A refused bootstrap must not turn a burst of non-waiting controller
-  // wakes into a burst of worker launches. Explicit waiting readers can retry.
-  if (!wait && !slot.refresh && slot.lastScanError && !isFileScanIncompleteError(slot.lastScanError.error)
-    && Date.now() - slot.lastScanError.failedAt < FILE_SCAN_BOOTSTRAP_RETRY_MS) {
-    return deferFileScan(slot);
-  }
   const targetGeneration = slot.refresh?.generation ?? nextGeneration(slot);
   const refresh = slot.refresh ?? beginFileScanRefresh(slot, targetGeneration, "cold");
   if (!wait) return deferFileScan(slot, refresh);
@@ -1196,6 +1214,7 @@ export async function currentFileScan(
   { fresh = false, now = Date.now() }: { fresh?: boolean; now?: number } = {},
 ): Promise<CachedFileScan> {
   if (fresh) {
+    if (fileScanPaused()) throw new FileScanIncompleteError();
     const slot = globalFileScanSlot();
     const targetGeneration = slot.freshObservationGeneration ?? nextGeneration(slot);
     slot.freshObservationGeneration = targetGeneration;
@@ -1215,6 +1234,7 @@ export async function currentFileScan(
     current filesystem scope. The worker performs fresh ownership observation;
     sidebar enrichment continues through the completed-generation seam. */
 export async function currentResourceFileScan(): Promise<CachedFileScan> {
+  if (fileScanPaused()) throw new FileScanIncompleteError();
   const slot = globalFileScanSlot();
   slot.requestCount = (slot.requestCount ?? 0) + 1;
   let targetGeneration = slot.freshObservationGeneration;

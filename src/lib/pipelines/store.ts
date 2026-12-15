@@ -912,6 +912,23 @@ function archiveStore(): SqliteStateCollection<Pipeline> {
   return stores().archive;
 }
 
+/** One worktree slice rechecks current owners before every action. Keep only
+ * its projection, and only while the database, aliases and revision match. */
+export function worktreeOwnerReader<R>(project: (row: Pipeline) => R) {
+  let cached: { key: string; owners: R[] } | undefined;
+  return () => {
+    const active = pipelineStore();
+    const key = () => JSON.stringify([evidenceFileIdentity(stateDatabaseFile()), active.signature(), projectAliasSnapshot()]);
+    const before = key();
+    if (cached?.key === before) return cached.owners;
+    cached = undefined;
+    const owners = active.projectOwners(project);
+    if (before !== key()) throw new StateSnapshotChangedError();
+    cached = { key: before, owners };
+    return owners;
+  };
+}
+
 /** SQLite revisions, database identity and project aliases validate the shared
     read cache. The exported reader decides whether to copy its records. */
 function cachedPipelines(): readonly Pipeline[] {

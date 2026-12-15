@@ -54,11 +54,15 @@ function active() { return projectView(PROJECT).scopes.flatMap(scope => scope.ac
 test("a curator move without a text edit preserves both tasks of an agent rewrite", () => {
   const id = leave("first", "task-one");
   const source = request("second", "task-two");
-  leaveLessons({ request: source, source, lessons: [], rewrite: { id, rule: "For rendered changes, enumerate the supported matrix and measure every combination before review.", why: WHY }, none: null, now: at(1) });
+  const rule = "For rendered changes, enumerate the supported matrix and measure every combination before review.";
+  leaveLessons({ request: source, source, lessons: [], rewrite: { id, rule, why: WHY }, none: null, now: at(1) });
   const pass = claimPass({ project: PROJECT, repoDir: root, now: NOW + 10 })!;
   applyCuration(pass, input({ [scope()]: [], "role:*:builder": [id] }, { move: [{ id, to: "role:*:builder", note: "Builders in every project perform the same rendered check." }] }), at(20));
-  expect(row(id).revisedBy?.by).toBe("curator");
-  expect(active().find(rule => rule.id === id)?.tasks).toBe(2);
+  expect(row(id)).toMatchObject({
+    rule, why: WHY, revisedBy: { by: "agent", at: at(1), source },
+    scope: "role:*:builder", movedFrom: scope(), curatedAt: at(20),
+  });
+  expect(active().find(candidate => candidate.id === id)?.tasks).toBe(2);
 });
 
 test("curator merge joins two tasks into one candidate; Undo restores each task's own rule", () => {
