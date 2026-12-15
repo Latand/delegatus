@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
 import { WORKSPACE_ROUTES } from "./team/workspaceRoutes";
+import type { LoopOpening } from "./loopOpening";
 import type { ViewerOperation } from "./viewerLoopMonitor";
 import type { McpToolName } from "./mcp/server";
 
@@ -46,6 +47,7 @@ function workloadConversation(value: unknown): string | null {
 
 export function createRequestWorkload(uptime = process.uptime.bind(process)) {
   const context = new AsyncLocalStorage<{ name: string; active: boolean }>();
+  let opening: LoopOpening | undefined;
   const buckets = new Map<number, Bucket>();
   let current: Bucket | undefined;
   function bucket() {
@@ -65,9 +67,17 @@ export function createRequestWorkload(uptime = process.uptime.bind(process)) {
   // must stop charging the finished caller even if it inherited this store.
   function during<T>(name: string, run: () => T, completed?: () => void): T {
     const scope = { name, active: true };
-    const close = () => { scope.active = false; completed?.(); };
+    const observer = opening;
+    const id = observer?.beginRequest(name);
+    const close = () => {
+      scope.active = false;
+      if (id !== undefined) observer!.endRequest(id);
+      completed?.();
+    };
     try {
-      const result = context.run(scope, run);
+      let result: T;
+      try { result = context.run(scope, run); }
+      finally { if (id !== undefined) observer!.endDispatch(id); }
       if (result && typeof (result as unknown as PromiseLike<unknown>).then === "function") {
         void Promise.resolve(result).then(close, close);
       } else {
@@ -80,6 +90,8 @@ export function createRequestWorkload(uptime = process.uptime.bind(process)) {
     }
   }
   return {
+    observeOpening(observer: LoopOpening) { opening = observer; },
+    forgetOpening(observer: LoopOpening) { if (opening === observer) opening = undefined; },
     label() {
       const scope = context.getStore();
       return scope?.active ? scope.name : undefined;

@@ -43,7 +43,7 @@ const capacity = 1024;
 const requestCapacity = 256;
 const monotonicNow = performance.now.bind(performance);
 
-export function createPerformanceSpans(now = monotonicNow) {
+export function createPerformanceSpans(now = monotonicNow, reads = readAttribution) {
   const context = new AsyncLocalStorage<number>();
   const correlations = new AsyncLocalStorage<string>();
   const records: Slice[] = [];
@@ -102,11 +102,12 @@ export function createPerformanceSpans(now = monotonicNow) {
       currentSpan = record.span;
       currentSite = record.site; observeSite?.(currentSite);
       // A synchronous stack has no async context allocation per row.
-      try { return readAttribution.sync(site, work, 0, site === "runtime.parse" ? bytes : 0, site !== "state.json" && site !== "runtime.parse"); } catch (error) { record.failed = true; throw error; }
+      try { return reads.sync(site, work, 0, site === "runtime.parse" ? bytes : 0, site !== "state.json" && site !== "runtime.parse"); } catch (error) { record.failed = true; throw error; }
       finally { finish(record); currentSpan = parentSpan; currentSite = parentSite; observeSite?.(currentSite); }
     },
   };
   const recorder = {
+    reads,
     setEnabled(value: boolean) { enabled = value; },
     observeSite(observer?: (site: number) => void) { observeSite = observer; },
     request(id: string, method: string, timeoutMs?: number) {

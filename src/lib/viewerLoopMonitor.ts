@@ -1,4 +1,6 @@
-import { readAttribution, startReadAttributionSampler } from "./readAttribution";
+import { createLoopOpening } from "./loopOpening";
+import { requestWorkload } from "./requestWorkload";
+import { startReadAttributionSampler } from "./readAttribution";
 import { performanceSpans, performanceSites, performanceProcess } from "./performanceSpans";
 import { startLoopWatchdog } from "./loopWatchdog";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -102,9 +104,17 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   const sink = createLoopLogSink();
   let writeLog = log ?? sink.enqueue;
   const context = new AsyncLocalStorage<Operation>();
+  const readAttribution = spans.reads;
+  const opening = createLoopOpening(() => {
+    const op = context.getStore();
+    return op?.end === undefined ? op?.name : undefined;
+  }, requestWorkload.label, now);
   const active = new Set<Operation>();
   let completed: Operation[] = [];
   let last = now();
+  opening.reset(last + 10);
+  readAttribution.observeOpening(opening);
+  requestWorkload.observeOpening(opening);
   let lastSummary = last;
   let summaries = 0;
   let budgetStart = last, budgetBytes = 0;
@@ -192,7 +202,22 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       const rssFirst = rss[0], rssFinal = rss.at(-1);
       const pendingPasses = [...new Set([...active].filter(op => op.name === "controller.pipelines").map(op => op.lease).filter(lease => lease !== undefined))]
         .map(lease => lease.snapshot());
-      const report = { gapMs: Math.round(gapMs), operations, pendingPasses, ...memory, ...sizes,
+      // Open promises can be asleep for the entire stall. Keep their wall
+      // ages separate from the synchronous stack at the missed deadline.
+      const openingReport = () => {
+        const scopes = [...completed, ...active].filter(op => op.start <= opening.deadline && (op.end ?? at) > opening.deadline)
+          .sort((a, b) => b.start - a.start);
+        return {
+          ...opening.snapshot(at),
+          operations: scopes.slice(0, 16).map(op => ({
+            operation: op.name, phase: "in-flight", durationMs: (op.end ?? at) - op.start, completed: op.end !== undefined,
+          })),
+          operationsOmitted: Math.max(0, scopes.length - 16),
+        };
+      };
+      const report = { gapMs: Math.round(gapMs),
+        ...(Math.round(gapMs) >= 2000 ? { opening: openingReport() } : {}),
+        operations, pendingPasses, ...memory, ...sizes,
         memoryUsage: heapSignals.memoryUsage(),
         role: process.env.LLV_STATE_OWNER === "runtime-host" ? "runtime-host" : "viewer",
         ...performanceProcess, revision, sequence: ++sequence, lastTick: last, tick: at, utc: new Date().toISOString(),
@@ -233,7 +258,31 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
           })),
         },
       };
-      const emit = (jsProfile?: LoopGapProfile) => writeGap(`[viewer loop-gap] ${JSON.stringify({ ...report, ...(jsProfile ? { jsProfile } : {}) })}`, report.gapMs);
+      const emit = (jsProfile?: LoopGapProfile) => {
+        const encode = () => `[viewer loop-gap] ${JSON.stringify({ ...report, jsProfile })}`;
+        let line = encode();
+        // Journald splits a stream at 48 KiB. Trade the shortest detail
+        // slices for the opening stack before the sink's 64 KiB hard stop.
+        if (report.opening && Buffer.byteLength(line) >= 48 * 1024) {
+          const detail = report.attribution;
+          let excess = Buffer.byteLength(line) - 48 * 1024 + 32; // room for the omission counts
+          while (excess > 0 && detail.slices.length) {
+            excess -= Buffer.byteLength(JSON.stringify(detail.slices.pop()));
+            detail.omitted++;
+          }
+          // Detach from the memory history sample before shortening a
+          // cache-heavy record. The original owner counts remain there.
+          if (excess > 0 && report.caches) {
+            report.caches = report.caches.slice();
+            while (excess > 0 && report.caches.length) {
+              excess -= Buffer.byteLength(JSON.stringify(report.caches.pop()));
+              report.omitted = (report.omitted ?? 0) + 1;
+            }
+          }
+          line = encode();
+        }
+        writeGap(line, report.gapMs);
+      };
       if (!profiler?.correlate(last, at, report.gapMs, emit)) {
         emit(report.gapMs >= 2000 ? { status: "not-armed", reason: "profiler-not-started" } : undefined);
       }
@@ -264,6 +313,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     readAttribution.clear();
     spans.clearSpans();
     activeDropped = completedDropped = 0;
+    opening.reset(at + 10);
     last = at;
   };
   return {
@@ -331,6 +381,9 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     start() {
       if (timer) return watchdog?.ready;
       last = now();
+      opening.reset(last + 10);
+      readAttribution.observeOpening(opening);
+      requestWorkload.observeOpening(opening);
       sampledAt = last;
       startReadAttributionSampler();
       heapSignals.start();
@@ -340,7 +393,14 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       timer = setTimeout(poll, 10); timer.unref();
       return watchdog.ready;
     },
-    stop() { profiler?.stop(); profiler = undefined; if (timer) clearTimeout(timer); timer = undefined; heapSignals.stop(); completed = []; spans.observeSite(); void watchdog?.stop().catch(() => {}); watchdog = undefined; },
+    stop() {
+      readAttribution.forgetOpening(opening);
+      requestWorkload.forgetOpening(opening);
+      profiler?.stop(); profiler = undefined;
+      if (timer) clearTimeout(timer);
+      timer = undefined; heapSignals.stop(); completed = []; spans.observeSite();
+      void watchdog?.stop().catch(() => {}); watchdog = undefined;
+    },
   };
 }
 export const viewerLoopMonitor = shared.__delegatusLoopMonitor ??= createViewerLoopMonitor();
