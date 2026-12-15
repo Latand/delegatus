@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ import { fixture } from "../../../scripts/gate-slot.queue.fixture";
 import { withoutInheritedGate } from "../testing/inheritedGateEnv";
 import { realExec } from "../workflows/provision";
 import { installedGateAdmissionEnv } from "./agentSignalSandbox";
-import { gateAdmissionInterpreter } from "./gateAdmissionLauncher";
+import { gateAdmissionInterpreter, gateAdmissionLauncherParent } from "./gateAdmissionLauncher";
 import { gateToolingFiles } from "./gateTooling";
 
 // Bun reads the home directory once; the runner supplies a private HOME.
@@ -57,7 +58,16 @@ function routedFrom(release: string, source: Partial<NodeJS.ProcessEnv>) {
   try { return installedGateAdmissionEnv(source); } finally { process.chdir(previous); }
 }
 
-test.skipIf(process.platform !== "linux")("a bridged agent's routed launcher runs Bun from its own PATH, never the Viewer's interpreter", () => {
+function runLauncher(launcher: string, PATH: string, ...args: string[]) {
+  const result = spawnSync(launcher, args, {
+    env: { NODE_ENV: "test", PATH, HOME: os.homedir(), LLV_GATE_BUN: launcher },
+    encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL",
+  });
+  expect(result.error).toBeUndefined();
+  return result;
+}
+
+test.skipIf(process.platform !== "linux")("a bridged launcher pins the host Bun before PATH changes", () => {
   setEnv("LLV_DOCKER_NSENTER_SHIMS", "1");
   chdir(installedRelease("dist/gate"));
   const { bun, PATH } = pathWithBunCopy();
@@ -67,11 +77,89 @@ test.skipIf(process.platform !== "linux")("a bridged agent's routed launcher run
   // The image's Viewer runs under a container-only interpreter.
   expect(fs.readFileSync(routed.LLV_GATE_BUN!, "utf8")).not.toContain(process.execPath);
   expect(gateAdmissionInterpreter(routed.LLV_GATE_BUN)).toBeNull();
-  expect(installedGateAdmissionEnv({ PATH, ...routed })).toEqual(routed);
+  const shadowed = [path.dirname(routed.LLV_GATE_BUN!), PATH].join(path.delimiter);
+  expect(installedGateAdmissionEnv({ PATH: shadowed, ...routed })).toEqual(routed);
   const probe = 'const fs = require("node:fs"); console.log(JSON.stringify({ argv0: fs.readFileSync("/proc/self/cmdline", "utf8").split("\\0")[0], exe: fs.readlinkSync("/proc/self/exe") }))';
-  const result = Bun.spawnSync([routed.LLV_GATE_BUN!, "-e", probe], { env: { PATH, HOME: os.homedir(), ...routed } });
-  expect(result.exitCode, result.stderr.toString()).toBe(0);
-  expect(JSON.parse(result.stdout.toString())).toEqual({ argv0: "bun", exe: fs.realpathSync(bun) });
+  const result = runLauncher(routed.LLV_GATE_BUN!, shadowed, "-e", probe);
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ argv0: bun, exe: fs.realpathSync(bun) });
+});
+
+test.skipIf(process.platform !== "linux").each(["launcher first", "launcher only", "no bun"])(
+  "default admission runs the installation's Bun with %s on PATH", layout => {
+    setEnv("LLV_DOCKER_NSENTER_SHIMS", undefined);
+    const home = temporary("gate-admission-home-");
+    const launcher = routedFrom(installedRelease("scripts"), { HOME: home, PATH: home }).LLV_GATE_BUN!;
+    const bin = path.dirname(launcher);
+    const PATH = layout === "no bun" ? home : layout === "launcher only" ? bin : [bin, path.dirname(process.execPath)].join(path.delimiter);
+    const result = runLauncher(launcher, PATH, "-e", 'console.log(require("node:fs").readlinkSync("/proc/self/exe"))');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe(fs.realpathSync(process.execPath));
+  });
+
+test.skipIf(process.platform !== "linux")("only wait and claim switch helpers even when the launcher shadows Bun", () => {
+  setEnv("LLV_DOCKER_NSENTER_SHIMS", undefined);
+  const release = installedRelease("scripts"), home = temporary("gate-admission-home-");
+  const local = path.join(home, "cpu-admission.ts");
+  for (const helper of [local, path.join(release, "scripts/cpu-admission.ts")]) {
+    fs.writeFileSync(helper, 'console.log(JSON.stringify([import.meta.path, ...process.argv.slice(2)]));\n');
+  }
+  const launcher = routedFrom(release, { HOME: home }).LLV_GATE_BUN!;
+  for (const mode of ["--reuse-slot", "--watch-wait", "--lock-fd", "--release-slot", "--wait", "--claim"]) {
+    const result = runLauncher(launcher, path.dirname(launcher), local, mode, "two words", "");
+    expect(result.status, result.stderr).toBe(0);
+    const expected = ["--wait", "--claim"].includes(mode) ? path.join(release, "scripts/cpu-admission.ts") : local;
+    expect(JSON.parse(result.stdout)).toEqual([fs.realpathSync(expected), mode, "two words", ""]);
+  }
+});
+
+test.skipIf(process.platform !== "linux").each(["hard link", "symlink", "exec chain"])(
+  "the launcher refuses a recursive %s within one process", kind => {
+    setEnv("LLV_DOCKER_NSENTER_SHIMS", undefined);
+    const home = temporary("gate-admission-home-"), target = path.join(home, "caller's bun");
+    fs.symlinkSync(process.execPath, target);
+    const launcher = routedFrom(installedRelease("scripts"), { HOME: home, LLV_GATE_BUN: target }).LLV_GATE_BUN!;
+    const first = runLauncher(launcher, home, "--version");
+    expect(first.status, first.stderr).toBe(0);
+    fs.unlinkSync(target);
+    if (kind === "hard link") fs.linkSync(launcher, target);
+    else if (kind === "symlink") fs.symlinkSync(launcher, target);
+    else fs.writeFileSync(target, '#!/bin/bash\nexec "$LLV_GATE_BUN" "$@"\n', { mode: 0o700 });
+    const refused = runLauncher(launcher, home, "--version");
+    expect(refused.status).toBe(126);
+    expect(refused.stderr).toMatch(kind === "exec chain" ? /^gate-admission: [^\n]*recursively\n$/ : /^gate-admission: [^\n]*itself\n$/);
+  });
+
+test.skipIf(process.platform !== "linux")("a named Bun skips an older launcher and stays pinned for nested processes", () => {
+  setEnv("LLV_DOCKER_NSENTER_SHIMS", undefined);
+  const home = temporary("gate-admission-home-"), release = installedRelease("scripts");
+  const older = routedFrom(release, { HOME: home }).LLV_GATE_BUN!;
+  const bin = path.join(home, "bin");
+  fs.mkdirSync(bin);
+  fs.symlinkSync(process.execPath, path.join(bin, "bun"));
+  const PATH = [path.dirname(older), bin].join(path.delimiter);
+  const launcher = routedFrom(release, { HOME: home, PATH, LLV_GATE_BUN: "bun" }).LLV_GATE_BUN!;
+  expect(gateAdmissionInterpreter(launcher)).toBe("bun");
+  const result = runLauncher(launcher, home, "-e", `
+    const version = require("node:child_process").execFileSync(process.env.LLV_GATE_BUN, ["--version"],
+      { encoding: "utf8", timeout: 1_000, killSignal: "SIGKILL" });
+    console.log(version.trim());
+  `);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe(Bun.version);
+});
+
+test.skipIf(process.platform !== "linux")("generation rejects an unavailable interpreter before publishing a launcher", () => {
+  setEnv("LLV_DOCKER_NSENTER_SHIMS", undefined);
+  const home = temporary("gate-admission-home-"), release = installedRelease("scripts");
+  const file = path.join(home, "bun");
+  fs.writeFileSync(file, "", { mode: 0o600 });
+  for (const LLV_GATE_BUN of ["missing", file, home]) {
+    expect(() => routedFrom(release, { HOME: home, PATH: home, LLV_GATE_BUN })).toThrow(/executable Bun interpreter/);
+  }
+  setEnv("LLV_DOCKER_NSENTER_SHIMS", "1");
+  expect(() => routedFrom(installedRelease("dist/gate"), { HOME: home, PATH: home })).toThrow(/executable Bun interpreter/);
+  expect(fs.existsSync(gateAdmissionLauncherParent(home))).toBe(false);
 });
 
 test.skipIf(process.platform !== "linux")("routing keys the recorded interpreter, so releases at different paths share one check key", () => {
@@ -94,7 +182,9 @@ test.skipIf(process.platform !== "linux")("routing keys the recorded interpreter
     expect(checkEnvironment({ ...source, ...a }).LLV_GATE_BUN).toBe(a.LLV_GATE_BUN);
   }
   // A different interpreter is still a different check.
-  expect(environmentFingerprint(checkEnvironment(routedFrom(first, { ...base, LLV_GATE_BUN: "/usr/bin/bun" }))))
+  const versioned = path.join(first, "bun-1.4.0");
+  fs.symlinkSync(process.execPath, versioned);
+  expect(environmentFingerprint(checkEnvironment(routedFrom(first, { ...base, LLV_GATE_BUN: versioned }))))
     .not.toBe(environmentFingerprint(checkEnvironment(routedFrom(first, { ...base, LLV_GATE_BUN: process.execPath }))));
 });
 
