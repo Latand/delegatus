@@ -40,8 +40,8 @@ export interface LockScreenBedOptions {
 }
 
 export interface LockScreenBed {
-  /** Prime the element; call inside a user gesture. */
-  prime(): void;
+  /** Prime the element; call inside a user gesture. A refused prime is tried again on the next gesture. */
+  prime(): Promise<void>;
   /** Bring the bed's transport into line with visibility and the call. */
   sync(): void;
   /** A lifecycle event: page shown or hidden, restored, audio session changed. */
@@ -53,6 +53,7 @@ export function createLockScreenBed(options: LockScreenBedOptions): LockScreenBe
   const { bed, front, element } = options;
   let retry: number | null = null;
   let retries = 0;
+  let standbyRetries = 0;
 
   const cancelRetry = (): void => {
     if (retry === null) return;
@@ -104,13 +105,24 @@ export function createLockScreenBed(options: LockScreenBedOptions): LockScreenBe
 
     cancelRetry();
     retries = 0;
-    if (inCall && playing && element.primed()) element.standby(options.asset);
-    else element.rest();
+    if (inCall && playing && element.primed()) {
+      /* An element still releasing its last voice cannot stand by yet; the
+         release timer may be late, so look again rather than wait for an event. */
+      if (element.standby(options.asset)) standbyRetries = 0;
+      else if (element.busy() && standbyRetries < HANDBACK_RETRY_LIMIT) {
+        standbyRetries += 1;
+        later(HANDBACK_RETRY_MS);
+      }
+    } else {
+      standbyRetries = 0;
+      element.rest();
+    }
   };
 
   return {
-    prime(): void {
-      element.prime(SILENT_PRIMER);
+    async prime(): Promise<void> {
+      /* The platform answers a play() after the fact; standing by waits for it. */
+      await element.prime(SILENT_PRIMER);
       sync();
     },
     sync,

@@ -26,6 +26,7 @@ const {
   playCue,
   resetAppAudioForTests,
   setVoiceConnected,
+  unlockAudioOnGesture,
 } = await import("./app");
 const { configureAudioPrefsStorage, setAudioPrefs } = await import("./prefs");
 const { FADE_OUT_SECONDS } = await import("./ambientLoop");
@@ -33,6 +34,12 @@ const { createFakeTimers } = await import("./fakeTimers.fixture");
 const { pushSoundCaption, resetSoundCaptionsForTests, soundCaptionsSnapshot } = await import("./captions");
 const { createFakeMediaElement, fakeClock } = await import("./mediaElement.fixture");
 const { createMediaElementLoopTransport } = await import("./mediaElementLoop");
+const { CUE_DUCK, SPEECH_DUCK, loopGain } = await import("./ambientLoop");
+
+/** Let the promises a gesture started (the platform's answer to play()) settle. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+}
 
 afterEach(() => {
   resetSoundCaptionsForTests();
@@ -255,6 +262,7 @@ describe("the lock screen", () => {
 
     /* The Talk tap primes the element; the connection stands it by. */
     prepareCallAudio();
+    await settle();
     setVoiceConnected("card", true);
     expect(elements).toHaveLength(1);
     const element = elements[0];
@@ -275,6 +283,219 @@ describe("the lock screen", () => {
     await Promise.resolve();
     clock.advance(10_000);
     expect(element.paused).toBe(true);
+  });
+});
+
+describe("the lock screen on a phone", () => {
+  const WIDTH = 4;
+  /** A decoded track, as the Web Audio graph would hold it. */
+  const track = (gain = 0.5) => ({
+    numberOfChannels: 1,
+    sampleRate: 8_000,
+    length: WIDTH,
+    getChannelData: () => Float32Array.from({ length: WIDTH }, () => gain),
+  });
+
+  /** One phone: fake elements, a fake clock for ramps and rebakes, recorded blob URLs. */
+  function phone(options: { lockedVolume?: boolean; decoded?: boolean } = {}) {
+    const values = new Map<string, string>();
+    configureAudioPrefsStorage({ getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value) });
+    resetAppAudioForTests();
+    const clock = fakeClock();
+    const elements: ReturnType<typeof createFakeMediaElement>[] = [];
+    const front: LoopTransport = {
+      start() {
+        return { rampTo: () => undefined, pause: () => 0, resume: () => false, stop: () => undefined, position: () => 6 };
+      },
+    };
+    configureAmbientTransportForTests(front);
+    const urls = { created: [] as string[], blobs: new Map<string, Blob>(), revoked: [] as string[], failAt: 0 };
+    const original = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+    URL.createObjectURL = ((blob: Blob) => {
+      if (urls.failAt && urls.created.length + 1 === urls.failAt) throw new Error("no memory");
+      const url = `blob:fake-${urls.created.length + 1}`;
+      urls.created.push(url);
+      urls.blobs.set(url, blob);
+      return url;
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = ((url: string) => void urls.revoked.push(url)) as typeof URL.revokeObjectURL;
+    const state = { hidden: false, decoded: options.decoded !== false, refuse: false };
+    configureLockScreenForTests({
+      hidden: () => state.hidden,
+      clock,
+      now: () => clock.now(),
+      createElement: () => {
+        const created = createFakeMediaElement(clock, { lockedVolume: options.lockedVolume, refusePlay: state.refuse });
+        elements.push(created);
+        return created;
+      },
+      decoded: () => (state.decoded ? track() : null),
+    });
+    return {
+      clock,
+      elements,
+      urls,
+      state,
+      restore() {
+        URL.createObjectURL = original.create;
+        URL.revokeObjectURL = original.revoke;
+      },
+      audible: () => elements.map((element, index) => (element.muted ? -1 : index)).filter((index) => index >= 0),
+      /** The first sample of the copy an element plays, which carries its level. */
+      async sampleOf(element: ReturnType<typeof createFakeMediaElement>): Promise<number> {
+        const blob = urls.blobs.get(element.src);
+        if (!blob) throw new Error(`no baked copy behind ${element.src}`);
+        return new DataView(await blob.arrayBuffer()).getInt16(44, true) / 0x7fff;
+      },
+    };
+  }
+
+  test("a refused first touch is tried again by the Talk tap, and the element then stands by", async () => {
+    const call = phone();
+    call.state.refuse = true;
+    setAudioPrefs({ loopEnabled: true });
+    const listeners = new Map<string, () => void>();
+    const target = {
+      addEventListener: (type: string, run: () => void) => void listeners.set(type, run),
+      removeEventListener: (type: string) => void listeners.delete(type),
+    };
+    const previous = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = target;
+    try {
+      const stop = unlockAudioOnGesture();
+      listeners.get("pointerdown")?.();
+      await settle();
+      expect(call.elements).toHaveLength(1);
+      expect(call.elements[0].plays).toBe(1);
+      setVoiceConnected("card", true);
+      expect(call.elements[0].paused).toBe(true);
+
+      /* The next gesture is the Talk tap; this time the platform lets it through. */
+      call.elements[0].refusePlay = false;
+      prepareCallAudio();
+      await settle();
+      /* The first touch, the Talk tap that unlocked it, and the standby's own play. */
+      expect(call.elements[0].plays).toBe(3);
+      expect(call.elements[0].paused).toBe(false);
+      expect(call.elements[0].muted).toBe(true);
+      stop();
+    } finally {
+      (globalThis as { window?: unknown }).window = previous;
+      call.restore();
+    }
+  });
+
+  test("the baked ladder: nothing stands by before the track has decoded, and everything does once it has", async () => {
+    const call = phone({ lockedVolume: true, decoded: false });
+    try {
+      setAudioPrefs({ loopEnabled: true, loopVolume: 0.5 });
+      prepareCallAudio();
+      await settle();
+      setVoiceConnected("card", true);
+      expect(call.elements).toHaveLength(4);
+      expect(call.urls.created).toEqual([]);
+      expect(call.elements.every((element) => element.paused)).toBe(true);
+      expect(call.elements.every((element) => element.src.startsWith("data:"))).toBe(true);
+
+      call.state.decoded = true;
+      ambientLifecycle();
+      expect(call.urls.created).toHaveLength(4);
+      expect(call.elements.map((element) => element.src)).toEqual(call.urls.created);
+      expect(call.elements.every((element) => !element.paused && element.muted)).toBe(true);
+      const gain = loopGain(0.5);
+      const samples = await Promise.all(call.elements.map((element) => call.sampleOf(element)));
+      expect(samples[0]).toBeCloseTo(0.5 * gain, 3);
+      expect(samples[1]).toBeCloseTo(0.5 * gain * CUE_DUCK, 3);
+      expect(samples[2]).toBeCloseTo(0.5 * gain * SPEECH_DUCK, 3);
+    } finally {
+      call.restore();
+    }
+  });
+
+  test("under the lock the ladder ducks for speech and for a cue, and the baked level follows the device volume", async () => {
+    const call = phone({ lockedVolume: true });
+    try {
+      setAudioPrefs({ loopEnabled: true, loopVolume: 0.5 });
+      prepareCallAudio();
+      await settle();
+      setVoiceConnected("card", true);
+      call.clock.advance(3_000);
+      call.state.hidden = true;
+      ambientLifecycle();
+      call.clock.advance(1_000);
+      expect(ambientLoop().transport()).not.toBe(undefined);
+      expect(call.audible()).toEqual([0]);
+
+      setVoiceSpeaking("card", "agent");
+      call.clock.advance(500);
+      expect(call.audible()).toEqual([2]);
+      setVoiceSpeaking("card", null);
+      call.clock.advance(3_000);
+      expect(call.audible()).toEqual([0]);
+
+      setVoiceConnected("card", false);
+      await settle();
+      call.clock.advance(5_000);
+      expect(call.audible()).toEqual([]);
+      expect(call.elements.every((element) => element.paused)).toBe(true);
+    } finally {
+      call.restore();
+    }
+  });
+
+  test("a slider drag inside the throttle keeps the old copies, and the level it settles on is baked once, freeing the old ones after the elements left them", async () => {
+    const call = phone({ lockedVolume: true });
+    try {
+      setAudioPrefs({ loopEnabled: true, loopVolume: 0.5 });
+      prepareCallAudio();
+      await settle();
+      setVoiceConnected("card", true);
+      const first = [...call.urls.created];
+      expect(first).toHaveLength(4);
+
+      call.clock.advance(100);
+      setAudioPrefs({ loopVolume: 0.6 });
+      setAudioPrefs({ loopVolume: 0.7 });
+      expect(call.urls.created).toEqual(first);
+      expect(call.elements.map((element) => element.src)).toEqual(first);
+      expect(call.urls.revoked).toEqual([]);
+
+      call.clock.advance(750);
+      expect(call.urls.created).toHaveLength(8);
+      const second = call.urls.created.slice(4);
+      expect(call.elements.map((element) => element.src)).toEqual(second);
+      /* Only once every element has moved to the new copies are the old ones freed. */
+      expect([...call.urls.revoked].sort()).toEqual([...first].sort());
+      const samples = await Promise.all(call.elements.map((element) => call.sampleOf(element)));
+      expect(samples[0]).toBeCloseTo(0.5 * loopGain(0.7), 3);
+
+      /* Nothing is left waiting: no timer for a drag that has settled. */
+      expect(call.clock.pending()).toBe(0);
+    } finally {
+      call.restore();
+    }
+  });
+
+  test("a failure while encoding frees what was made and refuses the bed, then the next sync tries again", async () => {
+    const call = phone({ lockedVolume: true });
+    try {
+      call.urls.failAt = 3;
+      setAudioPrefs({ loopEnabled: true, loopVolume: 0.5 });
+      prepareCallAudio();
+      await settle();
+      setVoiceConnected("card", true);
+      expect(call.urls.created).toEqual(["blob:fake-1", "blob:fake-2"]);
+      expect(call.urls.revoked).toEqual(["blob:fake-1", "blob:fake-2"]);
+      expect(call.elements.every((element) => element.paused)).toBe(true);
+      expect(call.elements.every((element) => element.src.startsWith("data:"))).toBe(true);
+
+      call.urls.failAt = 0;
+      ambientLifecycle();
+      expect(call.elements.every((element) => !element.paused)).toBe(true);
+      expect(call.elements.every((element) => element.src.startsWith("blob:fake-"))).toBe(true);
+    } finally {
+      call.restore();
+    }
   });
 });
 

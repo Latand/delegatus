@@ -19,13 +19,15 @@ export interface FakeMediaElement extends MediaElementLike {
   /** Every volume the element actually took, with the clock it took it at. */
   volumes: { at: number; value: number }[];
   refusePlay: boolean;
+  /** `play()` is accepted and then cut short, as a pause right after it does: a rejection named AbortError. */
+  abortPlay: boolean;
   /** The platform paused playback (an interruption), as no caller asked. */
   interrupt(): void;
 }
 
 export function createFakeMediaElement(
   clock: { now(): number },
-  options: { lockedVolume?: boolean; refusePlay?: boolean; duration?: number } = {},
+  options: { lockedVolume?: boolean; refusePlay?: boolean; abortPlay?: boolean; duration?: number } = {},
 ): FakeMediaElement {
   let volume = 1;
   let position = 0;
@@ -39,6 +41,7 @@ export function createFakeMediaElement(
     seeks: [],
     volumes: [],
     refusePlay: options.refusePlay === true,
+    abortPlay: options.abortPlay === true,
     loop: false,
     muted: false,
     preload: "",
@@ -73,7 +76,11 @@ export function createFakeMediaElement(
     },
     play() {
       element.plays += 1;
-      if (element.refusePlay) return Promise.reject(new Error("NotAllowedError"));
+      if (element.refusePlay) return Promise.reject(Object.assign(new Error("play refused"), { name: "NotAllowedError" }));
+      if (element.abortPlay) {
+        paused = false;
+        return Promise.reject(Object.assign(new Error("play interrupted"), { name: "AbortError" }));
+      }
       paused = false;
       return Promise.resolve();
     },

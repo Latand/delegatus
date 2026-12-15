@@ -26,6 +26,7 @@ import { createMediaElementLoopTransport } from "./mediaElementLoop";
 import { DEFAULT_AUDIO_PREFS, type AudioPrefs } from "./prefs";
 
 const ASSET = AMBIENT_LOOP_ASSET as string;
+const LADDER = [1, CUE_DUCK, SPEECH_DUCK, 0.1];
 
 /** The Web Audio side, as the loop controller sees it: voices that report a
     position and record every ramp and stop. */
@@ -56,10 +57,10 @@ function frontTransport() {
   };
 }
 
-function setup(options: { lockedVolume?: boolean; prefs?: Partial<AudioPrefs> } = {}) {
+function setup(options: { lockedVolume?: boolean; refusePlay?: boolean; prefs?: Partial<AudioPrefs> } = {}) {
   const clock = fakeClock();
   let prefs: AudioPrefs = { ...DEFAULT_AUDIO_PREFS, loopEnabled: true, loopVolume: 0.5, ...options.prefs };
-  let element: FakeMediaElement | null = null;
+  const elements: FakeMediaElement[] = [];
   const front = frontTransport();
   const bed = createAmbientLoop({
     asset: ASSET,
@@ -69,10 +70,15 @@ function setup(options: { lockedVolume?: boolean; prefs?: Partial<AudioPrefs> } 
     cancel: (handle) => clock.cancel(handle),
   });
   const media = createMediaElementLoopTransport({
-    createElement: () => (element = createFakeMediaElement(clock, { lockedVolume: options.lockedVolume })),
+    createElement: () => {
+      const created = createFakeMediaElement(clock, { lockedVolume: options.lockedVolume, refusePlay: options.refusePlay });
+      elements.push(created);
+      return created;
+    },
     clock,
     restingGain: () => loopGain(prefs.loopVolume),
-    restingSource: (_src, gain) => `blob:resting-${gain}`,
+    levelRungs: LADDER,
+    restingSources: (_src, gains) => gains.map((gain) => `blob:resting-${gain}`),
   });
   let hidden = false;
   let inCall = false;
@@ -87,8 +93,8 @@ function setup(options: { lockedVolume?: boolean; prefs?: Partial<AudioPrefs> } 
     cancel: (handle) => clock.cancel(handle),
   });
   const audio = () => {
-    if (!element) throw new Error("the element was never created");
-    return element;
+    if (!elements[0]) throw new Error("the element was never created");
+    return elements[0];
   };
   return {
     clock,
@@ -97,9 +103,17 @@ function setup(options: { lockedVolume?: boolean; prefs?: Partial<AudioPrefs> } 
     front,
     lockScreen,
     audio,
+    elements,
     /** The Talk tap: prime, connect, and let the bed fade in. */
-    connect() {
-      lockScreen.prime();
+    /** The call goes live without a gesture of its own. */
+    join() {
+      inCall = true;
+      bed.setVoiceConnected(true);
+      lockScreen.sync();
+      clock.advance(FADE_IN_SECONDS * 1000);
+    },
+    async connect() {
+      await lockScreen.prime();
       inCall = true;
       bed.setVoiceConnected(true);
       lockScreen.sync();
@@ -129,9 +143,9 @@ function setup(options: { lockedVolume?: boolean; prefs?: Partial<AudioPrefs> } 
 const level = (volume = 0.5) => loopGain(volume);
 
 describe("in the foreground", () => {
-  test("the bed plays on Web Audio while the primed element stands by, muted", () => {
+  test("the bed plays on Web Audio while the primed element stands by, muted", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     expect(call.bed.transport()).toBe(call.front.transport);
     expect(call.front.voices).toHaveLength(1);
     expect(call.front.voices[0].ramps.at(-1)).toEqual({ gain: level(), seconds: FADE_IN_SECONDS });
@@ -139,16 +153,16 @@ describe("in the foreground", () => {
     expect(call.audio().muted).toBe(true);
   });
 
-  test("outside a call nothing stands by", () => {
+  test("outside a call nothing stands by", async () => {
     const call = setup({ prefs: { viewerLoopEnabled: true } });
-    call.lockScreen.prime();
+    await call.lockScreen.prime();
     call.bed.refresh();
     call.lockScreen.sync();
     expect(call.bed.state().playing).toBe(true);
     expect(call.audio().paused).toBe(true);
   });
 
-  test("before any gesture there is no element to stand by", () => {
+  test("before any gesture there is no element to stand by", async () => {
     const call = setup();
     call.bed.setVoiceConnected(true);
     call.lockScreen.sync();
@@ -158,9 +172,9 @@ describe("in the foreground", () => {
 });
 
 describe("locking the phone during a call", () => {
-  test("the element takes the bed at the position Web Audio reached, at the configured level", () => {
+  test("the element takes the bed at the position Web Audio reached, at the configured level", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.front.voices[0].position = 12.25;
     call.lock();
     expect(call.bed.transport()).toBe(call.media);
@@ -174,9 +188,9 @@ describe("locking the phone during a call", () => {
     expect(call.front.voices).toHaveLength(1);
   });
 
-  test("still sounding two minutes later", () => {
+  test("still sounding two minutes later", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.clock.advance(120_000);
     expect(call.audio().paused).toBe(false);
@@ -184,9 +198,9 @@ describe("locking the phone during a call", () => {
     expect(call.bed.state().playing).toBe(true);
   });
 
-  test("speech ducks the element smoothly and it recovers smoothly", () => {
+  test("speech ducks the element smoothly and it recovers smoothly", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.clock.advance(1_000);
     const duckedAt = call.clock.now();
@@ -206,9 +220,9 @@ describe("locking the phone during a call", () => {
     }
   });
 
-  test("a priority cue ducks the element and lets go after its hold", () => {
+  test("a priority cue ducks the element and lets go after its hold", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.clock.advance(1_000);
     call.bed.duckForCue("fault");
@@ -218,18 +232,18 @@ describe("locking the phone during a call", () => {
     expect(call.audio().volume).toBeCloseTo(level(), 6);
   });
 
-  test("the device volume moves the element's level", () => {
+  test("the device volume moves the element's level", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.setPrefs({ loopVolume: 0.2 });
     call.clock.advance(5_000);
     expect(call.audio().volume).toBeCloseTo(level(0.2), 6);
   });
 
-  test("muting fades the element out and stops it", () => {
+  test("muting fades the element out and stops it", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.clock.advance(1_000);
     call.setPrefs({ cuesEnabled: false });
@@ -239,9 +253,9 @@ describe("locking the phone during a call", () => {
     expect(call.bed.state().playing).toBe(false);
   });
 
-  test("ending the call under the lock stops the music", () => {
+  test("ending the call under the lock stops the music", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.clock.advance(1_000);
     call.hangUp();
@@ -250,9 +264,9 @@ describe("locking the phone during a call", () => {
     expect(call.bed.state().playing).toBe(false);
   });
 
-  test("an interruption under the lock is played through again at the same place", () => {
+  test("an interruption under the lock is played through again at the same place", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     playedTo(call.audio(), 20);
     call.audio().interrupt();
@@ -263,9 +277,9 @@ describe("locking the phone during a call", () => {
     expect(call.audio().seeks.length).toBe(seeks);
   });
 
-  test("a hidden page outside a call keeps its old behaviour", () => {
+  test("a hidden page outside a call keeps its old behaviour", async () => {
     const call = setup({ prefs: { viewerLoopEnabled: true } });
-    call.lockScreen.prime();
+    await call.lockScreen.prime();
     call.bed.refresh();
     call.lock();
     expect(call.bed.transport()).toBe(call.front.transport);
@@ -274,9 +288,9 @@ describe("locking the phone during a call", () => {
 });
 
 describe("unlocking", () => {
-  test("Web Audio takes the bed back at the element's position with a crossfade, once", () => {
+  test("Web Audio takes the bed back at the element's position with a crossfade, once", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.clock.advance(60_000);
     playedTo(call.audio(), 17.5);
@@ -300,9 +314,9 @@ describe("unlocking", () => {
     expect(call.front.voices).toHaveLength(2);
   });
 
-  test("a context still waking keeps the element playing and is retried", () => {
+  test("a context still waking keeps the element playing and is retried", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.front.refuse(true);
     call.unlock();
@@ -316,9 +330,9 @@ describe("unlocking", () => {
     expect(call.front.voices).toHaveLength(2);
   });
 
-  test("the retries are bounded", () => {
+  test("the retries are bounded", async () => {
     const call = setup();
-    call.connect();
+    await call.connect();
     call.lock();
     call.front.refuse(true);
     call.unlock();
@@ -329,20 +343,172 @@ describe("unlocking", () => {
 });
 
 describe("a phone whose element volume is locked", () => {
-  test("the element plays the resting-level copy under the lock and hands back on unlock", () => {
+  /** Which rungs of the ladder are audible: the indices of the unmuted elements. */
+  const audible = (call: ReturnType<typeof setup>) => call.elements.map((audio, index) => (audio.muted ? -1 : index)).filter((index) => index >= 0);
+
+  test("the ladder plays the resting-level copies under the lock and hands back on unlock", async () => {
     const call = setup({ lockedVolume: true });
-    call.connect();
-    expect(call.audio().src).toBe(`blob:resting-${level()}`);
+    await call.connect();
+    expect(call.elements).toHaveLength(LADDER.length);
+    expect(call.elements.map((audio) => audio.src)).toEqual(LADDER.map((fraction) => `blob:resting-${level() * fraction}`));
+    expect(audible(call)).toEqual([]);
     call.lock();
     expect(call.bed.transport()).toBe(call.media);
-    expect(call.audio().muted).toBe(false);
+    call.clock.advance(LOCK_HANDOVER_SECONDS * 1000 + 100);
+    expect(audible(call)).toEqual([0]);
     call.unlock();
     expect(call.bed.transport()).toBe(call.front.transport);
+  });
+
+  test("speech ducks to the speech rung under the lock and recovers to the resting rung", async () => {
+    const call = setup({ lockedVolume: true });
+    await call.connect();
+    call.lock();
+    call.clock.advance(1_000);
+    call.bed.setSpeaking("agent");
+    call.clock.advance(DUCK_ATTACK_SECONDS * 1000 + 50);
+    expect(audible(call)).toEqual([LADDER.indexOf(SPEECH_DUCK)]);
+    call.bed.setSpeaking(null);
+    call.clock.advance(5_000);
+    expect(audible(call)).toEqual([0]);
+  });
+
+  test("a priority cue ducks to the cue rung under the lock and lets go after its hold", async () => {
+    const call = setup({ lockedVolume: true });
+    await call.connect();
+    call.lock();
+    call.clock.advance(1_000);
+    call.bed.duckForCue("fault");
+    call.clock.advance(DUCK_ATTACK_SECONDS * 1000 + 50);
+    expect(audible(call)).toEqual([LADDER.indexOf(CUE_DUCK)]);
+    call.clock.advance(CUE_DUCK_HOLD_MS + 5_000);
+    expect(audible(call)).toEqual([0]);
+  });
+
+  test("muting under the lock fades down the ladder to silence and then stops", async () => {
+    const call = setup({ lockedVolume: true });
+    await call.connect();
+    call.lock();
+    call.clock.advance(1_000);
+    call.setPrefs({ cuesEnabled: false });
+    const walked: number[] = [];
+    for (let ms = 0; ms < FADE_OUT_SECONDS * 1000; ms += 50) {
+      call.clock.advance(50);
+      const now = audible(call);
+      if (now.length === 1 && walked.at(-1) !== now[0]) walked.push(now[0]);
+    }
+    expect(walked.length).toBeGreaterThanOrEqual(3);
+    expect(walked).toEqual([...walked].sort((a, b) => a - b));
+    expect(audible(call)).toEqual([]);
+    call.clock.advance(200);
+    expect(call.elements.every((audio) => audio.paused)).toBe(true);
+    expect(call.bed.state().playing).toBe(false);
+  });
+
+  test("ending the call under the lock fades the ladder out", async () => {
+    const call = setup({ lockedVolume: true });
+    await call.connect();
+    call.lock();
+    call.clock.advance(1_000);
+    call.hangUp();
+    call.clock.advance((FADE_OUT_SECONDS * 1000) / 2);
+    expect(audible(call).length).toBeLessThanOrEqual(1);
+    call.clock.advance(FADE_OUT_SECONDS * 1000);
+    expect(audible(call)).toEqual([]);
+    expect(call.elements.every((audio) => audio.paused)).toBe(true);
+  });
+
+  test("the unlock crossfade keeps one element's position and stands the ladder by again", async () => {
+    const call = setup({ lockedVolume: true });
+    await call.connect();
+    call.lock();
+    call.clock.advance(60_000);
+    playedTo(call.audio(), 17.5);
+    call.unlock();
+    expect(call.front.voices.at(-1)?.offset).toBe(17.5);
+    call.clock.advance(UNLOCK_HANDBACK_SECONDS * 1000 + 300);
+    expect(audible(call)).toEqual([]);
+    expect(call.elements.every((audio) => !audio.paused)).toBe(true);
+  });
+});
+
+describe("priming that the platform refuses", () => {
+  test("the first gesture is refused, a later one is accepted, and the element then stands by", async () => {
+    const call = setup({ refusePlay: true });
+    await call.lockScreen.prime();
+    call.join();
+    expect(call.media.primed()).toBe(false);
+    expect(call.audio().paused).toBe(true);
+
+    call.audio().refusePlay = false;
+    await call.lockScreen.prime();
+    expect(call.media.primed()).toBe(true);
+    expect(call.audio().paused).toBe(false);
+    expect(call.audio().muted).toBe(true);
+    call.lock();
+    expect(call.bed.transport()).toBe(call.media);
+  });
+});
+
+describe("standing by after the unlock", () => {
+  test("an element still releasing its voice is looked at again until it can stand by, and no longer than the limit", () => {
+    const clock = fakeClock();
+    const front = frontTransport();
+    const bed = createAmbientLoop({
+      asset: ASSET,
+      transport: front.transport,
+      prefs: () => ({ ...DEFAULT_AUDIO_PREFS, loopEnabled: true }),
+      schedule: (run, ms) => clock.schedule(run, ms),
+      cancel: (handle) => clock.cancel(handle),
+    });
+    bed.setVoiceConnected(true);
+    let busy = true;
+    let standbys = 0;
+    const stub = {
+      start: () => null,
+      prime: () => Promise.resolve(true),
+      primed: () => true,
+      volumeAdjustable: () => true,
+      standby: () => {
+        standbys += 1;
+        if (busy) return false;
+        return true;
+      },
+      rest: () => undefined,
+      recover: () => undefined,
+      busy: () => busy,
+    };
+    const lockScreen = createLockScreenBed({
+      bed,
+      front: front.transport,
+      element: stub as never,
+      asset: ASSET,
+      hidden: () => false,
+      inCall: () => true,
+      schedule: (run, ms) => clock.schedule(run, ms),
+      cancel: (handle) => clock.cancel(handle),
+    });
+    lockScreen.sync();
+    expect(standbys).toBe(1);
+    clock.advance(HANDBACK_RETRY_MS * 2);
+    expect(standbys).toBe(3);
+    busy = false;
+    clock.advance(HANDBACK_RETRY_MS);
+    expect(standbys).toBe(4);
+    /* Standing by: nothing is left scheduled. */
+    expect(clock.pending()).toBe(0);
+
+    /* An element that never lets go is not asked forever. */
+    busy = true;
+    lockScreen.sync();
+    clock.advance(HANDBACK_RETRY_MS * (HANDBACK_RETRY_LIMIT + 10));
+    expect(clock.pending()).toBe(0);
+    expect(standbys).toBeLessThanOrEqual(4 + 1 + HANDBACK_RETRY_LIMIT);
   });
 });
 
 describe("lifecycle wiring", () => {
-  test("visibility, page restore and audio-session changes each reach the bed, until disposed", () => {
+  test("visibility, page restore and audio-session changes each reach the bed, until disposed", async () => {
     const listeners = new Map<string, () => void>();
     const target = {
       addEventListener: (type: string, run: () => void) => void listeners.set(`window:${type}`, run),

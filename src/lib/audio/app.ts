@@ -4,14 +4,14 @@ import { primeAudio, sharedAudioContext } from "@/lib/chime";
 import { documentHidden, phoneClassDevice } from "@/lib/client/hiddenTraffic";
 
 import { clearSoundCaptions, pushSoundCaption } from "./captions";
-import { createAmbientLoop, loopGain, type AmbientLoop, type LoopTransport, type Speaker } from "./ambientLoop";
+import { createAmbientLoop, CUE_DUCK, loopGain, SPEECH_DUCK, type AmbientLoop, type LoopTransport, type Speaker } from "./ambientLoop";
 import { createCuePlayer, type CallTonesRequest, type CueContext, type CueOutcome, type CuePlayer, type CueTransport } from "./cuePlayer";
 import type { LaneTimers } from "./eventLane";
 import { typingAssetAll, type CueRequest } from "./cues";
 import { createFocusOwner, watchFocusOwner, type FocusOwner } from "./focusOwner";
 import { createLockScreenBed, watchLockScreenBed, type LockScreenBed } from "./lockScreenBed";
 import { AMBIENT_LOOP_ASSET, ambientLoopConfigured } from "./loopAsset";
-import { createMediaElementLoopTransport, type MediaElementLike, type MediaElementLoopTransport } from "./mediaElementLoop";
+import { createMediaElementLoopTransport, type MediaElementClock, type MediaElementLike, type MediaElementLoopTransport } from "./mediaElementLoop";
 import { audioPrefs, subscribeAudioPrefs } from "./prefs";
 import { encodeWav, type PcmSource } from "./wavEncode";
 import { createWebAudioTransports, type AudioContextLike } from "./webAudioTransport";
@@ -105,51 +105,93 @@ export function lockScreenAudioDevice(): boolean {
   return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
-let lockScreenOverride: { element: MediaElementLoopTransport; hidden: () => boolean } | null = null;
+/** What a test may replace under the lock screen; everything else is the real thing. */
+interface LockScreenSeam {
+  hidden: () => boolean;
+  /** A ready-made transport; without one the real transport is built on the rest of the seam. */
+  element?: MediaElementLoopTransport;
+  createElement?: () => MediaElementLike | null;
+  clock?: MediaElementClock;
+  /** The decoded track, in place of the Web Audio graph's. */
+  decoded?: (src: string) => Partial<PcmSource> | null;
+  now?: () => number;
+}
+
+let lockScreenOverride: LockScreenSeam | null = null;
 let lockScreen: LockScreenBed | null = null;
 let lockScreenLoop: AmbientLoop | null = null;
 let elementTransport: MediaElementLoopTransport | null = null;
-let baked: { src: string; gain: number; url: string; at: number } | null = null;
-let rebakeTimer: ReturnType<typeof setTimeout> | null = null;
+/** The ladder's level copies of the track, as made for one resting level. */
+let baked: { src: string; key: string; urls: readonly string[]; at: number } | null = null;
+/** Copies of a replaced ladder, kept until the elements have moved off them. */
+const staleBaked = new Set<string>();
+let rebakeTimer: (() => void) | null = null;
 /** A slider drag is a stream of level changes; re-encode the track at most this often. */
 const REBAKE_INTERVAL_MS = 750;
+/**
+ * The rungs a phone whose element ignores `volume` ducks and fades between, as
+ * fractions of the resting level: resting, the priority-cue duck, the speech
+ * duck, and one more step so a fade-out ends on a whisper rather than a duck.
+ */
+const LOCKED_VOLUME_RUNGS = [1, CUE_DUCK, SPEECH_DUCK, 0.1] as const;
 
-/** The track at `gain`, as a source a locked-volume element can play. */
-function bakedSource(src: string, gain: number): string | null {
-  const level = Math.round(gain * 10_000) / 10_000;
-  if (baked && baked.src === src && baked.gain === level) return baked.url;
-  if (baked && baked.src === src && Date.now() - baked.at < REBAKE_INTERVAL_MS) {
-    /* Keep the last copy for now and come back for the level the drag settles on. */
+/** The track once per gain, as sources a locked-volume element can play. */
+function bakedSources(src: string, gains: readonly number[]): readonly string[] | null {
+  const now = lockScreenOverride?.now ?? Date.now;
+  const levels = gains.map((gain) => Math.round(gain * 10_000) / 10_000);
+  const key = levels.join(",");
+  if (baked && baked.src === src && baked.key === key) return baked.urls;
+  if (baked && baked.src === src && now() - baked.at < REBAKE_INTERVAL_MS) {
+    /* Keep the last copies for now and come back for the level the drag settles on. */
     if (rebakeTimer === null) {
-      rebakeTimer = setTimeout(() => {
+      const settle = () => {
         rebakeTimer = null;
         lockScreenBed()?.sync();
-      }, REBAKE_INTERVAL_MS);
+      };
+      const seam = lockScreenOverride?.clock;
+      if (seam) {
+        const handle = seam.schedule(settle, REBAKE_INTERVAL_MS);
+        rebakeTimer = () => seam.cancel(handle);
+      } else {
+        const handle = setTimeout(settle, REBAKE_INTERVAL_MS);
+        rebakeTimer = () => clearTimeout(handle);
+      }
     }
-    return baked.url;
+    return baked.urls;
   }
-  const decoded = transports.decoded(src) as unknown as Partial<PcmSource> | null;
+  const decoded = lockScreenOverride?.decoded ? lockScreenOverride.decoded(src) : (transports.decoded(src) as unknown as Partial<PcmSource> | null);
   if (!decoded || typeof decoded.getChannelData !== "function" || typeof URL === "undefined" || typeof Blob === "undefined") return null;
+  const urls: string[] = [];
   try {
-    const url = URL.createObjectURL(new Blob([encodeWav(decoded as PcmSource, level)], { type: "audio/wav" }));
-    if (baked) URL.revokeObjectURL(baked.url);
-    baked = { src, gain: level, url, at: Date.now() };
-    return url;
+    for (const level of levels) urls.push(URL.createObjectURL(new Blob([encodeWav(decoded as PcmSource, level)], { type: "audio/wav" })));
   } catch {
+    for (const url of urls) URL.revokeObjectURL(url);
     return null;
   }
+  /* The elements still play the old copies; they let go when they move. */
+  if (baked) for (const url of baked.urls) staleBaked.add(url);
+  baked = { src, key, urls, at: now() };
+  return urls;
+}
+
+/** An element moved off `source`: a replaced copy can be freed now. */
+function releaseBaked(source: string): void {
+  if (staleBaked.delete(source)) URL.revokeObjectURL(source);
 }
 
 function realElementTransport(): MediaElementLoopTransport {
   elementTransport ??= createMediaElementLoopTransport({
-    createElement: () => (typeof document === "undefined" ? null : (document.createElement("audio") as unknown as MediaElementLike)),
-    clock: {
+    createElement:
+      lockScreenOverride?.createElement ?? (() => (typeof document === "undefined" ? null : (document.createElement("audio") as unknown as MediaElementLike))),
+    clock: lockScreenOverride?.clock ?? {
       now: () => (typeof performance !== "undefined" ? performance.now() : Date.now()),
       schedule: (run, ms) => setTimeout(run, ms) as unknown as number,
       cancel: (handle) => clearTimeout(handle),
     },
     restingGain: () => loopGain(audioPrefs().loopVolume),
-    restingSource: bakedSource,
+    levelRungs: LOCKED_VOLUME_RUNGS,
+    restingSources: bakedSources,
+    released: releaseBaked,
   });
   return elementTransport;
 }
@@ -181,10 +223,15 @@ function lockScreenBed(): LockScreenBed | null {
 }
 
 /** Test seam: give the bed a lock screen on a fake element and a fake visibility. */
-export function configureLockScreenForTests(options: { element: MediaElementLoopTransport; hidden: () => boolean } | null): void {
+export function configureLockScreenForTests(options: LockScreenSeam | null): void {
   lockScreen?.dispose();
   lockScreen = null;
   lockScreenLoop = null;
+  elementTransport = null;
+  baked = null;
+  staleBaked.clear();
+  rebakeTimer?.();
+  rebakeTimer = null;
   lockScreenOverride = options;
 }
 
@@ -270,8 +317,13 @@ export function prepareCallAudio(): void {
     if (audio && audio.state !== "running") void audio.resume().catch(() => undefined);
   } catch { /* a locked graph is the normal case before a gesture */ }
   /* The same tap unlocks the element that carries the bed through a lock. */
+  primeLockScreen();
+}
+
+/** Prime the lock-screen element; a refusal is tried again on the next gesture. */
+function primeLockScreen(): void {
   try {
-    lockScreenBed()?.prime();
+    void lockScreenBed()?.prime().catch(() => undefined);
   } catch { /* the next gesture primes it */ }
 }
 
@@ -401,9 +453,7 @@ export function unlockAudioOnGesture(): () => void {
   if (typeof window === "undefined") return stopPriming;
   const unlock = () => {
     transports.warm(typingAssetAll());
-    try {
-      lockScreenBed()?.prime();
-    } catch { /* the next gesture primes it */ }
+    primeLockScreen();
     /* A device that has already opted in gets its bed the moment it is allowed
        one — the gesture is the last thing standing between the two. Music in the
        Viewer is wanted from the first paint, so the retry budget may well have
@@ -456,8 +506,11 @@ export function resetAppAudioForTests(): void {
   lockScreen = null;
   lockScreenLoop = null;
   lockScreenOverride = null;
-  if (rebakeTimer !== null) clearTimeout(rebakeTimer);
+  rebakeTimer?.();
   rebakeTimer = null;
+  baked = null;
+  staleBaked.clear();
+  elementTransport = null;
   cueTransport = null;
   cueTimers = undefined;
   prefsWatched = false;
