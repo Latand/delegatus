@@ -982,15 +982,22 @@ async function waitForCatalogMembership(
 ): Promise<"checked" | "retained"> {
   /* A read may first join work that started before a member appeared. Recheck
      once after that generation and allow one coalesced trailing scan so this
-     read can return a catalog that covers its observed membership. */
+     read can return a catalog that covers its observed membership. After a
+     known cap an eligible reader serves the retained generation at once; the
+     shared retry runs on without it. */
+  const retains = () => allowStaleOnCap && slot.snapshot !== undefined && fileScanWarning() !== undefined;
   for (let pass = 0; pass < 2; pass += 1) {
-    const refresh = await membershipFileScanRefresh(slot);
+    const refresh = await membershipFileScanRefresh(slot, retains());
     if (!refresh) return "checked";
+    if (retains()) {
+      if (signal?.aborted) throw scanAbortError(signal.reason);
+      continueRefreshInBackground(waitForFileScanRefresh(refresh));
+      return "retained";
+    }
     try {
       await waitForFileScanRefresh(refresh, signal);
     } catch (error) {
-      if (allowStaleOnCap && slot.snapshot && !signal?.aborted
-        && slot.lastScanError?.error === error && fileScanWarning()) return "retained";
+      if (retains() && !signal?.aborted && slot.lastScanError?.error === error) return "retained";
       throw error;
     }
   }
@@ -1169,6 +1176,11 @@ export async function completedFileScan(
   const slot = globalFileScanSlot();
   slot.requestCount = (slot.requestCount ?? 0) + 1;
   if (fileScanPaused()) {
+    // A read-only reader keeps the last completed catalog through the pause.
+    if (!wait && slot.snapshot && revalidate && fileScanWarning()) {
+      if (!allowStaleOnCap) throw new FileScanIncompleteError();
+      return completedScan(slot, undefined, slot.requestedGeneration, "stale");
+    }
     if (!wait && (revalidate || !slot.snapshot)) return deferFileScan(slot);
     if (!slot.snapshot) throw new FileScanIncompleteError();
   }

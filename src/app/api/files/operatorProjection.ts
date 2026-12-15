@@ -26,6 +26,7 @@ import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import { buildFilesResponse } from "./response";
 import { cachedFileScan, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
+import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { readSummaryBootstrap, type SummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { buildFilesResponseInWorker, filesResponseWorkerEnabled, seatAgendaInWorker } from "@/lib/scanner/filesResponseWorker";
 import { createFilesProjectionQueue, FilesProjectionQueueError, type FilesProjectionBuildSample, type FilesProjectionQueue, type FilesProjectionQueueDiagnostics } from "./projectionQueue";
@@ -720,6 +721,7 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
     vary: `accept-encoding, ${FILES_DELTA_ACCEPT_HEADER}`,
     "x-llv-files-projection-cache": "bootstrap",
     "x-llv-files-cache": "stale",
+    ...(fileScanWarning() ? { "x-llv-files-warning": fileScanWarning()! } : {}),
     "x-llv-files-generation": "0",
     "x-llv-files-target-generation": "1",
     [FILES_BUILT_HEADER]: formatFilesBuilt({ epoch: fileScanBootstrapEpoch(), generation: 0, sequence: 0 }),

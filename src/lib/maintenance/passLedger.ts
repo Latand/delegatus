@@ -57,11 +57,17 @@ const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<s
 const cache = () => shared.__delegatusPassLedger ??= new Map();
 const ledgerFile = (kind: MaintenancePassKind) => statePath("maintenance", `${kind}.json`);
 
-// A capped scan has already spent its budget. Leave the next scheduled
-// generation eligible, including when reading a wait saved by an older Viewer.
+/** One short pause after a capped file scan, the same for every caller. It
+ * never grows: the last completed catalog keeps serving while it runs, and the
+ * first generation after it is the one retry. A success clears it. */
+export const SCAN_CAP_RETRY_MS = 30_000;
+
 function scanCap(kind: MaintenancePassKind, outcome: PassOutcome | undefined): boolean {
   return kind === "file-scan" && (outcome === "memory-cap" || outcome === "time-cap");
 }
+
+// A wait saved by an older Viewer grew up to ten minutes; shorten it to this pause.
+const capRetryAt = (last: Pick<PassResult, "at">): number => Date.parse(last.at) + SCAN_CAP_RETRY_MS;
 
 function decode(kind: MaintenancePassKind, raw: string): PassState {
   try {
@@ -70,7 +76,9 @@ function decode(kind: MaintenancePassKind, raw: string): PassState {
     const valid = !!last && typeof last.at === "string" && Number.isFinite(Date.parse(last.at))
       && (PASS_OUTCOMES as readonly string[]).includes(last.outcome as string)
       && Number.isFinite(last.removed) && Number.isFinite(last.errors);
-    if (valid && scanCap(kind, last.outcome)) return { ...empty(), last: last as PassResult };
+    if (valid && scanCap(kind, last.outcome)) {
+      return { ...empty(), last: last as PassResult, notBefore: capRetryAt(last as PassResult) };
+    }
     return {
       last: valid ? last as PassResult : null,
       failures: Number.isSafeInteger(value.failures) && value.failures! >= 0 ? value.failures! : 0,
@@ -133,14 +141,16 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
 } = {}): void {
   try {
     const previous = passState(kind);
-    const failed = options.backoff !== false && !scanCap(kind, result.outcome) && passBacksOff(result);
+    const capped = scanCap(kind, result.outcome);
+    const failed = options.backoff !== false && !capped && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
     const steps = kind === "file-scan" ? SCAN_STEPS_MS : BACKOFF_STEPS_MS;
     const disk = failed && kind !== "file-scan" ? options.disk ?? shared.__delegatusDiskObservation : undefined;
     const state: PassState = {
       last: result, failures,
-      notBefore: failed ? Date.parse(result.at) + steps[Math.min(failures, steps.length) - 1]! : null,
+      notBefore: failed ? Date.parse(result.at) + steps[Math.min(failures, steps.length) - 1]!
+        : capped && options.backoff !== false ? capRetryAt(result) : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(disk ? { disk } : {}),
     };
