@@ -11,7 +11,7 @@ import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openS
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
-import { cacheDirectory, checkEnvironment, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { cacheDirectory, checkEnvironment, createFileHasher, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
@@ -256,11 +256,16 @@ function ps(columns: string[], cleanup: Cleanup, environment = false): string[] 
 function holders(token: string, cleanup: Cleanup): number[] | null {
   const holds = (environment: string, separator: string) => {
     const binding = `${separator}${STEP_TOKEN}=`;
-    const at = environment.indexOf(binding);
-    if (at < 0) return false;
-    const start = at + binding.length;
-    const end = environment.indexOf(separator, start);
-    return environment.slice(start, end < 0 ? undefined : end).split(",").includes(token);
+    // ps appends the environment after argv, which can contain earlier fields
+    // of the same name. Only a complete comma-separated token can own a PID.
+    for (let at = environment.indexOf(binding); at >= 0;) {
+      const start = at + binding.length;
+      const end = environment.indexOf(separator, start);
+      if (environment.slice(start, end < 0 ? undefined : end).split(",").includes(token)) return true;
+      if (end < 0) break;
+      at = environment.indexOf(binding, end);
+    }
+    return false;
   };
   const entries = procEntries();
   if (!entries) {
@@ -462,13 +467,16 @@ const isOutcome = (value: Prepared | Outcome): value is Outcome => "stopped" in 
 interface PassRecord { at: string }
 export interface StepPasses { reused(step: Step, until?: number): boolean; passed(step: Step): void }
 /** The bytes and configuration every local check actually consumes. */
-export function gateInputSnapshot(root: string, base: string, steps: readonly Step[], env: NodeJS.ProcessEnv = process.env) {
+export function gateInputSnapshot(root: string, base: string, steps: readonly Step[], env: NodeJS.ProcessEnv = process.env,
+  options: { reuseFileDigests?: boolean } = {}) {
   const checkEnv = checkEnvironment(env);
   // The caller's paths never reach a local step. Its executor allocates them.
   for (const key of ISOLATED_DIRECTORY_KEYS) delete checkEnv[key];
   delete checkEnv.LLV_GATE_RUNNER;
   const toolRoot = path.resolve(import.meta.dir, "..");
   const toolFiles = gateToolFiles(toolRoot);
+  const hashFile = options.reuseFileDigests ? createFileHasher(true) : undefined;
+  const digestFile = hashFile ?? fileFingerprint;
   const ciPlan = steps.some(step => step.name === "publication whitespace");
   const moduleRoots = [path.join(root, "node_modules"), ...(env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean)];
   let unavailableReason = "dirty worktree";
@@ -493,17 +501,17 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
       // The privacy scanner imports entities. Bind its local and fallback
       // installations to the receipt, even when the checkout has no compiler.
       const dependencies = ciPlan ? fingerprint(moduleRoots.map(directory => dependencyTreeFingerprint(directory, "entities")))
-        : installedFingerprint(root);
+        : installedFingerprint(root, hashFile);
       // Hash what the checks receive, never store its values. Execution roots,
       // deadlines and CPU tickets belong to a run, rather than its result.
-      const environment = fingerprint([environmentFingerprint(checkEnv), shellStartupFingerprint(root, env.BASH_ENV)]);
-      const toolchain = [...tools.map(file => file ? fileFingerprint(file) : "missing"), ...toolFiles.map(file => fileFingerprint(path.join(toolRoot, file)))];
+      const environment = fingerprint([environmentFingerprint(checkEnv, digestFile), shellStartupFingerprint(root, env.BASH_ENV, digestFile)]);
+      const toolchain = [...tools.map(file => file ? digestFile(file) : "missing"), ...toolFiles.map(file => digestFile(path.join(toolRoot, file)))];
       const components = {
         head: fingerprint(head), tree: fingerprint(tree), base: fingerprint(base),
         branch: fingerprint(spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout),
         runtime: fingerprint([Bun.version, process.platform, process.arch]),
         toolchain: fingerprint(toolchain), dependencies,
-        "working inputs": workingInputsFingerprint(root), environment,
+        "working inputs": workingInputsFingerprint(root, hashFile), environment,
         "git config": fingerprint(git(root, ["config", "--list", "--show-origin"])),
       };
       return { head, tree, components, key: fingerprint([5, components]) };

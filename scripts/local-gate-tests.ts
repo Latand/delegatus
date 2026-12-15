@@ -1104,7 +1104,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
     const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
     const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
-      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
+      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }],
+      checkpointEnvironment.env, { reuseFileDigests: true }) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
     // A green file already ran to completion under its individual limit.

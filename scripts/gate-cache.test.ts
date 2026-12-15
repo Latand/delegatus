@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkEnvironment, checkInputEnvironment, environmentFingerprint, GateCache, gateToolFiles, fileFingerprint, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { checkEnvironment, checkInputEnvironment, createFileHasher, environmentFingerprint, GateCache, gateToolFiles, fileFingerprint, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { agentEnvironments } from "./local-gate.fixture";
 import { pipelinePublicationHookEnv } from "../src/lib/pipelines/git";
 import { foldDelegatusEnvironment } from "../bin/envAlias.mjs";
@@ -35,6 +36,19 @@ test("portable input capture retains values and explicit absences without placem
 test("isolated checks remove the stage Git command shim from PATH", () => {
   const guard = path.join(fixture(), "delegatus", "agent-git-hooks", "guard-fixture", "digest");
   expect(checkEnvironment({ PATH: [guard, "/usr/bin"].join(path.delimiter) }).PATH).toBe("/usr/bin");
+});
+
+test("the declared forge path changes the key even when shim removal leaves the same PATH", () => {
+  const first = path.join(fixture(), "forge-first"), second = path.join(fixture(), "forge-second");
+  const env = (forge: string, declared: boolean) => checkEnvironment({
+    PATH: [forge, "/usr/bin"].join(path.delimiter), LLV_AGENT_FORGE_DIR: forge,
+    ...(declared ? { LLV_GATE_CHECK_ENV: "LLV_AGENT_FORGE_DIR" } : {}),
+  });
+  expect(env(first, true)).toMatchObject({ PATH: "/usr/bin", LLV_AGENT_FORGE_DIR: first });
+  expect(env(second, true)).toMatchObject({ PATH: "/usr/bin", LLV_AGENT_FORGE_DIR: second });
+  expect(environmentFingerprint(env(first, true))).not.toBe(environmentFingerprint(env(second, true)));
+  expect(env(first, false).LLV_AGENT_FORGE_DIR).toBeUndefined();
+  expect(environmentFingerprint(env(first, false))).toBe(environmentFingerprint(env(second, false)));
 });
 
 test("package cache locations reach checks without changing their reusable inputs", () => {
@@ -198,6 +212,52 @@ test("an installed tool edit invalidates the fingerprint without a version or lo
   const before = installedFingerprint(root);
   writeFileSync(script, "export const result = false;");
   expect(installedFingerprint(root)).not.toBe(before);
+});
+
+test("a repeated dependency fingerprint reuses bytes only with a settled high-resolution change time", () => {
+  const root = fixture();
+  const directory = path.join(root, "node_modules");
+  mkdirSync(directory);
+  const file = path.join(directory, "input.js");
+  writeFileSync(file, "export default 1;");
+  const stat = statSync(file, { bigint: true });
+  const fine = stat.ino !== BigInt(0) && typeof stat.ctimeNs === "bigint" && stat.ctimeNs % BigInt(1_000_000) !== BigInt(0);
+  const later = Date.now() + 2_000;
+  const clock = spyOn(Date, "now").mockReturnValue(later);
+  const open = spyOn(fs, "openSync");
+  try {
+    const hashFile = createFileHasher(true);
+    const initial = installedFingerprint(root, hashFile);
+    expect(open).toHaveBeenCalledWith(file, "r");
+    open.mockClear();
+    expect(installedFingerprint(root, hashFile)).toBe(initial);
+    if (fine) expect(open).not.toHaveBeenCalledWith(file, "r");
+    else expect(open).toHaveBeenCalledWith(file, "r");
+  } finally {
+    open.mockRestore();
+    clock.mockRestore();
+  }
+});
+
+test.each(["checkout", "dependencies"])("repeated %s fingerprints detect a same-size rewrite with restored mtime", kind => {
+  const root = fixture();
+  const directory = kind === "checkout" ? root : path.join(root, "node_modules");
+  mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "input.js");
+  const timestamp = new Date("2026-01-01T00:00:00Z");
+  writeFileSync(file, "export default 1;");
+  utimesSync(file, timestamp, timestamp);
+  const readTree = kind === "checkout" ? workingInputsFingerprint : installedFingerprint;
+  const hashFile = createFileHasher(true);
+  const initial = readTree(root, hashFile);
+  expect(readTree(root, hashFile)).toBe(initial);
+  expect(initial).toBe(readTree(root));
+
+  writeFileSync(file, "export default 2;");
+  utimesSync(file, timestamp, timestamp);
+  const edited = readTree(root, hashFile);
+  expect(edited).not.toBe(initial);
+  expect(edited).toBe(readTree(root));
 });
 
 test("JSON and interpreter lines stay bound without being parsed as module code", () => {

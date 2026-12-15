@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { systemBootEpoch } from "../src/lib/processIdentity";
 import { withoutGateAdmissionLauncher } from "../src/lib/runtime/gateAdmissionLauncher";
@@ -8,32 +8,73 @@ import { gateToolingFiles } from "./gate-tooling";
 
 export const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const contentsFingerprint = (contents: Buffer) => createHash("sha256").update(contents).digest("hex");
+type FileHasher = (file: string, stat?: BigIntStats) => string;
+
 export function fileFingerprint(file: string): string {
   return existsSync(file) && statSync(file).isFile() ? contentsFingerprint(readFileSync(file)) : "missing";
 }
 
 /** The Bash wrappers read this file before launching the gate or comparator.
  * Bind the file behind startup effects such as umask and resource limits. */
-export function shellStartupFingerprint(root: string, startup: string | undefined): string | null {
+export function shellStartupFingerprint(root: string, startup: string | undefined, digestFile = fileFingerprint): string | null {
   if (!startup) return null;
   const file = realpathSync(path.resolve(root, startup));
   const stat = statSync(file);
-  const bytes = fileFingerprint(file);
+  const bytes = digestFile(file);
   if (!stat.isFile() || bytes === "missing") throw new Error("BASH_ENV is not a readable file");
   return fingerprint([startup, file, stat.dev, stat.ino, bytes]);
 }
+
+const nsPerMs = BigInt(1_000_000);
+
+function fileVersion(stat: BigIntStats): string | undefined {
+  if (!stat.isFile() || !stat.ino || typeof stat.ctimeNs !== "bigint" || typeof stat.mtimeNs !== "bigint") return;
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/** One snapshot reader keeps verified file digests in memory. Every snapshot
+ * still lists paths and reads metadata, including symlinks and owner execute
+ * bits. Coarse or recent change times require a byte read so writes sharing a
+ * filesystem clock tick cannot reuse the same metadata. */
+export function createFileHasher(reuse = false): FileHasher {
+  const cache = reuse ? new Map<string, { version: string; digest: string }>() : undefined;
+  let buffer: Buffer | undefined;
+  return (file, observed) => {
+    const stat = observed ?? statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile()) return "missing";
+    const version = cache && typeof stat.ctimeNs === "bigint" && stat.ctimeNs % nsPerMs !== BigInt(0)
+      && stat.ctimeNs < BigInt(Date.now() - 1_000) * nsPerMs ? fileVersion(stat) : undefined;
+    const previous = version && cache?.get(file);
+    if (previous && previous.version === version) return previous.digest;
+    const hash = createHash("sha256");
+    buffer ??= Buffer.alloc(1024 * 1024);
+    const fd = openSync(file, "r");
+    try {
+      let count: number;
+      while ((count = readSync(fd, buffer, 0, buffer.length, null))) hash.update(buffer.subarray(0, count));
+      if (version && fileVersion(fstatSync(fd, { bigint: true })) !== version) throw new Error("fingerprint input changed during read");
+    } finally { closeSync(fd); }
+    const digest = hash.digest("hex");
+    if (cache && version) {
+      if (cache.size >= 200_000) cache.clear();
+      cache.set(file, { version, digest });
+    }
+    return digest;
+  };
+}
+
 /** Include installed bytes: a lockfile alone cannot detect an edited compiler
  * or plugin. Bounded traversal follows package links, including an external
  * dependency directory, while breaking cycles. Hash large files in chunks.
  */
-function treeFingerprint(directory: string, label: string, exclude: (relative: string) => boolean = () => false, present = existsSync(directory)): string {
+function treeFingerprint(directory: string, label: string, exclude: (relative: string) => boolean = () => false,
+  present = existsSync(directory), hashFile = createFileHasher()): string {
   const hash = createHash("sha256"), seen = new Set<string>();
   let entries = 0, bytes = 0;
-  const buffer = Buffer.alloc(1024 * 1024);
   const visit = (file: string, relative: string) => {
     if (exclude(relative)) return;
     if (++entries > 100_000) throw new Error("dependency fingerprint entry limit");
-    const stat = lstatSync(file);
+    const stat = lstatSync(file, { bigint: true });
     if (stat.isSymbolicLink()) {
       hash.update(`link:${relative}:${readlinkSync(file)}\0`);
       const target = realpathSync(file);
@@ -42,14 +83,11 @@ function treeFingerprint(directory: string, label: string, exclude: (relative: s
       hash.update(`dir:${relative}\0`);
       for (const child of readdirSync(file).sort()) visit(path.join(file, child), `${relative}/${child}`);
     } else if (stat.isFile()) {
-      bytes += stat.size;
+      bytes += Number(stat.size);
       if (bytes > 2 * 1024 * 1024 * 1024) throw new Error("dependency fingerprint byte limit");
       // Installs sharing Bun's hard-linked cache flip group and other bits on
       // the same inode; only whether the owner may execute it reaches a check.
-      hash.update(`file:${relative}:${stat.mode & 0o100 ? "x" : "-"}:${stat.size}\0`);
-      const fd = openSync(file, "r");
-      try { let count: number; while ((count = readSync(fd, buffer, 0, buffer.length, null))) hash.update(buffer.subarray(0, count)); }
-      finally { closeSync(fd); }
+      hash.update(`file:${relative}:${Number(stat.mode) & 0o100 ? "x" : "-"}:${stat.size}\0${hashFile(file, stat)}`);
     } else throw new Error("unsupported dependency input");
   };
   if (present) visit(directory, label);
@@ -69,16 +107,16 @@ export function dependencyTreeFingerprint(root: string, relative: string): strin
   return treeFingerprint(directory, relative, undefined, true);
 }
 
-export function installedFingerprint(root: string): string {
-  return treeFingerprint(path.join(root, "node_modules"), "node_modules");
+export function installedFingerprint(root: string, hashFile?: FileHasher): string {
+  return treeFingerprint(path.join(root, "node_modules"), "node_modules", undefined, undefined, hashFile);
 }
 
 /** Git omits ignored compiler declarations, fixtures and configuration. Include
  * those bytes too. The compiler owns its incremental output; Git metadata and
  * installed dependencies have separate bindings in the receipt key.
  */
-export function workingInputsFingerprint(root: string): string {
-  return treeFingerprint(root, "checkout", relative => ["checkout/.git", "checkout/node_modules", "checkout/tsconfig.tsbuildinfo"].includes(relative));
+export function workingInputsFingerprint(root: string, hashFile?: FileHasher): string {
+  return treeFingerprint(root, "checkout", relative => ["checkout/.git", "checkout/node_modules", "checkout/tsconfig.tsbuildinfo"].includes(relative), undefined, hashFile);
 }
 
 export function cacheDirectory(root: string, family: string): string {
@@ -182,22 +220,22 @@ export function hostEpoch(env: Partial<NodeJS.ProcessEnv>): string {
  * signal boundary and the bytes of explicit Git configuration files. An
  * explicit declaration also binds inputs that normally serve as transport.
  */
-export function environmentFingerprint(source: Partial<NodeJS.ProcessEnv>): string {
+export function environmentFingerprint(source: Partial<NodeJS.ProcessEnv>, digestFile = fileFingerprint): string {
   // A routed LLV_GATE_BUN names a per-release launcher. Key what it runs.
   const env = withoutGateAdmissionLauncher(source);
   const declared = declaredInputs(env);
   const inputs = Object.entries(env).filter(([name, value]) => {
     if (value === undefined || ROOTS.has(name) || name === "LLV_SIGNAL_SANDBOX" || name.startsWith("LLV_GATE_PUBLICATION_")
+      || (name === "LLV_AGENT_FORGE_DIR" && !declared.has(name))
       || /^(?:GIT_CONFIG(?:_COUNT|_PARAMETERS)?|GIT_CONFIG_(?:KEY|VALUE)_\d+)$/.test(name)) return false;
     return declared.has(name) || (!BOOKKEEPING.has(name) && !IDENTITY.test(name) && !/^LLV_PRIVACY_[A-Z0-9_]+$/.test(name)
       && (KEYED.test(name) || !TRANSPORT.test(name)));
   })
     .map(([name, value]) => [name, name === "PATH" ? checkEnvironment({ PATH: value, LLV_AGENT_FORGE_DIR: env.LLV_AGENT_FORGE_DIR }).PATH : value])
-    .filter(([name]) => name !== "LLV_AGENT_FORGE_DIR")
     .sort(([a], [b]) => a!.localeCompare(b!));
   const identity = Object.keys(env).filter(name => IDENTITY.test(name) && env[name] !== undefined).sort();
   const configuration = [env.GIT_CONFIG_GLOBAL, env.GIT_CONFIG_SYSTEM].map(file => {
-    try { return file ? fileFingerprint(file) : "default"; }
+    try { return file ? digestFile(file) : "default"; }
     catch { return randomUUID(); } // Unreadable explicit configuration cannot certify reuse.
   });
   return fingerprint([inputs, identity, configuration, hostEpoch(env)]);
