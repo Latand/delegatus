@@ -54,7 +54,7 @@ const STATUS: Record<TelegramBotErrorCode, number> = {
 };
 
 /** The global service may belong to another compiled route's module graph. */
-function isTelegramBotError(error: unknown): error is TelegramBotError {
+export function isTelegramBotError(error: unknown): error is TelegramBotError {
   if (!error || typeof error !== "object") return false;
   const refusal = error as Partial<TelegramBotError>;
   return refusal.name === "TelegramBotError"

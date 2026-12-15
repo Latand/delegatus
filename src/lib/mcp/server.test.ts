@@ -3520,6 +3520,31 @@ test("hook transport proof is excluded from logical receipt arguments and downst
   expect(harness.bindingCalls).toHaveLength(1);
 });
 
+test("cached prototype review replies scrub legacy Telegram prose without redispatch", async () => {
+  const legacy = { ok: true, rounds: [{ id: "pr_legacy", telegramPost: {
+    state: "failed", reason: "forbidden", reasonDetail: "Private provider response: synthetic-provider-detail",
+    sentBy: "bot-a", credit: { identity: "credit-a" },
+  } }] };
+  for (const [tool, args, reply] of [
+    ["read_prototype_review", { taskId: "task-a", clientRequestId: "legacy-prototype-read" }, legacy],
+    ["resend_prototype_review_telegram", { reviewId: "pr_legacy", clientRequestId: "legacy-prototype-resend" }, { ok: true, reviewId: "pr_legacy", telegramPost: legacy.rounds[0]!.telegramPost }],
+  ] as const) {
+    const store = new MemoryMcpReceiptStore();
+    let dispatches = 0;
+    const service = createMcpToolService({ [tool]: async () => { dispatches++; return reply; } } as unknown as McpToolBindings, store);
+    const first = await service.callTool(tool, args);
+    const replay = await service.callTool(tool, args);
+    for (const result of [first, replay]) {
+      expect(JSON.stringify(result)).not.toContain("synthetic-provider-detail");
+      expect(JSON.stringify(result)).toContain('"sentBy":"bot-a"');
+      expect(JSON.stringify(result)).toContain('"credit":{"identity":"credit-a"}');
+      expect(JSON.stringify(result)).toContain("TelegramBotError[forbidden]: Telegram refused permission to post");
+    }
+    expect(dispatches).toBe(1);
+    expect(replay).toMatchObject({ replayed: true });
+  }
+});
+
 
 test("a retired flow tool named by a stale caller is answered with its replacement and reaches no binding or receipt", async () => {
   const receipts = new MemoryMcpReceiptStore();

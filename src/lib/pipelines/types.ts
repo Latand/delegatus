@@ -200,9 +200,9 @@ export type PipelineEdgeActivation = {
   /** On a fail activation: the source's budget was spent, so this is the
       one handoff past it (#1868). It spends no reviewed round, and the
       target's pass follows the source's pass edge. A terminal source
-      re-checks the final fix once before completion. */
+      completes on the final fix. */
   budgetSpent?: true;
-  /** The single terminal check after a spent budget's final fix. */
+  /** A terminal re-check retained from an older controller or review grant. */
   budgetRecheck?: true;
 };
 
@@ -798,6 +798,9 @@ export type PipelineStageAttempt = {
   /** Fresh producer repair identity and durable lane-wide round. The original
       passed attempt remains history; controller restarts retain this budget. */
   publicationRepairFrom?: { stageId: string; attempt: number; round: number };
+  /** One privacy-only metadata rewrite may replace the unpublished tip while
+      retaining its verified published ancestor and a fresh commit receipt. */
+  publicationMetadataRewrite?: { stageId: string; attempt: number; round: number; publishedSha: string };
   /** Spawn calls this attempt has made across its activations, immediate
       handshake retries included (#1678). Each consumed one client attempt id,
       so the next retry index starts here. Persisted before the call is made:
@@ -845,6 +848,8 @@ export type PipelineStageAttempt = {
       the engine made it on its own. */
   launchedBy?: PipelineHandLaunch;
   output: string | null;
+  /** Exact commit verified when an operator or agent skipped this attempt with acceptedSha. */
+  acceptedSkipSha?: string;
   verdict: StageVerdict | null;
   /** A committed fixer self-fail accepted for independent review. Keeps the
       original verdict while publication recovery retries the accepted head. */
@@ -1266,6 +1271,8 @@ export type PipelineRemoteAction = {
   settledAt?: string;
   error?: string;
   actor: import("@/lib/pauseResumeActor").PauseResumeActor | null;
+  /** Full commit requested by an exact skip, retained before Git runs. */
+  acceptedSha?: string;
   /** Older intents can misattribute agent skips to the operator; actor alone is no waiver. */
   operatorCriticSkip?: true;
   retryReceipt?: { launchId: string; state: import("./engine").PipelineSpawnReceipt["state"]; claimId?: string };
@@ -1654,7 +1661,7 @@ export type PatchPipelineRequest = {
   link?: string | number | Array<string | number>;
   /** for attach-link: overrides whether the number is a PR or an issue. */
   kind?: import("@/lib/forge/workLinks").WorkLinkKind;
-  /** attach-link only: true marks partial delivery, false clears it. */
+  /** attach-link only: true marks partial delivery, false marks full delivery. */
   part?: boolean;
   /** Creator transcript used by set-src. */
   srcPath?: string;

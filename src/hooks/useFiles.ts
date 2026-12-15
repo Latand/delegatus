@@ -682,7 +682,13 @@ export function createFilesClientCache(
       const entry = pipelineOverlays.get(pipeline.id);
       if (!entry) return [pipeline];
       seen.add(pipeline.id);
-      return entry.pipeline ? [entry.pipeline] : [];
+      if (!entry.pipeline) return [];
+      /* Only the board's projection says who answers a lane. A PATCH echo of a
+         lane that still stands on the same wait keeps that answer, so it does
+         not ask the operator until the next scan; the stamp names its exact
+         wait, and `laneRouteNow` ignores it once the lane moved on. */
+      if (pipeline.attentionRoute && !entry.pipeline.attentionRoute) entry.pipeline = { ...entry.pipeline, attentionRoute: pipeline.attentionRoute };
+      return [entry.pipeline];
     });
     for (const [id, entry] of pipelineOverlays) {
       if (!seen.has(id) && entry.pipeline) composed.push(entry.pipeline);

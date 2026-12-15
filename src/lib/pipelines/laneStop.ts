@@ -1,4 +1,4 @@
-import { pipelineReviewSummary, terminalReviewContinuationAvailable } from "./failEdgeBudget";
+import { pipelineReviewSummary, terminalReviewPark } from "./failEdgeBudget";
 import { latestAttempt } from "./stageChip";
 import type { Pipeline } from "./types";
 
@@ -50,7 +50,7 @@ export function laneStopKind(pipeline: Pipeline): LaneStop | null {
   if (pipeline.state !== "needs_decision") return null;
   const stageId = pipeline.cursor?.stageId ?? null;
   const attempt = stageId ? latestAttempt(pipeline, stageId) : null;
-  if (terminalReviewContinuationAvailable(pipeline) || [pipeline.stateDetail, attempt?.error].some((text) => text && REVIEW_SPENT.test(text))) return { kind: "review", stageId };
+  if (terminalReviewPark(pipeline) || [pipeline.stateDetail, attempt?.error].some((text) => text && REVIEW_SPENT.test(text))) return { kind: "review", stageId };
   if (attempt?.verdict?.status === "needs_decision" || attempt?.report?.verdict.status === "needs_decision") return { kind: "question", stageId };
   const kind = phraseKind(attempt?.error) ?? phraseKind(pipeline.stateDetail);
   if (kind) return { kind, stageId };

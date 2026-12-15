@@ -1080,6 +1080,11 @@ test("a long-running Viewer's deadline reaches a young helper as the same window
 test("a worktree pass tallies across its slices and attempt ticks count every removal path", () => {
   const slice = (removed: number, errors: number, complete: boolean, visited = 1) => ({ removed: Array(removed).fill({}), trimmed: [],
     errors: Array(errors).fill("e"), progress: { complete, visited } }) as unknown as Parameters<typeof worktreePassTally>[0];
+  expect(worktreePassTally({ ...slice(5, 0, true), mode: "dry-run" })).toEqual({ removed: 0, errors: 0 });
+  const resumed = slice(1, 0, true);
+  resumed.progress!.pass = { startedAt: new Date().toISOString(), slices: 3, visited: 12, discoveryMs: 0,
+    freedBytes: 1024, removedCount: 3, errorCount: 1 };
+  expect(worktreePassTally(resumed)).toEqual({ removed: 3, errors: 1 });
   expect(worktreePassTally(slice(0, 2, false))).toBeNull();
   expect(worktreePassTally(slice(1, 1, true))).toEqual({ removed: 1, errors: 3 });
   // A slice that visited nothing ends the continuation, so its tally is final.

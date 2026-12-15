@@ -119,8 +119,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/agent/snapshot` | POST | owner |
 | `/api/artifact` | GET | project |
 | `/api/artifact/frame/[...rest]` | GET | capability |
-| `/api/asks-you` | GET, PUT | owner |
-| `/api/asks-you/key` | GET, PUT | owner |
 | `/api/attach-command` | GET | project |
 | `/api/attention` | GET, POST | owner |
 | `/api/attention/[id]` | POST | owner |
@@ -244,6 +242,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/search/transcripts` | GET | owner |
 | `/api/self-update` | GET | owner |
 | `/api/self-update/action` | POST | owner |
+| `/api/self-update/agent` | POST | owner |
 | `/api/self-update/auto` | POST | owner |
 | `/api/self-update/check` | POST | owner |
 | `/api/self-update/events` | GET | owner |

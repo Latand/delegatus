@@ -465,7 +465,7 @@ test("issue numbers already on the board: #n in an open task or lane title, or a
 
 test("Waiting for you lists stale evidence first and keeps the full target ids", () => {
   const row = (id: string, stale: boolean) => ({ id, kind: "prototype" as const, title: id, line: "Choose", since: minutesAgo(60), taskId: "task-a", subject: { reviewId: id }, target: { kind: "prototype" as const, taskId: "task-a", reviewId: id }, stale, evidence: stale ? ["lane-moved-past: The publishing lane moved past this round"] : [] });
-  const report = composeBoardReport(facts({ needsYou: { project: "project-a", at: minutesAgo(0), count: 2, staleCount: 1, rows: [row("current-round", false), row("old-round", true)], cleared: [], omittedCount: 0 } }));
+  const report = composeBoardReport(facts({ needsYou: { project: "project-a", at: minutesAgo(0), count: 2, rowCount: 2, staleCount: 1, rows: [row("current-round", false), row("old-round", true)], cleared: [], omittedCount: 0 } }));
   expect(report.text).toContain("9. Waiting for you");
   expect(report.text.indexOf("old-round")).toBeLessThan(report.text.indexOf("current-round"));
   expect(report.text).toContain("lane-moved-past");
@@ -489,7 +489,7 @@ test("Waiting for you preserves decisive evidence with a long title and UUID tar
     stale: true, evidence,
   };
   const report = composeBoardReport(facts({ needsYou: {
-    project: "project-a", at: minutesAgo(0), count: 1, staleCount: 1,
+    project: "project-a", at: minutesAgo(0), count: 1, rowCount: 1, staleCount: 1,
     rows: [item], cleared: [], omittedCount: 0,
   } }));
   const waiting = report.text.slice(report.text.indexOf("9. Waiting for you"));
@@ -515,7 +515,7 @@ test("Waiting for you budgets both structured evidence hints before title contex
     ],
   };
   const report = composeBoardReport(facts({ needsYou: {
-    project: "project-a", at: minutesAgo(0), count: 12, staleCount: 12,
+    project: "project-a", at: minutesAgo(0), count: 12, rowCount: 12, staleCount: 12,
     rows: Array.from({ length: 12 }, () => item), cleared: [], omittedCount: 0,
   } }));
   const waiting = report.text.slice(report.text.indexOf("9. Waiting for you"));

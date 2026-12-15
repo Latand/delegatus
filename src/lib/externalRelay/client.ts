@@ -188,20 +188,17 @@ export async function relayCall<T = unknown>(
           if (status >= 400) {
             reportRefusal(parsed);
             const error = parsed as {
-              error?: { code?: string; retry_after_s?: number } | { code?: string; retry_after?: number }[];
+              error?: { code?: unknown; retry_after_s?: number } | { code?: unknown; retry_after?: number }[];
             } | null;
             const wireError = Array.isArray(error?.error) ? error.error[0] : error?.error;
+            const code = wireError?.code;
             const retry =
               (Array.isArray(error?.error) ? error.error[0]?.retry_after : error?.error?.retry_after_s) ??
               Number(response.headers["retry-after"]);
+            const fallbackCode = status === 401 ? "unauthorized" : status === 426 ? "unsupported_version" : "unreachable";
             reject(
               new ExternalRelayError(
-                wireError?.code ??
-                  (status === 401
-                    ? "unauthorized"
-                    : status === 426
-                      ? "unsupported_version"
-                      : "unreachable"),
+                typeof code === "string" ? code : fallbackCode,
                 status,
                 Number.isFinite(retry) ? retry : null,
                 parsed,

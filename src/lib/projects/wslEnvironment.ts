@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { linuxPathFromWindows, type WslPaths, type WslPickerInfo } from "@/lib/projects/windowsPaths";
+import { detectWsl } from "../../../bin/wsl-environment.mjs";
+export { isWslFrom } from "../../../bin/wsl-environment.mjs";
 
 /**
  * The WSL 2 environment a Viewer runs in, server side: whether it is WSL at
@@ -10,8 +12,6 @@ import { linuxPathFromWindows, type WslPaths, type WslPickerInfo } from "@/lib/p
  * readable, and the `wslpath -u` conversion. Off WSL every function here
  * answers "nothing", so native Linux, macOS and Windows behave as before.
  */
-
-type Env = Readonly<Record<string, string | undefined>>;
 
 export interface WslContext extends WslPaths {
   /** The mount table the drive listing reads (`/proc/self/mounts`). */
@@ -24,13 +24,6 @@ const WSLPATH_TIMEOUT_MS = 1500;
 function readText(filename: string): string {
   try { return fs.readFileSync(filename, "utf8"); }
   catch { return ""; }
-}
-
-/** Whether these signals name WSL: a `WSL_DISTRO_NAME` session or a Microsoft
-    kernel in `/proc/version`, and only on Linux. Pure. */
-export function isWslFrom(env: Env, procVersion: string, platform: NodeJS.Platform): boolean {
-  if (platform !== "linux") return false;
-  return Boolean(env.WSL_DISTRO_NAME?.trim()) || /microsoft/i.test(procVersion);
 }
 
 /** The `[automount] root` value of a `wsl.conf` text, with a trailing slash. Pure. */
@@ -56,7 +49,7 @@ let cached: { context: WslContext | null } | null = null;
 /** The running Viewer's WSL context, read once per process; null off WSL. */
 export function wslContext(): WslContext | null {
   if (cached) return cached.context;
-  const wsl = isWslFrom(process.env, readText("/proc/version"), process.platform);
+  const wsl = detectWsl(process);
   cached = {
     context: wsl
       ? {

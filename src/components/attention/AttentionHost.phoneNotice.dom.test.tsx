@@ -17,8 +17,10 @@ import { emptyStore, type ConnectionState } from "@/components/runtime/runtimeMo
  * rows-only poll the phone's attention host makes, the real bar and the real
  * ⚠ sheet. The operator is reading a conversation when the request arrives.
  * Nothing about that screen may change: the same screen on top of the stack,
- * the same scroll offset, no banner pushing it down. What changes is a dot on
- * the ⚠ badge, and a row in its sheet that goes where the request points.
+ * the same scroll offset, no banner pushing it down. «Needs you» holds forms
+ * alone (operator, 2026-12-04), so its ⚠ stays dark: what changes is the
+ * bar's notices button with a dot, and a row in its own sheet that goes where
+ * the request points.
  */
 
 const runtime = {
@@ -43,7 +45,7 @@ mock.module("@/hooks/useRuntime", () => ({
 const { MobileBarTitle, MobileShell } = await import("@/components/mobile/MobileShell");
 const { createMobileNav, MobileNavContext, topScreen, useMobileNav } = await import("@/components/mobile/mobileNav");
 const { fakeHistory } = await import("@/components/mobile/mobileNavTestHistory");
-const { LegatusNeedsSheet } = await import("@/components/legatus/LegatusNeedsSheet");
+const { MobileNoticesSheet } = await import("@/components/legatus/LegatusNeedsSheet");
 const { AttentionHost } = await import("./AttentionHost");
 const { clearNotice, markNoticesSeen, resetPhoneNoticesForTests, usePhoneNotices } = await import("./phoneNotices");
 type MobileNav = ReturnType<typeof createMobileNav>;
@@ -111,21 +113,19 @@ const transport = (async (url: string) => {
 }) as unknown as typeof fetch;
 
 /** The operator's phone: a conversation open on top of the board, its feed
-    scrolled, the bar's ⚠ badge fed by the notice store, the ⚠ sheet listing
-    the notices the way the Viewer lists them. */
-function Phone({ opened }: { opened: AttentionNotice[] }) {
+    scrolled, the bar fed as the Viewer feeds it (the ⚠ by the open forms, the
+    notices button by the notice store), and the notices in their own sheet. */
+function Phone({ opened, forms = 0 }: { opened: AttentionNotice[]; forms?: number }) {
   const state = useMobileNav();
   const notices = usePhoneNotices();
   const top = topScreen(state);
   const host = {
-    attentionCount: 0,
+    attentionCount: forms,
     noticeDot: notices.unseen,
+    noticeCount: notices.notices.length,
     arrival: null,
-    renderSheet: (name: string, close: () => void) => name === "attention" ? (
-      <LegatusNeedsSheet
-        legatusProject={null}
-        count={0}
-        projectDisplayNames={{}}
+    renderSheet: (name: string, close: () => void) => name === "notices" ? (
+      <MobileNoticesSheet
         now={NOW_S + 60}
         onClose={close}
         notices={notices.notices.map((notice) => ({ notice, target: "Reviewer — login fix", by: "orchestrator" }))}
@@ -145,14 +145,14 @@ function Phone({ opened }: { opened: AttentionNotice[] }) {
   );
 }
 
-function mount(): { nav: MobileNav; opened: AttentionNotice[] } {
+function mount(forms = 0): { nav: MobileNav; opened: AttentionNotice[] } {
   const nav = createMobileNav(browser());
   nav.push({ kind: "chat", id: READING });
   const opened: AttentionNotice[] = [];
   const container = dom.document.createElement("div");
   dom.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
-  flushSync(() => root.render(<MobileNavContext.Provider value={nav}><Phone opened={opened} /></MobileNavContext.Provider>));
+  flushSync(() => root.render(<MobileNavContext.Provider value={nav}><Phone opened={opened} forms={forms} /></MobileNavContext.Provider>));
   roots.push(root);
   return { nav, opened };
 }
@@ -177,12 +177,13 @@ function raiseNotice() {
   }, { now, id: "attention_notice" }).request;
 }
 
-test("a request on the phone leaves the screen in place and lights only the badge's dot", async () => {
+test("a request on the phone leaves the screen in place, keeps «Needs you» dark with no form, and lights only the notices button", async () => {
   const { nav, opened } = mount();
   await poll();
   const feed = one("[data-testid='feed']")!;
   feed.scrollTop = 240;
   expect(one("[data-mobile2-open='attention']")).toBeNull();
+  expect(one("[data-mobile2-open='notices']")).toBeNull();
   expect(topScreen(nav.getState())).toEqual({ kind: "chat", id: READING });
 
   raiseNotice();
@@ -199,20 +200,23 @@ test("a request on the phone leaves the screen in place and lights only the badg
   expect(feed.scrollTop).toBe(240);
   expect(one("[data-mobile2-banner]")).toBeNull();
   expect(one(`[data-mobile2-screen="chat"][data-mobile2-conversation="${READING}"]`)).not.toBeNull();
-  /* The one change: a dot on the ⚠ badge, the dot alone since nothing else
-     needs the operator. */
-  const badge = one("[data-mobile2-open='attention']")!;
-  expect(badge.hasAttribute("data-mobile2-notice")).toBe(true);
-  expect(badge.querySelector("[data-mobile2-notice-dot]")).not.toBeNull();
-  expect(badge.getAttribute("aria-label")).toBe("a notice from your agents");
+  /* Zero forms plus an unseen notice: «Needs you» stays dark, and the one
+     change is the notices button with its dot. */
+  expect(one("[data-mobile2-open='attention']")).toBeNull();
+  const button = one("[data-mobile2-open='notices']")!;
+  expect(button.hasAttribute("data-mobile2-notice")).toBe(true);
+  expect(button.querySelector("[data-mobile2-notice-dot]")).not.toBeNull();
+  expect(button.getAttribute("aria-label")).toBe("From your agents, a notice from your agents");
 
-  /* The sheet lists it; opening it marks it seen, and the dot goes out. */
-  click(badge);
+  /* Its own sheet lists it; opening it marks it seen, and the dot goes out. */
+  click(button);
   await settle();
+  expect(one("[data-mobile2-sheet='notices']")).not.toBeNull();
   const row = one("[data-mobile2-notice-row='attention_notice']")!;
   expect(row.textContent).toContain("The reviewer finished with request-changes.");
   expect(row.textContent).toContain("Reviewer — login fix");
-  expect(one("[data-mobile2-open='attention'] [data-mobile2-notice-dot]")).toBeNull();
+  expect(one("[data-mobile2-open='notices'] [data-mobile2-notice-dot]")).toBeNull();
+  expect(one("[data-mobile2-open='attention']")).toBeNull();
 
   /* A tap goes where it points. */
   click(row.querySelector("[data-mobile2-notice-open]") as HTMLElement | null);
@@ -224,10 +228,24 @@ test("× clears a notice on this phone, and it stays cleared across reads", asyn
   mount();
   raiseNotice();
   await poll();
-  click(one("[data-mobile2-open='attention']"));
+  click(one("[data-mobile2-open='notices']"));
   await settle();
   click(one("[data-mobile2-notice-clear='attention_notice']"));
   await poll();
   expect(one("[data-mobile2-notice-row='attention_notice']")).toBeNull();
   expect(JSON.parse(dom.localStorage.getItem("llv.attentionNotices.v1") ?? "{}").cleared).toEqual(["attention_notice"]);
+  /* Nothing left to read: the notices button leaves the bar. */
+  expect(one("[data-mobile2-open='notices']")).toBeNull();
+});
+
+test("one form beside a notice: the ⚠ counts exactly the form and carries no notice", async () => {
+  mount(1);
+  raiseNotice();
+  await poll();
+  const badge = one("[data-mobile2-open='attention']")!;
+  expect(badge.getAttribute("data-mobile2-attention-count")).toBe("1");
+  expect(badge.hasAttribute("data-mobile2-notice")).toBe(false);
+  expect(badge.querySelector("[data-mobile2-notice-dot]")).toBeNull();
+  expect(badge.getAttribute("aria-label")).toBe("Needs you · 1");
+  expect(one("[data-mobile2-open='notices'] [data-mobile2-notice-dot]")).not.toBeNull();
 });

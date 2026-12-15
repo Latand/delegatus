@@ -35,6 +35,7 @@ import { RelayLeaseTransport } from "./relayLeaseTransport";
 import { answerCapabilities, checkedAnswerV2 } from "./answerV2";
 import { cloneReceipt } from "./clone.fixture";
 import { richRequest } from "./rich.fixture";
+import { relayClock, relayClockSection } from "./relayClock";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-runner-test-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2368,7 +2369,9 @@ test("both owner switches preserve non-owner relay runs and reject offered owner
       const on = await runLoopCase({ ...options, ownerTier: true });
       expect(on.completion).toMatchObject({ outcome: "answered" });
       expect({ ...on.completion, duration_ms: 0 }).toEqual({ ...off.completion, duration_ms: 0 });
-      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt, schema }));
+      // The two runs read the wall clock a moment apart; the rest of each surface must match exactly.
+      const withoutClock = (text: string) => text.replace(/<owner_clock>\n[^\n]*\n<\/owner_clock>/u, "<owner_clock/>");
+      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt: withoutClock(prompt), schema }));
       expect(surfaces(on)).toEqual(surfaces(off));
       expect(on.calls).toEqual([]);
       expect(on.record!.profile).not.toHaveProperty("owner");
@@ -4943,6 +4946,23 @@ test("a chain tool loop resumes its session and sends only each new result batch
   expect(projectionsOf(run, 1)).toHaveLength(1); expect(projectionsOf(run, 2)).toHaveLength(0);
 });
 
+
+test("every round of a chain tool loop carries the owner's clock as it reads at that round", async () => {
+  const start = Date.parse("2026-01-20T13:45:10.000Z"), step = 7 * 60_000;
+  let now = start;
+  const run = await runLoopCase({ chainConversations: true, runtime: { now: () => now },
+    plan: `return round<=2?{action:'call',text:'',reply_to:null,calls:[call('search_docs',{query:'round '+round})]}:reply;`,
+    response: body => { now += step; return { body: { ...x1Results.ok, call_id: body.call_id } }; } });
+  expect(run.completion).toMatchObject({ outcome: "answered" });
+  expect(run.calls).toHaveLength(2); expect(run.rounds).toHaveLength(3);
+  run.rounds.forEach((round: { prompt: string }, index: number) =>
+    expect(round.prompt).toContain(relayClockSection(relayClock(start + index * step))));
+  // Later rounds stay compact: the new result batch alone, without the conversation or the static sections.
+  for (const round of run.rounds.slice(1)) {
+    expect(round.prompt).not.toContain("<conversation>\n"); expect(round.prompt).not.toContain("<service_instructions>");
+  }
+  expect(projectionsOf(run, 1)).toHaveLength(1); expect(projectionsOf(run, 2)).toHaveLength(1);
+});
 
 test("owner pins survive member subthreads and refuse another chat or requester", async () => {
   const { readConversations } = await import("./conversations");

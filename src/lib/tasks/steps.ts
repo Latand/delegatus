@@ -41,7 +41,8 @@ export function deriveTaskSteps(steps: readonly TaskStep[] | undefined, pipeline
         effectiveState = "done";
         motion = "done";
       } else if (step.hold?.kind !== "operator") {
-        if (pipeline?.state === "needs_decision") motion = "needs-you";
+        /* A stopped lane goes to its project's seat; only a form needs the operator. */
+        if (pipeline?.state === "needs_decision") motion = "stopped";
         else if (pipeline && ["running", "provisioning"].includes(pipeline.state)) motion = "working";
         else if (pipeline?.state === "paused") motion = "waiting";
       }

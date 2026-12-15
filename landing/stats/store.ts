@@ -1,5 +1,6 @@
 import { DAY, utcDay, type InstallPing, type SiteEvent } from "./metrics";
-import { historyConfigured, readHistoryDay, type HistoryEnv, type QueryResult } from "./history";
+import { historyConfigured, readHistoryDay, readInstallHistoryDay, type HistoryEnv, type ImportFailure,
+  type InstallHistory, type QueryResult } from "./history";
 import { base64url, bytes, ceremony, hex, makeChallenge, publicKey, randomBytes, sha256, utf8, verifyAssertion } from "./webauthn";
 
 export interface StatsSettings extends HistoryEnv {
@@ -36,13 +37,21 @@ CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, credential_id 
 CREATE TABLE IF NOT EXISTS used_enrollments (hash TEXT PRIMARY KEY, used_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS used_challenges (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS imported_days (day TEXT PRIMARY KEY, imported_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS imported_install_days (day TEXT PRIMARY KEY, accepted INTEGER NOT NULL, skipped INTEGER NOT NULL);
 `;
 
 export const SESSION_SECONDS = 90 * DAY / 1000;
 const KEEP_DAYS = 92;
 const importErrors = ["http", "network", "shape", "limit"];
 type Credential = { public_key: ArrayBuffer; alg: number; sign_count: number };
-type Access = { currentCredentialId: string; passkeys: { id: string; created_at: number; last_used_at: number | null }[]; importStatus: string };
+type Access = {
+  currentCredentialId: string;
+  passkeys: { id: string; created_at: number; last_used_at: number | null }[];
+  importStatus: string;
+  // The original aggregate includes landing-action skips and pre-repair installation skips.
+  importSkipped: number;
+  installImportSkipped: number;
+};
 export type Snapshot = { now: number; days: string[]; results: QueryResult[]; access: Access };
 
 export class StatsCore {
@@ -233,10 +242,14 @@ export class StatsCore {
   }
 
   recordPing(ping: InstallPing, country: string, now: number) {
+    this.#mergePing(ping, country, now, true);
+  }
+
+  #mergePing(ping: InstallPing, country: string, at: number, live: boolean) {
     this.db.exec(`INSERT INTO install_days VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (day, id) DO UPDATE SET v = excluded.v, os = excluded.os, arch = excluded.arch,
       kind = excluded.kind, country = excluded.country, last_at = excluded.last_at
-      WHERE excluded.last_at >= install_days.last_at`, utcDay(now), ping.id, ping.v, ping.os, ping.arch, ping.kind, country, now);
+      WHERE excluded.last_at ${live ? ">=" : ">"} install_days.last_at`, utcDay(at), ping.id, ping.v, ping.os, ping.arch, ping.kind, country, at);
   }
 
   recordEvent(event: SiteEvent, country: string, now: number, total = 1) {
@@ -288,11 +301,15 @@ export class StatsCore {
     const importStatus = this.#meta("import_done") ? "History import complete."
       : error && importErrors.includes(error) ? `History import stopped (${error}).`
         : historyConfigured(this.env) ? "Importing history…" : "History import unavailable.";
-    return { now, days, results, access: { currentCredentialId: currentCredential.id, passkeys, importStatus } };
+    const importSkipped = Number(this.#meta("import_skipped") ?? "0");
+    const installImportSkipped = this.#rows<{ total: number }>("SELECT coalesce(sum(skipped), 0) AS total FROM imported_install_days")[0].total;
+    return { now, days, results, access: {
+      currentCredentialId: currentCredential.id, passkeys, importStatus, importSkipped, installImportSkipped,
+    } };
   }
 
   #pendingImport() {
-    return historyConfigured(this.env) && !this.#meta("import_done") && !this.#meta("import_error");
+    return historyConfigured(this.env) && !this.#meta("install_import_done") && !this.#meta("import_error");
   }
 
   async #schedule(retry = 1000) {
@@ -313,11 +330,65 @@ export class StatsCore {
     });
   }
 
+  #nextInstallBackfillDay() {
+    return this.#rows<{ day: string }>(`SELECT day FROM imported_days
+      WHERE NOT EXISTS (SELECT 1 FROM imported_install_days WHERE imported_install_days.day = imported_days.day)
+      ORDER BY day LIMIT 1`)[0]?.day;
+  }
+
+  #recordImportedInstalls(day: string, history: InstallHistory) {
+    for (const { ping, country, at } of history.pings) this.#mergePing(ping, country, at, false);
+    this.db.exec("INSERT INTO imported_install_days VALUES (?, ?, ?)", day, history.pings.length, history.skipped);
+  }
+
+  #finishInstallImport() {
+    if (this.#nextInstallBackfillDay()) return false;
+    this.#set("install_import_done", "1");
+    return true;
+  }
+
+  async #importFailed(error: ImportFailure, label: string) {
+    const attempts = Number(this.#meta("import_attempts") ?? "0") + 1;
+    this.db.transactionSync(() => {
+      this.#set("import_attempts", String(attempts));
+      if (attempts >= 3) this.#set("import_error", error);
+    });
+    if (attempts >= 3) console.log(`${label} stopped ${error}`);
+    await this.#schedule(60_000);
+  }
+
+  async #backfillInstalls() {
+    const day = this.#nextInstallBackfillDay();
+    if (day) {
+      const result = await readInstallHistoryDay(this.env, day);
+      if (this.#nextInstallBackfillDay() !== day) return;
+      if ("error" in result) {
+        await this.#importFailed(result.error, "stats-install-backfill");
+        return;
+      }
+      const done = this.db.transactionSync(() => {
+        this.#recordImportedInstalls(day, result);
+        this.#set("import_attempts", "0");
+        return this.#finishInstallImport();
+      });
+      console.log(`stats-install-backfill day=${day} ok`);
+      if (done) console.log("stats-install-backfill complete");
+    } else {
+      this.#finishInstallImport();
+      console.log("stats-install-backfill complete");
+    }
+    await this.#schedule();
+  }
+
   async alarm() {
     const now = this.now();
     if (!this.#pendingImport()) {
       this.#retain(now);
       await this.#schedule();
+      return;
+    }
+    if (this.#meta("import_done")) {
+      await this.#backfillInstalls();
       return;
     }
     const live = Number(this.#meta("live_since"));
@@ -329,29 +400,23 @@ export class StatsCore {
       return;
     }
     const result = await readHistoryDay(this.env, day);
+    if (this.#rows("SELECT 1 FROM imported_days WHERE day = ?", day).length) return;
     if ("error" in result) {
-      const { error } = result;
-      const attempts = Number(this.#meta("import_attempts") ?? "0") + 1;
-      this.db.transactionSync(() => {
-        this.#set("import_attempts", String(attempts));
-        if (attempts >= 3) this.#set("import_error", error);
-      });
-      if (attempts >= 3) console.log(`stats-import stopped ${error}`);
-      await this.#schedule(60_000);
+      await this.#importFailed(result.error, "stats-import");
       return;
     }
     const count = this.db.transactionSync(() => {
-      if (this.#rows("SELECT 1 FROM imported_days WHERE day = ?", day).length) return null;
       this.db.exec("INSERT INTO imported_days VALUES (?, ?)", day, this.now());
-      for (const ping of result.pings) this.recordPing(ping.ping, ping.country, ping.at);
+      this.#recordImportedInstalls(day, result.installs);
       for (const event of result.actions) this.recordEvent(event.event, event.country, Date.parse(day), event.total);
       this.#set("import_attempts", "0");
       this.#set("import_skipped", String(Number(this.#meta("import_skipped") ?? "0") + result.skipped));
       if (day !== finalDay) return 0;
       this.#set("import_done", "1");
+      this.#finishInstallImport();
       return this.#rows<{ total: number }>("SELECT count(*) AS total FROM imported_days")[0].total;
     });
-    if (count !== null) console.log(`stats-import day=${day} ok`);
+    console.log(`stats-import day=${day} ok`);
     if (count) {
       console.log(`stats-import complete days=${count}`);
       this.#retain(this.now());

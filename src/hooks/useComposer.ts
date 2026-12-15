@@ -7,6 +7,7 @@ import { performVoiceSend } from "@/hooks/composerVoiceSend";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { cardComposerCeiling, keyboardInset, MOBILE_STAGED_STRIP_PX, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { draftFromLiveField } from "@/lib/composerLiveOverlay";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
 /* Live VISIBLE viewport height, tracked the same way as `useIsMobile`
@@ -158,6 +159,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     publishText(next);
     persistText(next);
   };
+  /* The field shows realtime dictation's unfinished words after the draft. An
+     edit read from the field becomes the draft without them; an edit that
+     changed them is refused (false), because the provider still owns them. */
+  const liveTextRef = useRef("");
+  const setFieldText = (value: string): boolean => {
+    const next = draftFromLiveField(value, liveTextRef.current);
+    if (next === null) return false;
+    setText(next);
+    return true;
+  };
   /* The draft as a render input for the owner: only whether there is any text,
      because that is all the owner's render reads of it. */
   const readHasText = () => draft.current.trim() !== "";
@@ -195,8 +206,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      card's `ComposerBar` moves between the card and the floating PiP document
      mid-call, which remounts the textarea while this hook stays put — a one-shot
      effect would leave the new element without its IME mirror. */
-  const setTextRef = useRef(setText);
-  useLayoutEffect(() => { setTextRef.current = setText; });
+  const setTextRef = useRef(setFieldText);
+  useLayoutEffect(() => { setTextRef.current = setFieldText; });
   const detachInput = useRef<(() => void) | null>(null);
   /* The field as a render input, so a remounted one is sized on arrival: the
      autosize below otherwise re-measures only when the text changes, and a
@@ -271,6 +282,12 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   }, [isMobile, field, ceiling]);
 
   const insertSpoken = (spoken: string) => {
+    /* An operator editing inside the typed draft while dictation continues
+       keeps the caret there; the words are appended after it. */
+    const field = inputRef.current;
+    const editing = field && field.ownerDocument.activeElement === field
+      && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
+      ? [field.selectionStart, field.selectionEnd] as const : null;
     setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
@@ -286,6 +303,10 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     requestAnimationFrame(() => {
       const el = inputRef.current;
       if (!el) return;
+      if (editing && el === field && el.ownerDocument.activeElement === el) {
+        el.setSelectionRange(editing[0], editing[1]);
+        return;
+      }
       el.focus({ preventScroll: true });
       const end = el.value.length;
       el.setSelectionRange(end, end);
@@ -300,6 +321,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     onUnclaimedText: insertSpoken,
     onLiveCommit: insertSpoken,
   });
+  useLayoutEffect(() => { liveTextRef.current = dictation.liveText; });
 
   /* Realtime dictation overlays the in-flight transcript on the draft; the
      draft itself stays clean until stop() resolves and insertSpoken appends
@@ -361,6 +383,9 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     subscribeText,
     getText,
     setText,
+    /* Applies an edit read from the field, which may show dictation's
+       unfinished words after the draft; false when the edit changed them. */
+    setFieldText,
     /* Restores an already-persisted draft from outside (a link-arrow drop)
        without re-persisting it through setText. */
     setTextState: publishText,
