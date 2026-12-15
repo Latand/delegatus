@@ -106,7 +106,8 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
               if (at > now) due = Math.min(due, at);
             }
           }
-          await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(item, window.at(-1)?.position ?? -1, due));
+          await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(
+            item, window.at(-1)?.position ?? -1, due, fresh?.state === "paused" || fresh?.state === "needs_decision"));
         } catch (error) {
           const failedGrant = error instanceof PipelineStoreError || error instanceof StateSnapshotChangedError
             || error instanceof FileTransactionBusyError ? preflightGrant : undefined;

@@ -1160,3 +1160,36 @@ test("native refusing component survives history eviction, settlement and reopen
     } finally { reopened.close(); }
   } finally { store.close(); }
 });
+
+test.each([false, true])("a timed-out restoration resumes only its pinned generation, replaced=%s", async replaced => {
+  const { restoreMissingRecordsThrough } = await import("./recordWait");
+  const { registry, conversation, filename } = sweepFixture("resume-restoration-" + replaced);
+  const held = registry.holdDelivery(conversation.id, "ending", "ending-key");
+  registry.recordDeliveryOutcome(held.id, "delivered", null, "delivered");
+  const template = registry.readOnlySnapshot();
+  const owner = template.deliveryOperationOwners[held.command.operationId]!;
+  const through = Date.parse(owner.settledAt!);
+  const store = new DeliveryProgressStore(filename, () => through, noTimer);
+  const owners: typeof template.deliveryOperationOwners = {};
+  for (let i = 0; i < 256; i++) {
+    const operationId = "ending-" + i;
+    owners[operationId] = { ...owner, command: { ...owner.command, operationId } };
+  }
+  let file = { ...template, deliveryOperationOwners: owners, heldDeliveries: {} };
+  const reader = { prepareReadOnlySnapshot: async () => file } as unknown as typeof registry;
+  let clock = 0, visits = 0;
+  const presence = spyOn(store, "presence").mockImplementation(() => {
+    visits++;
+    if (visits === 3) clock = 100;
+    return "present";
+  });
+  const timer = spyOn(performance, "now").mockImplementation(() => clock);
+  try {
+    expect(await restoreMissingRecordsThrough(reader, store, through, () => {}, 100)).toBeNull();
+    expect(visits).toBe(3);
+    if (replaced) file = { ...file };
+    expect(await restoreMissingRecordsThrough(reader, store, through + 500, () => {}, 200))
+      .toBe(replaced ? through + 500 : through);
+    expect(visits).toBe(replaced ? 259 : 256);
+  } finally { timer.mockRestore(); presence.mockRestore(); store.close(); registry.close(); }
+});
