@@ -214,32 +214,7 @@ test("an installed tool edit invalidates the fingerprint without a version or lo
   expect(installedFingerprint(root)).not.toBe(before);
 });
 
-test("a repeated dependency fingerprint reuses bytes only with a settled high-resolution change time", () => {
-  const root = fixture();
-  const directory = path.join(root, "node_modules");
-  mkdirSync(directory);
-  const file = path.join(directory, "input.js");
-  writeFileSync(file, "export default 1;");
-  const stat = statSync(file, { bigint: true });
-  const fine = stat.ino !== BigInt(0) && typeof stat.ctimeNs === "bigint" && stat.ctimeNs % BigInt(1_000_000) !== BigInt(0);
-  const later = Date.now() + 2_000;
-  const clock = spyOn(Date, "now").mockReturnValue(later);
-  const open = spyOn(fs, "openSync");
-  try {
-    const hashFile = createFileHasher(true);
-    const initial = installedFingerprint(root, hashFile);
-    expect(open).toHaveBeenCalledWith(file, "r");
-    open.mockClear();
-    expect(installedFingerprint(root, hashFile)).toBe(initial);
-    if (fine) expect(open).not.toHaveBeenCalledWith(file, "r");
-    else expect(open).toHaveBeenCalledWith(file, "r");
-  } finally {
-    open.mockRestore();
-    clock.mockRestore();
-  }
-});
-
-test.each(["checkout", "dependencies"])("repeated %s fingerprints detect a same-size rewrite with restored mtime", kind => {
+test.each(["checkout", "dependencies"])("a cached %s fingerprint detects a same-size rewrite with restored mtime", kind => {
   const root = fixture();
   const directory = kind === "checkout" ? root : path.join(root, "node_modules");
   mkdirSync(directory, { recursive: true });
@@ -248,16 +223,50 @@ test.each(["checkout", "dependencies"])("repeated %s fingerprints detect a same-
   writeFileSync(file, "export default 1;");
   utimesSync(file, timestamp, timestamp);
   const readTree = kind === "checkout" ? workingInputsFingerprint : installedFingerprint;
-  const hashFile = createFileHasher(true);
-  const initial = readTree(root, hashFile);
-  expect(readTree(root, hashFile)).toBe(initial);
-  expect(initial).toBe(readTree(root));
+  // Give the path lookup and the descriptor check the same file version.
+  // Only ctime changes, even on a filesystem with a coarse clock.
+  const stat = statSync(file, { bigint: true });
+  const epoch = BigInt(timestamp.getTime()) * BigInt(1_000_000);
+  let ctimeNs = epoch + BigInt(1);
+  const observed = () => Object.create(stat, { ctimeNs: { value: ctimeNs }, ino: { value: BigInt(1) } }) as fs.BigIntStats;
+  const lstatSync = fs.lstatSync, fstatSync = fs.fstatSync;
+  const clock = spyOn(Date, "now").mockReturnValue(timestamp.getTime() + 2_000);
+  const lookup = spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatOptions) =>
+    target === file && options?.bigint ? observed() : lstatSync(target, options)) as typeof fs.lstatSync);
+  const descriptor = spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatOptions) => {
+    const actual = fstatSync(fd, options);
+    return options?.bigint && actual.dev === stat.dev && actual.ino === stat.ino ? observed() : actual;
+  }) as typeof fs.fstatSync);
+  const read = spyOn(fs, "readSync");
+  try {
+    const hashFile = createFileHasher(true);
+    const initial = readTree(root, hashFile);
+    expect(read).toHaveBeenCalled();
+    read.mockClear();
+    expect(readTree(root, hashFile)).toBe(initial);
+    expect(read).not.toHaveBeenCalled();
 
-  writeFileSync(file, "export default 2;");
-  utimesSync(file, timestamp, timestamp);
-  const edited = readTree(root, hashFile);
-  expect(edited).not.toBe(initial);
-  expect(edited).toBe(readTree(root));
+    writeFileSync(file, "export default 2;");
+    utimesSync(file, timestamp, timestamp);
+    ctimeNs += BigInt(1);
+    read.mockClear();
+    const edited = readTree(root, hashFile);
+    expect(read).toHaveBeenCalled();
+    expect(edited).not.toBe(initial);
+    expect(edited).toBe(readTree(root));
+
+    for (ctimeNs of [epoch, epoch + BigInt(1_500_000_001)]) {
+      expect(readTree(root, hashFile)).toBe(edited);
+      read.mockClear();
+      expect(readTree(root, hashFile)).toBe(edited);
+      expect(read).toHaveBeenCalled();
+    }
+  } finally {
+    read.mockRestore();
+    descriptor.mockRestore();
+    lookup.mockRestore();
+    clock.mockRestore();
+  }
 });
 
 test("JSON and interpreter lines stay bound without being parsed as module code", () => {

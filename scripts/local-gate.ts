@@ -251,29 +251,56 @@ function ps(columns: string[], cleanup: Cleanup, environment = false): string[] 
   if (result.status !== 0 && Date.now() >= cleanup.ends) cleanup.late = true;
   return result.status === 0 ? result.stdout.split("\n").filter(line => line.trim()) : null;
 }
+/** Bracket the environment listing with plain argv. Only the appended suffix
+    of a stable PID, start time and command can establish ownership. */
+function psHolders(token: string, cleanup: Cleanup): number[] | null {
+  const columns = ["pid", "lstart", "command"];
+  const listing = (environment = false) => {
+    const lines = ps(columns, cleanup, environment);
+    if (!lines) return null;
+    const rows = new Map<number, string>();
+    for (const line of lines) {
+      const pid = Number(/^\s*(\d+)\s/.exec(line)?.[1]);
+      if (!Number.isSafeInteger(pid) || pid <= 0 || rows.has(pid)) return null;
+      rows.set(pid, line);
+    }
+    return rows;
+  };
+  const before = listing();
+  if (!before) return null;
+  const combined = listing(true);
+  if (!combined) return null;
+  const after = listing();
+  if (!after) return null;
+  const result: number[] = [];
+  for (const [pid, line] of combined) {
+    if (!line.includes(token)) continue;
+    const argv = before.get(pid);
+    if (!argv || argv !== after.get(pid) || !line.startsWith(argv + " ")) continue;
+    const prefix = `${STEP_TOKEN}=`;
+    const bindings = line.slice(argv.length + 1).split(" ").filter(field => field.startsWith(prefix));
+    if (bindings.length === 1 && bindings[0].slice(prefix.length).split(",").includes(token)) result.push(pid);
+  }
+  return result;
+}
 /** Every process that inherited this step's token, wherever it was reparented;
     null when no process table could be read. */
 function holders(token: string, cleanup: Cleanup): number[] | null {
-  const holds = (environment: string, separator: string) => {
-    const binding = `${separator}${STEP_TOKEN}=`;
-    // ps appends the environment after argv, which can contain earlier fields
-    // of the same name. Only a complete comma-separated token can own a PID.
-    for (let at = environment.indexOf(binding); at >= 0;) {
-      const start = at + binding.length;
-      const end = environment.indexOf(separator, start);
-      if (environment.slice(start, end < 0 ? undefined : end).split(",").includes(token)) return true;
-      if (end < 0) break;
-      at = environment.indexOf(binding, end);
-    }
-    return false;
-  };
   const entries = procEntries();
-  if (!entries) {
-    return ps(["pid", "command"], cleanup, true)?.flatMap(line =>
-      holds(line, " ") ? [Number(line.trim().split(/\s+/)[0])] : []) ?? null;
-  }
+  if (!entries) return psHolders(token, cleanup);
+  const binding = `\0${STEP_TOKEN}=`;
   return entries.filter(pid => {
-    try { return holds(`\0${readFileSync(`/proc/${pid}/environ`, "latin1")}`, "\0"); } catch { return false; }
+    try {
+      const environment = `\0${readFileSync(`/proc/${pid}/environ`, "latin1")}`;
+      for (let at = environment.indexOf(binding); at >= 0;) {
+        const start = at + binding.length;
+        const end = environment.indexOf("\0", start);
+        if (environment.slice(start, end < 0 ? undefined : end).split(",").includes(token)) return true;
+        if (end < 0) break;
+        at = environment.indexOf(binding, end);
+      }
+      return false;
+    } catch { return false; }
   });
 }
 function scopeMembers(scope: string): number[] {
