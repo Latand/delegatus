@@ -23,6 +23,7 @@ import { spawnDiagnosticErrorForRegistry } from "@/lib/agent/spawnDiagnostics";
 import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { urgentSeatRecipient } from "./agentMessageAuthor";
 import { assertPipelineTurnAllowed, enforceAccountCreditGuard, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
 import { assertProactiveTaskExecution, proactiveConversationContext, proactiveConversationTaskIds, proactiveTasksRequireDispatchGuard, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
@@ -1334,6 +1335,8 @@ export async function bindStructuredDeliveryQueue(
       },
       diagnosticError: (...args: unknown[]) => spawnDiagnosticErrorForRegistry(registry, ...args),
       authorizeDispatch: (operationId: string, conversationId: string, origin) => {
+        if (origin?.urgent && !urgentSeatRecipient(registry, origin.conversationId, conversationId))
+          throw new StructuredSendRefusedError("urgent_seat_required");
         if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) {
           const recipient = seatRecipient(conversationId);
           if (recipient.kind === "unknown") throw new StructuredDispatchDeferredError(recipient.reason);
