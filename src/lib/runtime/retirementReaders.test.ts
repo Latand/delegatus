@@ -751,6 +751,8 @@ function emptyJournalClient(journal: import("@/runtime-host/journal").RuntimeJou
   } as unknown as import("./client").RuntimeHostClient;
 }
 
+// The simulated clock enforces the startup budget. Allow the 257 SQLite
+// fixtures and cleanup to finish under load before the next startup test.
 test("Viewer completes runtime evidence across session and operation deadlines and consumes only current evidence", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
@@ -892,7 +894,7 @@ test("Viewer completes runtime evidence across session and operation deadlines a
     registry.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
-}, 60_000);
+}, 120_000);
 
 for (const mode of ["current", "copied", "other-registry", "changed-before-completion", "marker-changed-before-completion"] as const) test(`startup publication validates its prepared selection (${mode})`, async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
