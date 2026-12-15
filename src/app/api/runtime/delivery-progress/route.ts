@@ -23,7 +23,11 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
   const registry = agentRegistry();
   const scope = requestWorkspaceScope(request);
   const resolve = scope && !scope.owner ? await workspaceConversationResolver() : null;
-  const allowed = (id: string) => !resolve || scope!.access(resolve(id)) !== "none";
+  const recipients = new Set<string>();
+  const allowed = (id: string) => {
+    recipients.add(id);
+    return !resolve || scope!.access(resolve(id)) !== "none";
+  };
   for (const record of view.records) {
     const owner = operationConversation(registry, record.operationId);
     if (!allowed(record.conversationId) || owner && (owner !== record.conversationId || !allowed(owner))) return workspaceDenied();
@@ -34,6 +38,15 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
   const operatorMessages = !keys.length && params.get("progressOnly") === "1" ? [] : await operatorMessageDelivery(registry, refs, {
     authorize: async id => allowed(id), poll: params.get("poll") === "1",
   });
+  // Membership may change while reading the recipient's transcript. Check
+  // the complete batch again, including any verified redirect destination.
+  if (recipients.size) {
+    const current = requestWorkspaceScope(request);
+    if (scope && current?.memberId !== scope.memberId) return workspaceDenied();
+    if (current && !current.owner) {
+      if (!resolve || [...recipients].some(id => current.access(resolve(id)) === "none")) return workspaceDenied();
+    }
+  }
   return NextResponse.json({ ...view, operatorMessages }, { headers: { "cache-control": "private, no-store" } });
 }
 

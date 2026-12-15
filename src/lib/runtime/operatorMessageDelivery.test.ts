@@ -247,6 +247,8 @@ test("native queue observation alone leaves the add open until the exact dispatc
       journal.nativeQueueTransition(id, { phase: "observed-queued", submission: {
         id: "native-" + id, clientUserMessageId: id, input: frozen,
       } });
+      const message = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, origin, deliveryDedupToken(id));
+      fs.writeFileSync(history, JSON.stringify({ payload: { type: "user_message", message } }) + "\n");
       expect(await read(id)).toMatchObject([{ state: "accepted" }]);
       const proof = { threadId: sessionId, clientUserMessageId: id, revision: 1, turnId: "turn", itemId: "item", input: frozen };
       expect(() => journal.nativeQueueTransition(id, { phase: "proven", proof: { ...proof, revision: 2 } })).toThrow();

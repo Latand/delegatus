@@ -12,7 +12,8 @@ import { structuredContentDigest } from "./structuredContent";
 
 interface JournalFacts {
   refusal?: RefusalProof;
-  nativeArrival?: true;
+  /** False means an entry exists, with no proof for this dispatch. */
+  nativeArrival?: boolean;
   closed?: true;
   conflict?: true;
 }
@@ -24,12 +25,12 @@ function readOnly(filename: string): Database {
   return db;
 }
 
-function nativeArrival(db: Database, owner: DeliveryOperationOwner, digest: string): boolean {
+function nativeArrival(db: Database, owner: DeliveryOperationOwner, digest: string): boolean | undefined {
   const id = owner.command.operationId;
   const row = db.query<{ state_json: string }, [string, string]>(
     "SELECT state_json FROM native_queue_entries WHERE entry_id = ? AND conversation_id = ?"
   ).get(id, owner.runtimeConversationId);
-  if (!row) return false;
+  if (!row) return undefined;
   const entry: NativeQueueRecord = JSON.parse(row.state_json);
   const proof = canonicalNativeQueueProof(entry.proof);
   const version = entry.versions.find(v => v.revision === proof?.revision);
@@ -89,7 +90,10 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
         `).get(id);
         const queue = owner.command.kind === "send" && owner.command.policy === "queue";
         if (!row) {
-          if (queue && owner.contentDigest && nativeArrival(journal, owner, owner.contentDigest)) return { nativeArrival: true };
+          if (queue && owner.contentDigest) {
+            const arrival = nativeArrival(journal, owner, owner.contentDigest);
+            if (arrival !== undefined) return { nativeArrival: arrival };
+          }
           if (held?.attempts === 0 && held.state === "failed" && held.error === SEND_LOST_REASON
             && owner.terminalReason === SEND_LOST_REASON && owner.terminalDisposition === "lost"
             && unclaimed(filename, held)) return { refusal: "reservation-fence" };
@@ -111,8 +115,17 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
           || (!owner.retryOfOperationId && owner.clientMessageId && owner.clientMessageId !== receipt.idempotencyKey)
           || (receipt.retryOfOperationId ?? null) !== owner.retryOfOperationId
           || (request.contentDigest && request.contentDigest !== digest) || !payloadMatches) return { conflict: true };
-        if (queue && nativeArrival(journal, owner, digest))
-          return receipt.status === "rejected" ? { conflict: true } : { nativeArrival: true };
+        if (queue) {
+          const arrival = nativeArrival(journal, owner, digest);
+          if (arrival !== undefined || receipt.nativeQueue) {
+            if (receipt.status === "rejected") return { conflict: true };
+            if (arrival) return { nativeArrival: true };
+            // Even a matching rollout marker cannot identify the dispatched
+            // version of an editable native entry.
+            return ["failed", "delivered", "uncertain"].includes(receipt.status)
+              ? { nativeArrival: false, closed: true } : { nativeArrival: false };
+          }
+        }
         if (!["failed", "rejected", "delivered", "uncertain"].includes(receipt.status)) return {};
         const send = kind === "send" || kind === "steer";
         if (!receipt.admittedAt || !(Date.parse(receipt.admittedAt) >= Date.parse(owner.createdAt))
