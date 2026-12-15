@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
 import { openGateRecording, publishGateExit } from "./gate-wait";
 import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { decodeXML } from "entities";
@@ -82,6 +82,7 @@ function registeredTests(xml: string, file: string): TestSite[] {
 
 type ConfirmedFailure = { test: TestSite; confirmation: ("pass" | "fail")[] };
 type AttributionOptions = {
+  halve?: boolean;
   memberTests?: (sites: TestSite[]) => Promise<{ preExisting: TestSite[]; added: { test: TestSite; prs: number[] }[] }>;
   record?: (decision: BatchTestDecision) => void;
 };
@@ -137,6 +138,34 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
   return { decision, confirmed };
 }
 
+/** Every red half must explain itself. An unobservable case or an
+ * interaction is a refusal, even if a different half has a clear culprit. */
+export async function halveMembers(prs: number[], probe: (kept: number[]) => Promise<"pass" | "fail">): Promise<number[]> {
+  if (!prs.length) throw new Error("Cannot halve an empty batch");
+  if (prs.length === 1) {
+    if (await probe(prs) !== "fail") throw new Error("Singleton did not reproduce the failure");
+    return prs;
+  }
+  const split = Math.ceil(prs.length / 2);
+  const red: number[][] = [];
+  for (const half of [prs.slice(0, split), prs.slice(split)]) if (await probe(half) === "fail") red.push(half);
+  if (!red.length) throw new Error("Integration required: neither half reproduces the failure");
+  const culprits: number[] = [];
+  for (const half of red) culprits.push(...(half.length === 1 ? half : await halveMembers(half, probe)));
+  return culprits;
+}
+
+function caseOutcome(run: TestRun, test: TestSite) {
+  if (test.kind !== "test" || test.ambiguous || run.failures.some(site => site.file === test.file && site.kind === "error")) {
+    throw new Error("Incomplete local test evidence for " + test.file);
+  }
+  const matches = (site: TestSite) => !site.ambiguous && testIdentity(site) === testIdentity(test)
+    && JSON.stringify(site.suitePath) === JSON.stringify(test.suitePath);
+  if (run.failures.some(matches)) return "fail";
+  if (run.passed.some(matches)) return "pass";
+  throw new Error("Probe did not report " + test.file + " > " + test.name);
+}
+
 /** Recorded results drive the decision; callbacks supply fresh file samples.
  * `without` receives the cases it must report even when the file aborts, and
  * `mainCases` runs only the named cases on native main for files main could
@@ -151,6 +180,35 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   // cases before awaiting either, so that refusal still has a full inventory.
   decision.unattributed = failures.map(({ test, confirmation }) => ({ test, confirmation, prs: [], reason: "attribution pending", removals: [] }));
   options.record?.(decision);
+  if (options.halve) {
+    for (const entry of decision.unattributed) {
+      const { test } = entry;
+      const probe = async (kept: number[]): Promise<"pass" | "fail"> => {
+        const removed = prs.filter(pr => !kept.includes(pr));
+        const outcome = caseOutcome(await without(removed, [test.file], [test]), test);
+        entry.removals.push({ removed, outcome });
+        options.record?.(decision);
+        return outcome;
+      };
+      if (await probe([]) === "pass") {
+        entry.prs = await halveMembers(prs, probe);
+        entry.reason = "isolated test regression";
+      } else {
+        const origin = await options.memberTests?.([test]);
+        if (origin?.preExisting.length) { addUnique(decision.preExisting, [test]); continue; }
+        const owners = origin?.added[0]?.prs;
+        if (owners?.length !== 1 || await probe(owners) !== "fail") throw new Error("No clearing control for " + test.name);
+        // The native control proved the case absent and this one patch
+        // introduced it. The fixed detector alone fails even on bare main.
+        entry.prs = owners;
+        entry.reason = "member-specific: adds the failing test";
+      }
+      decision.attributed.push(entry);
+    }
+    delete decision.unattributed;
+    options.record?.(decision);
+    return decision;
+  }
   const affected = [...new Set(confirmed.map(test => test.file))];
   const removals: { removed: number[]; run: TestRun }[] = [];
   for (const pr of prs) removals.push({ removed: [pr], run: await without([pr], affected, confirmed) });
@@ -209,7 +267,7 @@ export function candidateOf(state: Pick<RunState, "base" | "rows">): Candidate {
 const sameCandidate = (a: Candidate, b: Candidate) => JSON.stringify(a) === JSON.stringify(b);
 type Detector = { source: string; pr?: number; corpus: Record<string, string> };
 type NotApplicable = { source: string; file: string; reason: string };
-type AttributionRecord = TestAttribution & { candidate: Candidate; source: string; stale?: true };
+type AttributionRecord = TestAttribution & { diagnostic?: string; candidate: Candidate; source: string; stale?: true };
 type HostedAttribution = { candidate: Candidate; tip: string; check: string; prs: number[]; source: "reviewed head" | "privacy diagnostic" };
 type Membership = { number: number; head: string; patch: string }[];
 const membershipOf = (state: RunState): Membership => state.rows.filter(row => row.status === "clean")
@@ -378,7 +436,7 @@ type PrView = {
 export type BatchRow = ReviewedPr & {
   head: string; reviewBase: string; view: PrView; patch: string; status: "clean" | "deferred" | "culprit" | "head-moved" | "merged" | "needs-review";
   commit: string; paths: string[]; detail: string; resolution?: string;
-  culpritSource?: "commit attribution" | "required check" | "human review";
+  culpritSource?: "local bisection" | "commit attribution" | "required check" | "human review";
   resolutionTests?: { main: string; tip: string; files: string[]; decision: BatchTestDecision; confirmed: ConfirmedFailure[] };
 };
 export type Gate = { id: string; args: string[]; report?: boolean; filter?: string[] };
@@ -386,6 +444,8 @@ export type RunState = {
   version: 3; repo: string; work: string; branch: string; base: string; tip: string;
   rows: BatchRow[]; gated: Validation | null; batch: { number: number; url: string } | null;
   published: string | null; refreshes: number; landed: boolean; gates: Gate[];
+  selected?: Selection;
+  handoffs?: Handoff[];
   resolving?: { number: number; work: string; main: string };
   building?: true;
   mergeIntent?: string;
@@ -479,23 +539,56 @@ class MergeRefused extends Error {}
 
 /** Mirrors the engine's human-review rule without importing its state graph.
  * The paginated endpoint emits reviews in chronological order. */
-function humanChangesRequested(decision: unknown, raw: string): boolean {
-  const latest = new Map<string, { state: string; bot: boolean }>();
+function reviewVotes(decision: unknown, raw: string, head?: string) {
+  const latest = new Map<string, { state: string; bot: boolean; approved: boolean }>();
   for (const [index, line] of raw.split("\n").filter(line => line.trim()).entries()) {
     let entry: unknown;
     try { entry = JSON.parse(line); }
     catch { throw new Error("Unreadable review response; nothing merged"); }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("Invalid review response; nothing merged");
-    const review = entry as { reviewer?: unknown; isBot?: unknown; state?: unknown };
+    const review = entry as { reviewer?: unknown; isBot?: unknown; state?: unknown; commit_id?: unknown };
     if (typeof review.state !== "string" || !["CHANGES_REQUESTED", "APPROVED", "DISMISSED", "COMMENTED", "PENDING"].includes(review.state)) {
       throw new Error("Invalid review state; nothing merged");
     }
     if (["COMMENTED", "PENDING"].includes(review.state)) continue;
     const reviewer = typeof review.reviewer === "string" && review.reviewer ? review.reviewer.toLowerCase() : null;
-    latest.set(reviewer ?? `unknown:${index}`, { state: review.state, bot: review.isBot === true || reviewer?.endsWith("[bot]") === true });
+    latest.set(reviewer ?? `unknown:${index}`, { state: review.state, approved: !!reviewer && review.isBot === false && !!head && review.commit_id === head && review.state === "APPROVED",
+      bot: review.isBot === true || reviewer?.endsWith("[bot]") === true });
   }
   const requests = [...latest.values()].filter(review => review.state === "CHANGES_REQUESTED");
-  return requests.some(review => !review.bot) || (decision === "CHANGES_REQUESTED" && !requests.some(review => review.bot));
+  return { blocked: requests.some(review => !review.bot) || (decision === "CHANGES_REQUESTED" && !requests.some(review => review.bot)),
+    approved: [...latest.values()].some(review => !review.bot && review.approved) };
+}
+
+// Private projection of the seat's project-scoped reads. An explicit empty
+// owner differs from a missing lookup. Never infer a review from queue state.
+type Lane = {
+  id: string; ownerId: string; repository: string; number: number; branch: string;
+  review?: { state: string; verdict: string | null; reviewHeadSha?: string | null; provenance?: string | null };
+};
+export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; owner: Lane | null }> };
+type Picked = { number: number; head: string; branch: string; source: "lane" | "approval"; lane?: string };
+type Handoff = { diagnostic?: string; number: number; head: string; lane?: string; action: "integration" | "fix"; reason: string };
+export type Selection = {
+  repository: string; main: string; scope?: string; candidates: Picked[]; pairs: number; conflicts: [number, number][];
+  chosen: ReviewedPr[]; excluded: { number: number; reason: string }[]; integration: Handoff[];
+};
+
+function conflicts(repo: string, left: string, right: string): boolean {
+  try { git(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", left, right]); }
+  catch (error) {
+    if ((error as { status?: number }).status === 1) return true;
+    throw error;
+  }
+  return false;
+}
+
+function validationMatches(state: RunState): boolean {
+  const receipt = state.gated;
+  if (!receipt || !sameMembership(receipt.members, membershipOf(state))) return false;
+  const latest = receipt.carried?.at(-1) ?? { main: receipt.candidate.main, tip: receipt.tip };
+  return latest.main === state.base && latest.tip === state.tip
+    && sameCandidate(receipt.candidate, { main: receipt.candidate.main, prs: candidateOf(state).prs });
 }
 
 export class MergeBatch {
@@ -636,13 +729,152 @@ export class MergeBatch {
       && view.headRefOid === row.head && view.headRefName === row.view.headRefName;
   }
 
+  private async repository() {
+    const name = (await this.gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])).trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(name)) throw new Error("Invalid repository response");
+    return name;
+  }
+
+  private lanes(repository: string): LaneSnapshot {
+    const snapshot = JSON.parse(readFileSync(join(dirname(this.stateFile), "merge-batch-lanes.json"), "utf8")) as LaneSnapshot;
+    if (snapshot.repository !== repository || !snapshot.pulls) throw new Error("Wrong lane snapshot repository");
+    return snapshot;
+  }
+
+  private async eligibility(snapshot: LaneSnapshot, view: PrView): Promise<Picked | string> {
+    const { number, headRefOid: head, headRefName: branch } = view;
+    const evidence = snapshot.pulls[number];
+    if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
+    if (evidence.held) return "live merge or refresh";
+    const lane = evidence.owner;
+    if (lane !== null && (!lane.id || lane.id !== lane.ownerId || lane.repository !== snapshot.repository
+      || lane.number !== number || lane.branch !== "refs/heads/" + branch)) throw new Error("Unverified delivery owner for #" + number);
+    const votes = await this.votes(snapshot.repository, number, view.reviewDecision, head);
+    if (votes.blocked) return "human change request";
+    const review = lane?.review;
+    const passed = review?.state === "passed" && review.verdict === "pass" && (review.reviewHeadSha ?? review.provenance) === head;
+    if (!passed && !votes.approved) return "no current-head review";
+    return { number, head, branch, source: passed ? "lane" : "approval", lane: lane?.id };
+  }
+
+  async select(scope?: string, save = true): Promise<Selection> {
+    if (existsSync(this.stateFile)) throw new Error("Selection requires a fresh run directory");
+    const limit = scope === undefined ? undefined : parseReviewedPrs(scope);
+    const repository = await this.repository();
+    const snapshot = this.lanes(repository);
+    const raw = await this.gh(["api", "graphql", "--paginate", "-F", "owner={owner}", "-F", "name={repo}",
+      "-f", "query=query OpenPulls($owner:String!,$name:String!,$endCursor:String) { repository(owner:$owner,name:$name) { "
+        + "pullRequests(first:100,after:$endCursor,states:OPEN,baseRefName:\"main\") { nodes { number state isDraft baseRefName headRefName headRefOid reviewDecision } pageInfo { hasNextPage endCursor } } } }",
+      "--jq", ".data.repository.pullRequests.nodes[] | @json"]);
+    const views = raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PrView).sort((a, b) => a.number - b.number);
+    const seen = new Set<number>();
+    const excluded: Selection["excluded"] = [];
+    const candidates: Picked[] = [];
+    for (const view of views) {
+      const { number } = view;
+      if (!Number.isSafeInteger(number) || number < 1 || seen.has(number) || !/^[a-f0-9]{40}$/.test(view.headRefOid)
+        || typeof view.isDraft !== "boolean" || !view.headRefName || view.state !== "OPEN" || view.baseRefName !== "main") {
+        throw new Error("Invalid or changing open PR list");
+      }
+      seen.add(number);
+      const pin = limit?.find(pair => pair.number === number);
+      const result = limit && !pin ? "outside scope" : pin && !view.headRefOid.startsWith(pin.reviewed) ? "head moved"
+        : view.isDraft ? "draft" : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
+        : await this.eligibility(snapshot, view);
+      if (typeof result === "string") excluded.push({ number, reason: result });
+      else candidates.push(result);
+    }
+    for (const pin of limit ?? []) if (!seen.has(pin.number)) excluded.push({ number: pin.number, reason: "not open against main" });
+    git(this.repo, ["fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main",
+      ...candidates.map(pr => "refs/pull/" + pr.number + "/head")]);
+    const main = git(this.repo, ["rev-parse", "origin/main"]);
+    const fetched = readFileSync(git(this.repo, ["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"]), "utf8").split("\n");
+    if (!fetched.some(line => line.startsWith(main + "\t"))) throw new Error("Main moved during fetch");
+    const result: Selection = { repository, main, scope, candidates, pairs: 0, conflicts: [], chosen: [], excluded, integration: [] };
+    for (const [index, pr] of candidates.entries()) {
+      if (!fetched.some(line => line.startsWith(pr.head + "\t") && line.includes("pull/" + pr.number + "/head"))) {
+        throw new Error("Fetched head moved, reselect #" + pr.number);
+      }
+      const mainConflict = conflicts(this.repo, main, pr.head);
+      let neighbour: number | undefined;
+      for (const earlier of candidates.slice(0, index)) {
+        result.pairs++;
+        if (!conflicts(this.repo, earlier.head, pr.head)) continue;
+        result.conflicts.push([earlier.number, pr.number]);
+        if (result.chosen.some(pair => pair.number === earlier.number)) neighbour ??= earlier.number;
+      }
+      if (mainConflict) {
+        result.integration.push({ number: pr.number, head: pr.head, lane: pr.lane, action: "integration", reason: "main conflict" });
+        excluded.push({ number: pr.number, reason: "main conflict" });
+      } else if (neighbour) excluded.push({ number: pr.number, reason: "conflicts with #" + neighbour });
+      else result.chosen.push({ number: pr.number, reviewed: pr.head });
+    }
+    if (save) writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
+    return result;
+  }
+
+  // The merger asks the seat to perform the writes and reads back the
+  // resulting work IDs. This driver has no board or lane write authority.
+  verifyHandoffs(routes: Handoff[]) {
+    if (!routes.length) return [];
+    const path = join(dirname(this.stateFile), "merge-batch-handoffs.json");
+    const receipts: { number: number; head: string; action: string; laneId?: string; taskId?: string }[] =
+      existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+    return routes.map(route => {
+      const match = receipts.find(receipt => receipt.number === route.number && receipt.head === route.head
+        && receipt.action === route.action && (route.action === "integration" ? receipt.laneId?.trim()
+          : route.lane ? receipt.laneId === route.lane : receipt.taskId?.trim()));
+      if (!match) throw new Error("Missing " + route.action + " handoff for #" + route.number + " at " + route.head);
+      return match;
+    });
+  }
+
+  private routeExclusions(state: RunState) {
+    if (!state.selected) return;
+    const routes = state.handoffs ??= [];
+    for (const row of state.rows) {
+      if (!["deferred", "culprit"].includes(row.status) || routes.some(route => route.number === row.number)) continue;
+      const lane = state.selected.candidates.find(pr => pr.number === row.number)?.lane;
+      const action = row.status === "deferred" ? "integration" : "fix";
+      if (action === "integration" && conflicts(state.work, state.base, row.head)) row.detail = "main conflict";
+      const diagnostic = state.attributionLog.find(entry => entry.prs.includes(row.number))?.diagnostic;
+      routes.push({ number: row.number, head: row.head, lane, action, reason: row.detail, diagnostic });
+    }
+  }
+
+  private async checkSelected(state: RunState, repository: string) {
+    if (!state.selected) return;
+    if (repository !== state.selected.repository) throw new Error("Selection repository changed");
+    const snapshot = this.lanes(repository);
+    for (const row of state.rows.filter(row => row.status === "clean")) {
+      const view = await this.view(row.number);
+      const current = await this.eligibility(snapshot, view);
+      const original = state.selected.candidates.find(pr => pr.number === row.number);
+      if (typeof current === "string" || !original || view.state !== "OPEN" || view.isDraft !== false || view.baseRefName !== "main"
+        || current.head !== row.head || current.branch !== original.branch || current.lane !== original.lane) {
+        throw new Error("Eligibility changed, reselect #" + row.number);
+      }
+    }
+  }
+
+  private requireGate(state: RunState) {
+    if (!state.selected) return;
+    this.verifyHandoffs(state.handoffs ?? []);
+    if (membershipOf(state).length && !validationMatches(state)) throw new Error("Selected membership needs gate --local through delegatus-heavy");
+  }
+
   async build(input: string): Promise<RunState> {
     if (existsSync(this.stateFile)) throw new Error("A batch already exists in this TMPDIR; use a fresh run directory");
-    const pairs = parseReviewedPrs(input);
+    if (input !== "--selected" && existsSync(this.stateFile + ".selection")) throw new Error("Use build --selected for this run");
+    const selected: Selection | undefined = input === "--selected" ? JSON.parse(readFileSync(this.stateFile + ".selection", "utf8")) : undefined;
+    if (selected && JSON.stringify(await this.select(selected.scope, false)) !== JSON.stringify(selected)) throw new Error("Selection changed, reselect");
+    const pairs = selected ? selected.chosen : parseReviewedPrs(input);
+    if (!pairs.length) throw new Error("Empty selection, route integration without building");
     await this.assertGhCapabilities();
     this.identity(this.repo);
     git(this.repo, ["fetch", "origin", "main"]);
     const base = git(this.repo, ["rev-parse", "origin/main"]);
+    if (selected && selected.main !== base) throw new Error("Main changed, reselect");
     const root = mkdtempSync(join(dirname(this.stateFile), "merge-batch-"));
     const branch = `${MERGE_BATCH_BRANCH_PREFIX}${randomUUID()}`;
     const work = join(root, "checkout");
@@ -650,7 +882,7 @@ export class MergeBatch {
     // The worktree sweep removes only checkouts with a record of who made them.
     recordWorktreeProvenance(work, { creator: "merge-batch", id: branch });
     const state: RunState = { version: 3, repo: realpathSync(this.repo), work, branch, base, tip: base,
-      rows: [], gated: null, batch: null, published: null, refreshes: 0, landed: false, building: true, gates: [], attributionLog: [] };
+      selected, handoffs: selected?.integration, rows: [], gated: null, batch: null, published: null, refreshes: 0, landed: false, building: true, gates: [], attributionLog: [] };
     // Save ownership before any batch mutation, so failures remain inspectable.
     this.save(state);
     for (const pair of pairs) {
@@ -667,6 +899,8 @@ export class MergeBatch {
       row.patch = patchId(work, reviewBase, row.head);
       row.status = "clean";
     }
+    if (selected && state.rows.some(row => row.status !== "clean")) throw new Error("Reviewed head changed, reselect");
+    if (selected) await this.checkSelected(state, selected.repository);
     await this.rebuild(state);
     return state;
   }
@@ -719,6 +953,7 @@ export class MergeBatch {
       row.status = "clean"; row.detail = "";
     }
     state.tip = git(state.work, ["rev-parse", "HEAD"]);
+    this.routeExclusions(state);
     delete state.building;
     if (previousMembers && !sameMembership(previousMembers, membershipOf(state))) this.revalidate(state);
     this.save(state);
@@ -913,6 +1148,15 @@ export class MergeBatch {
 
   private async testSubject(state: RunState, files: string[], removed?: number[], stable: false | Record<string, string> = false,
     focus: { sites: TestSite[]; only?: boolean; names?: string[] } = { sites: [] }): Promise<BatchTestRun> {
+    return this.subject(state, removed, async work => {
+      const selected = stable ? files : files.filter(file => existsSync(join(work, file)) && statSync(join(work, file)).isFile());
+      const sample = await this.testSample(work, selected, stable, focus);
+      addUnique(sample.absent ??= [], focus.sites.filter(site => !selected.includes(site.file)));
+      return sample;
+    });
+  }
+
+  private async subject<T>(state: RunState, removed: number[] | undefined, check: (work: string) => Promise<T>): Promise<T> {
     const work = join(dirname(this.stateFile), `test-subject-${randomUUID()}`);
     git(state.work, ["worktree", "add", "--detach", work, state.base]);
     recordWorktreeProvenance(work, { creator: "merge-batch", id: state.branch });
@@ -924,10 +1168,7 @@ export class MergeBatch {
       }
       const install = await this.gateCommand(work, { id: "dependencies", args: ["bun", "install", "--frozen-lockfile"] }, false);
       if (install.code) throw new Error(`${removed ? "PR removal" : "Baseline"} dependency gate cannot run; batch not gated`);
-      const selected = stable ? files : files.filter(file => existsSync(join(work, file)) && statSync(join(work, file)).isFile());
-      const sample = await this.testSample(work, selected, stable, focus);
-      addUnique(sample.absent ??= [], focus.sites.filter(site => !selected.includes(site.file)));
-      return sample;
+      return await check(work);
     } finally { git(state.work, ["worktree", "remove", "--force", work]); }
   }
 
@@ -1130,21 +1371,29 @@ export class MergeBatch {
     // Native main only: candidate-only files and assertions have no baseline
     // observations. This sample has no lifetime beyond this candidate tuple.
     const baseline = await this.testSubject(state, files);
+    const ensureUsable = (sample: BatchTestRun) => {
+      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || site.ambiguous
+        || site.name.startsWith("<runner exit "))) throw new Error("Incomplete or ambiguous batch test evidence");
+      return sample;
+    };
     const inventory = { candidate: validation.candidate, baseline, decisions: validation.decisions, refusal: undefined as string | undefined };
     (state.testInventories ??= []).push(inventory);
     this.save(state);
     const prs = validation.candidate.prs.map(pr => pr.number);
     try {
+      ensureUsable(baseline);
       for (const detector of detectors) {
-        const candidate = await this.testSample(state.work, Object.keys(detector.corpus), detector.corpus);
+        const candidate = ensureUsable(await this.testSample(state.work, Object.keys(detector.corpus), detector.corpus));
         const index = validation.decisions.length;
         const decision = await attributeBatchTests(baseline, candidate, prs,
-          files => this.testSample(state.work, files, detector.corpus),
+          files => this.testSample(state.work, files, detector.corpus).then(ensureUsable),
           (removed, files, sites) => this.testSubject(state, files, removed, detector.corpus, { sites }),
           sites => this.testSubject(state, [...new Set(sites.map(site => site.file))], undefined, false, { sites, only: true }), {
+            halve: !!state.selected,
             memberTests: sites => this.memberTests(state, baseline, sites),
             record: decision => { validation.decisions[index] = decision; this.save(state); },
           });
+        if (state.selected && decision.uncompared?.length) throw new Error("Native main could not establish test identity");
         for (const entry of decision.attributed) state.attributionLog.push({ ...entry, candidate: validation.candidate, source: detector.source });
         this.save(state);
         if (decision.attributed.length) return false;
@@ -1157,12 +1406,68 @@ export class MergeBatch {
     }
   }
 
+  private async isolateDiagnostic(state: RunState, gate: Gate, initial: CommandResult): Promise<AttributionRecord> {
+    // Infrastructure exits and unrelated errors provide no evidence against
+    // this diagnostic. Never put raw compiler or scanner output in PR text.
+    const signature = (result: CommandResult) => {
+      if (!result.code) return null;
+      if (gateCannotRun(gate, result) || (result.code !== 1 && !(gate.id === "tsc" && result.code === 2))) {
+        throw new Error(gate.id + " probe unavailable");
+      }
+      const pattern = gate.id === "tsc" ? /^.*error TS\d+: .+$/m
+        : gate.id === "eslint" ? /^.+:\d+:\d+ [^ ]+: .+$/m : /^(?:commit_content|commit_message|merge_boundary): .+$/m;
+      const line = result.output.match(pattern)?.[0];
+      if (!line || /configuration_error|inspection_error|tool_unavailable|range unreadable/.test(line)) {
+        throw new Error("Unrecognized " + gate.id + " diagnostic");
+      }
+      return gate.id === "privacy" ? line.replace(/: [a-f0-9]{12} /, ": ") : line;
+    };
+    const diagnostic = signature(initial)!;
+    const candidate = candidateOf(state);
+    const members = candidate.prs.map(pr => pr.number);
+    const entry: AttributionRecord = { candidate, source: gate.id, diagnostic, prs: [], reason: "isolated local diagnostic",
+      test: fileFault(gate.id, createHash("sha256").update(diagnostic).digest("hex")), confirmation: [], removals: [] };
+    const probe = async (kept: number[]): Promise<"pass" | "fail"> => {
+      const removed = members.filter(pr => !kept.includes(pr));
+      const result = await this.subject(state, removed, work => this.gateCommand(work, gate));
+      const actual = signature(result);
+      if (actual && actual !== diagnostic) throw new Error("Different diagnostic during " + gate.id + " probe");
+      const outcome = actual ? "fail" : "pass";
+      entry.removals.push({ removed, outcome });
+      return outcome;
+    };
+    if (signature(await this.gateCommand(state.work, gate)) !== diagnostic) throw new Error("Local diagnostic did not repeat");
+    entry.confirmation.push("fail");
+    if (await probe([]) !== "pass") throw new Error("Baseline fails " + gate.id);
+    entry.prs = await halveMembers(members, probe);
+    return entry;
+  }
+
+  private async dropLocal(state: RunState, evidence: AttributionRecord[]) {
+    this.assertCandidate(state);
+    for (const row of state.rows) {
+      const failures = evidence.filter(entry => entry.prs.includes(row.number));
+      if (!failures.length) continue;
+      row.status = "culprit";
+      row.culpritSource = "local bisection";
+      row.detail = failures.map(({ test }) => [test.file, test.suite, test.name, test.occurrence ?? 0].join(" > ")).join(", ");
+    }
+    this.revalidate(state);
+    await this.rebuild(state);
+    return state;
+  }
+
   async gate(options?: { browser?: boolean }): Promise<RunState> {
     const state = this.read();
     if (state.landingIncident) throw new Error(state.landingIncident);
     if (state.mergeIntent) throw new Error("Resume land to reconcile the recorded merge attempt before local validation");
     if (state.revalidationExhausted) throw new Error("Membership revalidation required more than three times");
+    if (state.selected && state.landed) return state;
     this.assertCandidate(state);
+    if (state.selected) {
+      this.verifyHandoffs(state.handoffs ?? []);
+      if (!membershipOf(state).length || validationMatches(state)) return state;
+    }
     if (options) state.browser = options.browser === true;
     while (true) {
       // Nothing from an earlier iteration can certify this tuple. The only
@@ -1178,21 +1483,27 @@ export class MergeBatch {
         const result = await this.gateCommand(state.work, gate);
         if (!result.code) continue;
         if (gateCannotRun(gate, result)) throw new Error(`${gate.id} gate cannot run; batch not gated`);
+        if (state.selected) {
+          const evidence = await this.isolateDiagnostic(state, gate, result);
+          state.attributionLog.push(evidence);
+          return this.dropLocal(state, [evidence]);
+        }
         const row = await this.culprit(state, gate);
         state.attributionLog.push({ test: { file: gate.id, suite: "local gate", name: "failed", kind: "error" },
           prs: [row.number], reason: "local diagnostic only", confirmation: [], removals: [], candidate: candidateOf(state), source: "local gate" });
         this.save(state);
         return state;
       }
+      const start = state.attributionLog.length;
       const testsPassed = await this.validateTests(state, validation, plan);
-      if (!testsPassed) return state;
+      if (!testsPassed) return state.selected ? this.dropLocal(state, state.attributionLog.slice(start)) : state;
       // Heads can move while a gate runs. The snapshot remains reviewed, but
       // this tuple is void when any member becomes ineligible.
       this.assertTip(state);
       if (!sameCandidate(validation.candidate, candidateOf(state))) throw new Error("Candidate changed during validation");
       state.gated = validation;
       this.save(state);
-      if (await this.refresh(state) && !state.gated) continue;
+      if (await this.refresh(state) && !state.gated && !state.selected) continue;
       return state;
     }
   }
@@ -1206,7 +1517,7 @@ export class MergeBatch {
       ...hostedAttributionReport(state)].join("\n");
   }
 
-  private async trustedPrivacy(state: RunState, args: string[], candidate = state.work, base = state.base): Promise<CommandResult> {
+  private async trustedPrivacy(state: RunState, args: string[], candidate = state.work, base = state.base, publication = false): Promise<CommandResult> {
     const trustedWork = join(dirname(this.stateFile), `privacy-main-${randomUUID()}`);
     const stateDir = mkdtempSync(join("/var/tmp", "merge-privacy-state-"));
     let worktreeAdded = false;
@@ -1217,11 +1528,15 @@ export class MergeBatch {
       const modules = join(this.repo, "node_modules");
       if (existsSync(modules)) symlinkSync(modules, join(trustedWork, "node_modules"), "dir");
       const catalog = join(trustedWork, "scripts/privacy-known-value-fingerprints.json");
-      return await this.gateRun(trustedWork, ["bun", "scripts/privacy-publication-gate.ts",
-        "--repository", candidate, "--base", base, ...args], {
-        ...isolatedEnvironment(stateDir, process.env),
-        LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog,
-      });
+      const command = ["bun", "scripts/privacy-publication-gate.ts", "--repository", candidate, "--base", base, ...args];
+      const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(stateDir, process.env), LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog };
+      if (publication && state.selected) {
+        // The machine wrapper locates gate-slot from its cwd and the
+        // temperature helper from HOME. Restore isolation inside its slot.
+        return await this.run(this.repo, [join(homedir(), ".local/bin/delegatus-heavy"), "env", "-C", trustedWork,
+          "HOME=" + env.HOME, ...command], { ...env, HOME: homedir() });
+      }
+      return await this.gateRun(trustedWork, command, env);
     } finally {
       try {
         if (worktreeAdded) git(state.work, ["worktree", "remove", "--force", trustedWork]);
@@ -1233,18 +1548,22 @@ export class MergeBatch {
 
   private async publish(state: RunState, repository: string): Promise<boolean> {
     this.assertCandidate(state);
+    this.requireGate(state);
     const title = mergeBatchTitle(state.rows.filter((row) => row.status === "clean").map((row) => row.number));
     const bodyFile = join(dirname(this.stateFile), "merge-batch-body.md");
     writeFileSync(bodyFile, this.body(state), { mode: 0o600 });
     // Recheck the exact candidate and public body with the pinned main scanner
     // immediately before any push or PR edit.
-    const candidatePrivacy = await this.trustedPrivacy(state, ["--check-commits", "--require-known-values"]);
+    const candidatePrivacy = await this.trustedPrivacy(state, ["--check-commits", "--require-known-values"], state.work, state.base, true);
     if (candidatePrivacy.code) throw new Error("Batch failed the trusted publication gate");
-    const bodyPrivacy = await this.trustedPrivacy(state, ["--require-known-values", "--paths", bodyFile]);
+    const bodyPrivacy = await this.trustedPrivacy(state, ["--require-known-values", "--paths", bodyFile], state.work, state.base, true);
     if (bodyPrivacy.code) throw new Error("Batch PR body failed the publication gate");
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
+    await this.checkSelected(state, repository);
+    this.requireGate(state);
+    this.assertTip(state);
     const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
       "origin", `${state.tip}:refs/heads/${state.branch}`];
     // Main's trusted scanner has already checked the exact candidate and body.
@@ -1277,9 +1596,7 @@ export class MergeBatch {
     const receipt = state.gated;
     const history = state.validationHistory;
     const members = membershipOf(state);
-    const latest = receipt?.carried?.at(-1) ?? (receipt && { main: receipt.candidate.main, tip: receipt.tip });
-    const carry = receipt && latest?.main === state.base && latest.tip === state.tip && sameMembership(receipt.members, members)
-      && sameCandidate(receipt.candidate, { main: receipt.candidate.main, prs: candidateOf(state).prs });
+    const carry = validationMatches(state);
     for (const row of moved) row.status = "head-moved";
     state.base = base;
     if (moved.length) this.revalidate(state);
@@ -1372,17 +1689,17 @@ export class MergeBatch {
     return [...culprits];
   }
 
-  private async reviewsBlock(repository: string, number: number, decision: unknown): Promise<boolean> {
+  private async votes(repository: string, number: number, decision: unknown, head?: string) {
     const reviews = await this.gh(["api", `repos/${repository}/pulls/${number}/reviews?per_page=100`, "--paginate", "--jq",
-      '.[] | {reviewer: .user.login, isBot: (.user.type == "Bot"), state} | @json']);
-    return humanChangesRequested(decision, reviews);
+      '.[] | {reviewer: .user.login, isBot: (.user.type == "Bot"), state, commit_id} | @json']);
+    return reviewVotes(decision, reviews, head);
   }
 
   private async reviewMembers(state: RunState, repository: string): Promise<BatchRow[]> {
     const blocked: BatchRow[] = [];
     for (const row of state.rows.filter(row => row.status === "clean")) {
       const view = await this.view(row.number);
-      if (await this.reviewsBlock(repository, row.number, view.reviewDecision)) {
+      if ((await this.votes(repository, row.number, view.reviewDecision)).blocked) {
         blocked.push(row);
       }
     }
@@ -1422,10 +1739,16 @@ export class MergeBatch {
     if (state.landed) { await this.closeOriginals(state); return state; }
     if (state.revalidationExhausted) throw new Error("Membership revalidation required more than three times");
     this.assertCandidate(state);
-    const unverified = state.rows.find(row => row.status === "culprit" && !["commit attribution", "required check", "human review"].includes(row.culpritSource ?? ""));
+    const unverified = state.rows.find(row => row.status === "culprit" && !["commit attribution", "required check", "human review"].includes(row.culpritSource ?? "")
+      && !(state.selected && row.culpritSource === "local bisection" && state.attributionLog.some(entry =>
+        entry.prs.includes(row.number) && entry.candidate.prs.some(pr => pr.number === row.number && pr.head === row.head)
+        && entry.confirmation.includes("fail")
+        && entry.removals.some(sample => sample.outcome === "fail" && !sample.removed.includes(row.number)
+          && sample.removed.length === entry.candidate.prs.length - 1)
+        && (entry.reason === "member-specific: adds the failing test" || entry.removals.some(sample =>
+          sample.outcome === "pass" && sample.removed.length === entry.candidate.prs.length)))));
     if (unverified) throw new Error(`Exclusion of #${unverified.number} has no verified source. Reconcile any published PR, then build the original reviewed list in a fresh TMPDIR.`);
-    const repository = (await this.gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])).trim();
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error("Invalid repository response");
+    const repository = await this.repository();
     if (state.mergeIntent === state.tip && state.batch) {
       const snapshot = await this.landingSnapshot(state, repository);
       if (snapshot.batch.state === "MERGED") return this.recordLanding(state, snapshot);
@@ -1434,6 +1757,7 @@ export class MergeBatch {
       }
       throw new Error("Recorded merge attempt is still open. Inspect the batch PR and resume land after GitHub confirms the merge.");
     }
+    this.requireGate(state);
     const protection = JSON.parse(await this.gh(["api", `repos/${repository}/branches/main/protection`])) as {
       required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string; app_id?: number | null }[] };
     };
@@ -1448,6 +1772,7 @@ export class MergeBatch {
     while ((state.landPolls ?? 0) < MAX_REQUIRED_CHECK_POLLS) {
       state.landPolls = (state.landPolls ?? 0) + 1;
       this.save(state);
+      this.requireGate(state);
       const clean = state.rows.filter((row) => row.status === "clean");
       if (!clean.length) {
         if (state.batch) await this.gh(["pr", "close", String(state.batch.number), "--comment", "Batch empty after attribution; nothing merged."]);
@@ -1486,7 +1811,7 @@ export class MergeBatch {
           this.revalidate(state);
           await this.rebuild(state); continue;
         }
-        if (await this.reviewsBlock(repository, state.batch!.number, view.reviewDecision)) {
+        if ((await this.votes(repository, state.batch!.number, view.reviewDecision)).blocked) {
           throw new Error("Batch review: human change request outstanding; nothing merged");
         }
         // Refresh the whole member set concurrently at the merge boundary.
@@ -1512,6 +1837,8 @@ export class MergeBatch {
           throw new Error("Batch destination or head changed at merge boundary; nothing merged");
         }
         this.assertCandidate(state);
+        await this.checkSelected(state, repository);
+        this.requireGate(state);
         const before = await this.landingSnapshot(state, repository);
         if (before.batch.state !== "OPEN" || before.batch.isDraft || before.batch.baseRefName !== "main"
           || before.batch.headRefName !== state.branch || before.batch.headRefOid !== state.tip) {
@@ -1666,8 +1993,7 @@ export class MergeBatch {
       if (result.code) throw new Error(`Resolution failed ${gate.id}; no branch pushed`);
     }
     if (!await this.unchanged(row)) { row.status = "head-moved"; this.save(state); return state; }
-    const repository = (await this.gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])).trim();
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error("Invalid repository response");
+    const repository = await this.repository();
     const remote = (await this.gh(["api", `repos/${repository}/pulls/${row.number}`, "--jq", ".head.repo.clone_url"])).trim();
     if (!remote || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?$/.test(remote)) throw new Error("PR branch repository unavailable");
     if (remote.toLowerCase().replace(/\.git$/, "") !== `https://github.com/${repository}`.toLowerCase()) {
@@ -1701,7 +2027,7 @@ function testDecisionReport(decisions: BatchTestDecision[], log: AttributionReco
     "", "Pre-existing failures (permitted):", ...[...existing.values()].map(site => `- ${describe(site)}`),
     "", "Intermittent failures (permitted):", ...[...intermittent.values()].map(site => `- ${describe(site)}`),
     "", "Not compared (native main could not complete the file):", ...[...uncompared.values()].map(site => `- ${describe(site)}`),
-    "", "Local failure attribution diagnostics (membership is unchanged):", ...attributed.map(entry => `- ${evidence(entry)}`),
+    "", "Local failure attribution evidence:", ...attributed.map(entry => `- ${evidence(entry)}`),
     ...unattributed.length ? ["", "Unattributed failures (batch refused):", ...unattributed.map(entry => `- ${describe(entry.test)}: ${entry.reason}`)] : [],
     "", "Historical stale reviewed detectors (recorded by the former stale-copy policy):",
     ...stale.map(entry => `- ${evidence(entry)}`),
@@ -1714,7 +2040,8 @@ export function report(state: RunState): string {
       : row.status === "culprit" ? `culprit ${row.detail}` : row.status === "deferred" ? `needs-review pending resolution (${row.detail})`
       : row.status === "head-moved" ? "left: reviewed head moved or is ineligible" : "left: awaiting publication or required checks";
     return `| #${row.number} | ${result.replace(/[\r\n]/g, " ").replaceAll("|", "\\|")} |`;
-  }), "", "Optional local validation receipts:",
+  }), "", ...(state.selected ? ["Seat handoffs:", ...(state.handoffs ?? []).map(({ number, head, action }) => "#" + number + "@" + head + " " + action),
+    membershipOf(state).length && !validationMatches(state) ? "Full local gate required" : "Local validation receipts:"] : ["Optional local validation receipts:"]),
     ...[...state.validationHistory ?? [], ...state.gated ? [state.gated] : []].flatMap(validation => [
       `- Fully validated: ${JSON.stringify(validation.candidate)}; tip ${validation.tip}`,
       ...(validation.carried ?? []).map(entry => `  - Carried: main ${entry.main}; tip ${entry.tip}; at ${entry.at}`),
@@ -1772,15 +2099,27 @@ if (import.meta.main) {
       }
       mkdirSync(lock); held = true;
       const batch = new MergeBatch(process.cwd(), stateFile);
-      let state: RunState;
-      if (command === "build" && argument) state = await batch.build(argument);
-      else if (command === "gate" && argument === "--local" && (!flags.length || (flags.length === 1 && flags[0] === "--browser"))) {
-        state = await batch.gate({ browser: flags.includes("--browser") });
-      } else if (command === "land") state = await batch.land();
-      else if (command === "resolve" && /^[1-9]\d*$/.test(argument ?? "")) state = await batch.resolve(Number(argument));
-      else throw new Error("Usage: merge-batch.ts build N@sha,... | gate --local [--browser] (diagnostics only) | land | resolve N");
-      output = report(state) + "\n";
-      process.stdout.write(output);
+      if (command === "select" && !flags.length) {
+        process.stdout.write(JSON.stringify(await batch.select(argument), null, 2) + "\n");
+      } else if (command === "handoffs") {
+        const routes = existsSync(stateFile) ? batch.read().handoffs : (JSON.parse(readFileSync(stateFile + ".selection", "utf8")) as Selection).integration;
+        process.stdout.write(JSON.stringify(batch.verifyHandoffs(routes ?? [])) + "\n");
+      } else {
+        let state: RunState;
+        if (command === "build" && argument) state = await batch.build(argument);
+        else if (command === "gate" && argument === "--local" && (!flags.length || (flags.length === 1 && flags[0] === "--browser"))) {
+          if (batch.read().selected) {
+            const admission = await commandRunner(process.cwd(), [process.execPath, join(import.meta.dir, "cpu-admission.ts"), "--reuse-slot"]);
+            if (admission.code) throw new Error("Run selected gate --local through delegatus-heavy");
+          }
+          state = await batch.gate({ browser: flags.includes("--browser") });
+        } else if (command === "land") state = await batch.land();
+        else if (command === "resolve" && /^[1-9]\d*$/.test(argument ?? "")) state = await batch.resolve(Number(argument));
+        else throw new Error("Usage: merge-batch.ts select [N@sha,...] | handoffs | build --selected | build N@sha,... | gate --local [--browser] | land | resolve N");
+        if (command === "gate" && state.selected && !state.gated && !state.landed) process.exitCode = 1;
+        output = report(state) + "\n";
+        process.stdout.write(output);
+      }
     } catch (error) {
       // Child-process failures may carry secret-bearing stdout/arguments.
       output = error instanceof Error && !('stdout' in error) ? `${error.message}\n` : "Batch command failed; inspect the private worktree and run state.\n";

@@ -1,8 +1,8 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
-import { batchView, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
+import { attributeBatchTests, halveMembers, report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
+import { batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -223,3 +223,90 @@ for (const mode of ["new", "modified"] as const) {
     }
   }, 60_000);
 }
+
+test("odd halves recurse on both matching failures, reject interactions and stop on unavailable probes", async () => {
+  const samples: number[][] = [];
+  const found = await halveMembers([1, 2, 3, 4, 5], async kept => {
+    samples.push(kept);
+    return kept.includes(2) || kept.includes(5) ? "fail" : "pass";
+  });
+  expect(samples).toEqual([[1, 2, 3], [4, 5], [1, 2], [3], [1], [2], [4], [5]]);
+  expect(found).toEqual([2, 5]);
+  await expect(halveMembers([1, 2], async () => "pass")).rejects.toThrow("Integration required");
+  await expect(halveMembers([1, 2], async () => { throw new Error("unavailable"); })).rejects.toThrow("unavailable");
+});
+
+test("selected tests isolate both culprits, require lane and task receipts and gate survivors together once", async () => {
+  let types = 0;
+  const f = landingFixture("green", undefined, fixture => {
+    fixture.seed("check.test.ts", "native baseline");
+    return async (cwd, args) => {
+      if (args.includes("tsc")) types++;
+      if (args[3] !== "test") return successfulCommand(args);
+      const bad = ["bad.txt", "also-bad.txt"].some(file => existsSync(join(cwd, file)));
+      return bad ? testResult("check.test.ts", ["regression", "pre-existing"], [])
+        : testResult("check.test.ts", ["pre-existing"], ["regression"]);
+    };
+  });
+  f.addPr(12, "check.test.ts", "candidate regression coverage");
+  const head = f.addPr(13, "bad.txt", "bad");
+  f.addPr(14, "healthy.txt", "healthy");
+  f.addPr(15, "also-bad.txt", "bad");
+  f.addPr(16, "healthy-too.txt", "healthy");
+  f.evidence().pulls[13]!.owner = null;
+  f.saveLanes();
+  f.votes.set(13, JSON.stringify({ reviewer: "one", state: "APPROVED", isBot: false, commit_id: head }));
+  await f.batch.select();
+  await f.batch.build("--selected");
+  const red = await f.batch.gate();
+  expect(red.gated).toBeNull();
+  expect(red.attributionLog.map(entry => entry.prs)).toEqual([[13, 15]]);
+  expect(red.handoffs?.map(route => [route.number, route.lane])).toEqual([[13, undefined], [15, "lane-15"]]);
+  expect(red.handoffs?.every(route => route.reason.includes("regression"))).toBeTrue();
+  await expect(restartBatch(f).gate()).rejects.toThrow("Missing fix");
+  const receipts = red.handoffs!.map(route => ({ ...route, ...(route.lane ? { laneId: route.lane } : { taskId: "repair" }) }));
+  writeFileSync(join(f.root, "merge-batch-handoffs.json"), JSON.stringify(receipts));
+  expect((await restartBatch(f).gate()).gated!.members!.map(row => row.number)).toEqual([12, 14, 16]);
+  const landed = await restartBatch(f).land();
+  expect(types).toBe(2);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged", "culprit", "merged"]);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+}, 30_000);
+
+test.each([1, 75])("selected compiler diagnostic or infrastructure exit %i", async code => {
+  const f = landingFixture("green", async (cwd, args) => args.includes("tsc") && existsSync(join(cwd, "bad.txt"))
+    ? { code, output: "file.ts(1,1): error TS1234: fixture" } : successfulCommand(args));
+  f.addPr(12, "bad.txt", "bad");
+  f.addPr(13, "good.txt", "good");
+  f.evidence();
+  await f.batch.select();
+  await f.batch.build("--selected");
+  if (code === 75) {
+    await expect(f.batch.gate()).rejects.toThrow("cannot run");
+    expect(f.batch.read().handoffs).toEqual([]);
+  } else {
+    const red = await f.batch.gate();
+    expect(red.handoffs).toMatchObject([{ number: 12, action: "fix", diagnostic: expect.stringContaining("TS1234") }]);
+  }
+});
+
+test("a member-added assertion needs native ownership and singleton reproduction", async () => {
+  const added = site("added");
+  const failed = recorded([added]);
+  const check = (owners: number[], reproduce: boolean) => attributeBatchTests(recorded(), failed, [12, 13],
+    async () => failed, async removed => removed.length === 2 || reproduce ? failed : recorded([], [added]), undefined, {
+      halve: true,
+      memberTests: async () => ({ preExisting: [], added: [{ test: added, prs: owners }] }),
+    });
+  expect((await check([12], true)).attributed.map(row => row.prs)).toEqual([[12]]);
+  await expect(check([12], false)).rejects.toThrow("No clearing control");
+  await expect(check([12, 13], true)).rejects.toThrow("No clearing control");
+});
+
+test("missing assertions during halving cannot prove a culprit", async () => {
+  const failure = site("regression");
+  const failed = recorded([failure]), passed = recorded([], [failure]);
+  await expect(attributeBatchTests(passed, failed, [12, 13], async () => failed,
+    async removed => removed.length === 2 ? passed : recorded(), undefined, { halve: true }))
+    .rejects.toThrow("Probe did not report");
+});

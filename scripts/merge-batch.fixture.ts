@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
-import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
+import { report, git, MergeBatch, commandRunner, type CommandRunner, type LaneSnapshot } from "./merge-batch";
 
 import type { TestRun, TestSite } from "./local-gate-tests";
 
@@ -94,11 +94,25 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   let baseAtCreation: string | undefined;
   let batchChecks: Record<string, unknown>[] = [];
   const commands: string[][] = [];
+  const votes = new Map<number, string>();
+  const lanes: LaneSnapshot = { repository: "example/fixture", pulls: {} };
+  const saveLanes = () => writeFileSync(join(f.root, "merge-batch-lanes.json"), JSON.stringify(lanes));
+  const evidence = () => {
+    for (const [number, view] of f.views) {
+      lanes.pulls[number] = { held: false, owner: { id: "lane-" + number, ownerId: "lane-" + number,
+        repository: lanes.repository, number, branch: "refs/heads/" + view.headRefName,
+        review: { state: "passed", verdict: "pass", provenance: String(view.headRefOid) } } };
+    }
+    saveLanes();
+    return lanes;
+  };
   const defaultRun: CommandRunner = async (_cwd, args, env) => {
     commands.push(args);
     if (env?.LLV_STATE_DIR) {
       expect(env.LLV_STATE_DIR).toStartWith("/var/tmp/");
-      expect(env.HOME).toBe(join(dirname(env.LLV_STATE_DIR), "home"));
+      const home = join(dirname(env.LLV_STATE_DIR), "home");
+      if (args[0]?.endsWith("/delegatus-heavy")) expect(args).toContain("HOME=" + home);
+      else expect(env.HOME).toBe(home);
       expect(env.XDG_CONFIG_HOME).toBe(join(dirname(env.LLV_STATE_DIR), "xdg_config_home"));
       expect(env.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
     }
@@ -109,6 +123,16 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     // Local capability discovery makes no forge request or merge attempt.
     if (args[0] === "--version") return f.gh(args);
     calls.push(args);
+    if (args[0] === "repo") return "example/fixture";
+    if (args.some(arg => arg.startsWith("query=query OpenPulls("))) {
+      expect(args).toContain("--paginate");
+      return [...f.views.values()].filter(view => view.state === "OPEN" && view.baseRefName === "main")
+        .map(view => JSON.stringify(view)).join("\n");
+    }
+    if (args[0] === "api" && args[1]!.includes("/reviews?")) {
+      expect(args).toContain("--paginate");
+      return votes.get(Number(args[1]!.split("/").at(-2))) ?? "";
+    }
     const snapshot = args.find(arg => arg.startsWith("query=query LandingSnapshot("));
     if (snapshot) {
       expect(args).toContain("owner=example");
@@ -136,7 +160,6 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       if (forge.credential !== "installation") throw new Error("Requires installation authentication");
       return forge.installationResponse;
     }
-    if (args[0] === "repo") return "example/fixture";
     if (args[0] === "api" && args[1]!.endsWith("branches/main")) return JSON.stringify({ protection: { required_status_checks: { contexts: ["privacy"] } } });
     if (args[0] === "api" && args[1]!.endsWith("branches/main/protection")) return JSON.stringify({ required_status_checks: { contexts: ["privacy"], strict: true } });
     if (args[0] === "api" && args[1]!.includes("/commits/") && args[1]!.includes("/check-runs")) {
@@ -146,10 +169,6 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       return checks.map(check => JSON.stringify({ name: check.name, status: String(check.status).toLowerCase(), conclusion: String(check.conclusion).toLowerCase(),
         detailsUrl: check.detailsUrl, app_id: (check.app as { databaseId?: number; id?: number } | undefined)?.databaseId
           ?? ((check.app as { id?: number } | undefined)?.id), })).join("\n");
-    }
-    if (args[0] === "api" && args[1]!.includes("/reviews?")) {
-      expect(args).toContain("--paginate");
-      return "";
     }
     if (args[0] === "api" && args[1]!.includes("/pulls/") && !isBatchMerge(args)) return "https://github.com/example/fixture.git";
     if (args[0] === "pr" && args[1] === "view" && Number(args[2]) !== 99) return f.gh(args);
@@ -219,7 +238,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   };
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, "https://github.com/example/fixture.git"]);
   const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {});
-  return { ...f, batch, calls, commands, forge, setBatchBase: (base: string) => { batchBase = base; } };
+  return { ...f, batch, calls, commands, forge, votes, evidence, saveLanes, setBatchBase: (base: string) => { batchBase = base; } };
 }
 
 export function seedTrustedPrivacyFiles(f: ReturnType<typeof fixture>): void {
