@@ -68,7 +68,7 @@ import { armTouchGuard, beginCardLift, CARD_LIFT_MS, liftStore } from "./phoneCa
 import { LONG_PRESS_MS, SWIPE_LOCK_PX } from "./swipeIntent";
 import { usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./usePhoneBoard";
 import { OVERVIEW } from "@/components/projectModel";
-import { showOlderTask, useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFinished } from "@/components/kanban/olderFinished";
+import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFinished } from "@/components/kanban/olderFinished";
 
 /*
  * The phone's board as status columns (#2072 slice 4; docs/design/phone-kanban.md
@@ -118,6 +118,7 @@ const SWALLOW_CLICK_MS = 600;
 const DEDUPE_MS = 300;
 
 export interface MobileKanbanProps extends PhoneBoardInput {
+  displayedProjects?: readonly string[];
   /** The attention queue's order (`attentionKey`): the pin walks it as ⚠ does. */
   attention: readonly string[];
   /** The orchestrator card above the tabs; the dock takes its place later (§3.6). */
@@ -872,10 +873,11 @@ type HiddenRow =
 
 /** The phone's form of the tray's older finished section: the count, then
     rows paged in as the end scrolls into view. */
-function PhoneOlderSection({ older, known, projectLabel, onShowTask }: {
+function PhoneOlderSection({ older, known, projectLabel, onOpenTask, onShowTask }: {
   older: OlderFinished;
   known: readonly HiddenRow[];
   projectLabel?: (project: string) => string | null;
+  onOpenTask: (task: BoardTask) => void;
   onShowTask: (task: BoardTask) => void;
 }) {
   const { t } = useLocale();
@@ -889,17 +891,19 @@ function PhoneOlderSection({ older, known, projectLabel, onShowTask }: {
       <p className="m-0 px-4 pb-1 text-label text-muted">{t("kanban.trayOlderCount", { count: older.count })}</p>
       {pages.rows.map((task) => (
         <div key={task.id} data-phone-older-row={task.id} className="flex min-h-14 items-center gap-3 px-4 py-2">
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <button type="button" className="flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-0.5 text-left"
+            aria-label={t("tasks.openTaskAria", { title: titleOf(task.text) })}
+            onClick={() => { if (pages.current(task)) onOpenTask(task); }}>
             <span className="line-clamp-2 text-body font-semibold leading-[1.25] text-primary [overflow-wrap:anywhere]">{titleOf(task.text)}</span>
             <span className="min-w-0 truncate text-label text-muted">
               {[projectLabel?.(task.project) ?? null, statusLabel(t, task.status)].filter(Boolean).join(" · ")}
             </span>
-          </span>
+          </button>
           <button
             type="button"
             data-phone-hidden-show=""
             className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full border border-border bg-card px-3.5 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-            onClick={() => onShowTask(task)}
+            onClick={() => { if (pages.current(task)) onShowTask(task); }}
           >
             {t("kanban.showOnBoard")}
           </button>
@@ -928,12 +932,13 @@ function PhoneOlderSection({ older, known, projectLabel, onShowTask }: {
  * list spans every project, so it is windowed, and each row names its project
  * there.
  */
-function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onShowTask, onClose }: {
+function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onOpenTask, onShowTask, onClose }: {
   rows: readonly HiddenRow[];
   older?: OlderFinished | null;
   nowMs: number;
   projectLabel?: (project: string) => string | null;
   onShowGroup: (card: KanbanCardModel) => void;
+  onOpenTask: (task: BoardTask) => void;
   onShowTask: (task: BoardTask) => void;
   onClose: () => void;
 }) {
@@ -993,7 +998,7 @@ function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onS
           </button>
         ) : null}
         {older?.count ? (
-          <PhoneOlderSection older={older} known={rows} projectLabel={projectLabel} onShowTask={(task) => { onClose(); showOlderTask(task, onShowTask); }} />
+          <PhoneOlderSection key={older.key} onOpenTask={onOpenTask} older={older} known={rows} projectLabel={projectLabel} onShowTask={(task) => { onClose(); onShowTask(task); }} />
         ) : null}
         <p className="px-4 pb-2 pt-1.5 text-label text-muted">{rows.length || older?.count ? t("kanban.trayNote") : t("mobile2.kanban.hiddenNothing")}</p>
       </div>
@@ -1237,7 +1242,7 @@ export function MobileKanban(props: MobileKanbanProps) {
   ], [model]);
   /* Finished tasks the board summary left out count as hidden, and the sheet
      pages them in (docs/design/board-cold-load-summary.md). */
-  const older = useOlderFinished(project ?? OVERVIEW);
+  const older = useOlderFinished(project ?? OVERVIEW, props.displayedProjects);
   const hiddenTotal = hiddenRows.length + (older?.count ?? 0);
   const onHiddenCount = props.onHiddenCount;
   useEffect(() => {
@@ -1519,6 +1524,7 @@ export function MobileKanban(props: MobileKanbanProps) {
           nowMs={now * 1000}
           projectLabel={projectLabel}
           onShowGroup={showGroup}
+          onOpenTask={props.onOpenTask}
           onShowTask={showTask}
           onClose={() => nav.closeSheet()}
         />

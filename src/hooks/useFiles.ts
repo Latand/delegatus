@@ -7,6 +7,7 @@ import { FLOWS_CHANGED_EVENT } from "@/components/flows/flowModel";
 import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/pipelines/pipelineEvents";
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
+import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import { readTeamAuthority, subscribeTeamAuthority } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "@/components/team/workspacesClient";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
@@ -15,7 +16,7 @@ import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, ty
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
 import { FILES_CHANGED_EVENT } from "@/lib/filesEvents";
-import { CREATION_RECEIPT_LIMIT, usableCreationLocators, FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, indexedDbFilesSnapshotStore, type CreationLocator, type CreationLocators, type FilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
+import { CREATION_RECEIPT_LIMIT, usableSnapshot, usableCreationLocators, FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, indexedDbFilesSnapshotStore, type CreationLocator, type CreationLocators, type FilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import type { PipelineCreationReceipt } from "@/lib/pipelines/creationQueue";
 import type { Flow } from "@/lib/flows/types";
 import { EMPTY_FILES_WORK_LINKS, type FilesWorkLinks } from "@/lib/forge/workLinks";
@@ -230,9 +231,10 @@ export interface FilesClientCache {
       map. The board summary row is shown as that record while both carry the
       same revision (docs/design/board-cold-load-summary.md, "Card open").
       Resolves "missing" for an absent task and false for a failed or stale read. */
-  readTaskRecord(id: string): Promise<RecordResult>;
+  catalogEpoch(): number;
+  readTaskRecord(id: string, retry?: boolean): Promise<RecordResult>;
   /** The same for one lane (`GET /api/pipelines/:id`), matched on `boardRevision`. */
-  readPipelineRecord(id: string): Promise<boolean>;
+  readPipelineRecord(id: string, retry?: boolean): Promise<boolean>;
   /** Layer a freshly admitted launch conversation (the client-built
       `spawn:<launchId>` card, issue #919) over the server snapshot without a
       refetch, so the board renders the live window the moment the spawn receipt
@@ -432,6 +434,7 @@ export function createFilesClientCache(
   let requestQueue: Promise<void> = Promise.resolve();
   let authority = hooks.authority?.() ?? null;
   let authorityGeneration = 0;
+  let catalogEpoch = 0;
   let reserved = 0;
   let cards: readonly CreationCard[] = EMPTY_CREATIONS;
   let materializedIds: readonly string[] = EMPTY_CREATION_IDS;
@@ -488,7 +491,8 @@ export function createFilesClientCache(
     } else {
       for (const entry of creations.values()) { entry.stored = undefined; entry.card = { id: entry.locator.id, status: "restoring" }; }
     }
-    if (old) {
+    if (old && old.owner === next?.owner) void hooks.creationStore?.()?.clear(old.owner, old.signature).catch(() => {});
+    if (old || next) {
       pipelineOverlays.clear();
       taskOverlays.clear();
       clearHydrated();
@@ -722,6 +726,9 @@ export function createFilesClientCache(
      carry the same revision; a newer summary row displaces it. Cleared with
      the rest of the cache on a principal change. */
   const hydratedTasks = new Map<string, { task: BoardTask; insert: boolean }>();
+  // A mounted detail reader may outlive the LRU entry it requested.
+  // Re-arm only on explicit retry or a replacement projection.
+  const evicted = new WeakSet<Pipeline | BoardTask>();
   const hydratedPipelines = new Map<string, { pipeline: Pipeline; revision: string }>();
   const mergedTasks = new WeakMap<BoardTask, { full: BoardTask; merged: BoardTask }>();
   const mergedPipelines = new WeakMap<Pipeline, { full: Pipeline; merged: Pipeline }>();
@@ -734,14 +741,20 @@ export function createFilesClientCache(
   let hydratedTaskMemo: { source: readonly BoardTask[]; version: number; rows: BoardTask[] } | null = null;
   let hydratedPipelineMemo: { source: readonly Pipeline[]; version: number; rows: Pipeline[] } | null = null;
   const clearHydrated = () => {
+    catalogEpoch++;
     hydratedTasks.clear();
     hydratedPipelines.clear();
     hydratedVersion += 1;
   };
-  const remember = <V>(map: Map<string, V>, id: string, value: V) => {
+  const remember = <V>(map: Map<string, V>, id: string, value: V, rows: readonly (BoardTask | Pipeline)[]) => {
     map.delete(id);
     map.set(id, value);
-    while (map.size > HYDRATED_LIMIT) map.delete(map.keys().next().value as string);
+    if (map.size > HYDRATED_LIMIT) {
+      const oldest = map.keys().next().value!;
+      map.delete(oldest);
+      const source = rows.find(row => row.id === oldest);
+      if (source) evicted.add(source);
+    }
     hydratedVersion += 1;
   };
   const revisionOf = (row: unknown): string | undefined => (row as { revision?: unknown } | null)?.revision as string | undefined;
@@ -753,7 +766,15 @@ export function createFilesClientCache(
     if (cached?.full === entry.task) return cached.merged;
     /* The summary's own derivations stay: the project its catalog remapped,
        the status finished work projected, the review summary it read. */
-    const merged: BoardTask = { ...entry.task, project: task.project, status: task.status };
+    const full = entry.task;
+    const merged: BoardTask = { ...full, ...task, details: full.details, note: full.note, summary: full.summary };
+    if (task.omitted.assignments) {
+      const positions = task.omitted.positions;
+      if (!positions || positions.length !== task.assignments.length) return task;
+      merged.assignments = [...full.assignments];
+      task.assignments.forEach((row, index) => { merged.assignments[positions[index]!] = row; });
+      merged.doneAdmissions = full.doneAdmissions;
+    }
     if (task.prototypeReview) merged.prototypeReview = task.prototypeReview;
     else delete merged.prototypeReview;
     delete merged.omitted;
@@ -766,7 +787,20 @@ export function createFilesClientCache(
     if (!entry || !pipeline.omitted || !pipeline.boardRevision || entry.revision !== pipeline.boardRevision) return pipeline;
     const cached = mergedPipelines.get(pipeline);
     if (cached?.full === entry.pipeline) return cached.merged;
-    const merged: Pipeline = { ...entry.pipeline, project: pipeline.project, stateDetail: pipeline.stateDetail };
+    const full = entry.pipeline;
+    const runs = new Map(full.runs.map(run => [run.stageId, run]));
+    const merged: Pipeline = {
+      ...full, ...pipeline,
+      stages: full.stages, spec: full.spec, cursor: full.cursor, delivery: full.delivery,
+      graphEdits: full.graphEdits, decisionAnswers: full.decisionAnswers, stageReports: full.stageReports,
+      runs: pipeline.runs.map(run => {
+        const attempts = new Map(runs.get(run.stageId)?.attempts.map(attempt => [attempt.n, attempt]));
+        return { ...run, attempts: run.attempts.map(projected => {
+          const stored = attempts.get(projected.n);
+          return stored ? { ...stored, agentPath: projected.agentPath } : projected;
+        }) };
+      }),
+    };
     delete merged.omitted;
     delete merged.boardRevision;
     mergedPipelines.set(pipeline, { full: entry.pipeline, merged });
@@ -1029,7 +1063,7 @@ export function createFilesClientCache(
             if (!ownsCreation(generation) || !store?.updateCreations) return;
             if (global.raw.secretRequestNotices) return;
             await store.updateCreations(authority!.owner, [], materialized, () => ownsCreation(generation),
-              { version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: global.etag, text: catalogText(global.raw) }, authority!.signature);
+              { authority: authority!, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: global.etag, text: catalogText(global.raw) }, authority!.signature);
             if (!ownsCreation(generation)) return;
             for (const id of materialized) creations.delete(id);
             publishCreations();
@@ -1302,6 +1336,12 @@ export function createFilesClientCache(
           pinOverlayPaths: [...incoming.pinOverlayPaths, ...keptPinRows.map((file) => file.path)],
         }
       : incoming;
+    // ID-only rows have no revision in this catalog. A changed body must
+    // reauthorize them even when the workspace metadata still lags it.
+    catalogEpoch++;
+    for (const [id, entry] of hydratedTasks) {
+      if (entry.insert) { hydratedTasks.delete(id); hydratedVersion++; }
+    }
     snapshot = patchFilesData(snapshot, scopedIncoming);
     appliedGeneration = generation;
     shownBuilt = built;
@@ -1498,6 +1538,10 @@ export function createFilesClientCache(
 
   const applyTask = (task: BoardTask, confirmed = true) => {
     if (disposed) return;
+    if (confirmed && hydratedTasks.get(task.id)?.insert) {
+      hydratedTasks.delete(task.id);
+      hydratedVersion++;
+    }
     taskOverlays.set(task.id, { task, minGeneration: confirmed ? requestedGeneration + 1 : Number.POSITIVE_INFINITY });
     composeTasks();
     publish(undefined, "urgent");
@@ -1535,9 +1579,12 @@ export function createFilesClientCache(
     return read;
   };
 
-  const readTaskRecord = (id: string): Promise<RecordResult> => {
+  const readTaskRecord = (id: string, retry = false): Promise<RecordResult> => {
     const original = serverTasks.find(row => row.id === id);
-    return fullRead<RecordResult>(taskReads, `task:${id}`, revisionOf(original), `/api/tasks?id=${encodeURIComponent(id)}`, (body) => {
+    if (original && !retry && evicted.has(original)) return Promise.resolve(false);
+    const epoch = catalogEpoch;
+    return fullRead<RecordResult>(taskReads, `task:${id}`, original ? revisionOf(original) : String(epoch), `/api/tasks?id=${encodeURIComponent(id)}`, (body) => {
+      if (!original && (epoch !== catalogEpoch || taskOverlays.has(id))) return false;
       const tasks = (body as { tasks?: BoardTask[] } | null)?.tasks;
       if (!Array.isArray(tasks)) return false;
       if (!tasks.length && !original && !serverTasks.some(row => row.id === id)) return "missing";
@@ -1546,21 +1593,30 @@ export function createFilesClientCache(
       const current = serverTasks.find(row => row.id === id);
       if (original && !current) return false;
       if (current && revisionOf(task) !== revisionOf(current)) return false;
-      remember(hydratedTasks, id, { task, insert: !current });
+      const project = canonicalClientProject(task.project, snapshot.projectAliases);
+      if (!current && snapshot.loaded && !snapshot.boardWindow?.omitted[project]?.tasks
+        && !snapshot.projectCatalog.some(row => row.project === project)
+        && !serverTasks.some(row => row.project === project)) return "missing";
+      if (current?.omitted?.assignments && current.omitted.positions?.length !== current.assignments.length) return false;
+      if (current) evicted.delete(current);
+      remember(hydratedTasks, id, { task: project === task.project ? task : { ...task, project }, insert: !current }, serverTasks);
       composeTasks();
       publish(undefined, "urgent");
       return true;
     });
   };
 
-  const readPipelineRecord = (id: string): Promise<boolean> => {
-    const revision = serverPipelines.find(row => row.id === id)?.boardRevision;
+  const readPipelineRecord = (id: string, retry = false): Promise<boolean> => {
+    const source = serverPipelines.find(row => row.id === id);
+    if (!source?.boardRevision || (!retry && evicted.has(source))) return Promise.resolve(false);
+    const revision = source.boardRevision;
     return fullRead<boolean>(pipelineReads, `pipeline:${id}`, revision, `/api/pipelines/${encodeURIComponent(id)}`, (body) => {
       const answer = body as { pipeline?: Pipeline; revision?: unknown } | null;
       if (!answer?.pipeline || answer.pipeline.id !== id || answer.pipeline.omitted || typeof answer.revision !== "string") return false;
       const current = serverPipelines.find(row => row.id === id);
       if (!current || current.boardRevision !== answer.revision) return false;
-      remember(hydratedPipelines, id, { pipeline: answer.pipeline, revision: answer.revision });
+      evicted.delete(current);
+      remember(hydratedPipelines, id, { pipeline: answer.pipeline, revision: answer.revision }, serverPipelines);
       composePipelines();
       publish(undefined, "urgent");
       return true;
@@ -1671,7 +1727,7 @@ export function createFilesClientCache(
     listeners.clear();
   };
 
-  return { creationCards: () => cards, materializedCreationIds: () => materializedIds, reserveCreation, restoreCreations, reconcileCreations, dismissCreation, attachCreationLink, refreshCreationAuthority,
+  return { catalogEpoch: () => catalogEpoch, creationCards: () => cards, materializedCreationIds: () => materializedIds, reserveCreation, restoreCreations, reconcileCreations, dismissCreation, attachCreationLink, refreshCreationAuthority,
     read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, applyPipeline, revertPipeline, applyTask, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readBoardWindow, readTaskRecord, readPipelineRecord, dispose };
 }
 
@@ -1683,6 +1739,8 @@ const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
 const RESTORE_WAIT_MS = 1_500;
 let snapshotStore: FilesSnapshotStore | null = typeof window === "undefined" ? null : indexedDbFilesSnapshotStore();
 let persistedEtag: string | null = null;
+let snapshotEpoch = 0;
+let snapshotSignature = browserCreationAuthority()?.signature;
 let persistScheduled = false;
 let firstPersistDone = false;
 
@@ -1691,6 +1749,7 @@ function newFilesClientCache(): FilesClientCache {
     authority: browserCreationAuthority,
     creationStore: () => snapshotStore,
     accessDenied: (owner) => {
+      snapshotEpoch++;
       persistedEtag = null;
       void snapshotStore?.clear(owner);
     },
@@ -1700,11 +1759,13 @@ function newFilesClientCache(): FilesClientCache {
 function restoreFilesSnapshot(cache: FilesClientCache, store: FilesSnapshotStore | null): Promise<void> {
   if (!store) return Promise.resolve();
   const before = browserCreationAuthority();
+  const epoch = snapshotEpoch;
   const read = store.read().then((record) => {
-    if (!record) return;
+    if (!record || epoch !== snapshotEpoch) return;
     if (record.creations) cache.restoreCreations(record.creations);
     const current = browserCreationAuthority();
-    if (record.creations && (!current || record.creations.owner !== current.owner || record.creations.scope !== current.signature || before?.signature !== current.signature)) return;
+    if (!current || before?.signature !== current.signature || record.authority?.owner !== current.owner
+      || record.authority.signature !== current.signature || !usableSnapshot(record, Date.now())) return;
     if (cache.hydrate(record)) persistedEtag = record.etag;
   }, () => undefined);
   const bound = new Promise<void>((resolve) => setTimeout(resolve, RESTORE_WAIT_MS));
@@ -1715,7 +1776,16 @@ let filesClientCache = newFilesClientCache();
 let snapshotRestore = restoreFilesSnapshot(filesClientCache, snapshotStore);
 
 const creationAuthorityChanged = () => {
+  const signature = browserCreationAuthority()?.signature;
+  const changed = signature !== snapshotSignature;
+  if (changed) {
+    snapshotEpoch++;
+    snapshotSignature = signature;
+    persistedEtag = null;
+    firstPersistDone = false;
+  }
   filesClientCache.refreshCreationAuthority();
+  if (changed && signature) snapshotRestore = restoreFilesSnapshot(filesClientCache, snapshotStore);
   void filesClientCache.reconcileCreations(true);
 };
 subscribeTeamAuthority(creationAuthorityChanged);
@@ -1786,10 +1856,13 @@ function persistFilesSnapshot(): void {
     return;
   }
   if (text.length > FILES_SNAPSHOT_MAX_BYTES) return;
+  const authority = browserCreationAuthority();
+  if (!authority) return;
+  const epoch = snapshotEpoch;
   persistedEtag = current.etag;
-  const owner = browserCreationAuthority()?.signature;
-  void store.write({ version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
-    () => owner === browserCreationAuthority()?.signature).catch(() => { persistedEtag = null; });
+  void store.write({ authority, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
+    () => epoch === snapshotEpoch && authority.signature === browserCreationAuthority()?.signature)
+    .catch(() => { if (epoch === snapshotEpoch) persistedEtag = null; });
 }
 
 /** After the first certified load of a document, on idle time: once. Later
@@ -1814,6 +1887,8 @@ if (typeof document !== "undefined") {
 
 export function resetFilesClientCacheForTests(store: FilesSnapshotStore | null = null): void {
   filesClientCache.dispose();
+  snapshotEpoch++;
+  snapshotSignature = browserCreationAuthority()?.signature;
   snapshotStore = store;
   persistedEtag = null;
   persistScheduled = false;
@@ -1873,6 +1948,10 @@ export function usePipelineRecord(id: string | null | undefined): Pipeline | nul
 
 /** The board summary's window as the client cache holds it
     (docs/design/board-cold-load-summary.md). Stable while it is unchanged. */
+export function readBoardTasks() { return filesClientCache.read().tasks; }
+export function readBoardAliases() { return filesClientCache.read().projectAliases; }
+export function readBoardAuthority() { return snapshotEpoch; }
+
 export function readFilesBoardWindow(): BoardWindow | undefined {
   return filesClientCache.readBoardWindow();
 }
@@ -1898,7 +1977,7 @@ function useFullRecord<T extends { id: string }>(
   pick: (data: FilesData, id: string) => T | null,
   partial: (row: T | null) => boolean,
   revision: (row: T | null) => string,
-  read: (id: string) => Promise<RecordResult>,
+  read: (id: string, retry: boolean) => Promise<RecordResult>,
 ): { record: T | null; read: FullRecordRead; retry: () => void } {
   /* A closed card subscribes to nothing: a board of many cards must not scan
      the task list once per card on every update. */
@@ -1906,15 +1985,19 @@ function useFullRecord<T extends { id: string }>(
   const get = useCallback(() => (id && wanted ? pick(filesClientCache.read(), id) : null), [id, wanted, pick]);
   const record = useSyncExternalStore(subscribe, get, () => null);
   const incomplete = partial(record);
-  const key = id ? `${id}@${revision(record)}` : "";
+  const epoch = useSyncExternalStore(subscribe, () => !record && wanted ? filesClientCache.catalogEpoch() : 0, () => 0);
+  const key = id ? `${id}@${revision(record)}:${epoch}` : "";
   const [attempt, setAttempt] = useState(0);
   const [outcome, setOutcome] = useState<{ key: string; ok: RecordResult } | null>(null);
-  const retry = () => { setOutcome(null); setAttempt(value => value + 1); };
+  const explicitRetry = useRef(false);
+  const retry = () => { explicitRetry.current = true; setOutcome(null); setAttempt(value => value + 1); };
   const settled = outcome?.key === key ? outcome : null;
   useEffect(() => {
     if (!id || !wanted || !incomplete) return;
     let live = true;
-    void read(id).then((ok) => { if (live) setOutcome({ key, ok }); });
+    const manual = explicitRetry.current;
+    explicitRetry.current = false;
+    void read(id, manual).then((ok) => { if (live) setOutcome({ key, ok }); });
     return () => { live = false; };
   }, [id, wanted, incomplete, key, read, attempt]);
   const state = !incomplete ? "ready" : settled?.ok === "missing" ? "missing" : settled?.ok === false ? "failed" : "loading";
@@ -1927,8 +2010,8 @@ const taskPartial = (task: BoardTask | null) => !task || Boolean(task.omitted);
 const pipelinePartial = (pipeline: Pipeline | null) => !pipeline || Boolean(pipeline.omitted);
 const taskRevision = (task: BoardTask | null) => String((task as { revision?: unknown } | null)?.revision ?? "");
 const pipelineRevision = (pipeline: Pipeline | null) => pipeline?.boardRevision ?? "";
-const readTask = (id: string) => filesClientCache.readTaskRecord(id);
-const readPipeline = (id: string) => filesClientCache.readPipelineRecord(id);
+const readTask = (id: string, retry: boolean) => filesClientCache.readTaskRecord(id, retry);
+const readPipeline = (id: string, retry: boolean) => filesClientCache.readPipelineRecord(id, retry);
 
 /** One task's full record for an opened card, editor or link. While not
     `wanted` it reads and subscribes to nothing and answers no record. */
@@ -1938,9 +2021,9 @@ export function useTaskRecord(id: string | null | undefined, wanted: boolean): {
 }
 
 /** One lane's full record while the card holding it, its stage popover or its prompt editor is open. */
-export function usePipelineFullRecord(id: string | null | undefined, wanted: boolean): { pipeline: Pipeline | null; read: FullRecordRead } {
-  const { record, read } = useFullRecord(id, wanted, pickPipeline, pipelinePartial, pipelineRevision, readPipeline);
-  return { pipeline: record, read };
+export function usePipelineFullRecord(id: string | null | undefined, wanted: boolean): { pipeline: Pipeline | null; read: FullRecordRead; retry: () => void } {
+  const { record, read, retry } = useFullRecord(id, wanted, pickPipeline, pipelinePartial, pipelineRevision, readPipeline);
+  return { pipeline: record, read, retry };
 }
 
 /** Roll back a failed optimistic pipeline mutation to the server snapshot. */

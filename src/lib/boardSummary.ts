@@ -132,10 +132,18 @@ export function pruneAssignments(task: BoardTask, lookup: Lookup, seat: SeatRefs
   const rows = task.assignments ?? [];
   if (rows.length <= 1) return rows;
   const known = task.status === "done" && Array.isArray(task.doneAdmissions) ? new Set(task.doneAdmissions) : null;
+  const hidden = task.groupHidden?.admitted ? new Set(task.groupHidden.admitted) : null;
+  let newestLive = -1;
+  let liveAt = Number.NEGATIVE_INFINITY;
+  const ordinary = rows.findIndex(row => row.state !== "failed" && !isSeatConversation(seat, row));
   let newest = -1;
   let newestAt = Number.NEGATIVE_INFINITY;
   rows.forEach((row, index) => {
     const at = parseMs(row.at);
+    if (row.state !== "failed" && (newestLive < 0 || at > liveAt)) {
+      newestLive = index;
+      if (Number.isFinite(at)) liveAt = at;
+    }
     if (newest < 0 || at > newestAt) { newest = index; newestAt = Number.isNaN(at) ? newestAt : at; }
   });
   const seatRow = seat ? seatAssignment(rows, seat) : null;
@@ -143,7 +151,7 @@ export function pruneAssignments(task: BoardTask, lookup: Lookup, seat: SeatRefs
   return rows.filter((row, index) => {
     const first = !signatures.has(signature(row));
     signatures.add(signature(row));
-    return first || index === newest || row.state !== "linked" || row === seatRow || !recordable(row)
+    return first || index === newest || index === newestLive || index === ordinary || unadmitted(row, hidden) || row.state !== "linked" || row === seatRow || !recordable(row)
       || isSeatConversation(seat, row) || unadmitted(row, known) || assignmentResolves(row, lookup)
       || namesWork(row, lookup.workKeys);
   });
@@ -283,11 +291,17 @@ export function taskSummaryRow(task: BoardTask, lookup: Lookup, seat: SeatRefs |
   const pruned = pruneAssignments(task, lookup, seat);
   const keys = new Set(pruned.flatMap(row => admissionKeys(row)));
   const removed = (assignments?.length ?? 0) - pruned.length;
-  const recorded = removed > 0 ? recordedOnlyIn((assignments ?? []).filter(row => !pruned.includes(row)), pruned, attempts) : 0;
+  const retained = new Set(pruned);
+  const positions: number[] = [];
+  const recorded = removed > 0 ? recordedOnlyIn((assignments ?? []).filter((row, index) => {
+    if (!retained.has(row)) return true;
+    positions.push(index);
+    return false;
+  }), pruned, attempts) : 0;
   const clipped = Boolean((note && note.text.length > BOARD_TEXT_CLIP) || (summary && summary.text.length > BOARD_TEXT_CLIP));
   const omitted = {
     ...(details ? { details: true as const } : {}),
-    ...(removed > 0 ? { assignments: removed } : {}),
+    ...(removed > 0 ? { assignments: removed, positions } : {}),
     ...(recorded > 0 ? { recorded } : {}),
     ...(clipped ? { texts: true as const } : {}),
   };
@@ -323,6 +337,11 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
   /* A route resolves only when its canonical target is a conversation the
      feed carries (`resolveLaunchRoute`); the rest cannot reach a card. */
   const launchRoutes = Object.fromEntries(Object.entries(input.launchRoutes ?? {}).filter(([, target]) => ids.has(canonical(target))));
+  // A visible descendant still belongs to the task that owns its parent.
+  for (const file of input.files) {
+    const parent = file.durableLineage?.parentConversationId;
+    if (parent) ids.add(canonical(parent));
+  }
   const lookup: Lookup = { paths, ids, canonical, routes: launchRoutes };
   const seat = input.seat ?? null;
 
@@ -361,36 +380,30 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
     if (!(doneAt < retainedAt)) { carried.add(task.id); continue; }
     const expires = doneAt + DONE_TASK_BOARD_RETENTION_MS;
     const known = Array.isArray(completed.doneAdmissions) ? new Set(completed.doneAdmissions) : null;
-    if ((task.assignments ?? []).some(row => unadmitted(row, known)) || askedAfter(task, expires)) { carried.add(task.id); continue; }
+    if ((task.assignments ?? []).some(row => unadmitted(row, known) || assignmentResolves(row, lookup)) || askedAfter(task, expires)) { carried.add(task.id); continue; }
     if (seat && (seatAssignment(task.assignments ?? [], seat) || seatOnlyTask(task, seat, input.pipelines))) carried.add(task.id);
   }
 
-  const lanes = new Set<string>();
-  const carryLane = (pipeline: Pipeline) => {
-    if (!TERMINAL_LANE.has(pipeline.state) || parseMs(pipeline.closedAt) >= retainedAt
-      || laneTaskIds(pipeline).some(id => carried.has(id))) lanes.add(pipeline.id);
-  };
-  for (const pipeline of input.pipelines) carryLane(pipeline);
-  /* Rules 5 and 6 add tasks once; they never iterate. */
-  const added: string[] = [];
+  // Every scan-visible lane has a Completed list entry or a restore target.
+  // Retain its compact history even when the task itself pages in later.
+  const added = new Set<string>();
   const add = (id: string | null | undefined) => {
-    if (id && !carried.has(id)) { carried.add(id); added.push(id); }
+    if (id && !carried.has(id)) { carried.add(id); added.add(id); }
   };
   for (const pipeline of input.pipelines) {
-    if (lanes.has(pipeline.id) && !TERMINAL_LANE.has(pipeline.state)) for (const id of laneTaskIds(pipeline)) add(id);
+    if (!TERMINAL_LANE.has(pipeline.state) || pipeline.restored || pipeline.unconfirmedHosts?.length
+      || pipeline.merge?.state === "blocked" || pipeline.attentionRoute
+      || pipeline.runs.some(run => run.attempts.some(attempt =>
+        (attempt.agentPath && paths.has(attempt.agentPath)) || (attempt.conversationId && ids.has(canonical(attempt.conversationId)))))) {
+      for (const id of laneTaskIds(pipeline)) add(id);
+    }
   }
   for (const task of input.tasks) {
-    if (!carried.has(task.id) || added.includes(task.id)) continue;
+    if (!carried.has(task.id) || added.has(task.id)) continue;
     if (task.hold?.kind === "task") add(task.hold.ref);
     for (const step of task.steps ?? []) if (step.hold?.kind === "task") add(step.hold.ref);
   }
   for (const notice of input.notices ?? []) add(notice.taskId);
-  /* An added task's own lanes come along, so its card lists what it ran. */
-  if (added.length) {
-    const addedSet = new Set(added);
-    for (const pipeline of input.pipelines) if (laneTaskIds(pipeline).some(id => addedSet.has(id))) lanes.add(pipeline.id);
-  }
-
   /* The identities the task's lane attempts give the card, which a removed
      row's conversation would merge into rather than add to. */
   const attemptIdentities = (taskId: string): Set<string> => {
@@ -404,7 +417,6 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
   const workKeys = new Set<string>();
   const addKey = (key: string | null | undefined) => { if (key) workKeys.add(key); };
   for (const pipeline of input.pipelines) {
-    if (!lanes.has(pipeline.id)) continue;
     for (const run of pipeline.runs) for (const attempt of run.attempts) {
       addKey(attempt.launchId); addKey(attempt.conversationId); addKey(attempt.agentPath);
     }
@@ -420,10 +432,10 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
     if (carried.has(task.id)) tasks.push(taskSummaryRow(task, lookup, seat, attemptIdentities(task.id)));
     else (omitted[task.project] ??= { tasks: 0 }).tasks += 1;
   }
-  const pipelines = input.pipelines.filter(pipeline => lanes.has(pipeline.id))
+  const pipelines = input.pipelines
     .map(pipeline => laneSummary(pipeline, input.revisionOf?.(pipeline.id)));
   const workLinks = input.workLinks ? {
-    pipelines: Object.fromEntries(Object.entries(input.workLinks.pipelines).filter(([id]) => lanes.has(id))),
+    pipelines: input.workLinks.pipelines,
     tasks: Object.fromEntries(Object.entries(input.workLinks.tasks).filter(([id]) => carried.has(id))),
   } : undefined;
   return {

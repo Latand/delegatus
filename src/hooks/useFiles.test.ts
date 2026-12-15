@@ -4,6 +4,7 @@ import { createFilesClientCache, filesApiUrl, filesPollCadence, filesRequestHead
 import { memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import { buildPipeline } from "@/lib/pipelines/store";
 import { laneRouteKey, laneRouteNow } from "@/lib/attention/routeTypes";
+import type { BoardTask } from "@/lib/tasks/types";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 const creationPipeline = (id: string) => buildPipeline({ id, project: "project-a", task: "Accepted work",
@@ -1467,8 +1468,10 @@ test("a task the summary left out is carried for this document once read, and on
     expect(adjusted?.omitted).toEqual({ "project-a": { tasks: 119 }, "project-b": { tasks: 7 } });
     expect(cache.readBoardWindow()).toBe(adjusted);
     expect(cache.read().boardWindow).toEqual(boardWindow);
-    // The next summary keeps it carried for this document.
+    // A new catalog must authorize ID-only work again.
     await cache.revalidate();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1"]);
+    expect(await cache.readTaskRecord("older")).toBe(true);
     expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
     expect(cache.readBoardWindow()?.omitted["project-a"]?.tasks).toBe(119);
     carried = true;
@@ -1506,7 +1509,7 @@ test("Show counts a paged task once through overlay rollback, confirmation and a
     cache.applyTask(older);
     check(true);
     await cache.revalidate();
-    check(true);
+    check(false);
   } finally { cache.dispose(); }
 });
 
@@ -1576,5 +1579,79 @@ test("the board window is normalized beside the summary and a malformed one omit
     window = { retainedAt: "never", textClip: 600, omitted: {} };
     await cache.revalidate();
     expect(cache.read().boardWindow).toBeUndefined();
+  } finally { cache.dispose(); }
+});
+
+test("an omitted task follows the catalog project and expires on replacement, deletion and revoked scope", async () => {
+  let allowed = true;
+  const full = (revision: string) => ({ ...summaryTask("old", revision), omitted: undefined, details: revision, project: "source" });
+  let response = () => Promise.resolve(Response.json({ tasks: [full("v1")] }));
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [], projectAliases: { source: "target" },
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: allowed ? { target: { tasks: 1 } } : {} } }),
+    tasks: () => response(),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    expect(cache.read().tasks[0]?.project).toBe("target");
+    expect(cache.readBoardWindow()?.omitted.target?.tasks).toBe(0);
+    cache.applyTask({ ...full("v2"), project: "target" } as BoardTask);
+    await cache.revalidate();
+    expect(cache.read().tasks).toEqual([]);
+    response = async () => Response.json({ tasks: [] });
+    expect(await cache.readTaskRecord("old")).toBe("missing");
+    let release!: (answer: Response) => void;
+    response = () => new Promise(resolve => { release = resolve; });
+    const pending = cache.readTaskRecord("old");
+    allowed = false;
+    await cache.revalidate();
+    release(Response.json({ tasks: [full("v1")] }));
+    expect(await pending).toBe(false);
+    response = async () => Response.json({ tasks: [full("v2")] });
+    expect(await cache.readTaskRecord("old")).toBe("missing");
+    expect(cache.read().tasks).toEqual([]);
+  } finally { cache.dispose(); }
+});
+
+test("opening a task keeps reconciled and appended assignments in their projected positions", async () => {
+  const projected = [{ conversationId: "successor", state: "linked" }, { conversationId: "handoff", state: "handoff" }];
+  const history = { conversationId: "history", state: "linked" };
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task", "r", { assignments: projected,
+      omitted: { details: true, assignments: 1, positions: [0, 2] } })] }),
+    tasks: () => Response.json({ tasks: [summaryTask("task", "r", { omitted: undefined, details: "Body",
+      assignments: [{ conversationId: "retired" }, history] })] }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task")).toBe(true);
+    expect(cache.read().tasks[0]?.assignments).toEqual([projected[0], history, projected[1]]);
+  } finally { cache.dispose(); }
+});
+
+test("33 lane reads settle at capacity, retain routing and restore attempt content by identity", async () => {
+  const lanes = Array.from({ length: 33 }, (_, index) => ({
+    ...summaryLane("lane-" + index, "r"), restored: true, attentionRoute: { owner: "seat" },
+    runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "current" }] }],
+  }));
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], pipelines: lanes }),
+    pipeline: url => Response.json({ revision: "r", pipeline: {
+      ...creationPipeline(url.split("/").at(-1)!), runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "old", output: "Body" }] }],
+    } }),
+  });
+  try {
+    await cache.revalidate();
+    await Promise.all(lanes.map(lane => cache.readPipelineRecord(lane.id)));
+    const partial = cache.read().pipelines.filter(row => row.omitted);
+    expect(partial).toHaveLength(1);
+    expect(await cache.readPipelineRecord(partial[0]!.id)).toBe(false);
+    expect(requests.filter(url => url.startsWith("/api/pipelines/"))).toHaveLength(33);
+    expect(await cache.readPipelineRecord(partial[0]!.id, true)).toBe(true);
+    expect(cache.read().pipelines.find(row => row.id === partial[0]!.id)).toMatchObject({
+      restored: true, attentionRoute: { owner: "seat" },
+      runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "current", output: "Body" }] }],
+    });
   } finally { cache.dispose(); }
 });

@@ -16,6 +16,7 @@ import { useProjectCuration } from "@/hooks/useProjectCuration";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
 import { useEffectiveFlows } from "@/components/flows/flowModel";
 import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
+import { TaskReadNotice } from "./kanban/FullRecordReader";
 import { useFiles, useTaskRecord } from "@/hooks/useFiles";
 import { ServerReachProvider, useDerivedServerReach } from "@/hooks/serverReach";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
@@ -723,8 +724,10 @@ function ViewerApp() {
      its full record is read and this document treats it as carried, so the
      link lands where the full catalog would have put it
      (docs/design/board-cold-load-summary.md). */
-  const linkMissing = Boolean(!isMobile && pendingTaskLink && loaded && !tasks.some(row => row.id === pendingTaskLink));
-  useTaskRecord(linkMissing ? pendingTaskLink : null, linkMissing);
+  const stackedTask = overviewStackScreens(liftKey).findLast(screen => screen.kind === "task");
+  const linkId = isMobile ? (stackedTask?.kind === "task" && !liftedProject ? stackedTask.id : null) : pendingTaskLink;
+  const linkMissing = Boolean(linkId && loaded && !tasks.some(row => row.id === linkId));
+  const linkedTask = useTaskRecord(linkId, linkMissing);
 
   const openLegatus = useCallback(() => {
     applyProject(OVERVIEW);
@@ -1754,6 +1757,16 @@ function ViewerApp() {
 
   const shell = (
     <div className="flex h-full">
+      {linkMissing ? (
+        <div className="fixed inset-x-3 top-16 z-50 mx-auto flex max-w-md items-center justify-center gap-2 rounded-lg bg-card p-2 shadow-2">
+          {linkedTask.read === "missing" ? <span role="status" data-phone-task-gone="">{t("mobile2.task.gone")}</span>
+            : <TaskReadNotice failed={linkedTask.read === "failed"} retry={linkedTask.retry} />}
+          <button type="button" className="min-h-11 px-2" onClick={() => {
+            if (isMobile) mobileNav.home();
+            else setPendingTaskLink(null);
+          }}>{t("common.close")}</button>
+        </div>
+      ) : null}
       {reloadTo ? <div data-release-reload="" role="status" className="fixed left-1/2 top-16 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2">
         <span>{t("selfUpdate.reconnect.newVersion", { sha: reloadTo })}</span>
         <button type="button" className="rounded-[8px] bg-brand px-3 py-1.5 font-semibold text-on-brand pointer-coarse:min-h-11" onClick={() => window.location.reload()}>{t("selfUpdate.reconnect.reload")}</button>
@@ -1886,7 +1899,7 @@ function ViewerApp() {
             flows={flows}
             loaded={loaded}
             cached={cached}
-            placesKnown={loaded && scopeCertified && !pendingHash}
+            placesKnown={loaded && scopeCertified && !pendingHash && !linkMissing}
             now={clock}
             needsYouCounts={needsYouByProject}
             catalogFailures={catalogFailures}

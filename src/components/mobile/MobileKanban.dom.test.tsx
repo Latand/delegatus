@@ -981,14 +981,20 @@ test("⋯ › Hidden tasks counts the finished tasks the summary left out and pa
   function Feed() { useFiles(); return null; }
   try {
     flushSync(() => feed.render(<Feed />));
-    await sleep(30);
+    const until = async (ready: () => boolean) => {
+      const deadline = performance.now() + 2000;
+      while (!ready()) {
+        if (performance.now() > deadline) throw new Error("Older tasks did not settle");
+        await sleep(0);
+      }
+    };
     const counts: number[] = [];
     const { nav } = mount({ files: [], tasks: [], onHiddenCount: (count) => counts.push(count) });
-    await sleep(10);
+    await until(() => counts.at(-1) === 2);
     // This project's count only; another project's omissions are not this board's.
     expect(counts.at(-1)).toBe(2);
     flushSync(() => nav.openSheet("hidden"));
-    await sleep(20);
+    await until(() => Boolean(dom.document.querySelector("[data-phone-older-row]")));
     const older = q(dom.document.body as unknown as HTMLElement, "[data-phone-older]")!;
     expect(older.getAttribute("data-phone-older")).toBe("2");
     expect(older.textContent).toContain(en("kanban.trayOlderCount", { count: 2 }));

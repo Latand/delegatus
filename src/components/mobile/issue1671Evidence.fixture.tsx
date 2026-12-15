@@ -21,7 +21,7 @@ import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
-import { refreshTeamView } from "@/components/team/teamClient";
+import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
@@ -2197,6 +2197,11 @@ function VoiceFullSheet() {
 }
 /* The team view is read once the fetch double above answers it. */
 if (WORKSPACES) void refreshTeamView();
+if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") {
+  setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } });
+}
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")

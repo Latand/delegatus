@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { OVERVIEW } from "@/components/projectModel";
-import { applyTaskSnapshot, readFilesBoardWindow, subscribeFilesBoardWindow } from "@/hooks/useFiles";
+import { canonicalClientProject } from "@/lib/projects/clientAliases";
+import { readBoardTasks, readBoardAliases, readBoardAuthority, readFilesBoardWindow, subscribeFilesBoardWindow } from "@/hooks/useFiles";
 import type { BoardTask } from "@/lib/tasks/types";
 
 /**
@@ -22,35 +23,46 @@ export interface OlderFinished {
   count: number;
   /** Their upper bound: the summary's retention start. */
   doneBefore: string;
-  /** The project to page, or null for every project (the Overview). */
-  project: string | null;
+  projects: string[];
+  aliases: Record<string, string>;
+  key: string;
+  current: (project: string) => boolean;
 }
 
-/** What the board summary left out for `project` (the Overview sums every
-    project), or null when it left nothing out. */
-export function useOlderFinished(project: string): OlderFinished | null {
+/** The same project set as the visible board, including its effective aliases. */
+export function useOlderFinished(project: string, displayed?: readonly string[]): OlderFinished | null {
   const window = useSyncExternalStore(subscribeFilesBoardWindow, readFilesBoardWindow, () => undefined);
-  if (!window) return null;
-  const overview = project === OVERVIEW;
-  const count = overview
-    ? Object.values(window.omitted).reduce((sum, entry) => sum + entry.tasks, 0)
-    : window.omitted[project]?.tasks ?? 0;
-  return count > 0 ? { count, doneBefore: window.retainedAt, project: overview ? null : project } : null;
+  const aliases = useSyncExternalStore(subscribeFilesBoardWindow, readBoardAliases, readBoardAliases);
+  const authority = useSyncExternalStore(subscribeFilesBoardWindow, readBoardAuthority, readBoardAuthority);
+  return useMemo(() => {
+    if (!window) return null;
+    const projects = (project === OVERVIEW ? displayed ?? [] : [project]).filter(id => window.omitted[id]?.tasks).sort();
+    const count = projects.reduce((sum, id) => sum + window.omitted[id]!.tasks, 0);
+    const key = JSON.stringify([authority, projects, aliases]);
+    const current = (id: string) => authority === readBoardAuthority() && aliases === readBoardAliases()
+      && projects.includes(id) && Boolean(readFilesBoardWindow()?.omitted[id]?.tasks);
+    return count ? { count, doneBefore: window.retainedAt, projects, aliases, key, current } : null;
+  }, [aliases, authority, displayed, project, window]);
 }
 
 export type OlderPages = {
   rows: BoardTask[];
   state: "idle" | "loading" | "failed" | "end";
   more: () => void;
+  current: (task: BoardTask) => boolean;
 };
 
 type Fetcher = (url: string) => Promise<Response>;
 const defaultFetcher: Fetcher = (url) => fetch(url, { cache: "no-store" });
 
 /** The URL of one page; exported for its test. */
-export function olderFinishedUrl(older: Pick<OlderFinished, "project" | "doneBefore">, cursor: string | null, limit = OLDER_FINISHED_PAGE): string {
+export function olderFinishedUrl(older: Pick<OlderFinished, "projects" | "aliases" | "doneBefore">, cursor: string | null, limit = OLDER_FINISHED_PAGE): string {
   const params = new URLSearchParams({ status: "done", doneBefore: older.doneBefore, limit: String(limit) });
-  if (older.project) params.set("project", older.project);
+  const projects = new Set(older.projects);
+  for (const source of Object.keys(older.aliases)) {
+    if (projects.has(canonicalClientProject(source, older.aliases))) projects.add(source);
+  }
+  for (const id of projects) params.append("project", id);
   if (cursor) params.set("cursor", cursor);
   return `/api/tasks?${params.toString()}`;
 }
@@ -63,7 +75,10 @@ export function olderFinishedUrl(older: Pick<OlderFinished, "project" | "doneBef
  * an earlier project or a closed surface is dropped.
  */
 export function useOlderFinishedPages(older: OlderFinished | null, known: ReadonlySet<string>, fetcher: Fetcher = defaultFetcher): OlderPages {
-  const [anchor] = useState(() => older ? { project: older.project, doneBefore: older.doneBefore } : null);
+  const [anchor] = useState(older);
+  const carried = useSyncExternalStore(subscribeFilesBoardWindow, readBoardTasks, readBoardTasks);
+  const excluded = new Set(known);
+  for (const task of carried) excluded.add(task.id);
   const [rows, setRows] = useState<BoardTask[]>([]);
   const [state, setState] = useState<OlderPages["state"]>(anchor ? "idle" : "end");
   const cursor = useRef<string | null>(null);
@@ -73,8 +88,8 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     live.current = true;
     return () => { live.current = false; };
   }, []);
-  const knownRef = useRef(known);
-  useEffect(() => { knownRef.current = known; }, [known]);
+  const current = (task: BoardTask) => live.current && Boolean(anchor?.current(task.project))
+    && !excluded.has(task.id) && !readBoardTasks().some(row => row.id === task.id);
   const more = useCallback(() => {
     if (!anchor || busy.current || state === "end") return;
     busy.current = true;
@@ -85,7 +100,11 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
         if (!response.ok) throw new Error(`tasks page ${response.status}`);
         const body = await response.json() as { tasks?: BoardTask[]; nextCursor?: string | null };
         if (!live.current) return;
-        const page = (body.tasks ?? []).filter((task) => task && typeof task.id === "string" && !knownRef.current.has(task.id));
+        const page = (body.tasks ?? []).flatMap(task => {
+          if (!task || typeof task.id !== "string" || task.status !== "done") return [];
+          const project = canonicalClientProject(task.project, anchor.aliases);
+          return anchor.current(project) ? [{ ...task, project }] : [];
+        });
         setRows((current) => {
           const seen = new Set(current.map((task) => task.id));
           return [...current, ...page.filter((task) => !seen.has(task.id))];
@@ -99,7 +118,7 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
       }
     })();
   }, [anchor, fetcher, state]);
-  return { rows: rows.filter((task) => !known.has(task.id)), state, more };
+  return { rows: rows.filter(task => !excluded.has(task.id)), state, more, current };
 }
 
 /** Calls `onVisible` when the element scrolls into view; without an
@@ -122,11 +141,4 @@ export function useWhenVisible<T extends Element>(onVisible: () => void, enabled
     return () => observer.disconnect();
   }, [enabled]);
   return ref;
-}
-
-/** "Show on board" on a paged row: the row joins the board's tasks first, so
-    the write and its card find it, then the surface's own Show runs. */
-export function showOlderTask(task: BoardTask, show: (task: BoardTask) => void): void {
-  applyTaskSnapshot(task, true);
-  show(task);
 }

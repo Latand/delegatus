@@ -1,6 +1,6 @@
 import { deputyConversationRefsIn, readDeputyFileOrNull } from "@/lib/orchestrator/deputies";
 import { allSeatConversations } from "@/lib/orchestrator/seats";
-import { loadPipelinesForList, pipelineRevision } from "@/lib/pipelines/store";
+import { pipelineRevision } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { SeatRefs } from "@/lib/tasks/groupHide";
 
@@ -36,21 +36,4 @@ export function storedLaneRevision(pipeline: Pipeline): string {
     revisions.set(pipeline, revision);
   }
   return revision;
-}
-
-/** The revision of each stored lane, read from the shared list cache: the
-    record `GET /api/pipelines/:id` hashes, before any read projection (the
-    projection read adds a publication line to `stateDetail`). A lane the
-    cache cannot supply carries no revision, and its card never matches a
-    full read, so it keeps the projected row. */
-export function storedLaneRevisions(): (pipelineId: string) => string | undefined {
-  let byId: Map<string, Pipeline> | null = null;
-  return (pipelineId) => {
-    if (!byId) {
-      byId = new Map();
-      try { for (const pipeline of loadPipelinesForList()) byId.set(pipeline.id, pipeline); } catch { /* no revisions */ }
-    }
-    const stored = byId.get(pipelineId);
-    return stored ? storedLaneRevision(stored) : undefined;
-  };
 }

@@ -3,7 +3,7 @@ import { finishedWorkIndex } from "@/lib/attention/finishedWork";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { stateWriteHealth } from "@/lib/state/diskFull";
 import { boardSummary } from "@/lib/boardSummary";
-import { boardSeatRefs, storedLaneRevisions } from "@/lib/boardSummaryInputs";
+import { boardSeatRefs, storedLaneRevision } from "@/lib/boardSummaryInputs";
 import { withPrototypeReviewSummaries, withoutPrototypeReviews, prototypeReviewNotices, seatDecisionNotices, withNoticeTimers } from "@/lib/prototypeReview/read";
 import { runsElsewhere } from "@/lib/links/linked";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -821,13 +821,16 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      (both viewer instances share one config dir, so skew is a normal
      condition) — that must degrade to "pipelines unavailable", never take
      the whole files poll down with it. */
+  const summaryRead = new URL(request.url).searchParams.get("view") === "summary";
+  const laneRevisions = new Map<string, string>();
   let pipelines: Pipeline[] = [];
   let terminalPipelines: Pipeline[] = [];
   let terminalOwnershipComplete = true;
   let pipelinesError: string | undefined;
   try {
     /* A GET never takes the pipeline lock and never persists (issue #798). */
-    const loaded = routeDependencies.loadPipelinesForProjection();
+    const loaded = routeDependencies.loadPipelinesForProjection(summaryRead
+      ? source => laneRevisions.set(source.id, storedLaneRevision(source)) : undefined);
     pipelines = routeDependencies.filterPipelinesForFileScan(loaded, files, {
       pinnedPaths: visibilityPinnedPaths,
       memberships: registrySnapshot.memberships,
@@ -1059,10 +1062,10 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   /* The board summary (docs/design/board-cold-load-summary.md): the tasks the
      board can draw, the lanes they name, card fields only. The full catalog
      (no `view`) is unchanged. */
-  const summary = new URL(request.url).searchParams.get("view") === "summary"
+  const summary = summaryRead
     ? boardSummary({
       now: Date.now(), files: projected.files, tasks: responseTasks, flows: projected.flows, pipelines: publicPipelines,
-      revisionOf: storedLaneRevisions(),
+      revisionOf: id => laneRevisions.get(id),
       launchRoutes: launchProjection.routes, conversationAliases: registrySnapshot.conversationAliases,
       seat: boardSeatRefs(), notices: [...noticeRows, ...seatDecisions], workLinks: fullWorkLinks,
     }) : null;

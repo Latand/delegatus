@@ -11,7 +11,7 @@ import { cleanTitle, fmtAge } from "@/components/utils";
 import { statusLabel } from "./KanbanCard";
 import type { KanbanCard as KanbanCardModel } from "./kanbanModel";
 import { KanbanPopover } from "./kanbanMenus";
-import { showOlderTask, useOlderFinishedPages, useWhenVisible, type OlderFinished } from "./olderFinished";
+import { useOlderFinishedPages, useWhenVisible, type OlderFinished } from "./olderFinished";
 
 /**
  * Everything the kanban board is not drawing, in one place (#1695 K4b,
@@ -84,7 +84,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
         </div>
       ) : null}
       {older && olderCount ? (
-        <OlderSection older={older} known={offBoard} head={head} onClose={onClose} onShowTask={onShowTask} />
+        <OlderSection key={older.key} older={older} known={offBoard} head={head} onClose={onClose} onShowTask={onShowTask} />
       ) : null}
       {closed.length ? (
         <div className="tray-section" data-tray-section="closed">
@@ -132,7 +132,7 @@ function OlderSection({ older, known, head, onClose, onShowTask }: {
           <span className="t">
             <span className="title">{titleOf(task.text)}</span>
           </span>
-          <button type="button" className="show" onClick={() => { onClose(false); showOlderTask(task, onShowTask); }}>{t("kanban.showOnBoard")}</button>
+          <button type="button" className="show" onClick={() => { if (pages.current(task)) { onClose(false); onShowTask(task); } }}>{t("kanban.showOnBoard")}</button>
         </div>
       ))}
       {pages.state === "failed" ? (

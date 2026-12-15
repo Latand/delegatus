@@ -52712,15 +52712,20 @@ describe("board summary attempt provenance", () => {
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
       status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines : [lane],
+      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: "revision-a" })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
     let summary = false;
-    const out = path.resolve(".artifacts/board-summary-provenance");
+    let refuseNext = false;
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
+      "/api/pipelines/summary-lane": () => {
+        if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
+        return Response.json({ pipeline: lane, revision: "revision-a" });
+      },
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
@@ -52732,6 +52737,7 @@ describe("board summary attempt provenance", () => {
         } | undefined;
         for (const projected of [false, true]) {
           summary = projected;
+          refuseNext = projected;
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
@@ -52745,8 +52751,13 @@ describe("board summary attempt provenance", () => {
             await open.evaluate(element => (element as HTMLElement).click());
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
+            if (projected) {
+              await page.locator('[data-stages-sheet] [data-lane-read="failed"] button').click({ timeout: 10000 });
+            }
+            await page.locator('[data-stages-sheet] [data-tab-stage="build"]').click({ timeout: 10000 });
+            await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
+            await page.locator('[data-stages-sheet] [data-tab-stage="review"]').click();
             if (width !== 390) {
-              await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
               await page.locator("[data-draft-added] summary").click();
               expect(await page.locator("[data-draft-added] pre").innerText()).toContain("Stage instructions remain available.");
             }

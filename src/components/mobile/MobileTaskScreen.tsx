@@ -62,7 +62,7 @@ import { showReceipt } from "./MobileReceipt";
 import type { MobileRowActionTarget } from "./MobileRowActions";
 import { MobileSheet, MobileSheetCell, MobileSheetCells, MobileSheetDivider, MobileSheetRow } from "./MobileSheet";
 import { MobileSeatTickSheet } from "./MobileSeatTickSheet";
-import { FullRecordReader, TaskReadNotice } from "@/components/kanban/FullRecordReader";
+import { TaskReadNotice } from "@/components/kanban/FullRecordReader";
 import { useTaskRecord } from "@/hooks/useFiles";
 import { MobileShell, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { MobileSwipeRow, type MobileRowAction } from "./MobileSwipeRow";
@@ -165,6 +165,7 @@ export interface MobileTaskScreenProps extends PhoneBoardInput {
 type EditField = "title" | "description" | "details";
 
 interface Editing {
+  baseline?: BoardTask;
   field: EditField;
   draft: string;
   /** The field as the edit found it: a save whose stored field still reads
@@ -212,7 +213,7 @@ function FieldEditor({ field, editing, onDraft, onSave, onCancel, onUseTheirs }:
   field: EditField;
   editing: Editing;
   onDraft: (draft: string) => void;
-  onSave: () => void;
+  onSave: (blur?: boolean) => void;
   onCancel: () => void;
   onUseTheirs: () => void;
 }) {
@@ -262,7 +263,7 @@ function FieldEditor({ field, editing, onDraft, onSave, onCancel, onUseTheirs }:
         }}
         onBlur={(event) => {
           if (wrap.current && event.relatedTarget instanceof Node && wrap.current.contains(event.relatedTarget)) return;
-          onSave();
+          onSave(true);
         }}
       />
       {editing.note ? (
@@ -283,7 +284,7 @@ function FieldEditor({ field, editing, onDraft, onSave, onCancel, onUseTheirs }:
         <button type="button" data-phone-task-edit-cancel className={`${button} text-secondary active:bg-sunken`} onPointerDown={keep} onMouseDown={keep} onClick={onCancel}>
           {t("kanban.editCancel")}
         </button>
-        <button type="button" data-phone-task-edit-save className={`${button} bg-accent text-white active:opacity-90`} onPointerDown={keep} onMouseDown={keep} onClick={onSave}>
+        <button type="button" data-phone-task-edit-save className={`${button} bg-accent text-white active:opacity-90`} onPointerDown={keep} onMouseDown={keep} onClick={() => onSave()}>
           {t("kanban.editSave")}
         </button>
       </div>
@@ -646,7 +647,6 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
      whose task the summary left out reads it the same way. */
   const fullTask = useTaskRecord(taskId, task ? Boolean(task.omitted) : props.catalogReady !== false);
   const detailsOmitted = Boolean(task?.omitted?.details);
-  const partialLanes = ordered.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
   const receiptTitle = cleanTitle(title, 48);
   const chipTitle = taskChipTitle(title);
 
@@ -657,25 +657,31 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const activeEdit = useRef<Editing | null>(null);
   activeEdit.current = editing;
   const [detailsOpen, setDetailsOpen] = useMobileScreenState({ kind: "task", id: taskId }, "details", false);
-  const readingDetails = detailsOpen && detailsOmitted && editing?.field !== "details";
+  const readingDetails = detailsOpen && detailsOmitted;
   const startEdit = (field: EditField) => {
     if (!task) return;
     /* Until the full record is here the row opens and says it is loading. */
     if (field === "details" && task.omitted?.details) { setDetailsOpen(true); return; }
     const base = field === "details" ? details : textField(task.text, field);
-    setEditing({ field, draft: field === "title" ? (pendingTitle ? "" : title) : base, base, note: null });
+    setEditing({ field, baseline: field === "details" ? task : undefined, draft: field === "title" ? (pendingTitle ? "" : title) : base, base, note: null });
     if (field === "details") setDetailsOpen(true);
   };
   const save = async (entry: Editing): Promise<void> => {
     const raw = stored.current.get(taskId);
     if (!raw || !task || activeEdit.current !== entry) return;
+    if (entry.field === "details" && (raw.omitted?.details || task.omitted?.details)) return;
     activeEdit.current = null;
     const value = entry.draft.trim();
     setEditing(null);
     let outcome: FieldEditOutcome;
     if (entry.field === "details") {
       if ((task.details ?? "") === value) return;
-      outcome = await controller.edit(raw, { field: "details", value });
+      const theirs = task.details ?? "";
+      if (entry.base !== theirs) {
+        setEditing({ ...entry, base: theirs, baseline: task, note: { kind: "incoming", value: theirs } });
+        return;
+      }
+      outcome = await controller.edit(entry.baseline ?? raw, { field: "details", value });
     } else {
       const field = entry.field;
       if (field === "title" && !value) {
@@ -697,7 +703,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
          operator's draft, and their text beside it. */
       const server = typeof outcome.serverValue === "string" ? outcome.serverValue : "";
       const theirs = entry.field === "details" ? server : textField(server, entry.field);
-      if (theirs !== value) setEditing({ ...entry, base: theirs, note: { kind: "incoming", value: theirs } });
+      if (theirs !== value) setEditing({ ...entry, base: theirs, baseline: outcome.task, note: { kind: "incoming", value: theirs } });
     }
   };
   const editorFor = (field: EditField) => (editing?.field === field ? (
@@ -705,8 +711,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
       field={field}
       editing={editing}
       onDraft={(draft) => setEditing((current) => (current ? { ...current, draft } : current))}
-      onSave={() => {
-        if (editing) void save(editing);
+      onSave={(blur) => {
+        if (editing && !(blur && editing.note?.kind === "incoming")) void save(editing);
       }}
       onCancel={() => setEditing(null)}
       onUseTheirs={() => setEditing((current) => (current?.note?.kind === "incoming" ? { ...current, draft: current.note.value, base: current.note.value, note: null } : current))}
@@ -1455,7 +1461,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
               </div>
               <div data-phone-task-group="history" className="flex shrink-0 flex-col gap-2 empty:hidden">
                 {/* 7. The agent's context and the earlier attempts, folded. */}
-                {partialLanes.length ? <FullRecordReader pipelineIds={partialLanes} /> : null}
+                {editing?.field === "details" && detailsOmitted ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
                 {editorFor("details") ?? (details || detailsOmitted ? (
                   <section data-phone-task-details="" className="shrink-0 overflow-hidden rounded-[12px] bg-card shadow-1">
                     <button

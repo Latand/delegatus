@@ -17015,6 +17015,40 @@ describe("a closed conversation does not come back through Forward or a reload o
    saved catalog applies. The body holds private text: it stays where the
    caller keeps it, and only the aggregate readings leave this test. */
 describe("cold summary", () => {
+  browserTest("an older task opens over Overview, survives reload and distinguishes retry from gone", async () => {
+    const root = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "summary-link");
+    fs.mkdirSync(root, { recursive: true });
+    const date = "2026-10-01T00:00:00.000Z";
+    const old = { id: "older", project: "atlas", text: "Review export history", details: "Archive notes",
+      status: "done", placement: "unplaced", assignments: [], revision: "r1", createdAt: date, updatedAt: date, doneAt: date };
+    let reads = 0;
+    const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [],
+        projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+        boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 1 } } } }),
+      "/api/tasks": (request: Request) => {
+        if (new URL(request.url).searchParams.get("id") !== old.id) return Response.json({ tasks: [] });
+        reads++;
+        return reads === 1 ? new Response(null, { status: 503 }) : Response.json({ tasks: [old] });
+      },
+    });
+    const browser = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      const url = server.base + "?scenario=cold-summary&overview=1#task=";
+      await page.goto(url + old.id);
+      await page.locator("[data-task-read=failed] button").click({ timeout: 10000 });
+      const title = page.locator("[data-phone-task-title]");
+      await title.waitFor({ timeout: 10000 });
+      expect(await title.innerText()).toContain(old.text);
+      await page.screenshot({ path: path.join(root, "opened.png") });
+      await page.reload();
+      await title.waitFor({ timeout: 10000 });
+      expect(reads).toBe(3);
+      await page.goto(url + "gone");
+      await page.locator("[data-phone-task-gone]").waitFor({ timeout: 10000 });
+    } finally { await browser.close(); server.stop(); }
+  }, 90000);
   const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;
   const coldTest = bodyFile ? browserTest : test.skip;
   coldTest("cold summary: the first phone card over a throttled network", async () => {
@@ -17029,9 +17063,16 @@ describe("cold summary", () => {
     const root = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "cold-summary");
     fs.mkdirSync(root, { recursive: true });
     let served = 0;
+    let reused = 0;
+    const { FILES_SNAPSHOT_MAX_BYTES } = await import("@/lib/client/filesSnapshotStore");
+    const cacheable = text.length <= FILES_SNAPSHOT_MAX_BYTES;
     const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
       "/api/files": (request: Request) => {
-        if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
+        if (request.method === "HEAD") return new Response(null, { status: 204 });
+        if (request.headers.get("if-none-match") === etag) {
+          reused++;
+          return new Response(null, { status: 304, headers: { ETag: etag } });
+        }
         served += 1;
         return new Response(gzip, { headers: { "content-type": "application/json", "content-encoding": "gzip", ETag: etag } });
       },
@@ -17048,7 +17089,7 @@ describe("cold summary", () => {
       await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 200_000, uploadThroughput: 200_000 });
       await page.evaluate(() => (window as unknown as { coldRelease: () => void }).coldRelease());
       await page.waitForFunction(() => (window as unknown as { coldFirstCardMs?: number }).coldFirstCardMs !== undefined, undefined, { timeout: 600_000, polling: 100 });
-      await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files")), undefined, { timeout: 600_000, polling: 100 });
+      await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files?view=summary")), undefined, { timeout: 600_000, polling: 100 });
       const reading = await page.evaluate(() => {
         const files = performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/api/files")) as PerformanceResourceTiming[];
         /* The summary read itself: a presence check shares the path. */
@@ -17099,11 +17140,28 @@ describe("cold summary", () => {
           await page.goto(`${server.base}?scenario=cold-summary#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
           await measure(page, cdp, "cold", run);
           /* The saved catalog is written on idle or when the page hides. */
-          await page.waitForTimeout(5_000);
-          await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-          await page.waitForTimeout(3_000);
+          if (cacheable) await page.waitForFunction(async expected => {
+            const databases = await indexedDB.databases();
+            if (!databases.some(db => db.name === "delegatus-boot")) return false;
+            return await new Promise<boolean>(resolve => {
+              const open = indexedDB.open("delegatus-boot");
+              open.onerror = () => resolve(false);
+              open.onsuccess = () => {
+                const db = open.result;
+                const read = db.transaction("snapshot").objectStore("snapshot").get("files");
+                read.onsuccess = () => resolve(read.result?.etag === expected && read.result?.authority?.owner === "solo");
+                read.onerror = () => resolve(false);
+                db.close();
+              };
+            });
+          }, etag, { timeout: 30000 });
+          const before = { reused, served };
           await page.reload({ timeout: 300_000 });
           await measure(page, cdp, "reload", run);
+          if (cacheable) {
+            expect(reused).toBeGreaterThan(before.reused);
+            expect(served).toBe(before.served);
+          } else expect(served).toBeGreaterThan(before.served);
         } finally { await context.close(); }
       }
     } finally { await browser.close(); server.stop(); }
@@ -17112,9 +17170,10 @@ describe("cold summary", () => {
       conditions: { viewport: "390x844", touch: true, locale: "uk", cpuThrottling: 4, network: { bytesPerSecond: 200_000, latencyMs: 150, appliesAfter: "app shell load" }, readingsFrom: "release of the board read", browser: version },
       body: { decodedBytes: Buffer.byteLength(text), gzipBytes: gzip.length, tasks: parsed.tasks?.length ?? 0,
         omittedTasks: Object.values(parsed.boardWindow?.omitted ?? {}).reduce((sum, entry) => sum + entry.tasks, 0), projectTasks: counts.get(project!) ?? 0 },
-      served, readings,
+      served, reused, readings,
     };
     fs.writeFileSync(path.join(root, `readings-${process.env.LLV_COLD_SUMMARY_LABEL ?? "run"}.json`), JSON.stringify(summary, null, 2) + "\n");
     expect(readings.filter((entry) => entry.kind === "cold")).toHaveLength(runs);
+    expect(readings.filter((entry) => entry.kind === "reload")).toHaveLength(runs);
   }, 3_600_000);
 });

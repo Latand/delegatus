@@ -42,7 +42,11 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   document.body.replaceChildren();
 });
-beforeEach(() => {
+beforeEach(async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } });
   resetFilesClientCacheForTests();
 });
 
@@ -57,6 +61,7 @@ const BODY = {
 };
 const ETAG = '"files-v1-abc"';
 const record = (overrides: Partial<{ etag: string; text: string; savedAt: number; version: number }> = {}) => ({
+  authority: { owner: "solo", signature: "solo" },
   version: FILES_SNAPSHOT_VERSION,
   savedAt: Date.now(),
   etag: ETAG,
@@ -202,6 +207,7 @@ test("a snapshot is never painted over an answer this document already has", asy
 test("a stored record is used only while current, fresh, bounded and revalidatable", () => {
   const now = Date.now();
   expect(usableSnapshot(record(), now)).toBe(true);
+  expect(usableSnapshot({ ...record(), authority: undefined }, now)).toBe(false);
   expect(usableSnapshot(record({ version: FILES_SNAPSHOT_VERSION + 1 }), now)).toBe(false);
   expect(usableSnapshot(record({ savedAt: now - FILES_SNAPSHOT_MAX_AGE_MS - 1 }), now)).toBe(false);
   expect(usableSnapshot(record({ etag: "" }), now)).toBe(false);
@@ -518,4 +524,43 @@ test("receipt envelopes merge concurrent documents, survive expired catalogs, an
   expect(usableCreationLocators(maximum)).toBe(true);
   expect(new TextEncoder().encode(JSON.stringify(maximum)).byteLength).toBeLessThan(1024);
   expect(usableCreationLocators({ ...maximum, entries: [...maximum.entries, { id: "ninth" }] })).toBe(false);
+});
+
+test("a receipt-free catalog never paints after an owner switch while network and storage reads are held", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const store = memoryFilesSnapshotStore(record());
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const read = store.read;
+  store.read = async () => { const saved = await read(); await held; return saved; };
+  resetFilesClientCacheForTests(store);
+  const headers: Headers[] = [];
+  globalThis.fetch = ((_url: string, init: RequestInit) => {
+    headers.push(new Headers(init.headers));
+    return new Promise<Response>(() => {});
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  try {
+    flushSync(() => root.render(<Probe />));
+    setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [
+      { id: "second", name: "Other", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: ["other"] },
+    ] });
+    setTeamViewForTests({ mode: "team", me: {
+      id: "member-b", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
+    }, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+    expect(store.current()).toBeNull();
+    release();
+    const deadline = performance.now() + 2000;
+    while (!headers.length && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 0));
+    expect(headers.length).toBeGreaterThan(0);
+    expect(headers.some(row => row.has("if-none-match"))).toBe(false);
+    expect(host.textContent).toBe("empty");
+  } finally {
+    flushSync(() => root.unmount());
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
 });

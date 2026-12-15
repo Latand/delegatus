@@ -44,7 +44,7 @@ import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/TaskSummaryPanel";
 import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText";
 import { CardDrafts } from "./KanbanDrafts";
-import { FullRecordReader, TaskReadNotice } from "./FullRecordReader";
+import { TaskReadNotice } from "./FullRecordReader";
 import { useTaskRecord } from "@/hooks/useFiles";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
@@ -521,8 +521,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const partialRefs = Boolean(card.task?.omitted?.recorded);
   const fullTask = useTaskRecord(card.task?.id, !collapsed && Boolean(card.task?.omitted));
   const detailsOmitted = Boolean(card.task?.omitted?.details);
-  const readingDetails = detailsOpen && detailsOmitted && editing?.field !== "details";
-  const partialLanes = collapsed ? [] : card.pipelines.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
+  const readingDetails = detailsOpen && detailsOmitted;
   /* A completed lane whose merge still moves or stopped on the operator is
      not folded with the finished ones (#2187 §6). */
   const folds = (summary: KanbanPipeline) => ENDED_PIPELINE_STATES.has(summary.pipeline.state) && !laneMergeUnsettled(summary.pipeline);
@@ -821,7 +820,6 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {/* The agent's context, folded away: one row while closed, the whole text
           scrolling inside itself while open, and nothing at all when the task
           has no details (#1834). */}
-      {partialLanes.length ? <FullRecordReader pipelineIds={partialLanes} /> : null}
       {!collapsed && (card.details || editingDetails || detailsOmitted) ? (
         <div className="details" data-details={card.id}>
           <button
@@ -835,6 +833,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             {detailsShown ? <ChevronDown /> : <ChevronRight />}
             <span>{t("kanban.details")}</span>
           </button>
+          {editingDetails && detailsOmitted ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
           {editingDetails ? (
             <CardInlineText
               field="details"

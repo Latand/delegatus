@@ -139,7 +139,7 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
   const nav = createMobileNav(fakeHistory("http://localhost/").host);
   nav.push({ kind: "task", id: subject.id });
   const files = [file(1), ...(extra.files ?? [])];
-  flushSync(() => root.render(
+  const render = (subject: BoardTask) => flushSync(() => root.render(
     <MobileNavContext.Provider value={nav}>
       <MobileTaskScreen
         taskId={subject.id}
@@ -166,7 +166,8 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
       <Receipt />
     </MobileNavContext.Provider>,
   ));
-  return { host: host as unknown as HTMLElement, nav };
+  render(subject);
+  return { host: host as unknown as HTMLElement, nav, render };
 }
 
 const q = (host: HTMLElement, selector: string) => host.querySelector(selector) as unknown as HTMLElement | null;
@@ -806,3 +807,33 @@ for (const recorded of [0, 30]) {
     } finally { globalThis.fetch = realFetch; }
   });
 }
+
+test.each(["", "Local draft"])("a phone details edit preserves %j through partial reads and a conflict", async draft => {
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = (() => Promise.resolve(new Response(null, { status: 503 }))) as typeof fetch;
+  try {
+    const patches: Array<{ id: string; body: PatchBody }> = [];
+    const { host, render } = mount(taskPorts(patches), noPipelinePorts, { ...theTask, details: "Original" });
+    click(q(host, "[data-phone-task-details-toggle]"));
+    click(q(host, "[data-phone-task-details-text]"));
+    const field = q(host, '[data-phone-task-editor="details"] textarea') as HTMLTextAreaElement;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(field, draft);
+      field.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    const next = { ...theTask, revision: "r2" };
+    render({ ...next, details: undefined, omitted: { details: true } });
+    flushSync(() => field.blur());
+    click(q(host, "[data-phone-task-edit-save]"));
+    await sleep(0);
+    expect(patches).toEqual([]);
+    expect(field.value).toBe(draft);
+    render({ ...next, details: "Incoming" });
+    click(q(host, "[data-phone-task-edit-save]"));
+    expect(q(host, "[data-phone-task-edit-note]")?.textContent).toContain("Incoming");
+    expect(patches).toEqual([]);
+    click(q(host, "[data-phone-task-edit-save]"));
+    await sleep(0);
+    expect(patches.map(patch => patch.body)).toEqual([{ details: draft, expectedProject: "fixture", expectedRevision: "r2" }]);
+  } finally { globalThis.fetch = fetcher; }
+});

@@ -1,5 +1,6 @@
 "use client";
 
+import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 import { StageSetupResult } from "@/components/pipelines/StageSetupResult";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -206,7 +207,7 @@ export function StagesSheet(props: {
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [graph]);
+  }, [graph, pipeline.omitted]);
 
   /* Focus lands on the selected stage's pane; closing hands it back to the board. */
   useLayoutEffect(() => {
@@ -259,7 +260,7 @@ export function StagesSheet(props: {
     </>
   );
 
-  const body = (
+  const body = pipeline.omitted ? <LaneReadNotice id={pipeline.id} /> : (
     <>
       {model.showStrip ? (
         <div

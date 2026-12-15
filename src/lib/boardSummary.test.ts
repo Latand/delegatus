@@ -190,7 +190,7 @@ test("the summary carries open tasks, recent finishes and every task a rule name
   // The window moves in whole hours, so an unchanged store rebuilds the same body.
   expect(boardSummary(input({ now: NOW_MS + 59 * 60 * 1000 }))).toEqual(summary);
   expect(boardSummary(input({ now: NOW_MS + 60 * 60 * 1000 })).boardWindow.retainedAt).toBe(iso(NOW_MS - DONE_TASK_BOARD_RETENTION_MS + 60 * 60 * 1000));
-  expect(ids(summary.pipelines)).toEqual(["parked", "recent-done", "running"]);
+  expect(ids(summary.pipelines)).toEqual(["old-done", "parked", "recent-done", "running"]);
   // An alias-mapped route resolves to a carried conversation; the other cannot.
   expect(summary.launchRoutes).toEqual({ "spawn:launch-a": "conversation_alias_0" });
 });
@@ -199,7 +199,7 @@ test("without a readable seat record the seat's expired task is not kept for the
   expect(ids(boardSummary(input({ seat: null })).tasks)).not.toContain("seat");
 });
 
-test("a lane completed outside the window is carried only while a carried task names it", () => {
+test("a carried task retains its completed lane outside the window", () => {
   const named = tasks.map(row => row.id === "open" ? { ...row, hold: { ...row.hold!, ref: "old-lane" } } : row);
   const summary = boardSummary(input({ tasks: named }));
   expect(ids(summary.tasks)).toContain("old-lane");
@@ -219,7 +219,7 @@ test("task rows keep card fields, the stored revision and the board's assignment
   // The resolving row (also the newest) and the first row of the other signature stay.
   expect(open.assignments.map(entry => entry.conversationId)).toEqual([files[0]!.conversationId, "conversation_old-0"]);
   // 30 removed rows hold 29 identities: «old-3» appears twice.
-  expect(open.omitted).toEqual({ details: true, assignments: 30, recorded: 29, texts: true });
+  expect(open.omitted).toEqual({ details: true, assignments: 30, positions: [0, 1], recorded: 29, texts: true });
   const inbox = summary.tasks.find(row => row.id === "inbox")!;
   expect(inbox.omitted).toEqual({ details: true });
   // The stored rows are untouched.
@@ -272,14 +272,22 @@ test("lanes keep attempt skeletons, the latest report per stage and their stored
   expect(pipelines[0]!.runs[0]!.attempts[0]!.input).toBe(LONG);
 });
 
-test("stage previews, stage actions and prompt rendering read the same from a carried lane", () => {
+test("stage previews use the revision-matched lane for the complete prompt", async () => {
   const source = pipelines[0]!;
   const projected = boardSummaryLanes([], [source]).pipelines[0]!;
   expect(stageAgentRowModel(projected, "build")).toEqual(stageAgentRowModel(source, "build"));
   expect(stageIdentity(projected, projected.stages[0]!)).toEqual(stageIdentity(source, source.stages[0]!));
   expect(stageAccess(projected, projected.stages[0]!)).toBe(stageAccess(source, source.stages[0]!));
-  const projectedRole = { ...projected.stages[0]!.effectiveRole!, promptScaffold: source.stages[0]!.effectiveRole!.promptScaffold };
-  expect(renderStagePrompt(projected, projected.stages[0]!, projectedRole, "Relay")).toBe(renderStagePrompt(source, source.stages[0]!, source.stages[0]!.effectiveRole, "Relay"));
+  const cache = createFilesClientCache(async url => url.startsWith("/api/files")
+    ? Response.json({ files: [], tasks: [], pipelines: [{ ...projected, boardRevision: "r1" }] })
+    : Response.json({ pipeline: source, revision: "r1" }));
+  try {
+    await cache.revalidate();
+    expect(await cache.readPipelineRecord(source.id)).toBe(true);
+    const full = cache.read().pipelines[0]!;
+    expect(renderStagePrompt(full, full.stages[0]!, full.stages[0]!.effectiveRole, "Relay")).toBe(renderStagePrompt(source, source.stages[0]!, source.stages[0]!.effectiveRole, "Relay"));
+    expect(full.runs[0]!.attempts[0]!.report).toEqual(source.runs[0]!.attempts[0]!.report);
+  } finally { cache.dispose(); }
   const form = { prompt: "Changed", roleId: "", engine: "codex", model: "other", effort: "high" } as const;
   expect(stageOverrideBody(projected.stages[0]!, form)).toEqual(stageOverrideBody(source.stages[0]!, form));
 });
@@ -339,4 +347,30 @@ test("the summary survives v2 deltas and full resets in the files cache", async 
     await cache.revalidate();
     expect(cache.certifiedGlobal()?.raw).toEqual(JSON.parse(next.body));
   } finally { cache.dispose(); }
+});
+
+test("pruned membership keeps the latest live row, ordinary work and new admissions", () => {
+  const rows = [row("seat"), row("ordinary"), row("new"), row("live", { at: iso(NOW_MS - 5 * 3600000) }),
+    row("failed", { at: iso(NOW_MS - 2 * 3600000), state: "failed" })];
+  const hidden = task("mixed", "assigned", rows, {
+    groupHidden: { by: "operator", at: iso(NOW_MS - DAY), admitted: admissionSnapshot(rows.filter(item => item !== rows[2])) },
+  });
+  const summary = boardSummary(input({ tasks: [hidden] }));
+  expect(summary.tasks[0]!.assignments).toEqual(rows);
+  expect(boardDigest(board(summary.tasks, [], NOW))).toEqual(boardDigest(board([hidden], [], NOW)));
+});
+
+test("expired owners, restored lanes and blocked merges keep their task relationships", () => {
+  const linked = task("linked", "done", [row("fixture_0")]);
+  const expired = ["restored", "blocked", "survivor"].map(id => task(id, "done", []));
+  const lanes = expired.map(item => lane(item.id, "completed", [item.id], {
+    closedAt: iso(NOW_MS - 8 * DAY), restored: item.id === "restored",
+    ...(item.id === "blocked" ? { merge: { state: "blocked" } } : {}),
+    ...(item.id === "survivor" ? { unconfirmedHosts: [{ stageId: "build", attempt: 1, conversationId: null,
+      agentPath: null, paneId: null, operationId: null, detail: "Unconfirmed", at: iso(NOW_MS - DAY) }] } : {}),
+  } as Partial<Pipeline>));
+  const summary = boardSummary(input({ tasks: [linked, ...expired], pipelines: lanes }));
+  expect(ids(summary.tasks)).toEqual(["blocked", "linked", "restored", "survivor"]);
+  expect(ids(summary.pipelines)).toEqual(ids(lanes));
+  expect(board(summary.tasks, [], NOW).unlinked.map(card => card.id)).toEqual(board([linked], [], NOW).unlinked.map(card => card.id));
 });

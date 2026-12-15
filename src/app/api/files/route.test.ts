@@ -116,7 +116,11 @@ beforeEach(() => {
   setFileCatalogMembershipProbeForTests(async () => null);
   setFilesResponseDependenciesForTests({
     loadFlows: () => flowsStore() as never,
-    loadPipelinesForProjection: () => pipelinesStore() as never,
+    loadPipelinesForProjection: onSource => {
+      const rows = pipelinesStore() as Pipeline[];
+      if (onSource) for (const row of rows) onSource(row);
+      return rows;
+    },
     loadArchivedPipelinesForOwnership: (ids) => archivedOwnershipStore(ids),
     filterPipelinesForFileScan: (pipelines: readonly Pipeline[]) => pipelineVisibility([...pipelines]) as Pipeline[],
     /* Frozen as production hands it out: the shared task list. A files read
@@ -3679,6 +3683,8 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
     /* The board summary (docs/design/board-cold-load-summary.md): stage
        scaffolds have no browser reader, and an editable lane keeps its prompt. */
     expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    const { pipelineRevision } = await import("@/lib/pipelines/store");
+    expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
     expect(data.pipelines[0].omitted).toEqual({ texts: true });
     expect(data.pipelines[0].runs[0].attempts[0]).toEqual({
       ...full.pipelines[0].runs[0].attempts[0], input: null, output: null,

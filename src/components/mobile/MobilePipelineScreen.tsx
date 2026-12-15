@@ -56,7 +56,6 @@ import { MobileSheet, MobileSheetDivider, MobileSheetRow } from "./MobileSheet";
 import { MobileShell, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { useMobileNav, useMobileNavStore, useMobileScreenState, useMobileScrollMemory, useSheetSelection } from "./mobileNav";
 import { takeRequestedStage } from "./pipelineStageRequest";
-import { FullRecordReader } from "@/components/kanban/FullRecordReader";
 
 /*
  * One pipeline on the phone: the Stages view (#2072 slice 6,
@@ -802,9 +801,6 @@ export function MobilePipelineScreen({
       ) : undefined}
     >
       <div ref={body} data-mobile2-pipeline-body className="kb flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4 pt-1">
-        {/* The lane screen is an opened lane: its full record replaces the
-            summary row (docs/design/board-cold-load-summary.md). */}
-        {pipeline.omitted ? <FullRecordReader pipelineIds={[pipeline.id]} /> : null}
         <StagesSheet
           presentation="screen"
           title={title}

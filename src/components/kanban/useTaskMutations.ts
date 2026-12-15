@@ -443,7 +443,12 @@ export class TaskStatusMutations {
       return { kind: "failed", field, error, status, ...(code ? { code } : {}) };
     };
     let guard = fenced ? this.fenceFor(task, lineage) : this.guardFor(task);
-    if (!guard && !fenced) {
+    // A queued edit may outlive its render. A later poll cannot advance
+    // the details fence until the full value has been compared.
+    if (field === "details" && !fenced) {
+      const revision = revisionOf(task);
+      guard = revision ? { project: task.project, revision } : null;
+    } else if (!guard && !fenced) {
       const stored = await this.readSafely(id);
       if (!stored) return failed(404, "task not found");
       this.remember(stored);

@@ -124,6 +124,7 @@ export { kanbanColumnTracks, kanbanLayoutMode, kanbanLayoutModeBeside, type Kanb
  * board a project renders.
  */
 export interface KanbanOverviewScope {
+  projects?: readonly string[];
   /** Display name per project key, for the label each card carries. */
   names: Readonly<Record<string, string>>;
   /** The card's label opens that project's own board. */
@@ -1136,8 +1137,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   /* Drafts belong to the board, keyed by card, so a card that re-ranks, moves
      or re-renders keeps what the operator typed. A refused save keeps the
      draft for Retry; text an agent wrote meanwhile is offered beside it. */
-  const [editing, setEditing] = useState<ReadonlyMap<string, { field: EditField; draft: string; base: string }>>(NO_EDITS);
-  const [failedEdits, setFailedEdits] = useState<ReadonlyMap<string, { field: EditField; draft: string; base: string; message: string }>>(NO_EDITS);
+  const [editing, setEditing] = useState<ReadonlyMap<string, { field: EditField; draft: string; baseline?: BoardTask; base: string }>>(NO_EDITS);
+  const [failedEdits, setFailedEdits] = useState<ReadonlyMap<string, { field: EditField; draft: string; baseline?: BoardTask; base: string; message: string }>>(NO_EDITS);
   const [incomingEdits, setIncomingEdits] = useState<ReadonlyMap<string, { field: EditField; value: string }>>(NO_EDITS);
   const editingRef = useRef(editing);
   editingRef.current = editing;
@@ -1165,15 +1166,15 @@ export function KanbanBoard(props: KanbanBoardProps) {
     if (retained) setFailedEdits((current) => withEntry(current, card.id, undefined));
     setIncomingEdits((current) => withEntry(current, card.id, undefined));
     setEditing((current) => withEntry(current, card.id, retained
-      ? { field, draft: retained.draft, base: retained.base }
+      ? { field, draft: retained.draft, base: retained.base, baseline: retained.baseline }
       /* A borrowed title (a placeholder no agent will name) is where the
          rename starts, so accepting it as shown makes it the task's own. */
-      : { field, draft: field === "title" ? (card.titlePending ? "" : card.title) : base, base }));
+      : { field, baseline: field === "details" ? task : undefined, draft: field === "title" ? (card.titlePending ? "" : card.title) : base, base }));
     if (field === "description" || field === "details") setCardFolds((current) => withCardOpen(current, card.id, true));
   }, []);
   /* `base` is the field as the edit found it: a save whose stored field still
      reads `base` goes onto the stored text, whatever else moved there. */
-  const saveText = useCallback(async (cardId: string, field: EditField, draft: string, base?: string): Promise<void> => {
+  const saveText = useCallback(async (cardId: string, field: EditField, draft: string, base?: string, baseline?: BoardTask): Promise<void> => {
     const card = cardsByIdRef.current.get(cardId);
     const raw = card?.task ? tasksById.current.get(card.task.id) : undefined;
     if (!card || !raw) return;
@@ -1182,21 +1183,31 @@ export function KanbanBoard(props: KanbanBoardProps) {
       /* Its own field: this write carries `details` and nothing else, so the
          task's text is left exactly as stored (#1834). An empty draft clears
          it, and the card's row then disappears. */
-      const stored = effectiveById.current.get(raw.id)?.details ?? raw.details ?? "";
+      const currentTask = effectiveById.current.get(raw.id) ?? raw;
+      if (raw.omitted?.details || currentTask.omitted?.details) {
+        setEditing(current => withEntry(current, cardId, { field, draft, base: base ?? "", baseline }));
+        return;
+      }
+      const stored = currentTask.details ?? "";
       const found = base ?? stored;
       if (stored === value) {
         setFailedEdits((current) => withEntry(current, cardId, undefined));
         return;
       }
       setFailedEdits((current) => withEntry(current, cardId, undefined));
-      const outcome: FieldEditOutcome = await controller.edit(raw, { field: "details", value });
+      if (found !== stored) {
+        setEditing(current => withEntry(current, cardId, { field, draft, base: stored, baseline: currentTask }));
+        setIncomingEdits(current => withEntry(current, cardId, { field, value: stored }));
+        return;
+      }
+      const outcome: FieldEditOutcome = await controller.edit(baseline ?? raw, { field: "details", value });
       if (outcome.kind === "failed") {
         flash(cardId);
-        setFailedEdits((current) => withEntry(current, cardId, { field, draft, base: found, message: /[.!?…]$/.test(outcome.error.trim()) ? outcome.error.trim() : `${outcome.error.trim()}.` }));
+        setFailedEdits((current) => withEntry(current, cardId, { field, draft, base: found, baseline, message: /[.!?…]$/.test(outcome.error.trim()) ? outcome.error.trim() : `${outcome.error.trim()}.` }));
       } else if (outcome.kind === "conflict") {
         const theirs = typeof outcome.serverValue === "string" ? outcome.serverValue : "";
         if (theirs === value) return;
-        setEditing((current) => withEntry(current, cardId, { field, draft, base: theirs }));
+        setEditing((current) => withEntry(current, cardId, { field, draft, base: theirs, baseline: outcome.task }));
         setIncomingEdits((current) => withEntry(current, cardId, { field, value: theirs }));
       } else {
         setIncomingEdits((current) => withEntry(current, cardId, undefined));
@@ -1237,13 +1248,13 @@ export function KanbanBoard(props: KanbanBoardProps) {
     if (outcome.kind !== "saved") dismiss(receiptId);
     if (outcome.kind === "failed") {
       flash(cardId);
-      setFailedEdits((current) => withEntry(current, cardId, { field, draft, base: found, message: /[.!?…]$/.test(outcome.error.trim()) ? outcome.error.trim() : `${outcome.error.trim()}.` }));
+      setFailedEdits((current) => withEntry(current, cardId, { field, draft, base: found, baseline, message: /[.!?…]$/.test(outcome.error.trim()) ? outcome.error.trim() : `${outcome.error.trim()}.` }));
     } else if (outcome.kind === "conflict") {
       /* An agent wrote this field meanwhile: the editor comes back with the
          operator's draft, and their text beside it. */
       const theirs = textField(typeof outcome.serverValue === "string" ? outcome.serverValue : "", field);
       if (theirs === value) return;
-      setEditing((current) => withEntry(current, cardId, { field, draft, base: theirs }));
+      setEditing((current) => withEntry(current, cardId, { field, draft, base: theirs, baseline: outcome.task }));
       setIncomingEdits((current) => withEntry(current, cardId, { field, value: theirs }));
     } else {
       setIncomingEdits((current) => withEntry(current, cardId, undefined));
@@ -1252,13 +1263,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const commitEdit = useCallback((cardId: string) => {
     const entry = editingRef.current.get(cardId);
     if (!entry) return;
+    if (entry.field === "details" && incomingRef.current.has(cardId)) return;
     /* Enter or Save keeps the operator on the card; leaving the field for
        somewhere else leaves focus where they put it. */
     const editor = rootRef.current?.querySelector(`.card[data-id="${cssEscape(cardId)}"] [data-card-editor]`)?.closest(".editor");
     if (editor && editor.contains(document.activeElement)) pendingCardFocus.current = { cardId, fallback: null, always: true };
     setEditing((current) => withEntry(current, cardId, undefined));
     setIncomingEdits((current) => withEntry(current, cardId, undefined));
-    void saveText(cardId, entry.field, entry.draft, entry.base);
+    void saveText(cardId, entry.field, entry.draft, entry.base, entry.baseline);
   }, [saveText]);
   const cancelEdit = useCallback((cardId: string) => {
     pendingCardFocus.current = { cardId, fallback: null, always: true };
@@ -1276,7 +1288,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const failed = failedRef.current.get(cardId);
     if (!failed) return;
     setFailedEdits((current) => withEntry(current, cardId, undefined));
-    void saveText(cardId, failed.field, failed.draft, failed.base);
+    void saveText(cardId, failed.field, failed.draft, failed.base, failed.baseline);
   }, [saveText]);
   const discardEdit = useCallback((cardId: string) => {
     pendingCardFocus.current = { cardId, fallback: null, always: true };
@@ -1305,12 +1317,12 @@ export function KanbanBoard(props: KanbanBoardProps) {
       const card = cardsByIdRef.current.get(cardId);
       const raw = card?.task ? allTasks.find((task) => task.id === card.task!.id) : undefined;
       /* A write of this device still ahead of the poll is not an agent's text. */
-      if (!raw || controller.pending(raw.id)) continue;
+      if (!raw || controller.pending(raw.id) || (entry.field === "details" && raw.omitted?.details)) continue;
       const shown = controller.edits().get(raw.id);
       if (entry.field === "details" ? shown?.details !== undefined : shown?.text !== undefined) continue;
       const theirs = entry.field === "details" ? (raw.details ?? "") : textField(raw.text, entry.field);
       if (theirs === entry.base) continue;
-      nextEditing.set(cardId, { ...entry, base: theirs });
+      nextEditing.set(cardId, { ...entry, base: theirs, baseline: raw });
       changed = true;
       if (theirs !== entry.draft.trim()) nextIncoming = withEntry(nextIncoming, cardId, { field: entry.field, value: theirs });
     }
@@ -2826,7 +2838,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
   );
   /* Finished tasks the board summary left out count as hidden, and the tray
      pages them in (docs/design/board-cold-load-summary.md). */
-  const older = useOlderFinished(project);
+  const older = useOlderFinished(project, props.overview?.projects);
   const hiddenCount = model.hiddenGroups.length + model.offBoard.length + closedFiles.length + (older?.count ?? 0);
   const restoreConversation = useCallback((file: FileEntry) => {
     props.onRestoreConversation?.(file);

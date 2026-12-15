@@ -5331,6 +5331,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "mobile2.task.draft": "Новий агент, ще не запущений",
   "mobile2.task.openPipeline": "Відкрити пайплайн",
   "mobile2.task.openStage": "Відкрити розмову етапу {stage}",
+  "kanban.laneReadFailed": "Не вдалося прочитати конвеєр.",
   "kanban.taskReadFailed": "Не вдалося прочитати задачу.",
   "mobile2.task.gone": "Цієї задачі вже немає на дошці.",
   "mobile2.task.showOnBoard": "Показати на дошці",

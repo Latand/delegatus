@@ -43,7 +43,13 @@ afterEach(() => {
   document.body.replaceChildren();
   observed = null;
 });
-const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
+async function committed(selector: string) {
+  const deadline = performance.now() + 2000;
+  while (!document.querySelector(selector)) {
+    if (performance.now() > deadline) throw new Error("Missing committed row " + selector);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+}
 
 function finished(id: string): BoardTask {
   return { id, project: "fixture", status: "done", text: `Finished ${id}\nOlder work`, placement: "unplaced", assignments: [],
@@ -59,7 +65,7 @@ function mount(offBoard: BoardTask[], shown: BoardTask[]) {
   roots.push(root);
   const render = () => flushSync(() => root.render(
     <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={offBoard} closed={[]}
-      older={{ count: 3, doneBefore: "2026-11-28T12:00:00.000Z", project: "fixture" }}
+      older={{ count: 3, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: id => id === "fixture" }}
       nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
       onShowTask={(task) => shown.push(task)} onRestore={() => {}} />,
   ));
@@ -85,14 +91,14 @@ test("the tray counts older finished tasks and pages them in as the section's en
     expect(asked).toEqual([]);
 
     scrollIntoView();
-    await tick();
+    await committed("[data-older-task=one]");
     view.render();
     expect(asked).toEqual(["/api/tasks?status=done&doneBefore=2026-11-28T12%3A00%3A00.000Z&limit=50&project=fixture"]);
     // A row the board already carries is not listed twice.
     expect([...tray().querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"))).toEqual(["one"]);
 
     scrollIntoView();
-    await tick();
+    await committed("[data-older-task=two]");
     view.render();
     expect(asked[1]).toContain("cursor=cursor-1");
     expect([...tray().querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"))).toEqual(["one", "two"]);
@@ -114,15 +120,77 @@ test("a failed page says so and retries on demand, keeping the rows already read
     const view = mount([], []);
     const tray = () => document.querySelector<HTMLElement>(".hidden-tray")!;
     scrollIntoView();
-    await tick();
+    await committed("[data-older-failed]");
     view.render();
     const failed = tray().querySelector<HTMLElement>("[data-older-failed]");
     expect(failed?.getAttribute("role")).toBe("alert");
     fail = false;
     flushSync(() => failed!.querySelector<HTMLElement>(".show")!.click());
-    await tick();
+    await committed("[data-older-task=late]");
     view.render();
     expect([...tray().querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"))).toEqual(["late"]);
     expect(tray().querySelector("[data-older-failed]")).toBeNull();
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("Overview pages only displayed projects and discards old rows and delayed pages on a scope change", async () => {
+  const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const { useOlderFinished } = await import("./olderFinished");
+  const { OVERVIEW } = await import("@/components/projectModel");
+  const realFetch = globalThis.fetch;
+  const asked: string[][] = [];
+  const carried = ["current-seat", "former-seat", "deputy", "resurfaced"].map(finished);
+  let resolve!: (r: Response) => void;
+  const pending = new Promise<Response>(finish => { resolve = finish; });
+  const shown: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    if (url.startsWith("/api/files")) return Response.json({ files: [], tasks: carried, projectAliases: { original: "fixture" },
+      boardWindow: { retainedAt: "2026-11-28T00:00:00.000Z", textClip: 600, omitted: { fixture: { tasks: 1 }, other: { tasks: 2 } } } });
+    const params = new URL(url, "http://localhost").searchParams;
+    asked.push(params.getAll("project"));
+    if (params.has("cursor")) return pending;
+    if (params.has("project") && params.get("project") === "other") {
+      return Response.json({ tasks: [{ ...finished("second"), project: "other" }] });
+    }
+    return Response.json({ tasks: [...carried, { ...finished("first"), project: "original" },
+      { ...finished("foreign"), project: "other" }], nextCursor: "more" });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const anchor = document.createElement("button");
+  const host = document.createElement("div");
+  document.body.append(anchor, host);
+  const root = createRoot(host);
+  function Overview({ projects }: { projects: string[] }) {
+    useFiles();
+    const older = useOlderFinished(OVERVIEW, projects);
+    return <HiddenTray anchor={anchor} groups={[]} offBoard={[]} closed={[]} older={older}
+      nowMs={1800000000000} onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}}
+      onShowTask={task => shown.push(task.project)} />;
+  }
+  try {
+    flushSync(() => root.render(<Overview projects={["fixture"]} />));
+    await committed("[data-older-count='1']");
+    scrollIntoView();
+    await committed("[data-older-task=first]");
+    expect(asked).toEqual([["fixture", "original"]]);
+    expect(document.querySelectorAll("[data-older-task]")).toHaveLength(1);
+    const action = document.querySelector<HTMLElement>("[data-older-task=first] .show")!;
+    flushSync(() => action.click());
+    expect(shown).toEqual(["fixture"]);
+    scrollIntoView();
+    expect(asked).toHaveLength(2);
+    flushSync(() => root.render(<Overview projects={["other"]} />));
+    expect(document.querySelector("[data-older-task=first]")).toBeNull();
+    resolve(Response.json({ tasks: [finished("late")] }));
+    scrollIntoView();
+    await committed("[data-older-task=second]");
+    expect(asked.at(-1)).toEqual(["other"]);
+    expect(document.querySelectorAll("[data-older-task]")).toHaveLength(1);
+    action.click();
+    expect(shown).toEqual(["fixture"]);
+  } finally {
+    flushSync(() => root.unmount());
+    resetFilesClientCacheForTests();
+    globalThis.fetch = realFetch;
+  }
 });

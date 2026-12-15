@@ -311,3 +311,72 @@ test("one failed read offers one retry for details and conversations", async () 
     expect(view.server.patches).toEqual([]);
   } finally { globalThis.fetch = realFetch; }
 });
+
+test.each(["", "Local draft"])("a partial poll during a details edit preserves %j until conflict resolution", async draft => {
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = (() => Promise.resolve(new Response(null, { status: 503 }))) as typeof fetch;
+  try {
+    const initial = task("poll", "assigned", "Review", { details: "Original" });
+    const view = mount([initial]);
+    click(toggle(view.host, "poll"));
+    click(detailsText(view.host, "poll"));
+    type(editor(view.host, "poll")!, draft);
+    view.render([{ ...initial, revision: REV(2), details: undefined, omitted: { details: true } } as BoardTask]);
+    key(editor(view.host, "poll"), "Enter", { ctrlKey: true });
+    await tick(0);
+    expect(view.server.patches).toEqual([]);
+    expect(editor(view.host, "poll")!.value).toBe(draft);
+    expect(view.host.querySelector("[data-edit-incoming]")).toBeNull();
+    view.render([{ ...initial, revision: REV(2), details: "Incoming" } as BoardTask]);
+    const deadline = performance.now() + 2000;
+    while (!view.host.querySelector("[data-edit-incoming]") && performance.now() < deadline) await tick(0);
+    const incoming = view.host.querySelector("[data-edit-incoming]");
+    expect(incoming?.textContent).toContain("Incoming");
+    click(incoming?.querySelector("button:last-of-type"));
+    key(editor(view.host, "poll"), "Enter", { ctrlKey: true });
+    await tick(0);
+    expect(view.server.patches.map(patch => patch.body)).toEqual([{ details: draft, expectedProject: "fixture", expectedRevision: REV(2) }]);
+  } finally { globalThis.fetch = fetcher; }
+});
+
+test("current and retired seats can open notes omitted from their task rows", async () => {
+  const { PreviousSeatsControl } = await import("@/components/orchestrator/PreviousSeats");
+  const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const fetcher = globalThis.fetch;
+  const rows = ["current", "retired"].map(id => task(id, "done", id, { omitted: { details: true } }));
+  const requests: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    const id = new URL(url, "http://localhost").searchParams.get("id")!;
+    requests.push(id);
+    return Response.json({ tasks: [task(id, "done", id, { details: "Notes for " + id })] });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    const status = { exists: true, seat: { conversationId: "current", activatedAt: null },
+      currentTask: { taskId: "current", hasNotes: true },
+      previous: [{ taskId: "retired", conversationId: "retired", hasNotes: true, heldFrom: null, heldTo: null }] };
+    const render = (previous: typeof status.previous) => flushSync(() => root.render(
+      <PreviousSeatsControl project="fixture" tasks={rows} status={{ ...status, previous } as never} />,
+    ));
+    render([]);
+    expect(host.querySelector("[data-previous-seats]")).not.toBeNull();
+    render(status.previous);
+    click(host.querySelector("[data-previous-seats]"));
+    expect(requests).toEqual([]);
+    for (const row of rows) {
+      click(document.querySelector(`[data-seat-row="${row.id}"] [data-seat-notes-toggle]`));
+      const deadline = performance.now() + 2000;
+      const notes = () => document.querySelector("[data-seat-notes]")?.textContent;
+      while (notes() !== "Notes for " + row.id && performance.now() < deadline) await tick(0);
+      expect(notes()).toBe("Notes for " + row.id);
+    }
+    expect(requests).toEqual(["current", "retired"]);
+  } finally {
+    flushSync(() => root.unmount());
+    resetFilesClientCacheForTests();
+    globalThis.fetch = fetcher;
+  }
+});
