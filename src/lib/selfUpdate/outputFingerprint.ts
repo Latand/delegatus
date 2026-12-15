@@ -4,13 +4,16 @@ import { rmSync, watch, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { recordHelperGroup } from "@/lib/helperLease";
 
+export const OUTPUT_RECEIPT_VERSION = 2;
+
 /** Embedded so checkout and bundled servers execute exactly the same worker,
  * without loading code or configuration from the release being inspected. */
 export const OUTPUT_INVENTORY_SOURCE = String.raw`
 const fs = require("node:fs");
 const { join } = require("node:path");
 const { createHash } = require("node:crypto");
-const [directory, output] = process.argv.slice(1);
+const [version, directory, output] = process.argv.slice(1);
+const dependencies = version === "2" && output === "node_modules/";
 function walk() {
   const hash = createHash("sha256"), changes = createHash("sha256");
   const pending = [output.replace(/\/$/, "")];
@@ -27,7 +30,10 @@ function walk() {
     if (stat.isDirectory()) {
       for (const name of fs.readdirSync(file).sort().reverse()) pending.push(entry + "/" + name);
     } else if (stat.isFile() || stat.isSymbolicLink()) {
-      hash.update(JSON.stringify([String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs),
+      // Bun cache links in other checkouts change a dependency's ctime.
+      // Keep observing it during the walk, even when omitted from the receipt.
+      const ctime = dependencies && stat.isFile() ? null : String(stat.ctimeNs);
+      hash.update(JSON.stringify([String(stat.size), String(stat.mtimeNs), ctime,
         stat.isSymbolicLink() ? fs.readlinkSync(file) : null]));
     } else throw new Error("Release output has an unsupported file type");
   }
@@ -107,11 +113,11 @@ export async function withOutputMutationGuard<T>(dir: string, outputs: string[],
 /** Metadata work belongs to a bounded child of the pinned Bun running this
  * server. No dependency bytes or symlink destinations are traversed. Reject
  * only after close, including cancellation, so a retry owns no old worker. */
-function runOutputFingerprint(dir: string, output: string, signal: AbortSignal | undefined,
+function runOutputFingerprint(version: 1 | 2, dir: string, output: string, signal: AbortSignal | undefined,
   start: (command: string, args: string[], options: SpawnOptions) => ChildProcess, timeoutMs: number): Promise<string> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = start(process.execPath, ["--no-env-file", "--no-install", "--eval", OUTPUT_INVENTORY_SOURCE, absolutePath(dir), output], {
+    const child = start(process.execPath, ["--no-env-file", "--no-install", "--eval", OUTPUT_INVENTORY_SOURCE, String(version), absolutePath(dir), output], {
       // Next's ProcessEnv augmentation requires NODE_ENV for its own process;
       // this isolated Bun worker intentionally inherits no environment entries.
       cwd: dirname(process.execPath), env: {} as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", "pipe", "pipe"],
@@ -146,15 +152,17 @@ function runOutputFingerprint(dir: string, output: string, signal: AbortSignal |
 
 /** Require matching inventories from separate workers while a native watcher
  * observes mutations through the final worker's close and digest consumption. */
-export async function outputFingerprint(dir: string, output: string, signal?: AbortSignal,
+export async function versionedOutputFingerprint(version: 1 | 2, dir: string, output: string, signal?: AbortSignal,
   start: (command: string, args: string[], options: SpawnOptions) => ChildProcess = spawn,
   timeoutMs = OUTPUT_INVENTORY_TIMEOUT_MS): Promise<string> {
   return withOutputMutationGuard(dir, [output], signal, async () => {
-    const first = await runOutputFingerprint(dir, output, signal, start, timeoutMs);
+    const first = await runOutputFingerprint(version, dir, output, signal, start, timeoutMs);
     signal?.throwIfAborted();
-    const second = await runOutputFingerprint(dir, output, signal, start, timeoutMs);
+    const second = await runOutputFingerprint(version, dir, output, signal, start, timeoutMs);
     if (first !== second) throw new Error("Release output changed after inventory");
     signal?.throwIfAborted();
     return second;
   });
 }
+
+export const outputFingerprint = versionedOutputFingerprint.bind(null, OUTPUT_RECEIPT_VERSION);
