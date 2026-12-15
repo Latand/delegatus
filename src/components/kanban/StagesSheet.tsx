@@ -8,6 +8,7 @@ import { openReviewHistory } from "@/components/flows/ReviewHistory";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import { browserZone, clockText } from "@/components/activity/format";
 import { AnswerReport } from "@/components/pipelines/PipelineBlock";
+import { laneQuestion } from "@/components/pipelines/laneQuestion";
 import { answerLabel, parkedStage, pipelineAnswers, type PipelineAnswer } from "@/components/pipelines/pipelineBlockModel";
 import { useLocale } from "@/lib/i18n";
 import type { Pipeline, PipelineAttemptState, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
@@ -542,6 +543,8 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
   const laneStop = stopped ? laneState(pipeline).stop : null;
   /* The answer the pane offers as a button: the last of the choices, which is the active one. */
   const primary = stopped ? stopped.choices[stopped.choices.length - 1]! : null;
+  /* A question the engine takes an answer to is asked and answered in the stop's own form (#5088). */
+  const answeredHere = stopped?.kind === "decision" && laneQuestion(pipeline)?.stage.id === stage.id;
   const stopWhy = stopped && laneStop && laneStop.kind !== "other" && stopped.kind === "decision" && !stopped.stop ? laneStopWhy(t, pipeline, laneStop, false, (id) => names.get(id) ?? null) : null;
 
   const facts = paneFacts(pipeline, stage, shown, view);
@@ -651,9 +654,9 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
           <div className="pb-answer">
             {/* The stop's own reason leads, in the words the waits-on line uses: a stage that passed and whose branch was refused reads that, not «needs a decision». */}
             {stopWhy ? <p className="stage-report" data-lane-stop={laneStop?.kind}>{stopWhy}</p> : null}
-            <AnswerReport pipeline={pipeline} answers={stopped} names={names} nameOf={(entry) => nameOf(entry.id)} reason={!stopWhy} />
-            {/* One primary action. A stage that asked a question is answered in the conversation's own composer, below; any other stop is retried from here. Skip stays in the ⋯. */}
-            {stopped.kind === "decision" && agent.question ? <p className="pane-note" data-answer-hint={stage.id} data-answer-kind="question">{t("kanban.stages.answerBelow")}</p> : null}
+            <AnswerReport pipeline={pipeline} answers={stopped} names={names} nameOf={(entry) => nameOf(entry.id)} reason={!stopWhy} questionShown={Boolean(agent.question)} ports={props.ports} />
+            {/* One primary action. A settled question is answered in the form above (#5088); a question the engine has not settled points to the conversation's composer, below; any other stop is retried from here. Skip stays in the ⋯. */}
+            {stopped.kind === "decision" && agent.question && !answeredHere ? <p className="pane-note" data-answer-hint={stage.id} data-answer-kind="question">{t("kanban.stages.answerBelow")}</p> : null}
             {stopped.kind === "decision" && !agent.question ? (
               <>
                 {primary ? (

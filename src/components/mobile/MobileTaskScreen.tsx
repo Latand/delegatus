@@ -831,6 +831,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
             density="screen"
             embedded
             nowMs={nowMs}
+            ports={props.ports}
             taskId={taskId}
             acting={lane.acting(pipeline)}
             onOpenStage={openStage}
@@ -854,6 +855,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
           summary={summary}
           density="task"
           nowMs={nowMs}
+          ports={props.ports}
           taskTitle={pendingTitle ? null : title}
           taskId={taskId}
           acting={lane.acting(pipeline)}

@@ -540,6 +540,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       summary={summary}
       density="task"
       nowMs={nowMs}
+      ports={props.pipelinePorts}
       taskTitle={card.titlePending ? null : card.title}
       taskId={card.task?.id ?? null}
       selected={selectedStages(summary.pipeline, readerKeys, openDrafts)}

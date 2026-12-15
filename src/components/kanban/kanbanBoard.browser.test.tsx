@@ -55775,3 +55775,93 @@ describe("relay target project choice in the relay card", () => {
     }
   }, 300_000);
 });
+
+/* #5088: a lane stage that stopped with a question for the operator is answered
+   from the lane's card, over the same `resolve-decision` the seat's tool sends,
+   so a dead seat leaves the operator able to answer. The fixture's route keeps
+   the engine's fences: the revision the card read, then its stage and attempt. */
+describe("a lane's question is answered from its card (#5088)", () => {
+  browserTest("the card asks the question, refuses a stale revision with a refresh, and says the answer waits for its stage, in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "lane-question");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
+      server.stop(); sockets.close(); throw error;
+    });
+    type LaneHook = { evidence: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }>; touchLaneBeforeNextPatch: string | null } };
+    const lane = card("t-lane-question");
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
+        const key = `${lang}-${theme}-${width}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=lane-question`, { width, height: 1000 }, theme, lang, "reduce", false);
+        try {
+          const form = page.locator(`${lane} [data-lane-question]`);
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
+          await form.scrollIntoViewIfNeeded();
+          /* The question in words, whole inside its card, behind a status line that leads with the status. */
+          const asked = await form.evaluate((element) => {
+            const holder = element.closest(".card")!.getBoundingClientRect();
+            const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+            const text = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
+            const box = element.getBoundingClientRect();
+            return {
+              status: status.innerText, statusTitle: status.title, text: text.innerText,
+              inside: box.left >= holder.left - 0.5 && box.right <= holder.right + 0.5 && box.right <= innerWidth,
+              textWhole: text.scrollHeight <= text.clientHeight + 0.5 && text.scrollWidth <= text.clientWidth + 0.5,
+              send: (element.querySelector("[data-lane-question-send]") as HTMLButtonElement).disabled,
+            };
+          });
+          if (!asked.status.startsWith(translate(lang, "laneQuestion.status", { stage: "\u0000" }).split("\u0000")[0]!)) failures.push(`${key} status «${asked.status}»`);
+          if (asked.statusTitle !== translate(lang, "laneQuestion.tooltip", { id: "implement", attempt: 1 })) failures.push(`${key} status tooltip «${asked.statusTitle}»`);
+          if (asked.text.length < 100) failures.push(`${key} question text «${asked.text}»`);
+          if (!asked.inside) failures.push(`${key} the form leaves its card`);
+          if (!asked.textWhole) failures.push(`${key} the question is clipped`);
+          if (!asked.send) failures.push(`${key} an empty answer can be sent`);
+          await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
+          await form.screenshot({ path: path.join(out, `${key}-1-question-form.png`) });
+
+          /* Another write lands between the card's read and the answer: refused, with a refresh that keeps the words. */
+          const words = lang === "uk" ? "Так, випускайте без підпису." : "Yes, ship it unsigned.";
+          await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-question"; });
+          await form.locator("[data-lane-question-field]").fill(words);
+          await form.locator("[data-lane-question-send]").click();
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="stale"]`, { timeout: 10_000 });
+          const staleNote = await form.locator("[data-lane-question-note]").innerText();
+          if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
+          if (await form.locator("[data-lane-question-refresh]").count() !== 1) failures.push(`${key} no refresh beside the refusal`);
+          await form.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
+          await form.locator("[data-lane-question-refresh]").click();
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
+          if (await form.locator("[data-lane-question-field]").inputValue() !== words) failures.push(`${key} the refresh lost the typed answer`);
+
+          /* Sent against the fresh read: the card drops the question and says the answer waits for its stage. */
+          await form.locator("[data-lane-question-send]").click();
+          const delivery = page.locator(`${lane} [data-lane-answer-delivery="waiting"]`);
+          await delivery.waitFor({ timeout: 10_000 });
+          await delivery.scrollIntoViewIfNeeded();
+          const patches = (await page.evaluate(() => (window as unknown as LaneHook).evidence.pipelinePatches)).filter((patch) => patch.id === "lane-question").map((patch) => patch.body);
+          const revision = (n: number) => n.toString(16).padStart(64, "0");
+          if (patches.length !== 2) failures.push(`${key} ${patches.length} writes`);
+          for (const [index, body] of patches.entries()) {
+            if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "implement" || body.expectedAttempt !== 1 || body.expectedRevision !== revision(index + 1)) {
+              failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
+            }
+          }
+          if (patches.length === 2 && patches[0]!.clientRequestId === patches[1]!.clientRequestId) failures.push(`${key} the refused request id was reused`);
+          const deliveryTitle = await delivery.getAttribute("title");
+          if (deliveryTitle !== translate(lang, "laneQuestion.delivery.tooltip", { id: String(patches[1]?.clientRequestId), attempt: 2 })) failures.push(`${key} delivery tooltip «${deliveryTitle}»`);
+          if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+          await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
+          readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: patches.length });
+          if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+});

@@ -43,6 +43,9 @@ import {
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import type { PipelinePorts } from "@/components/kanban/pipelinePorts";
+import { laneQuestion } from "./laneQuestion";
+import { LaneAnswerDeliveryLine, LaneQuestionForm } from "./LaneQuestionForm";
 import { laneState } from "@/components/kanban/cardState";
 import { attachPipelineCreationLink, dismissPipelineCreation, retryPipelineCreationRead, type CreationCard } from "@/hooks/useFiles";
 
@@ -405,20 +408,31 @@ function ReviewStopReport({ pipeline, stop, nameOf }: {
 
 /** What the lane stopped on: why it stopped on a review, the review heads of
     a spent review budget, or the parked stage's report. */
-export function AnswerReport({ pipeline, answers, names, nameOf, reason = true }: {
+export function AnswerReport({ pipeline, answers, names, nameOf, reason = true, questionShown = false, ports }: {
   pipeline: Pipeline;
   answers: PipelineAnswers;
   names: ReadonlyMap<string, string>;
   nameOf: (stage: PipelineStage) => string;
   /** Leave out the generic «needs a decision» line when the caller states the stop's own reason first. */
   reason?: boolean;
+  /** The caller already shows the stage's question above: the answer form does not repeat it. */
+  questionShown?: boolean;
+  /** The pipeline reads and writes of the surface the report sits on. */
+  ports?: PipelinePorts;
 }) {
   const { t } = useLocale();
   if (answers.kind === "merge") return <p className="stage-report" data-merge-stop={pipeline.id}>{t("pipelineBlock.merge.reason", { reason: mergeReasonText(t, pipeline.merge?.reason ?? null) })}</p>;
   if (answers.stop) return <ReviewStopReport pipeline={pipeline} stop={answers.stop} nameOf={nameOf} />;
-  return answers.kind === "review"
-    ? <p className="review-heads" data-review-heads={pipeline.id}>{pipelineReviewHeads(t, pipeline)}</p>
-    : <DecisionReport pipeline={pipeline} stage={answers.stage} names={names} nameOf={nameOf} reason={reason} />;
+  if (answers.kind === "review") return <p className="review-heads" data-review-heads={pipeline.id}>{pipelineReviewHeads(t, pipeline)}</p>;
+  /* A stage that asked the operator a question (#5088) is answered here, with
+     or without a live orchestrator seat. */
+  const question = laneQuestion(pipeline);
+  return (
+    <>
+      <DecisionReport pipeline={pipeline} stage={answers.stage} names={names} nameOf={nameOf} reason={reason} />
+      {question ? <LaneQuestionForm key={`${question.pipelineId}:${question.stage.id}:${question.attempt}`} question={question} stageName={nameOf(question.stage)} showText={!questionShown} {...(ports ? { ports } : {})} /> : null}
+    </>
+  );
 }
 
 /** A completed lane whose last fix no reviewer saw says so, muted, on a line
@@ -538,15 +552,16 @@ function MergeNote({ pipeline }: { pipeline: Pipeline }) {
     reason or the review's heads. The answers themselves are the lane's ⋯
     (docs/design/calm-task-cards-build.md §6.2): the orchestrator gives them
     by itself, and the operator overrides it there. */
-function AnswerPanel({ pipeline, answers, names, nameOf }: {
+function AnswerPanel({ pipeline, answers, names, nameOf, ports }: {
   pipeline: Pipeline;
   answers: PipelineAnswers;
   names: ReadonlyMap<string, string>;
   nameOf: (stage: PipelineStage) => string;
+  ports?: PipelinePorts;
 }) {
   return (
     <div className="pb-answer" data-answer={answers.kind}>
-      <AnswerReport pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} />
+      <AnswerReport pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} ports={ports} />
     </div>
   );
 }
@@ -633,6 +648,8 @@ export interface PipelineBlockProps {
   startNote?: React.ReactNode;
   /** Stages density: a control right under the last stage row, before the loops and Attach. */
   afterStages?: React.ReactNode;
+  /** The surface's pipeline reads and writes, which a lane question's answer goes through (#5088). */
+  ports?: PipelinePorts;
 }
 
 export interface StageConversation {
@@ -816,7 +833,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
       ) : (
         <>
           {answers ? (
-            <AnswerPanel pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} />
+            <AnswerPanel pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} ports={props.ports} />
           ) : needs ? (
             <div className="pb-answer">
               {pipeline.state === "needs_review"
@@ -824,6 +841,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
                 : <DecisionReport pipeline={pipeline} stage={parkedStage(pipeline)} names={names} nameOf={nameOf} />}
             </div>
           ) : null}
+          {answers ? null : <LaneAnswerDeliveryLine pipeline={pipeline} nameOf={(id) => names.get(id) ?? id} />}
           <FinishWaitNote pipeline={pipeline} taskId={props.taskId} />
           <UnreviewedNote pipeline={pipeline} />
           <MergeNote pipeline={pipeline} />
@@ -904,7 +922,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   answers: PipelineAnswers | null;
   root: Record<string, string | undefined>;
 }) {
-  const { summary, nowMs, names, nameOf, suffixes, answers, afterStages } = props;
+  const { summary, nowMs, names, nameOf, suffixes, answers, afterStages, ports } = props;
   const { t } = useLocale();
   const { pipeline } = summary;
   const links = useWorkLinks().of({ kind: "pipeline", id: pipeline.id });
@@ -1064,7 +1082,7 @@ function ScreenBlock(props: PipelineBlockProps & {
             {agent.question ? <p className="pb-latest whitespace-pre-wrap" data-stage-question={stage.id}>{agent.question}</p> : null}
             {isCurrent && answers ? (
               <div className="pb-answer" data-answer={answers.kind}>
-                <AnswerReport pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} />
+                <AnswerReport pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} questionShown={Boolean(agent.question)} ports={ports} />
                 {edges.map((edge) => <p key={edge.id} className="pb-edge" data-stage-edge={edge.id}>{`↺ ${edge.text}`}</p>)}
                 {answers.kind === "review" && answers.stage && !answers.stop ? <FindingList findings={stageFindings(pipeline, answers.stage.id)} shown={ANSWER_FINDINGS} /> : null}
               </div>
@@ -1124,6 +1142,7 @@ function ScreenBlock(props: PipelineBlockProps & {
           {hasLinks ? <WorkLinkRow resolved={links} showNoPr className="pb-links" testId={pipeline.id} /> : null}
         </div>
       ) : null}
+      {answers ? null : <LaneAnswerDeliveryLine pipeline={pipeline} nameOf={(id) => names.get(id) ?? id} />}
       <FinishWaitNote pipeline={pipeline} taskId={props.taskId} />
       <UnreviewedNote pipeline={pipeline} />
       <MergeNote pipeline={pipeline} />
