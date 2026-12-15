@@ -6,6 +6,7 @@ import path from "node:path";
 import { bindGateCheckRoot } from "../src/lib/runtime/gateCheckTool";
 import { publicationCheckBinding } from "../src/lib/git/publicationCheckReceipt";
 import { ciPublicationPlan, gatePlan } from "./gate-plan";
+import { fingerprint } from "./gate-cache";
 import { createHookFixture } from "./local-gate.fixture";
 import { recordedPublicationStep, stepPasses } from "./local-gate";
 
@@ -56,6 +57,14 @@ test("only complete, exact recorded checks cover the hook, including current pri
   expect(stepPasses(f.dir, "d".repeat(40), f.steps, () => {}, env).reused(privacy)).toBeFalse();
   expect(stepPasses(f.dir, f.base, f.steps, () => {}, { ...env, LLV_PRIVACY_KNOWN_VALUES: "changed" }).reused(privacy)).toBeFalse();
   const directory = path.join(f.dir, ".git/delegatus-gate/passes");
+  const cached = path.join(directory, readdirSync(directory)[0]!);
+  const original = JSON.parse(readFileSync(cached, "utf8"));
+  for (const change of [{ runId: "" }, { cleanup: "unknown" }, { exit: 1 }, { command: "e".repeat(64) },
+    { tree: "a".repeat(40) }, { base: "b".repeat(40) }]) {
+    const value = { ...original.value, recording: { ...original.value.recording, ...change } };
+    writeFileSync(cached, JSON.stringify({ key: original.key, value, digest: fingerprint(value) }));
+    expect(open().reused(privacy)).toBeFalse();
+  }
   for (const name of readdirSync(directory)) writeFileSync(path.join(directory, name), "{}");
   expect(open().reused(privacy)).toBeFalse();
   writeFileSync(f.writablePath("example.ts"), "export const value = 3;\n");
@@ -104,6 +113,24 @@ test("recorded types, added-line privacy and the complete comparator survive a n
   const first = push();
   expect(first.status, first.stderr).toBe(0);
   for (const id of ids) expect(first.stderr, first.stderr).toContain("runId=" + id);
+  expect(f.calls().slice(before).map(call => call.args[0])).toEqual(["scripts/eslint-changes.ts"]);
+  // A fresh prepared hook must retain the same coverage even after a
+  // controller restart between checking the branch and opening Git.
+  const head = f.git("rev-parse", "HEAD").toString().trim();
+  const remote = "0".repeat(40);
+  const ref = "refs/heads/lane";
+  const receipt = path.join(logs, "prepared.json");
+  const env: NodeJS.ProcessEnv = { ...f.env, LLV_GATE_PUBLICATION_RECEIPT: receipt, LLV_GATE_PUBLICATION_EPOCH: "1",
+    LLV_GATE_PUBLICATION_ID: "final", LLV_GATE_PUBLICATION_FENCE: "owned", LLV_GATE_PUBLICATION_POLICY: "full",
+    LLV_GATE_PUBLICATION_REF: ref, LLV_GATE_PUSH_HEAD: head, LLV_GATE_PUBLICATION_REMOTE_HEAD: remote };
+  const prepare = spawnSync(process.execPath, ["scripts/local-gate.ts", "pre-push", "--publication-prepare"],
+    { cwd: f.dir, env: { ...env, PATH: env.PATH!.slice(env.PATH!.indexOf(path.delimiter) + 1) }, encoding: "utf8" });
+  expect(prepare.status, prepare.stderr).toBe(0);
+  for (const id of ids) expect(prepare.stderr, prepare.stderr).toContain("runId=" + id);
+  const transport = spawnSync("bash", [".githooks/pre-push"], { cwd: f.dir, env, encoding: "utf8",
+    input: `HEAD ${head} ${ref} ${remote}\n` });
+  expect(transport.status, transport.stderr).toBe(0);
+  expect(transport.stderr).toContain("runId=" + ids[1]);
   expect(f.calls().slice(before).map(call => call.args[0])).toEqual(["scripts/eslint-changes.ts"]);
   writeFileSync(f.writablePath("example.ts"), "export const value = 3;\n");
   f.git("add", "example.ts");

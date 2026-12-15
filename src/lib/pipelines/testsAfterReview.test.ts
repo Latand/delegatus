@@ -250,6 +250,33 @@ test("early publication is authorized, privacy checked and cannot satisfy final 
   try {
     const pushes = observePush(f);
     const privacy = observePrivacy(f);
+    // Use real PR settlement, including draft creation and read-back.
+    // Only the forge API is simulated. Git still talks to the bare remote.
+    const lane = current();
+    const remote = "https://github.com/example/widgets.git";
+    lane.delivery!.target.remote = remote;
+    savePipelines([lane]);
+    const execute = f.h.ports.exec;
+    let created = false, draft = false, labelled = false;
+    const edits: string[] = [];
+    f.h.ports.exec = async (command, args, ...rest) => {
+      if (command !== "gh") return execute(command, args.map(arg => arg === remote ? f.remote : arg), ...rest);
+      if (args[0] === "pr" && args[1] === "create") {
+        created = true;
+        draft = args.includes("--draft");
+      }
+      if (args[0] === "pr" && args[1] === "edit") {
+        labelled = args.includes("--add-label");
+        edits.push(args.at(-1)!);
+      }
+      if (args[0] === "pr" && (args[1] === "list" || args[1] === "view")) {
+        const row = { number: 17, state: "OPEN", headRefOid: await f.git(f.remote, "rev-parse", lane.delivery!.target.branch),
+          headRefName: lane.branch, baseRefName: lane.baseBranch, isCrossRepository: false, isDraft: draft,
+          labels: labelled ? [{ name: "not tested yet" }] : [] };
+        return { code: 0, stdout: JSON.stringify(args[1] === "view" ? row : created ? [row] : []), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
     for (const action of ["publish-early", "publish"] as const) {
       expect((await rawPatchPipeline(current().id, { action }, f.h.ports, null)).status).toBe(403);
     }
@@ -258,18 +285,21 @@ test("early publication is authorized, privacy checked and cannot satisfy final 
     expect(requested.error).toBeUndefined();
     await tickPipelines([], f.h.ports);
     const interim = current();
-    expect(interim.delivery?.operation?.result).toMatchObject({ ok: true, remote: "published" });
+    expect(interim.delivery?.operation?.result, interim.stateDetail ?? "").toMatchObject({ ok: true, remote: "published" });
     expect(pushes()).toEqual([]);
     expect(privacy).toHaveLength(1);
     expect(interim.delivery?.operation?.policy).toBe("light");
     expect(await f.git(f.remote, "rev-parse", interim.delivery!.target.branch)).toBe(f.sha);
     expect(privacy[0]).toContain("--added-lines");
     expect(interim.delivery?.target.pr).toBe(17);
+    expect(created && draft && labelled).toBeTrue();
     expect(withDeliveryPublicationDetail(interim).stateDetail).toContain("not tested yet");
     expect(settledPublicationForHead(interim, f.sha)).toBeNull();
     await f.finish(2);
     expect(current().state, current().stateDetail ?? "").toBe("completed");
     expect(pushes()).toEqual([`full ${f.sha}`]);
+    expect(edits).toEqual(["not tested yet", "not tested yet"]);
+    expect(labelled).toBeFalse();
     expect(settledPublicationForHead(current(), f.sha)).toMatchObject({ remote: "published" });
     expect(withDeliveryPublicationDetail(current()).stateDetail ?? "").not.toContain("not tested yet");
   } finally { f.close(); }

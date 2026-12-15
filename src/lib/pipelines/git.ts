@@ -1,5 +1,6 @@
 import { proactivePipelineExecutionError } from "@/lib/tasks/proactiveExecution";
 import { isPublicationPreparationInvocation } from "./publicationInvocation";
+import { settledPublicationForHead } from "./publicationEvidence";
 export { isPublicationPreparationInvocation } from "./publicationInvocation";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WINDOW_ENDED_REASON } from "./publicationHistory";
 import { isolateWorktreeDependencies, prepareWorktreeDependencies } from "./worktreeDependencies";
@@ -2328,6 +2329,14 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       if (previous?.state === "pending" && (previous.sha !== request.acceptedSha
         || request.policy && request.policy !== (previous.policy ?? "full"))) return { error: "publication reservation changed" };
       const policy = previous?.state === "pending" ? previous.policy ?? "full" : request.policy ?? "full";
+      // Replaying the same completed execution must preserve its receipt.
+      // A new reservation (including a manual retry) is a separate request.
+      if (current.publishAfterReview && previous?.state === "settled" && previous.id === pipeline.delivery?.operation?.id
+        && current.publishedCommit === request.acceptedSha && current.lastPassedCommit === request.acceptedSha
+        && policy === "full") {
+        const published = settledPublicationForHead(current, request.acceptedSha);
+        if (published) return { waiting: published };
+      }
       if (policy === "light" && (!current.publishAfterReview || current.lastPassedCommit !== request.acceptedSha
         || current.state === "completed")) return { error: "interim publication requires an active accepted head" };
       const retry = current.runs.find(run => run.stageId === current.cursor?.stageId)?.attempts.at(-1)?.publicationRetry;

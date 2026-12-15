@@ -4926,7 +4926,7 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
     accountId: null,
     usageLimitedAccounts: [],
     flowId: null,
-    expectedReviewHeadSha: stage.kind === "run" && stage.effectiveRole.access === "read-only" ? pipeline.lastPassedCommit : null,
+    expectedReviewHeadSha: pipeline.publishAfterReview && stage.kind === "run" && stage.effectiveRole.access === "read-only" ? pipeline.lastPassedCommit : null,
     reviewHeadSha: null,
     startedAt: null,
     completedAt: null,
@@ -11352,7 +11352,7 @@ async function tickRunStage(
   }
   const attempt = needsAttempt ? await newAttempt(pipeline, stage, ports.now()) : prior;
   if (!attempt || pipeline.state === "needs_decision") return;
-  if (attempt.state === "pending" && !attempt.expectedReviewHeadSha && attempt.effectiveRole.access === "read-only") {
+  if (pipeline.publishAfterReview && attempt.state === "pending" && !attempt.expectedReviewHeadSha && attempt.effectiveRole.access === "read-only") {
     attempt.expectedReviewHeadSha = pipeline.lastPassedCommit;
   }
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {

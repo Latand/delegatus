@@ -1343,11 +1343,8 @@ export type Pipeline = {
   publication?: PipelinePublication;
   /** Absent on lanes created under the per-pass publisher. */
   publishAfterReview?: true;
-  /** The revision the orchestrator last published to the delivery branch under
-      the `remote-branch` policy. Under that policy the review layer fences
-      every round on the published head, so publication is the pipeline's job,
-      not a stage's; recording what landed lets a steady state skip the remote
-      probe entirely. Null while nothing is published. */
+  /** Last revision published to the delivery branch. It can lag local review.
+      Only the settled operation proves which checks covered it. */
   publishedCommit?: string | null;
   /** Fresh publication producer attempts spent by this lane. Kept separately
       from attempt history so controller recovery reads the budget in constant work. */
