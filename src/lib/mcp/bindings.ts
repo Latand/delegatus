@@ -6976,7 +6976,8 @@ async function boardSnapshot(
     for (const generation of conversation.generations) conversationsByPath.set(generation.path, conversation);
     for (const pathname of conversation.continuityPaths ?? []) conversationsByPath.set(pathname, conversation);
   }
-  const files = (await dependencies.completedFileScan()).snapshot.files;
+  const scan = await dependencies.completedFileScan({ allowStaleOnCap: true });
+  const files = scan.snapshot.files;
   const conversations = files
     .filter((entry) => entry.engine === "claude" || entry.engine === "codex" || entry.engine === "copilot" || entry.engine === "antigravity")
     .filter((entry) => !project || entry.project === project)
@@ -7011,6 +7012,7 @@ async function boardSnapshot(
   return redactPayload({
     count: conversations.length,
     conversations,
+    ...(scan.warning ? { warnings: [`Showing the last completed file scan (${scan.warning}).`] } : {}),
     ...(project ? { remoteAgents: remote.rows, ...(remote.unavailable ? { remoteAgentsUnavailable: true } : {}) } : {}),
     hiddenCount: board?.prefs.hidden.length ?? null,
     board,

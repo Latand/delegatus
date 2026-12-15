@@ -6,7 +6,11 @@ import { NextRequest } from "next/server";
 import { POST } from "@/app/api/pipelines/tick/route";
 import { controllerFileScan, FlowPipelineController } from "@/lib/pipelines/controller";
 import { statePath } from "@/lib/configDir";
+import { DeadlineExceededError } from "@/lib/deadline";
 import { passState } from "@/lib/maintenance/passLedger";
+import { completedScanForMcp } from "@/lib/mcp/completedScan";
+import { collectSnapshot } from "@/lib/view/collect";
+import { resetPresenceForTest, upsertPresence } from "@/lib/view/presenceStore";
 import { coordinatedFileScan } from "./scanCoordinator";
 import {
   cachedFileScan,
@@ -25,6 +29,64 @@ afterEach(() => {
   setFileScanRunnerForTests(null);
   setFileCatalogMembershipProbeForTests(null);
   resetFilesRouteCacheForTests();
+});
+
+test.each(["memory-cap", "time-cap"] as const)("%s retains a warned catalog while the next generation runs", async (cap) => {
+  const previous = process.env.LLV_STATE_DIR;
+  fs.mkdirSync(statePath(), { recursive: true });
+  const directory = fs.mkdtempSync(path.join(statePath(), "scan-limit-"));
+  process.env.LLV_STATE_DIR = directory;
+  let now = 100_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  let scans = 0, membership = "first";
+  const started = Promise.withResolvers<void>();
+  const replacement = Promise.withResolvers<FileScanSnapshot>();
+  const original = { files: [], projectCatalog: [{ project: "retained", smt: 1, conversations: 1 }], complete: true };
+  setFileCatalogMembershipProbeForTests(async () => membership);
+  setFileScanRunnerForTests(async (_intent, _options, _signal, metrics) => {
+    if (++scans === 1) return original;
+    if (scans === 2) {
+      if (cap === "time-cap") throw new DeadlineExceededError("worker deadline", 300_000);
+      metrics!.failure = "memory-cap";
+      throw new Error("worker exceeded its cap");
+    }
+    started.resolve();
+    return replacement.promise;
+  });
+  try {
+    await completedFileScan();
+    membership = "second";
+    now += 10_000;
+    const retained = await completedFileScan();
+    expect(retained).toMatchObject({ generation: 1, cacheStatus: "stale", warning: cap, snapshot: original });
+    expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: null, last: { outcome: cap } });
+    now += 10_000;
+    resetPresenceForTest();
+    upsertPresence({
+      schemaVersion: 1, viewSessionId: "view", deviceId: "desktop", device: { kind: "desktop", browser: "chrome" },
+      visibility: "visible", sequence: 1, inputSequence: 1, project: null, mode: "scheme",
+      viewport: { width: 800, height: 600, dpr: 1 }, camera: null, focusedPath: null,
+      selectedPaths: [], visiblePaths: [], board: { renderedRevision: 1, durableRevision: 1, sync: "current" },
+    });
+    const snapshot = await collectSnapshot({ schemaVersion: 1 }, { completedFileScan: completedScanForMcp });
+    expect(snapshot.scanner).toMatchObject({ warning: cap, ageMs: 20_000 });
+    await started.promise;
+    await expect(completedScanForMcp()).rejects.toMatchObject({ name: "McpUnadmittedRefusal" });
+    expect(await cachedFileScan()).toMatchObject({ warning: cap, generation: 1, snapshot: original });
+    expect(scans).toBe(3);
+    const recovered = completedFileScan();
+    replacement.resolve({ files: [], projectCatalog: [], complete: true });
+    expect((await recovered).warning).toBeUndefined();
+    expect(passState("file-scan").last?.outcome).toBe("done");
+    expect(scans).toBe(3);
+  } finally {
+    replacement.resolve(original);
+    resetPresenceForTest();
+    clock.mockRestore();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("a failed membership generation keeps an owned copy of the last good inventory and recovers", async () => {

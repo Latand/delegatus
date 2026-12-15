@@ -57,13 +57,20 @@ const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<s
 const cache = () => shared.__delegatusPassLedger ??= new Map();
 const ledgerFile = (kind: MaintenancePassKind) => statePath("maintenance", `${kind}.json`);
 
-function decode(raw: string): PassState {
+// A capped scan has already spent its budget. Leave the next scheduled
+// generation eligible, including when reading a wait saved by an older Viewer.
+function scanCap(kind: MaintenancePassKind, outcome: PassOutcome | undefined): boolean {
+  return kind === "file-scan" && (outcome === "memory-cap" || outcome === "time-cap");
+}
+
+function decode(kind: MaintenancePassKind, raw: string): PassState {
   try {
     const value = JSON.parse(raw) as Partial<PassState>;
     const last = value.last as Partial<PassResult> | null | undefined;
     const valid = !!last && typeof last.at === "string" && Number.isFinite(Date.parse(last.at))
       && (PASS_OUTCOMES as readonly string[]).includes(last.outcome as string)
       && Number.isFinite(last.removed) && Number.isFinite(last.errors);
+    if (valid && scanCap(kind, last.outcome)) return { ...empty(), last: last as PassResult };
     return {
       last: valid ? last as PassResult : null,
       failures: Number.isSafeInteger(value.failures) && value.failures! >= 0 ? value.failures! : 0,
@@ -79,7 +86,7 @@ export function passState(kind: MaintenancePassKind): PassState {
   const file = ledgerFile(kind);
   let state = cache().get(file);
   if (!state) {
-    try { state = decode(fs.readFileSync(file, "utf8")); }
+    try { state = decode(kind, fs.readFileSync(file, "utf8")); }
     catch { state = empty(); }
     cache().set(file, state);
   }
@@ -92,7 +99,7 @@ export async function readPassState(kind: MaintenancePassKind): Promise<PassStat
   const file = ledgerFile(kind);
   const own = cache().get(file);
   try {
-    const stored = decode(await fs.promises.readFile(file, "utf8"));
+    const stored = decode(kind, await fs.promises.readFile(file, "utf8"));
     if (own?.last && !(stored.last && Date.parse(stored.last.at) > Date.parse(own.last.at))) return own;
     return { ...stored, ...(own?.waiting ? { waiting: own.waiting } : {}) };
   } catch { return own ?? empty(); }
@@ -126,7 +133,7 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
 } = {}): void {
   try {
     const previous = passState(kind);
-    const failed = options.backoff !== false && passBacksOff(result);
+    const failed = options.backoff !== false && !scanCap(kind, result.outcome) && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
     const steps = kind === "file-scan" ? SCAN_STEPS_MS : BACKOFF_STEPS_MS;

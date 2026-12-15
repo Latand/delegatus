@@ -576,6 +576,7 @@ function applyScanHeaders(response: Response, scan: CachedScan, projectionTiming
   response.headers.set("x-llv-files-generation", String(scan.generation));
   response.headers.set("x-llv-files-target-generation", String(scan.targetGeneration));
   response.headers.set("x-llv-files-cache", scan.cacheStatus);
+  if (scan.warning) response.headers.set("x-llv-files-warning", scan.warning);
   response.headers.set("x-llv-files-cache-requests", String(scan.requestCount));
   const serverTiming = [`files-clone;dur=${scan.cloneDurationMs.toFixed(1)}`];
   if (scan.lastScan) {

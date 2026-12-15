@@ -271,7 +271,7 @@ test.each(["cancel", "deadline"])("%s during bootstrap backoff prevents another 
   expect(timers.filter(timer => timer.active)).toEqual([]);
   expect(passState("file-scan")).toMatchObject(stop === "cancel"
     ? { failures: 0, notBefore: null, last: null }
-    : { failures: 1, last: { reason: "timeout", outcome: "time-cap", trigger: "worker" } });
+    : { failures: 0, notBefore: null, last: { reason: "timeout", outcome: "time-cap", trigger: "worker" } });
   expect(fs.readFileSync(path.join(directory, "attempts"), "utf8")).toBe("attempt\n");
 });
 
@@ -292,7 +292,7 @@ test.each([undefined, "resource", "complete"])("a non-bootstrap worker failure i
   expect(fs.readFileSync(path.join(directory, "attempts"), "utf8")).toBe("attempt\n");
 });
 
-test.skipIf(process.platform !== "linux")("a scan whose process passes its memory cap is ended and recorded", async () => {
+test.skipIf(process.platform !== "linux")("a memory kill is recorded and the next worker runs after a restart", async () => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), "llv-scan-cap-state-"));
   const previousState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
   const { directory, workerPath } = fixtureWorker(`
@@ -312,7 +312,36 @@ test.skipIf(process.platform !== "linux")("a scan whose process passes its memor
     const receipt = passState("file-scan");
     expect(receipt.last).toMatchObject({ reason: "memory-cap", outcome: "memory-cap", errors: 1, generation: 1 });
     expect(receipt.last!.peakRssBytes!).toBeGreaterThan(250 * 1024 ** 2);
-    expect(receipt.notBefore).toBe(Date.parse(receipt.last!.at) + 30_000);
+    expect(receipt).toMatchObject({ failures: 0, notBefore: null });
+    fs.writeFileSync(workerPath, `
+      process.stdin.resume();
+      process.stdin.on("end", () => console.log(JSON.stringify({
+        type: "complete", snapshot: { files: [], projectCatalog: [], complete: true }
+      })));
+    `);
+    // Simulate the outstanding wait written by the previous release as well.
+    const ledger = path.join(state, "maintenance", "file-scan.json");
+    const now = Date.parse(receipt.last!.at);
+    for (const legacy of [false, true]) {
+      if (legacy) fs.writeFileSync(ledger, JSON.stringify({ ...receipt, failures: 6, notBefore: now + 600_000 }));
+      const parent = Bun.spawn([process.execPath, "-e", `
+        import { collectFileScanInWorker } from ${JSON.stringify(path.join(import.meta.dir, "fileScanWorker.ts"))};
+        Date.now = () => ${now};
+        const scan = await collectFileScanInWorker({ persist: false }, undefined, {
+          launch: { executable: process.execPath, workerPath: ${JSON.stringify(workerPath)} }, timeoutMs: 5000,
+        });
+        console.log(scan.complete);
+      `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exit] = await Promise.all([
+        new Response(parent.stdout).text(), new Response(parent.stderr).text(), parent.exited,
+      ]);
+      expect(exit, stderr).toBe(0);
+      expect(stdout.trim()).toBe("true");
+      resetPassLedgerForTests();
+      expect(passState("file-scan")).toMatchObject({
+        failures: 0, notBefore: null, last: { generation: 2, outcome: "done" },
+      });
+    }
   } finally {
     if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
     fs.rmSync(state, { recursive: true, force: true });

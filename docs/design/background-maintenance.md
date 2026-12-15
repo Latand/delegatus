@@ -94,8 +94,11 @@ removed before the pause stays recorded, and it runs again within a minute.
 
 ## Back-off
 
-The file scanner waits 30 seconds after a failed generation. Consecutive
-failures double the delay up to 10 minutes. A complete scan clears the wait.
+After a memory or time cap the file scanner keeps its normal schedule.
+Readers can use the last completed catalog with a warning while a new
+generation runs. A cold read still needs a completed catalog. Other failures
+start a shared 30 second wait that doubles up to 10 minutes. A complete scan
+clears the warning and the wait.
 The Viewer records the generation, trigger, failure reason, sampled peak RSS
 when available and next retry in `state/maintenance/file-scan.json`. All refresh
 callers share the wait, including requests queued before the failure. Polls
