@@ -236,5 +236,15 @@ test("forge indexes page tied orders, include hidden custody and drop withdrawn 
     expect(page("finishes")).toEqual(["task"]);
     db.exec("UPDATE state_rows SET value_json='{}' WHERE row_key='hidden'");
     expect(page("queue")).toEqual(["parent", "recovery"]);
+    const work = db.query("SELECT * FROM pipeline_tick_work ORDER BY row_key").all();
+    const indexes = db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type='index'
+      AND (name LIKE 'pipeline_forge_%' OR name='pipeline_tick_fair') ORDER BY name`).all();
+    expect(indexes.length).toBe(6);
+    for (const { name } of indexes) {
+      db.exec(`DROP INDEX ${name}`);
+      installPipelineControllerSchedule(db, process.env.TMPDIR!);
+      expect(db.query("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(name)).toEqual({ name });
+      expect(db.query("SELECT * FROM pipeline_tick_work ORDER BY row_key").all()).toEqual(work);
+    }
   } finally { db.close(); }
 });

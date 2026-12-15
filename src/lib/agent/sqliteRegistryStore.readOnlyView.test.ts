@@ -2174,7 +2174,7 @@ test("startup claims revalidate the last pending send under the writer and prese
     expect(eligible(entry)).toBe(true);
     const requiredDelivery = eligible.requiredDelivery(entry, false);
     expect(requiredDelivery).toBe(conversation.id);
-    expect(peer.recordDeliveryOutcomeForOperation(conversation.id, send.command.operationId, "delivered")?.state).toBe("delivered");
+    expect(peer.recordDeliveryOutcome(send.id, "delivered", null, "delivered").state).toBe("delivered");
     const owner = { pid: process.pid, startIdentity: null };
     expect(registry.claimStructuredHost(key, owner, { requiredDelivery })).toBeNull();
     expect(registry.readOnlySnapshot().entries["codex:" + key.sessionId]?.claimEpoch).toBe(0);
