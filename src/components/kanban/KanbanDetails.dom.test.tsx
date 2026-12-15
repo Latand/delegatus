@@ -314,7 +314,7 @@ test("one failed read offers one retry for details and conversations", async () 
 
 test.each(["", "Local draft"])("a partial poll during a details edit preserves %j until conflict resolution", async draft => {
   const fetcher = globalThis.fetch;
-  globalThis.fetch = (() => Promise.resolve(new Response(null, { status: 503 }))) as typeof fetch;
+  globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect: () => {} });
   try {
     const initial = task("poll", "assigned", "Review", { details: "Original" });
     const view = mount([initial]);

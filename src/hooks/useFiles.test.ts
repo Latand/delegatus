@@ -4,7 +4,7 @@ import { createFilesClientCache, filesApiUrl, filesPollCadence, filesRequestHead
 import { memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import { buildPipeline } from "@/lib/pipelines/store";
 import { laneRouteKey, laneRouteNow } from "@/lib/attention/routeTypes";
-import type { BoardTask } from "@/lib/tasks/types";
+import type { BoardTask, TaskAssignment } from "@/lib/tasks/types";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 const creationPipeline = (id: string) => buildPipeline({ id, project: "project-a", task: "Accepted work",
@@ -1615,13 +1615,16 @@ test("an omitted task follows the catalog project and expires on replacement, de
 });
 
 test("opening a task keeps reconciled and appended assignments in their projected positions", async () => {
-  const projected = [{ conversationId: "successor", state: "linked" }, { conversationId: "handoff", state: "handoff" }];
-  const history = { conversationId: "history", state: "linked" };
+  const assignment = (conversationId: string, state: TaskAssignment["state"] = "linked"): TaskAssignment => ({
+    conversationId, state, path: null, panePid: null, error: null, at: "2030-01-01T00:00:00Z",
+  });
+  const projected = [assignment("successor"), assignment("handoff", "handoff")];
+  const history = assignment("history");
   const { cache } = summaryCache({
     summary: () => ({ files: [], tasks: [summaryTask("task", "r", { assignments: projected,
       omitted: { details: true, assignments: 1, positions: [0, 2] } })] }),
     tasks: () => Response.json({ tasks: [summaryTask("task", "r", { omitted: undefined, details: "Body",
-      assignments: [{ conversationId: "retired" }, history] })] }),
+      assignments: [assignment("retired"), history] })] }),
   });
   try {
     await cache.revalidate();

@@ -810,7 +810,7 @@ for (const recorded of [0, 30]) {
 
 test.each(["", "Local draft"])("a phone details edit preserves %j through partial reads and a conflict", async draft => {
   const fetcher = globalThis.fetch;
-  globalThis.fetch = (() => Promise.resolve(new Response(null, { status: 503 }))) as typeof fetch;
+  globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect: () => {} });
   try {
     const patches: Array<{ id: string; body: PatchBody }> = [];
     const { host, render } = mount(taskPorts(patches), noPipelinePorts, { ...theTask, details: "Original" });
