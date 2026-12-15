@@ -717,6 +717,59 @@ export function orchestratorSeatStoreSignature(): string | null {
   return signature === null ? null : `legacy:${filePath}:${signature}`;
 }
 
+/** The seat collection revision also moves for unrelated slot writes.
+ * A cursor can cross those revisions when the change log proves the
+ * prefix intact. A replacement database or legacy file starts a new scan. */
+export function seatRevocationVersion() {
+  const file = orchestratorSeatsLegacyPath();
+  const database = storeDatabase(file);
+  const probe = probeDatabase(database, false);
+  if (probe?.revision != null) return { identity: `sqlite:${database}:${probe.identity}`, revision: probe.revision };
+  const signature = legacySignature(file);
+  return signature === null ? null : { identity: `legacy:${file}:${signature}`, revision: 0 };
+}
+
+/** The ticker needs only the raw revocation fields, in durable key order.
+ * Its caller checks the store signature on both sides of this read. Count
+ * even unrelated and malformed rows against the page. */
+export function seatRevocationPage(after: string | undefined, limit: number, previousRevision?: number) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4096) throw new Error("invalid revocation page limit");
+  const file = orchestratorSeatsLegacyPath();
+  const database = storeDatabase(file);
+  const meta = readStateCollectionSelection(database, ORCHESTRATOR_SEAT_COLLECTION, { keys: [META_KEY] });
+  if (!meta) {
+    const legacy = legacySnapshot(file).parsed;
+    if (legacy === undefined) return { rows: [], complete: true };
+    if (!isMeta(legacy)) return null;
+    const entries = (legacy as Partial<OrchestratorSeatFile>).revocations;
+    const start = Number(after ?? 0);
+    if (!Number.isSafeInteger(start) || start < 0) return null;
+    const rows = Array.isArray(entries) ? entries.slice(start, start + limit).map((value, i) => ({ key: String(start + i + 1), value })) : [];
+    return { rows, complete: !Array.isArray(entries) || start + limit >= entries.length, after };
+  }
+  const header = meta.rows[0];
+  if (header ? !isMeta(decodeStored(header).value) : meta.importGap && UNESTABLISHED_GAPS.has(meta.importGap)) return null;
+  const prefix = SEQUENCE_PREFIX.revocations;
+  if (after !== undefined && !after.startsWith(prefix)) return null;
+  const db = sharedStateReadonlyDatabase(database);
+  if (after && previousRevision !== undefined && previousRevision !== meta.revision) {
+    const cursor = after;
+    const floor = db.query<{ change_floor: number }, [string]>(
+      "SELECT change_floor FROM state_collections WHERE collection = ?",
+    ).get(ORCHESTRATOR_SEAT_COLLECTION);
+    const changed = db.query<{ row_key: string }, [string, number, number]>(`
+      SELECT row_key FROM state_changes WHERE collection = ? AND revision > ? ORDER BY revision, row_key LIMIT ?
+    `).all(ORCHESTRATOR_SEAT_COLLECTION, previousRevision, limit + 1);
+    if (!floor || previousRevision < floor.change_floor || previousRevision > meta.revision || changed.length > limit
+      || changed.some(row => row.row_key.startsWith(prefix) && row.row_key <= cursor)) after = undefined;
+  }
+  const rows = db.query<{ key: string; valueJson: string; rowRevision: number }, [string, string, number]>(`
+    SELECT row_key AS key, value_json AS valueJson, row_revision AS rowRevision FROM state_rows
+    WHERE collection = ? AND row_key > ? AND row_key < 'revocation;' ORDER BY row_key LIMIT ?
+  `).all(ORCHESTRATOR_SEAT_COLLECTION, after ?? prefix, limit + 1);
+  return { rows: rows.slice(0, limit).map(decodeStored), complete: rows.length <= limit, after };
+}
+
 /** The record read through the strict normalizer: any stored row that would
     be dropped refuses the whole read. */
 export function readOrchestratorSeatStoreStrict(): OrchestratorSeatFile {

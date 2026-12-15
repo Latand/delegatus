@@ -166,7 +166,9 @@ export function outsideSeatTickWork<T>(operation: () => T): T { return currentWo
 
 /** Retry acquisition only; the state store removes the retry context before
  * entering a transaction callback. Every retry rechecks the check deadline. */
-export function seatTickMutation<T>(label: string, operation: () => T): Promise<T> {
+export function seatTickMutation<T>(label: string, operation: () => T, maxWaitMs?: number): Promise<T> {
+  const remaining = seatTickWorkRemainingMs();
+  const waitMs = maxWaitMs === undefined ? remaining : Math.min(maxWaitMs, remaining ?? Infinity);
   return waitForStateLock(`seat-tick.${label}`, () => { assertSeatTickWork(); return operation(); },
-    { waitMs: seatTickWorkRemainingMs(), signal: seatTickWorkSignal() });
+    { waitMs, signal: seatTickWorkSignal() });
 }

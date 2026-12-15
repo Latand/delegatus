@@ -274,32 +274,40 @@ test("predecessor owners come from the seat record's committed revocations, read
       { project: "viewer", conversationId: "not-a-conversation", seatEpoch: 5, revokedAt: "2026-09-05T10:00:00.000Z" },
     ];
     let reads = 0;
-    const source = { identity: () => identity, revocations: () => { reads += 1; return revocations; } };
-    expect(accounting.discoverRevokedOwners(source, (project) => project === "viewer")).toBe(false);
+    const source = {
+      version: () => identity === null ? null : { identity, revision: 0 },
+      matches: (project: string) => project === "viewer",
+      page: () => {
+        reads += 1;
+        return revocations && { rows: revocations.map((value, i) => ({ key: String(i + 1), value })), complete: true };
+      },
+    };
+    const scan = () => accounting.discoverRevokedOwners(source, () => false);
+    expect(scan()).toBe(false);
     const owners = accounting.page("owner", 20).flatMap((row) => row.kind === "owner" ? [row] : []);
     expect(owners.map((owner) => [owner.conversationId, owner.epoch])).toEqual([[predecessor, 6]]);
     expect(accounting.page("owner-poll", 20)).toHaveLength(1);
     /* Unchanged: not read again, no new rows. */
     const revision = accounting.row()!.revision;
-    expect(accounting.discoverRevokedOwners(source, (project) => project === "viewer")).toBe(false);
+    expect(scan()).toBe(false);
     expect(accounting.row()!.revision).toBe(revision);
     expect(reads).toBe(1);
     /* A record that cannot be established is a gap until it changes, and so is
        one that cannot be read at all; an empty one is not. */
     identity = "revision-2";
     revocations = null;
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(true);
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(true);
+    expect(scan()).toBe(true);
+    expect(scan()).toBe(true);
     expect(reads).toBe(2);
     identity = null;
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(true);
+    expect(scan()).toBe(true);
     identity = "revision-3";
     revocations = [];
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(false);
+    expect(scan()).toBe(false);
     /* A contradictory owner for a recorded epoch is refused, never overwritten. */
     identity = "revision-4";
     revocations = [{ project: "viewer", conversationId: ["conversation", "impostor"].join("_"), seatEpoch: 6, revokedAt: "2026-09-05T11:00:00.000Z" }];
-    expect(() => accounting.discoverRevokedOwners(source, (project) => project === "viewer")).toThrow("contradictory predecessor ownership");
+    expect(() => scan()).toThrow("contradictory predecessor ownership");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

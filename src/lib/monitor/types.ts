@@ -1566,6 +1566,8 @@ export interface SeatTickCheckInput {
       owed the check ends `error` rather than quiet. The token names which
       condition stands (#1465); when several do, the most severe is carried. */
   childrenUnavailable: SeatTickChildrenGap | null;
+  /** Which part of the current lineage scan remains unverified. */
+  discoveryDetail?: string;
   /** Catch-up polling still has snapshot tickets to visit, independent of the
       single highest-priority child source gap shown to the seat. */
   childrenCatchUpPending?: boolean;

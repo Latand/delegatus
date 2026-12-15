@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { MEMBER_WORKSPACE_SET, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
@@ -9,7 +10,7 @@ import { notifySeatChannel } from "./seatChannelSignal";
 import { captureSeatAuthCredentialBaseline, seatAuthCredentialStamp, seatAuthCredentialStampAsync, type SeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
 
 import { withAccountMutationLock } from "@/lib/accounts/accountMutation";
-import { canonicalProject, projectAliasResolver } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasKeys, projectAliasResolver } from "@/lib/projects/aliases";
 import type { IdentityWavePathRekey } from "@/lib/agent/identityWaveMigration";
 import type { BoardTask } from "@/lib/tasks/types";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -33,6 +34,8 @@ import {
   ALL_SEAT_PARTS,
   mutateOrchestratorSeatStore,
   orchestratorSeatStoreSignature,
+  seatRevocationPage,
+  seatRevocationVersion,
   readOrchestratorSeatStore,
   readOrchestratorSeatStoreStrict,
   type SeatPart,
@@ -1193,12 +1196,22 @@ export function rekeyOrchestratorSeatPaths(rekeys: readonly IdentityWavePathReke
   });
 }
 
-/** The committed revocations for the seat tick's owner discovery: the store
-    revision says whether they changed, and they are read only when it moved. */
-export function orchestratorSeatRevocationSource(): { identity(): string | null; revocations(): readonly OrchestratorRevocation[] | null } {
+/** Bind both the cursor and the completion cache to the exact set of
+ * project keys accepted by this page, including alias-only changes. */
+export function orchestratorSeatRevocationSource(project: string) {
+  const keys = projectAliasKeys(project);
+  const canonical = keys[0];
+  const eligible = new Set(keys.sort());
   return {
-    identity: () => orchestratorSeatStoreSignature(),
-    revocations: () => readSeatParts(["revocations"])?.revocations ?? null,
+    version: () => {
+      if (canonical !== project) return null;
+      const version = seatRevocationVersion();
+      if (!version) return null;
+      const identity = createHash("sha256").update(JSON.stringify([version.identity, ...eligible])).digest("hex");
+      return { identity, revision: version.revision };
+    },
+    matches: (ownerProject: string) => eligible.has(ownerProject.trim()),
+    page: seatRevocationPage,
   };
 }
 
