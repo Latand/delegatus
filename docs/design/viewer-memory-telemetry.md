@@ -46,13 +46,14 @@ the cache or its keys.
 | `scanner/caches` via `session/reader`, `timeline`, `review/reviewOutcome`, `lifecycle/transcript` | Authorship checkpoints, timeline, review outcome, provider progress | Per-file replacement; provider progress caps at 4,096 |
 | `scanner/scanCache` | Full snapshot and pinned snapshots | One current generation; eight pins, oldest first |
 | `scanner/conversationCatalog` | Pagination and project-scoped slices | 16 pagination generations / 20,000 retained rows (one oversized generation can remain); eight slices per weak source/ownership pair |
-| `src/app/api/files/operatorProjection` | Full representations and weak gzip bodies | 32 scopes, oldest first; gzip follows representation lifetime |
+| `src/app/api/files/operatorProjection` | Full representations and weak gzip bodies | 32 scopes and 64 MiB of encoded bodies, oldest first. Eviction removes the scope's delta history. Gzip follows representation lifetime. |
 | `boardEncoding` | Structured comparison bases | Four scopes / 96 MiB encoded size / 120 seconds |
 | `boardHistory` | Delta links and encoded/gzip answer reservations | 32 scopes, 32 links per scope, 16 MiB, 120 seconds |
 | `taskFiles/cache` | Committed-file lists per commit pair, resolved file identities, blob bytes | `lists` 128 entries / 8 MiB / 30 minutes idle; `resolved` 512 entries / 60 seconds; `blobs` 48 entries / 24 MiB / 8 MiB per entry / 10 minutes idle; oldest first, expiry checked on access, no timer |
 | `team/workspaceFilesResponse` | Authorized member response bytes | 16 entries / 32 MiB; oversized responses served without retention |
 | `state/collectionReadCache` | Shared decoded collection and controller-row slots; archive generation | Eight hot slots / 256 MiB source; one archive / 1024 MiB source; oldest hot slot first |
-| `agent/sqliteRegistryStore` | Hot parsed rows; cold readers; stable archived rows | Hot rows follow current database rows; cold readers cap at 128; stable rows retain the existing source-byte bound; a retained closed store stays counted until collected |
+| `agent/sqliteRegistryStore` | Frozen normalized rows and recent mutable parses | One frozen value per current hot key. Each collection keeps up to 256 recent parses and 4 MiB of UTF-16 source, least recently used first. Closing the store clears its parses. |
+| `agent/sqliteRegistryStore` | Journal replay, archive headers and archived values | Replay retains up to 128 writes. Headers count the current archive view. Cold readers cap at 128 and stable rows keep their source-byte bound. |
 | `state/historyProjection` | Warm counts and headless owner projections | Existing revision-key replacement; headless cache caps at two entries / 16 MiB |
 | `state/cachedJsonFile` owners `forge/cache`, `operator/settings`, `projects/settings` | Decoded file snapshot | One path/version per owner; failed or unstable read and invalidation clear it |
 | `resourceCollector` | Last successful resource observation | One observation per collector; failed refresh keeps the previous generation |
@@ -71,9 +72,8 @@ the cache or its keys.
 | `monitor/seatQuotaRecovery`, `monitor/seatTickReports`, `lifecycle/liveness` | Turn evidence, unchanged-report revisions, headless verdicts | 64 evidence entries; 128 revisions; 8,192 verdicts per weak probe owner |
 | `voiceCompanion/readPaths`, `selfUpdate/green` | Search handles and final check verdicts | 1,024 handles; eight final verdicts |
 
-This slice preserves those owners' existing policies, including the uncapped
-metadata families identified above. A new count limit would change their
-behaviour and is separate work. Database connections and native SQLite page
+The scanner metadata families above still have no total cap.
+Database connections and native SQLite page
 caches, active delivery/controller state, request-local maps, module code,
 VM/allocator overhead and subprocess caches are outside payload accounting.
 Worker processes have their own globals and RSS; these records describe the
@@ -82,6 +82,22 @@ counted snapshot are references to the same data, so the columns cannot be
 summed into an exclusive heap total.
 
 ## Byte accounting and work bounds
+
+Loop gaps and retained samples include `cacheCoverage`. Its `chargedBytes`
+field sums the published payload charges and `unmeasured` counts entries
+without a size, including archive headers. The monitor subtracts the charges
+from the latest `heapUsed` and clamps the estimate at zero. Without a heap
+reading, `estimatedUnattributedHeapBytes` is null. Shared references, native
+allocations and the age of the last collection can all skew this estimate.
+Bun's external and heap counters overlap. Use them separately.
+
+The registry charges `frozen.*` by the UTF-16 length of the normalized JSON
+at first use or replacement. It keeps only the value and the byte count.
+`rows.*` measures the source for recent parses. A replayed owner deletion
+invalidates the raw key even when a delivery still supplies an owner.
+Projection admission measures the encoded response body, including replies
+from workers and disk. An oversized replacement can serve the current request
+and clears the previous body for that scope.
 
 `bytes` states the amount charged by that cache, with its `basis` alongside:
 encoded JSON bytes, source UTF-16 bytes, source JSONL bytes, buffer bytes or a
