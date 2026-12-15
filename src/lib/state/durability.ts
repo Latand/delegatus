@@ -80,10 +80,22 @@ export interface StateDatabase {
   backup: { intervalMs: number; retention: BackupRetention } | null;
   /** A content revision, so an unchanged database is not copied again. When it
       is null or fails, the file signature stands in. */
-  revisionSql: string | null;
+  revisionSql: string | ((db: BunDatabase) => string) | null;
   /** Triggers its store installs again when they are missing. Releases 1.13.0
       to 1.15.0 wrote these with SQL the SQLite macOS ships cannot compile. */
   rebuiltTriggers: readonly string[];
+}
+
+const REGISTRY_REVISION = "SELECT value AS revision FROM registry_meta WHERE key = 'revision'";
+
+function registryBackupRevisionSql(db: BunDatabase): string {
+  // Older registries have no retirement ledger. Observation alone leaves
+  // the totals untouched, so only committed deletions make a backup due.
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_archive_retirement_totals'").get()) {
+    return REGISTRY_REVISION;
+  }
+  return `SELECT value || ':' || COALESCE((SELECT SUM(retired) FROM registry_archive_retirement_totals), 0)
+    AS revision FROM registry_meta WHERE key = 'revision'`;
 }
 
 export function stateDatabases(stateDirectory: string): StateDatabase[] {
@@ -110,7 +122,7 @@ export function stateDatabases(stateDirectory: string): StateDatabase[] {
       // candidates continue to require the full integrity_check.
       activationCheck: "quick_check",
       backup: { intervalMs: LARGE_STORE_BACKUP_INTERVAL_MS, retention: { kind: "tiered" } },
-      revisionSql: "SELECT value AS revision FROM registry_meta WHERE key = 'revision'",
+      revisionSql: registryBackupRevisionSql,
       rebuiltTriggers: [],
     },
     {
@@ -197,12 +209,17 @@ function inspect(filename: string, pragma: StateDatabase["check"], readonly: boo
 }
 
 export function readRevision(database: StateDatabase): string {
-  if (database.revisionSql) {
+  const revisionSql = database.revisionSql;
+  if (revisionSql) {
     let db: BunDatabase | null = null;
     try {
       db = observeSqlite(new (sqliteDatabase())(database.filename, { readonly: true }), "state-durability");
       db.exec("PRAGMA busy_timeout = 0");
-      const row = stateLockAttempt("state.durability.revision", () => db!.query<{ revision: unknown }, []>(database.revisionSql!).get());
+      const connection = db;
+      const row = stateLockAttempt("state.durability.revision", () => {
+        const sql = typeof revisionSql === "function" ? revisionSql(connection) : revisionSql;
+        return connection.query<{ revision: unknown }, []>(sql).get();
+      });
       if (row && row.revision !== null && row.revision !== undefined) return `rev:${String(row.revision)}`;
     } catch {
       /* A database without the table yet: the signature stands in. */

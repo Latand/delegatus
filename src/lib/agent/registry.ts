@@ -18,6 +18,7 @@ import { hostExitWriterPending, readHostExit, reclaimHostExit, type HostExitReco
 import { StateLockDeferredError, stateLockAttempt, stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { recordRetirementSample, RETIREMENT_CYCLE_BATCHES } from "./registryArchiveRetirement";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { normalizeHostMemory, type HostMemoryState } from "@/lib/runtime/agentMemoryState";
 import { structuredSetupStartedAt } from "@/lib/runtime/admissionBudget";
@@ -8353,6 +8354,37 @@ export class AgentRegistry {
 
   finishStartupFallbackSweep(sweep: StartupFallbackSweep): boolean {
     return (this.sqliteMode === "sqlite" || this.sqliteMode === "read") && this.sqliteStore!.finishStartupFallbackSweep(sweep);
+  }
+
+  /** Approval is checked before preparation and again after every writer wait.
+   * Each batch releases its transaction before yielding to other work. */
+  async retireSupersededArchive(): Promise<number> {
+    if (this.sqliteMode !== "sqlite") return 0;
+    assertStateStartupMutation(path.dirname(this.filename),"agent registry archive retirement");
+    const observation = this.sqliteStore!.prepareArchiveRetirement();
+    if (!observation) return 0;
+    let retired = 0;
+    for (let batch = 0; batch < RETIREMENT_CYCLE_BATCHES; batch++) {
+      if ((batch || !observation.rows.length) && !this.sqliteStore!.archiveRetirementDue(observation.generation,this.now())) break;
+      const queued = performance.now();
+      const result = await this.deliveryWrite({ label: "registry.retire" }, () => {
+        const admitted = performance.now();
+        const work = { observed:0,due:0 };
+        let count: number | undefined;
+        try {
+          count = this.sqliteStore!.retireSupersededArchive(batch === 0 ? observation : undefined,this.now(),batch,observation.generation,work);
+          return count;
+        } finally {
+          recordRetirementSample({ waitMs:admitted-queued,transactionMs:performance.now()-admitted,
+            failed:count === undefined,retired:count ?? 0,...work });
+        }
+      });
+      if (!result.acquired) break;
+      retired += result.value;
+      if (!result.value) break;
+      if (batch+1 < RETIREMENT_CYCLE_BATCHES) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return retired;
   }
 
   /** Existing reaper hygiene owns these bounded storage-only moves. */
