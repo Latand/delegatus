@@ -1025,12 +1025,14 @@ test("a real host's empty Viewer catalog persists as a failed launch card withou
 test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", transport =>
   exerciseTransportLaunch(transport));
 
-test("finalization contention after delivery preserves the original session for replay without resending", () =>
-  exerciseTransportLaunch("stdio", true));
+test.each(["released", "busy", "replaced"] as const)("finalization contention preserves delivery for replay with owner %s", owner =>
+  exerciseTransportLaunch("stdio", owner));
 
-async function exerciseTransportLaunch(transport: "stdio" | "http", busy = false) {
+async function exerciseTransportLaunch(transport: "stdio" | "http", owner?: "released" | "busy" | "replaced") {
+  const busy = owner !== undefined;
+  const refuseRelease = owner === "busy" || owner === "replaced";
   const id = ["10000000", "0000", "4000", "8000", busy ? "000000000091" : transport === "http" ? "000000000092" : "000000000093"].join("-");
-  const root = path.join(sandbox, `effective-transport-${id}`);
+  const root = path.join(sandbox, `effective-transport-${id}-${owner ?? transport}`);
   fs.mkdirSync(root, { recursive: true });
   const artifactPath = path.join(root, "sessions", `${id}.jsonl`);
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -1044,6 +1046,15 @@ async function exerciseTransportLaunch(transport: "stdio" | "http", busy = false
   const message = `spawn_message_${launchId}`;
   const write = registry.deliveryWriteOrBusy.bind(registry);
   let refused = false;
+  const admit = registry.deliveryWrite.bind(registry);
+  let releases = 0;
+  if (refuseRelease) registry.deliveryWrite = async (tag, action, correlate) => {
+    if (refused && tag.label === "spawn.admission.release") {
+      releases++;
+      return { acquired: false };
+    }
+    return admit(tag, action, correlate);
+  };
   if (busy) registry.deliveryWriteOrBusy = async (tag, action) => {
     if (tag.label === "registry.finalizeStructuredSpawn") {
       expect(journal.operationResult(message)?.receipt).toMatchObject({ status: "delivered", conversationId });
@@ -1078,9 +1089,39 @@ async function exerciseTransportLaunch(transport: "stdio" | "http", busy = false
       const pending = registry.spawnReceipt(launchId)!;
       const recovery = stagedLaunchRecovery(pending)!;
       expect(recovery.phase).toBe("delivered");
+      if (refuseRelease) {
+        expect(releases).toBe(1);
+        expect(pending.admissionOwner).toEqual(begun.receipt.admissionOwner);
+        const held = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+        expect(held.state).toBe("path-pending");
+        expect(stagedLaunchRecovery(held)).toEqual(recovery);
+        expect(releases).toBe(2);
+        registry.deliveryWrite = admit;
+        if (owner === "replaced") {
+          const replacement = { ...begun.receipt.admissionOwner!, startIdentity: null };
+          registry.deliveryWrite = async (tag, action, correlate) => {
+            if (tag.label === "spawn.admission.release") {
+              const before = registry.snapshot();
+              const after = structuredClone(before);
+              after.receipts[launchId]!.admissionOwner = replacement;
+              registry.restoreSnapshot(before, after);
+            }
+            return admit(tag, action, correlate);
+          };
+          const blocked = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+          expect(blocked).toMatchObject({ state: "path-pending", admissionOwner: replacement });
+          expect(stagedLaunchRecovery(blocked)).toEqual(recovery);
+          expect(host.sent.map(row => row.id)).toEqual([message]);
+          expect(host.releaseCount).toBe(0);
+          registry.deliveryWrite = admit;
+          expect(registry.releaseStructuredSpawnAdmissionOwner(launchId, replacement).released).toBe(true);
+        }
+      }
       const replay = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
       expect(replay).toMatchObject({ state: "completed", conversationId, artifactPath, key: { engine: "codex", sessionId: id } });
+      expect(replay.admissionOwner).toBeNull();
       expect(host.sent.map(row => row.id)).toEqual([message]);
+      expect(host.releaseCount).toBe(0);
     }
     expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "completed", viewerMcpTransport: transport });
   } finally { await host.release(); journal.close(); }

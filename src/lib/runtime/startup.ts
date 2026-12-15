@@ -2404,10 +2404,16 @@ export async function structuredStartupSignals(
     await options?.beforeUse?.();
     const admittedMessages = await admittedRuntimeMessages(registry, runtime);
     const selected = selection;
+    // The session query depends on host and conversation identities.
+    // Pipeline admission checks memberships separately in beforeUse.
+    const identitiesCurrent = () => {
+      const proof = registryStartupSelectionProof(selected);
+      return proof === undefined || (proof !== null && proof.changes.every(change => change.collection === "memberships"));
+    };
     const evidenceIsCurrent = async () =>
       (!witness || await startupRuntimeReadIsCurrent(client, witness, read?.stamps ?? new Map(), true))
         && (predecessorOperations === null || startupPendingOperationSetDigest(readStartupPendingOperationSet()) === predecessorOperations)
-        && registryStartupSelectionUnchanged(selected) !== false;
+        && identitiesCurrent();
     if (!await evidenceIsCurrent()) continue;
     assertStartupReadActive();
     const canonical = (id: string) => canonicalConversationId(registry, id);
@@ -2696,7 +2702,8 @@ function* pipelineStartupMembershipSteps(
     yield add(key, true);
   }
   const resolve = (id: string) => canonicalIds.get(id) ?? resolveConversationAlias(snapshot, id as ViewerConversationId);
-  return { memberships, resolve, byPipeline, byAgentPath, bySessionId, selectedIds: new Set(canonicalIds.keys()), snapshot: sourceSnapshot };
+  const base = { memberships, byPipeline };
+  return { ...base, base, resolve, byAgentPath, bySessionId, selectedIds: new Set(canonicalIds.keys()), snapshot: sourceSnapshot };
 }
 
 function rebaseStartupMembershipParts(census: StartupMembershipCensus, snapshot: RegistryFile): StartupMembershipParts {
@@ -2777,6 +2784,44 @@ function membershipSnapshotIsCurrent(registry: AgentRegistry, snapshot: Registry
   return registryStartupSelectionUnchanged(snapshot) ?? registry.readOnlySnapshot() === snapshot;
 }
 
+/** Membership edits cannot change which hosts, aliases or open receipts
+    belong to the census. Apply the bounded journal delta to the original
+    indexes each time, including when a later cut restores the original row. */
+function currentStartupMemberships(registry: AgentRegistry, selection: ReturnType<typeof pipelineStartupMemberships>) {
+  const proof = registryStartupSelectionProof(selection.snapshot);
+  if (proof === undefined) return registry.readOnlySnapshot() === selection.snapshot ? selection : null;
+  if (!proof) return null;
+  const { base } = selection;
+  if (!proof.changes.length) return selection.memberships === base.memberships ? selection : { ...selection, ...base };
+  if (!proof.membershipRows || proof.changes.some(change => change.collection !== "memberships")) return null;
+  const rows = proof.membershipRows();
+  const memberships = { ...base.memberships };
+  const byPipeline = new Map(base.byPipeline);
+  const changed = new Set(proof.changes.map(change => change.key));
+  const affected = new Map<string, string[]>();
+  for (const id of changed) {
+    if (!selection.selectedIds.has(id as ViewerConversationId)) continue;
+    if (rows[id]) memberships[id] = rows[id];
+    else delete memberships[id];
+    for (const member of base.memberships[id] ?? []) {
+      if (member.kind === "pipeline" && !affected.has(member.containerId)) affected.set(member.containerId, []);
+    }
+    for (const member of rows[id] ?? []) {
+      if (member.kind !== "pipeline") continue;
+      const added = affected.get(member.containerId) ?? [];
+      added.push(id);
+      affected.set(member.containerId, added);
+    }
+  }
+  for (const [pipeline, added] of affected) {
+    const ids = (base.byPipeline.get(pipeline) ?? []).filter(id => !changed.has(id));
+    ids.push(...added);
+    if (ids.length) byPipeline.set(pipeline, ids);
+    else byPipeline.delete(pipeline);
+  }
+  return { ...selection, memberships, byPipeline };
+}
+
 export async function pipelineStartupMembershipsAsync(
   registry: AgentRegistry,
   budget: StartupReadBudget & { checkpoint?: StartupMembershipCheckpoint; onProgress?: (completed: number, remaining: number) => void } = {},
@@ -2832,8 +2877,12 @@ export async function pipelineStartupMembershipsAsync(
           if (census.total !== null) budget.onProgress?.(census.completed, census.total - census.completed);
           assertStartupBudget(budget, deadline);
         }
-        if (membershipSnapshotIsCurrent(registry, census.snapshot)) return census.value;
-        if (!budget.checkpoint) throw new StartupMembershipChangedError();
+        if (!budget.checkpoint) {
+          if (membershipSnapshotIsCurrent(registry, census.snapshot)) return census.value;
+          throw new StartupMembershipChangedError();
+        }
+        const current = currentStartupMemberships(registry, census.value);
+        if (current) return current;
       } catch (error) {
         if (!budget.checkpoint || !(error instanceof StructuredStartupDeadlineError)) {
           census.steps.return(undefined as never);
@@ -2857,8 +2906,9 @@ function recipientPipelineSelection(selection: ReturnType<typeof pipelineStartup
 
 async function deferredPipelineStartupEvidence(registry: AgentRegistry, host?: AgentRegistryEntry, prepared?: ReturnType<typeof pipelineStartupMemberships>): Promise<PipelineStartupEvidence> {
   const deferred = new Set<string>();
-  if (prepared && !(registryStartupSelectionUnchanged(prepared.snapshot) ?? registry.readOnlySnapshot() === prepared.snapshot)) throw new StartupMembershipChangedError();
-  const selection = prepared ?? (host ? pipelineStartupMemberships(registry, host) : await pipelineStartupMembershipsAsync(registry));
+  const selection = prepared ? currentStartupMemberships(registry, prepared)
+    : host ? pipelineStartupMemberships(registry, host) : await pipelineStartupMembershipsAsync(registry);
+  if (!selection) throw new StartupMembershipChangedError();
   const { memberships, resolve } = selection;
   for (const [id, entries] of Object.entries(memberships)) {
     if (entries.some((membership) => membership.kind === "pipeline")) deferred.add(resolve(id));
@@ -2877,12 +2927,11 @@ function reportPipelineStartupRefusal(error: unknown): void {
     A failed read retains pipeline members without launch or demotion; a
     captured survivor blocks even pending work until its identity is dead. */
 async function pipelineStartupEvidence(registry: AgentRegistry, available = true, host?: AgentRegistryEntry, selection?: ReturnType<typeof pipelineStartupMemberships>, strictRecipient = false): Promise<PipelineStartupEvidence> {
-  if (selection && !(registryStartupSelectionUnchanged(selection.snapshot) ?? registry.readOnlySnapshot() === selection.snapshot)) throw new StartupMembershipChangedError();
   if (!available) return deferredPipelineStartupEvidence(registry, host, selection);
   const settled = new Set<string>();
   const deferred = new Set<string>();
   const membershipSelection = selection ?? (host ? pipelineStartupMemberships(registry, host) : await pipelineStartupMembershipsAsync(registry));
-  const { memberships, resolve, byPipeline, byAgentPath, bySessionId, selectedIds, snapshot } = membershipSelection;
+  const { resolve, byAgentPath, bySessionId, selectedIds } = membershipSelection;
   const recipient = recipientPipelineSelection(membershipSelection);
   let pipelines;
   let preservedIds: Set<string>;
@@ -2898,7 +2947,12 @@ async function pipelineStartupEvidence(registry: AgentRegistry, available = true
     if (startupMembershipIdentity(current) !== startupMembershipIdentity(membershipSelection)) {
       return { ...await deferredPipelineStartupEvidence(registry, host), changed: true };
     }
-  } else if (!(registryStartupSelectionUnchanged(snapshot) ?? registry.readOnlySnapshot() === snapshot)) throw new StartupMembershipChangedError();
+  }
+  // Bulk admission covers all pipelines. Join the latest membership rows
+  // after both awaits, while the pipeline lease still holds.
+  const current = host ? membershipSelection : currentStartupMemberships(registry, membershipSelection);
+  if (!current) throw new StartupMembershipChangedError();
+  const { memberships, byPipeline } = current;
   for (const [id, entries] of Object.entries(memberships)) {
     if (entries.some((entry) => entry.kind === "pipeline" && preservedIds.has(entry.containerId))) {
       deferred.add(resolve(id));
@@ -3683,21 +3737,19 @@ async function adoptStructuredHostsPass(
       deferStartupWork: true,
     });
   }
-  let membershipSelection: { snapshot: RegistryFile; value: ReturnType<typeof pipelineStartupMemberships> } | undefined;
+  let membershipSelection: ReturnType<typeof pipelineStartupMemberships> | undefined;
   const membershipCheckpoint = checkpoint ?? {};
-  const selectionCurrent = () => membershipSelection && membershipSnapshotIsCurrent(registry, membershipSelection.snapshot);
   const readEvidence = async (entry?: AgentRegistryEntry) => {
     if (dependencies.pipelineEvidence) return dependencies.pipelineEvidence(registry);
     if (entry) return pipelineStartupEvidence(registry, true, entry);
-    if (!selectionCurrent()) throw new StartupMembershipChangedError();
-    return pipelineStartupEvidence(registry, true, undefined, membershipSelection!.value);
+    return pipelineStartupEvidence(registry, true, undefined, membershipSelection);
   };
   const readBulkEvidence = async (phase?: string) => {
     for (;;) {
       try {
         // Registry I/O and census yields precede pipeline admission. Only the
         // revision proof and current pipeline ownership belong to that lease.
-        if (!dependencies.pipelineEvidence && !selectionCurrent()) {
+        if (!dependencies.pipelineEvidence && !membershipSelection) {
           assertActive();
           reportCensusPhase("reading startup memberships");
           const value = await pipelineStartupMembershipsAsync(registry, {
@@ -3709,15 +3761,16 @@ async function adoptStructuredHostsPass(
             },
           }, recoveryBoundarySnapshot);
           assertActive();
-          membershipSelection = { snapshot: value.snapshot, value };
+          membershipSelection = value;
         }
         return await admitState(async available => available ? readEvidence()
-          : pipelineStartupEvidence(registry, false, undefined, membershipSelection?.value), phase);
+          : pipelineStartupEvidence(registry, false, undefined, membershipSelection), phase);
       } catch (error) {
         /* A recovery or launch reserved while startup runs changes the
            selection. Read it again under the pass deadline; failing the pass
            repeated every phase before it. */
         if (!(error instanceof StartupMembershipChangedError)) throw error;
+        membershipSelection = undefined;
         await yieldToRuntime();
         assertActive();
       }

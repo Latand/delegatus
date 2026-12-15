@@ -2354,13 +2354,13 @@ async function recoverPendingStructuredSpawnPass(
       }
       continue;
     }
-    const createdAt = structuredSetupStartedAt(receipt);
-    if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead"
-      && (!Number.isFinite(createdAt) || (options.now ?? Date.now)() - createdAt < (options.timeoutMs ?? STALE_STRUCTURED_SPAWN_TIMEOUT_MS))) continue;
     if (stagedLaunchRecovery(receipt)) {
       await recoverStagedStructuredLaunch(receipt.launchId, registry, client, { assertActive, reap: { assertActive } });
       continue;
     }
+    const createdAt = structuredSetupStartedAt(receipt);
+    if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead"
+      && (!Number.isFinite(createdAt) || (options.now ?? Date.now)() - createdAt < (options.timeoutMs ?? STALE_STRUCTURED_SPAWN_TIMEOUT_MS))) continue;
     if (receipt.state !== "path-pending" || !receipt.key || !receipt.artifactPath) continue;
     const entry = snapshot.entries[sessionKeyId(receipt.key)];
     const operation = await client.operationStatus(receipt.launchId);
@@ -3218,6 +3218,7 @@ function stagedRecoveryFailureReason(error: unknown): string {
 }
 type StagedContinuation = {
   host: SpawnedStructuredHost;
+  pendingRelease?: { registry: AgentRegistry; owner: ProcessIdentity };
   owns: () => Promise<boolean>;
   publish: (eligible?: () => boolean) => Promise<void>;
   deliver: (eligible?: () => boolean, deadlineExpired?: () => boolean, admissionDeadline?: number) => Promise<void | "held">;
@@ -3255,6 +3256,22 @@ export async function recoverStagedStructuredLaunch(
   if (inFlight) return inFlight;
   const work = async (): Promise<SpawnReceipt> => {
     const read = () => registry.spawnReceipt(launchId)!;
+    const continuation = stagedContinuations.get(launchId);
+    const release = continuation?.pendingRelease;
+    // Only the foreground call that finished setup can leave this handoff.
+    // Retry once per wake, under the original admission owner fence. A
+    // refused writer leaves both the handoff and recovery budget untouched.
+    if (continuation && release?.registry === registry) {
+      const result = await registry.deliveryWrite({ label: "spawn.admission.release", operationId: launchId }, () => {
+        options.assertActive?.();
+        if (stagedContinuations.get(launchId) !== continuation || continuation.pendingRelease !== release) return;
+        return registry.releaseStructuredSpawnAdmissionOwner(launchId, release.owner);
+      });
+      options.assertActive?.();
+      if (!result.acquired || !result.value) return read();
+      if (result.value.released || !result.value.receipt.admissionOwner
+        || !sameRecordedProcessIdentity(result.value.receipt.admissionOwner, release.owner)) delete continuation.pendingRelease;
+    }
     const initial = registry.spawnRecoverySnapshot([launchId]);
     const receipt = initial.receipts[launchId];
     if (!receipt) throw new Error("unknown staged launch receipt");
@@ -3318,7 +3335,6 @@ export async function recoverStagedStructuredLaunch(
     if (!options.eligible && pipelineMember) return receipt;
     if (!recovery || receipt.state !== "path-pending" || recovery.stopped || now() < recovery.nextTryAt
       || options.eligible?.() === false) return receipt;
-    const continuation = stagedContinuations.get(launchId);
     const host = continuation?.host ?? structuredDeliveryHostForConversation(receipt.conversationId);
     const writer = receipt.key ? startupHostSnapshot(registry, receipt.key).entries[sessionKeyId(receipt.key)] : null;
     // A successor with no local host still observes the original operations.
@@ -4380,8 +4396,12 @@ export async function spawnStructuredConversation(
     if (foregroundAdmissionOwner && !admissionDeferred && !settlingUnstagedFailure
       && (!hostStartRequested || neverExecuted || setupCleanupConfirmed || durableHost) && !(durableSetupTimedOut && nativeSetupPending)) {
       try {
-        await withoutOperationLease(() => input.registry.deliveryWrite({ label: "spawn.admission.release", operationId },
+        const released = await withoutOperationLease(() => input.registry.deliveryWrite({ label: "spawn.admission.release", operationId },
           () => input.registry.releaseStructuredSpawnAdmissionOwner(operationId, foregroundAdmissionOwner)));
+        const continuation = stagedContinuations.get(operationId);
+        if (!released.acquired && continuation && continuation.host === host) {
+          continuation.pendingRelease = { registry: input.registry, owner: foregroundAdmissionOwner };
+        }
       } catch (releaseError) {
         const privacyDeferral = roleMemoryDeferralReason(caughtFailure);
         spawnDiagnosticErrorFor(input.receipt.clientAttemptId, "[spawn] structured admission owner release acknowledgement failed", {
