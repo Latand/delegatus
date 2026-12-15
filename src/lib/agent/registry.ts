@@ -8835,16 +8835,17 @@ export class AgentRegistry {
         const receipt = file.receipts[key];
         if (!receipt || receipt.state !== "failed" || !receipt.hostSetup) return [];
         const unverified = unconfirmedLaunchSetup(receipt)?.cleanupTreeUnverified;
+        const rootsGone = unverified && setupProcessesGone(receipt.hostSetup);
         if (unverified) {
           if (mode === "deploy" && (!failedUnstagedStructuredSetup(receipt) || !receipt.hostSetup.processes.length
-            || !setupProcessesGone(receipt.hostSetup) || !receipt.spawnCapabilityDigest)) return [];
+            || !rootsGone || !receipt.spawnCapabilityDigest)) return [];
         } else if (mode !== "deploy" || !(failedLaunchSetupCanBeConfirmed(receipt)
           || receipt.hostSetup.cleanupConfirmed
             && !receipt.hostSetup.cleanupIncomplete && receipt.admissionOwner
             && setupTreeProvenGone(receipt, receipt.hostSetup))) return [];
         return [{
           launchId: receipt.launchId, conversationId: receipt.conversationId, key: detachedRow(receipt.key),
-          unstaged: failedUnstagedStructuredSetup(receipt),
+          unstaged: failedUnstagedStructuredSetup(receipt), rootsGone,
           spawnCapabilityDigest: receipt.spawnCapabilityDigest, hostSetupStartedAt: receipt.hostSetupStartedAt,
           owner: detachedRow(receipt.admissionOwner), setup: detachedRow(receipt.hostSetup),
         }];
@@ -8866,7 +8867,7 @@ export class AgentRegistry {
         : !digest ? "missing launch marker"
         : markerFound ? "live launch marker"
         : !censusComplete ? "incomplete process census"
-        : !setupTreeProvenGone(row, row.setup, absent) ? "live or unresolved process"
+        : !row.rootsGone || !setupTreeProvenGone(row, row.setup, absent) ? "live or unresolved process"
         : Date.now() >= waitDeadlineAt ? "deadline expired" : undefined;
       if (mode !== "deploy") verdicts.set(row.launchId, {
         launchId: row.launchId, markerFound, censusComplete,
@@ -8875,7 +8876,7 @@ export class AgentRegistry {
       });
       return !reason;
     });
-    if (!candidates.length || mode === "dry-run") return { next, verdicts };
+    if (!candidates.length || mode === "dry-run" || mode === "deploy" && Date.now() >= waitDeadlineAt) return { next, verdicts };
     const correlation = { label: "spawn.reconcile-setup-cleanup", operationId: candidates[0]!.launchId, waitDeadlineAt };
     const confirm = () => this.mutate(file => {
       const confirmed: string[] = [];

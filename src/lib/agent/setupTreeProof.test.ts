@@ -11,7 +11,7 @@ const at = Date.parse("2026-01-01T00:00:00Z");
 let directory: string;
 let registry: AgentRegistry;
 let restore: () => void;
-let pids: string[];
+let pids: string[] | null;
 
 function open() {
   return new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined,
@@ -25,7 +25,11 @@ beforeEach(() => {
   pids = [String(process.pid)];
   const reader: { readdir(dir: string): Promise<string[]> } = fs.promises;
   const read = reader.readdir.bind(reader);
-  const spy = spyOn(reader, "readdir").mockImplementation(dir => dir === "/proc" ? Promise.resolve(pids) : read(dir));
+  const spy = spyOn(reader, "readdir").mockImplementation(async dir => {
+    if (dir !== "/proc") return read(dir);
+    if (!pids) throw Object.assign(new Error("procfs missing"), { code: "ENOENT" });
+    return pids;
+  });
   restore = () => spy.mockRestore();
 });
 
@@ -73,7 +77,7 @@ linux("a detached descendant retaining the launch marker blocks only its own rec
     env: { ...process.env, LLV_SPAWN_CAPABILITY: live.marker }, detached: true,
   });
   try {
-    pids.push(String(child.pid));
+    pids = [String(process.pid), String(child.pid)];
     await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
     expect(registry.launchSetupBlocker()).toBe(live.launchId);
     expect(registry.spawnReceipt(live.launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();
@@ -84,11 +88,49 @@ linux("a detached descendant retaining the launch marker blocks only its own rec
   }
 });
 
+const files: { readFile(file: string, encoding: "utf8"): Promise<string> } = fs.promises;
+
+for (const source of ["stat", "status", "environ"]) for (const code of ["ENOENT", "ESRCH", "EIO"]) {
+  linux(`a process returning ${code} while reading ${source} is ${code === "EIO" ? "unverified" : "gone"}`, async () => {
+    const { launchId } = failedSetup();
+    const read = files.readFile.bind(files);
+    const spy = spyOn(files, "readFile").mockImplementation(async (file, encoding) => {
+      if (file === `/proc/${process.pid}/${source}`) throw Object.assign(new Error("process read failed"), { code });
+      return read(file, encoding);
+    });
+    try { await registry.reconcileFailedLaunchSetup(Date.now() + 5_000); }
+    finally { spy.mockRestore(); }
+    expect(registry.launchSetupBlocker()).toBe(code === "EIO" ? launchId : null);
+    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBe(code === "EIO" ? undefined : true);
+  });
+}
+
+for (const scope of ["session-42.scope", "delegatus-agent-work.scope", "session-42.scope/child", "unreadable"]) {
+  linux(`an inaccessible environment in ${scope} requires positive login-session evidence`, async () => {
+    const { launchId } = failedSetup();
+    const read = files.readFile.bind(files);
+    const denied = Object.assign(new Error("access denied"), { code: "EACCES" });
+    const spy = spyOn(files, "readFile").mockImplementation(async (file, encoding) => {
+      if (file === `/proc/${process.pid}/environ`) throw denied;
+      if (file === `/proc/${process.pid}/cgroup`) {
+        if (scope === "unreadable") throw denied;
+        return `0::/user.slice/user-${process.getuid!()}.slice/${scope}\n`;
+      }
+      return read(file, encoding);
+    });
+    try { await registry.reconcileFailedLaunchSetup(Date.now() + 5_000); }
+    finally { spy.mockRestore(); }
+    const login = scope === "session-42.scope";
+    expect(registry.launchSetupBlocker()).toBe(login ? null : launchId);
+    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBe(login ? true : undefined);
+  });
+}
+
 for (const kind of ["empty", "unreadable", "missing marker", "marker changed", "late process", "live survivor", "unresolved pid"] as const) {
   linux(`unverified cleanup stays fenced with ${kind} evidence`, async () => {
     const { launchId } = failedSetup();
     if (kind === "empty") pids = [];
-    if (kind === "unreadable") pids.push("5000002");
+    if (kind === "unreadable") pids = null;
     registry.agentStateWrite(file => {
       const receipt = file.receipts[launchId]!;
       if (kind === "missing marker") receipt.spawnCapabilityDigest = null;
@@ -107,9 +149,13 @@ for (const kind of ["empty", "unreadable", "missing marker", "marker changed", "
 }
 
 linux("the seat script previews without writing, applies once and skips unrelated receipts", () => {
-  const { launchId } = failedSetup();
+  const { launchId, marker } = failedSetup();
   const other = failedSetup();
+  const completed = failedSetup();
   registry.agentStateWrite(file => {
+    const staged = file.receipts[completed.launchId]!;
+    staged.state = "completed";
+    staged.key = { engine: "codex", sessionId: "completed-setup" };
     const setup = file.receipts[other.launchId]!.hostSetup!;
     setup.cleanupCovered = [other.root];
     delete setup.cleanupTreeUnverified;
@@ -120,21 +166,28 @@ linux("the seat script previews without writing, applies once and skips unrelate
   fs.writeFileSync(preload, `
     import fs from "node:fs";
     const read = fs.promises.readdir.bind(fs.promises);
-    fs.promises.readdir = (dir, ...args) => dir === "/proc" ? Promise.resolve([String(process.pid)]) : read(dir, ...args);
+    fs.promises.readdir = (dir, ...args) => dir === "/proc"
+      ? Promise.resolve(process.env.FIXTURE_UNREADABLE ? [] : [String(process.pid)]) : read(dir, ...args);
   `);
-  const run = (...args: string[]) => {
+  const run = (args: string[] = [], env: Record<string, string> = {}) => {
     const result = Bun.spawnSync([process.execPath, "--preload", preload, "scripts/reconcile-launch-setup.ts", ...args], {
-      env: { ...process.env, LLV_STATE_DIR: directory, LLV_AGENT_REGISTRY_SQLITE: "sqlite" },
+      env: { ...process.env, LLV_STATE_DIR: directory, LLV_AGENT_REGISTRY_SQLITE: "sqlite", ...env },
     });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     return result.stdout.toString().trim();
   };
   const proof = { launchId, roots: [{ pid: 5_000_001, status: "dead" }], markerFound: false, censusComplete: true };
   expect(JSON.parse(run())).toEqual({ ...proof, verdict: "would-confirm" });
+  expect(JSON.parse(run(["--apply"], { LLV_SPAWN_CAPABILITY: marker }))).toEqual({
+    ...proof, markerFound: true, verdict: "leave-alone", reason: "live launch marker",
+  });
+  expect(JSON.parse(run(["--apply"], { FIXTURE_UNREADABLE: "1" }))).toEqual({
+    ...proof, markerFound: null, censusComplete: false, verdict: "leave-alone", reason: "incomplete process census",
+  });
   expect(registry.spawnReceipt(launchId)).toEqual(before);
   expect(registry.launchSetupBlocker()).toBe(launchId);
-  expect(JSON.parse(run("--apply"))).toEqual({ ...proof, verdict: "confirmed" });
+  expect(JSON.parse(run(["--apply"]))).toEqual({ ...proof, verdict: "confirmed" });
   expect(registry.launchSetupBlocker()).toBeNull();
   expect(registry.spawnReceipt(other.launchId)).toEqual(unrelated);
-  expect(run("--apply")).toBe("");
+  expect(run(["--apply"])).toBe("");
 });

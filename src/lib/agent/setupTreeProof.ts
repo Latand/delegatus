@@ -4,10 +4,16 @@ import { systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 
 const marker = Buffer.from("LLV_SPAWN_CAPABILITY=");
 
+function vanished(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
 /** Before native setup, structuredSpawn rotates the receipt's digest and
  * passes its marker to the child. Unlike a PPID, it survives reparenting.
  * Inspect the launch user's processes once per page, outside the writer.
- * A partial census (including a process lost during the walk) proves nothing. */
+ * A vanished process has exited. Any gap in coverage of a potentially
+ * live process leaves the census incomplete. */
 export async function setupMarkerCensus(launches: { digest: string; roots: ProcessIdentity[] }[], deadline: number) {
   const targets = new Set(launches.map(launch => launch.digest));
   const found = new Set<string>();
@@ -36,7 +42,16 @@ export async function setupMarkerCensus(launches: { digest: string; roots: Proce
       const owner = /^Uid:\s+(\d+)\s/m.exec(status);
       if (!owner) return false;
       if (Number(owner[1]) !== uid) return true;
-      const env = await fs.promises.readFile(`/proc/${pid}/environ`);
+      let env: Buffer;
+      try { env = await fs.promises.readFile(`/proc/${pid}/environ`); }
+      catch (error) {
+        // Non-dumpable login processes can belong to the same user. Only
+        // the exact logind session scope excludes them from agent launch.
+        if ((error as NodeJS.ErrnoException).code !== "EACCES") return vanished(error);
+        const group = await fs.promises.readFile(`/proc/${pid}/cgroup`, "utf8").catch(() => "");
+        const session = /^0::\/user\.slice\/(?:user-(\d+)\.slice\/)?session-\d+\.scope\n?$/.exec(group);
+        return !!session && (!session[1] || session[1] === String(uid));
+      }
       if (env.length && env.at(-1) !== 0) return false;
       // Hash only exact, NUL-delimited values. Never stringify or log the environment.
       for (let i = env.indexOf(marker); i !== -1; i = env.indexOf(marker, i + marker.length)) {
@@ -51,7 +66,7 @@ export async function setupMarkerCensus(launches: { digest: string; roots: Proce
     let complete = true;
     for (let i = 0; i < pids.length; i += 16) {
       if (Date.now() >= deadline) return incomplete;
-      const results = await Promise.all(pids.slice(i, i + 16).map(pid => inspect(pid).catch(() => false)));
+      const results = await Promise.all(pids.slice(i, i + 16).map(pid => inspect(pid).catch(vanished)));
       if (!results.every(Boolean)) complete = false;
     }
     if (!complete || Date.now() >= deadline) return incomplete;
