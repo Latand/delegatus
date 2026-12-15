@@ -19,19 +19,25 @@ function isLauncherPath(value: string) {
  * host where neither that binary nor the image's nsenter shim belongs. */
 export function resolveGateAdmissionBun(requested: string | undefined, searchPath = process.env.PATH): string {
   const bridge = process.env.LLV_DOCKER_NSENTER_SHIMS === "1";
-  if (process.versions.bun && path.isAbsolute(process.execPath)
-    && (requested === process.execPath || (!requested && !bridge))) return process.execPath;
-
   const name = requested || "bun";
   const candidates = name.includes("/") ? [path.resolve(name)]
     : (searchPath ?? "").split(path.delimiter).filter(path.isAbsolute).map(dir => path.join(dir, name));
+  if (!requested && !bridge && process.versions.bun && path.isAbsolute(process.execPath)) {
+    candidates.unshift(process.execPath);
+  }
+  // npm symlinks the command into bin. Docker writes the shim through that
+  // link, so its package path and other aliases must be excluded too.
+  const shimPath = "/usr/local/bin/bun";
+  const shim = bridge ? fs.statSync(shimPath, { throwIfNoEntry: false }) : undefined;
   for (const candidate of candidates) {
     try {
-      const target = fs.realpathSync(candidate);
-      if (isLauncherPath(target) || (bridge && target === "/usr/local/bin/bun")) continue;
+      if (bridge && candidate === shimPath) continue;
+      const file = fs.statSync(candidate);
+      if (!file.isFile() || (shim && file.dev === shim.dev && file.ino === shim.ino)) continue;
+      if (isLauncherPath(fs.realpathSync(candidate))) continue;
       fs.accessSync(candidate, fs.constants.X_OK);
       // Preserve an explicit versioned symlink as argv[0].
-      if (fs.statSync(candidate).isFile()) return candidate;
+      return candidate;
     } catch { /* Try the next executable on the generation path. */ }
   }
   throw new Error("Gate admission launcher cannot resolve an executable Bun interpreter");

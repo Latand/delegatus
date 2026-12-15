@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -43,13 +43,11 @@ function installedRelease(layout: "scripts" | "dist/gate") {
   return dir;
 }
 
-/** PATH whose only Bun is a copy outside the test runner's own directory. */
-function pathWithBunCopy() {
+function privateBun() {
   const bin = temporary("gate-admission-bin-");
   fs.copyFileSync(process.execPath, path.join(bin, "bun"), fs.constants.COPYFILE_FICLONE);
   fs.chmodSync(path.join(bin, "bun"), 0o755);
-  const rest = (process.env.PATH ?? "").split(path.delimiter).filter(entry => entry && !fs.existsSync(path.join(entry, "bun")));
-  return { bun: path.join(bin, "bun"), PATH: [bin, ...rest].join(path.delimiter) };
+  return path.join(bin, "bun");
 }
 
 function routedFrom(release: string, source: Partial<NodeJS.ProcessEnv>) {
@@ -70,7 +68,28 @@ function runLauncher(launcher: string, PATH: string, ...args: string[]) {
 test.skipIf(process.platform !== "linux")("a bridged launcher pins the host Bun before PATH changes", () => {
   setEnv("LLV_DOCKER_NSENTER_SHIMS", "1");
   chdir(installedRelease("dist/gate"));
-  const { bun, PATH } = pathWithBunCopy();
+  const bun = privateBun();
+  const image = temporary("gate-admission-image-");
+  const shim = path.join(image, "bun");
+  const packageBin = path.join(image, "package");
+  fs.mkdirSync(packageBin);
+  fs.writeFileSync(path.join(packageBin, "bun"), "#!/bin/bash\nexit 127\n", { mode: 0o755 });
+  fs.symlinkSync(path.join(packageBin, "bun"), shim);
+  fs.symlinkSync(process.execPath, path.join(image, "bun-container"));
+  // Map only the Dockerfile's fixed shim location into the private image.
+  const stat = fs.statSync;
+  const mapping = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) =>
+    stat(file === "/usr/local/bin/bun" ? shim : file, options)) as typeof fs.statSync);
+  restore.push(() => mapping.mockRestore());
+  const imagePath = [image, packageBin].join(path.delimiter);
+  const empty = temporary("gate-admission-empty-");
+  expect(() => installedGateAdmissionEnv({ HOME: empty, PATH: imagePath })).toThrow(/executable Bun interpreter/);
+  expect(fs.existsSync(gateAdmissionLauncherParent(empty))).toBe(false);
+  const publication = installedGateAdmissionEnv({ PATH: imagePath }, "bun-container");
+  const published = runLauncher(publication.LLV_GATE_BUN!, empty, "--version");
+  expect(published.status, published.stderr).toBe(0);
+  expect(published.stdout.trim()).toBe(Bun.version);
+  const PATH = [imagePath, path.dirname(bun)].join(path.delimiter);
   const routed = installedGateAdmissionEnv({ PATH });
   const home = process.env.HOME || os.homedir();
   expect(routed.LLV_GATE_BUN?.startsWith(path.join(home, ".cache/delegatus/gate-admission") + path.sep)).toBe(true);
@@ -80,9 +99,39 @@ test.skipIf(process.platform !== "linux")("a bridged launcher pins the host Bun 
   const shadowed = [path.dirname(routed.LLV_GATE_BUN!), PATH].join(path.delimiter);
   expect(installedGateAdmissionEnv({ PATH: shadowed, ...routed })).toEqual(routed);
   const probe = 'const fs = require("node:fs"); console.log(JSON.stringify({ argv0: fs.readFileSync("/proc/self/cmdline", "utf8").split("\\0")[0], exe: fs.readlinkSync("/proc/self/exe") }))';
-  const result = runLauncher(routed.LLV_GATE_BUN!, shadowed, "-e", probe);
-  expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual({ argv0: bun, exe: fs.realpathSync(bun) });
+  for (const runtimePath of [shadowed, empty]) {
+    const result = runLauncher(routed.LLV_GATE_BUN!, runtimePath, "-e", probe);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ argv0: bun, exe: fs.realpathSync(bun) });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("generation rejects a running Bun that lost execute permission", () => {
+  const bun = privateBun(), home = temporary("gate-admission-home-");
+  const release = installedRelease("scripts");
+  const child = spawnSync(bun, ["-e", `
+    import fs from "node:fs";
+    import { installedGateAdmissionEnv } from "./src/lib/runtime/agentSignalSandbox";
+    process.chdir(${JSON.stringify(release)});
+    const copy = ${JSON.stringify(bun)};
+    if (process.execPath !== fs.realpathSync(copy)) throw new Error("expected the private Bun copy");
+    fs.chmodSync(copy, 0o600);
+    for (const LLV_GATE_BUN of [undefined, process.execPath]) {
+      try {
+        installedGateAdmissionEnv({ HOME: process.env.HOME, PATH: process.env.HOME, LLV_GATE_BUN });
+      } catch (error) {
+        console.log(error.message);
+      }
+    }
+  `], {
+    cwd: repository, env: { ...process.env, HOME: home, PATH: home, LLV_DOCKER_NSENTER_SHIMS: "0" },
+    encoding: "utf8", timeout: 3_000, killSignal: "SIGKILL",
+  });
+  expect(child.error).toBeUndefined();
+  expect(child.status, child.stderr).toBe(0);
+  const error = "Gate admission launcher cannot resolve an executable Bun interpreter";
+  expect(child.stdout.trim().split("\n")).toEqual([error, error]);
+  expect(fs.existsSync(gateAdmissionLauncherParent(home))).toBe(false);
 });
 
 test.skipIf(process.platform !== "linux").each(["launcher first", "launcher only", "no bun"])(
