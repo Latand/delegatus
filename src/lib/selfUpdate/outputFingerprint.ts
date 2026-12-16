@@ -10,7 +10,7 @@ export const OUTPUT_INVENTORY_SOURCE = String.raw`
 const fs = require("node:fs");
 const { join } = require("node:path");
 const { createHash } = require("node:crypto");
-const [directory, output, format] = process.argv.slice(1);
+const [format, directory, output] = process.argv.slice(1);
 // Format 1 is the original receipt. Format 2 leaves out what the machine
 // changes in a release nobody touched: a file's ctime moves whenever another
 // install links or unlinks the same cached package file (Bun hardlinks from
@@ -123,7 +123,7 @@ function runOutputFingerprint(dir: string, output: string, signal: AbortSignal |
   start: (command: string, args: string[], options: SpawnOptions) => ChildProcess, timeoutMs: number, format: OutputReceiptFormat): Promise<string> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = start(process.execPath, ["--no-env-file", "--no-install", "--eval", OUTPUT_INVENTORY_SOURCE, absolutePath(dir), output, String(format)], {
+    const child = start(process.execPath, ["--no-env-file", "--no-install", "--eval", OUTPUT_INVENTORY_SOURCE, String(format), absolutePath(dir), output], {
       // Next's ProcessEnv augmentation requires NODE_ENV for its own process;
       // this isolated Bun worker intentionally inherits no environment entries.
       cwd: dirname(process.execPath), env: {} as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", "pipe", "pipe"],
