@@ -1441,7 +1441,14 @@ function providerForkObservation(observation: Pick<ConversationObservation, "eng
     catalog reconciler, including when a peer introduced new work. */
 type InventoryCandidate = Pick<ConversationObservation, "engine" | "path" | "forkSourceThreadId" | "startedAt" | "parentArtifactPath">;
 const INVENTORY_PENDING_RECEIPTS_PER_PATH = 4;
-type InventoryWriteOptions = { snapshot: false; inventoryPage?: true; firstNativePaths?: ReadonlySet<string>; correlatePending?: true };
+type InventoryWriteOptions = {
+  snapshot: false;
+  inventoryPage?: true;
+  firstNativePaths?: ReadonlySet<string>;
+  correlatePending?: true;
+  /** Split forward references without replaying turn, receipt or account writes. */
+  lineage?: "defer" | "only";
+};
 
 function inventoryNeedsCatalog(file: RegistryFile, observation: InventoryCandidate, store: SqliteAgentRegistryStore,
   pathPending: boolean, correlatePending = false): boolean {
@@ -12109,7 +12116,7 @@ export class AgentRegistry {
         receipts.push(receipt);
         pendingStructuredReceiptsByPath.set(pathKey, receipts);
       }
-      for (const observation of observations) {
+      for (const observation of options?.lineage === "only" ? [] : observations) {
         for (const receipt of pendingStructuredReceiptsFor(observation.engine, observation.path)) {
           receipt.artifactLifecycle = "materialized";
         }
@@ -12321,7 +12328,7 @@ export class AgentRegistry {
           file.conversations[candidate.id] === candidate
           && candidate.engine === engine
           && conversationOwnsPath(candidate, pathname)));
-      for (const observation of observations) {
+      for (const observation of options?.lineage === "defer" ? [] : observations) {
         if (!observation.parentArtifactPath && !(store && observation.launchProfile.parentConversationId)) continue;
         const child = ownerForPath(observation.path, observation.engine);
         if (!child || file.lineageEdges[child.id]?.source === "viewer-spawn") continue;

@@ -40,9 +40,9 @@ import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structu
 import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
-// Catalog pages bound read memory. Give foreground writers a turn much
-// sooner, keeping a child with any parent first observed later in its page.
-const INVENTORY_WRITE_SIZE = 4;
+// SQLite delivery writers probe every 5 ms. An immediate yield alone can
+// reacquire the writer before a waiting process gets to retry.
+const INVENTORY_WRITER_GAP_MS = 6;
 
 import { ADVANCEMENT_LEASE_MS, HELD_DRAIN_PASS_BUDGET_MS, requestAccountMigrationTick } from "./controllerSignal";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
@@ -615,18 +615,22 @@ export async function reconcilePagedMigrationInventory(
     .filter(row => row.firstNativePath).map(row => row.file.path));
   for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
     const observations = await inventory(files.slice(offset, offset + INVENTORY_PAGE_SIZE), registry, null, onTranscriptRead, startedAt);
+    // Keep admission in catalog order, even for multiple paths of one native
+    // session. If a parent comes later, resolve edges in the same order once
+    // all identities exist. Never extend a transaction to reach the parent.
     const positions = new Map(observations.map((row, index) => [row.path, index]));
-    for (let start = 0; start < observations.length;) {
-      let end = Math.min(start + INVENTORY_WRITE_SIZE, observations.length);
-      for (let i = start; i < end; i++) {
-        const parent = observations[i]!.parentArtifactPath;
-        if (parent) end = Math.max(end, (positions.get(parent) ?? -1) + 1);
-      }
-      const batch = observations.slice(start, end);
+    const deferLineage = observations.some((row, index) =>
+      row.parentArtifactPath && (positions.get(row.parentArtifactPath) ?? -1) > index);
+    const write = async (row: ConversationObservation, lineage?: "defer" | "only") => {
       await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
-        registry.reconcileConversations(batch, { snapshot: false, inventoryPage: true, firstNativePaths: first }));
-      start = end;
-      await yieldToRuntime();
+        registry.reconcileConversations([row], { snapshot: false, inventoryPage: true, firstNativePaths: first, lineage }));
+      await new Promise<void>(resolve => setTimeout(resolve, INVENTORY_WRITER_GAP_MS));
+    };
+    for (const row of observations) await write(row, deferLineage ? "defer" : undefined);
+    if (deferLineage) {
+      for (const row of observations) {
+        if (row.parentArtifactPath || row.launchProfile.parentConversationId) await write(row, "only");
+      }
     }
   }
 }
