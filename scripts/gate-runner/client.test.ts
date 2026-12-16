@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isolatedEnvironment } from "../local-gate";
-import { applyReturn, configFile, Demux, health, mapArguments, markUnhealthy, outputConflict, parseControl, parseProbe, readUstar, redact, remoteEnvironment, resolveTarget, returnPlan, scanBudgetMs, shapeOf, ship, sshFailure, UNHEALTHY_MS, type Control, type Tree } from "./client";
+import { applyReturn, configFile, Demux, health, mapArguments, markUnhealthy, outputConflict, parseControl, parseProbe, readUstar, redact, remoteEnvironment, resolveTarget, returnPlan, scanBudgetMs, shapeOf, ship, sshFailure, sshProbe, UNHEALTHY_MS, type Control, type Tree } from "./client";
 import { git } from "./harness.fixture";
 import { envClass } from "./env-classes";
 import { commandEnvironment, completion, ISOLATED_KEYS, PERSISTENT_KEYS, ustarEntry, type Manifest } from "./serve";
@@ -422,6 +422,48 @@ test("a probe answer is cached for a minute, and a failed run keeps every caller
   expect(parseProbe(`bun=0.0.1\ndisk=1\nmain=\n`, "1.4.0")).toMatchObject({ healthy: false });
 });
 
+// A name lookup failing on this machine is asked again shortly and never cached.
+test("a host name that does not resolve is asked again after a short wait, the reason says so, and the refusal is not cached", () => {
+  const dir = scratch();
+  const calls = path.join(dir, "calls"), failures = path.join(dir, "failures");
+  const ssh = path.join(dir, "ssh");
+  fs.writeFileSync(ssh, `#!/bin/sh
+echo x >> "${calls}"
+if [ "$(wc -l < "${calls}")" -le "$(cat "${failures}")" ]; then echo "ssh: Could not resolve hostname runner-alias: Temporary failure in name resolution" >&2; exit 255; fi
+echo "bun=${Bun.version}"; echo disk=99999999; echo manager=ok; echo main=${"a".repeat(40)}; echo runs=0
+`, { mode: 0o755 });
+  const count = () => fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").split("\n").filter(Boolean).length : 0;
+  const env = { LLV_GATE_RUNNER_CACHE: path.join(dir, "cache"), LLV_GATE_RUNNER_SSH: ssh, LLV_GATE_RUNNER_RESOLVE_RETRY_MS: "20" };
+  const now = 1_800_000_000_000;
+  // Two failed lookups, then the name resolves: the third try answers.
+  fs.writeFileSync(failures, "2");
+  expect(health(env, "r", now)).toMatchObject({ healthy: true });
+  expect(count()).toBe(3);
+  // A lookup that keeps failing is tried three times, and the next caller
+  // asks again rather than reading a cached refusal.
+  fs.rmSync(calls); fs.rmSync(path.join(dir, "cache"), { recursive: true, force: true });
+  fs.writeFileSync(failures, "100");
+  const refused = health(env, "r", now);
+  expect(refused.healthy).toBeFalse();
+  expect(refused.reason).toMatch(/^ssh exited 255: the runner's host name does not resolve on this machine \(asked 3 times over \d+ s\)$/);
+  expect(count()).toBe(3);
+  expect(health(env, "r", now + 1_000)).toMatchObject({ healthy: false });
+  expect(count()).toBe(6);
+  // The default waits are 1 and 3 s; any other failure is not asked again.
+  const started = Date.now();
+  expect(sshProbe({ ...env, LLV_GATE_RUNNER_RESOLVE_RETRY_MS: undefined }, "r", "true")).toMatchObject({ ok: false, unresolved: true });
+  expect(Date.now() - started).toBeGreaterThanOrEqual(4_000);
+  const denied = path.join(dir, "ssh-denied");
+  fs.writeFileSync(denied, `#!/bin/sh
+echo x >> "${calls}"
+echo "runner-alias: Permission denied (publickey)." >&2
+exit 255
+`, { mode: 0o755 });
+  fs.rmSync(calls);
+  expect(sshProbe({ ...env, LLV_GATE_RUNNER_SSH: denied }, "r", "true")).toEqual({ ok: false, reason: "ssh exited 255: the runner refused this machine's key", unresolved: false });
+  expect(count()).toBe(1);
+});
+
 // T30 (budget side).
 test("the privacy scan gets what is left of the push budget less a minute, at least 30 s, or the publication budget", () => {
   const now = 1_800_000_000_000;
@@ -450,7 +492,7 @@ test("a failing runner's reason keeps its kind and drops hosts, accounts, addres
     fs.writeFileSync(path.join(dir, "gate-runner.json"), JSON.stringify({ ssh: "runner-alias" }));
     const run = spawnSync(process.execPath, [path.join(import.meta.dir, "client.ts"), "bun", "test", "scripts/gate-runner/client.test.ts"], {
       cwd: REPO, encoding: "utf8", timeout: 60_000,
-      env: { PATH: process.env.PATH, HOME: path.join(dir, "home"), TMPDIR: dir, LLV_STATE_DIR: path.join(dir, "state"), LLV_GATE_RUNNER_CONFIG: path.join(dir, "gate-runner.json"), LLV_GATE_RUNNER_CACHE: cache, LLV_GATE_RUNNER_SSH: ssh, LLV_GATE_RUNNER_DECISION: decision } as unknown as NodeJS.ProcessEnv,
+      env: { PATH: process.env.PATH, HOME: path.join(dir, "home"), TMPDIR: dir, LLV_STATE_DIR: path.join(dir, "state"), LLV_GATE_RUNNER_CONFIG: path.join(dir, "gate-runner.json"), LLV_GATE_RUNNER_CACHE: cache, LLV_GATE_RUNNER_SSH: ssh, LLV_GATE_RUNNER_DECISION: decision, LLV_GATE_RUNNER_RESOLVE_RETRY_MS: "10" } as unknown as NodeJS.ProcessEnv,
     });
     expect(run.status).toBe(0);
     expect(fs.readFileSync(decision, "utf8")).toBe("here\n");
