@@ -1,0 +1,495 @@
+#!/usr/bin/python3 -IB
+"""One SSH session, one snapshot and one isolated OCI container."""
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import select
+import selectors
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wire import CHUNK, VERSION, Download, ProtocolError, encode, frame, pack, receive, tree_id, unpack
+
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+ROOT = HOME / ".local/share/dg-run"
+BASE_IMAGE = "localhost/dg-run:20261216"
+def _identity():
+    """Expected short host name and service account, from root-owned runner.json beside this file."""
+    try:
+        cfg = json.loads((Path(__file__).resolve().parent / "runner.json").read_text())
+        host, account = cfg["host"], cfg["account"]
+    except (OSError, LookupError, TypeError, ValueError):
+        host = account = None
+    if not all(isinstance(v, str) and v.isprintable() and v for v in (host, account)):
+        raise SystemExit("dg-run runner has no valid host and account in runner.json")
+    return host, account
+
+
+HOST, ACCOUNT = _identity()
+MIN_FREE = 32 * 1024**3
+IDLE_DAYS = 7
+SLOTS = 2
+PODMAN = "/usr/bin/podman"
+SOURCE = sys.stdin.buffer
+OUTPUT = sys.stdout.buffer
+PROJECT = re.compile("[0-9a-f]{32}")
+JOB = re.compile("[0-9a-f]{24}")
+HASH = re.compile("[0-9a-f]{64}")
+IMAGE = re.compile(r"(?:localhost|[a-z0-9][a-z0-9.-]*\.[a-z0-9.-]+)(?::\d+)?/[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:[a-f0-9]{64})?")
+LOCK_NAMES = set("""package.json package-lock.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb
+    uv.lock pyproject.toml Pipfile.lock poetry.lock setup.py Cargo.lock Cargo.toml
+    go.mod go.sum pom.xml gradle.lockfile composer.lock Gemfile.lock""".split())
+
+
+class Cancelled(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ProtocolError(message)
+
+
+def directory(p):
+    p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(p.is_dir() and p == p.resolve() and p.stat().st_uid == os.getuid(), "unexpected directory")
+    return p
+
+
+def safe_remove(path):
+    require(path.parent in (ROOT / "cache", ROOT / "jobs"), "outside runner storage")
+    require((path.parent.name == "cache" and PROJECT.fullmatch(path.name))
+            or (path.parent.name == "jobs" and JOB.fullmatch(path.name)), "bad cleanup identity")
+    if not path.exists():
+        return
+    require(path.is_dir() and path.resolve() == path and path.stat().st_uid == os.getuid(),
+            "unexpected cleanup target")
+    require(shutil.rmtree.avoids_symlink_attacks, "safe cleanup unavailable")
+    shutil.rmtree(path)
+
+
+def validate_path(path):
+    require(isinstance(path, str) and 0 < len(path) <= 4096 and all(c.isprintable() for c in path),
+            "invalid source path")
+    parts = path.split("/")
+    require(not any(p in ("", ".", "..", ".git") for p in parts), "unsafe source path")
+    return parts
+
+
+def validate_link(target, depth):
+    require(isinstance(target, str) and 0 < len(target) <= 4096 and not target.startswith("/")
+            and all(c.isprintable() for c in target), "invalid symbolic link")
+    named = False
+    for part in target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            require(depth > 0 and not named, "symbolic link would escape the snapshot")
+            depth -= 1
+        else:
+            named = True
+
+
+def validate(req):
+    require(isinstance(req, dict) and req.get("v") == VERSION, "update the dg-run client")
+    require(req.get("action") in ("run", "status", "clean", "prune"), "unsupported operation")
+    require(PROJECT.fullmatch(req["project"]), "invalid cache name")
+    rows = req["files"]
+    require(isinstance(rows, list) and tree_id(rows) == req["tree"], "invalid snapshot checksum")
+    sizes = {}
+    names = set()
+    total = 0
+    for r in rows:
+        p = r["p"]
+        pieces = validate_path(p)
+        require(p not in names, "duplicate path")
+        names.add(p)
+        if "l" in r:
+            require(set(r) == {"p", "l"}, "invalid symbolic link record")
+            validate_link(r["l"], len(pieces) - 1)
+        else:
+            require(set(r) == {"p", "n", "h", "x"} and type(r["x"]) is bool and HASH.fullmatch(r["h"])
+                    and type(r["n"]) is int and 0 <= r["n"] < 8 * 1024**3, "invalid file record")
+            require(sizes.setdefault(r["h"], r["n"]) == r["n"], "inconsistent content size")
+            total += r["n"]
+    dirs = set()
+    for name in names:
+        parent = name.rpartition("/")[0]
+        while parent and parent not in dirs:
+            require(parent not in names, "file used as a directory")
+            dirs.add(parent)
+            parent = parent.rpartition("/")[0]
+    if req["action"] != "run":
+        require(not rows, "unexpected manifest")
+        return sizes, total
+    argv = req["argv"]
+    require(isinstance(argv, list) and argv and argv[0] and all(isinstance(x, str) and "\0" not in x for x in argv), "invalid command")
+    require(IMAGE.fullmatch(req["image"]) and "//" not in req["image"] and ".." not in req["image"], "use a fully qualified image name")
+    require(type(req["timeout"]) is int and 1 <= req["timeout"] <= 86400, "invalid timeout")
+    require(all(type(req[k]) is bool for k in ("net", "transient", "clean_after")), "invalid switch")
+    mounts = req["mounts"]
+    require(isinstance(mounts, list) and len(mounts) <= 64, "invalid cache paths")
+    for i, name in enumerate(mounts):
+        parts = validate_path(name)
+        require(":" not in name and "," not in name and name not in dirs, "cache would mask source files")
+        require(not any("/".join(parts[:j]) in names for j in range(1, len(parts) + 1)), "cache path crosses a file or link")
+        require(not any(name == x or x.startswith(name + "/") or name.startswith(x + "/") for x in mounts[:i]), "overlapping caches")
+    return sizes, total
+
+
+def lock(name):
+    f = open(ROOT / "locks" / name, "a+b")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+
+def acquire(names, timeout=3600, after_upload=False):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for name in names:
+            f = lock(name)
+            if f:
+                return f
+        if after_upload:
+            if select.select([SOURCE], [], [], .5)[0]:
+                raise Cancelled()
+        else:
+            time.sleep(.5)
+    raise ProtocolError("timed out waiting for a runner slot")
+
+
+def prune():
+    cleared = 0
+    cutoff = time.time() - 86400 * IDLE_DAYS
+    for folder in (ROOT / "cache").iterdir():
+        if not PROJECT.fullmatch(folder.name) or folder.is_symlink():
+            continue
+        try:
+            if folder.stat().st_mtime > cutoff:
+                continue
+            lease = lock("p-" + folder.name)
+            if lease:
+                with lease:
+                    if folder.exists() and folder.stat().st_mtime <= cutoff:
+                        safe_remove(folder)
+                        cleared += 1
+        except FileNotFoundError:
+            continue
+    return cleared
+
+
+def receive_archive(wanted, sizes, incoming):
+    stream = Download(SOURCE)
+    if wanted:
+        with gzip.GzipFile(mode="rb", fileobj=stream) as src:
+            for key in wanted:
+                header = tarfile.TarInfo.frombuf(src.read(512), "ascii", "strict")
+                require(header.type == tarfile.REGTYPE and header.name == key and header.size == sizes[key],
+                        "archive and request do not match")
+                h = hashlib.sha256()
+                left = header.size
+                with (incoming / key).open("xb") as f:
+                    while left:
+                        chunk = src.read(min(left, CHUNK))
+                        require(chunk, "short file transfer")
+                        left -= len(chunk)
+                        h.update(chunk)
+                        f.write(chunk)
+                require(h.hexdigest() == key, "source hash mismatch")
+                padding = (-header.size) % 512
+                require(src.read(padding) == bytes(padding), "bad tar padding")
+            trailer = src.read(12288)
+            require(1024 <= len(trailer) < 12288 and not any(trailer), "bad tar end")
+    require(not stream.read(1) and stream.done, "unexpected data after archive")
+
+
+def object_ok(src, length):
+    try:
+        st = src.lstat()
+        return stat.S_ISREG(st.st_mode) and st.st_size == length and st.st_uid == os.getuid()
+    except FileNotFoundError:
+        return False
+
+
+def populate(rows, repo, dst):
+    for r in rows:
+        target = dst / r["p"]
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if "l" in r:
+            os.symlink(r["l"], target)
+            continue
+        key = r["h"]
+        src = repo / key
+        h = hashlib.sha256()
+        with src.open("rb") as rd, target.open("xb") as wr:
+            for part in iter(lambda: rd.read(CHUNK), b""):
+                h.update(part)
+                wr.write(part)
+        if h.hexdigest() != key:
+            src.unlink(missing_ok=True)
+            raise ProtocolError("invalid cached object removed, retry")
+        target.chmod(0o755 if r["x"] else 0o644)
+
+
+def cache_args(cfg, cache, dst):
+    # Container-controlled paths below a bind mount are never followed by this process.
+    image_id = hashlib.sha256(cfg["image"].encode()).hexdigest()[:20]
+    packages = directory(cache / "packages" / image_id)
+    args = ["-v", str(packages) + ":/cache:rw"]
+    locks = [r for r in cfg["files"] if Path(r["p"]).name in LOCK_NAMES or
+             re.fullmatch(r"(requirements[^/]*\.txt|.+\.csproj)", Path(r["p"]).name)]
+    for mount in cfg["mounts"]:
+        key = tree_id([image_id, mount, locks])
+        base = directory(cache / "build" / key)
+        directory(dst / mount)
+        args += ["-v", f"{base}:/workspace/{mount}:rw"]
+    return args
+
+
+def event(kind, data):
+    frame(OUTPUT, kind, encode(data))
+
+
+def identity(job):
+    return "dg-job-" + job
+
+
+def ensure_stopped(job):
+    """Never reclaim a directory while a container can still use it."""
+    name = identity(job)
+    result = subprocess.run([PODMAN, "container", "exists", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    if result.returncode == 1:
+        return
+    require(result.returncode == 0, "could not verify container status")
+    check = subprocess.run([PODMAN, "container", "inspect", "--format",
+                            '{{index .Config.Labels "io.dg-run.job"}} {{.Id}}', name],
+                           text=True, capture_output=True, timeout=15)
+    if check.returncode != 0:
+        result = subprocess.run([PODMAN, "container", "exists", name], capture_output=True, timeout=10)
+        require(result.returncode == 1, "could not verify container owner")
+        return
+    pair = check.stdout.strip().split()
+    require(len(pair) == 2 and pair[0] == job and HASH.fullmatch(pair[1]), "unexpected container owner")
+    subprocess.run([PODMAN, "rm", "--force", "--ignore", pair[1]], check=True, capture_output=True, timeout=45)
+
+
+def reap_orphans():
+    for path in (ROOT / "jobs").iterdir():
+        if not JOB.fullmatch(path.name) or path.is_symlink():
+            continue
+        try:
+            if path.stat().st_mtime > time.time() - 120:
+                continue
+            project = (path / "project").read_text().strip()
+            if not PROJECT.fullmatch(project):
+                continue
+            lease = lock("p-" + project)
+            if lease:
+                with lease:
+                    if path.exists():
+                        ensure_stopped(path.name)
+                        safe_remove(path)
+        except FileNotFoundError:
+            continue
+
+
+def command(cfg, job, cache, dst):
+    image = cfg["image"]
+    args = [PODMAN, "run", "--rm", "--name", identity(job), "--label", "io.dg-run.job=" + job,
+            "--cgroup-parent=delegatus-agents-work.slice", "--cpus=6", "--memory=22g",
+            "--memory-swap=22g", "--pids-limit=1536", "--shm-size=1g", "--init",
+            "--user=0:0", "--security-opt=no-new-privileges", "--cap-drop=all",
+            "--http-proxy=false", "--network=" + ("slirp4netns:allow_host_loopback=false" if cfg["net"] else "none"),
+            "--pull=" + ("never" if image == BASE_IMAGE else "missing"),
+            "--timeout", str(cfg["timeout"] + 30), "--hostname", "dg-job",
+            "--tmpfs", "/dg-home:rw,exec,nosuid,nodev,size=2g,mode=0700",
+            "-v", f"{dst}:/workspace:rw", "--workdir", "/workspace"]
+    args.extend(cache_args(cfg, cache, dst))
+    env = dict(HOME="/dg-home", CI="1", DG_RUN_ID=job, DG_TREE=cfg["tree"],
+               XDG_CACHE_HOME="/cache/xdg", npm_config_cache="/cache/npm",
+               BUN_INSTALL_CACHE_DIR="/cache/bun", PIP_CACHE_DIR="/cache/pip",
+               UV_CACHE_DIR="/cache/uv", GOCACHE="/cache/go-build", GOMODCACHE="/cache/go-mod",
+               CARGO_HOME="/cache/cargo", GRADLE_USER_HOME="/cache/gradle",
+               MAVEN_OPTS="-Dmaven.repo.local=/cache/m2", NUGET_PACKAGES="/cache/nuget",
+               COMPOSER_CACHE_DIR="/cache/composer", CCACHE_DIR="/cache/ccache",
+               COREPACK_HOME="/cache/corepack", NEXT_TELEMETRY_DISABLED="1")
+    for k, v in env.items():
+        args += ["-e", k + "=" + v]
+    return args + ["--entrypoint=", "--", image, *cfg["argv"]]
+
+
+def execute(cmd, timeout):
+    begin = time.monotonic()
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(child.stdout, selectors.EVENT_READ, b"O")
+            sel.register(child.stderr, selectors.EVENT_READ, b"E")
+            sel.register(SOURCE, selectors.EVENT_READ, None)
+            last = 0
+            while len(sel.get_map()) > 1 or child.poll() is None:
+                now = time.monotonic()
+                if now >= begin + timeout:
+                    return 124
+                if now - last >= 3:
+                    require(shutil.disk_usage(ROOT).free >= MIN_FREE, "runner disk reserve reached")
+                    last = now
+                for k, _ in sel.select(.25):
+                    if k.data is None:
+                        raise Cancelled()
+                    buf = os.read(k.fd, 65536)
+                    if buf:
+                        frame(OUTPUT, k.data, buf)
+                    else:
+                        sel.unregister(k.fd)
+        code = child.wait()
+        return code if code >= 0 else 128 - code
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=3)
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        child.stdout.close()
+        child.stderr.close()
+
+
+def run(cfg, sizes, total, info, announce):
+    project = cfg["project"]
+    job = info["id"]
+    run_dir = directory(ROOT / "jobs" / job)
+    (run_dir / "project").write_text(project)
+    cache = directory(run_dir / "cache" if cfg["transient"] else ROOT / "cache" / project)
+    phase = "setup"
+    try:
+        objects = directory(cache / "source")
+        incoming = directory(run_dir / "incoming")
+        workspace = directory(run_dir / "work")
+        wanted = [h for h, n in sizes.items() if not object_ok(objects / h, n)]
+        sent = sum(sizes[h] for h in wanted)
+        info.update(files=len(cfg["files"]), blobs=len(wanted), bytes=sent, source_bytes=total)
+        require(shutil.disk_usage(ROOT).free >= MIN_FREE + sent + total, "insufficient free space for this snapshot")
+        announce(f"upload {len(wanted)}/{len(sizes)} objects ({sent} bytes), job {job}")
+        frame(OUTPUT, b"N", pack(wanted))
+        receive_archive(wanted, sizes, incoming)
+        for key in wanted:
+            os.replace(incoming / key, objects / key)
+        populate(cfg["files"], objects, workspace)
+        for item in objects.iterdir():
+            if HASH.fullmatch(item.name) and item.name not in sizes:
+                item.unlink()
+        os.utime(cache, None)
+        signal.alarm(0)
+        announce("snapshot verified; waiting for a slot")
+        with acquire(["slot-" + str(i) for i in range(SLOTS)], after_upload=True):
+            if select.select([SOURCE], [], [], 0)[0]:
+                raise Cancelled()
+            cmd = command(cfg, job, cache, workspace)
+            phase = "container"
+            info["start"] = int(time.time())
+            announce(f"running on {HOST}, tree {cfg['tree'][:12]}")
+            code = execute(cmd, cfg["timeout"])
+            info.update(finished=int(time.time()), exit=code)
+            if not cfg["transient"]:
+                (cache / "last.json").write_bytes(encode(info))
+            return code
+    finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
+            signal.signal(sig, signal.SIG_IGN)
+        if phase == "container":
+            ensure_stopped(job)
+        safe_remove(run_dir)
+        if not cfg["transient"]:
+            os.utime(cache, None)
+            if cfg["clean_after"]:
+                safe_remove(cache)
+
+
+def interrupt(sig, _):
+    raise Cancelled()
+
+
+def serve():
+    os.umask(0o077)
+    require(socket.gethostname().split(".")[0] == HOST and pwd.getpwuid(os.getuid()).pw_name == ACCOUNT and os.getuid() != 0, "wrong account or machine")
+    os.environ.clear()
+    os.environ.update(HOME=str(HOME), USER=ACCOUNT, LOGNAME=ACCOUNT, LANG="C.UTF-8",
+                      XDG_RUNTIME_DIR="/run/user/" + str(os.getuid()), PATH="/usr/local/bin:/usr/bin:/bin",
+                      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/%d/bus" % os.getuid())
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
+        signal.signal(sig, interrupt)
+    signal.alarm(120)
+    tag, buf = receive(SOURCE)
+    require(tag == b"M", "missing request")
+    req = unpack(buf)
+    del buf
+    sizes, total = validate(req)
+    for p in [ROOT, ROOT / "jobs", ROOT / "locks", ROOT / "cache"]:
+        directory(p)
+    reap_orphans()
+    info = dict(host=HOST, id=secrets.token_hex(12), project=req["project"], tree=req["tree"])
+    def announce(message):
+        event(b"I", {**info, "message": message})
+
+    op = req["action"]
+    key = req["project"]
+    path = ROOT / "cache" / key
+    code = 0
+    if op == "status":
+        active = sorted(i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name))
+        info.update(active=active, cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
+        message = (f"{HOST}, {len(active)} project jobs, {info['free_gib']} GiB free, "
+                   f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
+    elif op == "prune":
+        count = prune()
+        message = f"removed {count} idle caches"
+    elif op == "clean":
+        lease = lock("p-" + key)
+        require(lease is not None, "project in use; no files removed")
+        with lease:
+            safe_remove(path)
+        message = "cache cleared for project " + key[:12]
+    else:
+        prune()
+        signal.alarm(0)
+        lockname = "p-" + key
+        announce("requesting project lease " + key[:12])
+        with acquire([lockname], after_upload=True):
+            signal.alarm(1800)
+            code = run(req, sizes, total, info, announce)
+        message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
+        if code == 124:
+            message += " (timeout or command exit 124)"
+    event(b"R", {**info, "message": message, "exit": code, "action": op})
+
+
+if __name__ == "__main__":
+    try:
+        serve()
+    except (Cancelled, BrokenPipeError, EOFError, ConnectionResetError):
+        sys.exit(125)
+    except Exception as exc:
+        reason = str(exc)[:220] if type(exc) is ProtocolError else "job failed during " + type(exc).__name__
+        with contextlib.suppress(OSError):
+            event(b"X", {"error": reason})
+        sys.exit(125)
