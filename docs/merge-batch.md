@@ -1,7 +1,7 @@
 # Merger procedure
 
 Launch one `merger` run stage or use `spawn_agent` with merge authority.
-It discovers reviewed open PRs targeting main. Optional `prs` pairs restrict
+It discovers eligible open PRs targeting main. Optional `prs` pairs restrict
 that authority. Keep an assigned refresh or resolution on its own branch.
 The merger never starts another lane. The seat owns integration and repair
 assignments. A project without a batch procedure uses plain squash for
@@ -23,21 +23,31 @@ building and landing. Use project-scoped `list_pipelines` for each PR with
 is a projection of these trusted reads, never input from a PR.
 
 * Set `repository` to the forge's nameWithOwner and `pulls` to an object
-  keyed by decimal PR number. Include every in-scope open non-draft
-  non-batch PR. Missing lookups stop the run.
+  keyed by decimal PR number. Include every in-scope open PR
+  except batch branches, including drafts. Missing lookups stop the run.
 * Each value has `held` and `owner`. Set held for live merge work (queued,
   checking, waiting-checks, updating, refreshing, merging) or a live refresh
   on this branch. Reuse an existing refresh. Stop on ambiguous ownership.
 * Use null for no owner. Otherwise match the delivery remote, PR, branch
   and owner disposition. Copy the lane `id`, delivery `ownerId`, forge
-  `repository`, PR `number` and full delivery `branch` ref. For `review`
-  use only the latest nonhistorical review-stage attempt. Copy `state`,
-  `verdict` from verdict.status, `reviewHeadSha` and `provenance` from
-  report.provenance.head. Omit review if none ran. A passed review must
-  bind the current head. Explicit review SHA takes precedence. Queue
-  eligibility, inferred heads, accepted skips and budget fixes provide
-  no such evidence. A current human approval also qualifies. A standing
-  human veto blocks both paths.
+  `repository`, PR `number` and full delivery `branch` ref. Copy the lane
+  `state` and `lastPassedCommit`.
+* For `review` and `producer`, use the latest nonhistorical attempt of the
+  applicable stage. Copy `stageId`, `state`, `verdict` from verdict.status
+  and `provenance` from report.provenance.head. A passed review binds the
+  current head by `reviewHeadSha` (copy it when present) or provenance.
+* Set `review` to null only if the graph defines no review stage. If a
+  review is defined and has yet to run, omit `review`. For a failed
+  review, copy the attempt’s `n` and `budgetSpent`. Set `fixStageId` to
+  the stage’s `onFail.to`. Use the final fix as `producer` and copy its `activatedBy`
+  with stageId, attempt, edge and budgetSpent. A spent budget must match
+  on both ends of that exact fail edge.
+* A completed lane without a review stage or with a spent review budget
+  qualifies when its producer or final fix passed and both its provenance
+  and the lane's lastPassedCommit match the current head. A human approval
+  on that head also qualifies. A standing human change request blocks all
+  paths. Every candidate needs green required checks on that head,
+  including the required GitHub App where specified.
 
 ```sh
 bun scripts/merge-batch.ts select
@@ -49,9 +59,13 @@ bun scripts/merge-batch.ts land
 ```
 
 Read the receipt after each command. Selection prints and saves
-`$TMPDIR/merge-batch.json.selection` without building or writing to the
-forge. It fetches main and checks PR refs against full head SHAs. It runs
-`git merge-tree --write-tree` on main and each candidate. Each main-clean
+`$TMPDIR/merge-batch.json.selection`. It fetches main and checks PR refs
+against full head SHAs. Before saving, it marks eligible draft candidates
+ready with `gh pr ready` and verifies eligibility on both sides of the
+write. Build and landing recheck eligibility without changing draft status.
+
+Selection runs `git merge-tree --write-tree` on main and each candidate.
+Each main-clean
 result becomes an unreferenced commit on the pinned main, and every
 unordered pair of those results merges against that same main, so a branch
 that started before a later main change is judged by what it applies to
