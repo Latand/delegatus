@@ -702,6 +702,9 @@ test("after an engine override the card's pills draw the new engine on a stage t
   const next = verify.querySelector<HTMLElement>("[data-next-differs]")!;
   expect([next.dataset.nextEngine, next.dataset.nextModel]).toEqual(["codex", "gpt-6.3-astra"]);
   expect(next.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
-  expect(next.getAttribute("aria-label")).toContain("6.3-Astra");
+  /* The pill names the next model in its own tooltip; the mark inside it is
+     drawn for the eye and takes no role of its own. */
+  expect(next.getAttribute("aria-hidden")).toBe("true");
+  expect(next.getAttribute("role")).toBeNull();
   expect(verify.getAttribute("title")).toContain("6.3-Astra");
 });

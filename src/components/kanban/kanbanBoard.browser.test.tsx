@@ -55836,7 +55836,7 @@ describe("the model mark says what a stage runs on next", () => {
       const inside = (rect: DOMRect | null) => !!rect && rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
       return {
         glyph: pill.querySelector(":scope > .mglyph")?.getAttribute("data-glyph") ?? null,
-        next: next ? { engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null, glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null, inside: inside(nextBox), width: nextBox?.width ?? 0, label: next.getAttribute("aria-label") } : null,
+        next: next ? { engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null, glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null, inside: inside(nextBox), width: nextBox?.width ?? 0, label: pill.getAttribute("title") } : null,
       };
     }, selector);
     try {

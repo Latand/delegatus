@@ -140,12 +140,15 @@ export function StagePlaceLine({ place }: { place: StagePlaceView }) {
     `glyph` is the card's stage pill, which names the launched model by its
     glyph alone: the arrow then carries the next model's glyph in its waiting
     reading (or its engine mark, for a model with none), so "next: Opus" reads
-    without a hover. */
+    without a hover. The pill's own label and tooltip already name the next
+    values, so in that form the mark is drawn for the eye alone and adds no
+    role of its own to a line that holds none. */
 export function NextPill({ next, expanded, glyph = false }: { next: StageRunValues; expanded: boolean; glyph?: boolean }) {
   const { t } = useLocale();
   const title = t("kanban.identity.next", { values: valuesTitle(t, next) });
+  const named = glyph ? { "aria-hidden": true } : { role: "img", "aria-label": title, title };
   return (
-    <span className={`pnext${expanded ? " wide" : ""}`} data-next-differs="" data-next-engine={next.engine} data-next-model={next.model} role="img" aria-label={title} title={title}>
+    <span className={`pnext${expanded ? " wide" : ""}`} data-next-differs="" data-next-engine={next.engine} data-next-model={next.model} {...named}>
       <span aria-hidden="true">→</span>
       {glyph && !expanded ? (
         modelGlyphKind(next.engine, next.model)
