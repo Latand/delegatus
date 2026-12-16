@@ -355,11 +355,18 @@ async function run(dir: string): Promise<number> {
     return 0;
   }
   record("started");
+  const start = Date.now();
+  let peak = os.loadavg()[0];
+  const sample = () => { peak = Math.max(peak, os.loadavg()[0]); };
+  const sampling = setInterval(sample, 1000);
   const unitCode = await inUnit(`gate-run-${id}`, "exec", [], ["ignore", "inherit", "inherit"]);
+  clearInterval(sampling);
+  sample();
+  const end = Date.now();
   clearInterval(touch);
   if (stopRequested) { if (again) clearInterval(again); return 0; }
   const verdict = completion(unitCode, readExitRecord(dir));
-  record("code" in verdict ? `end ${verdict.code} ${manifest.tree}` : `no-verdict ${verdict.reason}`);
+  record("code" in verdict ? `end ${verdict.code} ${manifest.tree} ${start} ${end} ${peak}` : `no-verdict ${verdict.reason}`);
   return 0;
 }
 
