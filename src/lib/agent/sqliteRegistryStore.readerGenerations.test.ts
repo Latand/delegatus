@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { heapStats } from "bun:jsc";
+import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { normalizeRegistry, type RegistryFile } from "./registry";
@@ -281,6 +282,12 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
     const conversation = file.conversations[conversationId]!;
     conversation.generations.push({ ...structuredClone(conversation.generations[0]!), id: "replayed-generation", path: artifactPath });
   }, false);
+  /* The stored receipt still says pending: what the view shows is derived. */
+  const stored = new Database(dataset.filename, { readonly: true });
+  try {
+    expect(stored.query<{ lifecycle: string }, [string]>(
+      "SELECT json_extract(value_json,'$.artifactLifecycle') AS lifecycle FROM registry_hot_rows WHERE collection='receipts' AND row_key=?").get(key)?.lifecycle).toBe("pending");
+  } finally { stored.close(); }
   const materialized = await reader.prepareReadOnlySnapshot();
   expect(loads).toBe(loaded);
   expect(reads).toBeLessThan(20);

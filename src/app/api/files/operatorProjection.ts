@@ -306,15 +306,33 @@ function projectionScopeKey(
     ...(board ? ["board-v2"] : []), ...(secrets ? ["owner-secret-requests"] : [])]);
 }
 
+/* Registry rows the operator expects to see at once, whatever the floor and
+   whether or not the tab is visible: a held operator message and its delivery
+   state (the "not confirmed" banner), a conversation appearing or changing
+   (its turn, its generations, a migration), and the rows that place an agent
+   under its lane. A change to any of them rebuilds at once. The churn that
+   coalesces is agent state, metrics, entries' heartbeats, receipts and
+   delivery owners. Decision forms, asks and reports live in the state stores
+   and attention requests on /api/attention, so neither waits on this. */
+export const FILES_PROJECTION_IMMEDIATE_REGISTRY_COLLECTIONS = [
+  "heldDeliveries", "conversations", "conversationAliases", "migrationIntents", "memberships", "lineageEdges",
+] as const;
+
 /** `key` names every input of the body; `inputs` is the same without the
-    registry's revision and transaction count, which coalesce (see above). */
+    registry's revision and transaction count, which coalesce (see above).
+    `inputs` keeps the journal position of the immediate collections; a
+    registry without a journal keeps its whole revision there and never
+    coalesces. */
 type ProjectionKeys = { key: string; inputs: string };
 
 function projectionKeys(baseKey: string, suffix = ""): ProjectionKeys {
-  const registryDiagnostics = agentRegistry().storageDiagnostics();
+  const registry = agentRegistry();
+  const registryDiagnostics = registry.storageDiagnostics();
+  const registryPart = `${registryDiagnostics.revision ?? "json"}:${registryDiagnostics.transactionCount}`;
+  const immediate = registry.latestChangeIn(FILES_PROJECTION_IMMEDIATE_REGISTRY_COLLECTIONS);
   return {
-    key: `${baseKey}:${registryDiagnostics.revision ?? "json"}:${registryDiagnostics.transactionCount}${suffix}`,
-    inputs: `${baseKey}${suffix}`,
+    key: `${baseKey}:${registryPart}${suffix}`,
+    inputs: `${baseKey}:${immediate === null ? `whole:${registryPart}` : `immediate:${immediate}`}${suffix}`,
   };
 }
 

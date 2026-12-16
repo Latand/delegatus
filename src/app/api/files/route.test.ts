@@ -206,6 +206,9 @@ const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectio
   FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS } = await import("./operatorProjection");
 const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
+const { GET: attentionGET } = await import("@/app/api/attention/route");
+const { raiseAttentionRequest } = await import("@/lib/attention/service");
+const { NextRequest } = await import("next/server");
 
 test.each([
   { launchModel: "sonnet-4-5[1m]", runtimeWindow: null, beta: null, tokens: 120_000, window: 1_000_000, percent: 12, source: "registry", advice: "none" },
@@ -861,6 +864,136 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
     await settled();
     expect((await read()).sequence).toBe(first.sequence + 1);
   });
+
+  /* What the operator expects at once never waits for the floor, hidden or
+     visible: a message that turns not-confirmed, a new message, a decision
+     form, an attention request. Each case first leaves churn pending behind
+     the floor, then shows the change built and served with the clock still
+     inside it; the churn rides along in the same build. */
+  for (const view of ["hidden", "visible"] as const) {
+    describe(`with the board view ${view}`, () => {
+      beforeEach(() => { visible = view === "visible"; });
+
+      const filesOf = async () => {
+        const response = await GET(new Request("http://127.0.0.1/api/files"));
+        return {
+          sequence: parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER))!.sequence,
+          files: (await response.json() as { files: FileEntry[] }).files,
+        };
+      };
+      /* Builds once, then leaves an ordinary registry write held behind the
+         floor, and returns the sequence of the build being served. */
+      const churnPending = async () => {
+        await read();
+        await settled();
+        const built = await read();
+        expect(built.status).toBe("hit");
+        heartbeat();
+        clock += 500;
+        expect(await read()).toEqual({ ...built, status: "coalesced" });
+        return built.sequence;
+      };
+      const arrivesAtOnce = async (sequence: number) => {
+        const started = clock;
+        expect((await read()).status).not.toBe("coalesced");
+        await settled();
+        const served = await filesOf();
+        expect(served.sequence).toBe(sequence + 1);
+        expect(clock).toBe(started);
+        expect((await read()).transactions).toBe(agentRegistry().storageDiagnostics().transactionCount);
+        return served.files;
+      };
+
+      test("ordinary churn still coalesces", async () => {
+        const sequence = await churnPending();
+        for (let write = 0; write < 5; write++) {
+          heartbeat();
+          clock += 100;
+          expect((await read()).sequence).toBe(sequence);
+          expect((await read()).status).toBe("coalesced");
+        }
+      });
+
+      test("a message that turns not-confirmed reaches its card without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `not-confirmed-${view}.jsonl`);
+        fs.writeFileSync(transcriptPath, "\n");
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        const sequence = await churnPending();
+
+        const held = registry.holdDelivery(conversation.id, "did this arrive?", `message-${view}`, "text", [], null,
+          { operationId: `operation-${view}`, kind: "send", policy: "queue" });
+        expect(registry.beginDeliveryAttempt(held.id, held.generationId!)?.state).toBe("delivery-uncertain");
+
+        const files = await arrivesAtOnce(sequence);
+        expect(files.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toMatchObject({
+          since: held.createdAt,
+          state: "delivery-uncertain",
+        });
+      });
+
+      test("a new conversation message reaches the board without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `messages-${view}.jsonl`);
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        let sequence = await churnPending();
+
+        /* The agent writes a reply: the transcript scan advances. */
+        scannedFiles = [{ ...file(transcriptPath), mtime: 2, size: 2 }];
+        await currentFileScan({ fresh: true });
+        const replied = await arrivesAtOnce(sequence);
+        expect(replied.find((entry) => entry.path === transcriptPath)).toMatchObject({ mtime: 2, size: 2 });
+
+        /* The operator sends one: the queued message is a registry delivery. */
+        heartbeat();
+        clock += 500;
+        sequence = (await read()).sequence;
+        expect((await read()).status).toBe("coalesced");
+        registry.holdDelivery(conversation.id, "next step", `next-${view}`, "text", [], null,
+          { operationId: `next-operation-${view}`, kind: "send", policy: "queue" });
+        await arrivesAtOnce(sequence);
+      });
+
+      test("a decision form reaches its seat card without the floor", async () => {
+        const seatPath = `/sessions/decision-seat-${view}.jsonl`;
+        const seat = agentRegistry().ensureConversation("codex", seatPath, null);
+        scannedFiles = [file(seatPath)];
+        const sequence = await churnPending();
+
+        recordManagerReport({
+          key: `which-branch-${view}`,
+          class: "question",
+          at: new Date().toISOString(),
+          project: "repo",
+          targetSeatConversationId: seat.id,
+          body: "which branch?",
+        });
+
+        const files = await arrivesAtOnce(sequence);
+        expect(files.find((entry) => entry.path === seatPath)?.bridgeAsk?.id).toBe(`which-branch-${view}`);
+      });
+
+      test("an attention request is served on its own route while the board coalesces", async () => {
+        const sequence = await churnPending();
+        const raised = raiseAttentionRequest({
+          origin: "root-agent",
+          target: { kind: "conversation", path: `/sessions/attention-${view}.jsonl` },
+          frameAtCreation: { project: "repo", rect: { x: 0, y: 0, w: 600, h: 780 }, boardRevision: 1 },
+          intent: "show",
+          reason: "The reviewer finished with request-changes.",
+        });
+
+        const response = await attentionGET(new NextRequest(`http://127.0.0.1/api/attention?deviceId=device-${view}`));
+        expect(response.status).toBe(200);
+        const body = await response.json() as { live: Array<{ request: { id: string } }> };
+        expect(body.live.map((entry) => entry.request.id)).toContain(raised.request.id);
+        /* The board body was not rebuilt for it. */
+        expect((await read()).sequence).toBe(sequence);
+      });
+    });
+  }
 });
 
 test("a stable scope serves its prior conditional representation while projection inputs advance", async () => {

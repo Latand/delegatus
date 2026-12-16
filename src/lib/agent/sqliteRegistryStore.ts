@@ -3278,6 +3278,16 @@ export class SqliteAgentRegistryStore {
     return this.changesReady ? this.db.query<{ seq: number }, []>("SELECT COALESCE(MAX(seq),0) AS seq FROM registry_changes").get()!.seq : 0;
   }
 
+  /** The journal position of the newest committed change to any of
+      `collections` (0 when none is journalled), or null without a journal.
+      One index seek per collection on `registry_changes(collection,seq)`. */
+  latestChangeIn(collections: readonly RowCollection[]): number | null {
+    if (!this.changesReady || !collections.length) return null;
+    const statement = this.db.query<{ seq: number | null }, string[]>(`SELECT MAX(seq) AS seq FROM (${
+      collections.map(() => "SELECT MAX(seq) AS seq FROM registry_changes WHERE collection=?").join(" UNION ALL ")})`);
+    return statement.get(...collections)?.seq ?? 0;
+  }
+
   /** A monotone cursor for delivery compaction; unrelated registry rows do not
       make the expensive pass run again. */
   deliveryCompactionChangeId(): number {

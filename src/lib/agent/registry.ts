@@ -6638,6 +6638,13 @@ export class AgentRegistry {
     return sqliteMirrorRevision(this.filename);
   }
 
+  /** The journal position of the newest change to any of `collections`, or
+      null when this registry keeps no journal (JSON mode). */
+  latestChangeIn(collections: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeIn(collections) ?? null; }
+    catch { return null; }
+  }
+
   storageDiagnostics(): AgentRegistryStorageDiagnostics {
     const revision = this.sqliteStore?.revision() ?? null;
     const mirrorRevision = this.currentMirrorRevision();
