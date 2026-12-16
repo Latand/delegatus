@@ -36,6 +36,8 @@ export const ERROR_KEYS: Record<string, Key> = {
   not_enough_rights: "telegram.bot.err.not_enough_rights",
   rate_limited: "telegram.bot.err.rate_limited",
   document_roots_invalid: "telegram.bot.err.document_roots_invalid",
+  intake_not_owner_group: "telegram.bot.err.intake_not_owner_group",
+  intake_unavailable: "telegram.bot.err.intake_unavailable",
   transport: "telegram.actionUnreachable",
 };
 
