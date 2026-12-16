@@ -9776,7 +9776,7 @@ async function recoverSpawn(
   }
   let receipts = registryRowsMatching(snapshot, "receipts", "clientAttemptId", key);
   if (receipts.length === 0) {
-    if (legacy || !args || typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
+    if (legacy || !args) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -9803,6 +9803,8 @@ async function recoverSpawn(
       if (existingFence.requestDigest === requestDigest || existingFence.requestDigest === unstampedDigest) return fencedEvidence(existingFence);
       return unknown("the downstream admission fence contradicts the bound request");
     }
+    // A durable fence settles any request; only the probe needs a named role.
+    if (typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
     if (launcherRefused) return unknown("the deployer launcher could not be verified for the spawn admission probe");
     let probe: Record<string, unknown>;
     try {
