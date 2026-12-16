@@ -163,7 +163,7 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
     }
   }, 30_000);
 
-test.each(["dead", "unverified", "sidechain", "answered", "foreign", "unmatched"] as const)(
+test.each(["dead", "parallel", "unverified", "sidechain", "answered", "foreign", "unmatched"] as const)(
   "a tool cut isolates only the departed writer's unconfirmed input (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-cut-"));
     const sessionId = nativeUuid(700);
@@ -189,6 +189,11 @@ test.each(["dead", "unverified", "sidechain", "answered", "foreign", "unmatched"
       const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
       fs.mkdirSync(path.dirname(transcript), { recursive: true });
       fs.writeFileSync(transcript, [
+        /* Parallel calls are written interleaved: each call row is followed by its own result row. */
+        ...(scenario === "parallel" ? [
+          { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "first" }] } },
+          { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "first", content: "done" }] } },
+        ] : []),
         { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "lookup" }] } },
         { type: "user", isSidechain: scenario === "sidechain",
           message: { role: "user", content: [{ type: "tool_result", tool_use_id: scenario === "unmatched" ? "other" : "lookup", content: "done" }] } },
@@ -201,7 +206,7 @@ test.each(["dead", "unverified", "sidechain", "answered", "foreign", "unmatched"
       expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
       expect(await host.send(wake)).toMatchObject({ outcome: "turn-started", turnId: wake.id });
       await expect(host.send(old)).rejects.toThrow("uncertain");
-      if (scenario !== "dead") {
+      if (scenario !== "dead" && scenario !== "parallel") {
         expect(await host.send(next)).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
         expect(f.wire).toHaveLength(0);
         return;
