@@ -204,13 +204,16 @@ def lock(name):
     return f
 
 
-def acquire(names, timeout=3600, after_upload=False):
+def acquire(names, timeout=3600, after_upload=False, waiting=None):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         for name in names:
             f = lock(name)
             if f:
                 return f
+        if waiting is not None:
+            waiting()
+            waiting = None
         if after_upload:
             if select.select([SOURCE], [], [], .5)[0]:
                 raise Cancelled()
@@ -439,11 +442,52 @@ def execute(cmd, timeout, locks):
         child.stderr.close()
 
 
+def receipt(cache, info, state):
+    """Replace the latest cached attempt atomically under the project lease."""
+    note = cache / (info["id"] + ".receipt")
+    row = {k: info.get(k) for k in ("project", "id", "start", "finished", "exit", "tree", "files")}
+    row.update(state=state, bytes=info.get("bytes") if "start" in info else None)
+    with note.open("xb") as fp:
+        fp.write(encode(row))
+    os.replace(note, cache / "last.json")
+
+
+def describe_last(path, key, active, info):
+    previous = path / "last.json"
+    try:
+        st = previous.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+            return ""
+        last = json.loads(previous.read_bytes())
+        if last.get("project") != key or not JOB.fullmatch(key + "-" + last["id"]):
+            return ""
+        row = {k: last[k] for k in ("id", "start", "finished", "exit", "tree", "bytes", "files")}
+        # Older receivers only stored completed attempts. A dead receiver may
+        # leave a preparing/running record behind after the workspace is gone.
+        state = last.get("state", "finished")
+        if state in ("preparing", "running") and row["id"] not in active:
+            state = "interrupted" if not (ROOT / "jobs" / (key + "-" + row["id"])).is_dir() else state
+        if state == "finished" and type(row["exit"]) is int:
+            result = f"exit {row['exit']}, uploaded {row['bytes']} bytes"
+        elif state == "interrupted":
+            result = "interrupted, no confirmed exit"
+        elif state in ("preparing", "running"):
+            result = state
+        else:
+            return ""
+        row["state"] = state
+        info["last"] = row
+        return f", last cached job {row['id']}, {result}"
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        return ""
+
+
 def run(cfg, sizes, total, info, announce, project_lease, slot):
     project = cfg["project"]
     job = info["id"]
     run_dir = ROOT / "jobs" / (project + "-" + job)
     phase = "setup"
+    marked = False
     cache = run_dir / "cache" if cfg["transient"] else ROOT / "cache" / project
     try:
         # A single mkdir registers the cleanup identity before exposing any data.
@@ -455,7 +499,10 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         wanted = [h for h, n in sizes.items() if not object_ok(objects / h, n)]
         sent = sum(sizes[h] for h in wanted)
         info.update(files=len(cfg["files"]), blobs=len(wanted), bytes=sent, source_bytes=total)
-        with acquire(["capture"], after_upload=True):
+        if not cfg["transient"]:
+            receipt(cache, info, "preparing")
+            marked = True
+        with acquire(["capture"], after_upload=True, waiting=lambda: announce("waiting for another upload")):
             signal.alarm(1800)
             require(shutil.disk_usage(ROOT).free >= MIN_FREE + sent + total + len(cfg["files"]) * 8192,
                     "insufficient free space for this snapshot")
@@ -475,16 +522,13 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         cmd = command(cfg, job, cache, workspace)
         phase = "container"
         info["start"] = int(time.time())
-        announce(f"running on {HOST}, tree {cfg['tree'][:12]}")
+        if marked:
+            receipt(cache, info, "running")
+        announce(f"running on {HOST}, tree {cfg['tree'][:12]}, job {job}")
         signal.alarm(cfg['timeout'] + 35)
         code = execute(cmd, cfg['timeout'], (project_lease, slot))
         signal.alarm(0)
         info.update(finished=int(time.time()), exit=code)
-        if not cfg["transient"]:
-            note = cache / (job + ".receipt")
-            with note.open("xb") as fp:
-                fp.write(encode(info))
-            os.replace(note, cache / "last.json")
         return code
     finally:
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
@@ -494,8 +538,11 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         safe_remove(run_dir)
         if not cfg["transient"] and cache.is_dir():
             os.utime(cache, None)
-            if cfg["clean_after"] and "exit" in info:
+            if cfg["clean_after"] and "start" in info:
                 safe_remove(cache)
+            elif marked:
+                info.setdefault("finished", int(time.time()))
+                receipt(cache, info, "finished" if "exit" in info else "interrupted")
 
 
 def interrupt(sig, _):
@@ -536,15 +583,9 @@ def serve():
                     cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
         message = (f"{HOST}, {len(all_jobs)}/{SLOTS} jobs, {len(active)} for this project, {info['free_gib']} GiB free, "
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
-        previous = path / "last.json"
-        if previous.is_file() and not previous.is_symlink() and previous.stat().st_size < 4096:
-            try:
-                last = json.loads(previous.read_bytes())
-                if last.get("project") == key and JOB.fullmatch(key + "-" + last["id"]):
-                    info["last"] = {k: last[k] for k in ("id", "start", "finished", "exit", "tree", "bytes", "files")}
-                    message += f", last job {last['id']}, exit {last['exit']}, uploaded {last['bytes']} bytes"
-            except (ValueError, TypeError, KeyError, OSError, AttributeError):
-                pass
+        if active:
+            message += ", active " + ", ".join(active)
+        message += describe_last(path, key, active, info)
     elif op == "prune":
         count = prune()
         message = f"removed {count} idle caches"
@@ -560,9 +601,11 @@ def serve():
         signal.alarm(0)
         lockname = "p-" + key
         announce("requesting project lease " + key[:12])
-        with acquire([lockname], after_upload=True) as project_lease:
+        wait_project = lambda: announce("waiting for this project's cache, use a distinct -p NAME for a separate cache")
+        with acquire([lockname], after_upload=True, waiting=wait_project) as project_lease:
             settle_jobs(key)
-            with acquire(["slot-" + str(i) for i in range(SLOTS)], after_upload=True) as slot:
+            with acquire(["slot-" + str(i) for i in range(SLOTS)], after_upload=True,
+                         waiting=lambda: announce(f"waiting for a free slot, all {SLOTS} busy")) as slot:
                 code = run(req, sizes, total, info, announce, project_lease, slot)
         message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
         if code == 124:
