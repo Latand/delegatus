@@ -39,6 +39,13 @@ test("recommendation overrides share option bounds and duplicate checks with exp
   expect(parsePrototypeAnswer(round, `${copy}, 1)b, 3 - b,`).input?.answers?.map(a => a.options)).toEqual([[1], [0], [1]]);
   for (const suffix of ["0a", "1b, 2)", "2)z", "4a", "1b, 1a", "2b, 2)b"])
     expect(parsePrototypeAnswer(round, `${copy} , ${suffix} ,`)).toHaveProperty("error");
+  // A list of choices that stops mid-way asks again; completing it applies every override.
+  const wide = telegramRound();
+  wide.questions![1]!.options.push({ label: "Tablet" });
+  const incomplete = `${copy}, 2)c, 3 - ,`;
+  expect(parsePrototypeAnswer(wide, incomplete)).toHaveProperty("error");
+  for (const dangling of [", 2c, 3 -", ", 2c, 3)", ", 2 - ,"]) expect(parsePrototypeAnswer(wide, copy + dangling)).toHaveProperty("error");
+  expect(parsePrototypeAnswer(wide, `${copy}, 2)c, 3 - b ,`).input?.answers?.map(a => a.options)).toEqual([[0], [2], [1]]);
   const note = ", 2) check the wording.";
   expect(parsePrototypeAnswer(round, copy + note).input?.comment).toBe(note);
 });

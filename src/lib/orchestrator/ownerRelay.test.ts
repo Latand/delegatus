@@ -1406,6 +1406,101 @@ test("private form replies leave an earlier project question open, even when the
   } finally { directives.restore(); await server.close(); }
 });
 
+/** An open project question beside forms, with the relay pointed at a local test service. */
+async function openFormsFixture(titles: string[]) {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { openProjectQuestion } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { telegramRound, telegramTask } = await import("@/lib/prototypeReview/telegram.fixture");
+  const { prototypeReference } = await import("@/lib/prototypeReview/telegramAnswer");
+  const { loadTasks, saveTasks } = await import("@/lib/tasks/store");
+  await questionProjects();
+  const sender = actor(undefined, "builder", "claude", true);
+  actor("project-b");
+  await refusedForProject(sender);
+  dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const directives = await captureDirectives();
+  updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay,
+    origin: server.origin, api_base: `${server.origin}/v1` })) }));
+  const relay = readRelayStore().relays[0]!;
+  const rounds = titles.map((title, index) => {
+    const round = telegramRound(`form-${index}`);
+    round.title = title;
+    round.taskId = `task-form-${index}`;
+    return round;
+  });
+  saveTasks(rounds.map(round => ({ ...telegramTask([round]), id: round.taskId! })));
+  const post = (index: number, id = `form-${index}`) => ({ id, text: `🧪 Форма рішення · ${rounds[index]!.title}\n${prototypeReference(rounds[index]!)}`,
+    reply_to: null, self: true, author: "relay" });
+  const send = async (id: string, rows: Array<{ id: string; text: string; reply_to: string | null; self?: boolean; author?: string }>,
+    options: { guest: boolean }) => {
+    const request = questionWire(id, rows, id, { guest: options.guest, type: "private" });
+    const question = openProjectQuestion(relay, request);
+    expect(question?.requestId).toBe("owner-request");
+    const result = await runClaimedRequest(relay, request, undefined, { leaseWorker: false, command: "/missing-agent" });
+    expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply" } });
+    expect(openProjectQuestion(relay, request)).toEqual(question);
+    expect(directives.sent).toEqual([]);
+    return result?.outcome === "answered" ? result.answer.text : "";
+  };
+  const decisions = () => loadTasks().map(task => task.prototypeReviews![0]!.decision);
+  return { rounds, post, send, decisions, directives, close: async () => { directives.restore(); await server.close(); } };
+}
+
+test("a guest-delivered owner's reply to a form never becomes a project name or a handover", async () => {
+  const { prototypeCopyLine } = await import("@/lib/prototypeReview/telegramAnswer");
+  const fixture = await openFormsFixture(["Atlas Compose"]);
+  try {
+    const [round] = fixture.rounds;
+    const parent = fixture.post(0);
+    const byParent = await fixture.send("guest-parent", [parent, { id: "guest-parent", text: "b", reply_to: parent.id }], { guest: true });
+    const byTag = await fixture.send("guest-tag", [{ id: "guest-tag", text: prototypeCopyLine(round!), reply_to: null }], { guest: true });
+    for (const refusal of [byParent, byTag]) {
+      expect(refusal).toContain("приватному чаті");
+      expect(refusal).not.toMatch(/проєкт|#|pr_/i);
+    }
+    expect(fixture.decisions()).toEqual([undefined]);
+  } finally { await fixture.close(); }
+});
+
+test("a stored form parent outranks a conflicting pasted tag, whether the service sent the parent inline or not", async () => {
+  const { prototypeCopyLine } = await import("@/lib/prototypeReview/telegramAnswer");
+  const context = await import("@/lib/externalRelay/ownerOutboundContext");
+  const fixture = await openFormsFixture(["Atlas Compose", "Beacon Review"]);
+  const stored = spyOn(context, "resolveOwnerOutboundContext");
+  try {
+    const [first, second] = fixture.rounds;
+    const parent = fixture.post(0);
+    const pasted = prototypeCopyLine(second!);
+    const clarifications: string[] = [];
+    // Inline: the service carried the parent in the conversation.
+    clarifications.push(await fixture.send("conflict-inline", [parent, { id: "conflict-inline", text: pasted, reply_to: parent.id }], { guest: false }));
+    // Omitted: only the locally stored publication record can name the parent.
+    stored.mockResolvedValue({ resolution: "explicit_parent", questionIds: [parent.id], origins: { [parent.id]: "review" },
+      conversation: [{ id: parent.id, text: parent.text }] } as never);
+    clarifications.push(await fixture.send("conflict-stored", [{ id: "conflict-stored", text: pasted, reply_to: parent.id }], { guest: false }));
+    expect(stored).toHaveBeenCalled();
+    for (const clarification of clarifications) {
+      expect(clarification).toContain(first!.title);
+      expect(clarification).not.toContain(second!.title);
+      expect(clarification).toContain("?");
+    }
+    expect(fixture.decisions()).toEqual([undefined, undefined]);
+  } finally { stored.mockRestore(); await fixture.close(); }
+});
+
+test("a form's name in a clarification drops identifiers but keeps the readable title", async () => {
+  const fixture = await openFormsFixture(["Release abc1234 rpt_0123456789abcdef01234567"]);
+  try {
+    const parent = fixture.post(0);
+    const clarification = await fixture.send("contaminated", [parent, { id: "contaminated", text: "b", reply_to: parent.id }], { guest: false });
+    expect(clarification).toContain("«Release»");
+    expect(clarification).not.toMatch(/abc1234|rpt|0123456789abcdef/i);
+    expect(fixture.decisions()).toEqual([undefined]);
+  } finally { await fixture.close(); }
+});
+
 test("a guest owner's project answer hands the earlier request over once, with its own words", async () => {
   const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
   const { readRelayStore } = await import("@/lib/externalRelay/store");

@@ -6,6 +6,17 @@ import { PrototypeError } from "@/lib/prototypeReview/input";
 import type { PrototypeRoute } from "@/lib/prototypeReview/telegramAnswer";
 import { prototypeWorld, type PrototypeWorld } from "@/lib/prototypeReview/world";
 
+const IDENTIFIER = new RegExp([
+  String.raw`#proto-\S+`,
+  String.raw`(?<![\p{L}\p{N}])(?:(?:evt_|rpt_|pr_|m_|repo-|dir-|task-v1:|task-legacy:|roles-\d+-)[a-f0-9-]{7,64})(?![\p{L}\p{N}])`,
+  String.raw`(?<![\p{L}\p{N}])(?:[a-f0-9]{8,}|(?=[a-f0-9]*\d)(?=[a-f0-9]*[a-f])[a-f0-9]{7})(?![\p{L}\p{N}])`,
+].join("|"), "giu");
+
+/** A form's name for the owner's chat: complete identifiers and short hashes never appear. */
+export function formDisplayTitle(title: string): string {
+  return title.replace(IDENTIFIER, " ").replace(/\s+/g, " ").trim();
+}
+
 /** An owner control with the runner's normal lease and cancellation lifetime. */
 export function runPrototypeAnswer(match: PrototypeRoute, replyTo: string, authorize: () => void,
   ports: { world?: PrototypeWorld; delivery?: PrototypeDelivery; telegramUserId?: string } = {}): EphemeralAgentRun {
@@ -20,7 +31,7 @@ export function runPrototypeAnswer(match: PrototypeRoute, replyTo: string, autho
     };
     if (match === "unavailable") return reply("Ця форма недоступна. Відкрийте актуальну форму в Delegatus.");
     const { round } = match;
-    const title = round.title.replace(/#proto-\S+|\bpr_[a-f0-9]+\b|\b[a-f0-9]{8,}\b/gi, "").trim();
+    const title = formDisplayTitle(round.title);
     const form = title ? `форми «${title}»` : "цієї форми";
     const decided = `Рішення для ${form} уже записано.`;
     const expired = `Термін дії ${form} минув. Відкрийте актуальну форму в Delegatus.`;
@@ -42,7 +53,7 @@ export function runPrototypeAnswer(match: PrototypeRoute, replyTo: string, autho
         const note = decision.comment ? ` Слова збережено дослівно: «${decision.comment.slice(0, 500)}${decision.comment.length > 500 ? "…» (повний текст у Delegatus)" : "»"}.` : "";
         const recorded = decision.recommendedWithReservation ? "рекомендовані з застереженням" : decision.skipped ? "рекомендовані"
           : decision.answers?.some(a => a.other || a.customText) || (!decision.chosen.length && decision.originalReply) ? "власні відповіді" : "";
-        text = `✅ Записав рішення «${round.title}»: ${[recorded, choices, answers ? `відповіді ${answers}` : ""].filter(Boolean).join("; ")}.${note} ${decision.delivery.state === "no-orchestrator"
+        text = `✅ Записав рішення ${title ? `«${title}»` : "цієї форми"}: ${[recorded, choices, answers ? `відповіді ${answers}` : ""].filter(Boolean).join("; ")}.${note} ${decision.delivery.state === "no-orchestrator"
           ? "Оркестратора зараз немає; рішення збережено в Delegatus."
           : decision.delivery.state === "sent" ? "Оркестратор отримав його." : "Рішення збережено в Delegatus; стан доставки оркестратору — у вебрев’ю."}`;
       } catch (error) {

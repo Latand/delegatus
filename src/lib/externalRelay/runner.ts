@@ -28,7 +28,7 @@ import { ownerHandoffEvidence, ownerRelayAuthorized, liveOwnerRelayRequest, owne
 import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
-import { routePrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
+import { prototypeFormHeader, routePrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
@@ -819,22 +819,29 @@ export async function runClaimedRequest(
     const requester = request.input.requester;
     // Non-owner guest delivery stays in the closed, request-local answer profile.
     const ownerMessage = ownerTierFor({ ownerTier: true }, request);
-    let prototypeMatch: Promise<ReturnType<typeof routePrototypeAnswer>> | undefined;
-    const ownerPrototype = () => prototypeMatch ??= (async () => {
-      if (!ownerMessage) return null;
+    // The form a message addresses: its reply parent (inline or recovered from
+    // the local publication record) and its own tag must name the same form.
+    const routeForm = async (message: OwnerInstruction): Promise<ReturnType<typeof routePrototypeAnswer>> => {
       const previousAnswer = readAnswerRecord(relay.id, target.id, requestId);
       const replayReviewId = previousAnswer?.profile?.owner && previousAnswer.requester?.key === requester?.key
         && previousAnswer.chatKey === (request.chat?.key ?? null) ? previousAnswer.profile.prototype : undefined;
-      const trigger = request.input.conversation.find(message => message.id === ownerMessage.messageId);
-      const parent = request.input.conversation.find(message => message.id === trigger?.reply_to && message.author.self);
-      const match = routePrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
-      if (!trigger?.reply_to || (match && match !== "unavailable")) return match;
-      const context = await resolveOwnerOutboundContext(request, ownerMessage, relay).catch(() => null);
+      const trigger = request.input.conversation.find(item => item.id === message.messageId);
+      const inline = request.input.conversation.find(item => item.id === trigger?.reply_to && item.author.self)?.text;
+      // A parent that is missing or has lost its header cannot prove which
+      // form is addressed; a pasted tag must not outrank the stored parent.
+      if (!trigger?.reply_to || (inline !== undefined && prototypeFormHeader(inline)))
+        return routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, inline);
+      const context = await resolveOwnerOutboundContext(request, message, relay).catch(() => null);
       const localParent = context?.resolution === "explicit_parent" && context.origins[trigger.reply_to] === "review"
-        ? context.conversation.find(message => message.id === trigger.reply_to)?.text : undefined;
-      return localParent === undefined ? match
-        : routePrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, localParent) ?? "unavailable";
-    })();
+        ? context.conversation.find(item => item.id === trigger.reply_to)?.text : undefined;
+      return localParent === undefined ? routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, inline)
+        : routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, localParent) ?? "unavailable";
+    };
+    let prototypeMatch: Promise<ReturnType<typeof routePrototypeAnswer>> | undefined;
+    const ownerPrototype = () => prototypeMatch ??= ownerMessage ? routeForm(ownerMessage) : Promise.resolve(null);
+    // A guest-delivered owner may not decide a form here, yet its reply to one
+    // is never a project name or a request to hand over.
+    const guestFormMessage = request.delivery === "guest" ? ownerTierFor({ ownerTier: true }, request, { guestHandoff: true }) : null;
     const elevationSettings = () => target.ownerTier || target.requesters || recovery ? readRelayStore() : null;
     const matchingElevation = (current: ReturnType<typeof elevationSettings>) => {
       if (!current) return null;
@@ -898,6 +905,13 @@ export async function runClaimedRequest(
     // Both task commands and an open project question can consume a private
     // reply. Resolve its form first, including a locally recovered parent.
     const prototype = await ownerPrototype();
+    if (guestFormMessage && !recovery && !prototype && await routeForm(guestFormMessage)) {
+      const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+        answer: { action: "reply", text: "Відповіді на форми приймаються лише в приватному чаті з ботом. Відкрийте форму там або в Delegatus.",
+          reply_to: guestFormMessage.messageId, ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
+    }
     if (!prototype && dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       if (!leaseHeld()) return await finish(declined(leaseId, "busy"));

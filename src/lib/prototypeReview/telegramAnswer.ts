@@ -40,6 +40,13 @@ function recommendationOverrides(suffix: string): string[] | null {
   return tokens.every(token => /^\d+[a-z)]?$/i.test(token)) ? tokens : null;
 }
 
+// Numbers, single option letters and separators only: a list of choices that
+// cannot be read in full, such as a dangling "3 -", is never a reservation.
+function choiceOnly(words: string): boolean {
+  const token = /(?<![\p{L}\p{N}])(?:\d+[a-z]?|[a-z])(?![\p{L}\p{N}])/giu;
+  return /\d/.test(words) && !/[\p{L}\p{N}]/u.test(words.replace(token, ""));
+}
+
 /** Structured choices are conveniences; every remaining word is an owner note. */
 export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, replyContext = false): PrototypeAnswerMatch {
   const originalReply = unescapeTelegramPrototypeReply(text);
@@ -77,6 +84,7 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
       recommended = true;
       words = words.slice(recommendation[0].length);
       const overrides = recommendationOverrides(words);
+      if (overrides === null && choiceOnly(words)) { ambiguous = true; continue; }
       if (overrides === null || !words.trim()) {
         notesBeforeRecommendation = notes.length;
         reservation = body.slice(part.index + part[0].indexOf(segment) + segment.length - words.length).replace(/^\r?\n/, "");
@@ -140,6 +148,14 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
   return { round, input };
 }
 
+/** Current posts reserve line two. Ignore references in project names and
+    let the parser refuse a pasted answer addressed to another form. */
+export function prototypeFormHeader(postText: string): string | undefined {
+  const [heading, second] = normalizeTelegramAnswer(postText).split("\n", 2);
+  return /^#?\s*🧪 /.test(heading ?? "") && second && second.match(fullReference)?.[0] === second
+    ? second : undefined;
+}
+
 export type PrototypeRoute = PrototypeAnswerMatch | { round: PrototypeReviewRound; closed: "decided" | "expired" } | "unavailable";
 
 /** Reserve the owner message even when its form can no longer take an answer.
@@ -151,11 +167,7 @@ export function routePrototypeAnswer(text: string, tasks?: readonly BoardTask[],
   const explicit = /#proto-pr_/i.test(normalized);
   if (!explicit && !/#proto-pr_/i.test(parent)) return null;
 
-  // Current posts reserve line two. Ignore references in project names and
-  // let the parser refuse a pasted answer addressed to another form.
-  const [heading, second] = parent.split("\n", 2);
-  const header = /^#?\s*🧪 /.test(heading ?? "") && second && second.match(fullReference)?.[0] === second
-    ? second : undefined;
+  const header = prototypeFormHeader(parent);
   const identity = header ?? (explicit ? normalized : parent);
   const references = identity.match(fullReference) ?? [];
   if (identity.match(legacyReference) || (!explicit && new Set(references.map(ref => ref.toLowerCase())).size !== 1))
