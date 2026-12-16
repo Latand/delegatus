@@ -522,7 +522,9 @@ const SOUND_CAPTIONS = SCENARIO === "sound-captions";
 /* What a stage's model mark says after an engine override (`engine-next`): a
    running lane whose Verify ran on Astra and whose Merge never ran, both still
    configured for Astra until `engineNextFixture.override()` moves them to Opus
-   the way override-stage does and tells the board, which reads the change on
+   (and the passed Build to GPT-5.5, a model with no glyph, so the next mark's
+   engine-mark fallback is drawn once) the way override-stage does and tells
+   the board, which reads the change on
    its next files poll with no reload; and a lane paused a day ago whose Build
    attempt still says running over a transcript left on an open turn, with no
    host behind it. */
@@ -734,6 +736,8 @@ if (SCENARIO === "true-activity") {
 
 const NEXT_ASTRA = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null });
 const NEXT_OPUS = (roleId: string) => ({ roleId, engine: "claude", model: "opus", effort: "high", access: "read-write", promptScaffold: null });
+/* A model with no glyph (docs/design/model-glyphs.md), so the next mark falls back to its engine's mark. */
+const NEXT_PLAIN = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-5.5", effort: "high", access: "read-write", promptScaffold: null });
 const codexFile = (id: string, title: string, over: Record<string, unknown> = {}) =>
   add(conversation(id, title, { engine: "codex", fmt: "codex", root: "codex-sessions", model: "gpt-6.3-astra", ...over }));
 const engineNextPipelines: Pipeline[] = [];
@@ -760,9 +764,12 @@ if (ENGINE_NEXT) {
       { pausedAt: iso(20 * 60 * MIN), pausedState: "running" }),
   );
   Object.assign(window, { engineNextFixture: {
-    /** Verify and Merge move to Opus, as an accepted override-stage writes them. */
+    /** Verify and Merge move to Opus, and Build to a model with no glyph, as accepted override-stage calls write them. */
     override() {
-      for (const entry of engineNextPipelines[0]!.stages) if (entry.id !== "build") entry.effectiveRole = NEXT_OPUS(entry.role?.roleId ?? "builder") as never;
+      for (const entry of engineNextPipelines[0]!.stages) {
+        const roleId = entry.role?.roleId ?? "builder";
+        entry.effectiveRole = (entry.id === "build" ? NEXT_PLAIN(roleId) : NEXT_OPUS(roleId)) as never;
+      }
       window.dispatchEvent(new Event("llv:pipelines-changed"));
     },
   } });

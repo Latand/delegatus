@@ -707,4 +707,16 @@ test("after an engine override the card's pills draw the new engine on a stage t
   expect(next.getAttribute("aria-hidden")).toBe("true");
   expect(next.getAttribute("role")).toBeNull();
   expect(verify.getAttribute("title")).toContain("6.3-Astra");
+  /* The arrow is drawn, so it does not depend on a caption-size character. */
+  expect(next.querySelector("svg.pnext-arrow")).not.toBeNull();
+
+  /* A next model with no glyph draws its engine's mark, at the 14 px a model glyph has. */
+  render([lane(opus, { ...astra, model: "gpt-5.5" })]);
+  await tick();
+  const plain = pill(host, "verify").querySelector<HTMLElement>("[data-next-differs]")!;
+  expect(plain.dataset.nextModel).toBe("gpt-5.5");
+  expect(plain.querySelector(".mglyph")).toBeNull();
+  const engineMark = plain.querySelector<HTMLElement>("[data-engine-mark]")!;
+  expect(engineMark.dataset.engineMark).toBe("codex");
+  expect(engineMark.style.width).toBe("14px");
 });

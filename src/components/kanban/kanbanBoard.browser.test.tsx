@@ -55821,12 +55821,16 @@ describe("the model mark says what a stage runs on next", () => {
     let browser: Browser | undefined;
     const readings: unknown[] = [];
     const failures: string[] = [];
+    /* `open-1x` is the open card on a 1x desktop screen, where a mark drawn below
+       the product's glyph size blurs; the others render at 2x. */
     const surfaces = [
-      { name: "open", viewport: { width: 1440, height: 900 }, touch: false, query: "", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
-      { name: "closed", viewport: { width: 1440, height: 900 }, touch: false, query: "&cards=closed", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
-      { name: "phone", viewport: { width: 390, height: 844 }, touch: true, query: "", card: (id: string) => `[data-phone-card="task:${id}"]` },
+      { name: "open", viewport: { width: 1440, height: 900 }, touch: false, dpr: 2, query: "", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
+      { name: "open-1x", viewport: { width: 1440, height: 900 }, touch: false, dpr: 1, query: "", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
+      { name: "closed", viewport: { width: 1440, height: 900 }, touch: false, dpr: 2, query: "&cards=closed", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
+      { name: "phone", viewport: { width: 390, height: 844 }, touch: true, dpr: 2, query: "", card: (id: string) => `[data-phone-card="task:${id}"]` },
     ] as const;
-    /* What a pill draws: its own glyph, and the next mark with its glyph, both inside the pill's box. */
+    /* What a pill draws: its own glyph, and the next mark with its glyph (or the
+       engine mark of a model with none) and its arrow, all inside the pill's box. */
     const readPill = (page: Page, selector: string) => page.evaluate((target) => {
       const pill = document.querySelector<HTMLElement>(target);
       if (!pill) return null;
@@ -55834,23 +55838,41 @@ describe("the model mark says what a stage runs on next", () => {
       const next = pill.querySelector<HTMLElement>("[data-next-differs]");
       const nextBox = next?.getBoundingClientRect() ?? null;
       const inside = (rect: DOMRect | null) => !!rect && rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+      const size = (element: Element | null | undefined) => {
+        const rect = element?.getBoundingClientRect();
+        return rect ? { width: rect.width, height: rect.height } : null;
+      };
+      const own = pill.querySelector(":scope > .mglyph");
+      const mark = next?.querySelector(".mglyph, [data-engine-mark]") ?? null;
+      const arrow = next?.querySelector(".pnext-arrow") ?? null;
+      const markBox = mark?.getBoundingClientRect() ?? null;
       return {
-        glyph: pill.querySelector(":scope > .mglyph")?.getAttribute("data-glyph") ?? null,
-        next: next ? { engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null, glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null, inside: inside(nextBox), width: nextBox?.width ?? 0, label: pill.getAttribute("title") } : null,
+        glyph: own?.getAttribute("data-glyph") ?? null,
+        glyphSize: size(own),
+        next: next ? {
+          engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null,
+          glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null,
+          engineMark: next.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark") ?? null,
+          markSize: size(mark), arrowSize: size(arrow),
+          /* The mark clears the dashed border: at least 1 px of pill above and below it. */
+          markClears: !!markBox && !!nextBox && markBox.top >= nextBox.top + 1.5 && markBox.bottom <= nextBox.bottom - 1.5,
+          inside: inside(nextBox), width: nextBox?.width ?? 0, height: nextBox?.height ?? 0, label: pill.getAttribute("title"),
+        } : null,
       };
     }, selector);
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
       for (const surface of surfaces) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
         const tag = `${surface.name} ${lang} ${scheme}`;
-        const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, 2);
+        const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, surface.dpr);
         try {
           const card = page.locator(surface.card("t-engine"));
           await card.waitFor({ timeout: 60_000 });
           await card.scrollIntoViewIfNeeded();
           const pill = (stageId: string) => `${surface.card("t-engine")} .pb-pill[data-stage="${stageId}"]`;
           await page.locator(pill("verify")).waitFor();
-          const before = { verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          const before = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          if (before.build?.next) failures.push(`${tag}: before, Build reads ${JSON.stringify(before.build)}`);
           if (before.verify?.glyph !== "astra" || before.verify.next) failures.push(`${tag}: before, Verify reads ${JSON.stringify(before.verify)}`);
           if (before.merge && (before.merge.glyph !== "astra" || before.merge.next)) failures.push(`${tag}: before, Merge reads ${JSON.stringify(before.merge)}`);
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-1-before.png`) });
@@ -55858,14 +55880,24 @@ describe("the model mark says what a stage runs on next", () => {
           await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
           await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), pill("verify"), { timeout: 30_000 });
           await page.waitForTimeout(200);
-          const after = { verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          const after = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
           if (after.verify?.glyph !== "astra") failures.push(`${tag}: after, Verify's own glyph is ${after.verify?.glyph}`);
-          if (after.verify?.next?.engine !== "claude" || after.verify.next.model !== "opus" || after.verify.next.glyph !== "opus" || !after.verify.next.inside || after.verify.next.width < 8) {
-            failures.push(`${tag}: after, Verify's next mark reads ${JSON.stringify(after.verify?.next)}`);
+          /* The next glyph is drawn at the size every model glyph has (Verify's own and Merge's Opus), and its arrow is drawn. */
+          const glyphSize = after.verify?.glyphSize;
+          const sameSize = (box: { width: number; height: number } | null | undefined) => !!box && !!glyphSize && Math.abs(box.width - glyphSize.width) < 0.5 && Math.abs(box.height - glyphSize.height) < 0.5;
+          const nextReads = (next: NonNullable<typeof after.verify>["next"]) => !!next && next.inside && next.markClears && sameSize(next.markSize) && (next.arrowSize?.width ?? 0) >= 8;
+          if (after.verify?.next?.engine !== "claude" || after.verify.next.model !== "opus" || after.verify.next.glyph !== "opus" || !nextReads(after.verify.next)) {
+            failures.push(`${tag}: after, Verify's next mark reads ${JSON.stringify(after.verify?.next)} beside a ${JSON.stringify(glyphSize)} glyph`);
           }
+          if (after.merge && !sameSize(after.merge.glyphSize)) failures.push(`${tag}: Merge's glyph ${JSON.stringify(after.merge.glyphSize)} differs from Verify's ${JSON.stringify(glyphSize)}`);
+          /* Build moved to a model with no glyph: where Build is drawn, its next mark is the engine's mark at the same size. */
+          if (after.build && (after.build.glyph !== "astra" || after.build.next?.model !== "gpt-5.5" || after.build.next.glyph || after.build.next.engineMark !== "codex" || !nextReads(after.build.next))) {
+            failures.push(`${tag}: after, Build reads ${JSON.stringify(after.build)}`);
+          }
+          if (surface.name.startsWith("open") && !after.build) failures.push(`${tag}: the open card does not draw Build`);
           /* A closed card or the phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
           if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
-          if (surface.name === "open" && !after.merge) failures.push(`${tag}: the open card does not draw Merge`);
+          if (surface.name.startsWith("open") && !after.merge) failures.push(`${tag}: the open card does not draw Merge`);
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
 
           const paused = page.locator(surface.card("t-engine-paused"));
@@ -55877,7 +55909,7 @@ describe("the model mark says what a stage runs on next", () => {
           const workingWord = translate(lang, "kanban.motion.workingN", { count: 1 });
           if (motion.key === "working" || motion.card.includes(workingWord) || motion.foot) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text, foot: motion.foot })}`);
           await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
-          readings.push({ surface: surface.name, lang, scheme, before, after, paused: { key: motion.key, text: motion.text, foot: motion.foot } });
+          readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, paused: { key: motion.key, text: motion.text, foot: motion.foot } });
         } catch (error) {
           failures.push(`${tag}: ${String(error).split("\n")[0]}`);
           await page.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-failed.png`) }).catch(() => {});

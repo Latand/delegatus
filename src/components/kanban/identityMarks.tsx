@@ -135,6 +135,16 @@ export function StagePlaceLine({ place }: { place: StagePlaceView }) {
   );
 }
 
+/** The arrow in front of the next model's mark, stroked so it still reads on a
+    1x screen, where the caption-size "→" character draws one faint pixel row. */
+function NextArrow() {
+  return (
+    <svg className="pnext-arrow" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2 6h8M7 3l3 3-3 3" />
+    </svg>
+  );
+}
+
 /** The next attempt runs on other values than the one on the node (#1743). The
     pill is dashed, like every other "configured, not yet run" mark here.
     `glyph` is the card's stage pill, which names the launched model by its
@@ -147,13 +157,14 @@ export function NextPill({ next, expanded, glyph = false }: { next: StageRunValu
   const { t } = useLocale();
   const title = t("kanban.identity.next", { values: valuesTitle(t, next) });
   const named = glyph ? { "aria-hidden": true } : { role: "img", "aria-label": title, title };
+  const marked = glyph && !expanded;
   return (
-    <span className={`pnext${expanded ? " wide" : ""}`} data-next-differs="" data-next-engine={next.engine} data-next-model={next.model} {...named}>
-      <span aria-hidden="true">→</span>
-      {glyph && !expanded ? (
+    <span className={`pnext${expanded ? " wide" : ""}${marked ? " marked" : ""}`} data-next-differs="" data-next-engine={next.engine} data-next-model={next.model} {...named}>
+      {marked ? <NextArrow /> : <span aria-hidden="true">→</span>}
+      {marked ? (
         modelGlyphKind(next.engine, next.model)
           ? <StageGlyph state="pending" model={next} fallback="dot" badge={false} />
-          : <EngineMark engine={next.engine} size={12} />
+          : <EngineMark engine={next.engine} size={14} />
       ) : null}
       {expanded ? (
         <span className="nvals">
