@@ -374,6 +374,7 @@ interface StructuredStartupSignals {
     pending: boolean;
   }[]>;
   evidenceIsCurrent?: () => Promise<boolean>;
+  changedForAdoption?: (candidates: ReadonlySet<string>) => Promise<Set<string>>;
 }
 
 const TRANSCRIPT_REFRESH_CONCURRENCY = 16;
@@ -2246,7 +2247,8 @@ async function readCheckpointedStartupRuntime(
       const read = await client.startupSessionEvidence!([conversationId], { ...startupRuntimeReadOptions(), includeEvidence: true });
       if (!read || read.generation !== witness.generation) return;
       checkpoint.sessions.set(conversationId, { stamp: read.sessions[0]!, evidence: read.evidence ?? null });
-      onProgress?.(++completed, conversationIds.length);
+      completed++;
+      onProgress?.(completed, conversationIds.length);
       return;
     }
     const session = await client.readSession!({ conversationId }, startupRuntimeReadOptions());
@@ -2256,7 +2258,8 @@ async function readCheckpointedStartupRuntime(
       conversationId: session.conversationId, host: session.host, turn: session.turn, recentReceipts: session.recentReceipts,
     };
     checkpoint.sessions.set(conversationId, { stamp: stamps.get(conversationId)!, evidence });
-    onProgress?.(++completed, conversationIds.length);
+    completed++;
+    onProgress?.(completed, conversationIds.length);
   }, assertStartupReadActive);
   if (completed !== conversationIds.length) return null;
   const sessions = conversationIds.flatMap(id => {
@@ -2328,6 +2331,61 @@ async function readStartupContinuationMessages(
   }
 }
 
+async function startupOperations(client: RuntimeHostClient, witness: StartupRuntimeWitness | null) {
+  const pendingOperations: StartupRuntimeRead["recentOperations"] = [];
+  // A preceding host answers without operation pages, and its effect
+  // revision does not move with operation receipts. Its journal is read
+  // directly, and a second read of the same set proves the answer current.
+  let predecessorOperations: string | null = null;
+  if (client.startupSessionEvidence && witness?.generation) {
+    let after = { eventSeq: 0, rowId: 0 };
+    for (;;) {
+      const page = await client.startupSessionEvidence([], { ...startupRuntimeReadOptions(), pendingOperationsAfter: after });
+      if (!page?.pendingOperations && client.startupListenerIdentity && after.eventSeq === 0 && after.rowId === 0) {
+        const operations = readStartupPendingOperationSet();
+        predecessorOperations = startupPendingOperationSetDigest(operations);
+        pendingOperations.push(...operations);
+        break;
+      }
+      if (!page?.pendingOperations) break;
+      pendingOperations.push(...page.pendingOperations);
+      const next = page.pendingOperationsNext;
+      if (!next) break;
+      if (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId) {
+        throw new Error("structured startup operation cursor did not advance");
+      }
+      after = next;
+      assertStartupReadActive();
+    }
+  }
+  return { pendingOperations, predecessorOperations };
+}
+
+// The active-operation index has one revision for the journal. Compare its
+// small projection per owner so another conversation's send cannot veto a claim.
+function startupWorkDigests(
+  effects: StartupRuntimeEffects,
+  operations: StartupRuntimeRead["recentOperations"],
+  canonical: (id: string) => string,
+) {
+  const groups = new Map<string, StartupRuntimeRead["recentOperations"]>();
+  for (const receipt of operations) {
+    const id = canonical(receipt.conversationId);
+    const group = groups.get(id) ?? [];
+    group.push(receipt);
+    groups.set(id, group);
+  }
+  const pending = new Set([...effects.pending].map(canonical));
+  const continuations = new Set([...effects.continuations].map(canonical));
+  const digests = new Map<string, string>();
+  for (const id of new Set([...groups.keys(), ...pending, ...continuations])) {
+    const rows = groups.get(id) ?? [];
+    digests.set(id, JSON.stringify([pending.has(id), continuations.has(id), startupPendingOperationSetDigest(rows),
+      rows.filter(row => effects.waitingSwitches.has(row.operationId)).map(row => row.operationId).sort()]));
+  }
+  return digests;
+}
+
 export async function structuredStartupSignals(
   registry: AgentRegistry,
   client: RuntimeHostClient | null,
@@ -2336,6 +2394,7 @@ export async function structuredStartupSignals(
   prepared?: RegistryFile,
   options?: {
     checkpoint?: RuntimeStartupCheckpoint;
+    adoption?: { only?: ReadonlySet<string> };
     beforeUse?: () => Promise<void>;
     onProgress?: (completed: number, total: number) => void;
   },
@@ -2357,41 +2416,19 @@ export async function structuredStartupSignals(
     // The selected conversations are read first, as before the census
     // change. Journal-wide pending work can then name a conversation outside
     // the selection (an archived row), which one more checkpointed read adds.
-    const selectedIds = await startupRuntimeConversationIds(registry, owedConversationIds, selection, scope);
+    const only = options?.adoption?.only;
+    const selectedIds = only
+      ? [...only].flatMap(id => conversationIdsResolvingTo(selection!, id as ViewerConversationId).filter(alias => selection!.conversations[alias]))
+      : await startupRuntimeConversationIds(registry, owedConversationIds, selection, scope);
     let read = witness && (witness.generation !== null || client.readSession)
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
     const effects = await readStartupRuntimeEffects(client, witness, checkpoint);
-    const pendingOperations: StartupRuntimeRead["recentOperations"] = [];
-    // A preceding host answers without operation pages, and its effect
-    // revision does not move with operation receipts. Its journal is read
-    // directly, and a second read of the same set proves the answer current.
-    let predecessorOperations: string | null = null;
-    if (client.startupSessionEvidence && witness?.generation) {
-      let after = { eventSeq: 0, rowId: 0 };
-      for (;;) {
-        const page = await client.startupSessionEvidence([], { ...startupRuntimeReadOptions(), pendingOperationsAfter: after });
-        if (!page?.pendingOperations && client.startupListenerIdentity && after.eventSeq === 0 && after.rowId === 0) {
-          const operations = readStartupPendingOperationSet();
-          predecessorOperations = startupPendingOperationSetDigest(operations);
-          pendingOperations.push(...operations);
-          break;
-        }
-        if (!page?.pendingOperations) break;
-        pendingOperations.push(...page.pendingOperations);
-        const next = page.pendingOperationsNext;
-        if (!next) break;
-        if (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId) {
-          throw new Error("structured startup operation cursor did not advance");
-        }
-        after = next;
-        assertStartupReadActive();
-      }
-    }
+    const { pendingOperations, predecessorOperations } = await startupOperations(client, witness);
     const workConversationIds = new Set(effects.pending);
     for (const receipt of pendingOperations) if (receipt.kind !== "kill") workConversationIds.add(receipt.conversationId);
     const alreadySelected = new Set(selectedIds);
-    const workIds = workConversationIds.size
+    const workIds = !only && workConversationIds.size
       ? (await startupRuntimeConversationIds(registry, new Set([...owedConversationIds, ...workConversationIds]), selection, scope))
         .filter(id => !alreadySelected.has(id))
       : [];
@@ -2414,9 +2451,41 @@ export async function structuredStartupSignals(
       (!witness || await startupRuntimeReadIsCurrent(client, witness, read?.stamps ?? new Map(), true))
         && (predecessorOperations === null || startupPendingOperationSetDigest(readStartupPendingOperationSet()) === predecessorOperations)
         && identitiesCurrent();
-    if (!await evidenceIsCurrent()) continue;
+    // Adoption validates at candidate selection below. Requiring a quiet
+    // journal here as well can starve that boundary before it gets a turn.
+    if (options?.adoption ? !identitiesCurrent() : !await evidenceIsCurrent()) continue;
     assertStartupReadActive();
-    const canonical = (id: string) => canonicalConversationId(registry, id);
+    const canonical = (id: string) => resolveConversationAlias(selected, id as ViewerConversationId);
+    const changedForAdoption = async (candidates: ReadonlySet<string>) => {
+      const changed = new Set<string>();
+      if (!witness || !read || witness.generation === null) {
+        if (!await evidenceIsCurrent()) return new Set(candidates);
+        return changed;
+      }
+      const keys = [...read.stamps.keys()].filter(id => candidates.has(canonical(id)));
+      let latest = witness;
+      for (let offset = 0; offset < Math.max(1, keys.length); offset += STARTUP_SESSION_VERSION_BATCH) {
+        const batch = keys.slice(offset, offset + STARTUP_SESSION_VERSION_BATCH);
+        const page = await client.startupSessionEvidence!(batch, startupRuntimeReadOptions());
+        assertStartupReadActive();
+        if (!page || page.generation !== witness.generation) return new Set(candidates);
+        latest = page;
+        for (const [index, id] of batch.entries()) {
+          if (read.stamps.get(id) !== page.sessions[index]) changed.add(canonical(id));
+        }
+      }
+      if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
+        const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
+        const current = await startupOperations(client, latest);
+        const before = startupWorkDigests(effects, pendingOperations, canonical);
+        const after = startupWorkDigests(currentEffects, current.pendingOperations, canonical);
+        for (const id of new Set([...before.keys(), ...after.keys()])) {
+          if (before.get(id) !== after.get(id) && (!only || only.has(id))) changed.add(id);
+        }
+      }
+      if (!identitiesCurrent()) return new Set(candidates);
+      return changed;
+    };
     const pendingOperationConversationIds = new Set([...effects.pending].map(canonical));
     for (const receipt of [...pendingOperations, ...runtime.recentOperations]) {
       if (receipt.status !== "pending" && receipt.status !== "queued" && receipt.status !== "delivering" && receipt.status !== "applying") continue;
@@ -2431,7 +2500,7 @@ export async function structuredStartupSignals(
       pendingOperationConversationIds,
       pendingCodexContinuationConversationIds: new Set([...effects.continuations].map(canonical)),
       admittedMessages,
-      ...(witness ? { evidenceIsCurrent } : {}),
+      ...(witness ? { evidenceIsCurrent, changedForAdoption } : {}),
     };
   }
 }
@@ -3824,7 +3893,7 @@ async function adoptStructuredHostsPass(
        turn somebody else already resumed is owed nothing more by anyone. */
     const unresolvedInterruptions = await settleInterruptions();
     const interruptionHostKeys = new Set(unresolvedInterruptions.map((obligation) => obligation.hostKey));
-    let interruptedHostKeys: ReadonlySet<string> = interruptionHostKeys;
+    const interruptedHostKeys = new Set(interruptionHostKeys);
     const retainedRecoveryHostKeys = () => new Set([...orchestratorHostKeys, ...interruptedHostKeys]);
     const changedCustody = startupPassState(registry).replacedHosts ??= new Map();
     const onReplacement = (key: SessionKey) => { changedCustody.set(sessionKeyId(key), key); };
@@ -3889,6 +3958,7 @@ async function adoptStructuredHostsPass(
       recoveryBoundarySnapshot,
       {
         checkpoint: checkpoint?.runtime,
+        adoption: {},
         beforeUse: async () => { pipelineEvidence = await readBulkEvidence("reading startup signals"); },
         onProgress: (completedHosts, totalHosts) => {
           if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "reading runtime startup signals", completedHosts, totalHosts });
@@ -3909,14 +3979,6 @@ async function adoptStructuredHostsPass(
       membershipSelection = undefined;
       pipelineEvidence = await readBulkEvidence("reading pipeline evidence for runtime work");
     }
-    /* Only a continuation not yet admitted forces its row's adoption. One the
-       queue holds is pending work of its own, which makes the row eligible for
-       as long as it stays unsettled. */
-    const currentInterruptions = unresolvedInterruptions.length === 0 ? [] : await admitInterruptions(store => dischargeInterruptionObligations(
-      registry, store, store.list().filter(row => interruptionObligationUnresolved(row) && interruptionHostKeys.has(row.hostKey)),
-      orchestratorSeats(), signals.admittedMessages, pipelineEvidence.settled,
-    ));
-    interruptedHostKeys = new Set(currentInterruptions.filter(obligation => obligation.state === "owed").map(obligation => obligation.hostKey));
     // Select eligibility and candidates from one view. Per-host claims still
     // re-read current state before adopting.
     const adoptionSnapshot = await preparedStartupSnapshot(registry);
@@ -3957,11 +4019,67 @@ async function adoptStructuredHostsPass(
         && (!evidenceMoved(entry) || (admitHeldPendingWork && eligible.pendingWork(entry)))
         && eligible(entry);
     };
-    const adoptionCandidates = (await startupStructuredHostEntries(adoptionSnapshot, assertActive)).filter((entry) =>
-      entry.structuredHost && shouldAdopt(entry));
-    if (signals.evidenceIsCurrent && !await signals.evidenceIsCurrent()) {
-      throw new Error("structured startup runtime evidence changed before adoption");
+    const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
+    const movingHosts = new Set<string>();
+    if (signals.changedForAdoption) {
+      const hosts = new Map<string, string>();
+      const candidates = new Set<string>();
+      for (const entry of rows) {
+        const key = sessionKeyId(entry.key);
+        if (!entry.structuredHost || !inPass(key) || hasCurrentRegistration(entry)) continue;
+        for (const conversation of registryConversationsForEntryKey(adoptionSnapshot, key)) {
+          if (conversation.generations.at(-1)?.id !== entry.key.sessionId) continue;
+          const id = resolveConversationAlias(adoptionSnapshot, conversation.id);
+          hosts.set(id, key);
+          if (shouldAdopt(entry) || interruptionHostKeys.has(key)) candidates.add(id);
+        }
+      }
+      let changed = await signals.changedForAdoption(candidates);
+      for (const id of changed) if (!hosts.has(id)) changed.delete(id);
+      // Three rounds absorb a short send/receipt burst. A streaming row
+      // then yields to the existing scoped retry instead of consuming boot.
+      let rereads = 0;
+      for (let round = 0; changed.size && round < 3; round++) {
+        assertActive();
+        rereads += changed.size;
+        const fresh = await structuredStartupSignals(registry, client, new Set(), resumeDeferred, adoptionSnapshot,
+          { adoption: { only: changed } });
+        for (const field of ["hostedRunningConversationIds", "pendingOperationConversationIds", "pendingCodexContinuationConversationIds"] as const) {
+          const values = new Set(signals[field]);
+          for (const id of changed) {
+            if (fresh[field].has(id)) values.add(id);
+            else values.delete(id);
+          }
+          signals[field] = values;
+        }
+        const messages = new Map(signals.admittedMessages);
+        for (const id of changed) {
+          const current = fresh.admittedMessages.get(id);
+          if (current) messages.set(id, current);
+          else messages.delete(id);
+        }
+        signals.admittedMessages = messages;
+        changed = await fresh.changedForAdoption?.(changed) ?? new Set();
+      }
+      for (const id of changed) {
+        const key = hosts.get(id)!;
+        movingHosts.add(key);
+        skippedHostKeys.add(key);
+      }
+      startupDiagnostic("error", "[structured hosts] startup evidence reconciled", {
+        candidates: candidates.size, rereads, deferred: movingHosts.size,
+      });
     }
+    /* Only a continuation not yet admitted forces its row's adoption. One the
+       queue holds is pending work of its own, which makes the row eligible for
+       as long as it stays unsettled. */
+    const currentInterruptions = unresolvedInterruptions.length === 0 ? [] : await admitInterruptions(store => dischargeInterruptionObligations(
+      registry, store, store.list().filter(row => interruptionObligationUnresolved(row) && interruptionHostKeys.has(row.hostKey) && !movingHosts.has(row.hostKey)),
+      orchestratorSeats(), signals.admittedMessages, pipelineEvidence.settled,
+    ));
+    interruptedHostKeys.clear();
+    for (const obligation of currentInterruptions) if (obligation.state === "owed") interruptedHostKeys.add(obligation.hostKey);
+    const adoptionCandidates = rows.filter(entry => entry.structuredHost && shouldAdopt(entry));
     /* Nothing is launched that this pass cannot hand to a delivery controller.
        `controllerBoundEarly` is exactly "this pass has a runtime client", and it
        is also the condition on the claim assertion below — so without one, the
@@ -4396,9 +4514,9 @@ async function adoptStructuredHostsPass(
        retire a publication this pass has no client to replace — and every spawn
        in the process would fail until some later pass rebound it (#1191). */
     if (controllerBoundEarly) {
-      const contestedSnapshot = contestedHostKeys.length || delayedRows.size
+      const contestedSnapshot = contestedHostKeys.length || delayedRows.size || movingHosts.size
         ? await preparedStartupSnapshot(registry) : undefined;
-      const contestedConversations = new Set([...contestedHostKeys, ...delayedRows].flatMap(key => {
+      const contestedConversations = new Set([...contestedHostKeys, ...delayedRows, ...movingHosts].flatMap(key => {
         const entry = contestedSnapshot!.entries[key];
         /* A row whose retry is not yet due, quarantined as incumbent-owned
            before its owner was known dead, is no less an orphan: its sends
@@ -4547,7 +4665,7 @@ async function adoptStructuredHostsPass(
         ? [[key, { ...stamp, value: currentRestartCutStamp(stamp, entry) }] as const]
         : [];
     }));
-    const retryHostKeys = new Set(waitingContinuationHostKeys);
+    const retryHostKeys = new Set([...waitingContinuationHostKeys, ...movingHosts]);
     const failedRows = [...failures.keys()].filter(key => {
       const entry = heldEntries[key];
       return entry?.key.engine === "codex" && !codexBootAdoptionRetired(entry);

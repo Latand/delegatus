@@ -964,7 +964,7 @@ export async function runStructuredHostStartup(
       finished = true;
       options.signal?.removeEventListener("abort", aborted);
       resolveReady?.();
-      if (attempts > 1) log("[structured hosts] startup adoption recovered", { attempts });
+      log("[structured hosts] startup adoption recovered", { attempts });
     } catch (error) {
       if (options.signal?.aborted) {
         markStructuredHostStartupFailed();
