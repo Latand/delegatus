@@ -4,7 +4,7 @@ import { AppServerCloudTransport, cloudCheckInputs, cloudRefusalLine, runCloudCh
 import { cloudCheckConfig } from "./cloud-check-config";
 import { checkExecutionSettings } from "./cloud-check-settings";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { procBackend } from "../src/lib/proc";
 import { captureProcessIdentity, processIdentityMayOwn, processIdentityMayRun, type ProcessIdentity } from "../src/lib/processIdentity";
 import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,7 +20,7 @@ import { readSafeRegularFile } from "./privacy-safe-path";
 import { ciPublicationPlan, gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
-import { envClass } from "./gate-runner/env-classes";
+import { machineHome } from "../src/lib/runtime/cpuAdmission";
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
 
@@ -373,7 +373,7 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
 }
 
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
-interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: boolean }
+interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: string }
 /** The step supervisor can disappear while its command remains an orphan.
  * Callers holding disposable inputs must keep them when this verdict is lost. */
 export class UnconfirmedStepExit extends Error {
@@ -434,63 +434,80 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
 }
 
 export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string; cleanup?: () => void; completionReceipt?: { path: string; token: string }; requireCompletionReceipt?: true;
-  /** The gate runner's client for this step: it runs the step there and exits
-   * with that verdict, or writes "here" to its decision file, and `command`
-   * then runs on this machine exactly as it would without a runner. */
-  remote?: { command: string[]; env: NodeJS.ProcessEnv } }
+  /** The step runs on the test machine through dg-run (scripts/dg-run-step.ts),
+   * which writes its receipt here. */
+  remote?: { report: string } }
 
-/** The publication steps the gate runner takes from the admitted half
- * (docs/design/remote-gate-runner.md §8.15). Privacy, lint, installs and every
- * other step stay on this machine. */
-export const RUNNER_STEPS: readonly string[] = ["types", "touched tests"];
+/** Where each admitted publication step runs when dg-run is configured
+ * (docs/design/remote-gate-runner.md §8.15). "test machine" steps run only
+ * there: without a remote verdict the hook ends with no verdict and never runs
+ * the step here instead. Every other step stays on this machine for the reason
+ * given. */
+export const STEP_PLACES: Readonly<Record<string, "test machine" | string>> = {
+  types: "test machine",
+  eslint: "compares its findings with the base commit read from this repository's Git objects, and dg-run never ships .git",
+  "touched tests": "every file runs under an owned runner whose cleanup proof needs a user systemd manager, which the test machine lacks in both its regular and --docker slots, and failing files are compared with a checkout of the base commit from this repository's Git objects",
+  privacy: "decides what may leave this machine, so it runs before anything is shipped",
+};
+const OTHER_STEPS_HERE = "not yet reviewed for the test machine; owned runners there have no user systemd manager";
+export const stepPlace = (step: string) => STEP_PLACES[step] ?? OTHER_STEPS_HERE;
 
 /** The caller's runner choice for the admitted half. The parent hands the half
- * to gate-slot with LLV_GATE_RUNNER=off so the half itself, lint included,
- * stays here; this value travels in the plan envelope instead. "" means the
- * configured runner, "off" none. A test run or a non-Linux host never routes,
- * as gate-slot does not. */
+ * to gate-slot with LLV_GATE_RUNNER=off so the half itself stays here; this
+ * value travels in the plan envelope instead. "off" keeps every step here, as
+ * it does for any gate-slot command. A test run or a non-Linux host never
+ * routes, as gate-slot does not. */
 export function runnerPreference(env: Partial<NodeJS.ProcessEnv>, platform: NodeJS.Platform = process.platform): string {
   if (env.NODE_ENV === "test" || platform !== "linux") return "off";
   return env.LLV_GATE_RUNNER?.trim() ?? "";
 }
 
-const sentToRunner = (name: string) => ["pass", "input-path", "output-dir"].includes(envClass(name) ?? "never");
-/** The client invocation for one step, or undefined when it stays here. The
- * client runs in the caller's environment (its SSH agent, privacy settings and
- * LLV_GATE_RUNNER_* settings); every variable it may send to the runner is
- * taken from the step's own environment, so the remote command receives what
- * the local one would. Its scratch stays in the step's sandbox. */
-export function runnerRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
-  runner: string | undefined, client: string, execPath = process.execPath): Prepared["remote"] {
-  if (runner === undefined || runner === "off" || !RUNNER_STEPS.includes(step)) return;
-  const env: Record<string, string | undefined> = { ...callerEnv };
-  for (const name of Object.keys(env)) if (sentToRunner(name)) delete env[name];
-  for (const [name, value] of Object.entries(stepEnv)) if (sentToRunner(name) && value !== undefined) env[name] = value;
-  if (stepEnv.TMPDIR) env.TMPDIR = stepEnv.TMPDIR;
-  // The step's test mode belongs to the command; the runner sets its own.
-  delete env.NODE_ENV;
-  delete env.LLV_GATE_PLAN_HANDOFF;
-  if (runner) env.LLV_GATE_RUNNER = runner;
-  else delete env.LLV_GATE_RUNNER;
-  return { command: [execPath, client, ...command], env: env as NodeJS.ProcessEnv };
+/** The dg-run setting of the gate runner's configuration file:
+ * `"dgRun": {"project": "<prefix>"}` (or `true` for the prefix `delegatus-gate`).
+ * Absent, every step stays here as before. */
+export function dgRunSetting(configText: string | undefined): { prefix: string } | undefined {
+  if (configText === undefined) return;
+  let value: unknown;
+  try { value = JSON.parse(configText); } catch { return; }
+  const setting = (value as { dgRun?: unknown } | null)?.dgRun;
+  if (setting === true) return { prefix: "delegatus-gate" };
+  const prefix = (setting as { project?: unknown } | null | undefined)?.project;
+  if (typeof prefix === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(prefix)) return { prefix };
 }
 
-/** Runs a step through the gate runner's client. Null when the client chose
- * this machine: its reason is said and logged, and nothing ran remotely. A
- * started run that ends without a verdict (exit 75) is marked so; it is never
- * a pass and never a refusal of the change. */
-async function onRunner(remote: NonNullable<Prepared["remote"]>, cwd: string, env: NodeJS.ProcessEnv, until: number,
-  log: string | undefined, cancel: AbortSignal | undefined, scratch: string, say: (line: string) => void): Promise<Outcome | null> {
-  const decision = path.join(scratch, `runner-decision-${randomUUID()}`);
-  try {
-    const outcome = await execute(remote.command, cwd, { ...env, LLV_GATE_RUNNER_DECISION: decision }, until, log, cancel);
-    let here = false;
-    try { here = readFileSync(decision, "utf8").trim() === "here"; } catch { /* no decision file: the client did not choose this machine */ }
-    if (!here) return outcome.code === 75 && !outcome.stopped && !outcome.leaked ? { ...outcome, runnerNoVerdict: true } : outcome;
-    if (outcome.stopped || outcome.leaked || outcome.code !== 0) return outcome;
-    if (log && existsSync(log)) for (const line of readFileSync(log, "utf8").split("\n")) if (line.startsWith("gate-runner: ")) say(line);
-    return null;
-  } finally { rmSync(decision, { force: true }); }
+/** dg-run's stable cache name for one lane's step: jobs that share a name run
+ * one after another, so each branch and step gets its own. */
+export function dgRunProject(prefix: string, branch: string, step: string): string {
+  const slug = (text: string) => text.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-._]+|[-._]+$/g, "");
+  let lane = slug(branch) || "detached";
+  const tail = `-${slug(step)}`;
+  const room = 81 - prefix.length - 1 - tail.length;
+  if (lane.length > room) lane = `${lane.slice(0, Math.max(1, room - 9))}-${createHash("sha256").update(branch).digest("hex").slice(0, 8)}`;
+  return `${prefix}-${lane}${tail}`;
+}
+
+/** The dg-run invocation for one step, or undefined when it stays here. The
+ * wrapper runs in the caller's environment, which holds dg-run's SSH settings;
+ * only its scratch and the CPU wait ledger come from the step. */
+export function dgRunRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
+  route: { runner: string | undefined; setting: { prefix: string } | undefined; branch: string; dgRun: string | undefined; report: string },
+  wrapper: string, execPath = process.execPath): { command: string[]; env: NodeJS.ProcessEnv; remote: { report: string } } | undefined {
+  if (route.runner === undefined || route.runner === "off" || !route.setting || stepPlace(step) !== "test machine") return;
+  const env: Record<string, string | undefined> = { ...callerEnv, TMPDIR: stepEnv.TMPDIR, LLV_CPU_WAIT_ROOTS: stepEnv.LLV_CPU_WAIT_ROOTS };
+  delete env.NODE_ENV;
+  delete env.LLV_GATE_PLAN_HANDOFF;
+  return { command: [execPath, wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting.prefix, route.branch, step),
+    "--report", route.report, "--", ...command], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };
+}
+
+/** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
+ * marked with its cause; it is never a pass and never a refusal of the change. */
+function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void): Outcome {
+  let receipt: { job?: string; exit?: number; status?: string; cause?: string } | undefined;
+  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* no receipt: the wrapper was stopped */ }
+  if (receipt?.job) say(`pre-push: ${step}: test machine receipt: dg-run job ${receipt.job}, exit ${receipt.exit ?? "none"}, status ${receipt.status ?? "none"}`);
+  if (receipt?.cause && outcome.code === 75 && !outcome.stopped && !outcome.leaked) return { ...outcome, runnerNoVerdict: receipt.cause };
+  return outcome;
 }
 
 /** Only a complete comparator verdict can authorize a flaky phase retry.
@@ -660,9 +677,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
       let cleanupSafe = false;
       const run = async (destination: string | undefined) => {
         cleanupSafe = false;
-        const routed = ready.remote
-          ? await onRunner(ready.remote, ready.root ?? root, withBudget(ready.remote.env), until, destination, cancel, logDir, say) : null;
-        const outcome = routed ?? await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const executed = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say) : executed;
         const receipt = ready.completionReceipt;
         let completionConfirmed = !ready.requireCompletionReceipt && !receipt;
         if (receipt) {
@@ -743,7 +759,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
           if (outcome.leaked) throw new ContainmentFailed(`"${step.name}"`, outcome.leaked, true);
           return deferred;
         }
-        if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(step.name);
+        if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(step.name, outcome.runnerNoVerdict);
         if (!settle(step, outcome)) {
           if (outcome.code === 137 || outcome.code === 255 || outcome.signal)
             throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
@@ -780,7 +796,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             const started = Date.now();
             const ready = await prepared(prepare, member, until, cancel.signal, budget.env);
             const outcome = isOutcome(ready) ? ready : await runPrepared(member, ready, log, cancel.signal);
-            if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(member.name);
+            if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(member.name, outcome.runnerNoVerdict);
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
             const showOutput = ["touched tests", "Linux tests", "eslint"].includes(member.name);
             const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
@@ -838,11 +854,11 @@ export function endingOf(mode: Mode, error: unknown): { line: string; code: numb
 class AdmittedGateFailed extends Error {
   constructor(readonly code: number, reason?: string) { super(reason ?? `admitted checks exited ${code}`); }
 }
-/** A step the gate runner started and returned no verdict for. The hook exits
-    75, which the publication retries as an interruption (its retries run here
-    while the client holds the runner unhealthy). */
+/** A step routed to the test machine that returned no verdict. The hook exits
+    75, which the publication retries as an interruption and parks after its
+    retries; the step never runs here in its place. */
 export class RunnerNoVerdict extends AdmittedGateFailed {
-  constructor(step: string) { super(75, `gate-runner: no verdict: the "${step}" check ended without a verdict (exit 75); nothing was judged`); }
+  constructor(step: string, cause: string) { super(75, `gate-runner: no verdict: remote-runner-unavailable: "${step}": ${cause}; nothing was judged`); }
 }
 
 /** One ledger spans the slot handoff. Nested supervisors may create their
@@ -1015,6 +1031,12 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     throw new Error("admitted selection is outside the current publication plan; retry from the parent");
   }
   const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps, runner: runnerPreference(process.env) });
+  // The test machine takes the steps STEP_PLACES names when the gate runner's
+  // configuration enables dg-run and the caller did not turn the runner off.
+  const dgRun = admitted && handoff?.runner !== undefined && handoff.runner !== "off" ? dgRunSetting((() => {
+    try { return readFileSync(workerEnv.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8"); }
+    catch { return undefined; }
+  })()) : undefined;
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
   if (mode === "pre-push" && !deadline) {
     const startedAt = Date.now();
@@ -1131,11 +1153,14 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         env.LLV_OWNED_RUN_COMPLETION_TOKEN = completionReceipt.token;
       }
       const effectiveCommand = step.capped ? ["bash", slotScript, ...command] : command;
-      const client = path.join(import.meta.dir, "gate-runner", "client.ts");
       // Only the admitted half routes; its parent keeps privacy here.
-      const remote = admitted && existsSync(client) ? runnerRoute(step.name, command, env, workerEnv, handoff?.runner, client) : undefined;
-      return { command: runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
-        env, ...(remote ? { remote } : {}), ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
+      const routed = admitted ? dgRunRoute(step.name, command, env, workerEnv, { runner: handoff?.runner, setting: dgRun,
+        branch: spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim(),
+        dgRun: Bun.which("dg-run", { PATH: workerEnv.PATH ?? "" }) ?? [path.join(machineHome(), ".local", "bin", "dg-run")].find(file => existsSync(file)), report: path.join(sandbox, `dg-run-${randomUUID()}.json`) },
+      path.join(import.meta.dir, "dg-run-step.ts")) : undefined;
+      if (routed) console.error(`pre-push: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
+      return { command: routed ? routed.command : runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
+        env: routed ? routed.env : env, ...(routed ? { remote: routed.remote } : {}), ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
         // This is the last consumer of the shared build. Release its source
         // and generated output before unrelated lanes finish their checks.
         ...(step.name === "runtime negative controls" ? { cleanup: () => {

@@ -1722,50 +1722,81 @@ and cancellation with a held descendant lock. Existing receipt tests cover
 the publication's reuse rules. Cancellation fixtures run the mock SSH session
 in its own scope so it can observe the local transport closing.
 
-### 8.15 Publication types and touched tests (2026-12-16)
+### 8.15 Publication types on the test machine through dg-run (2026-12-16)
 
 The Codex Cloud change of 2026-10-25 retired the SSH runner and had the
 pre-push parent send its admitted half to `gate-slot.sh` with
-`LLV_GATE_RUNNER=off`. That pin outlived the runner's return. With it,
-`gate-slot.sh` never starts the client for a publication's checks, so they
-leave no line in the decision log and none reached the runner; each
-publication spent 20–35 CPU-minutes here. (The log's "not a command shape the
-runner takes" lines on 2026-12-16 come from other commands: the log records
-no argv, and the pinned half never consults the client.)
+`LLV_GATE_RUNNER=off`. That pin outlived the runner's return, so no
+publication check reached a remote machine and each publication spent 20–35
+CPU-minutes here. The SSH client's own path for other commands falls back to
+this machine whenever it cannot run, for example when its privacy scan runs
+out of time (the decision log recorded two such fallbacks on 2026-12-16).
 
-The parent still pins the admitted half itself to this machine, so privacy,
-lint, installs and every other step stay here (`scripts/local-gate.ts`). The
-caller's own choice travels in the parent's plan envelope
-(`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `""` for the configured
-runner, `off` for none, or an alias. A test run (`NODE_ENV=test`) or a
-non-Linux host sends `off`. Cloud and a direct `--admitted` entry carry no
-envelope, so they never route. No new variable is exported, and gate-slot's
-names, slots and cgroup layout are unchanged.
+The operator's order of 2026-12-16 sends the publication's compatible
+phases to the test machine through `dg-run`, with no silent fallback. The
+parent still pins its admitted half here. The caller's choice travels in the
+plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `off` keeps
+every step here, as it does for any gate-slot command, and a test run
+(`NODE_ENV=test`) or a non-Linux host sends `off`. Cloud and a direct
+`--admitted` entry carry no envelope and never route.
 
-Inside the admitted half, `types` and `touched tests` run through
-`scripts/gate-runner/client.ts` with a decision file, as `gate-slot.sh` does:
+**Enabling.** The gate runner's configuration file (`LLV_GATE_RUNNER_CONFIG`,
+else `~/.config/delegatus/gate-runner.json` under the passwd home) takes a
+`"dgRun": {"project": "<prefix>"}` key (`true` means the prefix
+`delegatus-gate`). Without the key nothing changes. dg-run is found on the
+caller's `PATH`, else in `~/.local/bin` under the passwd home.
 
-- The client runs the step on the runner and exits with its verdict. That
-  includes the privacy scan of the shipped tree, the scan cache that lets the
-  second step reuse the first step's scan, and the scan budget bounded by the
-  enclosing owned run.
-- Or the client writes `here`. Its reason is said in the hook's output and
-  written to `runner-decisions.log`, and the unchanged local command
-  (`bash gate-slot.sh <command>`) then runs in the admitted slot.
-- The client runs in the caller's environment (SSH agent, privacy settings,
-  `LLV_GATE_RUNNER_*`). Every variable it can send comes from the step's
-  isolated environment, so the remote command receives what the local one
-  would.
-- A started run that ends without a verdict (exit 75) records no pass and is
-  never reported as a refusal of the change. The hook prints
-  `gate-runner: no verdict: …` and exits 75, and the publication retries it
-  as an interruption. The client then holds the runner unhealthy for 30
-  minutes, so the retries run here.
-- Any other exit code is the step's verdict, exactly as if it had run here.
-  The publication receipt binds the same inputs and plan wherever a step ran.
+**Where each step runs** (`STEP_PLACES` in `scripts/local-gate.ts`):
 
-Tests: `scripts/local-gate.runner.test.ts` covers verdict identity for a pass,
-a failure and an owned-process cleanup refusal (here, on the runner, and here
-after a declined decision), and a lost run that is neither a pass nor a
-refusal. `scripts/gate-runner/remoteHook.test.ts` drives the real hook,
-client and stub runner: two remote runs, with privacy and lint here.
+| Step | Place | Reason |
+|---|---|---|
+| `types` | test machine, regular slot | needs only the tree and its dependencies |
+| `eslint` | here | compares its findings with the base commit from this repository's Git objects; dg-run never ships `.git` |
+| `touched tests` | here | each file runs under an owned runner whose cleanup proof needs a user systemd manager, which the test machine lacks in its regular and `--docker` slots; failing files are compared with a base checkout from this repository's Git objects |
+| `privacy` | here | decides what may leave this machine |
+| every other step | here | not yet reviewed for the test machine |
+
+**The routed step.** `scripts/dg-run-step.ts` wraps the step's command:
+
+- It first compares `dg-run --tracked-only --list` with `git ls-files` and
+  refuses to ship any path Git does not track. dg-run's own privacy filter
+  still applies. Shipping the tracked tree to the operator's own test machine
+  needs no further scan, so the SSH client's privacy scan (PR 5137) is
+  neither repeated nor needed here.
+- It runs `dg-run -p <prefix>-<branch>-<step> --json --tracked-only --net
+  --cache node_modules`. One cache per branch and step keeps lanes from
+  queueing behind each other (dg-run runs jobs that share a name one at a
+  time). On the machine, `bun install --frozen-lockfile` fills the cache, and
+  the command then runs with a private HOME, XDG directories, TMPDIR and
+  `LLV_STATE_DIR`, `LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1` and
+  `LLV_GATE_RUNNER=off`.
+- Until dg-run reports `running on …`, the wait is written to the CPU wait
+  ledger (`reportCpuWait`). The step's own deadline and the publisher's
+  budget credit it like CPU admission. A job that gets no slot within 20
+  minutes is cancelled.
+- The exit status is the command's own, taken from dg-run's result record and
+  only after the remote side said the command started. The hook prints
+  `pre-push: types: test machine receipt: dg-run job <id>, exit <n>, status
+  <line>`.
+- A transport failure (125, or a dropped connection with no result record,
+  such as an `interrupted` attempt) reads `dg-run -p NAME status` and retries
+  twice, after 10 and 30 seconds. A failed install, a queue timeout or a
+  missing dg-run is not retried. Without a verdict the step prints
+  `gate-runner: no verdict: remote-runner-unavailable: <cause>` and the hook
+  ends with `gate-runner: no verdict: remote-runner-unavailable: "types":
+  <cause>; nothing was judged` and exit 75. The publication retries that as
+  an interruption and parks after its retries, with the cause on the first
+  line. The step never runs here instead.
+- Any other exit status is the step's verdict, exactly as if it had run here.
+  The publication receipt and pass reuse bind the same inputs and plan
+  wherever the step ran.
+
+No gate-slot name, slot, owned-runner unit or cgroup layout changes, and no
+variable is exported beyond the envelope's new field.
+
+Tests: `scripts/local-gate.runner.test.ts` drives the real wrapper against a
+stub dg-run that runs the wrapper's remote script. It covers verdict identity
+here and on the test machine for a pass, a failure and an owned-process
+cleanup refusal. It also covers the four no-verdict causes (interrupted,
+refused transport, failed install, missing dg-run): none passes, none is a
+refusal, and none runs the step here.

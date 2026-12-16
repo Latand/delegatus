@@ -191,8 +191,7 @@ When `~/.config/delegatus/gate-runner.json` exists under the account's passwd
 home (`{"ssh": "<alias>"}`), a top-level `scripts/gate-slot.sh` call from a git
 work tree or a review export with its `export.json` runs on that SSH host
 instead of here (`docs/design/remote-gate-runner.md`, `scripts/gate-runner/`):
-the publication hook's `types` and `touched tests` steps (privacy, lint and
-its other steps stay here), `bun test`, `bunx tsc`, `local-gate-tests.ts`,
+the hook's admitted checks, `bun test`, `bunx tsc`, `local-gate-tests.ts`,
 `eslint-changes.ts` and the three browser test drivers. Privacy, fetch, push,
 pre-commit, builds, the board geometry capture and everything else stay here. The client ships the exact
 working tree as a git bundle after the tree's own privacy scan, and the runner
@@ -204,6 +203,13 @@ stay here for 30 minutes. `LLV_GATE_RUNNER=off` keeps one command here, and a
 campaign that measures this machine's gates must set it; `isolatedEnvironment`
 sets it for every isolated check. Decisions are logged to
 `~/.cache/delegatus-gate/runner-decisions.log` under the passwd home.
+
+With a `"dgRun": {"project": "<prefix>"}` key in that file, the publication
+hook's `types` step runs on the test machine through `dg-run`
+(`scripts/dg-run-step.ts`, §8.15) and never falls back here. Without a remote
+verdict it ends with `gate-runner: no verdict: remote-runner-unavailable:
+<cause>` and exit 75. Lint, touched tests and privacy stay here for the
+reasons `STEP_PLACES` in `scripts/local-gate.ts` gives.
 
 # Two ways to do real damage here (both happened, 2026-07-24)
 
