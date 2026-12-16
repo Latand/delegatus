@@ -688,8 +688,8 @@ test("a revision change keeps the last reported state drawn until the new answer
   document.body.append(host);
   const root = createRoot(host);
   const local = entry({ id: submissionId, operationId: "revision", deliveryReceipt: {
-    operationId: "revision", idempotencyKey: submissionId, conversationId, kind: "send", status: "accepted",
-    resend: "never", at: new Date(SUBMITTED_AT).toISOString(), revision: 1,
+    operationId: "revision", idempotencyKey: submissionId, conversationId, kind: "send", status: "queued",
+    resend: "not-needed", at: new Date(SUBMITTED_AT).toISOString(), revision: 1,
   } });
   const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {} };
   const draw = (next: { canonical?: boolean; revision?: number }) => act(async () => root.render(<OperatorMessageRow
@@ -714,7 +714,7 @@ test("a revision change keeps the last reported state drawn until the new answer
     await draw({});
     await act(async () => pending.shift()!({ state: "accepted", wait: "awaiting-turn" }));
     expect(state()).toBe("accepted");
-    observer.observe(host, { subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-operator-delivery"] });
+    observer.observe(host as unknown as Parameters<typeof observer.observe>[0], { subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-operator-delivery"] });
 
     // A newer receipt revision re-reads the message and keeps «accepted» meanwhile.
     await draw({ revision: 2 });
