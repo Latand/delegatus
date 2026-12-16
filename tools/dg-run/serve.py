@@ -45,7 +45,29 @@ IDLE_DAYS = 7
 SLOTS = 2
 PODMAN = "/usr/bin/podman"
 SOURCE = sys.stdin.buffer
-OUTPUT = sys.stdout.buffer
+class TimedOutput:
+    """Fail a stalled stream without keeping a project or CPU slot forever."""
+    def write(self, payload):
+        buf = memoryview(payload)
+        end = time.monotonic() + 45
+        while buf:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([], [1], [], left)[1]:
+                raise Cancelled()
+            try:
+                count = os.write(1, buf)
+            except BlockingIOError:
+                continue
+            if not count:
+                raise Cancelled()
+            buf = buf[count:]
+            end = time.monotonic() + 45
+
+    def flush(self):
+        pass
+
+
+OUTPUT = TimedOutput()
 PROJECT = re.compile("[0-9a-f]{32}")
 JOB = re.compile(r"([0-9a-f]{32})-([0-9a-f]{24})")
 HASH = re.compile("[0-9a-f]{64}")
@@ -161,6 +183,7 @@ def validate(req):
     require(IMAGE.fullmatch(req["image"]) and "//" not in req["image"] and ".." not in req["image"], "use a fully qualified image name")
     require(type(req["timeout"]) is int and 1 <= req["timeout"] <= 86400, "invalid timeout")
     require(all(type(req[k]) is bool for k in ("net", "transient", "clean_after")), "invalid switch")
+    require(not (req["transient"] and req["clean_after"]), "conflicting cache modes")
     mounts = req["mounts"]
     require(isinstance(mounts, list) and len(mounts) <= 64, "invalid cache paths")
     for i, name in enumerate(mounts):
@@ -274,12 +297,24 @@ def cache_args(cfg, cache, dst):
     # Container-controlled paths below a bind mount are never followed by this process.
     image_id = hashlib.sha256(cfg["image"].encode()).hexdigest()[:20]
     packages = directory(cache / "packages" / image_id)
+    os.utime(packages, None)
+    for group in ("build", "packages"):
+        bucket = cache / group
+        if not bucket.is_dir():
+            continue
+        require(bucket.resolve() == bucket, "unexpected cache folder")
+        for old in bucket.iterdir():
+            if (not old.is_symlink() and old.is_dir() and re.fullmatch(r"(?:[0-9a-f]{20}|[0-9a-f]{64})", old.name)
+                    and old.stat().st_mtime < time.time() - 86400 * IDLE_DAYS and old.stat().st_uid == os.getuid()):
+                make_removable(old)
+                shutil.rmtree(old)
     args = ["-v", str(packages) + ":/cache:rw"]
     locks = [r for r in cfg["files"] if Path(r["p"]).name in LOCK_NAMES or
              re.fullmatch(r"(requirements[^/]*\.txt|.+\.csproj)", Path(r["p"]).name)]
     for mount in cfg["mounts"]:
         key = tree_id([image_id, mount, locks])
         base = directory(cache / "build" / key)
+        os.utime(base, None)
         directory(dst / mount)
         args += ["-v", f"{base}:/workspace/{mount}:rw"]
     return args
@@ -356,6 +391,10 @@ def command(cfg, job, cache, dst):
                MAVEN_OPTS="-Dmaven.repo.local=/cache/m2", NUGET_PACKAGES="/cache/nuget",
                COMPOSER_CACHE_DIR="/cache/composer", CCACHE_DIR="/cache/ccache",
                COREPACK_HOME="/cache/corepack", NEXT_TELEMETRY_DISABLED="1")
+    if image == BASE_IMAGE:
+        # Podman owns the CPU and memory limits. There is no systemd user bus
+        # inside this container for a nested Delegatus gate.
+        env["DELEGATUS_AGENT_CPU"] = "off"
     for k, v in env.items():
         args += ["-e", k + "=" + v]
     return args + ["--entrypoint=", "--", image, *cfg["argv"]]
@@ -437,7 +476,9 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         phase = "container"
         info["start"] = int(time.time())
         announce(f"running on {HOST}, tree {cfg['tree'][:12]}")
-        code = execute(cmd, cfg["timeout"], (project_lease, slot))
+        signal.alarm(cfg['timeout'] + 35)
+        code = execute(cmd, cfg['timeout'], (project_lease, slot))
+        signal.alarm(0)
         info.update(finished=int(time.time()), exit=code)
         if not cfg["transient"]:
             (cache / "last.json").write_bytes(encode(info))
@@ -450,7 +491,7 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         safe_remove(run_dir)
         if not cfg["transient"] and cache.is_dir():
             os.utime(cache, None)
-            if cfg["clean_after"]:
+            if cfg["clean_after"] and "exit" in info:
                 safe_remove(cache)
 
 
@@ -460,6 +501,7 @@ def interrupt(sig, _):
 
 def serve():
     os.umask(0o077)
+    os.set_blocking(1, False)
     require(socket.gethostname().split(".")[0] == HOST and pwd.getpwuid(os.getuid()).pw_name == ACCOUNT and os.getuid() != 0, "wrong account or machine")
     os.environ.clear()
     os.environ.update(HOME=str(HOME), USER=ACCOUNT, LOGNAME=ACCOUNT, LANG="C.UTF-8",
@@ -485,9 +527,11 @@ def serve():
     path = ROOT / "cache" / key
     code = 0
     if op == "status":
-        active = sorted(i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name))
-        info.update(active=active, cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
-        message = (f"{HOST}, {len(active)} project jobs, {info['free_gib']} GiB free, "
+        all_jobs = [i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name)]
+        active = sorted(name[len(key)+1:] for name in all_jobs if name.startswith(key + "-"))
+        info.update(active=active, running_jobs=len(all_jobs), slots=SLOTS,
+                    cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
+        message = (f"{HOST}, {len(all_jobs)}/{SLOTS} jobs, {len(active)} for this project, {info['free_gib']} GiB free, "
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
     elif op == "prune":
         count = prune()

@@ -35,6 +35,10 @@ _PRIVATE_FILE = re.compile(
     r"|(?:^|[._-])(?:prod(?:uction)?|backup|dump|snapshot)(?:[._-].*)?\.sql$)"
 )
 _EXAMPLES = (".example", ".sample", ".template", ".dist")
+_HIGH_CONFIDENCE = re.compile(
+    rb"(?:github_pat_[a-zA-Z0-9_]{70,}|gh[pousr]_[a-zA-Z0-9]{36,}"
+    rb"|(?:sk)-proj-[a-zA-Z0-9_-]{36,}|xox[baprs]-[0-9a-zA-Z-]{24,})"
+)
 _KEY = re.compile(
     rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:\r?\n|\\n)[A-Za-z0-9+/]{48}"
 )
@@ -60,17 +64,25 @@ def _git_paths(root, tracked_only):
         "git", "--no-pager", "-c", "core.hooksPath=/dev/null",
         "-c", "core.fsmonitor=false", "ls-files", "--cached", "-z",
     ]
+    def listing(args):
+        result = subprocess.run(
+            [*args, "--", "."], cwd=root, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        if result.returncode:
+            raise RuntimeError("Git could not list the working tree")
+        return result.stdout.split(b"\0")
+
+    # Include checked-out submodules' tracked sources. Only the untracked
+    # traversal prunes generated directories. Check the private rules for both.
+    entries = listing([*command, "--recurse-submodules"])
     if not tracked_only:
-        command.extend(["--others", "--exclude-standard"])
-        command.extend(f"--exclude={name}/" for name in _CACHES | _PRIVATE)
-    result = subprocess.run(
-        [*command, "--", "."], cwd=root, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
-    if result.returncode:
-        raise RuntimeError("Git could not list the working tree")
+        others = [v for v in command if v != "--cached"]
+        others.extend(["--others", "--exclude-standard"])
+        others.extend(f"--exclude={name}/" for name in _CACHES | _PRIVATE)
+        entries.extend(listing(others))
     paths = set()
-    for raw in result.stdout.split(b"\0"):
+    for raw in entries:
         path = os.fsdecode(raw)
         if not path:
             continue
@@ -145,7 +157,7 @@ def _hash(fd, name, path, info):
             raise RuntimeError("source changed during snapshot")
         while chunk := stream.read(1024 * 1024):
             block = tail + chunk
-            if b"-----BEGIN " in block and _KEY.search(block):
+            if (b"-----BEGIN " in block and _KEY.search(block)) or _HIGH_CONFIDENCE.search(block):
                 return None
             tail = block[-160:]
             digest.update(chunk)
@@ -182,7 +194,7 @@ def snapshot(root: Path, excludes=(), tracked_only=False) -> tuple[list[dict], d
                     not lower.endswith(_EXAMPLES) and _PRIVATE_FILE.search(lower)
                 ):
                     skipped["private"] += 1
-                elif (is_dir and lower in _CACHES) or lower.endswith((".pyc", ".pyo")) or (
+                elif (is_dir and lower in _CACHES and (selected is None or path + "/" not in selected)) or lower.endswith((".pyc", ".pyo")) or (
                     prefix.endswith(".yarn/") and lower in {"cache", "unplugged", "install-state.gz"}
                 ):
                     skipped["cache"] += 1

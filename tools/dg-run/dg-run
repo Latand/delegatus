@@ -65,7 +65,9 @@ def parse_args():
         p.error("supply a command after --")
     if opts.action != "run" and (opts.list or opts.no_cache or opts.clean_after or opts.cache):
         p.error("run options cannot be combined with maintenance commands")
-    if opts.project and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", opts.project):
+    if opts.no_cache and opts.clean_after:
+        p.error('choose --no-cache or --clean-after, not both')
+    if opts.project is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", opts.project):
         p.error("use letters, digits, dashes, dots and underscores for the project name")
     if not 1 <= opts.timeout <= 86400:
         p.error("timeout must be between 1 and 86400 seconds")
@@ -147,6 +149,8 @@ def upload(stream, root, rows, wanted):
 
 def main():
     cfg = parse_args()
+    with contextlib.suppress(OSError):
+        os.nice(6)
     start = time.monotonic()
     mode = (LIB / "origin").read_text().strip()
     root = cfg.dir.resolve(strict=True)
@@ -156,6 +160,8 @@ def main():
         raise ValueError("source must be a directory")
     proj = project_id(root, cfg.project, mode)
     rows, skipped = (snapshot(root, cfg.exclude, cfg.tracked_only) if cfg.action == "run" else ([], {}))
+    if skipped.get("private_material") and not cfg.json:
+        print("dg-run: files with possible embedded credentials were omitted", file=sys.stderr)
     if cfg.list:
         for row in rows:
             print(row["p"])
@@ -193,7 +199,10 @@ def main():
                 data["elapsed"] = round(time.monotonic() - start, 3)
                 print(json.dumps(data, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
             else:
-                print("dg-run: " + data["message"], file=sys.stderr, flush=True)
+                message = data["message"]
+                if kind == b"R" and cfg.action == "run":
+                    message += f", total {time.monotonic() - start:.2f}s"
+                print("dg-run: " + message, file=sys.stderr, flush=True)
             if kind == b"R":
                 if cfg.action == "run" and not sent:
                     raise ProtocolError("remote result without a verified upload")
