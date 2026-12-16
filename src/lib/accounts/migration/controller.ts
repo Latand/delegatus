@@ -42,6 +42,7 @@ import { RegisteredSuccessorProvider } from "./provider";
 import { QuotaController } from "./quotaController";
 import { safeProviderDiagnostic } from "./safeHistoryCopy";
 import { requestStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
+import { structuredStartupStatus } from "@/lib/runtime/startupStatus";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { statePath } from "@/lib/configDir";
 
@@ -718,6 +719,22 @@ function startAccountWorker(role: AccountWorkerRole): void {
   });
 }
 
+/** Only the Viewer knows the state of adoption. Keep the cold catalog walk
+ * out of its startup window, even across recoverable failures. A broken
+ * adoption must not disable inventory indefinitely. */
+export function scheduleInventoryAfterStartup(start: () => void,
+  schedule: (run: () => void, delay: number) => void = (run, delay) => setTimeout(run, delay).unref()): void {
+  const until = performance.now() + 180_000;
+  const check = () => {
+    const status = structuredStartupStatus();
+    const left = until - performance.now();
+    if (status && status.state !== "ready" && status.retryDisposition !== "stopped" && left > 0) {
+      schedule(check, Math.min(INITIAL_INVENTORY_DELAY_MS, left));
+    } else start();
+  };
+  check();
+}
+
 export async function startAccountMigrationController(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
@@ -747,9 +764,9 @@ export async function startAccountMigrationController(): Promise<void> {
   void fastController.tick().catch((error) => {
     console.error("[account migration controller] initial durable reconciliation failed", error);
   });
-  startAccountWorker(registry.usesPagedInventory() ? "inventory" : "catalog");
+  startAccountWorker("catalog");
   if (registry.usesPagedInventory()) {
-    startAccountWorker("catalog");
+    scheduleInventoryAfterStartup(() => startAccountWorker("inventory"));
     startAccountWorker("reaper");
   }
   startAccountWorker("quota");

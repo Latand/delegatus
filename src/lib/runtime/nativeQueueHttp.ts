@@ -15,7 +15,7 @@ import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import type { NativeQueueSnapshot } from "./nativeCodexQueue";
-import type { NativeQueueRecord } from "./nativeQueueContracts";
+import { handOffRequestText, type NativeQueueRecord } from "./nativeQueueContracts";
 import { parseRuntimeCommand } from "./commands";
 import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
@@ -45,21 +45,6 @@ interface Dependencies {
   progress?: DeliveryProgressPort | null;
 }
 
-/** What the journal's request hash covers for a native add: the command
-    without its operation id and authorship, in a stable order. */
-function handOffRequestText(command: Record<string, unknown>): string {
-  const sorted = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(sorted);
-    if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-        .filter(([key]) => key !== "operationId" && key !== "origin")
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, item]) => [key, sorted(item)]));
-    }
-    return value;
-  };
-  return JSON.stringify(sorted(command));
-}
 const defaults: Dependencies = {
   client: runtimeHostClient, enabled: structuredHostsEnabled, kick: kickStructuredDeliveryQueue,
   admitImages: (images) => admitRuntimeImagePayload({ images }),

@@ -1,3 +1,4 @@
+import { parseOperatorState, type OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 import type { TFunction } from "@/lib/i18n/core";
 
 /**
@@ -33,6 +34,7 @@ export interface SeatRecoveryAlarmView {
 
 /** One message behind the alarm's count, as it was admitted to the seat. */
 export interface SeatUnconfirmedMessage {
+  delivery?: OperatorMessageState;
   /** The delivery's own operation: its identity, never offered for a resend. */
   operationId: string;
   admittedAt: string;
@@ -46,6 +48,7 @@ export interface SeatUnconfirmedMessage {
 
 /** The review the alarm's «Review messages» opens: the seat's unconfirmed messages, oldest first. */
 export interface SeatUnconfirmedMessagesView {
+  unconfirmedListed?: number;
   conversationId: string;
   seatEpoch: number;
   /** The count the alarm states; null when unreadable. */
@@ -68,6 +71,7 @@ export function parseSeatUnconfirmedMessages(value: unknown): SeatUnconfirmedMes
     const sender = row.sender as Record<string, unknown> | undefined;
     if (typeof row.operationId !== "string" || !iso(row.admittedAt) || typeof row.text !== "string" || !sender) return [];
     return [{
+      ...(sender.kind === "operator" && row.delivery ? { delivery: parseOperatorState(row.delivery) } : {}),
       operationId: row.operationId, admittedAt: row.admittedAt, text: row.text,
       sender: sender.kind === "agent"
         ? { kind: "agent", role: typeof sender.role === "string" ? sender.role : null, project: typeof sender.project === "string" ? sender.project : null }
@@ -76,6 +80,7 @@ export function parseSeatUnconfirmedMessages(value: unknown): SeatUnconfirmedMes
     }];
   });
   return { conversationId: body.conversationId, seatEpoch: body.seatEpoch as number, total: count(body.total) ? body.total : null,
+    ...(count(body.unconfirmedListed) ? { unconfirmedListed: body.unconfirmedListed } : {}),
     rows, notListed: count(body.notListed) ? body.notListed : 0, notKept: count(body.notKept) ? body.notKept : 0 };
 }
 
