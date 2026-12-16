@@ -68,6 +68,7 @@ import { armTouchGuard, beginCardLift, CARD_LIFT_MS, liftStore } from "./phoneCa
 import { LONG_PRESS_MS, SWIPE_LOCK_PX } from "./swipeIntent";
 import { cardOfTask, usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./usePhoneBoard";
 import { standOlderTask } from "./phoneOpenedOlder";
+import { finishedPastRetention } from "@/lib/tasks/boardVisibility";
 import { OVERVIEW } from "@/components/projectModel";
 import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFinished } from "@/components/kanban/olderFinished";
 
@@ -1263,15 +1264,6 @@ export function MobileKanban(props: MobileKanbanProps) {
       if (outcome.kind === "failed") showReceipt(t("kanban.showFailed", { title, error: outcome.error }), null, { error: true });
     });
   }, [controller, t]);
-  /* Drawn in its column at once through the task controller; a refusal takes it off again. */
-  const showTask = useCallback((task: BoardTask) => {
-    const title = task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
-    showReceipt(t("kanban.shownReceipt", { title }));
-    void controller.edit(tasksById.current.get(task.id) ?? task, { field: "board", value: "shown" }).then((outcome) => {
-      if (outcome.kind === "failed") showReceipt(t("kanban.showFailed", { title, error: outcome.error }), null, { error: true });
-    });
-  }, [controller, t]);
-
   /* ── Open an older finished task from the sheet ───────────────────────── */
   /* The desktop tray's read (`openOlder` in `KanbanBoard`): the board summary
      left the task out, and the stored `board` preference cannot bring back a
@@ -1337,6 +1329,26 @@ export function MobileKanban(props: MobileKanbanProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` steers the pager when called; it is no input of what stands
   }, [model, phone, storedTasks, olderTick, doneShown, project, t]);
+
+  /* Show on a row of the sheet's own list. The stored `board` preference
+     draws a task only until its retention ends, so a finished task past it
+     takes the read above whatever list it stands in: one this document already
+     holds the record of (opened by its id, from a link or the Tasks list) is
+     an ordinary row here. The sheet closes, as it does for the older rows, and
+     the receipt waits for the card. Any other task is drawn in its column at
+     once through the task controller; a refusal takes it off again. */
+  const showTask = useCallback((task: BoardTask) => {
+    if (finishedPastRetention(task, modelNow * 1000)) {
+      nav.closeSheet();
+      openOlder(task);
+      return;
+    }
+    const title = task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+    showReceipt(t("kanban.shownReceipt", { title }));
+    void controller.edit(tasksById.current.get(task.id) ?? task, { field: "board", value: "shown" }).then((outcome) => {
+      if (outcome.kind === "failed") showReceipt(t("kanban.showFailed", { title, error: outcome.error }), null, { error: true });
+    });
+  }, [controller, modelNow, nav, openOlder, t]);
 
   const [sheetFor, setSheetFor] = useState<string | null>(null);
   const itemsByKey = useMemo(() => {

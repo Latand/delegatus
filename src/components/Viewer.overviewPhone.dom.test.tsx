@@ -488,6 +488,87 @@ test("Close on an older task's failed link notice returns to the Overview and re
   expect(requests).toEqual(["older"]);
 });
 
+/* A task link inside a conversation (an MCP call card, a report, a seat tick)
+   names a task by id. The board summary leaves older finished tasks out, so
+   the link reads the record first and then opens the task as it always did. */
+test("a conversation's link to an older task reads its record and opens the task over the conversation: a refused read offers Retry, ‹ comes back, a gone task says so where the operator stands, and an answer for a replaced reader opens nothing", async () => {
+  const { readBoardAuthority } = await import("@/hooks/useFiles");
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const requests: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  stubFetch(async id => {
+    requests.push(id);
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  });
+  const older = (id: string) => task(id, LEDGER, "done", `Older export ${id}`, null, { doneAt: iso(500_000) });
+  const host = await mountOverview();
+  const link = (id: string) => act(async () => {
+    window.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } }) as unknown as Event);
+  });
+  const stack = () => getMobileNav().getState().stack;
+  const notice = () => host.querySelector("[data-task-link-notice]");
+  try {
+    await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
+    await tap(cardTitled(host, "Sweep the stale mesh caches"));
+    await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+    const reading = [{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }];
+    expect(stack()).toEqual(reading);
+
+    /* The id travels exactly as the link carries it, and the conversation stays while it is read. */
+    await link(" older ");
+    await until(() => requests.length === 1 && !!notice()?.querySelector('[data-task-read="loading"]'));
+    expect(requests).toEqual([" older "]);
+    expect(stack()).toEqual(reading);
+
+    await act(async () => { answers[0]!(new Response(null, { status: 503 })); });
+    await until(() => !!notice()?.querySelector('[data-task-read="failed"] button'));
+    expect(stack()).toEqual(reading);
+    await tap(notice()!.querySelector('[data-task-read="failed"] button'));
+    await until(() => requests.length === 2);
+    await act(async () => { answers[1]!(Response.json({ tasks: [older(" older ")] })); });
+    await until(() => !!host.querySelector('[data-mobile2-screen="task"]'));
+    /* The task's own screen, in its own project, over the conversation. */
+    expect(stack()).toEqual([...reading, { kind: "task", id: " older " }]);
+    expect(host.textContent).toContain("Older export  older");
+    expect(notice()).toBeNull();
+    expect(requests).toEqual([" older ", " older "]);
+    await back(host);
+    await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+    expect(stack()).toEqual(reading);
+
+    /* A task the server no longer answers: the notice says so, and Close leaves the operator in the conversation. */
+    await link("gone");
+    await until(() => requests.length === 3);
+    await act(async () => { answers[2]!(Response.json({ tasks: [] })); });
+    await until(() => !!notice()?.querySelector("[data-phone-task-gone]"));
+    expect(notice()!.querySelectorAll("button")).toHaveLength(1);
+    await tap(notice()!.querySelector("[data-task-link-close]"));
+    await until(() => !notice());
+    expect(stack()).toEqual(reading);
+    expect(conversationScreen(host, MESH_LOOSE)).not.toBeNull();
+
+    /* The reader is replaced while a read is out: its answer opens nothing, and nothing is read again for it. */
+    await link("late");
+    await until(() => requests.length === 4 && !!notice());
+    const reader = readBoardAuthority();
+    await act(async () => {
+      setTeamViewForTests({ mode: "team", me: { id: "member-a", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
+        members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+      setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
+    });
+    expect(readBoardAuthority()).not.toBe(reader);
+    await until(() => !notice());
+    await act(async () => { answers[3]!(Response.json({ tasks: [older("late")] })); await Bun.sleep(60); });
+    expect(stack().some(screen => screen.kind === "task")).toBe(false);
+    expect(host.querySelector('[data-mobile2-screen="task"]')).toBeNull();
+    expect(notice()).toBeNull();
+    expect(requests).toEqual([" older ", " older ", "gone", "late"]);
+  } finally {
+    await act(async () => { setTeamViewForTests(null); setWorkspacesForTests(null); });
+  }
+});
+
 test("a screen the Overview cannot place sends the stack home, and the next card still opens its task", async () => {
   const host = await mountOverview();
   /* A task that is gone, reached again through the history. */

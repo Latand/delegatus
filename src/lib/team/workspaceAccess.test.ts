@@ -1339,7 +1339,7 @@ test("a task's links never name a lane of a project the reader cannot see, keyed
     doneAt: at, createdAt: at, updatedAt: at,
   })));
   savePipelines([lane("alpha", 11, ["bound"]), lane("beta", 22, ["bound", "foreign-only"])]);
-  type Answer = { tasks: Array<{ id: string }>; workLinks?: Record<string, { links: Array<{ number: number }> }> };
+  type Answer = { tasks: Array<{ id: string; pipelineIds: string[] }>; workLinks?: Record<string, { links: Array<{ number: number }> }> };
   for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z"]) {
     const read = async (actor: Member) => {
       const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
@@ -1349,5 +1349,68 @@ test("a task's links never name a lane of a project the reader cannot see, keyed
     expect(await read(member)).toEqual({ bound: [11] });
     expect(await read(manager)).toEqual({ bound: [11] });
     expect(await read(owner)).toEqual({ bound: [11, 22], "foreign-only": [22] });
+  }
+});
+
+test("a task names only the lanes its reader can see: keyed, paged and listed", async () => {
+  /* The lane of the other project still names both tasks after their move. Its
+     id says that such a lane exists and which tasks it worked on. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const lane = (name: string, taskIds: string[]) => buildPipeline({
+    id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds,
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  });
+  saveTasks(["bound", "foreign-only"].map(id => ({
+    id, project: "repo-alpha", text: id, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: at, createdAt: at, updatedAt: at,
+  })));
+  savePipelines([lane("alpha", ["bound"]), lane("beta", ["bound", "foreign-only"])]);
+  type Answer = { tasks: Array<{ id: string; pipelineIds: string[] }> };
+  for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z", "?project=repo-alpha", ""]) {
+    const read = async (actor: Member) => {
+      const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
+      return Object.fromEntries(body.tasks.map(task => [task.id, task.pipelineIds]));
+    };
+    for (const actor of [member, manager]) expect(await read(actor)).toEqual({ bound: ["lane-alpha"], "foreign-only": [] });
+    expect(await read(owner)).toEqual({ bound: ["lane-alpha", "lane-beta"], "foreign-only": ["lane-beta"] });
+  }
+});
+
+test("a link edit answers and reads only the lanes its editor can see", async () => {
+  /* The task moved to this project and the other project's lane still names it:
+     that lane's issue is its project's, whoever edits the task's own links. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const lane = { ...buildPipeline({
+    id: "lane-beta", project: "repo-beta", task: "beta", repoDir: root, taskIds: ["moved"],
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  }), workLinks: [{ repository: "owner/repo", number: 22, kind: "issue" as const, addedAt: at, addedBy: "operator" as const }] };
+  type Answer = { ok?: true; error?: string; code?: string; workLinks?: { links: Array<{ repository: string; number: number }> } };
+  const edit = async (actor: Member, body: Record<string, unknown>) => {
+    const response = await taskPATCH(request("/api/tasks/moved", actor, "PATCH", body), { params: Promise.resolve({ id: "moved" }) });
+    const answer = await response.json() as Answer;
+    return { status: response.status, code: answer.code ?? null, text: JSON.stringify(answer),
+      links: answer.workLinks?.links.map(row => `${row.repository}#${row.number}`).sort() ?? null };
+  };
+  const own = "https://github.com/acme/widgets/issues/33";
+  const foreign = "https://github.com/owner/repo/issues/22";
+  for (const actor of [member, manager, owner]) {
+    saveTasks([{ id: "moved", project: "repo-alpha", text: "moved", status: "inbox", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }]);
+    savePipelines([lane]);
+    const sees = actor === owner ? ["owner/repo#22"] : [];
+    const attached = await edit(actor, { attachLinks: own });
+    expect(attached.status).toBe(200);
+    expect(attached.links).toEqual(["acme/widgets#33", ...sees]);
+    /* Detaching what the other project's lane found: its owner is told why
+       nothing changed, and nobody else learns that the link exists. */
+    const automatic = await edit(actor, { detachLinks: foreign });
+    if (actor === owner) expect(automatic).toMatchObject({ status: 409, code: "WORK_LINK_AUTO" });
+    else {
+      expect(automatic).toMatchObject({ status: 200, links: ["acme/widgets#33"] });
+      expect(automatic.text).not.toContain("owner/repo");
+    }
+    const detached = await edit(actor, { detachLinks: own });
+    expect(detached.status).toBe(200);
+    expect(detached.links).toEqual(sees);
+    expect(loadTasksForList().find(task => task.id === "moved")?.workLinks).toBeUndefined();
   }
 });

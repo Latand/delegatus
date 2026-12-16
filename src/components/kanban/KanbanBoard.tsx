@@ -1,5 +1,6 @@
 "use client";
 import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
+import { finishedPastRetention } from "@/lib/tasks/boardVisibility";
 
 import { History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
@@ -2849,22 +2850,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the handler prop is read when called
   }, [props.onRestoreConversation, show, t]);
 
-  /* ── Show an off-board task again (existing `board` preference) ───────── */
-  /* The card is drawn in its column at once through the task controller; a
-     refusal takes it off again and says why, with Retry. */
-  const showOnBoard = useCallback((task: BoardTask) => {
-    const title = task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
-    const run = () => {
-      const receiptId = show(t("kanban.shownReceipt", { title }));
-      void controller.edit(tasksById.current.get(task.id) ?? task, { field: "board", value: "shown" }).then((outcome) => {
-        if (outcome.kind !== "failed") return;
-        dismiss(receiptId);
-        show(t("kanban.showFailed", { title, error: outcome.error }), { label: t("kanban.retry"), run }, { error: true });
-      });
-    };
-    run();
-  }, [controller, dismiss, show, t]);
-
   /* ── Open an older finished task from the tray ────────────────────────── */
   /* The board summary left the task out, and the stored `board` preference
      cannot bring back a task past its retention. Its full record is read for
@@ -2915,6 +2900,27 @@ export function KanbanBoard(props: KanbanBoardProps) {
       }
     }
   }, [model, cardsById, allTasks, olderTick, revealCard, show, t]);
+
+  /* ── Show an off-board task again (existing `board` preference) ───────── */
+  /* The stored preference draws a task only until its retention ends, so a
+     finished task past it takes the read above whatever section of the tray it
+     stands in: one this document already holds the record of (a `#task` link,
+     a conversation's link) is a row of the tray's own list. Any other card is
+     drawn in its column at once through the task controller; a refusal takes
+     it off again and says why, with Retry. */
+  const showOnBoard = useCallback((task: BoardTask) => {
+    if (finishedPastRetention(task, modelNow * 1000)) { openOlder(task); return; }
+    const title = task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+    const run = () => {
+      const receiptId = show(t("kanban.shownReceipt", { title }));
+      void controller.edit(tasksById.current.get(task.id) ?? task, { field: "board", value: "shown" }).then((outcome) => {
+        if (outcome.kind !== "failed") return;
+        dismiss(receiptId);
+        show(t("kanban.showFailed", { title, error: outcome.error }), { label: t("kanban.retry"), run }, { error: true });
+      });
+    };
+    run();
+  }, [controller, dismiss, modelNow, openOlder, show, t]);
 
   /* The Overview narrows permanently, so its columns read «3 of 41» and an
      empty one says so, exactly as they do under a search. */

@@ -285,6 +285,29 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
+/** `work`, or the abort of `signal` the moment it happens, whatever the
+    transport does with the signal it was given. An answer that arrives after
+    the abort goes to `late`, so nothing it holds stays open. */
+function settledOrAborted<T>(work: Promise<T>, signal: AbortSignal, late?: (value: T) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let aborted = false;
+    const abort = () => {
+      aborted = true;
+      reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    work.then((value) => {
+      signal.removeEventListener("abort", abort);
+      if (aborted) late?.(value);
+      else resolve(value);
+    }, (error) => {
+      signal.removeEventListener("abort", abort);
+      if (!aborted) reject(error);
+    });
+  });
+}
+
 /** A completion retry that reached the network while the tab was hidden. Not
     a server failure, so it never counts against the catalog. */
 class ParkedRetry extends Error {
@@ -457,6 +480,11 @@ export function createFilesClientCache(
      forward. Unknown means nothing to compare against. */
   let shownBuilt: FilesBuilt | undefined;
   let requestQueue: Promise<void> = Promise.resolve();
+  /* The catalog reads on the wire. One runs at a time and every other waits in
+     `requestQueue` behind it, so a read whose reader was replaced is cancelled
+     where the replacement happens: an answer nobody may paint, held in its
+     headers or its body, must not keep the new reader's board empty. */
+  const catalogReads = new Set<AbortController>();
   let authority = hooks.authority?.() ?? null;
   let authorityGeneration = 0;
   let catalogEpoch = 0;
@@ -503,6 +531,7 @@ export function createFilesClientCache(
     const old = authority;
     authority = next;
     authorityGeneration++;
+    for (const controller of catalogReads) controller.abort();
     for (const controller of reservationControllers) controller.abort();
     reserved = 0;
     for (const controller of creationControllers) controller.abort();
@@ -1247,6 +1276,8 @@ export function createFilesClientCache(
     }
   };
 
+  /** One catalog read under its own controller: the caller's signal reaches it,
+      and so does a change of reader (`catalogReads`). */
   const runRevalidate = async (
     pinnedPath?: string | null,
     revision?: number,
@@ -1255,6 +1286,28 @@ export function createFilesClientCache(
     completionRetryAttempt = 0,
     completionRetry?: CompletionRetry,
     externalSignal?: AbortSignal,
+  ): Promise<FilesData> => {
+    const read = new AbortController();
+    const forward = () => read.abort(externalSignal?.reason);
+    if (externalSignal?.aborted) forward();
+    else externalSignal?.addEventListener("abort", forward, { once: true });
+    catalogReads.add(read);
+    try {
+      return await readCatalog(read, pinnedPath, revision, requiredGeneration, logicalGeneration, completionRetryAttempt, completionRetry);
+    } finally {
+      catalogReads.delete(read);
+      externalSignal?.removeEventListener("abort", forward);
+    }
+  };
+
+  const readCatalog = async (
+    read: AbortController,
+    pinnedPath: string | null | undefined,
+    revision: number | undefined,
+    requiredGeneration: number | undefined,
+    logicalGeneration: number | undefined,
+    completionRetryAttempt: number,
+    completionRetry: CompletionRetry | undefined,
   ): Promise<FilesData> => {
     if (disposed) return snapshot;
     const accessGeneration = authorityGeneration;
@@ -1276,18 +1329,29 @@ export function createFilesClientCache(
       [BOARD_PROTOCOL_HEADER]: "2",
       ...(typeof representation?.raw?.boardScope === "string" ? { [BOARD_SCOPE_HEADER]: representation.raw.boardScope } : {}),
     } : {}) };
-    const signal = completionRetry?.controller?.signal ?? externalSignal;
-    const init = { headers: requestHeaders, ...(signal ? { signal } : {}) };
+    /* A retry's own controller (its cancellation) ends this read as well; it
+       lives no longer than the read, so its listener needs no removal. */
+    const retrySignal = completionRetry?.controller?.signal;
+    retrySignal?.addEventListener("abort", () => read.abort(retrySignal.reason), { once: true });
+    const init = { headers: requestHeaders, signal: read.signal };
+    const release = (late: Response) => { void late.body?.cancel().catch(() => {}); };
+    /* A read cancelled because its reader was replaced answers what the cache
+       holds now, as an answer that arrived for the earlier reader does. Any
+       other cancellation is the caller's and reaches it as the abort it is. */
+    const superseded = () => disposed || accessGeneration !== authorityGeneration;
     let response: Response;
     try {
-      response = await fetcher(url, init);
+      response = await settledOrAborted(fetcher(url, init), read.signal, release);
+    } catch (error) {
+      if (superseded()) return snapshot;
+      throw error;
     } finally {
       if (completionRetry) completionRetry.controller = undefined;
     }
-    if (disposed || accessGeneration !== authorityGeneration) {
+    if (superseded()) {
       // Release an unread body when authority changes while headers arrive.
       // Cancellation must not hold the catalog queue if the transport stalls.
-      void response.body?.cancel().catch(() => {});
+      release(response);
       return snapshot;
     }
     if (completionRetry && !ownsCompletionRetry(url, completionRetry)) return snapshot;
@@ -1376,8 +1440,17 @@ export function createFilesClientCache(
     }
     if (!response.ok) throw new Error(`files request failed: ${response.status}`);
     const etag = response.headers.get("ETag");
-    const text = await response.text();
-    if (disposed || accessGeneration !== authorityGeneration) return snapshot;
+    let text: string;
+    try {
+      /* The body phase is cancelled like the headers: the queue moves on at
+         once, and the transport is told to stop sending. */
+      text = await settledOrAborted(response.text(), read.signal);
+    } catch (error) {
+      if (read.signal.aborted) release(response);
+      if (superseded()) return snapshot;
+      throw error;
+    }
+    if (superseded()) return snapshot;
     const deltaBase = response.headers.get(FILES_DELTA_BASE_HEADER);
     let parsed: FilesResponse | FileEntry[];
     if (deltaBase !== null) {
@@ -1971,6 +2044,7 @@ export function createFilesClientCache(
     for (const controller of reservationControllers) controller.abort();
     for (const controller of creationControllers) controller.abort();
     for (const controller of healthControllers) controller.abort();
+    for (const controller of catalogReads) controller.abort();
     for (const requestScope of [...completionRetries.keys()]) cancelCompletionRetry(requestScope);
     listeners.clear();
     watchers.clear();

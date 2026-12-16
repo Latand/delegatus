@@ -32,6 +32,9 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
   nowMs: number;
   onClose: (refocus: boolean) => void;
   onShowGroup: (card: KanbanCardModel) => void;
+  /** Bring an ordinary row back. The owner decides how: a finished task past
+      its retention is read as `onOpenOlder` reads it, every other row has its
+      stored `board` preference written. */
   onShowTask: (task: BoardTask) => void;
   /** Stand an older finished task's card on the board with its full record.
       It is a read: the stored `board` preference cannot bring back a task

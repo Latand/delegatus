@@ -211,6 +211,10 @@ interface Props {
       The Viewer draws it over the place the operator is, with no history
       entry of its own for the project (#2105). */
   onOpenElsewhere?: (screen: MobileScreen, project: string) => void;
+  /** A task link a conversation carries names a task this catalog does not
+      hold: the board summary leaves older finished tasks out. The Viewer reads
+      that record and sends the link again once the catalog has it. */
+  onOpenTaskLink?: (id: string) => void;
 }
 
 /** Manual additions and removals of scheme nodes, persisted per project. */
@@ -378,6 +382,7 @@ function ProjectDashboardView({
   onOpenCatalogFile,
   onCloseFile,
   onOpenElsewhere,
+  onOpenTaskLink,
 }: Props) {
   const { t, locale } = useLocale();
   const isMobile = useIsMobile();
@@ -1272,11 +1277,17 @@ function ProjectDashboardView({
   useEffect(() => {
     const navigate = (rawEvent: Event) => {
       const detail = (rawEvent as CustomEvent<{ kind?: string; id?: string }>).detail;
-      const id = detail?.id?.trim();
+      const named = typeof detail?.id === "string" ? detail.id : "";
+      const id = named.trim();
       if (!id) return;
       if (detail.kind === "task") {
-        const task = tasks.find((candidate) => candidate.id === id);
+        /* The id as the link carries it comes first: the store keeps ids older
+           writers minted, surrounding whitespace included. A task the catalog
+           does not hold is one the board summary left out, or one that is gone:
+           its record is read by that same id, and the link comes back here. */
+        const task = tasks.find((candidate) => candidate.id === named) ?? tasks.find((candidate) => candidate.id === id);
         if (task) openTask(task);
+        else onOpenTaskLink?.(named);
         return;
       }
       if (detail.kind !== "pipeline") return;

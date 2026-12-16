@@ -99,14 +99,16 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
       nextCursor = tasks.length > page.length ? encodeTaskCursor(page.at(-1)!) : null;
       tasks = page;
     }
-    const pipelines = loadPipelinesForList();
+    /* A lane reaches a task by the task's id alone, and that binding outlives
+       the task's move to another project. Only the lanes this caller could
+       read themselves therefore answer here, once for both projections: the
+       lane ids a task names and the links a lane carries to it. */
+    const pipelines = filterWorkspaceRows(scope, loadPipelinesForList());
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines));
     /* A keyed or paged read opens tasks the board summary left out: their
        resolved PR and issue links travel with them, for exactly the tasks this
-       caller's scope let through. A lane's links reach a task by its id alone,
-       and a binding outlives a move to another project, so only lanes the
-       caller could read themselves contribute. */
-    const workLinks = ids.size || paged ? workLinksForBoard(filterWorkspaceRows(scope, pipelines), tasks).tasks : undefined;
+       caller's scope let through. */
+    const workLinks = ids.size || paged ? workLinksForBoard(pipelines, tasks).tasks : undefined;
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
     return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}), ...(workLinks && Object.keys(workLinks).length ? { workLinks } : {}) });

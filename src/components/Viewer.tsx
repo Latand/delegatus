@@ -17,7 +17,7 @@ import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
 import { useEffectiveFlows } from "@/components/flows/flowModel";
 import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
 import { TaskReadNotice } from "./kanban/FullRecordReader";
-import { useFiles, useTaskRecord } from "@/hooks/useFiles";
+import { readBoardAuthority, useFiles, useTaskRecord } from "@/hooks/useFiles";
 import { ServerReachProvider, useDerivedServerReach } from "@/hooks/serverReach";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -270,6 +270,11 @@ function ViewerApp() {
     return initial.filePath || initial.conversationId ? initial : null;
   });
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
+  /* A task link inside a conversation (an MCP call card, a report, a seat
+     tick) whose task the catalog does not hold. It stands for the reader, the
+     project and the phone screen it was tapped under: `authority` is the
+     catalog reader then, `place` the phone's top screen. */
+  const [conversationTaskLink, setConversationTaskLink] = useState<{ id: string; authority: number; project: string; place: string | null } | null>(null);
   const [catalogPin, dispatchCatalogPin] = useReducer(reduceCatalogPin, null);
   /* The link whose target the plain catalog could not resolve, and which
      therefore asks for the exact transcript. Held by identity: a new link is a
@@ -701,6 +706,7 @@ function ViewerApp() {
     setProject(nextProject);
     setLegatusOpen(false);
     setPendingTaskLink(null);
+    setConversationTaskLink(null);
     /* Explicit project navigation replaces the hash without a hashchange
        event, so any unresolved conversation intent is cancelled here — and a
        deliberate navigation retires the durable not-found notice. */
@@ -725,11 +731,38 @@ function ViewerApp() {
      link lands where the full catalog would have put it
      (docs/design/board-cold-load-summary.md). */
   const stackedTask = overviewStackScreens(liftKey).findLast(screen => screen.kind === "task");
-  const linkId = isMobile ? (stackedTask?.kind === "task" && !liftedProject ? stackedTask.id : null) : pendingTaskLink;
+  /* A conversation's task link reads the same way while it is current: the
+     reader, the project and (on the phone) the screen it was tapped on still
+     stand. A reader replaced meanwhile leaves it inert, so an answer that
+     arrives late opens nothing. Only a summary leaves tasks out: against a
+     complete catalog a task it lacks is gone, and the link does nothing. */
+  const conversationLinkId = conversationTaskLink && boardWindow && conversationTaskLink.authority === readBoardAuthority()
+    && conversationTaskLink.project === project && (conversationTaskLink.place === null || conversationTaskLink.place === phoneTopKey)
+    ? conversationTaskLink.id : null;
+  const linkId = conversationLinkId ?? (isMobile ? (stackedTask?.kind === "task" && !liftedProject ? stackedTask.id : null) : pendingTaskLink);
   // An older server may still return the complete catalog. In that case the
   // phone can immediately return home for a deleted task, as for other lost screens.
   const linkMissing = Boolean(linkId && loaded && (!isMobile || boardWindow) && !tasks.some(row => row.id === linkId));
   const linkedTask = useTaskRecord(linkId, linkMissing);
+  const linkTasks = useRef(tasks);
+  useEffect(() => { linkTasks.current = tasks; }, [tasks]);
+  const openConversationTaskLink = useCallback((id: string) => {
+    /* Asked only about a task the catalog lacks, so the link that comes back
+       below can never ask again. */
+    if (linkTasks.current.some(row => row.id === id)) return;
+    setConversationTaskLink({ id, authority: readBoardAuthority(), project: phoneRef.current.project,
+      place: isMobile ? screenKey(topScreen(mobileNav.getState())) : null });
+  }, [isMobile, mobileNav]);
+  /* The record is here: the link goes to the board again, which opens the task
+     as it opens one the catalog always carried, in its own project. */
+  useEffect(() => {
+    if (!conversationTaskLink) return;
+    const landed = conversationLinkId !== null && tasks.some(row => row.id === conversationLinkId);
+    if (conversationLinkId !== null && !landed) return;
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the link is done: its task is here, or its reader, project or screen is gone */
+    setConversationTaskLink(null);
+    if (landed) window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id: conversationLinkId } }));
+  }, [conversationTaskLink, conversationLinkId, tasks]);
 
   const openLegatus = useCallback(() => {
     applyProject(OVERVIEW);
@@ -1784,7 +1817,9 @@ function ViewerApp() {
             data-task-link-close=""
             className="shrink-0 rounded-[8px] border border-border bg-card px-3 py-1.5 font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
             onClick={() => {
-              if (isMobile) mobileNav.home();
+              /* A conversation's link is dismissed where the operator stands. */
+              if (conversationLinkId !== null) setConversationTaskLink(null);
+              else if (isMobile) mobileNav.home();
               else setPendingTaskLink(null);
             }}
           >{t("common.close")}</button>
@@ -1970,6 +2005,7 @@ function ViewerApp() {
             onOpenCatalogFile={openCatalogFile}
             onCloseFile={releaseCatalogFile}
             onOpenElsewhere={isMobile ? openPhoneScreenElsewhere : undefined}
+            onOpenTaskLink={openConversationTaskLink}
           />
         )}
         </BarIslandProvider>

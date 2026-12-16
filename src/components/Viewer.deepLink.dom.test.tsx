@@ -89,7 +89,7 @@ mock.module("@/hooks/runtimeBus", () => ({
 }));
 
 const { Viewer } = await import("./Viewer");
-const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+const { readFilesBoardWindow, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
 
 const CONVERSATION_ID = "conversation_deeplink-target";
 const TARGET_PATH = "/sessions/deep-link-target.jsonl";
@@ -292,6 +292,61 @@ test("a pasted task link opens the card on the desktop board of its owning proje
   expect(dom.localStorage.getItem("llvProject")).toBe(TARGET_PROJECT);
   expect(dom.location.hash).toBe(`#task=${task.id}`);
   expect(dom.sessionStorage.getItem("llvTaskFocus")).toBeNull();
+});
+
+/* A task link inside a conversation names a task by id. The board summary
+   leaves older finished tasks out, so the link reads the record under the
+   shell's notice and then opens the task as it opens a carried one. */
+test("a conversation's link to an older task reads its record under the notice and opens it in its owning project; a refused read offers Retry and a gone task is dismissed in place", async () => {
+  /* The address names another project and no task: the link under test is the conversation's. */
+  dom.location.hash = "p=other-project";
+  dom.localStorage.setItem("llvProject", "other-project");
+  stubFetch(() => [otherRow, targetRow]);
+  const catalog = globalThis.fetch;
+  const requests: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/tasks?")) {
+      requests.push(new URL(url, "http://localhost").searchParams.get("id") ?? "");
+      return new Promise<Response>(resolve => { answers.push(resolve); });
+    }
+    const response = await catalog(input, init);
+    if (!url.startsWith("/api/files") || !response.ok) return response;
+    return Response.json({ ...(await response.json() as object), readProjection: "board-summary",
+      boardWindow: { retainedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(), textClip: 600, omitted: { [TARGET_PROJECT]: { tasks: 2 } } } });
+  }) as unknown as typeof fetch;
+  const older = { id: "older-task", project: TARGET_PROJECT, status: "done", placement: "unplaced", text: "Close the June ledger", assignments: [],
+    revision: "task-v1:older", createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(), doneAt: new Date(0).toISOString() } as unknown as BoardTask;
+  const host = await mountViewer();
+  const link = (id: string) => act(async () => { window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); });
+  const notice = () => host.querySelector("[data-task-link-notice]");
+  const hiddenCount = () => document.querySelector('[data-bar="project"]')?.getAttribute("data-hidden-count");
+  /* The link reads a record only under a catalog that says it left tasks out. */
+  expect(await waitFor(() => readFilesBoardWindow() !== undefined && host.querySelector("[data-kanban-board]") !== null && hiddenCount() === "0")).toBe(true);
+
+  await link(older.id);
+  expect(await waitFor(() => requests.length === 1 && notice()?.querySelector('[data-task-read="loading"]') != null)).toBe(true);
+  await act(async () => { answers[0]!(new Response(null, { status: 503 })); });
+  expect(await waitFor(() => notice()?.querySelector('[data-task-read="failed"] button') != null)).toBe(true);
+  expect(dom.location.hash).not.toBe(`#p=${TARGET_PROJECT}`);
+  await act(async () => { (notice()!.querySelector('[data-task-read="failed"] button') as HTMLElement).click(); });
+  expect(await waitFor(() => requests.length === 2)).toBe(true);
+  await act(async () => { answers[1]!(Response.json({ tasks: [older] })); });
+  /* The record is here: the board of the task's project takes the link. Its
+     tray counts the two finished tasks its catalog left out, the linked one among them. */
+  expect(await waitFor(() => dom.location.hash === `#p=${TARGET_PROJECT}` && notice() === null && hiddenCount() === "2")).toBe(true);
+  expect(await waitFor(() => dom.sessionStorage.getItem("llvTaskFocus") === null)).toBe(true);
+  expect(requests).toEqual([older.id, older.id]);
+
+  await link("gone-task");
+  expect(await waitFor(() => requests.length === 3)).toBe(true);
+  await act(async () => { answers[2]!(Response.json({ tasks: [] })); });
+  expect(await waitFor(() => notice()?.querySelector("[data-phone-task-gone]") != null)).toBe(true);
+  await act(async () => { (notice()!.querySelector("[data-task-link-close]") as HTMLElement).click(); });
+  expect(await waitFor(() => notice() === null)).toBe(true);
+  expect(dom.location.hash).toBe(`#p=${TARGET_PROJECT}`);
+  expect(requests).toEqual([older.id, older.id, "gone-task"]);
 });
 
 async function mountViewer(): Promise<HTMLElement> {
