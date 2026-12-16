@@ -205,11 +205,17 @@ sets it for every isolated check. Decisions are logged to
 `~/.cache/delegatus-gate/runner-decisions.log` under the passwd home.
 
 With a `"dgRun": {"project": "<prefix>"}` key in that file, the publication
-hook's `types` step runs on the test machine through `dg-run`
-(`scripts/dg-run-step.ts`, §8.15) and never falls back here. Without a remote
-verdict it ends with `gate-runner: no verdict: remote-runner-unavailable:
-<cause>` and exit 75. Lint, touched tests and privacy stay here for the
-reasons `STEP_PLACES` in `scripts/local-gate.ts` gives.
+hook's `types`, `eslint` and `touched tests` steps run on the test machine
+through `dg-run` (`scripts/dg-run-step.ts`, §8.15) and never fall back here.
+The privacy scan of the SSH client runs on the capture first, and its refusal
+sends nothing. Each launch passes dg-run an explicit `--queue-timeout` and
+`--timeout` taken from the publication deadline, so queue wait plus execution
+ends before it. Without a remote verdict a step ends with `gate-runner: no
+verdict: <kind>: <cause>` and exit 75, the kind being
+`remote-runner-queue-timeout`, `remote-runner-deadline` or
+`remote-runner-unavailable`. Privacy, whitespace
+and install steps stay here for the reasons `STEP_PLACES` in
+`scripts/local-gate.ts` gives.
 
 # Two ways to do real damage here (both happened, 2026-07-24)
 
