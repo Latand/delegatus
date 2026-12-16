@@ -1429,6 +1429,8 @@ export type Pipeline = {
   /** Accepted stage completion calls, oldest first, at most
       MAX_PIPELINE_STAGE_REPORTS (graph slice 2). */
   stageReports?: PipelineStageReportEntry[];
+  /** Read-only board projection. Never used to authorize a merge. */
+  integrationHint?: { number: number; reason: "merged" | "off" | "earlier" | "unavailable" | "publishing" | "review" | "closed" | "admission" };
   /** The merge runner's record (#2187 §4.4), present once a completed lane
       was queued to merge under its project's "merge when the review passes"
       setting, or once its PR was seen merged by anyone. */
@@ -1499,6 +1501,8 @@ export type PipelineMerge = {
   /** A proactive write began without a terminal forge receipt. Only receipt
       reconciliation, never a repeated write, may advance it automatically. */
   effectUncertain?: boolean;
+  /** A definitive author refusal leaves one retry without the override. */
+  authorRetry?: { repository: string; prNumber: number; head: string; attempt: number };
   /** Enrolled when this release automatically lands the PR. */
   postMergeWatch?: boolean;
   /** Required main checks passed on this exact merge commit. */
@@ -1513,6 +1517,13 @@ export type PipelineMerge = {
       A missing PR stays null while blocked or retrying its resolution. */
   repository: string;
   prNumber: number | null;
+  /** Forge head identity captured at direct merge admission. Legacy records
+      fall back to the delivery target or the lane branch. */
+  landingRepository?: string;
+  landingBranch?: string;
+  /** Forge refused this exact head. A stale read may not re-admit it. */
+  rejectedLandingHead?: string;
+  restoreDraft?: { node: string; epoch: number | null };
   /** The setting's `changedAt` the lane was queued under. */
   policyChangedAt: string;
   /** The head the lane finished on (its `lastPassedCommit`). */

@@ -1,6 +1,6 @@
 import type { TFunction } from "@/lib/i18n";
 import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
-import { LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, type MergeReasonKey } from "@/lib/forge/mergeReasons";
+import { draftDetail, LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, pendingCheckNames, timedOutChecks, type MergeReasonKey } from "@/lib/forge/mergeReasons";
 import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/types";
 
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
@@ -394,9 +394,11 @@ export function pipelineReason(t: TFunction, pipeline: Pipeline, nameOf: (stage:
     has no merge to speak of (none taken, or cancelled by the setting). */
 export type LaneMergeWord = "waiting" | "updating" | "merging" | "stopped" | "merged";
 
-export function laneMergeWord(pipeline: Pick<Pipeline, "state" | "merge">): LaneMergeWord | null {
+export function laneMergeWord(pipeline: Pick<Pipeline, "state" | "merge" | "integrationHint">): LaneMergeWord | null {
   const merge = pipeline.merge;
-  if (pipeline.state !== "completed" || !merge) return null;
+  if (pipeline.state !== "completed") return null;
+  if (pipeline.integrationHint) return pipeline.integrationHint.reason === "merged" ? "merged" : "waiting";
+  if (!merge) return null;
   switch (merge.state) {
     case "queued":
     case "checking":
@@ -437,10 +439,24 @@ export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | 
   return word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
 }
 
+export { pendingCheckNames } from "@/lib/forge/mergeReasons";
+
 /** A stopped merge's reason in the operator's words: each sentence the runner
     writes has its key, and GitHub's own words travel as they are. */
 export function mergeReasonText(t: TFunction, reason: string | null): string {
   if (!reason) return "";
+  const timedOut = timedOutChecks(reason);
+  if (timedOut) return `${t("pipelineBlock.mergeReason.checksTimeout")} · ${timedOut}`;
+  const detail = draftDetail(reason);
+  if (detail) {
+    const names = /^waiting for (.+)$/.exec(detail)?.[1];
+    const why = names ? t("pipelineBlock.mergeReason.pending", { names }) : mergeReasonDetail(t, detail);
+    return `${t("pipelineBlock.mergeReason.draft")} · ${why}`;
+  }
+  return mergeReasonDetail(t, reason);
+}
+
+function mergeReasonDetail(t: TFunction, reason: string): string {
   const key = (Object.keys(MERGE_REASONS) as MergeReasonKey[]).find((candidate) =>
     MERGE_REASONS[candidate] === reason
       || LEGACY_MERGE_REASONS[candidate]?.includes(reason));
@@ -455,4 +471,64 @@ export function mergeReasonText(t: TFunction, reason: string | null): string {
   const update = MERGE_REASON_PATTERNS.refusedUpdate.exec(reason);
   if (update) return t("pipelineBlock.mergeReason.refusedUpdate", { message: update[1]! });
   return reason;
+}
+
+/** One vocabulary for the board and the lane. The raw forge diagnostic never
+ * becomes display text. A named check must also appear in this head's rollup. */
+export function integrationPresentation(t: TFunction, lane: Pipeline) {
+  const word = laneMergeWord(lane);
+  if (!word) return null;
+  const merge = lane.merge;
+  const hint = lane.integrationHint?.reason;
+  const draft = draftDetail(merge?.reason ?? null);
+  const reason = draft ?? merge?.reason ?? "";
+  const timedOut = timedOutChecks(reason);
+  const pending = pendingCheckNames(merge) ?? (draft && /^waiting for (.+)$/.exec(draft)?.[1]);
+  const checkNames = (timedOut ?? pending ?? "").split(", ").slice(0, 3);
+  const check = MERGE_REASON_PATTERNS.check.exec(reason)?.[1];
+  const identifiers = [
+    lane.integrationHint?.number ?? merge?.prNumber,
+    lane.id,
+    merge?.mergedHead ?? merge?.head ?? lane.publishedCommit ?? lane.lastPassedCommit,
+  ] as const;
+  const [number, id, revision] = identifiers;
+  const details = [
+    number && Number.isSafeInteger(number) ? "PR #" + number : "",
+    /^[\w.-]{1,64}$/.test(id) ? id : "",
+    /^[0-9a-f]{40}$/i.test(revision ?? "") ? revision!.slice(0, 8) : "",
+    ...(merge?.optionalFailedChecks ?? []).slice(0, 3).filter(name => /^[\w .()/+-]{1,80}$/.test(name)),
+    ...checkNames.filter(name => /^[\w .()/+-]{1,80}$/.test(name) && merge?.seenChecks?.includes(name)),
+    check && /^[\w .()/+-]{1,80}$/.test(check) && merge?.seenChecks?.includes(check) ? check : "",
+  ].filter(Boolean).join(" · ");
+  const status = hint === "off" || hint === "earlier" ? "paused"
+    : hint === "review" || hint === "unavailable" || hint === "closed" ? "stopped"
+    : merge?.effectUncertain ? "merging"
+    : word === "stopped" && !mergeNeedsYou(lane) ? "leftOpen"
+    : merge?.state === "refreshing" ? "resolving"
+    : merge?.state === "waiting-checks" ? "checks" : word;
+  const key = (Object.keys(MERGE_REASONS) as MergeReasonKey[]).find(k =>
+    reason === MERGE_REASONS[k] || LEGACY_MERGE_REASONS[k]?.includes(reason));
+  const cause = () => {
+    if (status === "merged") return "";
+    if (hint) return t(`integration.${hint}`);
+    if (status === "merging") return t("integration.confirm");
+    if (status === "resolving") return t("integration.merger");
+    if (status === "updating") return t("integration.base");
+    if (check) return t("integration.failed");
+    if (timedOut) return t("pipelineBlock.mergeReason.checksTimeout");
+    if (pending) return t("integration.running");
+    if (key) return t(`pipelineBlock.mergeReason.${key}`);
+    if (reason.startsWith("Waiting for delivery lane ")) return t("integration.writer");
+    if (reason.startsWith("GitHub read") || reason.includes("could not be verified")) return t("integration.unavailable");
+    if (reason.startsWith("GitHub refused")) return t("integration.refused");
+    if (reason.startsWith("Delegatus could not start the refresh")) return t("integration.refresh");
+    if (reason.startsWith("PR head moved")) return t("pipelineBlock.mergeReason.headChanged");
+    if (reason.includes("review")) return t("integration.review");
+    if (reason.includes("capacity")) return t("integration.capacity");
+    if (reason.includes("policy")) return t("pipelineBlock.mergeReason.requiredUnknown");
+    if (status === "checks") return t("integration.running");
+    if (status === "waiting") return t(merge?.state === "checking" ? "integration.setup" : "integration.order");
+    return t("integration.unknown");
+  };
+  return { status: t(`integration.${status}`), reason: cause(), details, owner: t("integration.queue") };
 }

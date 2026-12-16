@@ -46,7 +46,7 @@ import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText
 import { CardDrafts } from "./KanbanDrafts";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
-import { cardAnswers, cardState, laneState, type CardState } from "./cardState";
+import { cardAnswers, cardState, laneState, secondaryMergeStop, type CardState } from "./cardState";
 import { laneAnswerItems, stopLinkAnswers, type LaneAnswerItem } from "./laneAnswerMenu";
 import { CardStateLine, PriorityMark } from "./CardStateLine";
 import { TaskSpendMarks } from "./TaskSpend";
@@ -489,6 +489,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const dismissable = card.reasons.length > 0 || (!card.needsYou && card.cleared.length > 0);
   /* Who has the card now (§5): the state line, the dot and «Answer» read it. */
   const state = cardState(card, nowMs / 1000);
+  const leadLane = state?.subject.kind === "lane" ? state.subject.lane.pipeline.id : null;
+  const blocked = collapsed ? secondaryMergeStop(state) : null;
   const answers = collapsed && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
   /* What is happening now, never a status, at the foot of the open card: who
      is working, and how many conversations it holds or that nothing is on it.
@@ -539,6 +541,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       key={summary.pipeline.id}
       summary={summary}
       density="task"
+      integrationOnFace={leadLane === summary.pipeline.id}
       nowMs={nowMs}
       taskTitle={card.titlePending ? null : card.title}
       taskId={card.task?.id ?? null}
@@ -744,6 +747,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
           </button>
         </div>
       ) : null}
+      {blocked && <CardStateLine state={blocked} nowMs={nowMs} title={title} motion={null} />}
       {/* The task's summary, under its state: what a returning person reads first. */}
       {!collapsed && card.task?.summary ? <TaskSummaryPanel summary={card.task.summary} pipelines={card.pipelines.map((summary) => summary.pipeline)} nowMs={nowMs} /> : null}
       {card.creations?.map(creation => <PipelineCreationBlock key={creation.id} creation={creation} />)}
@@ -751,6 +755,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
         <div className="card-chain" data-card-chain={topLane.pipeline.id}>
           <PipelineBlock
             summary={topLane}
+            integrationOnFace={leadLane === topLane.pipeline.id || blocked?.subject.lane.pipeline.id === topLane.pipeline.id}
             density="card"
             nowMs={nowMs}
             taskTitle={card.titlePending ? null : card.title}

@@ -51,6 +51,7 @@ function lane(id: string, extra: { closedAt?: number; reviews?: Attempt[]; build
   return {
     id,
     project: "repo-fixture",
+    baseBranch: "main",
     task: `lane ${id}`,
     taskIds: [],
     state: "completed",
@@ -113,6 +114,16 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
 
   const run = async (args: string[]): Promise<string> => {
     calls.push(args);
+    if (args[1] === "graphql") {
+      const number = Number(args.find(arg => arg.startsWith("number="))?.slice(7));
+      const pr = JSON.parse(await run(["pr", "view", String(number)]));
+      const nodes = pr.statusCheckRollup;
+      return JSON.stringify({ data: { repository: { pullRequest: { ...pr, id: "fixture-pr", baseRef: { target: { oid: baseTip } },
+        commits: { nodes: [{ commit: { oid: pr.headRefOid, statusCheckRollup: { contexts: {
+          totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes,
+        } } } }] },
+      } } } });
+    }
     if (args[0] === "pr" && args[1] === "view") {
       const pr = prs.get(Number(args[2]))!;
       return JSON.stringify({
@@ -140,7 +151,11 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return "";
     if (args[0] === "api" && /\/pulls\/\d+\/reviews/.test(args[1] ?? "")) return "";
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/rules/branches/`)) return "[]";
-    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/compare/`)) return mergeBase ?? baseTip;
+    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/compare/`)) {
+      const head = args[1].split("...").at(-1);
+      const update = [...pipelines.values()].flatMap(lane => lane.merge?.updates ?? []).find(row => row.commit === head);
+      return update?.base ?? mergeBase ?? baseTip;
+    }
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`)) {
       return args.at(-1) === ".commit.sha" ? baseTip : JSON.stringify((options.required ?? ["ci"]).map(context => ({ context, app_id: null })));
     }
@@ -285,14 +300,14 @@ const conflicting = () => openPr(11, { mergeStateStatus: "DIRTY", mergeable: "CO
 beforeEach(() => resetAutoMergeForTests());
 
 test("optional failures neither refresh nor block a reviewed PR", async () => {
-  const h = harness({ required: ["ci"], mergeBase: MAIN_1, lanes: [finished()],
+  const h = harness({ required: ["ci"], mergeBase: MAIN_2, lanes: [finished()],
     prs: [openPr(11, { checks: [green("ci"), red("optional-audit")], mergeStateStatus: "UNSTABLE" })] });
   h.setBase(MAIN_2);
   await h.run(5 * MERGE_POLL_MS);
   expect(h.merge("finished")).toMatchObject({ state: "merged", optionalFailedChecks: ["optional-audit"] });
   expect(h.creates).toEqual([]);
   expect(h.merges()).toHaveLength(1);
-  expect(h.calls.some(args => args[1]?.includes("/compare/"))).toBe(false);
+  expect(h.calls.some(args => args[1]?.includes("/compare/"))).toBe(true);
 });
 
 test("a red check on a head containing current main keeps its failure reason", async () => {
@@ -333,14 +348,14 @@ test("a second evaluation of the same red head and main reuses the persisted ref
   expect(exit, `${stdout}\n${stderr}`).toBe(0);
 });
 
-test("a green PR behind main merges under soft protection without refreshing", async () => {
+test("a green PR behind main refreshes even under soft protection", async () => {
   const h = harness({ required: ["ci"], mergeBase: MAIN_1, lanes: [finished()], prs: [openPr(11)] });
   h.setBase(MAIN_2);
   await h.run(5 * MERGE_POLL_MS);
-  expect(h.merge("finished")).toMatchObject({ state: "merged", by: "auto-merge" });
-  expect(h.creates).toEqual([]);
-  expect(h.merges()).toHaveLength(1);
-  expect(h.calls.some(args => args[1]?.includes("/compare/"))).toBe(false);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing" });
+  expect(h.creates).toHaveLength(1);
+  expect(h.merges()).toHaveLength(0);
+  expect(h.calls.some(args => args[1]?.includes("/compare/"))).toBe(true);
 });
 
 test.each(["retry", "archive"] as const)("the durable refresh bound survives %s and a process restart", async mode => {
@@ -364,7 +379,7 @@ test.each(["retry", "archive"] as const)("the durable refresh bound survives %s 
     const source = finished();
     const value = store.buildPipeline({ id, task: "Refresh bound", project: source.project, repoDir: source.repoDir,
       stages: source.stages, srcPath: null, srcConversationId: null, now: iso(T0), state: "draft" });
-    Object.assign(value, { state: "completed", cursor: null, closedAt: iso(T0), lastPassedCommit: HEAD_A,
+    Object.assign(value, { state: "completed", cursor: null, closedAt: iso(T0), baseBranch: "main", lastPassedCommit: HEAD_A,
       delivery: { ...structuredClone(optionsLaneDelivery), ownerId: id } });
     for (const run of value.runs) run.attempts = [{
       n: 1, state: "passed", effectiveRole: run.stageId === "review" ? REVIEWER : BUILDER,
@@ -456,13 +471,16 @@ test("completed lanes on one PR share the refresh bound across a process restart
   second.delivery!.ownerId = second.id;
   const pr = conflicting();
   pr.checks = [red("ci")];
-  const h = harness({ mergeBase: MAIN_1, lanes: [finished(), second], prs: [pr, pr] });
+  const h = harness({ mergeBase: MAIN_1, lanes: [finished()], prs: [pr] });
   h.setBase(MAIN_2);
   await h.sweep();
   expect(h.creates).toHaveLength(1);
   expect(h.merge("finished")!.refresh).toMatchObject({ base: MAIN_2, head: HEAD_A });
   h.pipeline("refresh-1").state = "completed";
   h.pipeline("refresh-1").delivery!.active = false;
+  // A later owner inherits the tuple bound even after the first refresh.
+  second.delivery!.epoch = 2;
+  h.add(second);
   Object.assign(pr, { mergeStateStatus: "CLEAN", mergeable: "MERGEABLE" });
 
   const fixture = path.join(sandbox, "shared-refresh-restart.json");
@@ -597,7 +615,8 @@ test.each(["base read", "comparison", "reservation"])("a red-check refresh reche
     return mutate(id, change);
   };
   await h.sweep();
-  expect(h.merge("finished")).toMatchObject({ state: "blocked", reason: 'check "ci" failed' });
+  expect(h.merge("finished")).toMatchObject({ state: "blocked", reason: seam === "reservation"
+    ? "lane has not met the review merge bar" : checkFailedReason("ci") });
   expect(h.creates).toEqual([]);
   expect(h.writes).toEqual([]);
 });
@@ -748,7 +767,7 @@ test.each(["target", "pr"])("an open lane joined by %s prevents a refresh", asyn
   expect(h.merge("finished")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.conflict });
 });
 
-test.each(["comparison", "multiple PRs"] as const)("a linked %s lane on another branch prevents refresh", async (association) => {
+test.each(["comparison", "multiple PRs"] as const)("refresh admission distinguishes a linked %s lane on another branch", async (association) => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   const open = lane("linked-work");
   open.state = "running";
@@ -763,8 +782,9 @@ test.each(["comparison", "multiple PRs"] as const)("a linked %s lane on another 
   }));
   h.add(open);
   await h.sweep();
-  expect(h.creates).toHaveLength(0);
-  expect(h.merge("finished")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.conflict });
+  expect(h.creates).toHaveLength(association === "comparison" ? 1 : 0);
+  if (association === "comparison") expect(h.merge("finished")?.state).toBe("refreshing");
+  else expect(h.merge("finished")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.conflict });
 });
 
 test.each(["throw", "lost"] as const)("restart after %s replays one reserved refresh", async (mode) => {
@@ -773,6 +793,7 @@ test.each(["throw", "lost"] as const)("restart after %s replays one reserved ref
   await h.sweep();
   const reserved = structuredClone(h.merge("finished")!.refresh!);
   expect(reserved.pipelineId).toBeNull();
+  if (mode === "lost") h.pipeline("refresh-1").delivery!.epoch++;
   resetAutoMergeForTests();
   h.setCreateMode("ok");
   await h.sweep();
@@ -964,7 +985,7 @@ test("a completed refresh advances its parent's check state before merging", asy
 
 test.each(["main", "release/stable"])("a PR successor names the forge base and its tip as the source, and the delivery branch only as the target", async base => {
   const value = finished();
-  value.baseBranch = "topic";
+  value.baseBranch = base;
   const h = harness({ lanes: [value], prs: [{ ...conflicting(), base }] });
   await h.sweep();
   const request = h.creates[0]!.request as CreatePipelineRequest;
@@ -976,7 +997,7 @@ test.each(["main", "release/stable"])("a PR successor names the forge base and i
 
 test("a reserved refresh replays the same source and target after branch metadata changes", async () => {
   const value = finished();
-  value.baseBranch = "topic";
+  value.baseBranch = "release/stable";
   const h = harness({ lanes: [value], prs: [{ ...conflicting(), base: "release/stable" }] });
   h.setCreateMode("throw");
   await h.sweep();
@@ -996,7 +1017,7 @@ test("a reserved refresh replays the same source and target after branch metadat
 
 test("a legacy reservation replays with the forge base after a failed creation", async () => {
   const value = finished();
-  value.baseBranch = "topic";
+  value.baseBranch = "release/stable";
   const h = harness({ lanes: [value], prs: [{ ...conflicting(), base: "release/stable" }] });
   h.setCreateMode("throw");
   await h.sweep();
@@ -1008,13 +1029,14 @@ test("a legacy reservation replays with the forge base after a failed creation",
 });
 
 
-test("a missing forge base uses the repository default branch", async () => {
+test("a missing forge base cannot authorize an automatic refresh", async () => {
   const value = finished(); value.baseBranch = "topic";
   const h = harness({ lanes: [value], prs: [{ ...conflicting(), base: "" }] });
   const run = h.ports.run;
   h.ports.run = async args => args[0] === "repo" && args.includes("defaultBranchRef") ? "trunk" : run(args);
   await h.sweep();
-  expect((h.creates[0]!.request as CreatePipelineRequest).baseBranch).toBe("trunk");
+  expect(h.creates).toHaveLength(0);
+  expect(h.merge("finished")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.targetChanged });
 });
 
 test("an inconsistent forge base equal to the delivery branch starts no self-merge", async () => {
@@ -1111,8 +1133,12 @@ test.each(["missing delivery", "active owner", "disabled", "changed during base 
   await h.sweep();
   expect(h.creates).toHaveLength(0);
   expect(h.writes).toHaveLength(0);
-  expect(h.merge("finished")?.state).toBe("blocked");
-  expect(h.merge("finished")?.reason).toContain("Delegatus could not start the refresh");
+  if (mode === "changed during reservation") {
+    expect(h.merge("finished")).toMatchObject({ state: "cancelled", reason: "Delivery changed before merge admission" });
+  } else {
+    expect(h.merge("finished")?.state).toBe("blocked");
+    expect(h.merge("finished")?.reason).toContain("Delegatus could not start the refresh");
+  }
 });
 
 function queuedRefreshes(required?: string[], count = 12) {
@@ -1163,7 +1189,7 @@ test("a formerly behind head gets a full checks deadline and still blocks when i
   expect(h.merge("queued-1")?.state).toBe("waiting-checks");
   h.advance(1);
   await h.sweep();
-  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.writes).toEqual([]);
 });
 
@@ -1178,7 +1204,7 @@ test("refresh waiting and the published head deadline survive a process restart"
       expect(h.merge("refresh-1")?.state).toBe("waiting-checks");
       h.advance(1);
       await h.sweep();
-      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
       expect(h.writes).toEqual([]);
       return;
     }
@@ -1532,7 +1558,7 @@ test("unknown queue: unfinished required checks keep their own timeout", async (
   await h.sweep();
   h.advance(MERGE_WAIT_LIMIT_MS);
   await h.sweep();
-  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.merges()).toEqual([]);
 });
 
@@ -1613,18 +1639,12 @@ test.each(["conflict", "red", "requested change", "moved head"])("unknown queue:
   }
 });
 
-// Required failures and BEHIND still need an update; optional red alone does not.
+// An outdated branch needs its base even when only optional checks failed.
 for (const status of ["BEHIND", "UNSTABLE"]) for (const check of ["ci", "optional-audit"]) {
   test(`outdated red probe: ${status} with ${check} respects required checks and base status`, async () => {
     const { h, git, plans, pushes } = behindQueue(1, { mergeBase: "0".repeat(40),
       pr: { mergeStateStatus: status, checks: check === "ci" ? [red(check)] : [green("ci"), red(check)] } });
     git.landed = pr => { pr.checks = []; };
-    if (status === "UNSTABLE" && check === "optional-audit") {
-      await h.run(5 * MERGE_POLL_MS);
-      expect(h.merge("queued-0")).toMatchObject({ state: "merged", optionalFailedChecks: [check] });
-      expect([plans.length, pushes.length, h.creates.length, h.merges().length]).toEqual([0, 0, 0, 1]);
-      return;
-    }
     await h.sweep();
     const counts = { plans: plans.length, pushes: pushes.length, refreshes: h.creates.length, merges: h.merges().length };
     console.log("outdated-red-probe", status, check, JSON.stringify(counts));
@@ -2818,7 +2838,7 @@ test.each(["closed", "needs_decision"] as const)("a %s head refresh retains its 
 });
 
 for (const refusal of ["hidden", "setting moved"] as const) for (const refreshConcurrency of [1, 2]) {
-  test(`a completed refresh refused admission by ${refusal} releases the next PR at concurrency ${refreshConcurrency}`, async () => {
+  test(`a completed refresh refused admission by ${refusal} rechecks queue eligibility at concurrency ${refreshConcurrency}`, async () => {
     const h = queuedRefreshes();
     Object.assign(h.ports, { refreshConcurrency });
     await h.sweep();
@@ -2833,8 +2853,15 @@ for (const refusal of ["hidden", "setting moved"] as const) for (const refreshCo
     const stoppedAt = h.merge("queued-0")!.updatedAt;
     await h.run(5 * MERGE_POLL_MS);
     expect(h.merge("refresh-1")).toBeUndefined();
+    if (refusal === "setting moved") {
+      expect(h.merge("queued-0")).toMatchObject({ state: "cancelled", reason: MERGE_REASONS.settingOff });
+      expect(h.merge(`queued-${refreshConcurrency}`)?.state).toBe("cancelled");
+      expect(h.creates).toHaveLength(refreshConcurrency);
+      expect(h.writes).toEqual([]);
+      return;
+    }
     expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reviewedHead: HEAD_A,
-      reason: `Refresh was not admitted: ${refusal === "hidden" ? "lane is hidden" : "lane did not complete after the merge setting was enabled"}` });
+      reason: "Refresh was not admitted: lane is hidden" });
     expect(h.creates).toHaveLength(refreshConcurrency + 1);
     expect((h.creates[refreshConcurrency]!.request as CreatePipelineRequest).delivery?.pr).toBe(11 + refreshConcurrency);
     expect(h.merge(`queued-${refreshConcurrency}`)?.state).toBe("refreshing");

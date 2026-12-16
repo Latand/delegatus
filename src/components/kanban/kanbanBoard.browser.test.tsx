@@ -19955,8 +19955,8 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
   /*
    * docs/design/merge-policy-and-task-finishing.md §4.6, §6: a completed lane
    * in each merge state (`?scenario=merge-states`) on the desktop board at
-   * 1440, en and uk: the word after "done" in its ink, the line under the
-   * chain, and a stopped merge's reason with "Leave the PR open" and "Try the
+   * 1440 and 1024, en and uk: status, reason, queue owner and tooltip, with
+   * a stopped merge's actions "Leave the PR open" and "Try the
    * merge again". No label is cut, no text meets another text or a control,
    * and nothing paints outside its card. The board's ⋯ carries the "Merge
    * when the review passes" row, drawn on and then off by its own switch. The
@@ -19986,10 +19986,10 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
     const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
     const cardElement = document.querySelector(`[data-kanban-board] .card[data-id="task:${task}"]`);
-    const block = cardElement?.querySelector(".pblock");
+    const block = cardElement?.querySelector(".card-state [data-integration]") ?? cardElement?.querySelector(".pblock");
     const out: MergeReading = { task, word: null, wordText: null, wordColor: null, note: null, noteText: null, reason: null, answers: [], clipped: [], overlaps: [], escapes: [] };
     if (!cardElement || !block) return out;
-    const word = block.querySelector(".pb-merge");
+    const word = block.querySelector("[data-merge-state]");
     out.word = word?.getAttribute("data-merge-state") ?? null;
     out.wordText = word?.textContent?.trim() ?? null;
     out.wordColor = word ? getComputedStyle(word).color : null;
@@ -20010,7 +20010,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
       const rects = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map((r) => ({ top: r.top, left: r.left, right: r.right, bottom: r.bottom }));
       if (!rects.length) continue;
       let rect = rects.reduce(union);
-      const own = Boolean(node.parentElement.closest(".pb-merge, [data-merge-note], .pb-answer"));
+      const own = Boolean(node.parentElement.closest("[data-merge-state], [data-merge-stop], [data-merge-note], .pb-answer"));
       /* Ink is what shows: a text its overflow box clips (the lane title's
          ellipsis) is measured inside that box. The merge's own words may not
          be clipped at all. */
@@ -20047,13 +20047,31 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     try {
       for (const width of [1440]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
         const label = `${width}-${lang}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&optional=1`, { width, height: 900 }, scheme, lang);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&optional=1&pending=1`, { width, height: 900 }, scheme, lang);
         try {
-          const lane = page.locator('[data-pipeline="p-merge-done"]');
+          for (const [key, detail] of [
+            ["wait", "integration.running"], ["pending", "integration.running"], ["failed", "integration.failed"],
+            ["unknown", "pipelineBlock.mergeReason.requiredUnknown"], ["unconfigured", "pipelineBlock.mergeReason.requiredEmpty"],
+          ] as const) {
+            const block = page.locator(card(`t-merge-${key}`));
+            await block.scrollIntoViewIfNeeded();
+            await block.screenshot({ path: path.join(OUT, `draft-${key}-${label}.png`) });
+            const line = block.locator("[data-card-state-text]").first();
+            expect(await line.innerText()).toContain(translate(lang, detail));
+            expect(await block.innerText()).not.toContain("runtime-gate");
+            if (key !== "wait") expect(await block.locator('[data-chronology-kind="merge-stopped"]').count()).toBe(1);
+            expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+            if (key === "wait" || key === "pending" || key === "failed") {
+              await block.locator("[data-card-state-dot]").first().focus();
+              expect(await page.locator("[data-card-state-pop]").first().innerText()).toContain("runtime-gate");
+              await page.keyboard.press("Escape");
+            }
+          }
+          const lane = page.locator(card("t-merge-done"));
           const note = lane.locator('[data-merge-note="optional-failures"]');
           await note.waitFor({ state: "visible", timeout: 30_000 });
           await note.scrollIntoViewIfNeeded();
-          const expected = translate(lang, "pipelineBlock.merge.optionalFailures", { names: "Minimum macOS SQLite, Windows (native), build" });
+          const expected = translate(lang, "integration.optional");
           expect(await note.textContent()).toBe(expected);
           expect(await lane.locator('[data-merge-state]').getAttribute('data-merge-state')).toBe("merged");
           const geometry = await note.evaluate(element => {
@@ -20074,7 +20092,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     fs.writeFileSync(path.join(EVIDENCE, "optional-failures.json"), `${JSON.stringify({ readings }, null, 2)}\n`);
   }, 600_000);
 
-  browserTest("each merge state says its words at 1440, en and uk, and the ⋯ carries the setting row on and off", async () => {
+  browserTest("each merge state says its words at 1440 and 1024, en and uk, and the ⋯ carries the setting row on and off", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(path.resolve(".artifacts/merge-states-bundle"));
@@ -20083,9 +20101,9 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     const failures: string[] = [];
     try {
       for (const lang of ["en", "uk"] as const) {
-        for (const scheme of ["light", "dark"] as const) {
-          const label = `1440-${lang}-${scheme}`;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states`, { width: 1440, height: 900 }, scheme, lang);
+        for (const scheme of ["light", "dark"] as const) for (const width of [1440, 1024]) {
+          const label = `${width}-${lang}-${scheme}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states`, { width, height: 900 }, scheme, lang);
           try {
             await page.waitForSelector(`${card("t-merge-stop")} [data-merge-stop]`, { timeout: 30_000 });
             await page.waitForTimeout(800);
@@ -20094,23 +20112,44 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
               const element = page.locator(card(lane.task));
               await element.scrollIntoViewIfNeeded();
               await element.screenshot({ path: path.join(OUT, `card-${lane.word}-${label}.png`) });
+              expect(await element.innerText()).not.toMatch(/#2240|privacy-publication|p-merge-|7c1e4b2a/);
             }
             await page.screenshot({ path: path.join(OUT, `board-${label}.png`) });
+            const earlier = page.locator(card("t-merge-earlier"));
+            // Offscreen columns use content-visibility: auto.
+            await earlier.scrollIntoViewIfNeeded();
+            await earlier.screenshot({ path: path.join(OUT, "earlier-" + label + ".png") });
+            const explanation = await earlier.locator("[data-card-state-text]").innerText();
+            if (!explanation.startsWith(t("integration.paused")) || !explanation.includes(t("integration.earlier"))
+              || explanation.includes("#31")) failures.push(label + " earlier completion " + JSON.stringify(explanation));
             const reading = await page.evaluate(READ, LANES.map((lane) => lane.task)) as MergeReading[];
             for (const lane of LANES) {
               const got = reading.find((entry) => entry.task === lane.task)!;
               const fail = (text: string) => failures.push(`${label} ${lane.word}: ${text}`);
               if (got.word !== lane.word) fail(`merge word drawn as ${got.word}`);
-              if (lane.word === "waiting") {
-                const [head] = t("pipelineBlock.merge.waiting", { age: "\u0000" }).split("\u0000");
-                if (!got.wordText?.startsWith(head!) || got.wordText === head) fail(`word ${JSON.stringify(got.wordText)}`);
-              } else if (got.wordText !== t(`pipelineBlock.merge.${lane.word}`)) fail(`word ${JSON.stringify(got.wordText)}`);
+              const status = t("integration." + (lane.word === "waiting" ? "checks" : lane.word));
+              if (got.wordText !== status) fail(`word ${JSON.stringify(got.wordText)}`);
               if (got.note !== lane.note) fail(`note ${got.note}`);
-              if (lane.note === "waiting" && got.noteText !== t("pipelineBlock.merge.waitingHint")) fail(`note ${JSON.stringify(got.noteText)}`);
-              if (lane.note === "merged" && got.noteText !== t("pipelineBlock.merge.byDelegatus")) fail(`note ${JSON.stringify(got.noteText)}`);
+              if (lane.note === "waiting" && got.noteText !== t(lane.word === "waiting" ? "integration.running" : "integration.base")) fail(`note ${got.noteText}`);
+              if (lane.note === "merged" && !got.noteText?.startsWith(t("integration.queue"))) fail(`note ${got.noteText}`);
               if (lane.word === "stopped") {
-                const want = t("pipelineBlock.merge.reason", { reason: t("pipelineBlock.mergeReason.check", { name: "privacy-publication" }) });
-                if (got.reason !== want) fail(`reason ${JSON.stringify(got.reason)}, expected ${JSON.stringify(want)}`);
+                if (got.reason !== t("integration.failed")) fail(`reason ${got.reason}`);
+                const block = page.locator(card(lane.task));
+                const face = block.locator("[data-card-state-text]").first();
+                await face.scrollIntoViewIfNeeded();
+                const words = await face.innerText();
+                if (!words.startsWith(status) || !words.includes(t("integration.failed")) || /2240|privacy-publication/.test(words)) fail(words);
+                const dot = block.locator("[data-card-state-dot]").first();
+                await dot.scrollIntoViewIfNeeded();
+                await dot.focus();
+                const tip = page.locator("[data-card-state-pop]").first();
+                await tip.waitFor({ timeout: 5000 });
+                const details = await tip.innerText();
+                if (!details.includes("privacy-publication") || !details.includes("#2240")) fail(details);
+                const bounds = await tip.boundingBox();
+                if (!bounds || bounds.x < 0 || bounds.x + bounds.width > width || bounds.y < 0 || bounds.y + bounds.height > 900) fail("tooltip clipped");
+                await page.screenshot({ path: path.join(OUT, `tooltip-${label}.png`) });
+                await page.keyboard.press("Escape");
                 /* The answers are the card's ⋯ (docs/design/calm-task-cards-build.md §4). */
                 await page.locator(`[data-menu="task:${lane.task}"]`).click();
                 await page.locator('.menu [data-cm-section^="lane:"]').click();
@@ -43387,7 +43426,7 @@ describe("automatic conflict refresh", () => {
           const parent = await openTask("t-merge-wait");
           await parent.scrollIntoViewIfNeeded();
           await parent.locator('[data-merge-state="updating"]').waitFor();
-          expect(await parent.locator('[data-merge-state="updating"]').textContent()).toBe(translate(lang, "pipelineBlock.merge.updating"));
+          expect(await parent.locator('[data-merge-state="updating"]').textContent()).toBe(translate(lang, "integration.resolving"));
           expect(await parent.locator('[data-answer-action="retry-merge"]').count()).toBe(0);
           expect(await parent.textContent()).toContain(lang === "en" ? "Refresh the delivery branch" : "Оновити гілку PR");
           await parent.screenshot({ path: path.join(out, `refresh-${width}-${lang}.png`) });
@@ -43399,13 +43438,13 @@ describe("automatic conflict refresh", () => {
             await target.scrollIntoViewIfNeeded();
             const line = target.locator("[data-merge-stop]");
             await line.waitFor();
-            expect(await line.innerText()).toContain(translate(lang, `pipelineBlock.mergeReason.${key}`, message ? { message } : undefined));
+            expect(await line.innerText()).toContain(translate(lang, message ? "integration.refresh" : `pipelineBlock.mergeReason.${key}`));
             const geometry = await line.evaluate((element) => {
               const frame = element.closest('[data-phone-task-body], .card')!.getBoundingClientRect();
               const range = document.createRange();
               range.selectNodeContents(element);
               const ink = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
-              const controls = [...element.closest(".pblock")!.querySelectorAll("button")].map(button => button.getBoundingClientRect());
+              const controls = [...element.closest(".pblock, .card-state")!.querySelectorAll("button")].filter(button => !button.contains(element)).map(button => button.getBoundingClientRect());
               return {
                 escapes: ink.filter(rect => rect.left < frame.left - 1 || rect.right > frame.right + 1).length,
                 overlaps: ink.filter(rect => controls.some(control => Math.min(rect.right, control.right) - Math.max(rect.left, control.left) > 1 && Math.min(rect.bottom, control.bottom) - Math.max(rect.top, control.top) > 1)).length,

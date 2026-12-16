@@ -54,7 +54,7 @@ export function workLinkDescription(t: TFunction, link: WorkLink, nowMs = Date.n
   return parts.join(" · ");
 }
 
-export function WorkLinkChip({ link }: { link: WorkLink }) {
+export function WorkLinkChip({ link, integrationPr }: { link: WorkLink; integrationPr?: number | null }) {
   const { t } = useLocale();
   const tone = toneOf(link);
   const description = workLinkDescription(t, link);
@@ -74,7 +74,7 @@ export function WorkLinkChip({ link }: { link: WorkLink }) {
       onClick={(event) => event.stopPropagation()}
     >
       <Glyph tone={tone} />
-      <span className="wl-num">#{link.number}</span>
+      <span className="wl-num">{link.kind === "pr" && integrationPr === link.number ? "PR" : `#${link.number}`}</span>
     </a>
   );
 }
@@ -116,8 +116,10 @@ export function workLinkClause(t: TFunction, resolved: ResolvedWorkLinks | null)
  * "no PR" for a lane whose branches have none. Nothing at all when there is
  * nothing to say.
  */
-export function WorkLinkRow({ resolved, showNoPr, onMore, className, testId }: {
+export function WorkLinkRow({ resolved, showNoPr, onMore, className, testId, integrationPr }: {
   resolved: ResolvedWorkLinks | null;
+  /** Its number is in the integration tooltip. Keep the link actionable. */
+  integrationPr?: number | null;
   showNoPr: boolean;
   /** Opens the whole list; absent, every chip is drawn. */
   onMore?: (anchor: HTMLElement) => void;
@@ -131,7 +133,7 @@ export function WorkLinkRow({ resolved, showNoPr, onMore, className, testId }: {
   const rest = links.length - shown.length;
   return (
     <div className={`wl-row${className ? ` ${className}` : ""}`} data-work-links={testId} role="list" aria-label={t("workLinks.listTitle")}>
-      {shown.map((link) => <span key={link.key} role="listitem" className="wl-item"><WorkLinkChip link={link} /></span>)}
+      {shown.map((link) => <span key={link.key} role="listitem" className="wl-item"><WorkLinkChip link={link} integrationPr={integrationPr} /></span>)}
       {rest > 0 && onMore ? (
         <button
           type="button"

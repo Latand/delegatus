@@ -4,7 +4,6 @@ import { useRef, useState, type ReactNode } from "react";
 
 import { browserZone, clockText, dateTimeText } from "@/components/activity/format";
 import { clearedByText } from "@/components/attention/decision";
-import { mergeReasonText } from "@/components/pipelines/pipelineBlockModel";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 
@@ -39,8 +38,6 @@ function stageLabel(t: TFunction, entry: ChronologyEntry, pipeline: Pipeline | u
   const name = (entry.stageId && pipeline ? stageNames(t, pipeline).get(entry.stageId) : null) ?? entry.stageId ?? "";
   return entry.past ? pastAttemptLabel(t, entry.past, name) : name;
 }
-
-const prText = (pr: number | null | undefined): string => (pr ? `PR #${pr}` : "PR");
 
 /** A stage writes its result as a sentence; joined to a reason by «: », a
     Ukrainian sentence goes on in lowercase, unless the result opens with a
@@ -88,14 +85,16 @@ export function chronologyEntryText(t: TFunction, entry: ChronologyEntry, pipeli
     case "lane-cleared":
     case "need-cleared":
       return t("chronology.cleared", { who });
+    // The state line explains the stop and its tooltip identifies the PR.
+    // Keep the dated events free of identifiers and raw forge diagnostics.
     case "merge-queued":
-      return t("chronology.mergeQueued", { pr: prText(entry.prNumber) });
+      return t("chronology.mergeQueued");
     case "merge-updated":
-      return t("chronology.mergeUpdated", { pr: prText(entry.prNumber) });
+      return t("chronology.mergeUpdated");
     case "merge-stopped":
-      return t("chronology.mergeStopped", { reason: mergeReasonText(t, entry.mergeReason ?? null) });
+      return t("chronology.mergeStopped");
     case "merge-merged":
-      return t("chronology.mergeMerged", { pr: prText(entry.prNumber), by: t(entry.mergedBy === "outside" ? "chronology.mergedOutside" : "chronology.mergedByDelegatus") });
+      return t("chronology.mergeMerged", { by: t(entry.mergedBy === "outside" ? "chronology.mergedOutside" : "chronology.mergedByDelegatus") });
     case "lane-closed":
       return t("chronology.laneClosed");
   }

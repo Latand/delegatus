@@ -45,6 +45,8 @@ import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { isCanonicalProjectId, isRepositoryProjectId, projectIdentityFromRepositoryRoot, UNRESOLVED_PROJECT, UNRESOLVED_PROJECT_NAME } from "@/lib/projects/identity";
 import { projectRestoredFlows } from "@/lib/reviewHistory/visibility";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { projectIntegration } from "@/lib/forge/integrationProjection";
+import { forgeCacheView } from "@/lib/forge/cache";
 import { workLinksForBoard } from "@/lib/forge/resolve";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { projectSupersededTaskHandoffs } from "@/lib/tasks/supersedence";
@@ -1048,7 +1050,9 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   const crownedProjects = [...new Set(
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),
   )];
-  const publicPipelines = pipelines.map(publicProvisioningPipeline);
+  const cache = forgeCacheView();
+  const workLinks = workLinksForBoard(pipelines, boardTasks, cache);
+  const publicPipelines = projectIntegration(pipelines.map(publicProvisioningPipeline), workLinks, cache);
   const summary = new URL(request.url).searchParams.get("view") === "summary"
     ? filesReadSummary(projected.flows, publicPipelines) : null;
   const agentRead = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
@@ -1075,7 +1079,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     ...(dependencies.secretRequestNotices?.length ? { secretRequestNotices: dependencies.secretRequestNotices } : {}),
     /* #2059: map lookups against the forge cache only; the sweep, not this
        request, talks to GitHub. */
-    workLinks: workLinksForBoard(pipelines, boardTasks),
+    workLinks,
     systemHealth: {
       registry: registryHealth,
       storage: { incidents: storageIncidents, writes: stateWriteHealth(stateDir()) },

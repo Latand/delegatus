@@ -80,6 +80,10 @@ export function mergeWithdrawalReason(lane: Pipeline, owners: MergeSuccessorInde
   if (delivery?.disposition === "comparison") return "comparison lane does not own publication";
   if (delivery && delivery.ownerId !== lane.id) return "Lane no longer owns delivery";
   const successor = deliverySuccessor(lane, owners);
+  const reservation = lane.merge?.refresh;
+  if (reservation && successor?.refreshOf?.pipelineId === lane.id && successor.refreshOf.base === reservation.base
+    && (reservation.pipelineId === successor.id || (!reservation.pipelineId
+      && successor.creationRequest?.key === reservation.key && successor.creationRequest.digest === reservation.digest))) return null;
   return successor ? `Merge superseded by delivery owner ${successor.id}` : null;
 }
 

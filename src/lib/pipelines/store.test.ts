@@ -8,7 +8,8 @@ import path from "node:path";
 
 import { isEffectiveRole, archiveSettledPipelines, buildPipeline, checkpointPipelineRollbackMirrorsForDemotion, findPipelineRecord, loadPipelinesForStartup, loadPipelinesForRetirement, pipelineGraphError, loadArchivedPipelines, loadArchivedPipelinesForOwnership, archivedPipelinesRevision, loadPipelines, PIPELINES_SCHEMA_VERSION, savePipelines, withPipelineMutation, withPipelineStartupAdmission, pipelineTaskBindingSource } from "./store";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
-import { createPipelineWithDelivery, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, withDeliveryMutation } from "./store";
+import { createPipelineWithDelivery, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, releaseBatchLanding, reserveBatchLanding, withDeliveryMutation } from "./store";
+import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { stageVerdictFrom } from "./verdict";
 
 const ARCHIVE_CHILD = path.join(import.meta.dir, "archive.sqliteChild.ts");
@@ -360,6 +361,49 @@ test("takeover after restart keeps an unrecorded App refusal's original expiry",
   expect(taken.pipeline.publicationRecovery[sha]).toMatchObject({ app403Since: "2026-10-27T08:00:00.000Z",
     history: [{ cause: "app-git-403", retryAt: null }] });
   expect(findPipelineRecord(owner.id)!.publicationRecovery).toEqual(taken.pipeline.publicationRecovery);
+}));
+
+test("durable batch reservations hold only matching admissions and survive a separate writer", async () => isolatedDelivery(async root => {
+  const repository = "acme/widgets";
+  const target = { ...deliveryTarget, remote: "https://github.com/ACME/Widgets.git" };
+  const id = "landing-batch";
+  const identity = { prNumber: 637, prRepository: repository, headRepository: repository, branch: target.branch };
+  expect(await reserveBatchLanding(id, repository, [identity])).toBeNull();
+
+  const child = Bun.spawn([process.execPath, "-e", `
+    const {buildPipeline, createPipelineWithDelivery} = await import("./src/lib/pipelines/store.ts");
+    const target = JSON.parse(process.env.FIXTURE_DELIVERY);
+    const lane = id => buildPipeline({ id, task: id, project: "fixture", repoDir: "/repo", stages: [],
+      srcPath: null, srcConversationId: null, now: "2026-07-01T00:00:00.000Z", state: "draft" });
+    try { await createPipelineWithDelivery(lane("held"), {...target, pr: undefined}); process.exit(2); }
+    catch (error) { if (!error.message.includes("merge is in flight")) throw error; }
+    await createPipelineWithDelivery(lane("independent"), {...target, pr: 638, branch: "refs/heads/unrelated"});
+  `], { env: { ...process.env, LLV_STATE_DIR: root, FIXTURE_DELIVERY: JSON.stringify(target), LLV_PIPELINE_LOCK_WAIT_MS: "100" },
+    stdout: "pipe", stderr: "pipe" });
+  const [exit, errors] = await Promise.all([child.exited, new Response(child.stderr).text(), new Response(child.stdout).text()]);
+  expect(exit, errors).toBe(0);
+  expect(findPipelineRecord("independent")?.delivery?.disposition).toBe("owner");
+  expect(findPipelineRecord("held")).toBeNull();
+  expect(await reserveBatchLanding("competing-batch", repository, [identity])).toContain("overlaps");
+  await releaseBatchLanding(id, repository);
+  expect((await createPipelineWithDelivery(deliveryFixture("after-landing"), target)).delivery?.disposition).toBe("owner");
+}));
+
+test("a queued delivery outlasts a landing reservation while its peer is admitted", async () => isolatedDelivery(async () => {
+  const repository = "acme/widgets";
+  const target = { ...deliveryTarget, remote: "https://github.com/acme/widgets.git" };
+  const id = "queued-delivery-batch";
+  const older = deliveryFixture("queued-reserved"), peer = deliveryFixture("queued-peer");
+  queuePipelineCreation(older, target, false, "fixture contention", "2026-07-01T00:00:00.000Z");
+  queuePipelineCreation(peer, { ...target, pr: 638, branch: "refs/heads/peer" }, false, "fixture contention", "2026-07-01T00:00:01.000Z");
+  expect(await reserveBatchLanding(id, repository, [{ headRepository: repository, branch: target.branch }])).toBeNull();
+  try {
+    expect((await admitQueuedPipelineCreations()).map(lane => lane.id)).toEqual([peer.id]);
+    expect(findPipelineRecord(older.id)).toBeNull();
+  } finally {
+    await releaseBatchLanding(id, repository);
+  }
+  expect((await admitQueuedPipelineCreations()).map(lane => lane.id)).toEqual([older.id]);
 }));
 
 test("terminal release retains receipts through archive and takeover fences epochs and in-flight writes", async () => isolatedDelivery(async () => {

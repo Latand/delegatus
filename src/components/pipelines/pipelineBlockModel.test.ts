@@ -8,7 +8,7 @@ import type { KanbanStageChip } from "@/components/kanban/kanbanModel";
 import { STAGE_TONE } from "@/components/kanban/pipelineGraph";
 
 import {
-  answerLabel, cardChain, screenCurrentStageId, blockAgeSeconds, cardChainLevels, chainSteps, currentChipIndex, laneMergeWord, mergeNeedsYou, mergeReasonText, pipelineAnswers, pipelineReason, reviewStop, reviewStopFindings, sameTitle, STAGE_MARK, type ChainItem,
+  answerLabel, cardChain, screenCurrentStageId, blockAgeSeconds, cardChainLevels, chainSteps, currentChipIndex, integrationPresentation, laneMergeWord, mergeNeedsYou, mergeReasonText, pipelineAnswers, pipelineReason, reviewStop, reviewStopFindings, sameTitle, STAGE_MARK, type ChainItem,
 } from "./pipelineBlockModel";
 import type { StageChipState } from "./pipelineModel";
 
@@ -268,4 +268,24 @@ test("a waiting fix branch stays visible and current beside its failed reviewer"
   expect(cardChain(summary).map(entry => entry.stage.id)).toEqual(["review", "fix"]);
   expect(screenCurrentStageId(summary)).toBe("fix");
   expect(cardChainLevels(cardChain(summary), "fix").at(-1)!.map(item => item.kind === "stage" ? item.chip.stage.id : item.kind)).toEqual(["fix"]);
+});
+
+test("integration words separate the cause and safe identifiers from the next action", () => {
+  const lane = { id: "lane", state: "completed", merge: { state: "blocked", blockedAt: "2026-09-25T10:00:00Z",
+    prNumber: 14, head: "a".repeat(40), seenChecks: ["build"], reason: 'check "build" failed' } } as Pipeline;
+  expect(integrationPresentation(t, lane)).toEqual({ status: "Merge blocked", reason: "A required check failed",
+    owner: "Merge queue", details: "PR #14 · lane · aaaaaaaa · build" });
+  expect(integrationPresentation(t, { ...lane, dismissedAt: "2026-09-25T11:00:00Z" })?.status).toBe("Left open");
+  lane.merge!.reason = 'check "untrusted diagnostic" failed';
+  expect(JSON.stringify(integrationPresentation(t, lane))).not.toContain("untrusted");
+  lane.merge!.reason = "untrusted diagnostic";
+  expect(integrationPresentation(t, lane)?.reason).toBe("The queue needs attention");
+  lane.merge!.state = "queued";
+  lane.merge!.reason = "Waiting for delivery lane writer to finish";
+  expect(integrationPresentation(t, lane)?.reason).toBe("Another lane is updating this branch");
+  delete lane.merge;
+  lane.integrationHint = { number: 14, reason: "earlier" };
+  expect(integrationPresentation(t, lane)).toMatchObject({ status: "Merge paused", reason: "Lane finished before automatic merging was enabled" });
+  lane.integrationHint.reason = "merged";
+  expect(integrationPresentation(t, lane)).toMatchObject({ status: "Merged", reason: "" });
 });

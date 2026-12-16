@@ -2,7 +2,7 @@ import { attentionReason } from "@/components/attention";
 import { roleNameById } from "@/components/builderCopy";
 import { clearedByText, laneStageLabel, needLabel } from "@/components/attention/decision";
 import { laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
-import { laneMergeWord, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
+import { integrationPresentation, laneMergeWord, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
 import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeTypes";
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
@@ -112,6 +112,16 @@ export interface CardState {
 
 type CardInput = Pick<KanbanCard, "needsYou" | "reasons" | "pipelines" | "members" | "task" | "motion">;
 
+/** A question keeps its answer target. A separate blocked PR still needs
+ * a visible cause when the collapsed card shows only the question's lane. */
+export function secondaryMergeStop(state: CardState | null) {
+  if (!state || state.owner !== "you") return null;
+  const lane = state.lanes.find(candidate => candidate.pipeline.merge?.state === "blocked"
+    && candidate.pipeline.state === "completed" && !candidate.cleared
+    && (state.subject.kind !== "lane" || state.subject.lane !== candidate));
+  return lane ? { owner: lane.owner, sinceMs: lane.sinceMs, lanes: state.lanes, subject: { kind: "lane" as const, lane } } : null;
+}
+
 /**
  * The card's one owner (§5.1): the operator when they owe an answer, else the
  * most urgent lane, a seat-routed member, else the card's motion. A card that
@@ -146,6 +156,9 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
     const reason = attentionReason(seatMember.file, nowSeconds);
     return { owner: "seat", subject: { kind: "seat-conversation", file: seatMember.file }, lanes, sinceMs: reason ? reason.since * 1000 : null };
   }
+  const integration = lanes.find(lane => lane.pipeline.merge?.state === "blocked" && !lane.cleared)
+    ?? lanes.find(lane => lane.owner === "working" && laneMergeWord(lane.pipeline));
+  if (integration) return { owner: integration.owner, subject: { kind: "lane", lane: integration }, lanes, sinceMs: integration.sinceMs };
   if (card.motion.key === "working" || lead?.owner === "working") {
     return { owner: "working", subject: lead?.owner === "working" && card.motion.key !== "working" ? { kind: "lane", lane: lead } : { kind: "motion" }, lanes, sinceMs: motionSince ?? lead?.sinceMs ?? null };
   }
@@ -184,9 +197,8 @@ function stageName(t: TFunction, pipeline: Pipeline, stageId: string | null): st
     chronology entry that already names it. */
 export function laneStopWhy(t: TFunction, pipeline: Pipeline, stop: LaneStop, short = false, nameOf?: (stageId: string) => string | null): string {
   if (stop.kind === "merge") {
-    const pr = pipeline.merge?.prNumber;
-    const reason = mergeReasonText(t, pipeline.merge?.reason ?? null);
-    return pr ? t("cardState.why.merge", { pr, reason }) : t("cardState.why.mergeNoPr", { reason });
+    const info = integrationPresentation(t, pipeline);
+    return info ? [info.status, info.reason].filter(Boolean).join(" · ") : t("integration.stopped");
   }
   if (short) return t(`cardState.whyShort.${stop.kind}`);
   /* A window that shows the stage under its own name (the Stages window) says that name, whole; the card's label is a shorthand with the attempt. */
@@ -225,24 +237,21 @@ export function cardStateText(t: TFunction, state: CardState, clock: (ms: number
   }
   if (subject.kind === "motion") return null;
   const lane = subject.lane;
+  const info = integrationPresentation(t, lane.pipeline);
+  if (info) return [info.status, info.reason, info.owner].filter(Boolean).join("\n");
   if (state.owner === "you") return lane.stop ? t("cardState.you.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.you.plain");
   if (state.owner === "seat") return lane.stop ? t("cardState.seat.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.seat.plain");
   if (state.owner === "waiting" && lane.retryAtMs !== null) return t("cardState.waiting.retry", { time: clock(lane.retryAtMs) });
   if (state.owner === "waiting" && lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
   if (state.owner === "waiting" && lane.stop) return t("cardState.waiting.stop", { why: laneStopWhy(t, lane.pipeline, lane.stop) });
-  const pr = lane.pipeline.merge?.prNumber ?? null;
-  if (state.owner === "waiting" && laneMergeWord(lane.pipeline) === "waiting") return pr ? t("cardState.waiting.checks", { pr }) : t("cardState.waiting.checksNoPr");
-  if (state.owner === "working" && (laneMergeWord(lane.pipeline) === "updating" || laneMergeWord(lane.pipeline) === "merging")) return t(`pipelineBlock.merge.${laneMergeWord(lane.pipeline) as "updating" | "merging"}`);
-  if (state.owner === "done") {
-    const word = laneMergeWord(lane.pipeline);
-    if (word !== "merged") return t("cardState.done.plain");
-    return pr ? t("cardState.done.merged", { pr }) : t("cardState.done.mergedNoPr");
-  }
+  if (state.owner === "done") return t("cardState.done.plain");
   return null;
 }
 
 /** The dot's popover: the owner and how long. */
 export function cardStatePopover(t: TFunction, state: CardState, age: string): string {
+  const info = state.subject.kind === "lane" && integrationPresentation(t, state.subject.lane.pipeline);
+  if (info) return [info.status, info.reason, info.owner, info.details].filter(Boolean).join("\n");
   return t(`cardState.popover.${state.owner}`, { age });
 }
 

@@ -8,7 +8,7 @@ import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { reserveProactiveLane, recordProactiveScopeReview, proactiveScopeReviewEvidence } from "@/lib/tasks/proactiveLane";
 import { proactiveCandidateDecision } from "@/lib/tasks/proactive";
-import { isPipelineConversationSource } from "./store";
+import { DeliveryLandingReserved, deliveryLandingRefusal, isPipelineConversationSource } from "./store";
 import { beginSpawnAdmission, chargeSpawnWait, finishSpawnAdmission, recordSpawnFailure, remainingSpawnAdmission, spawnAdmissionFailure, switchSpawnAdmissionPhase } from "./spawnAdmissionBudget";
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { hostExitText, hostExitWriterPending, readHostExit } from "@/lib/runtime/hostExit";
@@ -208,11 +208,11 @@ import { findControllerPipeline, controllerAttemptWindow, controllerOtherTermina
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
-import { mergeOnReviewEnabled } from "@/lib/projects/settings";
+import { mergeOnReviewSetting } from "@/lib/projects/settings";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
-import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
+import { lanePullRequest, mergeAdmission, mergeEligible, mergePolicyCurrent, nudgeAutoMerge } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
 import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
@@ -14295,6 +14295,7 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
     }
     if (current && !current.delivery && current.repoDir === pipeline.repoDir && current.branch === pipeline.branch
       && current.state !== "closed" && current.state !== "completed") {
+      if (deliveryLandingRefusal(target, tx)) return current;
       assignPipelineDelivery(current, target, false, tx.pipelineLookup);
       if (admission) {
         const result = queuePipelinePublication(current, ports.exec, { acceptedSha: admission.sha });
@@ -14630,7 +14631,10 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
             || current.delivery.pendingFirstPullRequest?.epoch !== firstPr.epoch
             || current.delivery.pendingFirstPullRequest.sha !== firstPr.sha) return;
           if (result.ok) {
-            if (candidate.delivery!.target.pr !== undefined) current.delivery!.target.pr = candidate.delivery!.target.pr;
+            if (candidate.delivery!.target.pr !== undefined) {
+              if (deliveryLandingRefusal(candidate.delivery!.target)) return;
+              current.delivery!.target.pr = candidate.delivery!.target.pr;
+            }
             if (candidate.delivery!.pendingFirstPullRequest) current.delivery!.pendingFirstPullRequest = structuredClone(candidate.delivery!.pendingFirstPullRequest);
             else delete current.delivery!.pendingFirstPullRequest;
           }
@@ -16887,7 +16891,7 @@ async function admitPipelineFromRequest(
         admit: options.admitConversationCreate, admitReplay: options.admitConversationReplay, onReplay: () => { replayed = true; },
       });
     } catch (error) {
-      if (options.refreshOf && error instanceof Error && error.message.startsWith("target already owned")) return { error: error.message, status: 409 };
+      if (error instanceof DeliveryLandingReserved || (options.refreshOf && error instanceof Error && error.message.startsWith("target already owned"))) return { error: error.message, status: 409 };
       if (!options.queueWhenBusy || !(error instanceof StoreBusyBeforeAdmissionError)) throw error;
       const entry = queuePipelineCreation(pipeline, target, targetInput?.comparison === true, error.message);
       if (pipeline.state === "provisioning") reportProvisioningPhase(pipeline.id, { phase: "accepted", admission: "queued" }, entry.queuedAt);
@@ -16920,6 +16924,8 @@ async function admitPipelineFromRequest(
     if (taskLinkError) return { error: taskLinkError, status: 400 };
     const elsewhere = pipelineTasksRunElsewhere(taskIds, tasks);
     if (elsewhere) return elsewhere;
+    const landing = targetInput?.comparison ? null : deliveryLandingRefusal(target);
+    if (landing) return { error: landing.message, status: 409 };
     assignPipelineDelivery(pipeline, target, targetInput?.comparison);
     pipelines.push(pipeline);
     await persist();
@@ -18225,6 +18231,8 @@ async function applyPipelinePatch(
       const attempt = current.cursor ? currentAttempt(current, current.cursor.stageId) : null;
       if (currentStage(current)?.kind === "review-loop" && attempt?.flowId) return { error: "finish or retry the review stage first", status: 409 };
       const target = { ...delivery.target, remote: resolved.remote, repository: resolved.repository };
+      const landing = deliveryLandingRefusal(target, tx);
+      if (landing) return { error: landing.message, status: 409 };
       const owner = tx.pipelineLookup({ ...target, active: true });
       if (owner && owner.id !== id) return { error: `delivery target is owned by ${owner.id} at epoch ${owner.delivery?.epoch ?? 0}`, status: 409 };
       const history = tx.pipelineLookup(target);
@@ -20216,7 +20224,11 @@ function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipelin
   const merge = pipeline.merge;
   if (pipeline.state !== "completed") return { error: "only a completed pipeline can retry its merge", status: 409 };
   if (merge.state !== "blocked" && merge.state !== "cancelled" && merge.state !== "refreshing") return { error: `the merge is ${merge.state}; only a stopped merge can be tried again`, status: 409 };
-  if (!mergeOnReviewEnabled(pipeline.project)) return { error: "the project's \"merge when the review passes\" setting is off", status: 409 };
+  const setting = mergeOnReviewSetting(pipeline.project);
+  if (merge.effectUncertain || pipeline.hiddenAt || pipeline.delivery?.operation?.state === "running")
+    return { error: "merge or delivery is still pending or hidden", status: 409 };
+  if (setting.enabled && !mergePolicyCurrent(pipeline, setting)) return { error: "lane predates the current merge setting", status: 409 };
+  if (!setting.enabled) return { error: "the project's \"merge when the review passes\" setting is off", status: 409 };
   if (merge.refresh?.pipelineId) {
     const successor = pipelines.find(lane => lane.id === merge.refresh!.pipelineId);
     if (!successor || successor.refreshOf?.pipelineId !== pipeline.id || successor.refreshOf.base !== merge.refresh.base)

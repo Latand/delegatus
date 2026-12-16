@@ -25,7 +25,7 @@ import { KANBAN_STATUSES, type KanbanCard as KanbanCardModel } from "@/component
 import { subjectOf } from "@/components/kanban/cardDismissal";
 import { SeatActionWires } from "@/components/kanban/SeatActionWires";
 import { TaskMotionLine } from "@/components/kanban/TaskMotionLine";
-import { cardAnswers, cardState, formAnswerTarget, type CardState } from "@/components/kanban/cardState";
+import { cardAnswers, cardState, formAnswerTarget, secondaryMergeStop, type CardState } from "@/components/kanban/cardState";
 import { CardStateLine } from "@/components/kanban/CardStateLine";
 import { progressLine } from "@/components/kanban/TaskProgressBar";
 import { TaskSpendMarks, useTaskSpendLabel } from "@/components/kanban/TaskSpend";
@@ -548,6 +548,7 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   const priority = item.kind === "task" && card.priority !== "normal" ? card.priority : null;
   /* Who has the card (§5), said in one line in place of its motion and the lane's reason. */
   const state = item.kind === "task" ? cardState(card, now) : null;
+  const blocked = secondaryMergeStop(state);
   /* A loose row that shows the agent's activity badge in its head draws no motion line. */
   /* Under a state line the motion line is its sentence, so a lane row never quiets it. */
   const motion = loose && item.firstAgent?.agentActivity ? null : <TaskMotionLine finding={card.task?.finding} motion={card.motion} working={card.working} nowMs={nowMs} plain laneShown={Boolean(!state && item.shown && !loose)} taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)} />;
@@ -599,13 +600,17 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
         <CardStateLine state={state} nowMs={nowMs} title={title} phone motion={motion} spend={spendTask ? <TaskSpendMarks taskId={spendTask} interactive={false} /> : undefined}
           progress={item.kind === "task" && card.task?.progress ? { progress: card.task.progress, running: card.workingSinceMs !== null, color: card.color ? TASK_COLOR_HEX[card.color] : null } : undefined} />
       ) : motion}
+      {blocked && <CardStateLine state={blocked} nowMs={nowMs} title={title} motion={null} phone />}
       {item.kind === "task" && card.task && hasTaskMeta(card.task) ? <span className="card-meta-line"><TaskMeta task={card.task} nowMs={nowMs} /></span> : null}
       <TaskStepsLine summary={card.stepSummary} />
       {card.creations?.map(creation => <PipelineCreationBlock key={creation.id} creation={creation} controls={false} />)}
       {/* The needs-you question has its own slot below motion. */}
       {item.kind === "task" ? <TaskStatusNote note={card.task?.note} nowMs={nowMs} /> : null}
       {item.shown && !loose ? (
-        <PipelineBlock summary={item.shown} density="card" nowMs={nowMs} taskTitle={item.kind === "task" ? title : null} aside={othersText(t, item)} reasonLine={!state || Boolean(item.shown.pipeline.provisioningStep)} onOpenStage={onOpen ? onOpenStage ?? undefined : undefined} stagesInFace />
+        <PipelineBlock summary={item.shown}
+          integrationOnFace={blocked?.subject.lane.pipeline.id === item.shown.pipeline.id
+            || state?.subject.kind === "lane" && state.subject.lane.pipeline.id === item.shown.pipeline.id}
+          density="card" nowMs={nowMs} taskTitle={item.kind === "task" ? title : null} aside={othersText(t, item)} reasonLine={!state || Boolean(item.shown.pipeline.provisioningStep)} onOpenStage={onOpen ? onOpenStage ?? undefined : undefined} stagesInFace />
       ) : null}
       {loose ? <LooseLine item={item} now={now} /> : <AskLine item={item} />}
       <AgentsLine item={item} nowMs={nowMs} remote={remote !== null} />

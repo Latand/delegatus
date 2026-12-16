@@ -514,3 +514,12 @@
 /* What the stage said keeps its weight; its ink is the owner's. */
 .pblock[data-seat-stop="1"] :is(.pb-answer .stage-report, .review-heads, .pb-merge[data-merge-state="stopped"], .pb-reason) { color: var(--color-accent); }
 .pblock[data-stop-waits="1"] :is(.pb-answer .stage-report, .review-heads, .pb-merge[data-merge-state="stopped"], .pb-reason) { color: var(--color-secondary); }
+
+.pb-integration { display: flex; align-items: flex-start; gap: 8px; line-height: 16px; }
+.pb-integration > div { min-width: 0; }
+.pblock .pb-integration .pb-merge { white-space: normal; color: var(--color-primary); font-weight: 600; }
+.pblock .pb-integration .pb-merge-note { color: var(--color-secondary); }
+@media (pointer: coarse) {
+  .pb-integration .card-state-dot { margin: 18px; }
+  .pb-integration .card-state-dot::after { inset: -18px; }
+}

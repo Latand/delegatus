@@ -9,9 +9,18 @@ export const MERGE_REASONS = {
   refreshSameBase: "the refresh did not clear the conflict, and main has not moved since",
   conflict: "conflict with the base branch",
   noChecks: "no checks reported on this head",
+  requiredEmpty: "no required checks are configured for the base branch",
   requiredUnknown: "the required check set is unknown",
   noPr: "no pull request is linked to this lane; open or attach its PR, then try the merge again",
   checksTimeout: "checks did not finish in 90 min",
+  targetChanged: "the PR targets a different base branch",
+  wrongLanding: "the merged PR does not match the lane head and target",
+  unpublished: "the draft has no matching published commit",
+  noRequired: "no required checks are configured for this draft",
+  publishing: "the delivery is still publishing",
+  ownership: "multiple lanes claim this pull request",
+  ready: "waiting for ready confirmation",
+  readyTimeout: "the PR remained a draft after 90 min",
   draft: "the PR is a draft",
   closed: "the PR was closed",
   headChanged: "the PR head changed after the lane finished",
@@ -39,3 +48,24 @@ export const MERGE_REASON_PATTERNS = {
 } as const;
 
 export const checkFailedReason = (name: string): string => `check "${name}" failed`;
+
+export function draftDetail(reason: string | null): string | null {
+  const prefix = `${MERGE_REASONS.draft}: `;
+  return reason?.startsWith(prefix) ? reason.slice(prefix.length) : null;
+}
+
+export const MERGE_READINESS_CHANGED = "PR readiness changed before merge dispatch";
+
+export function pendingCheckNames(merge?: { state: string; reason: string | null } | null): string | null {
+  if (!merge?.reason) return null;
+  const prefix = `${MERGE_READINESS_CHANGED}: `;
+  const reason = merge.state === "waiting-checks" ? merge.reason
+    : merge.state === "queued" && merge.reason.startsWith(prefix) ? merge.reason.slice(prefix.length) : null;
+  if (!reason || reason === "waiting for checks to settle") return null;
+  return /^waiting for (.+)$/.exec(reason)?.[1] ?? null;
+}
+
+export function timedOutChecks(reason: string | null): string | null {
+  const prefix = `${MERGE_REASONS.checksTimeout}: waiting for `;
+  return reason?.startsWith(prefix) ? reason.slice(prefix.length) : null;
+}

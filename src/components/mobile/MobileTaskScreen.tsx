@@ -31,7 +31,7 @@ import { PhoneTaskSpend } from "@/components/kanban/TaskSpend";
 import { PhonePrototypeRow } from "@/components/prototypeReview/PrototypeReviewButton";
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import { taskFinishWaitCount } from "@/lib/pipelines/taskFinish";
-import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
+import { blockAgeSeconds, laneMergeUnsettled, laneMergeWord, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
 import { attemptNavTarget, latestAttempt, resolveStageNavFile, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fileModelLabel } from "@/components/utils";
@@ -872,6 +872,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const laneLinks = new Set(lanes.flatMap((summary) => linkIndex.of({ kind: "pipeline", id: summary.pipeline.id })?.links.map((link) => link.key) ?? []));
   const taskLinks = withoutShown(linkIndex.of({ kind: "task", id: taskId }), laneLinks);
   const endedPrs = ended.flatMap((summary) => {
+    if (laneMergeWord(summary.pipeline)) return [];
     const pr = linkIndex.of({ kind: "pipeline", id: summary.pipeline.id })?.links.find((link) => link.kind === "pr");
     return pr ? [`#${pr.number}`] : [];
   });
@@ -1258,6 +1259,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
               )}
               {card ? <>
                 <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
+                  laneShown={lanes.some(({ pipeline }) => laneMergeWord(pipeline))}
                   onOpenTask={task?.hold?.kind === "task" && task.hold.ref ? () => nav.push({ kind: "task", id: task.hold!.ref! }) : undefined}
                   referenceUrl={task?.hold && ["pr", "issue"].includes(task.hold.kind)
                     ? taskLinks?.links.find(link => String(link.number) === task.hold!.ref && link.kind === task.hold!.kind)?.url

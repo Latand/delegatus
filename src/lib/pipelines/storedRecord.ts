@@ -978,16 +978,26 @@ function isMergeRefresh(value: unknown): boolean {
 }
 
 /** The merge runner's record (#2187 §4.4). */
-function isPipelineMerge(value: unknown): boolean {
+export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
+    && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository
+      && Number.isSafeInteger(retry.prNumber) && Number(retry.prNumber) > 0
+      && typeof retry.head === "string" && Number.isSafeInteger(retry.attempt)))
     && (merge.effectUncertain === undefined || typeof merge.effectUncertain === "boolean")
     && (merge.gitOnly === undefined || merge.gitOnly === true)
     && (merge.refresh === undefined || isMergeRefresh(merge.refresh))
     && (merge.state !== "refreshing" || merge.refresh !== undefined)
     && (merge.by === null || merge.by === "auto-merge" || merge.by === "outside")
     && typeof merge.repository === "string" && merge.repository.length > 0
+    && (merge.landingRepository === undefined || typeof merge.landingRepository === "string")
+    && (merge.landingBranch === undefined || typeof merge.landingBranch === "string")
+    && (merge.restoreDraft === undefined || (typeof merge.restoreDraft === "object" && merge.restoreDraft !== null
+      && "node" in merge.restoreDraft && typeof merge.restoreDraft.node === "string" && merge.restoreDraft.node.length > 0
+      && "epoch" in merge.restoreDraft && (merge.restoreDraft.epoch === null || Number.isSafeInteger(merge.restoreDraft.epoch))))
+    && (merge.rejectedLandingHead === undefined || typeof merge.rejectedLandingHead === "string")
     && ((Number.isSafeInteger(merge.prNumber) && (merge.prNumber as number) > 0)
       || (merge.prNumber === null && (merge.gitOnly === true
         ? ["queued", "blocked", "cancelled", "merging", "merged"].includes(String(merge.state))

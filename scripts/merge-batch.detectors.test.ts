@@ -259,7 +259,7 @@ test("(b) round 4 main refresh skips a withheld PR's reviewed detector with a no
     }
     return realTests(cwd, args, env);
   };
-  const batch = new MergeBatch(f.repo, f.batch.stateFile, run, f.batch.gh, async () => {});
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, run, f.batch.gh, async () => {}, undefined, f.batch.admission);
   await batch.build(`12@${detector},13@${bad},14@${healthy}`);
   await batch.gate();
   const state = await batch.land();
@@ -289,7 +289,7 @@ test("reviewed patch scope survives main incorporating and then deleting its det
     }
     return realTests(cwd, args, env);
   };
-  const batch = new MergeBatch(f.repo, f.batch.stateFile, run, f.batch.gh, async () => {});
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, run, f.batch.gh, async () => {}, undefined, f.batch.admission);
   await batch.build(`12@${detector},13@${bad},14@${healthy}`);
   const originalBase = batch.read().rows[0]!.reviewBase;
   await batch.gate();

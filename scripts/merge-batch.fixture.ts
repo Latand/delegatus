@@ -50,7 +50,7 @@ export function fixture() {
     const sha = git(repo, ["rev-parse", "HEAD"]);
     git(repo, ["push", "origin", `${sha}:refs/pull/${number}/head`, `${sha}:refs/heads/topic-${number}`]);
     views.set(number, { number, title: `Feature ${number}`, body: "Summary.", state: "OPEN", isDraft: false,
-      baseRefName: "main", headRefOid: sha, headRefName: `topic-${number}`, closingIssuesReferences: [{ number: number + 100 }], headRepository: { name: "fixture" } });
+      baseRefName: "main", headRefOid: sha, headRefName: `topic-${number}`, closingIssuesReferences: [{ number: number + 100 }], headRepository: { name: "fixture", nameWithOwner: "example/fixture" } });
     git(repo, ["checkout", "main"]);
     return sha;
   };
@@ -118,7 +118,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       return JSON.stringify({
         main: snapshot.includes('ref(qualifiedName:"refs/heads/main")') ? { target: { oid: main } } : null,
         batch: {
-          number: 99, state: merged ? "MERGED" : "OPEN", isDraft: false, baseRefName: batchBase,
+          headRepository: { nameWithOwner: "example/fixture" }, number: 99, state: merged ? "MERGED" : "OPEN", isDraft: false, baseRefName: batchBase,
           baseRefOid: baseAtCreation, headRefName: state.branch, headRefOid: state.tip,
           mergeCommit: merged ? { oid: mergedTip } : null,
         },
@@ -218,7 +218,9 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     throw new Error(`Unexpected GH call ${args.slice(0, 2).join(" ")}`);
   };
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, "https://github.com/example/fixture.git"]);
-  const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {});
+  const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {}, undefined, {
+    reserve: async () => {}, release: async () => {},
+  });
   return { ...f, batch, calls, commands, forge, setBatchBase: (base: string) => { batchBase = base; } };
 }
 
@@ -280,7 +282,7 @@ export const batchView = (f: ReturnType<typeof landingFixture>, conclusion = "SU
 });
 
 export function restartBatch(f: ReturnType<typeof landingFixture>, gh = f.batch.gh, run = f.batch.run) {
-  return new MergeBatch(f.repo, f.batch.stateFile, run, gh, async () => {}, () => FIXED_CARRY_TIME);
+  return new MergeBatch(f.repo, f.batch.stateFile, run, gh, async () => {}, () => FIXED_CARRY_TIME, f.batch.admission);
 }
 
 export function realBodyPrivacyRunner(results: { code: number; output: string }[] = []): CommandRunner {

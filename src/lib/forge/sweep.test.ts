@@ -40,6 +40,7 @@ const row = (entry: Row) => ({
   number: entry.number,
   url: `https://github.com/acme/widgets/pull/${entry.number}`,
   headRefName: entry.headRefName ?? `feature/${entry.number}`,
+  baseRefName: "main",
   headRefOid: entry.headRefOid ?? String(entry.number % 10).repeat(40),
   state: entry.state ?? "OPEN",
   isDraft: entry.isDraft ?? false,
@@ -320,6 +321,7 @@ describe("the sweep", () => {
     expect(isSearch(h.calls[0]!)).toBe(false);
     expect(h.calls[0]!.join(" ")).toContain("headRefOid");
     expect(entry().headRefOids).toBe(true);
+    expect(entry().prs["5"]?.baseRefName).toBe("main");
     expect(entry().prs["5"]?.headRefOid).toBe("d".repeat(40));
     expect(entry().prs["6"]?.headRefOid).toBe("c".repeat(40));
     /* Afterwards the page is enough again. */

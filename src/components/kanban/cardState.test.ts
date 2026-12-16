@@ -7,7 +7,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { TaskMotion } from "@/lib/tasks/motion";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { cardAnswers, cardState, cardStateText, formAnswerTarget, laneState } from "./cardState";
+import { cardAnswers, cardState, cardStatePopover, cardStateText, formAnswerTarget, laneState, secondaryMergeStop } from "./cardState";
 import type { KanbanCard } from "./kanbanModel";
 
 /*
@@ -75,6 +75,20 @@ test("a wait the seat escalated to a decision form is the operator's, and names 
   expect(cardAnswers(state)).toBe(true);
 });
 
+test("a form keeps its answer target beside a blocked integration on a different lane", () => {
+  const form = routed(lane("form", "needs_decision"), "form", { form: { taskId: "t1", reviewId: "r1" } });
+  const blocked = lane("merge", "completed", {
+    cursor: null, merge: { state: "blocked", reason: "conflict with the base branch", blockedAt: iso(15), prNumber: 77 } as Pipeline["merge"],
+  });
+  const state = cardState(card([form, lane("build", "running"), blocked]), NOW / 1000)!;
+  expect(state.subject).toMatchObject({ kind: "form", taskId: "t1", reviewId: "r1" });
+  expect(cardAnswers(state)).toBe(true);
+  expect(cardStateText(en, secondaryMergeStop(state)!, clock)).toBe("Merge blocked\nconflict with the base branch\nMerge queue");
+  expect(secondaryMergeStop(cardState(card([blocked]), NOW / 1000))).toBeNull();
+  blocked.dismissedAt = iso(3);
+  expect(secondaryMergeStop(cardState(card([form, blocked]), NOW / 1000))).toBeNull();
+});
+
 test("a wait escalated to the seat's own taskless decision form stays the operator's and opens the seat decision", () => {
   const pipeline = routed(lane("form", "needs_decision"), "form", { form: { taskId: null, reviewId: "seat-r1" } });
   const state = cardState(card([pipeline], { needsYou: true, reasons: [] }), NOW / 1000)!;
@@ -103,11 +117,36 @@ test("an automatic retry waits with its time; a cleared stop says who cleared it
   });
   const state = cardState(card([cleared]), NOW / 1000)!;
   expect(state.owner).toBe("waiting");
-  expect(cardStateText(en, state, clock)).toBe("Stopped · cleared (orchestrator)");
-  expect(cardStateText(uk, state, clock)).toBe("Зупинилось · знято (оркестратор)");
+  expect(cardStateText(en, state, clock)).toBe("Left open\nthe PR was closed\nMerge queue");
+  expect(cardStateText(uk, state, clock)).toBe("Залишено відкритим\nPR закрито\nЧерга злиття");
 });
 
-test("a seat-routed merge names its PR and reason; the most urgent lane leads the card", () => {
+test("pending and timed out checks keep their names in the tooltip across queue transitions", () => {
+  const waiting = lane("wait", "completed", { cursor: null, merge: { state: "waiting-checks", requestedAt: iso(9),
+    prNumber: 5, reason: "waiting for lint, build", seenChecks: ["lint", "build", "e2e"], updates: [] } as unknown as Pipeline["merge"] });
+  const state = cardState(card([waiting]), NOW / 1000)!;
+  expect(cardStateText(en, state, clock)).toBe("Waiting for checks\nRequired checks are still running\nMerge queue");
+  expect(cardStateText(uk, state, clock)).toBe("Очікує на перевірки\nОбов’язкові перевірки ще тривають\nЧерга злиття");
+  expect(cardStatePopover(en, state, "")).toContain("PR #5 · wait · lint · build");
+  Object.assign(waiting.merge!, { state: "queued", reason: "PR readiness changed before merge dispatch: waiting for build" });
+  expect(cardStateText(en, state, clock)).toContain("Required checks are still running");
+  expect(cardStatePopover(en, state, "")).toContain(" · build");
+  for (const reason of ["queued behind PR #4", "waiting for repository merge of PR #4", "waiting for merge readiness poll",
+    "PR readiness changed before merge dispatch: waiting for checks to settle"]) {
+    waiting.merge!.reason = reason;
+    expect(cardStatePopover(en, state, "")).not.toMatch(/lint|build|#4|checks to settle/);
+  }
+  Object.assign(waiting.merge!, { state: "blocked", blockedAt: iso(4), reason: "the PR is a draft: waiting for build" });
+  const stop = cardState(card([routed(waiting, "seat")]), NOW / 1000)!;
+  expect(cardStateText(en, stop, clock)).toBe("Merge blocked\nRequired checks are still running\nMerge queue");
+  expect(cardStatePopover(en, stop, "")).toContain(" · build");
+  waiting.merge!.reason = "checks did not finish in 90 min: waiting for e2e";
+  expect(cardStateText(en, stop, clock)).toBe("Merge blocked\nchecks did not finish in 90 min\nMerge queue");
+  expect(cardStateText(uk, stop, clock)).toContain("перевірки не завершились за 90 хв");
+  expect(cardStatePopover(uk, stop, "")).toContain(" · e2e");
+});
+
+test("a seat-routed merge leads with status and cause; the most urgent lane leads the card", () => {
   const blockedAt = iso(15);
   const merge = routed(lane("merge", "completed", {
     cursor: null, merge: { state: "blocked", reason: "conflict with the base branch", blockedAt, updatedAt: blockedAt, prNumber: 77, updates: [] } as unknown as Pipeline["merge"],
@@ -115,11 +154,11 @@ test("a seat-routed merge names its PR and reason; the most urgent lane leads th
   const refresh = lane("refresh", "running", { runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", startedAt: iso(5) }] }] } as unknown as Partial<Pipeline>);
   const state = cardState(card([refresh, merge], { motion: motion("working") }), NOW / 1000)!;
   expect(state.owner).toBe("seat");
-  expect(cardStateText(en, state, clock)).toBe("The orchestrator is on it: PR #77 merge stopped: conflict with the base branch");
+  expect(cardStateText(en, state, clock)).toBe("Merge blocked\nconflict with the base branch\nMerge queue");
   expect(state.lanes.map((entry) => entry.owner)).toEqual(["working", "seat"]);
 });
 
-test("work in flight says the card's motion; a merged lane says its PR; a card that has not started draws nothing", () => {
+test("work in flight says the card's motion; a merged lane confirms delivery; a card that has not started draws nothing", () => {
   const running = lane("run", "running", { runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", startedAt: iso(5) }] }] } as unknown as Partial<Pipeline>);
   const working = cardState(card([running], { motion: motion("working") }), NOW / 1000)!;
   expect(working.owner).toBe("working");
@@ -129,7 +168,7 @@ test("work in flight says the card's motion; a merged lane says its PR; a card t
   const merged = lane("done", "completed", { cursor: null, merge: { state: "merged", by: "auto-merge", mergedAt: iso(3), prNumber: 12, updates: [] } as unknown as Pipeline["merge"] });
   const done = cardState(card([merged], { motion: motion("done") }), NOW / 1000)!;
   expect(done.owner).toBe("done");
-  expect(cardStateText(en, done, clock)).toBe("PR #12 merged");
+  expect(cardStateText(en, done, clock)).toBe("Merged\nMerge queue");
 
   expect(cardState(card([], { motion: motion("not-started") }), NOW / 1000)).toBeNull();
 });

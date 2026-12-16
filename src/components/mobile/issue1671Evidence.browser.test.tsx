@@ -5694,6 +5694,22 @@ browserTest("#2187: a completed lane says where its merge stands on the phone at
             await page.goto(`${fixtureBase}/?kanban=1&merge-states=1#p=atlas`);
             await page.waitForSelector(`[data-phone-card="task:${lane.task}"]`, { timeout: 20_000 });
             await pause(page, 600);
+            if (lane.word === "waiting") {
+              const earlier = page.locator('[data-phone-card="task:t-merge-earlier"]');
+              const explanation = await earlier.locator("[data-card-state-text]").innerText();
+              if (!explanation.startsWith(t("integration.paused")) || !explanation.includes(t("integration.earlier"))
+                || explanation.includes("#2240")) fail(explanation);
+              await earlier.screenshot({ path: path.join(out, "earlier-" + key + ".png") });
+            }
+            const face = page.locator(`[data-phone-card="task:${lane.task}"]`);
+            const status = t("integration." + (lane.word === "waiting" ? "checks" : lane.word));
+            const faceText = await face.locator("[data-card-state-text]").innerText();
+            if (!faceText.startsWith(status) || /2240|privacy-publication/.test(faceText)) fail(faceText);
+            if (await face.locator("button,[role=button]").count()) fail("nested control on phone face");
+            if (lane.word === "stopped") {
+              if (!faceText.includes(t("integration.failed"))) fail(faceText);
+              await face.screenshot({ path: path.join(out, `face-${key}.png`) });
+            }
             await page.locator(`[data-phone-card="task:${lane.task}"]`).click();
             await page.waitForSelector(`[data-mobile2-task="${lane.task}"] [data-phone-task-body="${lane.task}"]`, { timeout: 10_000 });
             /* A merged lane is finished and folds with the others; a merge
@@ -5706,6 +5722,9 @@ browserTest("#2187: a completed lane says where its merge stands on the phone at
             await page.mouse.move(0, 0);
             await pause(page, 600);
             await page.screenshot({ path: path.join(out, `phone-${key}.png`) });
+            const bodyText = await page.locator("[data-phone-task-body]").innerText();
+            if (/#2240|privacy-publication|lane-merge-|7c1e4b2a/.test(bodyText) || bodyText.includes(t("kanban.motion.stopped"))) fail(bodyText);
+            await page.locator("[data-phone-task-lane] a[data-work-link][href]").first().waitFor({ state: "visible" });
             const screen = await readTaskScreen(page);
             const drawn = await page.evaluate(() => {
               const body = document.querySelector("[data-phone-task-body]");
@@ -5718,7 +5737,7 @@ browserTest("#2187: a completed lane says where its merge stands on the phone at
                 words: words.map((word) => [word.getAttribute("data-merge-state"), (word.textContent ?? "").trim()]),
                 note: note?.getAttribute("data-merge-note") ?? null,
                 noteText: note?.textContent?.trim() ?? null,
-                reason: answer?.querySelector("[data-merge-stop]")?.textContent?.trim() ?? null,
+                reason: body?.querySelector("[data-merge-stop]")?.textContent?.trim() ?? null,
                 answers: buttons.map((button) => [button.getAttribute("data-answer-action") ?? "", (button.textContent ?? "").trim()]),
                 heights: buttons.map((button) => Math.round(button.getBoundingClientRect().height)),
                 cut,
@@ -5727,16 +5746,22 @@ browserTest("#2187: a completed lane says where its merge stands on the phone at
             results.push({ key, ...drawn, screen });
             if (!drawn.words.length || drawn.words.some(([state]) => state !== lane.word)) fail(`merge word ${JSON.stringify(drawn.words)}`);
             const text = drawn.words[0]?.[1] ?? "";
-            if (lane.word === "waiting") {
-              const [lead] = t("pipelineBlock.merge.waiting", { age: "\u0000" }).split("\u0000");
-              if (!text.startsWith(lead!) || text === lead) fail(`word ${JSON.stringify(text)}`);
-            } else if (text !== t(`pipelineBlock.merge.${lane.word}`)) fail(`word ${JSON.stringify(text)}`);
+            if (text !== status) fail(`word ${text}`);
             if (drawn.note !== lane.note) fail(`note ${drawn.note}`);
-            if (lane.note === "waiting" && drawn.noteText !== t("pipelineBlock.merge.waitingHint")) fail(`note ${JSON.stringify(drawn.noteText)}`);
-            if (lane.note === "merged" && drawn.noteText !== t("pipelineBlock.merge.byDelegatus")) fail(`note ${JSON.stringify(drawn.noteText)}`);
+            if (lane.note === "waiting" && drawn.noteText !== t(lane.word === "waiting" ? "integration.running" : "integration.base")) fail(`note ${drawn.noteText}`);
+            if (lane.note === "merged" && !drawn.noteText?.startsWith(t("integration.queue"))) fail(`note ${drawn.noteText}`);
             if (lane.word === "stopped") {
-              const want = t("pipelineBlock.merge.reason", { reason: t("pipelineBlock.mergeReason.check", { name: "privacy-publication" }) });
-              if (drawn.reason !== want) fail(`reason ${JSON.stringify(drawn.reason)}, expected ${JSON.stringify(want)}`);
+              if (drawn.reason !== t("integration.failed")) fail(`reason ${drawn.reason}`);
+              const dot = page.locator("[data-phone-task-body] .pb-integration [data-card-state-dot]").first();
+              await dot.tap();
+              const tip = page.locator("[data-card-state-pop]").first();
+              await tip.waitFor({ timeout: 5000 });
+              const details = await tip.innerText();
+              if (!details.includes("privacy-publication") || !details.includes("#2240")) fail(details);
+              const bounds = await tip.boundingBox();
+              if (!bounds || bounds.x < 0 || bounds.x + bounds.width > 390 || bounds.y < 0 || bounds.y + bounds.height > 844) fail("tooltip clipped");
+              await page.screenshot({ path: path.join(out, `tip-${key}.png`) });
+              await dot.tap();
               /* The answers are the lane's sheet (docs/design/calm-task-cards-build.md §4.2). */
               await page.locator("[data-phone-task-lane] [data-pipeline-menu]").first().click();
               await page.waitForSelector("[data-phone-task-lane-sheet]", { timeout: 10_000 });

@@ -51,7 +51,7 @@ test.each(["same repository", "case folded without suffix", "foreign repository"
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, remote]);
   const gh = async (args: string[]) => args[0] === "api" && args[1] === "repos/example/fixture/pulls/13"
     ? remote : f.batch.gh(args);
-  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh);
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, undefined, undefined, f.batch.admission);
   const trace = join(f.root, "git-trace.log");
   const contract = await bindMergerContract(f.repo, `merger-resolve-${mode.replaceAll(" ", "-")}`,
     { ...process.env, TMPDIR: f.root, GIT_TRACE: trace });

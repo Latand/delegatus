@@ -39,10 +39,11 @@ import {
   stageCloudTaskUrl,
 } from "./pipelineModel";
 import {
-  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
+  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, integrationPresentation, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { CardStateDot } from "@/components/kanban/CardStateLine";
 import { laneState } from "@/components/kanban/cardState";
 import { attachPipelineCreationLink, dismissPipelineCreation, retryPipelineCreationRead, type CreationCard } from "@/hooks/useFiles";
 
@@ -414,7 +415,7 @@ export function AnswerReport({ pipeline, answers, names, nameOf, reason = true }
   reason?: boolean;
 }) {
   const { t } = useLocale();
-  if (answers.kind === "merge") return <p className="stage-report" data-merge-stop={pipeline.id}>{t("pipelineBlock.merge.reason", { reason: mergeReasonText(t, pipeline.merge?.reason ?? null) })}</p>;
+  if (answers.kind === "merge") return <p className="stage-report" data-merge-stop={pipeline.id}>{integrationPresentation(t, pipeline)?.reason}</p>;
   if (answers.stop) return <ReviewStopReport pipeline={pipeline} stop={answers.stop} nameOf={nameOf} />;
   return answers.kind === "review"
     ? <p className="review-heads" data-review-heads={pipeline.id}>{pipelineReviewHeads(t, pipeline)}</p>
@@ -487,51 +488,26 @@ function FinishWaitNote({ pipeline, taskId }: { pipeline: Pipeline; taskId: stri
   );
 }
 
-/** What a completed lane's merge adds after "done" (#2187 §6), in its ink:
-    waiting for checks with how long, updating from main, merging, merge
-    stopped, merged. Null when the lane has no merge to speak of. */
-export function laneMergeText(t: TFunction, pipeline: Pipeline, nowMs: number): string | null {
-  const word = laneMergeWord(pipeline);
-  if (!word) return null;
-  if (word !== "waiting") return t(`pipelineBlock.merge.${word}`);
-  const since = Date.parse(pipeline.merge?.requestedAt ?? "");
-  const age = Number.isFinite(since) ? humanizeDuration(blockAgeSeconds((nowMs - since) / 1000)) : "";
-  return t("pipelineBlock.merge.waiting", { age }).replace(/ · $/, "");
-}
-
-function MergeWord({ pipeline, nowMs }: { pipeline: Pipeline; nowMs: number }) {
+function MergeNote({ pipeline, nowMs }: { pipeline: Pipeline; nowMs: number }) {
   const { t } = useLocale();
-  const text = laneMergeText(t, pipeline, nowMs);
-  if (!text) return null;
+  const info = integrationPresentation(t, pipeline);
+  if (!info) return null;
+  const lane = laneState(pipeline);
+  const state = { owner: lane.owner, sinceMs: lane.sinceMs, lanes: [lane], subject: { kind: "lane" as const, lane } };
+  const age = lane.sinceMs === null ? "" : humanizeDuration(blockAgeSeconds((nowMs - lane.sinceMs) / 1000));
+  const word = laneMergeWord(pipeline);
   return (
-    <>
-      <span className="pb-sep" aria-hidden="true">·</span>
-      <span className="pb-merge" data-merge-state={laneMergeWord(pipeline)!}>{text}</span>
-    </>
+    <div className="pb-integration">
+      <CardStateDot state={state} nowMs={nowMs} title={info.status} interactive />
+      <div>
+        <span className="pb-merge" data-merge-state={word}>{info.status}</span>
+        {info.reason && <p className="pb-merge-note" data-merge-note={word === "stopped" ? undefined : "waiting"}
+          data-merge-stop={word === "stopped" ? pipeline.id : undefined}>{info.reason}</p>}
+        <p className="pb-merge-note" data-merge-note={word === "merged" ? "merged" : undefined}>{[info.owner, age].filter(Boolean).join(" · ")}</p>
+        {!!pipeline.merge?.optionalFailedChecks?.length && <p className="pb-merge-note" data-merge-note="optional-failures">{t("integration.optional")}</p>}
+      </div>
+    </div>
   );
-}
-
-/** The line under a completed lane's chain about its merge (#2187 §6): the
-    waiting hint, who merged it, or a stopped merge someone already answered
-    with "Leave the PR open", in muted ink. A stop still asking is the answer
-    panel's. */
-function MergeStatusNote({ pipeline }: { pipeline: Pipeline }) {
-  const { t } = useLocale();
-  const word = laneMergeWord(pipeline);
-  if (!word || mergeNeedsYou(pipeline)) return null;
-  if (word === "waiting" || word === "updating") return <p className="pb-merge-note" data-merge-note="waiting">{t("pipelineBlock.merge.waitingHint")}</p>;
-  if (word === "merged" && pipeline.merge?.by === "auto-merge") return <p className="pb-merge-note" data-merge-note="merged">{t("pipelineBlock.merge.byDelegatus")}</p>;
-  if (word === "stopped") return <p className="pb-merge-note" data-merge-note="stopped">{t("pipelineBlock.merge.reason", { reason: mergeReasonText(t, pipeline.merge?.reason ?? null) })}</p>;
-  return null;
-}
-
-function MergeNote({ pipeline }: { pipeline: Pipeline }) {
-  const { t } = useLocale();
-  const names = pipeline.merge?.optionalFailedChecks ?? [];
-  return <>
-    <MergeStatusNote pipeline={pipeline} />
-    {names.length > 0 && <p className="pb-merge-note" data-merge-note="optional-failures">{t("pipelineBlock.merge.optionalFailures", { names: names.join(", ") })}</p>}
-  </>;
 }
 
 /** What the lane stopped on: what the stage said, its findings, the merge's
@@ -576,6 +552,7 @@ export function stageAt(face: Element, x: number, y: number): { pipelineId: stri
 export interface PipelineBlockProps {
   summary: KanbanPipeline;
   density: PipelineBlockDensity;
+  integrationOnFace?: boolean;
   /** The clock the ages are measured against, in ms. */
   nowMs: number;
   /** The task the block sits on: a pipeline titled like it draws no title. */
@@ -673,18 +650,21 @@ export function PipelineBlock(props: PipelineBlockProps) {
   };
 
   if (density === "card") {
+    const integration = integrationPresentation(t, pipeline);
     const age = moved === null ? "" : humanizeDuration(blockAgeSeconds((nowMs - moved) / 1000));
     const text = props.managedOn ? null : <WorkLinkText resolved={links} testId={pipeline.id} className="pb-pr" />;
+    if (integration && props.integrationOnFace) return props.aside
+      ? <span className="pb-aside" data-pipeline-aside={pipeline.id}>{props.aside}</span> : null;
     if (pipelineEnded(pipeline)) {
       return (
         <span className="pblock" {...root} data-managed={props.managedOn ? "" : undefined}>
           <span className="pb-line ended">
             <span className="pb-ended">
               <StageToneMark state="passed" />
-              {[pipelineStateLabel(t, pipeline.state), laneMergeText(t, pipeline, nowMs), age].filter(Boolean).join(" · ")}
+              {[integration?.status ?? pipelineStateLabel(t, pipeline.state), integration?.reason, integration?.owner, age].filter(Boolean).join(" · ")}
             </span>
             <span className="pb-grow" />
-            {text}
+            {integration ? null : text}
           </span>
           {props.aside ? <span className="pb-line sub"><span className="pb-grow" /><span className="pb-aside" data-pipeline-aside={pipeline.id}>{props.aside}</span></span> : null}
         </span>
@@ -719,7 +699,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
   /* Task density: the lane row. */
   const showTitle = !sameTitle(title, props.taskTitle);
   /* Running is implied by the live pill; every other state is a word in its tone. */
-  const word = pipeline.state === "running" ? null : pipelineStateLabel(t, pipeline.state);
+  const word = pipeline.state === "running" || laneMergeWord(pipeline) ? null : pipelineStateLabel(t, pipeline.state);
   /* A completed lane's merge word stands in for its age (#2187 §6): the two
      side by side cut the lane's title at 1440 in uk. */
   const age = moved === null || laneMergeWord(pipeline) ? null : fmtAge(moved / 1000);
@@ -730,7 +710,6 @@ export function PipelineBlock(props: PipelineBlockProps) {
       {showTitle ? <span className="pb-title" data-pipeline-title={pipeline.id}>{title}</span> : null}
       <span className="pb-meta">
         {word ? <span className="pstate-word" data-pstate={pipeline.state}>{word}</span> : null}
-        <MergeWord pipeline={pipeline} nowMs={nowMs} />
         {word && age ? <span className="pb-sep" aria-hidden="true">·</span> : null}
         {age ? <span className="pb-when">{age}</span> : null}
       </span>
@@ -806,7 +785,9 @@ export function PipelineBlock(props: PipelineBlockProps) {
       <div className={!managed && finishFlagShown(pipeline, props.taskId) ? "pb-chain has-finish" : "pb-chain"}>
         <ChainPills summary={summary} nameOf={nameOf} suffixes={suffixes} selected={selected} onOpenStage={managed ? undefined : props.onOpenStage} />
         {managed ? null : <FinishFlag pipeline={pipeline} taskId={props.taskId} />}
-        {managed ? null : <WorkLinkRow resolved={links} showNoPr className="pb-links" testId={pipeline.id} onMore={props.onWorkLinks ? (anchor) => props.onWorkLinks!({ kind: "pipeline", id: pipeline.id }, anchor) : undefined} />}
+        {managed ? null : <WorkLinkRow resolved={links} showNoPr className="pb-links" testId={pipeline.id}
+          integrationPr={laneMergeWord(pipeline) ? pipeline.integrationHint?.number ?? pipeline.merge?.prNumber : null}
+          onMore={props.onWorkLinks ? (anchor) => props.onWorkLinks!({ kind: "pipeline", id: pipeline.id }, anchor) : undefined} />}
         {chainHead ? <span className="pb-tail">{acting}{managed ? null : props.start}{controls}{opener}</span> : null}
       </div>
       {managed ? null : props.startNote}
@@ -815,7 +796,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
         managed.note ? <p className="pb-note" data-managed-on={managed.host}>{managed.note}</p> : null
       ) : (
         <>
-          {answers ? (
+          {answers?.kind === "merge" ? null : answers ? (
             <AnswerPanel pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} />
           ) : needs ? (
             <div className="pb-answer">
@@ -826,7 +807,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
           ) : null}
           <FinishWaitNote pipeline={pipeline} taskId={props.taskId} />
           <UnreviewedNote pipeline={pipeline} />
-          <MergeNote pipeline={pipeline} />
+          {!props.integrationOnFace && <MergeNote pipeline={pipeline} nowMs={nowMs} />}
         </>
       )}
       {report ? <div className="pb-note"><StageReportLine pipeline={pipeline} entry={report} names={names} /></div> : null}
@@ -859,7 +840,6 @@ export function PipelineStateLine({ summary, nowMs }: { summary: KanbanPipeline;
   const head = (
     <>
       <span className="pstate-word" data-pstate={waiting ? "waiting" : pipeline.state}>{waiting ? t("pipelinePresentation.waiting") : pipelineStateLabel(t, pipeline.state)}</span>
-      <MergeWord pipeline={pipeline} nowMs={nowMs} />
     </>
   );
   const tail = parts.map((part, index) => (
@@ -1126,10 +1106,7 @@ function ScreenBlock(props: PipelineBlockProps & {
       ) : null}
       <FinishWaitNote pipeline={pipeline} taskId={props.taskId} />
       <UnreviewedNote pipeline={pipeline} />
-      <MergeNote pipeline={pipeline} />
-      {props.answers?.kind === "merge" ? (
-        <AnswerPanel pipeline={pipeline} answers={props.answers} names={names} nameOf={nameOf} />
-      ) : null}
+      <MergeNote pipeline={pipeline} nowMs={nowMs} />
       {lastReport ? <div className="pb-note"><StageReportLine pipeline={pipeline} entry={lastReport} names={names} shown={ANSWER_FINDINGS} /></div> : null}
       {props.embedded ? (
         <div className="pb-section-row">

@@ -1,3 +1,6 @@
+import { boundedRepository } from "../src/lib/forge/workLinks";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "../src/lib/agent/capabilityHeader";
+import { viewerControlOrigin } from "../src/lib/mcp/controlEndpoint";
 import { publicationLanguageHints, publicationSummary, publicationTitle } from "../src/lib/forge/publicationLanguage";
 import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
@@ -389,6 +392,7 @@ export type RunState = {
   resolving?: { number: number; work: string; main: string };
   building?: true;
   mergeIntent?: string;
+  landingReservation?: PendingLandingReservation;
   landingIncident?: string;
   /** Full browser campaigns are opt-in (`gate --local --browser`); review ran them per PR. */
   browser?: boolean;
@@ -468,7 +472,16 @@ function prepareCorpusPath(cwd: string, path: string, createdDirectories: string
 const PR_FIELDS = "number,title,body,state,isDraft,baseRefName,headRefOid,headRefName,headRepository,reviewDecision";
 const BATCH_FIELDS = "number,url,state,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
 
-type LandingPull = Pick<PrView, "number" | "state" | "baseRefName" | "headRefName" | "headRefOid" | "isDraft">;
+type LandingReservation = { id: string; repository: string };
+type PendingLandingReservation = LandingReservation & { admitUntil: number };
+type LandingTarget = { number: number; headRepository: string; branch: string };
+export type LandingAdmission = {
+  reserve(reservation: PendingLandingReservation, targets: LandingTarget[]): Promise<void>;
+  release(reservation: LandingReservation): Promise<void>;
+};
+class BatchAdmissionRefused extends Error {}
+
+type LandingPull = { headRepository: { nameWithOwner: string } | null } & Pick<PrView, "number" | "state" | "baseRefName" | "headRefName" | "headRefOid" | "isDraft">;
 type LandingSnapshot = {
   main: string;
   batch: LandingPull & { mergeCommit: { oid: string } | null };
@@ -502,7 +515,7 @@ export class MergeBatch {
   readonly gh: GithubRunner;
   constructor(readonly repo: string, readonly stateFile: string, readonly run: CommandRunner = commandRunner, gh?: GithubRunner,
     readonly sleep: () => Promise<void> = () => new Promise((done) => setTimeout(done, 10_000)),
-    readonly now: () => string = () => new Date().toISOString()) {
+    readonly now: () => string = () => new Date().toISOString(), readonly admission: LandingAdmission = viewerLandingAdmission()) {
     this.gh = gh ?? (async (args) => {
       const result = await this.run(repo, ["gh", ...args]);
       if (result.code && args.includes("--include")) {
@@ -1394,7 +1407,7 @@ export class MergeBatch {
   private async landingSnapshot(state: RunState, repository: string): Promise<LandingSnapshot> {
     const [owner, name] = repository.split("/");
     const clean = state.rows.filter(row => row.status === "clean");
-    const fields = "number state isDraft baseRefName headRefName headRefOid";
+    const fields = "number state isDraft baseRefName headRefName headRefOid headRepository { nameWithOwner }";
     const members = clean.map(row => `p${row.number}: pullRequest(number:${row.number}) { ${fields} }`);
     const query = `query LandingSnapshot($owner:String!,$name:String!) { repository(owner:$owner,name:$name) {
       main: ref(qualifiedName:"refs/heads/main") { target { oid } }
@@ -1416,10 +1429,34 @@ export class MergeBatch {
     }) };
   }
 
+  private async releaseLanding(state: RunState) {
+    if (!state.landingReservation) return;
+    await this.admission.release(state.landingReservation);
+    delete state.landingReservation;
+    this.save(state);
+  }
+
+  private async reserveLanding(state: RunState, repository: string, snapshot: LandingSnapshot) {
+    const targets = [snapshot.batch, ...snapshot.members.map(member => member.current)].map(pr => {
+      const head = pr.headRepository?.nameWithOwner;
+      if (!boundedRepository(head) || !pr.headRefName) throw new Error("Cannot verify the PR head repository and ref");
+      return { number: pr.number, headRepository: head.toLowerCase(), branch: "refs/heads/" + pr.headRefName };
+    });
+    const reservation = { id: randomUUID(), repository: repository.toLowerCase(), admitUntil: Date.now() + 15_000 };
+    state.landingReservation = reservation;
+    this.save(state);
+    try {
+      await this.admission.reserve(reservation, targets);
+    } catch (error) {
+      if (error instanceof BatchAdmissionRefused) { delete state.landingReservation; this.save(state); }
+      throw error;
+    }
+  }
+
   async land(): Promise<RunState> {
     const state = this.read();
     if (state.landingIncident) throw new Error(state.landingIncident);
-    if (state.landed) { await this.closeOriginals(state); return state; }
+    if (state.landed) { await this.closeOriginals(state); await this.releaseLanding(state); return state; }
     if (state.revalidationExhausted) throw new Error("Membership revalidation required more than three times");
     this.assertCandidate(state);
     const unverified = state.rows.find(row => row.status === "culprit" && !["commit attribution", "required check", "human review"].includes(row.culpritSource ?? ""));
@@ -1429,10 +1466,16 @@ export class MergeBatch {
     if (state.mergeIntent === state.tip && state.batch) {
       const snapshot = await this.landingSnapshot(state, repository);
       if (snapshot.batch.state === "MERGED") return this.recordLanding(state, snapshot);
+      if (snapshot.batch.state === "CLOSED") await this.releaseLanding(state);
       if (snapshot.batch.state !== "OPEN" || snapshot.batch.baseRefName !== "main" || snapshot.batch.headRefOid !== state.tip) {
         throw new Error("Recorded merge attempt has an unexpected PR state, destination or head. Inspect the batch PR.");
       }
       throw new Error("Recorded merge attempt is still open. Inspect the batch PR and resume land after GitHub confirms the merge.");
+    }
+    if (state.landingReservation) {
+      if (state.mergeIntent || Date.now() < state.landingReservation.admitUntil)
+        throw new Error("Previous batch admission is unresolved. Retry land after the admission deadline.");
+      await this.releaseLanding(state);
     }
     const protection = JSON.parse(await this.gh(["api", `repos/${repository}/branches/main/protection`])) as {
       required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string; app_id?: number | null }[] };
@@ -1524,8 +1567,17 @@ export class MergeBatch {
         }
         // The patch chain was verified before the read and is immutable at
         // this SHA. Only the local checkout can have changed during the await.
-        this.assertTip(state);
-        state.mergeIntent = state.tip; this.save(state);
+        await this.reserveLanding(state, repository, before);
+        try {
+          const confirmed = await this.landingSnapshot(state, repository);
+          if (JSON.stringify(confirmed) !== JSON.stringify(before)) throw new Error("Batch targets changed during admission");
+          this.assertTip(state);
+          state.mergeIntent = state.tip;
+          this.save(state);
+        } catch (error) {
+          await this.releaseLanding(state);
+          throw error;
+        }
         try {
           await this.gh(["api", `repos/${repository}/pulls/${state.batch!.number}/merge`, "--hostname", "github.com",
             "--include", "-X", "PUT", "-f", "merge_method=rebase", "-f", `sha=${state.tip}`]);
@@ -1534,6 +1586,7 @@ export class MergeBatch {
           if (error instanceof MergeRefused) {
             delete state.mergeIntent;
             this.save(state);
+            await this.releaseLanding(state);
           }
           const outcome = await this.landingSnapshot(state, repository);
           if (outcome.batch.state === "MERGED") return this.recordLanding(state, outcome);
@@ -1576,6 +1629,7 @@ export class MergeBatch {
     clean.forEach((row, index) => { row.status = "merged"; row.commit = commits[index]!; });
     state.landed = true; this.save(state);
     await this.closeOriginals(state);
+    await this.releaseLanding(state);
     return state;
   }
 
@@ -1686,6 +1740,29 @@ export class MergeBatch {
     this.save(state);
     return state;
   }
+}
+
+export function viewerLandingAdmission(env: Readonly<Record<string, string | undefined>> = process.env): LandingAdmission {
+  const request = async (body: LandingReservation & { action: "reserve" | "release"; admitUntil?: number; targets?: LandingTarget[] }) => {
+    const endpoint = new URL("/api/forge/batch-landing", viewerControlOrigin(env));
+    if (endpoint.protocol !== "http:" || !["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname)) {
+      throw new Error("Batch landing requires the local Viewer control endpoint");
+    }
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: env.LLV_SPAWN_CAPABILITY ?? "" },
+      body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(35_000),
+    });
+    const result = await response.json().catch(() => null) as { ok?: boolean; error?: string } | null;
+    if (!response.ok || result?.ok !== true) {
+      const message = result?.error ?? `Viewer batch landing admission failed (HTTP ${response.status})`;
+      throw response.status === 409 ? new BatchAdmissionRefused(message) : new Error(message);
+    }
+  };
+  return {
+    reserve: (reservation, targets) => request({ ...reservation, action: "reserve", targets }),
+    release: ({ id, repository }) => request({ id, repository, action: "release" }),
+  };
 }
 
 function testDecisionReport(decisions: BatchTestDecision[], log: AttributionRecord[]): string[] {

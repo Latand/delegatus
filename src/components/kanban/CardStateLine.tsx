@@ -10,6 +10,7 @@ import { fmtAgeSeconds } from "@/components/utils";
 import { useLocale } from "@/lib/i18n";
 import type { TaskPriority } from "@/lib/tasks/types";
 
+import { integrationPresentation, laneMergeWord } from "@/components/pipelines/pipelineBlockModel";
 import { cardStatePopover, cardStateText, type CardState } from "./cardState";
 import { progressLine, TaskProgressBar, type CardProgress } from "./TaskProgressBar";
 
@@ -202,7 +203,20 @@ export function CardStateLine({ state, nowMs, title, motion, priority, spend, on
   const timed = state.subject.kind === "lane" && state.subject.lane.retryAtMs !== null;
   const age = text && !timed && state.sinceMs !== null ? fmtAgeSeconds(Math.max(0, (nowMs - state.sinceMs) / 1000)) : "";
   const prio = priority ? <PriorityMark priority={priority} /> : null;
-  const sentence = text ? (
+  const lane = state.subject.kind === "lane" ? state.subject.lane.pipeline : null;
+  const integration = lane && integrationPresentation(t, lane);
+  const word = lane && laneMergeWord(lane);
+  const sentence = lane && integration ? (
+    <span className="card-state-words" data-integration="" data-card-state-text="">
+      <span data-merge-state={word}>{integration.status}</span>
+      {integration.reason && <span data-merge-stop={word === "stopped" ? lane.id : undefined}
+        data-merge-note={word === "stopped" ? undefined : "waiting"}>{integration.reason}</span>}
+      <span data-merge-note={word === "merged" ? "merged" : undefined}>
+        {integration.owner}{age && <span className="card-state-age"> · {age}</span>}
+      </span>
+      {!!lane.merge?.optionalFailedChecks?.length && <span data-merge-note="optional-failures">{t("integration.optional")}</span>}
+    </span>
+  ) : text ? (
     <span className="card-state-words" data-card-state-text="">
       {text}
       {age ? <span className="card-state-age"> · {age}</span> : null}

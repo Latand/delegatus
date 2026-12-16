@@ -121,6 +121,7 @@ function validEntry(value: unknown): ForgeRepositoryEntry | null {
       state: pr.state,
       closes: Array.isArray(pr.closes) ? pr.closes.filter((n): n is number => Number.isSafeInteger(n) && n > 0) : [],
       checkedAt: typeof pr.checkedAt === "string" ? pr.checkedAt : "",
+      ...(typeof pr.baseRefName === "string" && pr.baseRefName ? { baseRefName: pr.baseRefName } : {}),
       ...(typeof pr.headRefOid === "string" && pr.headRefOid ? { headRefOid: pr.headRefOid } : {}),
       ...(typeof pr.title === "string" ? { title: pr.title } : {}),
       ...(typeof pr.mergedAt === "string" && pr.mergedAt ? { mergedAt: pr.mergedAt } : {}),

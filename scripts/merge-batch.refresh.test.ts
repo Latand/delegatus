@@ -186,7 +186,7 @@ test.each(["candidate privacy", "body privacy", "create", "edit", "reviews", "me
       || (boundary === "body privacy" && args.includes("--paths")))) advance();
     return result;
   };
-  const state = await new MergeBatch(f.repo, f.batch.stateFile, run, undefined, async () => {}, () => FIXED_CARRY_TIME).land();
+  const state = await new MergeBatch(f.repo, f.batch.stateFile, run, undefined, async () => {}, () => FIXED_CARRY_TIME, f.batch.admission).land();
   expect(moved).toBeTrue(); expect(state.refreshes).toBe(0);
   const carries = state.gated!.carried!;
   expect(carries.at(-1)!.main).toBe(state.base);

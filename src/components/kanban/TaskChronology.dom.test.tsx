@@ -118,3 +118,25 @@ test("the link opens the fold over its target, brings it to the middle, focuses 
     expect(review.classList.contains("landed")).toBe(false);
   } finally { dom.HTMLElement.prototype.scrollIntoView = original; }
 });
+
+test("merge events omit check identifiers and each stop menu still opens its own lane", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  mounted = createRoot(host);
+  const stops = PIPELINES.map(({ id }) => ({
+    kind: "merge-stopped" as const, key: id, atMs: T0, pipelineId: id, stageId: null, attempt: null, stop: true as const,
+    mergeReason: `the PR is a draft: waiting for check-${id}`,
+  }));
+  const opened: string[] = [];
+  flushSync(() => mounted!.render(
+    <TaskChronology entries={stops} pipelines={PIPELINES} nowMs={T0}
+      onOpen={() => undefined} onStopMenu={id => opened.push(id)} />,
+  ));
+  for (const id of ["a", "b"]) {
+    const row = entry(host, id)!;
+    expect(row.textContent).not.toContain("check-");
+    expect(row.textContent).toContain("Merge stopped");
+    row.querySelector<HTMLButtonElement>("[data-chronology-stop-menu]")!.click();
+  }
+  expect(opened).toEqual(["a", "b"]);
+});

@@ -6,7 +6,12 @@ import { NextRequest } from "next/server";
 import { POST } from "@/app/api/pipelines/tick/route";
 import { controllerFileScan, FlowPipelineController } from "@/lib/pipelines/controller";
 import { statePath } from "@/lib/configDir";
+import { DeadlineExceededError } from "@/lib/deadline";
 import { passState } from "@/lib/maintenance/passLedger";
+import { productionLivenessSources } from "@/lib/lifecycle/liveness";
+import { completedScanForMcp } from "@/lib/mcp/completedScan";
+import { postSnapshot } from "@/app/api/agent/snapshot/handler";
+import { resetPresenceForTest, upsertPresence } from "@/lib/view/presenceStore";
 import { coordinatedFileScan } from "./scanCoordinator";
 import {
   cachedFileScan,
@@ -25,6 +30,100 @@ afterEach(() => {
   setFileScanRunnerForTests(null);
   setFileCatalogMembershipProbeForTests(null);
   resetFilesRouteCacheForTests();
+});
+
+test.each(["memory-cap", "time-cap"] as const)("%s retains a warned catalog for every reader and holds one shared retry", async (cap) => {
+  const previous = process.env.LLV_STATE_DIR;
+  fs.mkdirSync(statePath(), { recursive: true });
+  const directory = fs.mkdtempSync(path.join(statePath(), "scan-limit-"));
+  process.env.LLV_STATE_DIR = directory;
+  let now = 100_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  let scans = 0, membership = "first";
+  const started = Promise.withResolvers<void>();
+  const replacement = Promise.withResolvers<FileScanSnapshot>();
+  const row = { path: "/sessions/retained.jsonl", root: "codex-sessions", name: "retained.jsonl",
+    project: "repo-fixture", title: "Retained", firstPrompt: "", engine: "codex", kind: "session",
+    fmt: "codex", mtime: 1, size: 1, parent: null, activity: "idle", proc: null,
+    pid: null, model: null, pendingQuestion: null, waitingInput: null } as const;
+  const original = { files: [{ ...row }], projectCatalog: [{ project: "retained", smt: 1, conversations: 1 }], complete: true };
+  setFileCatalogMembershipProbeForTests(async () => membership);
+  setFileScanRunnerForTests(async (_intent, _options, _signal, metrics) => {
+    if (++scans === 1) return original;
+    if (scans === 2) {
+      if (cap === "time-cap") throw new DeadlineExceededError("worker deadline", 300_000);
+      metrics!.failure = "memory-cap";
+      throw new Error("worker exceeded its cap");
+    }
+    started.resolve();
+    return replacement.promise;
+  });
+  const within = async <T,>(read: Promise<T>): Promise<T> => {
+    const timer = Promise.withResolvers<never>();
+    const handle = setTimeout(() => timer.reject(new Error("reader waited for the held retry")), 2_000);
+    try { return await Promise.race([read, timer.promise]); } finally { clearTimeout(handle); }
+  };
+  try {
+    await completedFileScan();
+    membership = "second";
+    now += 10_000;
+    const failedAt = now;
+    const retained = await completedFileScan();
+    expect(retained).toMatchObject({ generation: 1, cacheStatus: "stale", warning: cap, snapshot: original });
+    expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: failedAt + 30_000, last: { outcome: cap } });
+
+    // The pause is shared: readers keep the catalog, and no caller launches a worker.
+    now = failedAt + 29_999;
+    await expect(coordinatedFileScan({ persist: true, join: false }, async () => { throw new Error("worker launched during the pause"); })).rejects.toMatchObject({ code: "FILE_SCAN_INCOMPLETE" });
+    expect(await completedScanForMcp()).toMatchObject({ warning: cap, cacheStatus: "stale", snapshot: original });
+    expect(await cachedFileScan()).toMatchObject({ warning: cap, generation: 1 });
+    await expect(completedScanForMcp({ allowStaleOnCap: false })).rejects.toMatchObject({ name: "McpUnadmittedRefusal" });
+    expect(scans).toBe(2);
+
+    // At expiry the first eligible reader starts the single retry.
+    now = failedAt + 30_000;
+    expect(await cachedFileScan()).toMatchObject({ warning: cap, generation: 1, snapshot: original });
+    await started.promise;
+    expect(scans).toBe(3);
+
+    // While that retry is held, waiting readers answer from the retained catalog.
+    resetPresenceForTest();
+    upsertPresence({
+      schemaVersion: 1, viewSessionId: "view", deviceId: "desktop", device: { kind: "desktop", browser: "chrome" },
+      visibility: "visible", sequence: 1, inputSequence: 1, project: null, mode: "scheme",
+      viewport: { width: 800, height: 600, dpr: 1 }, camera: null, focusedPath: null,
+      selectedPaths: [], visiblePaths: [row.path], board: { renderedRevision: 1, durableRevision: 1, sync: "current" },
+    });
+    expect(await within(completedFileScan())).toMatchObject({ generation: 1, warning: cap, snapshot: original });
+    expect(await within(completedScanForMcp({ signal: new AbortController().signal })))
+      .toMatchObject({ generation: 1, warning: cap, snapshot: original });
+    const response = await within(postSnapshot(new NextRequest("http://127.0.0.1:8898/api/agent/snapshot", {
+      method: "POST", headers: { host: "127.0.0.1:8898" },
+      body: JSON.stringify({ schemaVersion: 1, scope: { kind: "visible" }, text: { include: false } }),
+    }), {
+      completedFileScan, overlaySnapshotSessionTitles: () => {}, snapshotDeadlineMs: 1_000, scheduler: { setTimeout, clearTimeout },
+    }));
+    expect(response.status).toBe(200);
+    const served = await response.json() as { conversations: Array<{ path: string }>; scanner: Record<string, unknown> };
+    expect(served.conversations.map((entry) => entry.path)).toEqual([row.path]);
+    expect(served.scanner).toMatchObject({ warning: cap, entryCount: 1 });
+    expect(served.scanner.ageMs).toBeGreaterThanOrEqual(30_000);
+    expect(scans).toBe(3);
+
+    const recovered = completedFileScan();
+    replacement.resolve({ files: [], projectCatalog: [], complete: true });
+    await recovered;
+    expect((await completedFileScan()).warning).toBeUndefined();
+    expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: null, last: { outcome: "done" } });
+    expect(scans).toBe(3);
+  } finally {
+    replacement.resolve(original);
+    resetPresenceForTest();
+    clock.mockRestore();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("a failed membership generation keeps an owned copy of the last good inventory and recovers", async () => {
@@ -247,6 +346,38 @@ test("a controller failure during the membership probe keeps a browser read on t
     expect(passState("file-scan")).toMatchObject({ failures: 1, last: { trigger: "controller" } });
   } finally {
     probe.resolve("changed");
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["memory-cap", "time-cap"] as const)("MCP inventory selection joins a retry that fails with a %s and reports the retained rows as stale", async (cap) => {
+  const previous = process.env.LLV_STATE_DIR;
+  fs.mkdirSync(statePath(), { recursive: true });
+  const directory = fs.mkdtempSync(path.join(statePath(), "scan-inventory-"));
+  process.env.LLV_STATE_DIR = directory;
+  let membership = "first", scans = 0;
+  const row = { path: "/sessions/retained.jsonl", root: "codex-sessions", name: "retained.jsonl",
+    project: "repo-fixture", title: "Retained", firstPrompt: "", engine: "codex", kind: "session",
+    fmt: "codex", mtime: 1, size: 1, parent: null, activity: "idle", proc: null,
+    pid: null, model: null, pendingQuestion: null, waitingInput: null } as const;
+  setFileCatalogMembershipProbeForTests(async () => membership);
+  setFileScanRunnerForTests(async (_intent, _options, _signal, metrics) => {
+    if (++scans === 1) return { files: [{ ...row }], projectCatalog: [], complete: true };
+    if (cap === "time-cap") throw new DeadlineExceededError("worker deadline", 300_000);
+    metrics!.failure = "memory-cap";
+    throw new Error("worker exceeded its cap");
+  });
+  try {
+    await completedFileScan();
+    membership = "second";
+    const sources = productionLivenessSources({ completedFileScan: completedScanForMcp, catalogBudgetMs: 650 });
+    const selected = await sources.selectInventory!({ limit: 5 }, {});
+    expect(selected).toMatchObject({ cacheStatus: "stale", entries: [{ path: row.path }] });
+    expect(passState("file-scan").last?.outcome).toBe(cap);
+    expect(scans).toBe(2);
+  } finally {
     if (previous === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previous;
     fs.rmSync(directory, { recursive: true, force: true });

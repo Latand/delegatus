@@ -2435,3 +2435,13 @@
   .kb .draft-acts { justify-content: flex-end; }
   .kb .draft-acts .hint.keys { display: none; }
 }
+
+.card-state .card-state-words[data-integration]:not(.motion) {
+  display: block;
+  white-space: pre-line;
+  overflow: visible;
+  color: var(--color-secondary);
+}
+.card-state-words[data-integration] > span { display: block; }
+.card-state-words[data-integration] > [data-merge-state] { color: var(--color-primary); font-weight: 600; }
+.card-state-pop [data-card-state-pop] { white-space: pre-line; overflow-wrap: anywhere; }

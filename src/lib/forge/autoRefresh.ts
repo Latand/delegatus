@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CreatePipelineRequest, Pipeline, PipelineRefresh } from "@/lib/pipelines/types";
 import type { MergeOnReviewSetting } from "@/lib/projects/settings";
-import { mergeEligible } from "./autoMerge";
+import { mergeEligible, mergePolicyCurrent } from "./autoMerge";
 import { pipelineHasPullRequest } from "./resolve";
 
 export type RefreshLineage = { srcPath: string | null; srcConversationId: string | null; srcDeputyConversationId?: string };
@@ -26,10 +26,11 @@ export function deliveryOwnership(lane: Pipeline, pipelines: readonly Pipeline[]
     || current.delivery?.target.branch !== delivery?.target.branch || current.delivery?.target.remote !== delivery?.target.remote
     || current.delivery?.target.repository !== delivery?.target.repository || current.delivery?.target.pr !== delivery?.target.pr
     || current.delivery?.active || current.delivery?.disposition !== "owner" || !mergeEligible(current)) return false;
-  if (!setting.enabled || !mergeEligible(lane) || !delivery || delivery.disposition !== "owner" || delivery.active
+  if (!mergePolicyCurrent(lane, setting) || !mergeEligible(lane) || !delivery || delivery.disposition !== "owner" || delivery.active
     || !merge?.prNumber) return false;
   return !pipelines.some((other) => {
-    if (other.id === lane.id || other.hiddenAt || other.state === "completed" || other.state === "closed") return false;
+    if (other.id === lane.id || other.delivery?.disposition === "comparison"
+      || (other.state === "completed" || other.state === "closed") && other.delivery?.operation?.state !== "running") return false;
     const target = other.delivery?.target;
     return (target?.repository === delivery.target.repository && target.branch === delivery.target.branch)
       || pipelineHasPullRequest(other, merge.repository, merge.prNumber!);

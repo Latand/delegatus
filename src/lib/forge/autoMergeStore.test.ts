@@ -22,7 +22,7 @@ const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, merg
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
 const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
-const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
+const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, createPipelineWithDelivery, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines, reserveBatchLanding, releaseBatchLanding } = await import("@/lib/pipelines/store");
 const { mergeOnReviewSetting, resetProjectSettingsForTests, setMergeOnReview } = await import("@/lib/projects/settings");
 const { laneNeed } = await import("@/components/attention/needReason");
 const { pipelineAnswers } = await import("@/components/pipelines/pipelineBlockModel");
@@ -70,6 +70,46 @@ const T0 = Date.parse("2026-09-25T10:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
 const BUILDER = { engine: "claude", model: null, effort: null, roleId: null, access: "read-write", promptScaffold: null };
 const REVIEWER = { ...BUILDER, access: "read-only" };
+
+test("an in-flight merge reservation fences a new refresh claim until its receipt settles", async () => {
+  const reservation = completedLane("merge-reservation");
+  const admission = mergeAdmission(reservation, T0, {
+    setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+    pullRequestOf: () => ({ repository: REPO, number: 637 }), hasPublishedPrototype: () => false,
+  });
+  if (!("merge" in admission)) throw new Error(admission.reason);
+  reservation.merge = admission.merge;
+  reservation.merge.state = "merging";
+  savePipelines([reservation]);
+
+  const refresh = buildPipeline({ id: "refresh-during-merge", task: "Refresh the pull request", project: PROJECT, repoDir: "/repo",
+    stages: [], srcPath: null, srcConversationId: null, now: iso(T0), state: "draft" });
+  const target = { repository: PROJECT, remote: `https://github.com/${REPO}.git`, branch: "refs/heads/review-target", pr: 637, prRepository: REPO };
+  await expect(createPipelineWithDelivery(refresh, target, false, { requireOwner: true }))
+    .rejects.toThrow("PR merge is in flight in lane merge-reservation");
+
+  reservation.merge.state = "blocked";
+  savePipelines([reservation]);
+  const released = buildPipeline({ id: "refresh-after-merge", task: "Refresh the pull request", project: PROJECT, repoDir: "/repo",
+    stages: [], srcPath: null, srcConversationId: null, now: iso(T0), state: "draft" });
+  await expect(createPipelineWithDelivery(released, target, false, { requireOwner: true })).resolves.toMatchObject({
+    id: "refresh-after-merge", delivery: { active: true, disposition: "owner" },
+  });
+});
+
+test("a batch holds both landing keys against deliveries and other batches until release", async () => {
+  const member = { prRepository: REPO, prNumber: 42, headRepository: REPO, branch: "refs/heads/topic" };
+  const target = { repository: PROJECT, remote: "https://github.com/acme/widgets.git", branch: member.branch };
+  const lane = buildPipeline({ id: "writer", task: "Update topic", project: PROJECT, repoDir: "/repo",
+    stages: [], srcPath: null, srcConversationId: null, now: iso(T0), state: "draft" });
+  expect(await reserveBatchLanding("first", REPO, [member])).toBeNull();
+  try {
+    expect(await reserveBatchLanding("second", REPO, [{ ...member, branch: "refs/heads/other" }])).toContain("overlaps");
+    await expect(createPipelineWithDelivery(lane, target, false, { requireOwner: true })).rejects.toThrow("in flight");
+  } finally { await releaseBatchLanding("first", REPO); }
+  await createPipelineWithDelivery(lane, target, false, { requireOwner: true });
+  expect(await reserveBatchLanding("second", REPO, [member])).toContain("active delivery");
+});
 
 function markedTask(lane: Pipeline): string {
   const task = mutateTasks((tasks) => {
@@ -134,6 +174,19 @@ function completedLane(id: string): Pipeline {
   } as unknown as Pipeline;
 }
 
+function readinessResponse(head: string, name = "ci", fork = false) {
+  const nodes = [{ __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SUCCESS" }];
+  return JSON.stringify({ data: { repository: { pullRequest: {
+    id: "fixture", state: "OPEN", headRefOid: head, isDraft: false, baseRefName: "main",
+    ...(fork && { headRefName: "reviewed", headRepository: { name: "widgets" },
+      headRepositoryOwner: { login: "fork" }, isCrossRepository: true }),
+    mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", baseRef: { target: { oid: "1".repeat(40) } },
+    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { contexts: {
+      totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes,
+    } } } }] },
+  } } } });
+}
+
 function gitOnlyFixture(id: string) {
   const directory = fs.mkdtempSync(path.join(sandbox, "git-only-"));
   const bare = path.join(directory, "remote.git"), repo = path.join(directory, "repo"), work = `${repo}-pipeline-${id}`;
@@ -169,6 +222,115 @@ function gitOnlyFixture(id: string) {
   return { directory, bare, work, base, head, git, lane };
 }
 
+test("an old draft block resumes through a real Git update, fresh checks and one exact landing across restarts", async () => {
+  const { directory, work, bare, git, lane, head } = gitOnlyFixture("draft-resume");
+  try {
+    git(work, "checkout", "main");
+    fs.writeFileSync(path.join(work, "other.txt"), "base change\n");
+    git(work, "add", "other.txt");
+    git(work, "commit", "-m", "advance base");
+    git(work, "push", "origin", "main");
+    const base = git(work, "rev-parse", "HEAD");
+    git(directory, "clone", bare, lane.repoDir);
+    Object.assign(lane.delivery!.target, { pr: 17, prRepository: REPO });
+    const admission = mergeAdmission(lane, T0, {
+      setting: () => ({ enabled: true, changedAt: iso(T0 - 7200000), changedBy: "operator" }),
+      pullRequestOf: () => ({ repository: REPO, number: 17 }), hasPublishedPrototype: () => false,
+    });
+    if (!("merge" in admission)) throw new Error(admission.reason);
+    lane.merge = { ...admission.merge, state: "blocked", blockedAt: iso(T0), reason: MERGE_REASONS.draft };
+    savePipelines([lane]);
+    const effects: string[] = [];
+    const tick = async (phase: number) => {
+      const child = Bun.spawn([process.execPath, "-e", `
+        import { execFileSync } from "node:child_process";
+        import { loadPipelines } from "./src/lib/pipelines/store";
+        import { productionAutoMergePorts, sweepAutoMerge } from "./src/lib/forge/autoMerge";
+        import { planBaseUpdate, pushBaseUpdate } from "./src/lib/forge/baseUpdate";
+        const effects = ${JSON.stringify(effects)}, start = effects.length;
+        const bare = ${JSON.stringify(bare)}, repo = ${JSON.stringify(lane.repoDir)}, phase = ${phase};
+        const git = (...args) => execFileSync("git", args, { cwd: bare, encoding: "utf8", stdio: ["ignore","pipe","pipe"] }).trim();
+        const head = git("rev-parse", "refs/heads/delivery"), base = git("rev-parse", "refs/heads/main");
+        const guard = request => {
+          if (request.remote !== bare || request.repoDir !== repo) throw Error("non-fixture repository");
+        };
+        const status = phase === 2 ? "IN_PROGRESS" : "COMPLETED";
+        const nodes = [{ __typename: "CheckRun", name: "ci", status, conclusion: status === "COMPLETED" ? "SUCCESS" : null }];
+        const view = () => ({
+          id: "fixture", headRefOid: head, headRefName: "delivery", isCrossRepository: false,
+          state: base === head ? "MERGED" : "OPEN", mergeCommit: base === head ? { oid: head } : null,
+          baseRefName: "main", baseRef: { target: { oid: base } }, isDraft: !effects.includes("ready"),
+          mergeable: "MERGEABLE", mergeStateStatus: effects.includes("ready") ? "CLEAN" : "DRAFT",
+          statusCheckRollup: nodes, commits: { nodes: [{ commit: { oid: head,
+            statusCheckRollup: { contexts: { nodes, totalCount: 1, pageInfo: { hasNextPage: false } } } } }] },
+        });
+        const ports = productionAutoMergePorts({
+          loadPipelines, now: () => ${T0 + phase * MERGE_SETTLE_MS},
+          setting: () => ({ enabled: true, changedAt: "${iso(T0 - 7200000)}", changedBy: "operator" }),
+          pullRequestOf: () => ({ repository: "${REPO}", number: 17 }), cachedState: () => null,
+          log: () => {}, startRefresh: undefined,
+          updateBase: {
+            plan: request => { guard(request); return planBaseUpdate(request); },
+            push: async request => {
+              guard(request);
+              if (request.branch !== "refs/heads/delivery") throw Error("unexpected ref");
+              if (!phase) throw Error("interrupted before push");
+              await pushBaseUpdate(request);
+              effects.push("push:" + request.commit);
+            },
+          },
+          run: async args => {
+            if (args[0] === "pr" && args[1] === "view") return JSON.stringify(view());
+            if (args[0] === "repo") return '{"squashMergeAllowed":false,"mergeCommitAllowed":true}';
+            if (args[1] === "graphql") return JSON.stringify({ data: { repository: { pullRequest: view() } } });
+            if (args[1].includes("/reviews")) return "";
+            if (args.at(-1) === ".commit.sha") return base;
+            if (args[1].endsWith("/compare/" + base + "..." + head)) return git("merge-base", base, head);
+            if (args[1].includes("/rules/branches/")) return "[]";
+            if (args[1].includes("/branches/main")) return '[{"context":"ci","app_id":null}]';
+            throw Error("unexpected read " + args.join(" "));
+          },
+          write: async (args, repository, authorize) => {
+            if (repository !== "${REPO}") throw Error("non-fixture write");
+            authorize();
+            if (args[1] === "graphql" && args.some(arg => arg.includes("markPullRequestReadyForReview"))) {
+              effects.push("ready");
+              return "{}";
+            }
+            if (args[1] !== "merge" || args[2] !== "17" || !args.includes("--merge")
+              || args[args.indexOf("--match-head-commit") + 1] !== head) throw Error("unexpected write");
+            git("update-ref", "refs/heads/main", head, base);
+            effects.push("merge:" + head);
+            throw Error("HTTP 503: lost receipt");
+          },
+        });
+        await sweepAutoMerge(ports);
+        console.log(JSON.stringify({ merge: loadPipelines()[0].merge, writes: effects.slice(start) }));
+      `], { env: { ...process.env, LLV_STATE_DIR: sandbox, GIT_ALLOW_PROTOCOL: "file" }, stdout: "pipe", stderr: "pipe" });
+      const [code, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      expect(code, error).toBe(0);
+      const result = JSON.parse(output);
+      effects.push(...result.writes);
+      return result.merge;
+    };
+    const plan = await tick(0);
+    expect(plan).toMatchObject({ state: "updating", updates: [{ head: null, base }] });
+    const update = plan.updates[0].commit;
+    expect(effects).toEqual([]);
+    await tick(1);
+    expect(effects).toEqual(["push:" + update]);
+    expect(git(bare, "show", "-s", "--format=%P", "delivery")).toBe(head + " " + base);
+    expect(await tick(2)).toMatchObject({ state: "waiting-checks", chain: [head, update], headSeenAt: iso(T0 + 2 * MERGE_SETTLE_MS) });
+    expect(effects).toEqual(["push:" + update]);
+    await tick(3);
+    expect(effects).toEqual(["push:" + update, "ready"]);
+    await tick(4);
+    expect(await tick(5)).toMatchObject({ state: "merged", mergedHead: update });
+    expect(effects).toEqual(["push:" + update, "ready", "merge:" + update]);
+    expect(git(bare, "show", "main:change.txt")).toBe("reviewed change");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+}, 30000);
+
 function gitOnlyHostedEvidence(head: string, conclusion: "success" | "failure" | "pending" = "success") {
   return async (args: string[]) => {
     const endpoint = args[1] ?? "";
@@ -185,6 +347,76 @@ function gitOnlyHostedEvidence(head: string, conclusion: "success" | "failure" |
   };
 }
 
+test.each(["accepted", "lost reply"] as const)("direct landing fences claims and takeover until the receipt (%s)", async outcome => {
+  resetAutoMergeForTests();
+  savePipelines([completedLane("direct-merge")]);
+  const branch = { repository: PROJECT, remote: "ssh://github.com/Fork/Widgets.git", branch: "refs/heads/reviewed" };
+  const numbered = { ...branch, branch: "refs/heads/other", prRepository: REPO, pr: 7 };
+  const draft = (id: string) => buildPipeline({ id, task: id, project: PROJECT, repoDir: "/repo", stages: [],
+    srcPath: null, srcConversationId: null, now: iso(T0), state: "draft" });
+  const comparison = await createPipelineWithDelivery(draft("direct-comparison"), branch, true);
+  const sent = Promise.withResolvers<void>(), response = Promise.withResolvers<void>();
+  const reading = Promise.withResolvers<void>(), receipt = Promise.withResolvers<void>();
+  let clock = T0, writes = 0, merged = outcome === "accepted";
+  const ports = productionAutoMergePorts({
+    now: () => clock, loadPipelines, cachedState: () => null,
+    pullRequestOf: lane => lane.id === "direct-merge" ? { repository: REPO, number: 7 } : null,
+    setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+    run: async args => {
+      if (args[1] === "graphql") return readinessResponse(HEAD, "ci", true);
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
+      if (args[0] === "pr" && args[1] === "view") {
+        if (writes) { reading.resolve(); await receipt.promise; }
+        return JSON.stringify({ state: writes && merged ? "MERGED" : "OPEN", isDraft: false, headRefOid: HEAD,
+          headRefName: "reviewed", headRepository: { name: "widgets" }, headRepositoryOwner: { login: "fork" }, isCrossRepository: true,
+          baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+          ...(writes && merged ? { mergeCommit: { oid: "e".repeat(40) } } : {}),
+          statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] });
+      }
+      if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
+      if (args[1]?.includes("/reviews")) return "";
+      if (args[1]?.includes("/branches/")) return "[]";
+      throw new Error("unexpected forge read");
+    },
+    write: async (args, _repo, beforeDispatch) => {
+      beforeDispatch?.();
+      expect(args.at(-1)).toBe(HEAD);
+      writes++;
+      sent.resolve();
+      await response.promise;
+      if (outcome === "lost reply") throw new Error("HTTP 503: Service Unavailable");
+      return "";
+    },
+  });
+  await sweepAutoMerge(ports);
+  clock += MERGE_SETTLE_MS;
+  const landing = sweepAutoMerge(ports);
+  try {
+    await Promise.race([sent.promise, landing.then(() => { throw new Error("merge did not dispatch"); })]);
+    await expect(createPipelineWithDelivery(draft("numbered-claim"), numbered)).rejects.toThrow("merge is in flight");
+    await expect(createPipelineWithDelivery(draft("branch-claim"), branch)).rejects.toThrow("merge is in flight");
+    await expect(takeoverPipelineDelivery(comparison.id, comparison.delivery!.ownerId, comparison.delivery!.epoch, "test takeover", null))
+      .resolves.toMatchObject({ status: 409, error: expect.stringContaining("merge is in flight") });
+    response.resolve();
+    await reading.promise;
+    await expect(createPipelineWithDelivery(draft("during-receipt"), branch)).rejects.toThrow("merge is in flight");
+  } finally {
+    response.resolve();
+    receipt.resolve();
+    await landing;
+  }
+  if (outcome === "lost reply") {
+    expect(loadPipelines().find(lane => lane.id === "direct-merge")?.merge).toMatchObject({ state: "merging" });
+    await expect(createPipelineWithDelivery(draft("after-stale-readback"), branch)).rejects.toThrow("merge is in flight");
+    merged = true;
+    clock += MERGE_POLL_MS;
+    await sweepAutoMerge(ports);
+  }
+  expect(writes).toBe(1);
+  expect(loadPipelines().find(lane => lane.id === "direct-merge")?.merge).toMatchObject({ state: "merged", mergedHead: HEAD });
+  expect((await createPipelineWithDelivery(draft("branch-after-receipt"), branch)).delivery?.disposition).toBe("owner");
+});
+
 test.each(["OPEN", "MERGED", "CLOSED", "read-error"])("a real closed merge record reconciles %s after a fresh process reads it", async terminal => {
   resetAutoMergeForTests();
   savePipelines([completedLane("retained-owner")]);
@@ -196,6 +428,8 @@ test.each(["OPEN", "MERGED", "CLOSED", "read-error"])("a real closed merge recor
     now: () => clock, loadPipelines, cachedState: () => null, pullRequestOf: () => ({ repository: REPO, number: 7 }),
     setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }), log: () => undefined,
     run: async args => {
+      if (args[1] === "graphql") return readinessResponse(HEAD);
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
       if (args[0] === "pr" && args[1] === "view") return JSON.stringify(view);
       if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
       if (args[1]?.includes("/reviews")) return "";
@@ -397,6 +631,8 @@ describe("global merge admission", () => {
             pullRequestOf: () => ({ repository: REPO, number: 17 }), cachedState: () => null,
             setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
             run: async args => {
+              if (args[1] === "graphql") return readinessResponse(fixture.head);
+              if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
               if (args[0] === "pr") return JSON.stringify({ state: forgeWrites ? "MERGED" : "OPEN", isDraft: false,
                 headRefOid: fixture.head, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
                 mergeCommit: forgeWrites ? { oid: fixture.head } : null, mergedAt: forgeWrites ? iso(T0) : null,
@@ -429,6 +665,8 @@ describe("global merge admission", () => {
         pullRequestOf: () => ({ repository: REPO, number: 17 }), cachedState: () => null,
         setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
         run: async args => {
+          if (args[1] === "graphql") return readinessResponse(fixture.head);
+          if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
           if (args[0] === "pr") return JSON.stringify({ state: writes ? "MERGED" : "OPEN", isDraft: false,
             headRefOid: fixture.head, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
             mergeCommit: writes ? { oid: fixture.head } : null, mergedAt: writes ? iso(T0) : null,
@@ -477,7 +715,8 @@ describe("global merge admission", () => {
         clock += MERGE_POLL_MS;
       }
       expect(forgeReads).toBeGreaterThan(0);
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", gitOnly: true });
+      expect(loadPipelines()[0]!.merge?.gitOnly).not.toBe(true);
+      expect(loadPipelines()[0]!.merge?.readFailures).toBeGreaterThan(0);
       expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
       expect(loadTasks().find(task => task.id === taskId)?.status).not.toBe("done");
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
@@ -640,10 +879,11 @@ process.exit(1);
         await sweepTaskFinishes(ports);
         clock += MERGE_POLL_MS;
       }
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", gitOnly: true });
+      expect(loadPipelines()[0]!.merge?.gitOnly).not.toBe(true);
+      expect(loadPipelines()[0]!.merge?.readFailures).toBeGreaterThan(0);
       expect(fixture.git(upstream, "--git-dir", upstream, "rev-parse", "refs/heads/main")).toBe(fixture.base);
       expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", repository: "upstream/widgets", gitOnly: true,
+      expect(loadPipelines()[0]!.merge).toMatchObject({ repository: "upstream/widgets", prNumber: 17,
         reviewedHead: fixture.head });
       expect(loadTasks().find(task => task.id === taskId)?.status).not.toBe("done");
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
@@ -993,6 +1233,8 @@ test("transient backoff yields to a healthy follower across fresh processes and 
       pullRequestOf: lane => ({ repository: "acme/widgets", number: lane.id === "read-recovery" ? 7 : 8 }),
       cachedState: () => null, log: () => {},
       run: async args => {
+        if (args[1] === "graphql") return ${JSON.stringify(readinessResponse(HEAD))};
+        if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
         reads++;
         if (args[0] === "pr" && args[1] === "view" && args[2] === "7") failedReads++;
         if (!recovering && args[0] === "pr" && args[1] === "view" && args[2] === "7") throw Object.assign(new Error("Command failed: gh"), { killed: true, signal: "SIGTERM" });
@@ -1067,6 +1309,8 @@ test.each([[12, 1], [21, 2]])("%s due failures yield to a healthy follower with 
       pullRequestOf: lane => ({ repository: "acme/widgets", number: lane.id === "healthy-follower" ? 99 : Number(lane.id.slice(7)) + 1 }),
       cachedState: () => null, log: () => {},
       run: async args => {
+        if (args[1] === "graphql") return ${JSON.stringify(readinessResponse(HEAD))};
+        if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
         if (args[0] === "pr" && args[1] === "view") {
           if (args[2] !== "99") {
             failures.push(Number(args[2]));
@@ -1133,6 +1377,8 @@ test.each(["conflict", "legacy optional failure"])("a stopped %s is stored and r
     cachedState: () => null,
     log: () => undefined,
     run: async (args) => {
+      if (args[1] === "graphql") return readinessResponse(HEAD);
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
       calls.push(args);
       if (args[0] === "pr" && args[1] === "view") {
         const merged = mergeState === "MERGED";
@@ -1202,7 +1448,7 @@ test.each(["conflict", "legacy optional failure"])("a stopped %s is stored and r
 
 test("Leave the PR open clears the need and the record stays blocked", async () => {
   const lane = { ...completedLane("pipe-leave"), merge: {
-    state: "blocked", by: null, repository: REPO, prNumber: 8, policyChangedAt: iso(T0), reviewedHead: HEAD, chain: [HEAD], updates: [],
+    state: "blocked", by: null, repository: REPO, prNumber: 8, policyChangedAt: iso(T0 - 7_200_000), reviewedHead: HEAD, chain: [HEAD], updates: [],
     seenChecks: [], head: HEAD, headSeenAt: iso(T0), lastChecks: [], readAt: iso(T0), nextReadAt: null, readFailures: 0, requestedAt: iso(T0),
     mergedHead: null, mergeCommit: null, method: null, mergedAt: null, attempts: 0, reason: MERGE_REASONS.noChecks, blockedAt: iso(T0), updatedAt: iso(T0),
   } } as Pipeline;
@@ -1238,6 +1484,8 @@ test("a completed lane with no PR keeps its task open, persists a visible block,
   const ports = productionAutoMergePorts({
     now: () => clock, loadPipelines, cachedState: () => null,
     run: async (args) => {
+      if (args[1] === "graphql") return readinessResponse(HEAD);
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
       calls.push(args);
       if (args[0] === "pr" && args[1] === "view") {
         expect(args[2]).toBe("7");
@@ -1303,6 +1551,8 @@ test("a human change request persists, and retry-merge waits for that reviewer's
   const ports = productionAutoMergePorts({
     now: () => clock, loadPipelines, pullRequestOf: () => ({ repository: REPO, number: 7 }), cachedState: () => null,
     run: async (args) => {
+      if (args[1] === "graphql") return readinessResponse(HEAD);
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
       if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
         state: merged ? "MERGED" : "OPEN", isDraft: false, headRefOid: HEAD, baseRefName: "main",
         mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewDecision: "",
@@ -1701,8 +1951,38 @@ test.each(["queued", "checking", "waiting-checks", "updating", "merging", "refre
   });
 
 describe("refresh retry recovery", () => {
+  test("retry-merge cannot bypass a different lane's active PR delivery", async () => {
+    resetAutoMergeForTests();
+    setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
+    const legacy = completedLane("legacy-merge");
+    legacy.workLinks = [{ kind: "pr", repository: REPO, number: 7, addedAt: iso(T0), addedBy: "operator" }];
+    savePipelines([legacy]);
+    const owner = claimedLane("open-pr-owner", { repository: PROJECT, remote: `https://github.com/${REPO}.git`, branch: "refs/heads/delivery", pr: 7 });
+    owner.state = "running";
+    owner.closedAt = null;
+    owner.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
+    savePipelines([legacy, owner]);
+    const writes: string[][] = [];
+    const ports = productionAutoMergePorts({ loadPipelines, now: () => T0, cachedState: () => null,
+      write: async args => { writes.push(args); return ""; }, log: () => undefined,
+      run: async () => { throw new Error("the known delivery owner holds this merge before the forge read"); } });
+    await sweepAutoMerge(ports);
+    const retryable = loadPipelines();
+    Object.assign(retryable.find(row => row.id === legacy.id)!.merge!, { state: "blocked", reason: MERGE_REASONS.conflict });
+    savePipelines(retryable);
+
+    const retried = await patchPipeline(legacy.id, { action: "retry-merge" }, { now: () => iso(T0) } as never);
+    expect(retried.pipeline?.merge).toMatchObject({ state: "queued", attempts: 1 });
+    await sweepAutoMerge(ports);
+    expect(loadPipelines().find(row => row.id === legacy.id)?.merge).toMatchObject({
+      state: "queued", reason: `Waiting for delivery lane ${owner.id} to finish`,
+    });
+    expect(writes).toEqual([]);
+  });
+
   async function waitingRefresh(state: Pipeline["state"]) {
     resetAutoMergeForTests();
+    savePipelines([]);
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
     const parent = claimedLane("refresh-parent", { repository: PROJECT, remote: `https://github.com/${REPO}.git`, branch: "refs/heads/refresh-parent", pr: 7 });
     parent.workLinks = [{ kind: "pr", repository: REPO, number: 7, addedAt: iso(T0), addedBy: "operator" }];
@@ -1759,7 +2039,7 @@ describe("refresh retry recovery", () => {
         await sweepAutoMerge(ports);
         const rows = loadPipelines();
         const parent = rows.find(row => row.id === waiting.id)!;
-        expect(parent.merge!.state).toBe("cancelled");
+        expect(parent.merge).toMatchObject({ state: "refreshing", refresh: { pipelineId: child.id } });
         expect(workerAsks(parent, rows)).toEqual([]);
         child.state = "completed";
         child.closedAt = iso(T0);
@@ -1800,7 +2080,8 @@ describe("refresh retry recovery", () => {
         const rows = loadPipelines();
         const parent = rows.find(row => row.id === waiting.id)!;
         expect(parent.merge!.state).toBe("cancelled");
-        expect(parent.merge!.reason).toBe(`Merge superseded by delivery owner ${child.id}`);
+        expect(parent.merge!.reason).toBe(startingState === "retired"
+          ? `Merge superseded by delivery owner ${child.id}` : MERGE_REASONS.settingOff);
         expect(rows.find(row => row.id === child.id)!.merge).toBeUndefined();
         for (const lanes of [rows, [...rows].reverse()]) {
           const asks = workerAsks(parent, lanes);
@@ -1920,7 +2201,7 @@ describe("refresh retry recovery", () => {
           if (args[0] === "pr" && args[1] === "view") return JSON.stringify({ state: "OPEN", isDraft: false,
             headRefOid: "${HEAD}", baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "BEHIND", statusCheckRollup: [] });
           if (args[1]?.includes("/reviews")) return "";
-          if (args.at(-1) === ".commit.sha") return "${"b".repeat(40)}";
+          if (args.at(-1) === ".commit.sha" || args.at(-1) === ".merge_base_commit.sha") return "${"b".repeat(40)}";
           if (args[1]?.includes("/branches/")) return "[]";
           throw new Error("unexpected forge read");
         },
@@ -2027,7 +2308,7 @@ describe("refresh retry recovery", () => {
               mergeable: "MERGEABLE", mergeStateStatus: Number(args[2]) === 7 ? "CLEAN" : "BEHIND", statusCheckRollup: [] });
           }
           if (args[1]?.includes("/reviews")) return "";
-          if (args.at(-1) === ".commit.sha") return "${"b".repeat(40)}";
+          if (args.at(-1) === ".commit.sha" || args.at(-1) === ".merge_base_commit.sha") return "${"b".repeat(40)}";
           if (args[1]?.includes("/branches/")) return "[]";
           throw new Error("unexpected forge read");
         },
@@ -2104,6 +2385,8 @@ test("a timed-out lane retries old duplicate green checks and merges after a rea
     cachedState: () => null, log: () => undefined,
     write: async () => { throw new Error("pending checks must not merge"); },
     run: async args => {
+      if (args[1] === "graphql") return readinessResponse(HEAD, "privacy-tracker-audit");
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
       if (args[0] === "pr") return JSON.stringify({ state: "OPEN", headRefOid: HEAD, baseRefName: "main",
         mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
         statusCheckRollup: [{ name: "privacy-tracker-audit", status: "IN_PROGRESS", conclusion: "" }] });
@@ -2116,7 +2399,7 @@ test("a timed-out lane retries old duplicate green checks and merges after a rea
   await sweepAutoMerge(ports);
   clock += MERGE_WAIT_LIMIT_MS;
   await sweepAutoMerge(ports);
-  expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for privacy-tracker-audit` });
   clock += 1;
   const unregister = registerPipelineTick(async () => {});
   try {
@@ -2136,6 +2419,8 @@ test("a timed-out lane retries old duplicate green checks and merges after a rea
           cachedState: () => null, log: line => logs.push(line),
           write: async args => { writes.push(args); merged = true; return ""; },
           run: async args => {
+            if (args[1] === "graphql") return ${JSON.stringify(readinessResponse(HEAD, "privacy-tracker-audit"))};
+            if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
             if (args[0] === "pr") return JSON.stringify({ state: merged ? "MERGED" : "OPEN", headRefOid: "${HEAD}",
               baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
               statusCheckRollup: [0, 6000].map(offset => ({ __typename: "CheckRun", name: "privacy-tracker-audit",
@@ -2177,7 +2462,7 @@ test("a newer delivery owner retires the completed predecessor merge with its su
   olderWithoutMerge.delivery = { target, disposition: "owner", publish: "disabled", active: false, ownerId: olderWithoutMerge.id, epoch: 1, journal: [] };
   owner.delivery = { target, disposition: "owner", publish: "enabled", active: true, ownerId: owner.id, epoch: 2, journal: [] };
   old.merge = {
-    state: "blocked", by: null, repository: REPO, prNumber: 7, policyChangedAt: iso(T0), reviewedHead: HEAD, chain: [HEAD], updates: [],
+    state: "blocked", by: null, repository: REPO, prNumber: 7, policyChangedAt: iso(T0 - 7_200_000), reviewedHead: HEAD, chain: [HEAD], updates: [],
     seenChecks: [], head: HEAD, headSeenAt: iso(T0), lastChecks: [], readAt: iso(T0), nextReadAt: null, requestedAt: iso(T0),
     mergedHead: null, mergeCommit: null, method: null, mergedAt: null, attempts: 0, reason: MERGE_REASONS.conflict, blockedAt: iso(T0), updatedAt: iso(T0),
   };
@@ -2206,6 +2491,7 @@ test.each([
   ["queued", "exhausted"], ["checking", "exhausted"], ["waiting-checks", "exhausted"],
   ["queued", "skipped"], ["checking", "skipped"], ["waiting-checks", "skipped"],
 ] as const)("a reloaded completed refresh with a %s merge and %s review cannot dispatch", async (mergeState, reviewOutcome) => {
+  setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
   const parent = completedLane("refresh-parent");
   const refresh = completedLane(`refresh-review-${mergeState}-${reviewOutcome}`);
   refresh.refreshOf = { pipelineId: "refresh-parent", base: "b".repeat(40) };
@@ -2221,7 +2507,7 @@ test.each([
     refresh.runs[1]!.attempts[0]!.state = "skipped";
   }
   refresh.merge = {
-    state: mergeState, by: null, repository: REPO, prNumber: 7, policyChangedAt: iso(T0), reviewedHead: HEAD, chain: [HEAD], updates: [],
+    state: mergeState, by: null, repository: REPO, prNumber: 7, policyChangedAt: iso(T0 - 7_200_000), reviewedHead: HEAD, chain: [HEAD], updates: [],
     seenChecks: [], head: null, headSeenAt: null, lastChecks: null, readAt: null, nextReadAt: null, requestedAt: iso(T0),
     mergedHead: null, mergeCommit: null, method: null, mergedAt: null, attempts: 0, reason: null, blockedAt: null, updatedAt: iso(T0),
   };
@@ -2246,10 +2532,11 @@ test.each([
 });
 
 test("a refresh review that fails at the merge mutation fence refuses dispatch", async () => {
+  setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
   const refresh = completedLane("refresh-review-race");
   refresh.refreshOf = { pipelineId: "refresh-parent", base: "b".repeat(40) };
   refresh.merge = {
-    state: "queued", by: null, repository: REPO, prNumber: 7, policyChangedAt: iso(T0), reviewedHead: HEAD, chain: [HEAD], updates: [],
+    state: "queued", by: null, repository: REPO, prNumber: 7, policyChangedAt: iso(T0 - 7_200_000), reviewedHead: HEAD, chain: [HEAD], updates: [],
     seenChecks: ["privacy-tracker-audit"], head: HEAD, headSeenAt: iso(T0 - MERGE_SETTLE_MS * 2), lastChecks: ["privacy-tracker-audit"], readAt: null, nextReadAt: null, requestedAt: iso(T0),
     mergedHead: null, mergeCommit: null, method: null, mergedAt: null, attempts: 0, reason: null, blockedAt: null, updatedAt: iso(T0),
   };
@@ -2258,6 +2545,8 @@ test("a refresh review that fails at the merge mutation fence refuses dispatch",
   const ports = productionAutoMergePorts({
     loadPipelines, now: () => T0, cachedState: () => null,
     run: async args => {
+      if (args[1] === "graphql") return readinessResponse(HEAD, "privacy-tracker-audit");
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
       if (args[0] === "pr" && args[1] === "view") return JSON.stringify({ state: "OPEN", isDraft: false, headRefOid: HEAD,
         baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", statusCheckRollup: [{ __typename: "CheckRun", name: "privacy-tracker-audit",
           workflowName: "Privacy tracker audit", status: "COMPLETED", conclusion: "SUCCESS",
@@ -2339,4 +2628,34 @@ test("delivery takeover withdraws the old queue entry in the ownership transacti
     merge: { state: "cancelled", reason: `Merge superseded by delivery owner ${successor.id}`, nextReadAt: null },
   });
   expect(loadPipelines().find(row => row.id === successor.id)!.delivery).toMatchObject({ active: true, ownerId: successor.id, epoch: old.delivery!.epoch + 1 });
+});
+
+test("full and summary rows explain admission from scoped evidence without saving a block", async () => {
+  const { projectIntegration } = await import("./integrationProjection");
+  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const lanes = ["early", "live", "unlinked"].map(completedLane);
+  lanes[0]!.closedAt = iso(T0 - 7200001);
+  const links = { pipelines: Object.fromEntries(lanes.slice(0, 2).map((lane, index) =>
+    [lane.id, { links: [{ kind: "pr", repository: REPO, number: index + 10, via: [] }] }])), tasks: {} };
+  const render = (enabled: boolean, state = "open", baseRefName = "main", headRefOid = HEAD) => {
+    let calls = 0;
+    const cache = { repository: () => ({ pr: (number: number) => ({ number, state, baseRefName, headRefOid }) }) };
+    const full = projectIntegration(lanes, links as unknown as Parameters<typeof projectIntegration>[1],
+      cache as unknown as Parameters<typeof projectIntegration>[2], () => {
+        calls++;
+        return { enabled, changedAt: iso(T0 - 7200000), changedBy: "operator" };
+      });
+    const hints = full.map(row => row.integrationHint);
+    expect(filesReadSummary([], full).pipelines.map(row => row.integrationHint)).toEqual(hints);
+    expect(calls).toBe(1);
+    expect(lanes.every(row => !row.integrationHint && !row.merge)).toBe(true);
+    return hints.map(hint => hint?.reason);
+  };
+  expect(render(false)).toEqual(["off", "off", undefined]);
+  expect(render(true)).toEqual(["earlier", "admission", undefined]);
+  expect(render(true, "merged", "other")[1]).toBe("unavailable");
+  expect(render(true, "merged", "main", "b".repeat(40))[1]).toBe("unavailable");
+  expect(render(true, "merged")).toEqual(["merged", "merged", undefined]);
+  lanes[1]!.lastPassedCommit = "";
+  expect(render(true)[1]).toBe("review");
 });

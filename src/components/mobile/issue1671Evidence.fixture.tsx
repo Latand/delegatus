@@ -1199,6 +1199,7 @@ if (KANBAN) {
       blockedAt: null, updatedAt: iso(60), ...over,
     });
     const lanes: Array<[string, string, string, Record<string, unknown>, number]> = [
+      ["t-merge-earlier", "assigned", L("Archive closed issues", "Архівувати закриті задачі"), {}, 6000],
       ["t-merge-wait", "assigned", L("Deploy failure notifies the seat and the phone", "Сповіщення, коли деплой падає"), merge("waiting-checks", 720), 720],
       ["t-merge-update", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), merge("updating", 1_200, { updates: [{ requestedAt: iso(120), head: null }] }), 1_200],
       ["t-merge-stop", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), merge("blocked", 2_700, { reason: 'check "privacy-publication" failed', blockedAt: iso(1_800) }), 2_700],
@@ -1209,7 +1210,8 @@ if (KANBAN) {
       const lane = kanbanLane(id, title, [taskId], "completed", [
         { id: "build", attempts: [run(taskId, "build", ago + 1_200)] },
         { id: "review", role: "reviewer", onFail: { to: "build", maxRounds: 2 }, attempts: [run(taskId, "review", ago)] },
-      ], { lastPassedCommit: HEAD, closedAt: iso(ago), merge: mergeRecord });
+      ], { lastPassedCommit: HEAD, closedAt: iso(ago), ...(taskId === "t-merge-earlier"
+        ? { integrationHint: { number: 2240, reason: "earlier" } } : { merge: mergeRecord }) });
       kanbanPipelines.push(lane);
       kanbanLinks.pipelines[lane.id] = prLinks(2240, mergeRecord.state === "merged" ? "merged" : "open");
       kanbanTasks.push(kanbanTask(taskId, status, title, { updatedAt: iso(ago) }));

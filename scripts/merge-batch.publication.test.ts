@@ -167,7 +167,7 @@ test.each([
   const prior = { ...process.env };
   try {
     Object.assign(process.env, env);
-    const batch = new MergeBatch(repo, f.batch.stateFile, f.batch.run, f.batch.gh, async () => {});
+    const batch = new MergeBatch(repo, f.batch.stateFile, f.batch.run, f.batch.gh, async () => {}, undefined, f.batch.admission);
     const built = await batch.build(`12@${head}`);
     await batch.gate();
     // A private/no-reply address on a User still represents a person.
@@ -224,7 +224,7 @@ test.each([undefined, "other/fixture"])("an undeclared merger explains how to en
       return { code: 1, output: "HTTP 403: private credential diagnostic" };
     }
     return { code: 0, output: await f.batch.gh(args.slice(1)) };
-  }, undefined, async () => {});
+  }, undefined, async () => {}, undefined, f.batch.admission);
   const previous = process.env.LLV_AGENT_FORGE_REPOSITORIES;
   if (declared === undefined) delete process.env.LLV_AGENT_FORGE_REPOSITORIES;
   else process.env.LLV_AGENT_FORGE_REPOSITORIES = declared;
@@ -289,7 +289,7 @@ test("forge credentials are checked again immediately before the merge", async (
     if (args[0] === "pr" && args[1] === "create") f.forge.credential = "personal";
     return result;
   };
-  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {});
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {}, undefined, f.batch.admission);
   await batch.build(`12@${head}`); await batch.gate();
   await expect(batch.land()).rejects.toThrow("verified machine principal");
   expect(f.calls.filter((args) => args[0] === "api" && args[1] === "installation/repositories?per_page=100")).toHaveLength(4);

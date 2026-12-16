@@ -2,8 +2,20 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { git, MergeBatch, commandRunner, type CommandRunner, candidateOf, requiredVerdict } from "./merge-batch";
+import { createHash } from "node:crypto";
+import { NextRequest } from "next/server";
+import { POST as batchLanding } from "../src/app/api/forge/batch-landing/route";
+import { proxy } from "../src/proxy";
+import { agentRegistry, closeAgentRegistryForTests } from "../src/lib/agent/registry";
+import { projectIdentityFromRemote } from "../src/lib/projects/identity";
+import { buildPipeline, createPipelineWithDelivery, withDeliveryMutation } from "../src/lib/pipelines/store";
+import { withAgentConfigSandbox } from "../src/lib/runtime/agentConfigSandbox";
+import { agentCodexPublicationPolicy } from "../src/lib/git/agentPublicationIdentity";
+import * as merger from "./merge-batch";
+import { bindGateCheckRoot } from "../src/lib/runtime/gateCheckTool";
+import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV } from "../src/lib/runtime/gateCheckRecord";
 import { isolatedEnvironment } from "./local-gate";
-import { batchView, cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, review, unchangedCulprit } from "./merge-batch.fixture";
+import { FIXED_CARRY_TIME, batchView, cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, review, unchangedCulprit } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -312,7 +324,7 @@ test.each(["connection reset", "HTTP/2.0 502 Bad Gateway"])("a delayed merge aft
     }
     return { code: 0, output: await f.batch.gh(request) };
   };
-  const resume = () => new MergeBatch(f.repo, f.batch.stateFile, run).land();
+  const resume = () => new MergeBatch(f.repo, f.batch.stateFile, run, undefined, undefined, undefined, f.batch.admission).land();
   await expect(resume()).rejects.toThrow("Merge outcome unknown");
   expect(f.batch.read().mergeIntent).toBe(built.tip);
   await expect(resume()).rejects.toThrow("Recorded merge attempt is still open");
@@ -358,7 +370,7 @@ test("a red required check names a member only on its reviewed head, then rebuil
   const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {
     waited++;
     expect(f.calls.some(isBatchMerge)).toBeFalse();
-  });
+  }, undefined, f.batch.admission);
   const state = await batch.land();
   expect(waited).toBe(1);
   expect(seen).toEqual([built.tip, state.tip, state.tip, state.tip]);
@@ -655,4 +667,211 @@ test.each(["patch", "order", "head"])("landing refuses changed immutable members
   f.batch.save(state);
   await expect(restartBatch(f).land()).rejects.toThrow(change === "order" ? "tip does not match its clean membership" : "does not match its reviewed head");
   expect(f.calls.some(isBatchMerge)).toBeFalse();
+});
+
+test("admission holds every original and the batch until an exact result arrives", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "one.txt", "ready");
+  await f.batch.build(`12@${head}`);
+  const events: string[] = [];
+  let active = true;
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, f.batch.gh, async () => {}, undefined, {
+    async reserve(_, targets) {
+      expect(targets.map(target => target.number)).toEqual([99, 12]);
+      expect(targets[1]).toMatchObject({ headRepository: "example/fixture", branch: "refs/heads/topic-12" });
+      events.push("reserve");
+      if (active) throw new Error("active delivery");
+    },
+    async release() { events.push("release"); },
+  });
+  await expect(batch.land()).rejects.toThrow("active delivery");
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+  expect(events).toEqual(["reserve"]);
+  await expect(batch.land()).rejects.toThrow("unresolved");
+  active = false;
+  const state = batch.read();
+  state.landingReservation!.admitUntil = 0;
+  writeFileSync(batch.stateFile, JSON.stringify(state));
+  await batch.land();
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  expect(events).toEqual(["reserve", "release", "reserve", "release"]);
+}, 30000);
+
+const fixtureUuid = (ordinal: number) => `00000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
+
+test.each(["numbered", "branch-only"] as const)("a sandboxed merger respects a %s owner in the Viewer and lands after completion", async kind => {
+  const f = landingFixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  closeAgentRegistryForTests();
+  process.env.LLV_STATE_DIR = join(f.root, "viewer-state");
+  try { await landWithSandboxedMerger(f, kind); }
+  finally {
+    closeAgentRegistryForTests();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+  }
+}, 30000);
+
+async function landWithSandboxedMerger(f: ReturnType<typeof landingFixture>, kind: "numbered" | "branch-only") {
+  const capability = (kind === "numbered" ? "C" : "D").repeat(43);
+  const repository = "example/fixture";
+  const headRepository = kind === "branch-only" ? "fork/fixture" : repository;
+  const remote = "https://github.com/example/fixture.git";
+  const project = projectIdentityFromRemote(remote, f.repo)!.project;
+  const registry = agentRegistry();
+  const launch = registry.beginSpawnRequest({
+    engine: "codex", cwd: f.repo, role: "merger", explicitProject: project,
+    spawnCapabilityDigest: createHash("sha256").update(capability).digest("hex"),
+    launchProfile: { title: "Batch merger", cwd: f.repo },
+  });
+  if (launch.kind !== "created") throw new Error("Expected a new merger launch");
+  expect(registry.settleSpawn(launch.receipt.launchId, {
+    key: { engine: "codex", sessionId: fixtureUuid(kind === "numbered" ? 12 : 13) },
+    artifactPath: join(f.root, "merger.jsonl"), cwd: f.repo, accountId: null, status: "live", host: null,
+    claimEpoch: 0, claimOwner: null, pendingAction: null,
+  }).kind).toBe("settled");
+  const target = { repository: project, remote: `https://github.com/${headRepository.toUpperCase()}.git`, branch: "refs/heads/topic-12",
+    ...(kind === "numbered" ? { pr: 12, branch: "refs/heads/alternate" } : {}) };
+  const ownerId = `fixture-owner-${kind}`;
+  const draft = (id: string) => buildPipeline({ id, task: "Refresh fixture", project, repoDir: f.repo, stages: [{
+    id: "build", kind: "run", prompt: "build", next: null,
+    effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null },
+  }],
+    srcPath: null, srcConversationId: null, now: FIXED_CARRY_TIME, state: "draft" });
+  await createPipelineWithDelivery(draft(ownerId), target);
+  const previousKey = process.env.LLV_TOKEN;
+  process.env.LLV_TOKEN = "fixture".repeat(4);
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+    const next = new NextRequest(request);
+    const perimeter = proxy(next);
+    return perimeter.headers.get("x-middleware-next") === "1" ? batchLanding(next) : perimeter;
+  } });
+  try {
+    const env = withAgentConfigSandbox({ ...isolatedEnvironment(join(f.root, "child"), process.env),
+      LLV_VIEWER_CONTROL_URL: server.url.origin, LLV_SPAWN_CAPABILITY: capability },
+      { ...process.env, TMPDIR: f.root }, join(f.root, "agent"));
+    expect(env.LLV_STATE_DIR).not.toBe(process.env.LLV_STATE_DIR);
+    const allow = ["PATH", "HOME", "LLV_STATE_DIR", "NODE_ENV"];
+    const gateRoot = bindGateCheckRoot(f.root)!;
+    const shell = agentCodexPublicationPolicy(kind === "numbered" ? { include_only: allow }
+      : { filters: Object.fromEntries(allow.map(key => [key, "include"])) }, env, gateRoot);
+    const included = new Set<string>(kind === "numbered" ? shell.include_only as string[]
+      : [...allow, ...Object.keys(shell.filters as Record<string, string>)]);
+    expect(shell.set).not.toHaveProperty("LLV_SPAWN_CAPABILITY");
+    expect(shell.set).toMatchObject({
+      [GATE_CHECK_LAUNCH_ROOT_ENV]: gateRoot.root,
+      [GATE_CHECK_ROOT_ENV]: gateRoot.physicalRoot,
+      [GATE_CHECK_ROOT_IDENTITY_ENV]: gateRoot.rootDirectoryIdentity,
+    });
+    expect([...included]).toEqual(expect.arrayContaining([
+      GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV,
+    ]));
+    const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => included.has(key)));
+    const admission = merger.viewerLandingAdmission(childEnv);
+    const head = f.addPr(12, "held.txt", "member patch");
+    if (kind === "branch-only") Object.assign(f.views.get(12)!, { headRepository: { nameWithOwner: headRepository } });
+    const spawnProbe = Bun.spawn([process.execPath, "-e", `
+      const {viewerLandingAdmission} = await import("./scripts/merge-batch.ts");
+      const {id, repository, targets} = JSON.parse(process.env.FIXTURE_RESERVATION);
+      try { await viewerLandingAdmission().reserve({id, repository, admitUntil: Date.now() + 15000}, targets); }
+      catch (error) { console.log(error.message); process.exit(23); }
+    `], { env: { ...childEnv, FIXTURE_RESERVATION: JSON.stringify({
+      id: fixtureUuid(3), repository,
+      targets: [{ number: 12, headRepository, branch: "refs/heads/topic-12" },
+        { number: 99, headRepository: repository, branch: "refs/heads/merge-batch/fixture" }],
+    }) }, stdout: "pipe", stderr: "pipe" });
+    const [probe, output, errors] = await Promise.all([spawnProbe.exited, new Response(spawnProbe.stdout).text(), new Response(spawnProbe.stderr).text()]);
+    expect(probe, errors).toBe(23);
+    expect(output.trim()).toBe(`Batch held: PR #12 has active delivery owner lane ${ownerId}`);
+
+    const dispatched = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const gh = async (args: string[]) => {
+      if (isBatchMerge(args)) {
+        dispatched.resolve();
+        await finish.promise;
+      }
+      return f.batch.gh(args);
+    };
+    const batch = new merger.MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {}, () => FIXED_CARRY_TIME, admission);
+    await batch.build(`12@${head}`);
+    await batch.gate();
+    await expect(merger.viewerLandingAdmission({ ...childEnv, LLV_SPAWN_CAPABILITY: "" }).release({
+      id: fixtureUuid(1), repository,
+    })).rejects.toThrow("requires a merger launch capability");
+    await expect(admission.release({
+      id: fixtureUuid(1), repository: "example/another",
+    })).rejects.toThrow("launched for this repository");
+    await expect(batch.land()).rejects.toThrow(`Batch held: PR #12 has active delivery owner lane ${ownerId}`);
+    expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+
+    withDeliveryMutation(tx => {
+      const current = tx.get(ownerId)!;
+      current.state = "completed";
+      current.closedAt = FIXED_CARRY_TIME;
+      current.cursor = null;
+      if (kind === "branch-only") current.delivery!.operation = { id: "member-publisher", sha: head, epoch: 1, state: "running" };
+      tx.put(current);
+    });
+    if (kind === "branch-only") {
+      await expect(batch.land()).rejects.toThrow(`Batch held: PR #12 has active delivery owner lane ${ownerId}`);
+      expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+      withDeliveryMutation(tx => {
+        const current = tx.get(ownerId)!;
+        delete current.delivery!.operation;
+        tx.put(current);
+      });
+    }
+    const landing = batch.land();
+    try {
+      await Promise.race([dispatched.promise, landing.then(() => { throw new Error("Batch merge did not dispatch"); })]);
+      const deadline = performance.now() + 2000;
+      await expect(createPipelineWithDelivery(draft(`during-${ownerId}`), target, false, { admissionDeadline: deadline }))
+        .rejects.toThrow("merge is in flight");
+      expect((await createPipelineWithDelivery(draft(`other-${ownerId}`), { ...target, pr: 13, branch: "refs/heads/peer" },
+        false, { admissionDeadline: deadline })).delivery?.disposition).toBe("owner");
+    } finally {
+      finish.resolve();
+      await landing;
+    }
+    expect((await landing).rows[0]!.status).toBe("merged");
+    expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+    expect((await createPipelineWithDelivery(draft(`after-${ownerId}`), target)).delivery?.disposition).toBe("owner");
+  } finally {
+    await server.stop(true);
+    if (previousKey === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = previousKey;
+  }
+}
+
+test("an unknown batch merge retains its reservation and only reconciles on restart", async () => {
+  const f = landingFixture();
+  const held = new Set<string>();
+  let sent: string[] | undefined;
+  let dispatches = 0;
+  const admission: merger.LandingAdmission = {
+    reserve: async ({ id }) => { held.add(id); },
+    release: async ({ id }) => { held.delete(id); },
+  };
+  const gh = async (args: string[]) => {
+    if (isBatchMerge(args)) {
+      sent = args;
+      dispatches++;
+      throw new Error("merge response lost before the first read");
+    }
+    return f.batch.gh(args);
+  };
+  const restart = () => new merger.MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {}, () => FIXED_CARRY_TIME, admission);
+  const head = f.addPr(12, "held.txt", "member patch");
+  const initial = restart();
+  await initial.build(`12@${head}`);
+  await initial.gate();
+  await expect(initial.land()).rejects.toThrow("Merge outcome unknown");
+  const id = initial.read().landingReservation!.id;
+  expect(held).toEqual(new Set([id]));
+  await expect(restart().land()).rejects.toThrow("Recorded merge attempt is still open");
+  expect(dispatches).toBe(1);
+  expect(held.has(id)).toBe(true);
+
+  await f.batch.gh(sent!); // The delayed forge side of the original request settles.
+  expect((await restart().land()).rows[0]!.status).toBe("merged");
+  expect(dispatches).toBe(1);
+  expect(held.size).toBe(0);
 });
