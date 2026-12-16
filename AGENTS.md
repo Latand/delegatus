@@ -191,7 +191,8 @@ When `~/.config/delegatus/gate-runner.json` exists under the account's passwd
 home (`{"ssh": "<alias>"}`), a top-level `scripts/gate-slot.sh` call from a git
 work tree or a review export with its `export.json` runs on that SSH host
 instead of here (`docs/design/remote-gate-runner.md`, `scripts/gate-runner/`):
-the hook's admitted checks, `bun test`, `bunx tsc`, `local-gate-tests.ts`,
+the publication hook's `types` and `touched tests` steps (privacy, lint and
+its other steps stay here), `bun test`, `bunx tsc`, `local-gate-tests.ts`,
 `eslint-changes.ts` and the three browser test drivers. Privacy, fetch, push,
 pre-commit, builds, the board geometry capture and everything else stay here. The client ships the exact
 working tree as a git bundle after the tree's own privacy scan, and the runner

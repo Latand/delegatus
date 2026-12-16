@@ -1,4 +1,6 @@
-// Pre-push privacy parents retain remote dispatch and local fallback.
+// Pre-push privacy parents retain remote dispatch and local fallback. The
+// parent keeps privacy here and its admitted half keeps lint here; that half
+// sends "types" and "touched tests" to the runner, one run each.
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -38,5 +40,6 @@ for (const argv of [
   expect(result.stdout).toContain("PRIVACY GATE: PASS");
   expect(result.stderr).toContain("pre-push: types: passed");
   expect(result.stderr).toContain("pre-push: touched tests: passed");
-  expect(remoteRuns(h)).toHaveLength(reachable ? 1 : 0);
+  expect(result.stderr).toContain("pre-push: eslint: passed");
+  expect(remoteRuns(h)).toHaveLength(reachable ? 2 : 0);
 }, E2E_TIMEOUT);

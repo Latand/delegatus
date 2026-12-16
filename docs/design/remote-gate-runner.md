@@ -1721,3 +1721,51 @@ one remote dispatch, local fallback, private-tree refusal, lost verdicts
 and cancellation with a held descendant lock. Existing receipt tests cover
 the publication's reuse rules. Cancellation fixtures run the mock SSH session
 in its own scope so it can observe the local transport closing.
+
+### 8.15 Publication types and touched tests (2026-12-16)
+
+The Codex Cloud change of 2026-10-25 retired the SSH runner and had the
+pre-push parent send its admitted half to `gate-slot.sh` with
+`LLV_GATE_RUNNER=off`. That pin outlived the runner's return. With it,
+`gate-slot.sh` never starts the client for a publication's checks, so they
+leave no line in the decision log and none reached the runner; each
+publication spent 20–35 CPU-minutes here. (The log's "not a command shape the
+runner takes" lines on 2026-12-16 come from other commands: the log records
+no argv, and the pinned half never consults the client.)
+
+The parent still pins the admitted half itself to this machine, so privacy,
+lint, installs and every other step stay here (`scripts/local-gate.ts`). The
+caller's own choice travels in the parent's plan envelope
+(`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `""` for the configured
+runner, `off` for none, or an alias. A test run (`NODE_ENV=test`) or a
+non-Linux host sends `off`. Cloud and a direct `--admitted` entry carry no
+envelope, so they never route. No new variable is exported, and gate-slot's
+names, slots and cgroup layout are unchanged.
+
+Inside the admitted half, `types` and `touched tests` run through
+`scripts/gate-runner/client.ts` with a decision file, as `gate-slot.sh` does:
+
+- The client runs the step on the runner and exits with its verdict. That
+  includes the privacy scan of the shipped tree, the scan cache that lets the
+  second step reuse the first step's scan, and the scan budget bounded by the
+  enclosing owned run.
+- Or the client writes `here`. Its reason is said in the hook's output and
+  written to `runner-decisions.log`, and the unchanged local command
+  (`bash gate-slot.sh <command>`) then runs in the admitted slot.
+- The client runs in the caller's environment (SSH agent, privacy settings,
+  `LLV_GATE_RUNNER_*`). Every variable it can send comes from the step's
+  isolated environment, so the remote command receives what the local one
+  would.
+- A started run that ends without a verdict (exit 75) records no pass and is
+  never reported as a refusal of the change. The hook prints
+  `gate-runner: no verdict: …` and exits 75, and the publication retries it
+  as an interruption. The client then holds the runner unhealthy for 30
+  minutes, so the retries run here.
+- Any other exit code is the step's verdict, exactly as if it had run here.
+  The publication receipt binds the same inputs and plan wherever a step ran.
+
+Tests: `scripts/local-gate.runner.test.ts` covers verdict identity for a pass,
+a failure and an owned-process cleanup refusal (here, on the runner, and here
+after a declined decision), and a lost run that is neither a pass nor a
+refusal. `scripts/gate-runner/remoteHook.test.ts` drives the real hook,
+client and stub runner: two remote runs, with privacy and lint here.
