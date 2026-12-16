@@ -460,10 +460,10 @@ const sentToRunner = (name: string) => ["pass", "input-path", "output-dir"].incl
  * LLV_GATE_RUNNER_* settings); every variable it may send to the runner is
  * taken from the step's own environment, so the remote command receives what
  * the local one would. Its scratch stays in the step's sandbox. */
-export function runnerRoute(step: string, command: readonly string[], stepEnv: NodeJS.ProcessEnv, callerEnv: NodeJS.ProcessEnv,
+export function runnerRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
   runner: string | undefined, client: string, execPath = process.execPath): Prepared["remote"] {
   if (runner === undefined || runner === "off" || !RUNNER_STEPS.includes(step)) return;
-  const env: NodeJS.ProcessEnv = { ...callerEnv };
+  const env: Record<string, string | undefined> = { ...callerEnv };
   for (const name of Object.keys(env)) if (sentToRunner(name)) delete env[name];
   for (const [name, value] of Object.entries(stepEnv)) if (sentToRunner(name) && value !== undefined) env[name] = value;
   if (stepEnv.TMPDIR) env.TMPDIR = stepEnv.TMPDIR;
@@ -472,7 +472,7 @@ export function runnerRoute(step: string, command: readonly string[], stepEnv: N
   delete env.LLV_GATE_PLAN_HANDOFF;
   if (runner) env.LLV_GATE_RUNNER = runner;
   else delete env.LLV_GATE_RUNNER;
-  return { command: [execPath, client, ...command], env };
+  return { command: [execPath, client, ...command], env: env as NodeJS.ProcessEnv };
 }
 
 /** Runs a step through the gate runner's client. Null when the client chose

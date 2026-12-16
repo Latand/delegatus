@@ -86,14 +86,14 @@ test("a pass is the same verdict here, on the runner and after the client declin
   expect(runnerPreference({ LLV_GATE_RUNNER: "off" }, "linux")).toBe("off");
   expect(runnerPreference({}, "darwin")).toBe("off");
   expect(runnerPreference({}, "linux")).toBe("");
-  const stepEnv: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/sandbox/home", TMPDIR: "/sandbox/tmp", NODE_OPTIONS: "--max-old-space-size=11264", LLV_GATE_TEST_RUNNERS: "2" };
-  const callerEnv: NodeJS.ProcessEnv = { HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", NODE_OPTIONS: "--inspect", CLAUDECODE: "1", LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: "{}" };
+  const stepEnv: Record<string, string> = { NODE_ENV: "test", HOME: "/sandbox/home", TMPDIR: "/sandbox/tmp", NODE_OPTIONS: "--max-old-space-size=11264", LLV_GATE_TEST_RUNNERS: "2" };
+  const callerEnv: Record<string, string> = { HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", NODE_OPTIONS: "--inspect", CLAUDECODE: "1", LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: "{}" };
   for (const [step, runner] of [["eslint", ""], ["privacy", ""], ["types", "off"], ["types", undefined]] as const) {
     expect(runnerRoute(step, ["bunx", "tsc"], stepEnv, callerEnv, runner, "/c.ts", "/bun")).toBeUndefined();
   }
   const routed = runnerRoute("types", ["bunx", "tsc", "--noEmit"], stepEnv, callerEnv, "", "/c.ts", "/bun")!;
   expect(routed.command).toEqual(["/bun", "/c.ts", "bunx", "tsc", "--noEmit"]);
-  expect(routed.env).toEqual({ HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", TMPDIR: "/sandbox/tmp", NODE_OPTIONS: "--max-old-space-size=11264", LLV_GATE_TEST_RUNNERS: "2" });
+  expect(routed.env as Record<string, string | undefined>).toEqual({ HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", TMPDIR: "/sandbox/tmp", NODE_OPTIONS: "--max-old-space-size=11264", LLV_GATE_TEST_RUNNERS: "2" });
   expect(runnerRoute("touched tests", ["bun"], stepEnv, callerEnv, "runner-alias", "/c.ts", "/bun")!.env.LLV_GATE_RUNNER).toBe("runner-alias");
 }, 60_000);
 

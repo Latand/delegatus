@@ -37,7 +37,8 @@ for (const argv of [
   expect(result.code, result.stderr).toBe(0);
   if (reachable) expect(result.stderr).toMatch(RUNNING);
   else expect(result.stderr).toContain("gate-runner: running here: the runner is unavailable:");
-  expect(result.stdout).toContain("PRIVACY GATE: PASS");
+  // The hook reports each step's output on its standard error.
+  expect(result.stderr).toContain("PRIVACY GATE: PASS");
   expect(result.stderr).toContain("pre-push: types: passed");
   expect(result.stderr).toContain("pre-push: touched tests: passed");
   expect(result.stderr).toContain("pre-push: eslint: passed");
