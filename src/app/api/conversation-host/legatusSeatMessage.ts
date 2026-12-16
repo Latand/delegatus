@@ -7,7 +7,7 @@ import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch"
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { withConversationActuation } from "@/lib/deliveryActuation";
 import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
-import { legatusMessageDigest, legatusSeatOperationId, queueLegatusMessage, recoverLegatusMessage, SeatAgendaRefusal, validateLegatusSeatMessage, type LegatusSeatMessage } from "@/lib/monitor/seatAgenda";
+import { legatusDeliveryText, legatusMessageDigest, legatusSeatOperationId, queueLegatusMessage, recoverLegatusMessage, SeatAgendaRefusal, validateLegatusSeatMessage, type LegatusSeatMessage } from "@/lib/monitor/seatAgenda";
 import { bindLegatusRelay, claimLegacyUrgent, finishLegacyHandoff, finishRelayReservation, LEGATUS_ACCESS_CHANGED, legatusSenderAllowed, markLegacyDirectMessages, migrateLegacyDirectMessages, pendingLegatusRoutes, pendingRelayHead, refusePendingRelay, relayBinding, relayPayload, type LegatusRelayBinding } from "@/lib/monitor/legatusRelay";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
@@ -79,9 +79,11 @@ export async function deliverLegatusSeatMessage(req: NextRequest, input: Legatus
         if (current?.conversationId !== target || current.seatEpoch !== seat.seatEpoch)
           throw new DeliveryAdmissionRefusedError("recipient_seat_changed");
       };
+      authorize();
+      const text = await legatusDeliveryText(input.project, input.text, digest, false);
       if (!await bindLegatusRelay({ operation, project: input.project, sender: input.conversationId, sender_epoch: sender.seatEpoch,
         recipient: target, recipient_epoch: seat.seatEpoch, digest, urgent: Number(input.urgent) },
-      undefined, { key: input.clientMessageId, text: input.text }, authorize))
+      undefined, { key: input.clientMessageId, text }, authorize))
         throw new SeatAgendaRefusal("the relay key does not match its original send");
     } else if (!input.urgent) {
       await markLegacyDirectMessages([legacy.operationId]);

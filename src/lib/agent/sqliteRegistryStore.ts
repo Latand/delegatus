@@ -1158,7 +1158,14 @@ export function registryStartupSelectionUnchanged(file: RegistryFile): boolean |
 
 const startupSelectionCollections = ["entries", "conversations", "receipts", "memberships", "conversationAliases"] as const;
 type StartupSelectionChange = { collection: typeof startupSelectionCollections[number]; key: string };
-type StartupSelectionProof = { identity: string | null; revision: number; changes: StartupSelectionChange[] };
+type StartupSelectionProof = {
+  identity: string | null;
+  revision: number;
+  changes: StartupSelectionChange[];
+  /** Decode only the membership payloads already read at this journal cut.
+      A changed key absent from the result was deleted. */
+  membershipRows?: () => RegistryFile["memberships"];
+};
 
 /** Deltas against an immutable selection, at the returned journal revision.
     Null means the change journal cannot prove the delta. */
@@ -5028,6 +5035,7 @@ export class SqliteAgentRegistryStore {
               IN ('codex-app-server','claude-broker','copilot-acp','antigravity-acp')`);
           const pinnedColdEntries = coldKeys.get("entries");
           const changed: StartupSelectionChange[] = [];
+          const memberships: Record<string, unknown> = Object.create(null);
           for (const change of changes) {
             if (change.collection === "entries" && pinnedColdEntries?.has(change.row_key)
               && hotStructuredEntry.get(change.row_key)) {
@@ -5040,10 +5048,12 @@ export class SqliteAgentRegistryStore {
             const previous = (file[change.collection] as Record<string, unknown>)[change.row_key];
             if (startupSelectionFacts(change.collection,current) !== startupSelectionFacts(change.collection,previous)) {
               changed.push({ collection: change.collection, key: change.row_key });
+              if (change.collection === "memberships" && current !== undefined) memberships[change.row_key] = current;
             }
           }
           if (changed.length === 0) startupSelectionChecked = last;
-          return { identity, revision: last, changes: changed };
+          return { identity, revision: last, changes: changed,
+            membershipRows: () => this.normalize({ version: 2, entries: {}, receipts: {}, memberships }).memberships };
         })();
       } catch { return null; } // Unreadable evidence never validates a selection.
     });
