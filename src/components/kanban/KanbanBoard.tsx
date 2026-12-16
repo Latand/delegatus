@@ -1,5 +1,5 @@
 "use client";
-import { openOlderTaskRecord, useMaterializedCreationIds } from "@/hooks/useFiles";
+import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 
 import { History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
@@ -290,7 +290,7 @@ export interface BarTrailExtra {
 
 const VIEWER_OWNED = "[data-bar-group=\"where\"], [data-bar-group=\"trail\"], [data-bar-island-slot]";
 const NO_CREATED: ReadonlyArray<{ task: BoardTask; basis: readonly BoardTask[] }> = [];
-const NO_OPENED: ReadonlySet<string> = new Set();
+const NO_OPENED: ReadonlyMap<string, string | null> = new Map();
 
 function browserStorage(): Pick<Storage, "getItem" | "setItem"> | null {
   try {
@@ -574,7 +574,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
   // eslint-disable-next-line react-hooks/immutability -- The hold is a plain cell the drag writes between renders; this is the clock last drawn, which a drag that starts freezes.
   dragHold.latest = modelNow;
   /* Older finished tasks opened from the hidden tray (`openOlder` below). */
-  const [openedOlder, setOpenedOlder] = useState<ReadonlySet<string>>(NO_OPENED);
+  const [openedOlder, setOpenedOlder] = useState<ReadonlyMap<string, string | null>>(NO_OPENED);
   const buildKanbanModel = useMemo(() => createKanbanModel(), []);
   /* A catalog update rebuilds the model, and a card whose content did not change
      stays the object it was, so only the cards it touched render again (#2218). */
@@ -2883,7 +2883,10 @@ export function KanbanBoard(props: KanbanBoardProps) {
           return;
         }
         awaitedOlder.current.set(task.id, { title, carried: false, revealed: false, retry: run });
-        setOpenedOlder((current) => (current.has(task.id) ? current : new Set(current).add(task.id)));
+        /* The card stands over the group hide this Show found, as the
+           document now holds the record; a hide made after it holds. */
+        const hiddenAt = (readBoardTasks().find((row) => row.id === task.id) ?? task).groupHidden?.at ?? null;
+        setOpenedOlder((current) => (current.has(task.id) && current.get(task.id) === hiddenAt ? current : new Map(current).set(task.id, hiddenAt)));
         setOlderTick((tick) => tick + 1);
       });
     };

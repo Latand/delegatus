@@ -566,10 +566,14 @@ export function MobilePipelineScreen({
   };
   /* The board summary leaves out tasks finished long ago, but the lane still
      names them: its menu reads those by id (the same scoped read a card open
-     makes) so the relationship and the task opener survive. */
+     makes) so the relationship and the task opener survive. A lane that names
+     no task is linked by its conversations, and the summary names the
+     left-out tasks they link (`boardLinkedTaskIds`); the ids a lane names
+     itself come first. */
   const boardLinked = pipelineLinkedTasks(pipeline, tasks, [...flows], files);
   const presentTaskIds = new Set(tasks.map((task) => task.id));
-  const missingTaskIds = (pipeline.taskIds ?? []).filter((id) => id !== cameFromTask && !presentTaskIds.has(id));
+  const namedTaskIds = pipeline.taskIds?.length ? pipeline.taskIds : Object.values(pipeline.boardLinkedTaskIds ?? {}).flat();
+  const missingTaskIds = namedTaskIds.filter((id) => id !== cameFromTask && !presentTaskIds.has(id));
   const olderLinked = useTasksByIds(`${pipeline.project}\n${pipeline.id}`, missingTaskIds, navState.sheet === "menu");
   const linked = [...boardLinked, ...olderLinked.rows].filter((task) => task.id !== cameFromTask);
   /* Until the read answers, and after it failed, the row counts the tasks the

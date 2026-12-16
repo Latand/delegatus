@@ -6455,15 +6455,25 @@ export async function captureShellNoticeFrames(browser: Browser, out: string, ph
    count, as a task that leaves the list while another joins it. The list read
    and the read of one task's record are each answered, held or refused as the
    driver says. `carried` are the tasks the summary does carry: a phone draws
-   its columns only for a project that has one. */
+   its columns only for a project that has one.
+
+   The task that joins finished half an hour after the retention start the
+   catalog opens with, and joins because that start moved one hourly step on.
+   The list route answers only tasks finished strictly before the bound it is
+   asked with, as the tasks route does, so the listing that finds it must ask
+   under the catalog's current bound. It finished in a group the operator had
+   hidden: its record carries that hide. */
+const OLDER_BOUNDS = ["2026-06-03T12:00:00.000Z", "2026-06-03T13:00:00.000Z"] as const;
 const OLDER_TITLES = { kept: "Reconcile the June invoices", gone: "Archive the May exports", left: "Close the April ledger", joined: "File the July returns" } as const;
 type OlderId = keyof typeof OLDER_TITLES;
 function olderBoard(carried: readonly unknown[] = []) {
-  const finished: Record<OlderId, string> = { joined: "2026-06-04", kept: "2026-06-03", gone: "2026-06-02", left: "2026-06-01" };
+  const finished: Record<OlderId, string> = { joined: "2026-06-03T12:30:00.000Z", kept: "2026-06-03T00:00:00.000Z", gone: "2026-06-02T00:00:00.000Z", left: "2026-06-01T00:00:00.000Z" };
   const row = (id: OlderId) => ({ id, project: "atlas", text: `${OLDER_TITLES[id]}\nmore`, status: "done", placement: "unplaced", assignments: [],
-    createdAt: "2026-05-01T00:00:00.000Z", updatedAt: `${finished[id]}T00:00:00.000Z`, doneAt: `${finished[id]}T00:00:00.000Z` });
+    createdAt: "2026-05-01T00:00:00.000Z", updatedAt: finished[id], doneAt: finished[id],
+    ...(id === "joined" ? { groupHidden: { at: "2026-06-02T09:00:00.000Z", by: "operator", admitted: [] } } : {}) });
+  const records: Partial<Record<OlderId, string>> = { kept: "Matched against the ledger.", joined: "Filed with the July batch." };
   const state = {
-    set: "set-1", ids: ["kept", "gone", "left"] as OlderId[],
+    set: "set-1", ids: ["kept", "gone", "left"] as OlderId[], retainedAt: OLDER_BOUNDS[0] as string,
     list: "answer" as "answer" | "hold" | "refuse", record: "answer" as "answer" | "hold" | "refuse",
     release: () => {},
   };
@@ -6473,7 +6483,7 @@ function olderBoard(carried: readonly unknown[] = []) {
   const responses = {
     "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
-      boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: state.ids.length, set: state.set } } } }),
+      boardWindow: { retainedAt: state.retainedAt, textClip: 600, omitted: { atlas: { tasks: state.ids.length, set: state.set } } } }),
     "/api/tasks": async (request: Request) => {
       const params = new URL(request.url).searchParams;
       const ids = params.getAll("id");
@@ -6483,19 +6493,21 @@ function olderBoard(carried: readonly unknown[] = []) {
           await gate(state.list);
           if (state.list === "refuse") return new Response(null, { status: 503 });
         }
-        return Response.json({ tasks: state.ids.filter((id) => !ids.length || ids.includes(id)).map(row), nextCursor: null });
+        const before = Date.parse(params.get("doneBefore") ?? "");
+        return Response.json({ tasks: state.ids.filter((id) => (!ids.length || ids.includes(id)) && Date.parse(finished[id]) < before).map(row), nextCursor: null });
       }
-      /* One task's full record: only `kept` is still answered. */
+      /* One task's full record: `kept` and `joined` are still answered. */
       await gate(state.record);
       if (state.record === "refuse") return new Response(null, { status: 503 });
-      return Response.json({ tasks: ids.includes("kept") ? [{ ...row("kept"), details: "Matched against the ledger.", revision: "task-v1:kept" }] : [] });
+      return Response.json({ tasks: state.ids.filter((id) => ids.includes(id) && records[id]).map((id) => ({ ...row(id), details: records[id], revision: `task-v1:${id}` })) });
     },
   };
   return {
     state, responses,
-    reset: () => { state.release(); Object.assign(state, { set: "set-1", ids: ["kept", "gone", "left"], list: "answer", record: "answer", release: () => {} }); },
-    /** `left` leaves the omitted tasks and `joined` joins them: the count stands. */
-    swap: () => Object.assign(state, { set: "set-2", ids: ["joined", "kept", "gone"] }),
+    reset: () => { state.release(); Object.assign(state, { set: "set-1", ids: ["kept", "gone", "left"], retainedAt: OLDER_BOUNDS[0], list: "answer", record: "answer", release: () => {} }); },
+    /** `left` leaves the omitted tasks and `joined` joins them as the retention
+        start moves an hour on: the count stands. */
+    swap: () => Object.assign(state, { set: "set-2", ids: ["joined", "kept", "gone"], retainedAt: OLDER_BOUNDS[1] }),
   };
 }
 /** Ask the page for the catalog now instead of at its next poll. */
@@ -6519,6 +6531,10 @@ const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEven
  * nothing, so each step is read with its receipt: no card and no success line
  * before a record stands, Retry beside a refused read, none beside a task that
  * is gone.
+ *
+ * The task that joined finished in a group the operator had hidden. One Show
+ * on its row stands its own card in Done beside the first, and the success
+ * line follows that card.
  */
 export async function captureOlderTrayFrames(browser: Browser, out: string) {
   fs.mkdirSync(out, { recursive: true });
@@ -6543,6 +6559,9 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       failed: Boolean(document.querySelector("[data-older-failed]")),
       kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title")?.textContent ?? null,
       gone: Boolean(card("gone")),
+      joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>(".column")?.dataset.status ?? null,
+      doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
+      hiddenGroups: [...document.querySelectorAll("[data-hidden-group]")].map((group) => group.getAttribute("data-hidden-group")),
       receipts: [...document.querySelectorAll("[data-kanban-receipt]")].map((receipt) => ({
         text: receipt.querySelector(".msg")?.textContent ?? "", action: receipt.querySelector(".act")?.textContent ?? null, box: box(receipt),
       })),
@@ -6659,6 +6678,21 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
         if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
         if (absent.length !== 1 || absent[0]!.action) fail("gone", `the receipts read ${JSON.stringify(gone.receipts)}`);
         if (gone.column !== "done") fail("gone", "the opened card left its column");
+
+        /* The task that finished in a hidden group: one Show stands its own card in Done, counted once, and only then the board says so. */
+        await openTray();
+        const listedGroup = await read(page);
+        if (listedGroup.rows.join() !== "joined,gone" || listedGroup.hiddenGroups.length) fail("group", `the tray lists ${listedGroup.rows.join()} and the hidden groups ${listedGroup.hiddenGroups.join()}`);
+        await page.locator('[data-older-task="joined"] .show').click();
+        await page.locator('.card[data-id="task:joined"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt]")].some((receipt) => !receipt.querySelector(".act") && (receipt.querySelector(".msg")?.textContent ?? "").includes(title)), titles.joined, { timeout: 10_000 });
+        const group = await shot("group");
+        const shownGroup = receiptOf(group, titles.joined).filter((receipt) => !receipt.action);
+        if (group.joinedColumn !== "done") fail("group", `the card stands in ${group.joinedColumn}`);
+        if ([...group.doneCards].sort().join() !== "task:joined,task:kept") fail("group", `Done holds ${group.doneCards.join()}`);
+        if (!group.joined || group.joined.left < 0 || group.joined.top < 0 || group.joined.right > group.screen.width || group.joined.bottom > group.screen.height) fail("group", "the card is off the screen");
+        if (shownGroup.length !== 1) fail("group", `the receipts read ${JSON.stringify(group.receipts)}`);
+        if (group.tray) fail("group", "the tray stayed open");
         if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
       } catch (error) {
         fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
@@ -6687,6 +6721,10 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
  * success line only together with the card in Done, on the screen, and a Done
  * count one higher. A second task the server no longer answers is said to be
  * gone, with no Retry and no card.
+ *
+ * The task that joined finished in a group the operator had hidden. One Show
+ * on its row stands its own card in Done, the count one higher again, and the
+ * success line follows that card.
  */
 export async function captureOlderSheetFrames(browser: Browser, out: string) {
   fs.mkdirSync(out, { recursive: true });
@@ -6712,6 +6750,8 @@ export async function captureOlderSheetFrames(browser: Browser, out: string) {
       failed: Boolean(document.querySelector("[data-phone-older-failed]")),
       kept: box(kept), column: kept?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
       gone: Boolean(card("gone")),
+      joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
+      hiddenGroups: [...document.querySelectorAll("[data-phone-hidden-row]")].map((group) => group.getAttribute("data-phone-hidden-row")),
       active: document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") ?? null,
       done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null,
       receipt: receipt ? { text: receipt.querySelector("span")?.textContent ?? "", error: receipt.hasAttribute("data-mobile2-receipt-error"),
@@ -6808,6 +6848,24 @@ export async function captureOlderSheetFrames(browser: Browser, out: string) {
         if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
         if (!gone.receipt?.error || gone.receipt.action) fail("gone", `the receipt reads ${JSON.stringify(gone.receipt)}`);
         if (gone.column !== "done" || Number(gone.done) !== Number(before) + 1) fail("gone", "the opened card left Done or its count moved");
+
+        /* The task that finished in a hidden group: one Show stands its own card in Done, counted once, and only then the board says so. */
+        await page.locator("[data-mobile2-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await openSheet();
+        const listedGroup = await read(page);
+        if (listedGroup.rows.join() !== "joined,gone" || listedGroup.hiddenGroups.length) fail("group", `the sheet lists ${listedGroup.rows.join()} and the hidden groups ${listedGroup.hiddenGroups.join()}`);
+        await show("joined");
+        await page.waitForFunction((title) => {
+          const receipt = document.querySelector("[data-mobile2-receipt]");
+          return Boolean(receipt && !receipt.hasAttribute("data-mobile2-receipt-error") && (receipt.textContent ?? "").includes(title));
+        }, titles.joined, { timeout: 10_000 });
+        const atGroupReceipt = await read(page);
+        if (!atGroupReceipt.joined || atGroupReceipt.joinedColumn !== "done") fail("group", "the success line is drawn without the card in Done");
+        const group = await shot("group");
+        if (group.joinedColumn !== "done" || group.active !== "done") fail("group", `the card stands in ${group.joinedColumn} with ${group.active} on screen`);
+        if (Number(group.done) !== Number(before) + 2) fail("group", `Done counts ${group.done} after ${before} and one opened card`);
+        if (!group.joined || group.joined.left < -0.5 || group.joined.top < 0 || group.joined.right > group.screen.width + 0.5 || group.joined.bottom > group.screen.height) fail("group", `the card is off the screen: ${JSON.stringify(group.joined)}`);
+        if (group.receipt?.action || group.receipt?.error) fail("group", `the receipt reads ${JSON.stringify(group.receipt)}`);
         if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
       } catch (error) {
         fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));

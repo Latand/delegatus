@@ -19,10 +19,13 @@ export async function until(ready: () => boolean, what: string): Promise<void> {
   }
 }
 
+/** The retention start the scripted catalog opens with, and the next hourly steps. */
+export const OLDER_BOUNDS = ["2026-11-28T12:00:00.000Z", "2026-11-28T13:00:00.000Z", "2026-11-28T14:00:00.000Z"] as const;
+
 export function scriptOlderTasks(project: string, tasks = 2) {
   const realFetch = globalThis.fetch;
   const realTimeout = globalThis.setTimeout;
-  const state = { set: "set-1", title: "one" };
+  const state = { set: "set-1", title: "one", retainedAt: OLDER_BOUNDS[0] as string };
   const asked: string[] = [];
   const held: Array<(response: Response) => void> = [];
   const deadlines: Array<() => void> = [];
@@ -33,7 +36,7 @@ export function scriptOlderTasks(project: string, tasks = 2) {
       catalogs += 1;
       return Promise.resolve(Response.json({
         files: [], tasks: [], pipelines: [], flows: [], workflows: [], readProjection: "board-summary", projectDisplayNames: { elsewhere: state.title },
-        boardWindow: { retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { [project]: { tasks, set: state.set } } },
+        boardWindow: { retainedAt: state.retainedAt, textClip: 600, omitted: { [project]: { tasks, set: state.set } } },
       }, { headers: { ETag: `"catalog-${catalogs}"` } }));
     }
     if (!url.startsWith("/api/tasks")) return realFetch(input, init);
@@ -60,8 +63,11 @@ export function scriptOlderTasks(project: string, tasks = 2) {
     waiting: () => held.length,
     /** A change elsewhere on the board: the omitted tasks stand. */
     unrelated: () => { state.title += "!"; return publish(); },
-    /** One older task replaced by another, at the same count. */
-    move: (set: string) => { state.set = set; return publish(); },
+    /** One older task replaced by another, at the same count; with
+        `retainedAt`, in a catalog whose window moved forward as well. */
+    move: (set: string, retainedAt?: string) => { state.set = set; if (retainedAt) state.retainedAt = retainedAt; return publish(); },
+    /** The hourly window moved forward and the omitted tasks stand. */
+    advance: (retainedAt: string) => { state.retainedAt = retainedAt; return publish(); },
     answer: async (response: Response) => {
       await until(() => held.length > 0, "a task read");
       held.shift()!(response);
@@ -115,9 +121,11 @@ export async function olderListStaysConfirmed(surface: {
 }): Promise<void> {
   const { board, project, rows } = surface;
   const older = (id: string) => olderTask(id, project);
+  const bound = (url: string) => new URL(url, "http://localhost").searchParams.get("doneBefore");
   await board.answer(tasksAnswer(older("kept"), older("gone")));
   expect(rows()).toEqual(["kept", "gone"]);
   expect(surface.loading()).toBe(false);
+  expect(bound(board.asked.at(-1)!)).toBe(OLDER_BOUNDS[0]);
 
   // An update elsewhere asks nothing and hides nothing.
   const before = board.asked.length;
@@ -125,9 +133,10 @@ export async function olderListStaysConfirmed(surface: {
   expect(board.asked).toHaveLength(before);
   expect(rows()).toEqual(["kept", "gone"]);
 
-  // One task left and another took its place: the count stands, the rows do not.
+  // One task left and another took its place, in a catalog whose hourly window
+  // moved forward too: the count stands, the rows do not.
   const stale = surface.hold("gone");
-  await board.move("set-2");
+  await board.move("set-2", OLDER_BOUNDS[1]);
   expect(rows()).toEqual([]);
   expect(surface.text()).not.toContain("Invoice");
   expect(surface.loading()).toBe(true);
@@ -143,7 +152,10 @@ export async function olderListStaysConfirmed(surface: {
   await until(() => board.waiting() > 0, "the list read again from its first page");
   await board.settle();
   const listing = new URL(board.asked.at(-1)!, "http://localhost").searchParams;
-  expect({ ids: listing.getAll("id"), cursor: listing.get("cursor"), status: listing.get("status") }).toEqual({ ids: [], cursor: null, status: "done" });
+  // The task that joined can have finished after the bound the list opened
+  // with, so the listing that looks for it asks under the catalog's current one.
+  expect({ ids: listing.getAll("id"), cursor: listing.get("cursor"), status: listing.get("status"), doneBefore: listing.get("doneBefore") })
+    .toEqual({ ids: [], cursor: null, status: "done", doneBefore: OLDER_BOUNDS[1] });
   expect({ rows: rows(), loading: surface.loading() }).toEqual({ rows: ["kept"], loading: true });
   await board.answer(tasksAnswer(older("joined"), older("kept")));
   expect({ rows: rows(), loading: surface.loading() }).toEqual({ rows: ["joined", "kept"], loading: false });

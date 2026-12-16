@@ -514,3 +514,108 @@ test("the open tray draws an older task only while the server's answer for it st
     });
   } finally { board.restore(); }
 });
+
+/* The retention window moves every hour (`RETAINED_AT_STEP_MS`). A task that
+   finished between the bound the tray opened with and the catalog's current
+   one joins the omitted tasks while the tray is open; the tasks route answers
+   only tasks finished strictly before the bound it is asked with. */
+test("the open tray finds a task that crossed the hourly retention bound at the same count: the listing that starts over asks under the catalog's current bound", async () => {
+  const { boardSummary } = await import("@/lib/boardSummary");
+  const { CatalogFeed, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const { requestFilesRefresh } = await import("@/lib/filesEvents");
+  const { useOlderFinished } = await import("./olderFinished");
+  const done = (id: string, doneAt: string) => ({ ...finished(id), doneAt, createdAt: doneAt, updatedAt: doneAt, revision: `rev-${id}` }) as BoardTask;
+  const old = done("old", "2026-11-25T10:00:00.000Z");
+  const replacement = done("replacement", "2026-11-28T12:30:00.000Z");
+  /* The store and the clock the catalog is built from; both move below. */
+  let stored = [old, replacement];
+  let clock = Date.parse("2026-12-01T12:50:00.000Z");
+  let catalogs = 0;
+  const asked: { before: string | null; ids: string[]; returned: string[] }[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/files") {
+      catalogs += 1;
+      return Response.json({ files: [], workflows: [], readProjection: "board-summary", ...boardSummary({ now: clock, files: [], flows: [], pipelines: [], tasks: stored }) },
+        { headers: { ETag: `"catalog-${catalogs}"` } });
+    }
+    const ids = url.searchParams.getAll("id");
+    const before = url.searchParams.get("doneBefore");
+    const tasks = stored.filter((task) => (!ids.length || ids.includes(task.id)) && Date.parse(task.doneAt!) < Date.parse(before!));
+    asked.push({ before, ids, returned: tasks.map((task) => task.id) });
+    return Response.json({ tasks, nextCursor: null });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const anchor = document.createElement("button");
+  const host = document.createElement("div");
+  document.body.append(anchor, host);
+  const root = createRoot(host);
+  roots.push(root);
+  function Tray() {
+    const older = useOlderFinished("fixture");
+    return <><CatalogFeed /><HiddenTray anchor={anchor} groups={[]} offBoard={[]} closed={[]} older={older} nowMs={clock}
+      onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}} onShowTask={(task) => wrote.push(task.id)} onOpenOlder={() => {}} /></>;
+  }
+  const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
+  const count = () => document.querySelector("[data-older-count]")?.getAttribute("data-older-count") ?? null;
+  try {
+    flushSync(() => root.render(<Tray />));
+    await until(() => document.querySelector("[data-older-more]") !== null, "the older section");
+    scrollIntoView();
+    await until(() => rows().length > 0, "the first page");
+    expect({ rows: rows(), count: count(), asked: asked.splice(0) }).toEqual({ rows: ["old"], count: "1",
+      asked: [{ before: "2026-11-28T12:00:00.000Z", ids: [], returned: ["old"] }] });
+
+    // Twenty minutes later the old task is gone and the window stands an hour on: one task is omitted, as before.
+    stored = [replacement];
+    clock += 20 * 60 * 1000;
+    requestFilesRefresh();
+    await until(() => asked.length === 1 && document.querySelector("[data-older-more=idle]") !== null && observed !== null, "the check of the loaded row");
+    expect({ rows: rows(), count: count() }).toEqual({ rows: [], count: "1" });
+    scrollIntoView();
+    await until(() => rows().length > 0, "the task that joined");
+    expect({ rows: rows(), count: count(), more: document.querySelector("[data-older-more]") !== null, asked }).toEqual({ rows: ["replacement"], count: "1", more: false, asked: [
+      { before: "2026-11-28T12:00:00.000Z", ids: ["old"], returned: [] },
+      { before: "2026-11-28T13:00:00.000Z", ids: [], returned: ["replacement"] },
+    ] });
+  } finally {
+    globalThis.fetch = realFetch;
+    resetFilesClientCacheForTests();
+  }
+});
+
+test("a listing keeps the bound it began with across its pages while the window moves on, so its cursor never crosses two bounds", async () => {
+  const { CatalogFeed, OLDER_BOUNDS, olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { useOlderFinished } = await import("./olderFinished");
+  const board = scriptOlderTasks("fixture", 3);
+  const anchor = document.createElement("button");
+  const host = document.createElement("div");
+  document.body.append(anchor, host);
+  const root = createRoot(host);
+  roots.push(root);
+  function Tray() {
+    const older = useOlderFinished("fixture");
+    return <><CatalogFeed /><HiddenTray anchor={anchor} groups={[]} offBoard={[]} closed={[]} older={older} nowMs={Date.parse("2026-12-01T12:00:00.000Z")}
+      onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}} onShowTask={(task) => wrote.push(task.id)} onOpenOlder={() => {}} /></>;
+  }
+  const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
+  const last = () => { const params = new URL(board.asked.at(-1)!, "http://localhost").searchParams; return { cursor: params.get("cursor"), doneBefore: params.get("doneBefore") }; };
+  try {
+    flushSync(() => root.render(<Tray />));
+    await until(() => document.querySelector("[data-older-more]") !== null, "the older section");
+    scrollIntoView();
+    await board.answer(Response.json({ tasks: [olderTask("first", "fixture")], nextCursor: "after-first" }));
+    expect(last()).toEqual({ cursor: null, doneBefore: OLDER_BOUNDS[0] });
+    // The window moves an hour on and the omitted tasks stand: nothing is asked, and the list is not started over.
+    await board.advance(OLDER_BOUNDS[1]);
+    expect(board.asked).toHaveLength(1);
+    expect(rows()).toEqual(["first"]);
+    scrollIntoView();
+    await until(() => board.waiting() > 0, "the next page");
+    expect(last()).toEqual({ cursor: "after-first", doneBefore: OLDER_BOUNDS[0] });
+    await board.answer(tasksAnswer(olderTask("second", "fixture")));
+    expect(rows()).toEqual(["first", "second"]);
+  } finally { board.restore(); }
+});

@@ -369,6 +369,63 @@ test("a lane's linked task the board summary left out is read by id, listed, and
   } finally { globalThis.fetch = realFetch; }
 });
 
+test("a lane that names no task lists the tasks its conversations link from the board summary: the board's own rows, and the left-out task read by the id the summary names", async () => {
+  const { boardSummary } = await import("@/lib/boardSummary");
+  const { pipelineLinkedTasks } = await import("@/components/pipelines/pipelineModel");
+  const origin = "/repo/origin.jsonl";
+  const record = (id: string, extra: Record<string, unknown>) => ({ id, project: "atlas", text: `Linked ${id}\nmore`, placement: "unplaced",
+    createdAt: at(30 * 86_400), updatedAt: at(30 * 86_400), revision: `rev-${id}`, assignments: [], ...extra }) as unknown as BoardTask;
+  const linked = (path: string, daysAgo: number) => ({ path, at: at(daysAgo * 86_400), state: "linked", panePid: null, error: null });
+  const stored = [
+    // Finished a month ago: the summary leaves it out. It began in the conversation the lane started from.
+    record("sourced", { status: "done", doneAt: at(30 * 86_400), source: { path: origin, ts: null, text: "", fingerprint: "source", engine: "codex" } }),
+    // Open, with the lane's conversation between two other rows of the same kind.
+    record("working", { status: "assigned", assignments: [linked("/repo/first.jsonl", 3), linked(origin, 2), linked("/repo/last.jsonl", 1)] }),
+    record("unrelated", { status: "done", doneAt: at(30 * 86_400) }),
+  ];
+  const lane = parkedPipeline({ taskIds: [], srcPath: origin, runs: [] } as unknown as Partial<Pipeline>);
+  const summary = boardSummary({ now: NOW * 1_000, files: [], flows: [], tasks: stored, pipelines: [lane] });
+  expect(summary.tasks.map((task) => task.id)).toEqual(["working"]);
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname !== "/api/tasks") return realFetch(input, init);
+    asked.push(`${url.pathname}${url.search}`);
+    const ids = url.searchParams.getAll("id");
+    return Response.json({ tasks: stored.filter((task) => ids.includes(task.id)) });
+  }) as typeof fetch;
+  try {
+    const openedTasks: string[] = [];
+    const host = mount(<MobilePipelineScreen pipeline={summary.pipelines[0]!} files={[]} tasks={summary.tasks} now={NOW} onOpenConversation={() => {}} onOpenTask={(picked) => openedTasks.push(picked.id)} />);
+    await opened(host);
+    await settle();
+    expect(asked).toEqual(["/api/tasks?id=sourced"]);
+    // Both tasks the stored lane links, as the full catalog lists them.
+    expect(tasksCount()).toBe(String(pipelineLinkedTasks(lane, stored).length));
+    await tasksFace("tasks");
+    expect(linkedIds().sort()).toEqual(pipelineLinkedTasks(lane, stored).map((task) => task.id).sort());
+    expect(linkedIds()).toEqual(["working", "sourced"]);
+    click(dom.document.querySelector('[data-mobile2-linked-task="sourced"]'));
+    await settle();
+    expect(openedTasks).toEqual(["sourced"]);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("the ids a lane names itself come first: the tasks its conversations link are neither listed nor read", async () => {
+  const reads = scriptedTaskReads();
+  try {
+    const pipeline = parkedPipeline({ taskIds: ["week-old"], boardLinkedTaskIds: { atlas: ["by-conversation"] } } as unknown as Partial<Pipeline>);
+    const host = mount(<MobilePipelineScreen pipeline={pipeline} files={[IMPLEMENT]} tasks={[]} now={NOW} onOpenConversation={() => {}} onOpenTask={() => {}} />);
+    await opened(host);
+    expect(reads.asked).toEqual(["/api/tasks?id=week-old"]);
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    await tasksFace("tasks");
+    expect(linkedIds()).toEqual(["week-old"]);
+    expect(reads.waiting()).toBe(0);
+  } finally { reads.restore(); }
+});
+
 /* The older linked tasks of one lane, scripted: every task read is recorded
    and held until the test answers it, so a read nobody expected shows up in
    `asked` and in `waiting()`. The screen's other reads (its checks, the voice

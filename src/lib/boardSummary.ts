@@ -3,6 +3,7 @@ import type { FilesWorkLinks } from "./forge/workLinks";
 import type { Pipeline, PipelineStageAttempt, PipelineStageReport, StageVerdict } from "./pipelines/types";
 import type { PrototypeReviewNotice } from "./prototypeReview/types";
 import { setFingerprint } from "./fingerprint";
+import { laneStopKind } from "./pipelines/laneStop";
 import { DONE_TASK_BOARD_RETENTION_MS } from "./tasks/boardVisibility";
 import { withTaskCompletion } from "./tasks/completion";
 import { admissionKeys, isSeatConversation, seatAssignment, seatOnlyTask, type SeatRefs } from "./tasks/groupHide";
@@ -15,7 +16,8 @@ import type { BoardWindow, FileEntry } from "./types";
  * `GET /api/files?view=summary` carries the tasks the board can draw and the
  * lanes those tasks reference, in their own record types. Fields no closed card
  * reads are absent, long free text is clipped at {@link BOARD_TEXT_CLIP}, and
- * every record that lost something says so in `omitted`. An opened card reads
+ * every record that lost something says so in `omitted`. The diagnostic a lane
+ * stands stopped on stays whole. An opened card reads
  * its full task (`/api/tasks?id=`) and lane (`GET /api/pipelines/:id`); older
  * finished tasks page into the hidden tray. The full catalog (no `view`) and
  * every stored record are unchanged: this only builds new objects.
@@ -205,7 +207,7 @@ function reportFor(report: PipelineStageReport, latest: boolean, asksDecision: b
   };
 }
 
-function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean): PipelineStageAttempt {
+function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean, stop = false): PipelineStageAttempt {
   /* The bodies no browser reader uses. Every other attempt field is small
      state that the chips, chronology and stage rows read, and stays. */
   const {
@@ -217,7 +219,10 @@ function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean): Pipeli
     ...kept,
     input: null,
     output: null,
-    error: clipNullable(error) ?? null,
+    /* The attempt a lane stands stopped on keeps its whole diagnostic: the
+       chronology opens it in place with no further read, the cause is its
+       last line, and the stop's class is read from its words (`laneStop.ts`). */
+    error: (stop ? error : clipNullable(error)) ?? null,
     ...(effectiveRole ? { effectiveRole: { ...effectiveRole, promptScaffold: null } } : { effectiveRole }),
     ...(definition === undefined ? {} : { definition: definition === null ? null : {
       ...(definition.runtime !== undefined ? { runtime: definition.runtime } : {}),
@@ -232,7 +237,7 @@ function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean): Pipeli
 
 /** A lane as the board reads it: the attempt skeletons, the latest report per
     stage, stage prompts while the lane can still take an edit. */
-export function laneSummary(pipeline: Pipeline, boardRevision?: string): Pipeline {
+export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?: Record<string, string[]>): Pipeline {
   const {
     spec, publicationRecovery: _recovery, terminalReap: _reap, creationRequest: _creation,
     graphEdits, decisionAnswers, stageReports, delivery, ...kept
@@ -241,6 +246,8 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string): Pipelin
      and its pinned specification, which the prompt editor and its preview
      render (`StagePlaceholderPane`, `StageDraft`). */
   const terminal = pipeline.state === "completed";
+  const stop = laneStopKind(pipeline);
+  const stopStage = stop && stop.kind !== "merge" ? stop.stageId : null;
   const latestReports = new Map<string, NonNullable<Pipeline["stageReports"]>[number]>();
   /* Each stage's newest entry, placed where that entry sits in the journal:
      a retry's later report must stay behind an interleaved stage's report. */
@@ -269,7 +276,8 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string): Pipelin
     runs: pipeline.runs.map(run => {
       const lastIndex = run.attempts.length - 1;
       const operational = run.attempts.findLastIndex(attempt => !attempt.historical);
-      return { ...run, attempts: run.attempts.map((attempt, index) => attemptSkeleton(attempt, index === lastIndex || index === operational)) };
+      return { ...run, attempts: run.attempts.map((attempt, index) =>
+        attemptSkeleton(attempt, index === lastIndex || index === operational, run.stageId === stopStage && index === operational)) };
     }),
     ...(graphEdits?.length ? { graphEdits: [graphEdits.at(-1)!] } : {}),
     ...(decisionAnswers ? { decisionAnswers: decisionAnswers.map(answer => ({ ...answer, question: clipText(answer.question), answer: clipText(answer.answer) })) } : {}),
@@ -277,6 +285,7 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string): Pipelin
     ...(projectedDelivery !== undefined ? { delivery: projectedDelivery } : {}),
     ...(spec !== undefined && !terminal ? { spec } : {}),
     ...(boardRevision ? { boardRevision } : {}),
+    ...(linked && Object.keys(linked).length ? { boardLinkedTaskIds: linked } : {}),
     omitted: { texts: true },
   } as Pipeline;
 }
@@ -431,6 +440,48 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
     addKey(flow.implementerConversationId); addKey(flow.implementerPath);
     for (const round of flow.rounds ?? []) { addKey(round.reviewerConversationId); addKey(round.reviewerPath); }
   }
+  /* A lane that names no task is linked to tasks by its own conversations:
+     the one it started from, its attempts and their review flows
+     (`pipelineLinkedTasks`). A carried task keeps the rows that name one, and
+     a task left out is named on the lane, so the lane's menu reads it by id. */
+  const lineagePaths = new Map<string, Pipeline[]>();
+  const lineageIds = new Map<string, Pipeline[]>();
+  const flowsById = new Map(input.flows.map(flow => [flow.id, flow] as const));
+  for (const pipeline of input.pipelines) {
+    if (pipeline.taskIds?.length) continue;
+    const mark = (index: Map<string, Pipeline[]>, key: string | null | undefined) => {
+      if (!key) return;
+      const lanes = index.get(key);
+      if (!lanes) index.set(key, [pipeline]);
+      else if (!lanes.includes(pipeline)) lanes.push(pipeline);
+    };
+    mark(lineagePaths, pipeline.srcPath); mark(lineageIds, pipeline.srcConversationId);
+    addKey(pipeline.srcPath); addKey(pipeline.srcConversationId);
+    for (const run of pipeline.runs) for (const attempt of run.attempts) {
+      mark(lineagePaths, attempt.agentPath); mark(lineageIds, attempt.conversationId);
+      const flow = attempt.flowId ? flowsById.get(attempt.flowId) : undefined;
+      if (!flow) continue;
+      mark(lineagePaths, flow.implementerPath); mark(lineageIds, flow.implementerConversationId);
+      for (const round of flow.rounds ?? []) { mark(lineagePaths, round.reviewerPath); mark(lineageIds, round.reviewerConversationId); }
+    }
+  }
+  /* Lane id → the left-out tasks its conversations link, by the task's
+     project: a member's catalog keeps only the projects it reads. */
+  const linkedByLane = new Map<string, Record<string, string[]>>();
+  const linkLeftOut = (task: BoardTask) => {
+    if (!lineagePaths.size && !lineageIds.size) return;
+    const lanes = new Set<Pipeline>();
+    for (const lane of (task.source ? lineagePaths.get(task.source.path) : undefined) ?? []) lanes.add(lane);
+    for (const row of task.assignments ?? []) {
+      for (const lane of (row.path ? lineagePaths.get(row.path) : undefined) ?? []) lanes.add(lane);
+      for (const lane of (row.conversationId ? lineageIds.get(row.conversationId) : undefined) ?? []) lanes.add(lane);
+    }
+    for (const lane of lanes) {
+      let byProject = linkedByLane.get(lane.id);
+      if (!byProject) linkedByLane.set(lane.id, byProject = {});
+      (byProject[task.project] ??= []).push(task.id);
+    }
+  };
   lookup.workKeys = workKeys;
   /* Each project's omitted tasks by count and by what they are. A browser
      holds some of these records (a paged list, an opened task); the count
@@ -444,11 +495,12 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
       if (!entry) left.set(task.project, entry = { tasks: 0, set: setFingerprint() });
       entry.tasks += 1;
       entry.set.add(JSON.stringify([task.id, (task as { revision?: string }).revision ?? task.updatedAt]));
+      linkLeftOut(task);
     }
   }
   const omitted = Object.fromEntries([...left].map(([project, entry]) => [project, { tasks: entry.tasks, set: entry.set.value() }]));
   const pipelines = input.pipelines
-    .map(pipeline => laneSummary(pipeline, input.revisionOf?.(pipeline.id)));
+    .map(pipeline => laneSummary(pipeline, input.revisionOf?.(pipeline.id), linkedByLane.get(pipeline.id)));
   const workLinks = input.workLinks ? {
     pipelines: input.workLinks.pipelines,
     tasks: Object.fromEntries(Object.entries(input.workLinks.tasks).filter(([id]) => carried.has(id))),

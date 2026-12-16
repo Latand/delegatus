@@ -683,6 +683,75 @@ test("an older finished task opens from the Hidden tray as its card, with nothin
   }
 });
 
+test("Show on an older finished task whose group was hidden stands its card in Done once with nothing written, and a hide made after it hides the group again", async () => {
+  const { olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { acceptTaskEchoSnapshot, readBoardTasks, useFiles } = await import("@/hooks/useFiles");
+  /* The summary carries no task of the project and leaves two older ones out;
+     one of them finished in a group the operator had hidden. */
+  const board = scriptOlderTasks("fixture", 2);
+  const stored = (id: string) => ({ ...olderTask(id, "fixture"), details: `Full details of ${id}`, revision: `task-v1:${id}`,
+    groupHidden: { at: "2026-11-03T00:00:00.000Z", by: "operator", admitted: [] } }) as BoardTask;
+  const server = scripted(() => readBoardTasks());
+  /* The browser's own port hands the stored row of a write to the catalog cache. */
+  const ports: TaskMutationPorts = { ...server.ports, patch: async (id, body) => {
+    const result = await server.ports.patch(id, body);
+    if (result.ok) acceptTaskEchoSnapshot(result.task);
+    return result;
+  } };
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  function Page() {
+    const data = useFiles();
+    return (
+      <KanbanBoard project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]} allTasks={data.tasks}
+        drafts={[]} now={NOW} loaded catalogFailures={0} selection={new Set()} onOpenConversations={() => {}} seatRefs={null}
+        mutationPorts={ports} barTrail={testTrail} />
+    );
+  }
+  const doneCards = () => [...host.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((card) => card.getAttribute("data-id"));
+  try {
+    flushSync(() => root.render(<Page />));
+    await until(() => hiddenCount(host) === "2", "the count of older tasks");
+    click(host.querySelector("[data-bar-more-hidden]"));
+    await until(() => board.waiting() > 0, "the older page");
+    await board.answer(tasksAnswer(stored("kept"), olderTask("other", "fixture")));
+    expect(host.querySelector("[data-hidden-group]")).toBeNull();
+
+    // One press: the card itself stands in Done, counted once, and only then the board says so.
+    click(host.querySelector("[data-older-task=kept] .show"));
+    await board.answer(Response.json({ tasks: [stored("kept")] }));
+    await until(() => cardEl(host, "kept") !== null, "the opened card");
+    expect(columnOf(host, "kept")).toBe("done");
+    expect(doneCards()).toEqual(["task:kept"]);
+    await until(() => receiptTexts(host).length > 0, "the receipt");
+    expect(receiptTexts(host)).toEqual(["«Invoice kept» is back on the board"]);
+    expect(hiddenCount(host)).toBe("1");
+    // The stored hide stands as it was: the Show wrote nothing.
+    expect(server.patches).toEqual([]);
+    expect(readBoardTasks().find((row) => row.id === "kept")?.groupHidden).toEqual({ at: "2026-11-03T00:00:00.000Z", by: "operator", admitted: [] });
+
+    // Hidden again from its card: that later hide holds, drawn at once and after the server's row.
+    const card = cardEl(host, "kept")!;
+    card.focus();
+    key(card, "H");
+    expect(cardEl(host, "kept")).toBeNull();
+    await tick();
+    expect(server.patches).toEqual([{ id: "kept", body: { hide: true, expectedProject: "fixture", expectedRevision: "task-v1:kept" } }]);
+    await until(() => readBoardTasks().find((row) => row.id === "kept")?.groupHidden?.at === "2026-09-14T12:00:00.000Z", "the stored hide");
+    expect(cardEl(host, "kept")).toBeNull();
+    expect(hiddenCount(host)).toBe("2");
+    click(host.querySelector("[data-bar-more-hidden]"));
+    await tick();
+    expect([...host.querySelectorAll("[data-hidden-group]")].map((row) => row.getAttribute("data-hidden-group"))).toEqual(["kept"]);
+  } finally {
+    flushSync(() => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    board.restore();
+  }
+});
+
 test("a hidden group that admits a new conversation comes back with a receipt saying why, and Hide again hides it anew", async () => {
   const hidden = task("a", "assigned", "Repair old links", { assignments: [assignment(1)], groupHidden: { at: "2026-09-14T09:00:00.000Z", by: "operator", admitted: ["/fixture/conversation-1.jsonl", "conversation_fixture_1"] } });
   const view = mount([hidden]);

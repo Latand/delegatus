@@ -1142,3 +1142,102 @@ test("Show on an older finished task reads its record and stands its card in Don
     board.restore();
   }
 });
+
+test("Show on an older finished task whose group was hidden stands its card in Done once, after another older card, with the stored hide untouched; a hide recorded after it hides the group again", async () => {
+  const { olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { readBoardTasks, useFiles } = await import("@/hooks/useFiles");
+  const { resetOpenedOlderTasksForTests } = await import("./phoneOpenedOlder");
+  /* The summary carries no task of the project and leaves two older ones out;
+     one of them finished in a group the operator had hidden. */
+  const board = scriptOlderTasks("fixture", 2);
+  const hiddenAt = "2026-11-03T00:00:00.000Z";
+  const plain = (id: string) => ({ ...olderTask(id, "fixture"), details: `Full details of ${id}`, revision: `task-v1:${id}` }) as BoardTask;
+  const grouped = (id: string, at = hiddenAt) => ({ ...plain(id), revision: `task-v1:${id}:${at}`, groupHidden: { at, by: "operator", admitted: [] } }) as BoardTask;
+  const patches: string[] = [];
+  const ports: TaskMutationPorts = {
+    async patch(id): Promise<PatchResult> { patches.push(id); return { ok: false, status: 500, error: "no write belongs to this" }; },
+    async read() { return null; },
+    changed() {},
+  };
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  roots.push(root);
+  const { nav } = fakeNav();
+  const counts: number[] = [];
+  function Page() {
+    const data = useFiles();
+    return (
+      <MobileNavContext.Provider value={nav}>
+        <MobileKanban layout={layout([])} project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]}
+          allTasks={data.tasks} drafts={[]} now={NOW} seatRefs={null} attention={[]} mutationPorts={ports}
+          onOpenTask={() => {}} onOpenConversation={() => {}} onOpenPipeline={() => {}} onHiddenCount={(count) => counts.push(count)} />
+        <Receipt />
+      </MobileNavContext.Provider>
+    );
+  }
+  const body = dom.document.body as unknown as HTMLElement;
+  const view = host as unknown as HTMLElement;
+  const receiptText = () => q(view, "[data-test-receipt]")?.childNodes[0]?.textContent ?? null;
+  const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
+  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null;
+  const hiddenGroups = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
+  const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
+  const openSheet = async () => {
+    flushSync(() => nav.openSheet("hidden"));
+    await until(() => board.waiting() > 0, "the older page");
+  };
+  /* Answer every waiting read of one record with what the server now holds for it. */
+  const answerRecords = async (records: Record<string, BoardTask | null>) => {
+    while (board.waiting() > 0) {
+      const ids = new URL(board.asked[board.asked.length - board.waiting()]!, "http://localhost").searchParams.getAll("id");
+      await board.answer(Response.json({ tasks: ids.flatMap((id) => records[id] ?? []) }));
+    }
+  };
+  try {
+    flushSync(() => root.render(<Page />));
+    await until(() => counts.at(-1) === 2, "the count of older tasks");
+    expect(doneCount()).toBe("0");
+
+    // Another older card is opened first.
+    await openSheet();
+    await board.answer(tasksAnswer(plain("other"), grouped("kept")));
+    expect({ older: olderRows(), groups: hiddenGroups() }).toEqual({ older: ["other", "kept"], groups: [] });
+    click(q(body, '[data-phone-older-row="other"] [data-phone-older-show]'));
+    await board.answer(Response.json({ tasks: [plain("other")] }));
+    await until(() => receiptText() !== null, "the first receipt");
+    expect({ receipt: receiptText(), done: doneCount(), hidden: counts.at(-1) }).toEqual({ receipt: "«Invoice other» is back on the board", done: "1", hidden: 1 });
+
+    // One tap on the hidden group's row: the card itself stands in Done, counted once, and only then the board says so.
+    flushSync(() => receipts.dismiss());
+    await openSheet();
+    await board.answer(tasksAnswer(grouped("kept")));
+    expect({ older: olderRows(), groups: hiddenGroups() }).toEqual({ older: ["kept"], groups: [] });
+    click(q(body, '[data-phone-older-row="kept"] [data-phone-older-show]'));
+    await board.answer(Response.json({ tasks: [grouped("kept")] }));
+    await until(() => receiptText() !== null, "the receipt");
+    expect(receiptText()).toBe("«Invoice kept» is back on the board");
+    expect({ kept: card("kept") !== null, other: card("other") !== null, done: doneCount(), hidden: counts.at(-1) }).toEqual({ kept: true, other: true, done: "2", hidden: 0 });
+    // The stored hide stands as it was: the Show wrote nothing.
+    expect(patches).toEqual([]);
+    expect(readBoardTasks().find((row) => row.id === "kept")?.groupHidden?.at).toBe(hiddenAt);
+
+    // The catalog changes, and each opened record is read again. The group was
+    // hidden once more elsewhere after the Show, and the other task is no
+    // longer answered: neither card stands, and nothing claims it does.
+    flushSync(() => receipts.dismiss());
+    await board.unrelated();
+    await until(() => board.waiting() > 0, "the opened records read again");
+    await answerRecords({ kept: grouped("kept", "2026-12-01T12:00:00.000Z"), other: null });
+    await until(() => card("kept") === null && card("other") === null, "both cards leaving Done");
+    expect({ done: doneCount(), hidden: counts.at(-1), receipt: receiptText() }).toEqual({ done: "0", hidden: 2, receipt: null });
+    flushSync(() => nav.openSheet("hidden"));
+    expect(hiddenGroups()).toEqual(["kept"]);
+    expect(patches).toEqual([]);
+  } finally {
+    flushSync(() => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    resetOpenedOlderTasksForTests();
+    board.restore();
+  }
+});

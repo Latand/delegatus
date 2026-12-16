@@ -306,8 +306,11 @@ export interface KanbanModelInput {
   /** Older finished tasks the operator opened from the hidden tray in this
       document. Each stands in its column whatever its completion age and
       whatever narrows the board, because the operator asked for that card;
-      nothing about the task is written, so its completion date stays. */
-  opened?: ReadonlySet<string>;
+      nothing about the task is written, so its completion date stays. A map
+      also says, per task, which group hide that Show found (`groupHidden.at`,
+      null for none): the card stands over that one hide, and a hide recorded
+      after it hides the group again. */
+  opened?: ReadonlySet<string> | ReadonlyMap<string, string | null>;
   /** Epoch seconds. */
   now: number;
 }
@@ -767,7 +770,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const previousClock = cache?.previous.get(band.id)?.dependencies[2];
     if (memberClock && structurallyEqual(previousClock, clockKey)) clockKey = previousClock;
     const cacheable = Boolean(task) || memberClock;
-    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget];
+    /* The group hide the operator's Show of this older task stands over. */
+    const shownOverHide = task?.groupHidden && input.opened instanceof Map && input.opened.get(task.id) === task.groupHidden.at;
+    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget, shownOverHide];
     if (cache && cacheable) {
       // Resolve the external facts the card reads, including work by historical
       // reviewers outside its visible members and a competing stage owner.
@@ -965,7 +970,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     /* A stuck delivery or a failed launch stays among the reasons, named on
        the state line, and makes no card wait on the operator. */
     const needsYou = reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task);
-    const hide: GroupHideState = task
+    const hide: GroupHideState = task && !shownOverHide
       ? groupHideState(task, { members: members.map((member) => member.file), pipelines: summaries.map((summary) => summary.pipeline), seat: input.seat })
       : { hidden: false, resurfaced: null };
     const stepProjection = deriveTaskSteps(task?.steps, summaries.map(summary => summary.pipeline), now * 1000);

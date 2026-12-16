@@ -892,6 +892,8 @@ export function createFilesClientCache(
          not ask the operator until the next scan; the stamp names its exact
          wait, and `laneRouteNow` ignores it once the lane moved on. */
       if (pipeline.attentionRoute && !entry.pipeline.attentionRoute) entry.pipeline = { ...entry.pipeline, attentionRoute: pipeline.attentionRoute };
+      /* The same holds for the left-out tasks the lane's conversations link. */
+      if (pipeline.boardLinkedTaskIds && entry.pipeline.boardLinkedTaskIds !== pipeline.boardLinkedTaskIds) entry.pipeline = { ...entry.pipeline, boardLinkedTaskIds: pipeline.boardLinkedTaskIds };
       return [entry.pipeline];
     });
     for (const [id, entry] of pipelineOverlays) {

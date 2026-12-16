@@ -1,5 +1,5 @@
 "use client";
-import { openOlderTaskRecord, useMaterializedCreationIds } from "@/hooks/useFiles";
+import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 
 import { CardStatusBadge } from "@/components/CardStatusBadge";
 
@@ -1291,7 +1291,9 @@ export function MobileKanban(props: MobileKanbanProps) {
           return;
         }
         awaitedOlder.current.set(task.id, { title, carried: false, retry: run });
-        standOlderTask(project, task.id);
+        /* The card stands over the group hide this Show found, as the
+           document now holds the record; a hide made after it holds. */
+        standOlderTask(project, task.id, (readBoardTasks().find((row) => row.id === task.id) ?? task).groupHidden?.at ?? null);
         setOlderTick((tick) => tick + 1);
       });
     };

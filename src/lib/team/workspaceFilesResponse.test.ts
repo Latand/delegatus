@@ -155,6 +155,31 @@ test("a member's board window counts only their projects' omitted tasks", async 
   expect(whole.boardWindow?.omitted).toEqual({ alpha: { tasks: 4, set: "a1" }, beta: { tasks: 900, set: "b1" } });
 });
 
+test("a member's lanes name only their projects' left-out linked tasks", async () => {
+  const scope = scopeFor(["alpha"]);
+  const lane = (id: string, project: string, linked?: Record<string, string[]>) => ({ id, project, taskIds: [], ...(linked ? { boardLinkedTaskIds: linked } : {}) });
+  const summary = {
+    ...board, readProjection: "board-summary",
+    pipelines: [
+      lane("mixed", "alpha", { alpha: ["own-older"], beta: ["foreign-older"] }),
+      lane("foreign-only", "alpha", { beta: ["foreign-older"] }),
+      lane("plain", "alpha"),
+      lane("elsewhere", "beta", { alpha: ["own-older"] }),
+    ],
+  } as unknown as FilesResponse;
+  const respond = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"linked"' } }), () => scope);
+  const body = await (await respond(new Request("http://localhost/api/files?view=summary"), scope, after)).json() as FilesResponse;
+  expect(body.pipelines.map(row => [row.id, row.boardLinkedTaskIds ?? null])).toEqual([
+    ["mixed", { alpha: ["own-older"] }], ["foreign-only", null], ["plain", null],
+  ]);
+  expect(JSON.stringify(body)).not.toContain("foreign-older");
+  // The owner reads every lane as the summary named it.
+  const ownerScope = { ...scope, owner: true };
+  const owner = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"linked"' } }), () => ownerScope);
+  const whole = await (await owner(new Request("http://localhost/api/files?view=summary"), ownerScope, after)).json() as FilesResponse;
+  expect(whole.pipelines.map(row => row.boardLinkedTaskIds ?? null)).toEqual([{ alpha: ["own-older"], beta: ["foreign-older"] }, { beta: ["foreign-older"] }, null, { alpha: ["own-older"] }]);
+});
+
 test("a scanner cap warning and its stale status reach 200 and 304 answers, then clear after recovery", async () => {
   const scope = scopeFor(["alpha"]);
   let diagnostics: Record<string, string> = { "x-llv-files-warning": "memory-cap", "x-llv-files-cache": "stale" };

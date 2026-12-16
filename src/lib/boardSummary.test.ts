@@ -3,7 +3,8 @@ import { expect, test } from "bun:test";
 import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
 import { KANBAN_STATUSES, buildKanbanModel, type KanbanModel } from "@/components/kanban/kanbanModel";
 import { stageIdentity } from "@/components/kanban/stageIdentity";
-import { stageAccess, stageAgentRowModel, stageOverrideBody } from "@/components/pipelines/pipelineModel";
+import { taskChronology } from "@/components/kanban/taskChronologyModel";
+import { pipelineLinkedTasks, stageAccess, stageAgentRowModel, stageOverrideBody } from "@/components/pipelines/pipelineModel";
 import type { SchemeLayout } from "@/components/scheme/layout";
 import { buildTaskBands } from "@/components/scheme/taskBands";
 import { projectTaskWorkflows } from "@/components/tasks/taskWorkflowModel";
@@ -14,6 +15,7 @@ import { projectTaskTimelines } from "@/lib/board/taskTimeline";
 import { BoardEncoder } from "./boardEncoding";
 import { BOARD_TEXT_CLIP, boardSummary, boardSummaryLanes, clipText, type BoardSummaryInput } from "./boardSummary";
 import type { Flow } from "./flows/types";
+import { laneStopKind } from "./pipelines/laneStop";
 import { renderStagePrompt } from "./pipelines/prompts";
 import type { Pipeline } from "./pipelines/types";
 import type { PrototypeReviewNotice } from "./prototypeReview/types";
@@ -398,4 +400,70 @@ test("the projected lane keeps each stage's newest report in journal order", () 
   const projected = boardSummary(input({ pipelines: [source] })).pipelines[0]!;
   expect(projected.stageReports!.map(report => `${report.stageId}#${report.seq}`)).toEqual(["repair#2", "check#3"]);
   expect(projected.stageReports!.at(-1)).toMatchObject({ stageId: "check", seq: 3 });
+});
+
+test("a lane that names no task keeps the tasks its conversations link: carried rows stay, left-out tasks are named by project", () => {
+  const origin = "/fixture/origin.jsonl";
+  const started = (id: string, extra: Partial<BoardTask> = {}) =>
+    task(id, "done", [], { source: { path: origin, ts: null, text: "", fingerprint: `source-${id}`, engine: "codex" }, ...extra } as Partial<BoardTask>);
+  const between = (key: string, hours: number, extra: Partial<TaskAssignment> = {}) => row(key, { at: iso(NOW_MS - 20 * DAY + hours * 60 * 60 * 1000), ...extra });
+  const rows = [
+    // Finished long ago and left out: linked by where the lane started, by its conversation and by an attempt's transcript.
+    started("sourced"),
+    task("joined", "done", [row("joined", { conversationId: "conversation_origin" })]),
+    task("attempted", "done", [row("attempted", { path: "/fixture/attempt-1-passed.jsonl" })]),
+    started("elsewhere", { project: "other" }),
+    // Open, with the lane's conversation between two other rows of the same kind.
+    task("working", "assigned", [between("first", 0), between("origin", 1, { path: origin }), between("last", 2)]),
+    task("unrelated", "done", [row("unrelated")]),
+  ];
+  const legacy = lane("legacy", "running", [], { srcPath: origin, srcConversationId: "conversation_origin",
+    runs: [{ stageId: "build", attempts: [attempt(1, "passed")] }] } as unknown as Partial<Pipeline>);
+  // A lane that names its tasks links those alone, wherever it started.
+  const named = lane("named", "running", ["working"], { srcPath: origin, runs: [] });
+  const summary = boardSummary(input({ files: [], tasks: rows, pipelines: [legacy, named], seat: null, notices: [] }));
+  const [projected, projectedNamed] = summary.pipelines as [Pipeline, Pipeline];
+  expect(ids(summary.tasks)).toEqual(["working"]);
+  expect(summary.tasks[0]!.assignments.map(entry => entry.path)).toEqual(["/elsewhere/first.jsonl", origin, "/elsewhere/last.jsonl"]);
+  expect(summary.tasks[0]!.omitted).toBeUndefined();
+  expect(projected.boardLinkedTaskIds).toEqual({ fixture: ["sourced", "joined", "attempted"], other: ["elsewhere"] });
+  expect(projectedNamed).not.toHaveProperty("boardLinkedTaskIds");
+  // What the lane's menu lists: the board's own matches and the tasks read by the named ids.
+  const listed = (lanePipeline: Pipeline, board: readonly BoardTask[]) => [
+    ...pipelineLinkedTasks(lanePipeline, board).map(entry => entry.id),
+    ...(lanePipeline.taskIds?.length ? lanePipeline.taskIds : Object.values(lanePipeline.boardLinkedTaskIds ?? {}).flat()).filter(id => !board.some(entry => entry.id === id)),
+  ].sort();
+  expect(listed(projected, summary.tasks)).toEqual(pipelineLinkedTasks(legacy, rows).map(entry => entry.id).sort());
+  expect(listed(projected, summary.tasks)).toEqual(["attempted", "elsewhere", "joined", "sourced", "working"]);
+  expect(listed(projectedNamed, summary.tasks)).toEqual(["working"]);
+  // Without the lane the same rows are pruned and nothing is named.
+  const alone = boardSummary(input({ files: [], tasks: rows, pipelines: [named], seat: null, notices: [] }));
+  expect(alone.tasks[0]!.assignments.map(entry => entry.path)).toEqual(["/elsewhere/first.jsonl", "/elsewhere/last.jsonl"]);
+});
+
+test("the attempt a lane stands stopped on keeps its whole diagnostic: the chronology reads its last line and the stop keeps its class", () => {
+  const diagnostic = `committing the passed stage: ${"log ".repeat(160)}fatal: index.lock exists`;
+  const late = `${"log ".repeat(160)}committing the passed stage: fatal: index.lock exists`;
+  const failed = (n: number, error: string) => attempt(n, "failed", { error, verdict: null, report: null });
+  const stoppedLane = (id: string, error: string, stateDetail: string | null) => lane(id, "needs_decision", ["open"], {
+    stateDetail, cursor: { stageId: "build", input: LONG, state: "needs_decision", activatedBy: null },
+    runs: [{ stageId: "build", attempts: [failed(1, diagnostic), failed(2, error)] }, { stageId: "review", attempts: [failed(1, diagnostic)] }],
+  } as unknown as Partial<Pipeline>);
+  const stored = [stoppedLane("stopped", diagnostic, diagnostic), stoppedLane("classed", late, null)];
+  const projected = boardSummary(input({ pipelines: stored })).pipelines;
+  expect(diagnostic.length).toBeGreaterThan(BOARD_TEXT_CLIP);
+  // The stop's own attempt is whole; an earlier attempt and another stage's are clipped as before.
+  expect(projected[0]!.runs[0]!.attempts.map(entry => entry.error)).toEqual([clipText(diagnostic), diagnostic]);
+  expect(projected[0]!.runs[1]!.attempts[0]!.error).toBe(clipText(diagnostic));
+  const stop = (pipeline: Pipeline) => taskChronology({ taskCreatedAt: iso(NOW_MS - 20 * DAY), pipelines: [pipeline], past: [], cleared: [], seatConversationIds: [] }).find(entry => entry.stop)!;
+  for (const [index, source] of stored.entries()) {
+    expect(stop(projected[index]!).detail).toBe(stop(source).detail!);
+    expect(stop(projected[index]!).detail!.endsWith("fatal: index.lock exists")).toBe(true);
+    expect(laneStopKind(projected[index]!)).toEqual(laneStopKind(source));
+  }
+  // The producer's phrase stands past the clip: the stop's class is read from the whole text.
+  expect(laneStopKind(projected[1]!)).toEqual({ kind: "commit", stageId: "build" });
+  // A lane that stands on no stop keeps no long diagnostic.
+  const running = lane("moving", "running", ["open"], { runs: [{ stageId: "build", attempts: [failed(1, diagnostic)] }] } as unknown as Partial<Pipeline>);
+  expect(boardSummary(input({ pipelines: [running] })).pipelines[0]!.runs[0]!.attempts[0]!.error).toBe(clipText(diagnostic));
 });

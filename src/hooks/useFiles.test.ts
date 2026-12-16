@@ -1387,6 +1387,28 @@ test("a full lane record replaces its summary row while its revision matches the
   } finally { stale.cache.dispose(); }
 });
 
+test("the left-out tasks a lane's conversations link stay on its row through the full lane record and through a write's echo", async () => {
+  let linked: Record<string, string[]> | undefined = { "project-a": ["older-1"] };
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], flows: [], workflows: [], readProjection: "board-summary",
+      pipelines: [{ ...summaryLane("lane-1", "rev-1"), ...(linked ? { boardLinkedTaskIds: linked } : {}) }] }),
+    pipeline: () => Response.json({ ok: true, pipeline: { ...creationPipeline("lane-1"), spec: "Full specification" }, revision: "rev-1" }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readPipelineRecord("lane-1")).toBe(true);
+    // The stored lane carries no such list: only the summary names those tasks.
+    expect(cache.read().pipelines[0]).toMatchObject({ spec: "Full specification", boardLinkedTaskIds: { "project-a": ["older-1"] } });
+    // A write's echo is the stored lane too, and stands in for the row until a later scan.
+    cache.applyPipeline({ ...creationPipeline("lane-1"), project: "project-a", task: "Renamed lane" } as never, true);
+    expect(cache.read().pipelines[0]).toMatchObject({ task: "Renamed lane", boardLinkedTaskIds: { "project-a": ["older-1"] } });
+    // The summary's next list replaces the one the echo was given.
+    linked = { "project-a": ["older-2"] };
+    await cache.revalidate();
+    expect(cache.read().pipelines[0]!.boardLinkedTaskIds).toEqual({ "project-a": ["older-2"] });
+  } finally { cache.dispose(); }
+});
+
 test("a slow detail read cannot hold up a newer revision or replace its contents", async () => {
   let revision = "r1";
   let finish!: (response: Response) => void;

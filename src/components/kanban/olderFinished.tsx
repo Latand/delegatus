@@ -89,10 +89,11 @@ export function olderFinishedIdsUrl(older: Pick<OlderFinished, "projects" | "ali
 
 /**
  * Pages of older finished tasks, newest finished first. Rows the summary
- * already carries (`known`) are dropped by id. The bound and project are
- * fixed when the surface opens: a later summary moves its window forward,
- * which must not restart a list the operator is reading. A late answer for
- * an earlier project or a closed surface is dropped.
+ * already carries (`known`) are dropped by id. The projects are fixed when
+ * the surface opens, and a listing keeps one bound from its first page to its
+ * last: a later summary moves its window forward, which must not restart a
+ * list the operator is reading, and a cursor never crosses two bounds. A late
+ * answer for an earlier project or a closed surface is dropped.
  *
  * A row is shown only while the server's answer for it still stands. When the
  * catalog changes which tasks it omits, the loaded ids are asked about again
@@ -102,7 +103,10 @@ export function olderFinishedIdsUrl(older: Pick<OlderFinished, "projects" | "ali
  * The check can only say which loaded rows stay. A task that joined the
  * omitted ones is found by listing again: when the confirmed rows are fewer
  * than the catalog counts, the pages are read once more from the first, under
- * that catalog, and their answer orders the list.
+ * that catalog and its bound, and their answer orders the list. The bound is
+ * the catalog's current one because the task that joined can have finished
+ * after the bound the surface opened with: the window moves every hour, also
+ * while the count stays the same.
  */
 export function useOlderFinishedPages(older: OlderFinished | null, known: ReadonlySet<string>, fetcher: Fetcher = defaultFetcher): OlderPages {
   const [anchor] = useState(older);
@@ -130,6 +134,10 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
   const [loaded, setLoaded] = useState<{ task: BoardTask; at: number }[]>([]);
   const [state, setState] = useState<OlderPages["state"]>(anchor ? "idle" : "end");
   const cursor = useRef<string | null>(null);
+  /* The bound of the listing in progress; each listing takes the catalog's
+     current one with its first page. */
+  const bound = useRef(anchor?.doneBefore ?? "");
+  const filters = () => ({ projects: anchor!.projects, aliases: anchor!.aliases, doneBefore: bound.current });
   /* The last page was read: a retry after a failed check has no page to ask for. */
   const ended = useRef(false);
   /* The catalog the listing in progress started under (0: none yet), and the
@@ -175,7 +183,7 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     const stale = rowsRef.current.filter(row => row.at !== at).map(row => row.task.id);
     for (let from = 0; from < stale.length && live.current; from += ID_CHUNK) {
       const ids = new Set(stale.slice(from, from + ID_CHUNK));
-      const body = await ask(olderFinishedIdsUrl(anchor!, [...ids]));
+      const body = await ask(olderFinishedIdsUrl(filters(), [...ids]));
       const fresh = new Map(accept(body.tasks).map(task => [task.id, task]));
       commit(rows => rows.flatMap(row => {
         if (!ids.has(row.task.id)) return [row];
@@ -186,8 +194,11 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
   };
   const page = async () => {
     const at = liveSignature();
-    if (!cursor.current) listed.current = at;
-    const body = await ask(olderFinishedUrl(anchor!, cursor.current));
+    if (!cursor.current) {
+      listed.current = at;
+      bound.current = readFilesBoardWindow()?.retainedAt ?? bound.current;
+    }
+    const body = await ask(olderFinishedUrl(filters(), cursor.current));
     if (!live.current) return;
     const tasks = accept(body.tasks);
     /* The rows this listing has answered lead, in its order; a row an earlier
