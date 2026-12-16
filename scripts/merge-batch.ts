@@ -589,10 +589,29 @@ function reviewVotes(decision: unknown, raw: string, head?: string) {
 
 // Private projection of the seat's project-scoped reads. An explicit empty
 // owner differs from a missing lookup. Never infer a review from queue state.
+type LaneAttempt = { state: string; verdict: string | null; provenance?: string | null };
 type Lane = {
   id: string; ownerId: string; repository: string; number: number; branch: string;
-  review?: { state: string; verdict: string | null; reviewHeadSha?: string | null; provenance?: string | null };
+  state?: string; lastPassedCommit?: string;
+  // Only an explicit null certifies that the graph defines no review stage.
+  review?: LaneAttempt & { reviewHeadSha?: string | null; stageId?: string; n?: number; budgetSpent?: boolean; fixStageId?: string } | null;
+  producer?: LaneAttempt & { stageId: string; activatedBy?: { stageId: string; attempt: number; edge: string; budgetSpent?: boolean } | null };
 };
+
+function laneCoversHead(lane: Lane, head: string): boolean {
+  const { review, producer } = lane;
+  if (review?.state === "passed") return review.verdict === "pass" && (review.reviewHeadSha ?? review.provenance) === head;
+  if (lane.state !== "completed" || lane.lastPassedCommit !== head || producer?.state !== "passed"
+    || producer.verdict !== "pass" || producer.provenance !== head || !producer.stageId) return false;
+  if (review === null) return true;
+  // The controller marks both ends of the last fail edge. A fix from an
+  // earlier round cannot qualify the latest failed review.
+  const activation = producer.activatedBy;
+  return review?.state === "failed" && review.verdict === "fail" && review.budgetSpent === true
+    && review.fixStageId === producer.stageId && activation?.edge === "fail" && activation.budgetSpent === true
+    && !!review.stageId && activation.stageId === review.stageId && Number.isSafeInteger(review.n) && activation.attempt === review.n;
+}
+
 export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; owner: Lane | null }> };
 type Picked = { number: number; head: string; branch: string; source: "lane" | "approval"; lane?: string };
 type Handoff = { diagnostic?: string; number: number; head: string; lane?: string; action: "integration" | "fix"; reason: string };
@@ -784,7 +803,22 @@ export class MergeBatch {
     return snapshot;
   }
 
-  private async eligibility(snapshot: LaneSnapshot, view: PrView): Promise<Picked | string> {
+  private async requiredChecks(repository: string): Promise<RequiredCheck[]> {
+    const protection = JSON.parse(await this.gh(["api", `repos/${repository}/branches/main/protection`])) as {
+      required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string; app_id?: number | null }[] };
+    };
+    const appBound = protection.required_status_checks?.checks ?? [];
+    const appBoundNames = new Set(appBound.map(check => check.context));
+    const required: RequiredCheck[] = [...new Map([
+      ...(protection.required_status_checks?.contexts ?? []).filter(context => !appBoundNames.has(context))
+        .map(context => [context, { context }] as const),
+      ...appBound.map(check => [JSON.stringify([check.context, check.app_id ?? null]), check] as const),
+    ]).values()];
+    if (!required.length || protection.required_status_checks?.strict !== true) throw new Error("Cannot establish strict required checks from branch protection");
+    return required;
+  }
+
+  private async eligibility(snapshot: LaneSnapshot, view: PrView, required: RequiredCheck[]): Promise<Picked | string> {
     const { number, headRefOid: head, headRefName: branch } = view;
     const evidence = snapshot.pulls[number];
     if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
@@ -794,9 +828,16 @@ export class MergeBatch {
       || lane.number !== number || lane.branch !== "refs/heads/" + branch)) throw new Error("Unverified delivery owner for #" + number);
     const votes = await this.votes(snapshot.repository, number, view.reviewDecision, head);
     if (votes.blocked) return "human change request";
-    const review = lane?.review;
-    const passed = review?.state === "passed" && review.verdict === "pass" && (review.reviewHeadSha ?? review.provenance) === head;
-    if (!passed && !votes.approved) return "no current-head review";
+    const passed = lane && laneCoversHead(lane, head);
+    if (!passed && !votes.approved) return "no current-head lane pass or approval";
+    const runs = await this.checkRuns(snapshot.repository, head);
+    const current = JSON.parse(await this.gh(["pr", "view", String(number), "--json",
+      "number,state,isDraft,baseRefName,headRefName,headRefOid,reviewDecision,statusCheckRollup"])) as PrView & { statusCheckRollup?: Check[] };
+    if (current.number !== number || current.state !== "OPEN" || current.baseRefName !== "main" || current.headRefName !== branch
+      || current.headRefOid !== head || current.isDraft !== view.isDraft
+      || (current.reviewDecision || null) !== (view.reviewDecision || null)) throw new Error("PR changed, reselect #" + number);
+    const verdict = requiredVerdict(required, [...(current.statusCheckRollup ?? []), ...runs]);
+    if (verdict !== "green") return "required checks " + verdict;
     return { number, head, branch, source: passed ? "lane" : "approval", lane: lane?.id };
   }
 
@@ -805,6 +846,7 @@ export class MergeBatch {
     const limit = scope === undefined ? undefined : parseReviewedPrs(scope);
     const repository = await this.repository();
     const snapshot = this.lanes(repository);
+    const required = await this.requiredChecks(repository);
     const raw = await this.gh(["api", "graphql", "--paginate", "-F", "owner={owner}", "-F", "name={repo}",
       "-f", "query=query OpenPulls($owner:String!,$name:String!,$endCursor:String) { repository(owner:$owner,name:$name) { "
         + "pullRequests(first:100,after:$endCursor,states:OPEN,baseRefName:\"main\") { nodes { number state isDraft baseRefName headRefName headRefOid reviewDecision } pageInfo { hasNextPage endCursor } } } }",
@@ -813,6 +855,7 @@ export class MergeBatch {
     const seen = new Set<number>();
     const excluded: Selection["excluded"] = [];
     const candidates: Picked[] = [];
+    const drafts: { view: PrView; candidate: Picked }[] = [];
     for (const view of views) {
       const { number } = view;
       if (!Number.isSafeInteger(number) || number < 1 || seen.has(number) || !/^[a-f0-9]{40}$/.test(view.headRefOid)
@@ -822,10 +865,13 @@ export class MergeBatch {
       seen.add(number);
       const pin = limit?.find(pair => pair.number === number);
       const result = limit && !pin ? "outside scope" : pin && !view.headRefOid.startsWith(pin.reviewed) ? "head moved"
-        : view.isDraft ? "draft" : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
-        : await this.eligibility(snapshot, view);
+        : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
+        : await this.eligibility(snapshot, view, required);
       if (typeof result === "string") excluded.push({ number, reason: result });
-      else candidates.push(result);
+      else {
+        candidates.push(result);
+        if (view.isDraft) drafts.push({ view, candidate: result });
+      }
     }
     for (const pin of limit ?? []) if (!seen.has(pin.number)) excluded.push({ number: pin.number, reason: "not open against main" });
     git(this.repo, ["fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main",
@@ -856,7 +902,26 @@ export class MergeBatch {
       if (neighbour) excluded.push({ number: pr.number, reason: "conflicts with #" + neighbour });
       else result.chosen.push({ number: pr.number, reviewed: pr.head });
     }
-    if (save) writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
+    if (!save && drafts.length) throw new Error("Draft status changed, reselect");
+    if (save) {
+      // Only the explicit select command may change draft status. Build's
+      // receipt replay must never ready a newly added or re-drafted PR.
+      for (const { view, candidate } of drafts) {
+        const verify = async (isDraft: boolean) => {
+          const policy = await this.requiredChecks(repository);
+          const fresh = this.lanes(repository);
+          const current = await this.eligibility(fresh, { ...view, isDraft }, policy);
+          if (typeof current === "string" || current.lane !== candidate.lane || current.source !== candidate.source
+            || JSON.stringify(fresh.pulls[view.number]) !== JSON.stringify(this.lanes(repository).pulls[view.number])) {
+            throw new Error("Draft eligibility changed, reselect #" + candidate.number);
+          }
+        };
+        await verify(true);
+        await this.gh(["pr", "ready", String(candidate.number), "--repo", repository]);
+        await verify(false);
+      }
+      writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
+    }
     return result;
   }
 
@@ -895,9 +960,10 @@ export class MergeBatch {
     if (!state.selected) return;
     if (repository !== state.selected.repository) throw new Error("Selection repository changed");
     const snapshot = this.lanes(repository);
+    const required = await this.requiredChecks(repository);
     for (const row of state.rows.filter(row => row.status === "clean")) {
       const view = await this.view(row.number);
-      const current = await this.eligibility(snapshot, view);
+      const current = await this.eligibility(snapshot, view, required);
       const original = state.selected.candidates.find(pr => pr.number === row.number);
       if (typeof current === "string" || !original || view.state !== "OPEN" || view.isDraft !== false || view.baseRefName !== "main"
         || current.head !== row.head || current.branch !== original.branch || current.lane !== original.lane) {
@@ -1823,17 +1889,7 @@ export class MergeBatch {
       throw new Error("Recorded merge attempt is still open. Inspect the batch PR and resume land after GitHub confirms the merge.");
     }
     this.requireGate(state);
-    const protection = JSON.parse(await this.gh(["api", `repos/${repository}/branches/main/protection`])) as {
-      required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string; app_id?: number | null }[] };
-    };
-    const appBound = protection.required_status_checks?.checks ?? [];
-    const appBoundNames = new Set(appBound.map(check => check.context));
-    const required: RequiredCheck[] = [...new Map([
-      ...(protection.required_status_checks?.contexts ?? []).filter(context => !appBoundNames.has(context))
-        .map(context => [context, { context }] as const),
-      ...appBound.map(check => [JSON.stringify([check.context, check.app_id ?? null]), check] as const),
-    ]).values()];
-    if (!required.length || protection.required_status_checks?.strict !== true) throw new Error("Cannot establish strict required checks from branch protection");
+    const required = await this.requiredChecks(repository);
     while ((state.landPolls ?? 0) < MAX_REQUIRED_CHECK_POLLS) {
       state.landPolls = (state.landPolls ?? 0) + 1;
       this.save(state);
