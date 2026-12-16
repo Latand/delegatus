@@ -17,7 +17,7 @@ const { AgentRegistry } = await import("@/lib/agent/registry");
 const { withAccountMutationLock, withAccountMutationLockAsync } = await import("@/lib/accounts/accountMutation");
 const { QuotaSampler, codexObservationFromProbe, durableQuotaObservation } = await import("../quotaSampler");
 const { recordLiveObservation } = await import("../liveLimits");
-const { selectHeadlessAccount } = await import("../headlessSelection");
+const { selectHeadlessAccount, seatQuotaUsedPercent } = await import("../headlessSelection");
 
 afterAll(() => {
   if (PREVIOUS_STATE === undefined) delete process.env.LLV_STATE_DIR;
@@ -87,7 +87,7 @@ test("a timed-out account retains its probe slot while a spare keeps committing 
   } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }
 });
 
-test.each(["session", "weekly"] as const)("partial Claude observations cannot create verified headroom in %s", async omitted => {
+test.each(["session", "weekly"] as const)("partial Claude observations leave %s unverified and preserve any recorded limit on the selected account", async omitted => {
   const registry = new AgentRegistry(path.join(QUOTA_SANDBOX, `partial-${omitted}.json`));
   const now = Date.parse("2026-07-12T10:00:00Z");
   const account: ClaudeAccount = { id: "fixture-primary", label: "Fixture", home: QUOTA_SANDBOX,
@@ -103,7 +103,8 @@ test.each(["session", "weekly"] as const)("partial Claude observations cannot cr
   const pick = () => selectHeadlessAccount([account, verified], registry.quotaObservations("claude"), null, [], now, undefined, undefined, "seat");
   try {
     recordLiveObservation(partial, "managed", { registry });
-    expect(pick()).toEqual({ kind: "unavailable" });
+    expect(seatQuotaUsedPercent(registry.quotaObservations("claude").find(row => row.accountId === account.id), now)).toBeNull();
+    expect(pick()).toEqual({ kind: "available", accountId: account.id });
     registry.recordQuotaObservation(durableQuotaObservation(reading(account.id, now - 1_000,
       omitted === "session" ? 100 : 15, omitted === "weekly" ? 100 : 15), "fixture"));
     recordLiveObservation(reading(verified.id, now, 40, 40), "managed", { registry });
@@ -111,7 +112,9 @@ test.each(["session", "weekly"] as const)("partial Claude observations cannot cr
       probe: async () => partial }, "fixture", () => now).tick("claude");
     const stored = registry.quotaObservations("claude").find(row => row.accountId === account.id);
     expect(stored?.limits?.[omitted]).toMatchObject({ usedPercent: 100, observedAt: (now - 1000) / 1000 });
-    expect(pick()).toEqual({ kind: "available", accountId: verified.id });
+    expect(pick()).toEqual({ kind: "exhausted", resetsAt: now / 1000 + 300 });
+    expect(selectHeadlessAccount([account, verified], registry.quotaObservations("claude"), verified.id, [], now))
+      .toEqual({ kind: "available", accountId: verified.id });
   } finally { registry.close(); }
 });
 

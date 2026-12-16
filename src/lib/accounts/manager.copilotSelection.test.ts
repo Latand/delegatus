@@ -8,7 +8,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-copilot-manager-selectio
 const previousState = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(root, "state");
 
-const { copilotSignedInUser, createManagedCopilotAccount, listCopilotAccounts, setActiveCopilotAccount } = await import("./copilot");
+const { activeCopilotAccountId, copilotSignedInUser, createManagedCopilotAccount, setActiveCopilotAccount } = await import("./copilot");
 const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount } = await import("./manager");
 const { agentRegistry } = await import("@/lib/agent/registry");
 
@@ -53,9 +53,12 @@ test("Copilot chooses its active authenticated account before quota observations
   expect(accountManager.resolveHeadlessSpawn("copilot", null, [], null)).toMatchObject({ account: { accountId: first.id } });
 });
 
-test("Copilot skips a fresh exhausted account and picks the account with headroom", async () => {
+test("Copilot refuses new work on the exhausted active account and keeps the peer available for a manual choice", async () => {
   const accounts = agentRegistry();
-  const [first, second] = listCopilotAccounts().filter((account) => account.kind === "managed");
+  const first = createManagedCopilotAccount("Limited");
+  const second = createManagedCopilotAccount("Spare");
+  signIn(first.home);
+  signIn(second.home);
   const now = Date.now();
   const observation = (accountId: string, usedPercent: number) => ({
     engine: "copilot" as const,
@@ -67,13 +70,17 @@ test("Copilot skips a fresh exhausted account and picks the account with headroo
     limits: { session: null, weekly: { usedPercent, resetsAt: Math.floor(now / 1000) + 86_400, windowMinutes: 43_200 }, tiers: [], plan: null, capturedAt: Math.floor(now / 1000) },
     provenance: { source: "transcript" as const, reason: null, staleSince: null },
   });
-  accounts.recordQuotaObservation(observation(first!.id, 100));
-  accounts.recordQuotaObservation(observation(second!.id, 10));
-  setActiveCopilotAccount(first!.id);
-  expect(accountManager.resolveHeadlessSpawn("copilot", null, [], null)).toMatchObject({ account: { accountId: second!.id } });
-  expect(accountManager.resolveProjectSpawn("copilot", { project: "unbound" })).toMatchObject({ kind: "available", account: { accountId: second!.id } });
-  expect(await resolveHealthySpawnAccount("copilot", null, null)).toMatchObject({ accountId: second!.id });
-  expect(resolveContinuityAccount("copilot", null, null)).toMatchObject({ accountId: second!.id });
+  accounts.recordQuotaObservation(observation(first.id, 100));
+  accounts.recordQuotaObservation(observation(second.id, 10));
+  setActiveCopilotAccount(first.id);
+  const blocked = { kind: "exhausted", resetsAt: Math.floor(now / 1000) + 86_400 };
+  expect(accountManager.resolveHeadlessSpawn("copilot", null, [], null)).toEqual(blocked);
+  expect(accountManager.resolveProjectSpawn("copilot", { project: "unbound" })).toMatchObject({ ...blocked, allowedAccountIds: [first.id] });
+  await expect(resolveHealthySpawnAccount("copilot", null, null)).rejects.toThrow("quota");
+  expect(() => resolveContinuityAccount("copilot", null, null)).toThrow("quota");
+  expect(activeCopilotAccountId()).toBe(first.id);
+  expect(await resolveHealthySpawnAccount("copilot", second.id, null)).toMatchObject({ accountId: second.id });
+  expect(activeCopilotAccountId()).toBe(first.id);
 });
 
 test("Copilot capacity flows from transcript probe through the registry into headless selection", async () => {
@@ -120,8 +127,9 @@ test("Copilot capacity flows from transcript probe through the registry into hea
   expect(observations[capacity.id]?.observedAt).toBe(new Date(capacityAt).toISOString());
   expect(observations[exhausted.id]?.limits?.weekly?.usedPercent).toBe(100);
   expect(observations[capacity.id]?.limits?.weekly?.usedPercent).toBe(10);
-  // Compare the accounts this case probed. Earlier cases retain eligible
-  // readings with sooner resets, which now legitimately win automatic picks.
-  const unavailableIds = listCopilotAccounts().filter(account => account.id !== exhausted.id && account.id !== capacity.id).map(account => account.id);
-  expect(accountManager.resolveHeadlessSpawn("copilot", null, [], null, undefined, unavailableIds)).toMatchObject({ account: { accountId: capacity.id } });
+  expect(accountManager.resolveHeadlessSpawn("copilot", null, [], null)).toEqual({
+    kind: "exhausted", resetsAt: Date.parse(resetDate) / 1000,
+  });
+  expect(accountManager.resolveHeadlessSpawn("copilot", capacity.id, [], null)).toMatchObject({ account: { accountId: capacity.id } });
+  expect(activeCopilotAccountId()).toBe(exhausted.id);
 });

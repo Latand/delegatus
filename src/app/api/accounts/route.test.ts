@@ -653,7 +653,7 @@ test("GET projects the per-engine quick-switch catalog: active id plus secret-fr
   expect(body.claude.accounts.find((row) => row.id === claudeSpare.id)).toEqual(expect.objectContaining({ label: "Claude Spare", authPresent: false }));
 });
 
-test("accounts GET marks the same reset-aware next choice when it differs from active", async () => {
+test("accounts GET keeps the active account selected when a peer resets sooner", async () => {
   const active = createManagedClaudeAccount("Account A");
   const next = createManagedClaudeAccount("Account B");
   authenticateClaude(active);
@@ -668,8 +668,8 @@ test("accounts GET marks the same reset-aware next choice when it differs from a
 
   const body = await (await GET()).json() as { claude: { active: string; accounts: { id: string; nextChosen?: boolean }[] } };
   expect(body.claude.active).toBe(active.id);
-  expect(body.claude.accounts.find((row) => row.id === active.id)?.nextChosen).toBe(false);
-  expect(body.claude.accounts.find((row) => row.id === next.id)?.nextChosen).toBe(true);
+  expect(body.claude.accounts.filter(row => row.nextChosen).map(row => row.id)).toEqual([active.id]);
+  expect(body.claude.accounts.find(row => row.id === next.id)?.nextChosen).toBe(false);
 });
 
 test("Copilot accounts with unknown auth stay selectable until known signed out", async () => {

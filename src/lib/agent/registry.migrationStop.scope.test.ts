@@ -24,12 +24,12 @@ function fixture() {
   return { ...f, registry, id, reseatIntent: reseat.migration!.intentId };
 }
 function countForeignWrites(registry: AgentRegistry, id: string) {
-  type Changes = { rows: Map<string, Set<string>> };
+  type Changes = { rows: Map<string, Map<string, string | null>> };
   const store = (registry as unknown as { sqliteStore: { persistChanges: (file: RegistryFile, changes: Changes, revision: number) => void } }).sqliteStore;
   const persist = store.persistChanges.bind(store);
   const writes: string[] = [];
   const spy = spyOn(store, "persistChanges").mockImplementation((file, changes, revision) => {
-    for (const key of changes.rows.get("conversations") ?? []) if (key !== id) writes.push(key);
+    for (const key of changes.rows.get("conversations")?.keys() ?? []) if (key !== id) writes.push(key);
     persist(file, changes, revision);
   });
   return { writes, restore: () => spy.mockRestore() };
@@ -84,18 +84,21 @@ test("a pending conversation stop cannot replace a later engine stop's decisions
   } finally { f.registry.close(); }
 });
 
-test("a pending conversation stop leaves a foreign send eligible for the engine's routing", async () => {
+test("a pending conversation stop leaves a foreign send on its current generation", async () => {
   const f = fixture();
   try {
     const pause = spyOn(f.registry, "continueMigrationStop").mockResolvedValueOnce(false);
     await f.registry.stopMigrationIntent(f.reseatIntent); pause.mockRestore();
     const foreign = f.sourceConversationIds[1]! as `conversation_${string}`;
     expect(f.registry.conversation(foreign)?.migrationOptOut).toBeNull();
-    expect(f.registry.conversation(foreign)!.migration).toMatchObject({ intentId: f.intentId,
-      targetId: MIGRATION_STOP_TARGET });
-    const before = f.registry.conversation(foreign);
+    const before = f.registry.conversation(foreign)!;
+    expect(before.migration).toBeNull();
+    expect(f.registry.engineRouting("codex").activeAccountId).toBe(MIGRATION_STOP_TARGET);
+    expect(f.registry.holdDelivery(foreign, "continue", "foreign-send")).toMatchObject({
+      state: "assigned", generationId: before.generations.at(-1)!.id, fencedBy: null,
+    });
     await f.registry.continueMigrationStop(f.reseatIntent);
-    expect(f.registry.conversation(foreign)).toEqual(before);
+    expect(f.registry.conversation(foreign)).toEqual({ ...before, deliveryAdmissionSeq: (before.deliveryAdmissionSeq ?? 0) + 1 });
   } finally { f.registry.close(); }
 });
 

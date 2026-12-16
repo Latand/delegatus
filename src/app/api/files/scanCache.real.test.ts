@@ -13,11 +13,15 @@ function storedCatalogText(catalogPath: string): string {
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-files-real-scan-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 const previousCodexHome = process.env.LLV_CODEX_HOME;
+const previousAliases = { DELEGATUS_CODEX_HOME: process.env.DELEGATUS_CODEX_HOME, DELEGATUS_CLAUDE_HOME: process.env.DELEGATUS_CLAUDE_HOME };
 const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
 const previousTmpdir = process.env.TMPDIR;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
 process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
+// Imports can fold the public environment aliases over the internal names.
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME;
+process.env.DELEGATUS_CLAUDE_HOME = process.env.LLV_CLAUDE_HOME;
 process.env.TMPDIR = path.join(sandbox, "tmp");
 /* The claude-tasks root falls back to the legacy /tmp/claude-<uid> directory
    whenever the $TMPDIR candidate does not exist. On a workstation running live
@@ -64,6 +68,10 @@ afterAll(() => {
   resetFilesRouteCacheForTests();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
+  for (const [key, value] of Object.entries(previousAliases)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
   else process.env.LLV_CODEX_HOME = previousCodexHome;
   if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME;
@@ -1016,6 +1024,7 @@ test("65- and 505-file scans read each bounded prefix once", async () => {
       resetFilesRouteCacheForTests();
       const restarted = await cachedFileScan(undefined, undefined, 0);
       const restartedFiles = restarted.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
+      expect(restartedFiles).toHaveLength(count);
       expect({ prefixReads, tailReads }).toEqual({ prefixReads: count, tailReads: count });
 
       const changedPath = paths[0]!;
@@ -1060,8 +1069,8 @@ test("65- and 505-file scans read each bounded prefix once", async () => {
       expect(rawHeadBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
 
       fs.rmSync(fixtureDir, { recursive: true, force: true });
-    closeAgentRegistryForTests();
-    fs.rmSync(testStateDir, { recursive: true, force: true });
+      closeAgentRegistryForTests();
+      fs.rmSync(testStateDir, { recursive: true, force: true });
       for (const cache of Object.values(cacheStore.__llvCaches ?? {})) cache.clear();
       resetFilesRouteCacheForTests();
     }
