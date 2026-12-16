@@ -219,6 +219,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("dg-run: cancelled", file=sys.stderr)
         sys.exit(130)
-    except (OSError, EOFError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
+    except (OSError, EOFError, ValueError, RuntimeError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print("dg-run: " + str(exc), file=sys.stderr)
         sys.exit(125)

@@ -47,7 +47,7 @@ PODMAN = "/usr/bin/podman"
 SOURCE = sys.stdin.buffer
 OUTPUT = sys.stdout.buffer
 PROJECT = re.compile("[0-9a-f]{32}")
-JOB = re.compile("[0-9a-f]{24}")
+JOB = re.compile(r"([0-9a-f]{32})-([0-9a-f]{24})")
 HASH = re.compile("[0-9a-f]{64}")
 IMAGE = re.compile(r"(?:localhost|[a-z0-9][a-z0-9.-]*\.[a-z0-9.-]+)(?::\d+)?/[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:[a-f0-9]{64})?")
 LOCK_NAMES = set("""package.json package-lock.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb
@@ -79,7 +79,27 @@ def safe_remove(path):
     require(path.is_dir() and path.resolve() == path and path.stat().st_uid == os.getuid(),
             "unexpected cleanup target")
     require(shutil.rmtree.avoids_symlink_attacks, "safe cleanup unavailable")
-    shutil.rmtree(path)
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        # Build tools leave read-only directories. Repair only the directories
+        # under our sealed job/cache path, without following user-created links.
+        make_removable(path)
+        shutil.rmtree(path)
+
+
+def make_removable(path, parent_fd=None):
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        require(os.fstat(fd).st_uid == os.getuid(), "unexpected directory owner")
+        anchored = "/proc/self/fd/" + str(fd)
+        os.chmod(anchored, 0o700)
+        with os.scandir(anchored) as entries:
+            for e in entries:
+                if e.is_dir(follow_symlinks=False):
+                    make_removable(e.name, fd)
+    finally:
+        os.close(fd)
 
 
 def validate_path(path):
@@ -188,10 +208,11 @@ def prune():
             lease = lock("p-" + folder.name)
             if lease:
                 with lease:
+                    settle_jobs(folder.name)
                     if folder.exists() and folder.stat().st_mtime <= cutoff:
                         safe_remove(folder)
                         cleared += 1
-        except FileNotFoundError:
+        except (OSError, ProtocolError, subprocess.SubprocessError):
             continue
     return cleared
 
@@ -291,24 +312,28 @@ def ensure_stopped(job):
     subprocess.run([PODMAN, "rm", "--force", "--ignore", pair[1]], check=True, capture_output=True, timeout=45)
 
 
+def settle_jobs(project):
+    """Called only under this project's lease, including after an abrupt disconnection."""
+    for path in (ROOT / "jobs").glob(project + "-*"):
+        match = JOB.fullmatch(path.name)
+        if match and match.group(1) == project:
+            ensure_stopped(match.group(2))
+            safe_remove(path)
+
+
 def reap_orphans():
     for path in (ROOT / "jobs").iterdir():
-        if not JOB.fullmatch(path.name) or path.is_symlink():
-            continue
-        try:
-            if path.stat().st_mtime > time.time() - 120:
+        match = JOB.fullmatch(path.name)
+        if match and not path.is_symlink():
+            project = match.group(1)
+            try:
+                lease = lock("p-" + project)
+                if lease:
+                    with lease:
+                        settle_jobs(project)
+            except (OSError, ProtocolError, subprocess.SubprocessError):
+                # A single damaged project must not block other jobs.
                 continue
-            project = (path / "project").read_text().strip()
-            if not PROJECT.fullmatch(project):
-                continue
-            lease = lock("p-" + project)
-            if lease:
-                with lease:
-                    if path.exists():
-                        ensure_stopped(path.name)
-                        safe_remove(path)
-        except FileNotFoundError:
-            continue
 
 
 def command(cfg, job, cache, dst):
@@ -336,9 +361,10 @@ def command(cfg, job, cache, dst):
     return args + ["--entrypoint=", "--", image, *cfg["argv"]]
 
 
-def execute(cmd, timeout):
+def execute(cmd, timeout, locks):
     begin = time.monotonic()
-    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             pass_fds=tuple(f.fileno() for f in locks))
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(child.stdout, selectors.EVENT_READ, b"O")
@@ -374,52 +400,55 @@ def execute(cmd, timeout):
         child.stderr.close()
 
 
-def run(cfg, sizes, total, info, announce):
+def run(cfg, sizes, total, info, announce, project_lease, slot):
     project = cfg["project"]
     job = info["id"]
-    run_dir = directory(ROOT / "jobs" / job)
-    (run_dir / "project").write_text(project)
-    cache = directory(run_dir / "cache" if cfg["transient"] else ROOT / "cache" / project)
+    run_dir = ROOT / "jobs" / (project + "-" + job)
     phase = "setup"
+    cache = run_dir / "cache" if cfg["transient"] else ROOT / "cache" / project
     try:
+        # A single mkdir registers the cleanup identity before exposing any data.
+        run_dir.mkdir(mode=0o700)
+        directory(cache)
         objects = directory(cache / "source")
         incoming = directory(run_dir / "incoming")
         workspace = directory(run_dir / "work")
         wanted = [h for h, n in sizes.items() if not object_ok(objects / h, n)]
         sent = sum(sizes[h] for h in wanted)
         info.update(files=len(cfg["files"]), blobs=len(wanted), bytes=sent, source_bytes=total)
-        require(shutil.disk_usage(ROOT).free >= MIN_FREE + sent + total, "insufficient free space for this snapshot")
-        announce(f"upload {len(wanted)}/{len(sizes)} objects ({sent} bytes), job {job}")
-        frame(OUTPUT, b"N", pack(wanted))
-        receive_archive(wanted, sizes, incoming)
-        for key in wanted:
-            os.replace(incoming / key, objects / key)
-        populate(cfg["files"], objects, workspace)
-        for item in objects.iterdir():
-            if HASH.fullmatch(item.name) and item.name not in sizes:
-                item.unlink()
-        os.utime(cache, None)
-        signal.alarm(0)
-        announce("snapshot verified; waiting for a slot")
-        with acquire(["slot-" + str(i) for i in range(SLOTS)], after_upload=True):
-            if select.select([SOURCE], [], [], 0)[0]:
-                raise Cancelled()
-            cmd = command(cfg, job, cache, workspace)
-            phase = "container"
-            info["start"] = int(time.time())
-            announce(f"running on {HOST}, tree {cfg['tree'][:12]}")
-            code = execute(cmd, cfg["timeout"])
-            info.update(finished=int(time.time()), exit=code)
-            if not cfg["transient"]:
-                (cache / "last.json").write_bytes(encode(info))
-            return code
+        with acquire(["capture"], after_upload=True):
+            signal.alarm(1800)
+            require(shutil.disk_usage(ROOT).free >= MIN_FREE + sent + total + len(cfg["files"]) * 8192,
+                    "insufficient free space for this snapshot")
+            announce(f"upload {len(wanted)}/{len(sizes)} objects ({sent} bytes), job {job}")
+            frame(OUTPUT, b"N", pack(wanted))
+            receive_archive(wanted, sizes, incoming)
+            for key in wanted:
+                os.replace(incoming / key, objects / key)
+            populate(cfg["files"], objects, workspace)
+            for item in objects.iterdir():
+                if HASH.fullmatch(item.name) and item.name not in sizes:
+                    item.unlink()
+            os.utime(cache, None)
+            signal.alarm(0)
+        if select.select([SOURCE], [], [], 0)[0]:
+            raise Cancelled()
+        cmd = command(cfg, job, cache, workspace)
+        phase = "container"
+        info["start"] = int(time.time())
+        announce(f"running on {HOST}, tree {cfg['tree'][:12]}")
+        code = execute(cmd, cfg["timeout"], (project_lease, slot))
+        info.update(finished=int(time.time()), exit=code)
+        if not cfg["transient"]:
+            (cache / "last.json").write_bytes(encode(info))
+        return code
     finally:
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
             signal.signal(sig, signal.SIG_IGN)
         if phase == "container":
             ensure_stopped(job)
         safe_remove(run_dir)
-        if not cfg["transient"]:
+        if not cfg["transient"] and cache.is_dir():
             os.utime(cache, None)
             if cfg["clean_after"]:
                 safe_remove(cache)
@@ -467,6 +496,7 @@ def serve():
         lease = lock("p-" + key)
         require(lease is not None, "project in use; no files removed")
         with lease:
+            settle_jobs(key)
             safe_remove(path)
         message = "cache cleared for project " + key[:12]
     else:
@@ -474,9 +504,10 @@ def serve():
         signal.alarm(0)
         lockname = "p-" + key
         announce("requesting project lease " + key[:12])
-        with acquire([lockname], after_upload=True):
-            signal.alarm(1800)
-            code = run(req, sizes, total, info, announce)
+        with acquire([lockname], after_upload=True) as project_lease:
+            settle_jobs(key)
+            with acquire(["slot-" + str(i) for i in range(SLOTS)], after_upload=True) as slot:
+                code = run(req, sizes, total, info, announce, project_lease, slot)
         message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
         if code == 124:
             message += " (timeout or command exit 124)"

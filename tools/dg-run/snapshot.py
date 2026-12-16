@@ -46,6 +46,8 @@ def _git_paths(root, tracked_only):
         marker = directory / ".git"
         if marker.is_symlink():
             raise ValueError("refusing symlinked Git metadata")
+        if marker.is_dir() and not any(marker.iterdir()):
+            continue  # Some parent folders have an empty Git discovery barrier.
         if os.path.lexists(marker):
             break
     else:
@@ -70,8 +72,12 @@ def _git_paths(root, tracked_only):
     paths = set()
     for raw in result.stdout.split(b"\0"):
         path = os.fsdecode(raw)
-        while path and path not in paths:
-            paths.add(path)
+        if not path:
+            continue
+        paths.add(path)
+        path = path.rpartition("/")[0]
+        while path and path + "/" not in paths:
+            paths.add(path + "/")
             path = path.rpartition("/")[0]
     return paths
 
@@ -180,7 +186,7 @@ def snapshot(root: Path, excludes=(), tracked_only=False) -> tuple[list[dict], d
                     prefix.endswith(".yarn/") and lower in {"cache", "unplugged", "install-state.gz"}
                 ):
                     skipped["cache"] += 1
-                elif selected is not None and path not in selected:
+                elif selected is not None and (path + "/" if is_dir else path) not in selected:
                     skipped["git"] += 1
                 elif _ignored(path, name, is_dir, git_rules) or _ignored(path, name, is_dir, rules):
                     skipped["excluded"] += 1
