@@ -897,6 +897,8 @@
 .kb .popover .head .n { color: var(--color-muted); font-weight: 400; }
 .kb .popover .row { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: var(--radius-control); }
 .kb .popover .row:hover { background: var(--surface-well); }
+/* A line that only says something (a section's count, Loading, a failed read): no row to act on, so no hover fill. */
+.kb .popover .row.line:hover { background: none; }
 .kb .popover .row .t { flex: 1; min-width: 0; font-size: var(--text-ui); }
 .kb .popover .row .t .title { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb .popover .row .t .meta { display: block; font-size: var(--text-label); color: var(--color-muted); }

@@ -95,7 +95,8 @@ export function CatalogFeed() { useFiles(); return null; }
 /**
  * What every list of older finished tasks owes its reader while it stays open,
  * whichever surface draws it: rows confirmed under the current catalog only,
- * and a way forward when the server refuses or never answers.
+ * the task that joined when another left at the same count, and a way forward
+ * when the server refuses or never answers.
  */
 export async function olderListStaysConfirmed(surface: {
   board: ReturnType<typeof scriptOlderTasks>;
@@ -108,6 +109,9 @@ export async function olderListStaysConfirmed(surface: {
   loading: () => boolean;
   failed: () => boolean;
   retry: () => void;
+  /** Bring the end of the list into view, where the surface's observer is the
+      test's own; a surface without one asks as soon as a page is left. */
+  reveal?: () => void;
 }): Promise<void> {
   const { board, project, rows } = surface;
   const older = (id: string) => olderTask(id, project);
@@ -132,7 +136,21 @@ export async function olderListStaysConfirmed(surface: {
   expect(new URL(board.asked.at(-1)!, "http://localhost").searchParams.getAll("id")).toEqual(["kept", "gone"]);
   await board.answer(tasksAnswer(older("kept")));
   expect(rows()).toEqual(["kept"]);
-  expect(surface.loading()).toBe(false);
+  // The check kept one row of the two the catalog counts, so a task joined: the
+  // list is read again from its first page, and that answer orders the rows.
+  expect(surface.failed()).toBe(false);
+  surface.reveal?.();
+  await until(() => board.waiting() > 0, "the list read again from its first page");
+  await board.settle();
+  const listing = new URL(board.asked.at(-1)!, "http://localhost").searchParams;
+  expect({ ids: listing.getAll("id"), cursor: listing.get("cursor"), status: listing.get("status") }).toEqual({ ids: [], cursor: null, status: "done" });
+  expect({ rows: rows(), loading: surface.loading() }).toEqual({ rows: ["kept"], loading: true });
+  await board.answer(tasksAnswer(older("joined"), older("kept")));
+  expect({ rows: rows(), loading: surface.loading() }).toEqual({ rows: ["joined", "kept"], loading: false });
+  // As many rows as the catalog counts: an update elsewhere reads nothing more.
+  const complete = board.asked.length;
+  await board.unrelated();
+  expect(board.asked).toHaveLength(complete);
 
   // Refused, then never answered: no row of the earlier answer, and Retry each time.
   await board.move("set-3");
@@ -144,19 +162,21 @@ export async function olderListStaysConfirmed(surface: {
   await board.expire();
   expect({ rows: rows(), failed: surface.failed() }).toEqual({ rows: [], failed: true });
   surface.retry();
-  await board.answer(tasksAnswer(older("kept")));
-  expect({ rows: rows(), failed: surface.failed(), loading: surface.loading() }).toEqual({ rows: ["kept"], failed: false, loading: false });
+  await board.answer(tasksAnswer(older("joined"), older("kept")));
+  expect({ rows: rows(), failed: surface.failed(), loading: surface.loading() }).toEqual({ rows: ["joined", "kept"], failed: false, loading: false });
+  // Every counted row stands confirmed: the changed catalog cost the check alone.
+  expect(board.waiting()).toBe(0);
 
   // The set moves again while a check is out: that answer confirms nothing.
   await board.move("set-4");
   const asked = board.asked.length;
   await board.move("set-5");
   expect(board.asked).toHaveLength(asked);
-  await board.answer(tasksAnswer(older("kept")));
+  await board.answer(tasksAnswer(older("joined"), older("kept")));
   expect(rows()).toEqual([]);
   expect(board.asked).toHaveLength(asked + 1);
-  await board.answer(tasksAnswer(older("kept")));
-  expect(rows()).toEqual(["kept"]);
+  await board.answer(tasksAnswer(older("joined"), older("kept")));
+  expect(rows()).toEqual(["joined", "kept"]);
   surface.hold("kept")();
   expect(surface.opened()).toEqual(["kept"]);
   expect(board.waiting()).toBe(0);

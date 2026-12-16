@@ -6449,32 +6449,82 @@ export async function captureShellNoticeFrames(browser: Browser, out: string, ph
   return { frames: readings.length, alone: alone.length, failures };
 }
 
+/* A project board whose summary left three finished tasks out, past the
+   board's retention, for the two drivers below. The catalog names which tasks
+   it omits (`set`); `swap` replaces one of them with another at the same
+   count, as a task that leaves the list while another joins it. The list read
+   and the read of one task's record are each answered, held or refused as the
+   driver says. `carried` are the tasks the summary does carry: a phone draws
+   its columns only for a project that has one. */
+const OLDER_TITLES = { kept: "Reconcile the June invoices", gone: "Archive the May exports", left: "Close the April ledger", joined: "File the July returns" } as const;
+type OlderId = keyof typeof OLDER_TITLES;
+function olderBoard(carried: readonly unknown[] = []) {
+  const finished: Record<OlderId, string> = { joined: "2026-06-04", kept: "2026-06-03", gone: "2026-06-02", left: "2026-06-01" };
+  const row = (id: OlderId) => ({ id, project: "atlas", text: `${OLDER_TITLES[id]}\nmore`, status: "done", placement: "unplaced", assignments: [],
+    createdAt: "2026-05-01T00:00:00.000Z", updatedAt: `${finished[id]}T00:00:00.000Z`, doneAt: `${finished[id]}T00:00:00.000Z` });
+  const state = {
+    set: "set-1", ids: ["kept", "gone", "left"] as OlderId[],
+    list: "answer" as "answer" | "hold" | "refuse", record: "answer" as "answer" | "hold" | "refuse",
+    release: () => {},
+  };
+  const gate = async (mode: "answer" | "hold" | "refuse") => {
+    if (mode === "hold") await new Promise<void>((resolve) => { state.release = resolve; });
+  };
+  const responses = {
+    "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: state.ids.length, set: state.set } } } }),
+    "/api/tasks": async (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      const ids = params.getAll("id");
+      /* A page of the list, or the check of rows it already drew. */
+      if (params.has("status")) {
+        if (!ids.length) {
+          await gate(state.list);
+          if (state.list === "refuse") return new Response(null, { status: 503 });
+        }
+        return Response.json({ tasks: state.ids.filter((id) => !ids.length || ids.includes(id)).map(row), nextCursor: null });
+      }
+      /* One task's full record: only `kept` is still answered. */
+      await gate(state.record);
+      if (state.record === "refuse") return new Response(null, { status: 503 });
+      return Response.json({ tasks: ids.includes("kept") ? [{ ...row("kept"), details: "Matched against the ledger.", revision: "task-v1:kept" }] : [] });
+    },
+  };
+  return {
+    state, responses,
+    reset: () => { state.release(); Object.assign(state, { set: "set-1", ids: ["kept", "gone", "left"], list: "answer", record: "answer", release: () => {} }); },
+    /** `left` leaves the omitted tasks and `joined` joins them: the count stands. */
+    swap: () => Object.assign(state, { set: "set-2", ids: ["joined", "kept", "gone"] }),
+  };
+}
+/** Ask the page for the catalog now instead of at its next poll. */
+const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event("llv:files-changed")); });
+
 /**
  * The Hidden tray's «Finished earlier» section over a project board whose
- * summary left two finished tasks out, past the board's retention. Show reads
- * the task's full record and draws its card in Done. The driver refuses the
- * first read, answers the retry, and answers the second task with nothing, so
- * each step is read with its receipt: no card and no success line before a
- * record stands, Retry beside a refused read, none beside a task that is gone.
+ * summary left three finished tasks out, past the board's retention.
+ *
+ * The count line, the loading line and the failure line say something and are
+ * no row to act on: each is read under the pointer and must keep its
+ * background, while a task row beside it takes the hover fill.
+ *
+ * With the tray open, one omitted task leaves and another joins at the same
+ * count. The section lists again from its first page: the driver holds that
+ * read, refuses it, then answers the retry, and the task that joined stands in
+ * the server's order with as many rows as the header counts.
+ *
+ * Show reads the task's full record and draws its card in Done. The driver
+ * refuses the first read, answers the retry, and answers the second task with
+ * nothing, so each step is read with its receipt: no card and no success line
+ * before a record stands, Retry beside a refused read, none beside a task that
+ * is gone.
  */
 export async function captureOlderTrayFrames(browser: Browser, out: string) {
   fs.mkdirSync(out, { recursive: true });
-  let refuse = true;
-  const older = (id: string, title: string) => ({ id, project: "atlas", text: `${title}\nmore`, status: "done", placement: "unplaced", assignments: [],
-    createdAt: "2026-06-01T00:00:00.000Z", updatedAt: "2026-06-02T00:00:00.000Z", doneAt: "2026-06-02T00:00:00.000Z" });
-  const titles = { kept: "Reconcile the June invoices", gone: "Archive the May exports" };
-  const rows = [older("kept", titles.kept), older("gone", titles.gone)];
-  const server = await serveEvidenceFixture(out, undefined, {
-    "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
-      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
-      boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 2, set: "set-1" } } } }),
-    "/api/tasks": (request: Request) => {
-      const ids = new URL(request.url).searchParams.getAll("id");
-      if (!ids.length) return Response.json({ tasks: rows, nextCursor: null });
-      if (refuse) return new Response(null, { status: 503 });
-      return Response.json({ tasks: rows.filter((row) => row.id === "kept" && ids.includes(row.id)).map((row) => ({ ...row, details: "Matched against the ledger.", revision: "task-v1:kept" })) });
-    },
-  });
+  const titles = OLDER_TITLES;
+  const board = olderBoard();
+  const server = await serveEvidenceFixture(out, undefined, board.responses);
   const read = (page: Page) => page.evaluate(() => {
     const box = (element: Element | null) => {
       if (!element) return null;
@@ -6487,6 +6537,10 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       screen: { width: innerWidth, height: innerHeight },
       tray: Boolean(document.querySelector(".hidden-tray")),
       rows: [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")),
+      head: document.querySelector(".hidden-tray .head .n")?.textContent ?? null,
+      counted: document.querySelector("[data-older-count]")?.getAttribute("data-older-count") ?? null,
+      more: document.querySelector("[data-older-more]")?.getAttribute("data-older-more") ?? null,
+      failed: Boolean(document.querySelector("[data-older-failed]")),
       kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title")?.textContent ?? null,
       gone: Boolean(card("gone")),
       receipts: [...document.querySelectorAll("[data-kanban-receipt]")].map((receipt) => ({
@@ -6498,12 +6552,12 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
   const failures: string[] = [];
   try {
     for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-      refuse = true;
+      board.reset();
       const name = `${lang}-${theme}`;
       const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1440, height: 900 }, theme, lang, "reduce");
-      const shot = async (step: string) => {
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
         const reading = await read(page);
-        readings.push({ tag: `${name}-${step}`, ...reading });
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
         await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
         return reading;
       };
@@ -6513,16 +6567,64 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
         await page.locator("[data-bar-more-hidden]").click();
         await page.locator(".hidden-tray [data-older-task]").first().waitFor({ timeout: 10_000 });
       };
+      /* The background a tray line draws with the pointer away, and with the
+         pointer over its text (never over a button it holds). */
+      const background = (selector: string) => page.locator(selector).evaluate((element) => getComputedStyle(element).backgroundColor);
+      const hovered = async (selector: string) => {
+        await page.mouse.move(2, 2);
+        const rest = await background(selector);
+        await page.locator(`${selector} .t`).hover({ timeout: 5_000 });
+        return { rest, over: await background(selector) };
+      };
       const receiptOf = (reading: Awaited<ReturnType<typeof read>>, title: string) => reading.receipts.filter((receipt) => receipt.text.includes(title));
       try {
         /* The catalog that names the project also carries the count the Hidden row is drawn from. */
         await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
         await openTray();
         const listed = await shot("tray");
-        if (listed.rows.join() !== "kept,gone") fail("tray", `the section lists ${listed.rows.join()}`);
+        if (listed.rows.join() !== "kept,gone,left") fail("tray", `the section lists ${listed.rows.join()}`);
         if (listed.kept || listed.receipts.length) fail("tray", "a card or a receipt is drawn before anything was asked");
 
+        /* The count line under the pointer keeps its background; a task row takes the fill. */
+        const taskRow = await hovered('.hidden-tray [data-older-task="gone"]');
+        const summary = await hovered(".hidden-tray [data-older-summary]");
+        await shot("hover", { summary, taskRow });
+        if (summary.over !== summary.rest) fail("hover", `the count line turns ${summary.over} from ${summary.rest} under the pointer`);
+        if (taskRow.over === taskRow.rest) fail("hover", `a task row keeps ${taskRow.rest} under the pointer`);
+
+        /* One task leaves and another joins at the same count, with the tray open:
+           the rows that stay are confirmed, and the list is read again, held here. */
+        board.swap();
+        board.state.list = "hold";
+        await refreshCatalog(page);
+        await page.locator('.hidden-tray [data-older-more="loading"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction(() => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")).join() === "kept,gone", undefined, { timeout: 10_000 });
+        const loadingLine = await hovered(".hidden-tray [data-older-more]");
+        const loading = await shot("loading", { loadingLine });
+        if (loading.rows.join() !== "kept,gone") fail("loading", `the section lists ${loading.rows.join()} while the list is read again`);
+        if (loadingLine.over !== loadingLine.rest) fail("loading", `the loading line turns ${loadingLine.over} from ${loadingLine.rest} under the pointer`);
+
+        /* That read refused: the rows that stand stay, with Retry on a line that takes no fill. */
+        board.state.list = "refuse";
+        board.state.release();
+        await page.locator(".hidden-tray [data-older-failed]").waitFor({ timeout: 10_000 });
+        const failedLine = await hovered(".hidden-tray [data-older-failed]");
+        const refusedList = await shot("failed", { failedLine });
+        if (refusedList.rows.join() !== "kept,gone") fail("failed", `the section lists ${refusedList.rows.join()} beside the refused read`);
+        if (failedLine.over !== failedLine.rest) fail("failed", `the failure line turns ${failedLine.over} from ${failedLine.rest} under the pointer`);
+
+        /* Retry lists the task that joined, in the server's order, and the section ends at its count. */
+        board.state.list = "answer";
+        await page.locator(".hidden-tray [data-older-failed] .show").click();
+        await page.locator('.hidden-tray [data-older-task="joined"]').waitFor({ timeout: 10_000 });
+        await page.locator(".hidden-tray [data-older-more]").waitFor({ state: "detached", timeout: 10_000 });
+        const joined = await shot("joined");
+        if (joined.rows.join() !== "joined,kept,gone") fail("joined", `the section lists ${joined.rows.join()}`);
+        if (joined.counted !== String(joined.rows.length) || !joined.head?.includes(String(joined.rows.length))) fail("joined", `${joined.rows.length} rows stand under a count of ${joined.counted} and the header ${joined.head}`);
+        if (joined.failed || joined.more !== null) fail("joined", "the section still shows a loading or a failure line");
+
         /* A refused read: the tray closes, nothing is claimed, and Retry is offered. */
+        board.state.record = "refuse";
         await page.locator('[data-older-task="kept"] .show').click();
         await page.locator("[data-kanban-receipt] .act").waitFor({ timeout: 10_000 });
         const refused = await shot("refused");
@@ -6532,7 +6634,7 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
         if (refusal.length !== 1 || !refusal[0]!.action) fail("refused", `the receipts read ${JSON.stringify(refused.receipts)}`);
 
         /* Retry reads the record: the card stands in Done, on the screen, and only then the board says so. */
-        refuse = false;
+        board.state.record = "answer";
         await page.locator("[data-kanban-receipt] .act").click();
         await page.locator('.card[data-id="task:kept"]').waitFor({ timeout: 10_000 });
         await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt]")].some((receipt) => !receipt.querySelector(".act") && (receipt.querySelector(".msg")?.textContent ?? "").includes(title)), titles.kept, { timeout: 10_000 });
@@ -6549,7 +6651,7 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
         /* A task the server no longer answers: said so, with no Retry and no card. */
         await openTray();
         const again = await read(page);
-        if (again.rows.join() !== "gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
+        if (again.rows.join() !== "joined,gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
         await page.locator('[data-older-task="gone"] .show').click();
         await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt] .msg")].some((message) => (message.textContent ?? "").includes(title)), titles.gone, { timeout: 10_000 });
         const gone = await shot("gone");
@@ -6561,7 +6663,159 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       } catch (error) {
         fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
         await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
-      } finally { await context.close(); }
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/**
+ * The phone's Hidden tasks sheet, section «Finished earlier», over the same
+ * board at 390 and 320 px.
+ *
+ * With the sheet open, one omitted task leaves and another joins at the same
+ * count: the section lists again without being reopened, and stands with as
+ * many rows as the sheet counts.
+ *
+ * Show on an older row is a read of the task's record, as on the desktop
+ * tray. The driver holds that read, refuses it, then answers the retry: no
+ * receipt and no card while it is held, Retry beside the refusal, and the
+ * success line only together with the card in Done, on the screen, and a Done
+ * count one higher. A second task the server no longer answers is said to be
+ * gone, with no Retry and no card.
+ */
+export async function captureOlderSheetFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const titles = OLDER_TITLES;
+  const board = olderBoard([{ id: "current", project: "atlas", text: "Prepare the August close", status: "assigned", placement: "unplaced", assignments: [],
+    revision: "task-v1:current", createdAt: "2026-11-20T00:00:00.000Z", updatedAt: "2026-11-20T00:00:00.000Z" }]);
+  const server = await serveEvidenceFixture(out, "src/components/mobile/issue1671Evidence.fixture.tsx", board.responses);
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    const card = (id: string) => [...document.querySelectorAll<HTMLElement>("[data-phone-card]")].find((element) => element.getAttribute("data-phone-card") === `task:${id}`) ?? null;
+    const kept = card("kept");
+    const receipt = document.querySelector<HTMLElement>("[data-mobile2-receipt]");
+    return {
+      screen: { width: innerWidth, height: innerHeight },
+      sheet: document.querySelector("[data-mobile2-sheet='hidden']") ? (document.querySelector<HTMLElement>("[data-mobile2-sheet='hidden']")!.innerText.split("\n", 1)[0] ?? "") : null,
+      rows: [...document.querySelectorAll("[data-phone-older-row]")].map((row) => row.getAttribute("data-phone-older-row")),
+      counted: document.querySelector("[data-phone-older]")?.getAttribute("data-phone-older") ?? null,
+      more: document.querySelector("[data-phone-older-more]")?.getAttribute("data-phone-older-more") ?? null,
+      failed: Boolean(document.querySelector("[data-phone-older-failed]")),
+      kept: box(kept), column: kept?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
+      gone: Boolean(card("gone")),
+      active: document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") ?? null,
+      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null,
+      receipt: receipt ? { text: receipt.querySelector("span")?.textContent ?? "", error: receipt.hasAttribute("data-mobile2-receipt-error"),
+        action: receipt.querySelector("[data-mobile2-receipt-undo]")?.textContent ?? null, box: box(receipt) } : null,
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const width of [390, 320]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      board.reset();
+      const name = `${width}-${lang}-${theme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=cold-summary#p=atlas`, { width, height: 844 }, theme, lang, "reduce", true);
+      const shot = async (step: string) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const openSheet = async () => {
+        await page.locator('[data-mobile2-open="menu"]').click();
+        await page.locator('[data-mobile2-open="hidden"]').click();
+        await page.locator("[data-phone-hidden-sheet] [data-phone-older-row]").first().waitFor({ timeout: 10_000 });
+      };
+      const show = (id: OlderId) => page.locator(`[data-phone-older-row="${id}"] [data-phone-older-show]`).click();
+      try {
+        await page.locator('[data-phone-kanban-tab="done"]').waitFor({ timeout: 15_000 });
+        /* The Hidden row of the menu is drawn from the count the catalog carries. */
+        await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files")), undefined, { timeout: 15_000 });
+        await openSheet();
+        const listed = await shot("sheet");
+        const before = listed.done;
+        if (listed.rows.join() !== "kept,gone,left") fail("sheet", `the section lists ${listed.rows.join()}`);
+        if (listed.kept || listed.receipt) fail("sheet", "a card or a receipt is drawn before anything was asked");
+
+        /* One task leaves and another joins at the same count, with the sheet open. */
+        board.swap();
+        await refreshCatalog(page);
+        await page.locator('[data-phone-older-row="joined"]').waitFor({ timeout: 10_000 });
+        await page.locator("[data-phone-older-more]").waitFor({ state: "detached", timeout: 10_000 });
+        const joined = await shot("joined");
+        if (joined.rows.join() !== "joined,kept,gone") fail("joined", `the section lists ${joined.rows.join()}`);
+        if (joined.counted !== String(joined.rows.length) || !joined.sheet?.includes(String(joined.rows.length))) fail("joined", `${joined.rows.length} rows stand under a count of ${joined.counted} and the title ${joined.sheet}`);
+        if (joined.failed) fail("joined", "the section shows a failure line");
+
+        /* Show, with the read held: the sheet closes and nothing is claimed. */
+        board.state.record = "hold";
+        await show("kept");
+        await page.locator("[data-mobile2-sheet='hidden']").waitFor({ state: "detached", timeout: 10_000 });
+        await page.waitForTimeout(700);
+        const held = await shot("held");
+        if (held.receipt) fail("held", `a receipt reads ${held.receipt.text} while the record is not read`);
+        if (held.kept || held.done !== before) fail("held", `a card or a count of ${held.done} is drawn for a record that is not read`);
+
+        /* The read refused: said so with Retry, and still no card. */
+        board.state.record = "refuse";
+        board.state.release();
+        await page.locator("[data-mobile2-receipt] [data-mobile2-receipt-undo]").waitFor({ timeout: 10_000 });
+        const refused = await shot("refused");
+        if (!refused.receipt?.error || !refused.receipt.action || !refused.receipt.text.includes(titles.kept)) fail("refused", `the receipt reads ${JSON.stringify(refused.receipt)}`);
+        if (refused.kept || refused.done !== before) fail("refused", "a card is drawn for a record that was not read");
+
+        /* Retry reads the record: the card stands in Done, on the screen, with the count one higher, and only then the board says so. */
+        board.state.record = "answer";
+        await page.locator("[data-mobile2-receipt] [data-mobile2-receipt-undo]").click();
+        await page.waitForFunction((title) => {
+          const receipt = document.querySelector("[data-mobile2-receipt]");
+          return Boolean(receipt && !receipt.hasAttribute("data-mobile2-receipt-error") && (receipt.textContent ?? "").includes(title));
+        }, titles.kept, { timeout: 10_000 });
+        const atReceipt = await read(page);
+        if (!atReceipt.kept || atReceipt.column !== "done") fail("opened", "the success line is drawn without the card in Done");
+        /* The pager comes to rest on Done before the frame. */
+        await page.waitForFunction(() => {
+          const pager = document.querySelector<HTMLElement>("[data-phone-kanban-pager]");
+          const column = document.querySelector<HTMLElement>('[data-phone-kanban-column="done"]');
+          return Boolean(pager && column && Math.abs(column.getBoundingClientRect().left - pager.getBoundingClientRect().left) < 1);
+        }, undefined, { timeout: 10_000 });
+        const opened = await shot("opened");
+        if (opened.column !== "done" || opened.active !== "done") fail("opened", `the card stands in ${opened.column} with ${opened.active} on screen`);
+        if (Number(opened.done) !== Number(before) + 1) fail("opened", `Done counts ${opened.done} after ${before}`);
+        if (!opened.kept || opened.kept.left < -0.5 || opened.kept.top < 0 || opened.kept.right > opened.screen.width + 0.5 || opened.kept.bottom > opened.screen.height) fail("opened", `the card is off the screen: ${JSON.stringify(opened.kept)}`);
+        if (opened.receipt?.box && (opened.receipt.box.left < 0 || opened.receipt.box.right > opened.screen.width || opened.receipt.box.bottom > opened.screen.height)) fail("opened", "the receipt leaves the screen");
+        if (opened.receipt?.action) fail("opened", "the success line offers an action");
+
+        /* A task the server no longer answers: said so, with no Retry and no card. */
+        await page.locator("[data-mobile2-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await openSheet();
+        const again = await read(page);
+        if (again.rows.join() !== "joined,gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
+        await show("gone");
+        await page.waitForFunction((title) => (document.querySelector("[data-mobile2-receipt]")?.textContent ?? "").includes(title), titles.gone, { timeout: 10_000 });
+        const gone = await shot("gone");
+        if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
+        if (!gone.receipt?.error || gone.receipt.action) fail("gone", `the receipt reads ${JSON.stringify(gone.receipt)}`);
+        if (gone.column !== "done" || Number(gone.done) !== Number(before) + 1) fail("gone", "the opened card left Done or its count moved");
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
     }
   } finally { server.stop(); }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");

@@ -17061,6 +17061,17 @@ describe("cold summary", () => {
       expect(result.alone).toBe(8);
     } finally { await browser.close(); }
   }, 300_000);
+  browserTest("the Hidden tasks sheet lists a task that joins at the same count, and Show on an older task says it is back only with its card in Done", async () => {
+    const { captureOlderSheetFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const browser = await launchChromium();
+    try {
+      const result = await captureOlderSheetFrames(browser, path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-sheet/phone"));
+      expect(result.failures).toEqual([]);
+      /* 390 and 320 px, en and uk, light and dark, each read at the sheet, with the joined task, at the held read,
+         its refusal, the opened card and the task that is gone. */
+      expect(result.frames).toBe(48);
+    } finally { await browser.close(); }
+  }, 600_000);
   const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;
   const coldTest = bodyFile ? browserTest : test.skip;
   coldTest("cold summary: the first phone card over a throttled network", async () => {

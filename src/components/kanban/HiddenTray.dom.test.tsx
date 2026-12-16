@@ -217,9 +217,10 @@ test("loaded older rows are confirmed again when the catalog moves what is omitt
     document.body.appendChild(host);
     const root = createRoot(host);
     roots.push(root);
-    const older = { count: 2, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature };
+    /* The count is the catalog's, as the signature is: one task fewer is omitted after the move. */
+    const older = () => ({ count: signature === "two omitted" ? 2 : 1, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature });
     const render = () => flushSync(() => root.render(
-      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older}
+      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older()}
         nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
         onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task)} onRestore={() => {}} />,
     ));
@@ -248,8 +249,146 @@ test("loaded older rows are confirmed again when the catalog moves what is omitt
     await new Promise(resolve => setTimeout(resolve, 0));
     render();
     expect(rows()).toEqual(["kept"]);
+    /* One row for the one task the catalog still counts: the list stays ended and nothing more is read. */
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+    expect(asked).toHaveLength(2);
     flushSync(() => document.querySelector<HTMLElement>("[data-older-task='kept'] .show")!.click());
     expect(shown.map(task => task.id)).toEqual(["kept"]);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+/* One task left the omitted ones and another joined, so the count stands. The
+   check of the loaded rows can only say which of them stay; the task that
+   joined is found by listing again from the first page, with the tray open. */
+test("a task that joins the omitted ones at the same count is listed without reopening the tray, in the server's order, and a refused listing offers Retry", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: URLSearchParams[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  let signature = "set one";
+  globalThis.fetch = ((input: string) => {
+    asked.push(new URL(String(input), "http://localhost").searchParams);
+    return new Promise<Response>(resolve => answers.push(resolve));
+  }) as typeof fetch;
+  const shown: BoardTask[] = [];
+  try {
+    const anchor = document.createElement("button");
+    const host = document.createElement("div");
+    document.body.append(anchor, host);
+    const root = createRoot(host);
+    roots.push(root);
+    const older = () => ({ count: 3, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature });
+    const render = () => flushSync(() => root.render(
+      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older()}
+        nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
+        onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task)} onRestore={() => {}} />,
+    ));
+    const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+    const answer = async (response: Response) => {
+      expect(answers).toHaveLength(1);
+      answers.shift()!(response);
+      await turn();
+      await turn();
+      render();
+    };
+    const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
+    const last = () => ({ ids: asked.at(-1)!.getAll("id"), cursor: asked.at(-1)!.get("cursor") });
+    render();
+    scrollIntoView();
+    await answer(Response.json({ tasks: [finished("first"), finished("left")], nextCursor: "after-left" }));
+    scrollIntoView();
+    await answer(Response.json({ tasks: [finished("last")], nextCursor: null }));
+    expect(rows()).toEqual(["first", "left", "last"]);
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+    expect(asked).toHaveLength(2);
+
+    /* The same count under another set: the loaded rows are checked, and one of them is gone. */
+    signature = "set two";
+    render();
+    await turn();
+    expect(last()).toEqual({ ids: ["first", "left", "last"], cursor: null });
+    await answer(Response.json({ tasks: [finished("first"), finished("last")] }));
+    expect(rows()).toEqual(["first", "last"]);
+    /* Two rows under a count of three: the section is not at its end, and nothing is read until its end is in view. */
+    expect(document.querySelector("[data-older-count]")?.getAttribute("data-older-count")).toBe("3");
+    expect(document.querySelector("[data-older-more]")).not.toBeNull();
+    expect(asked).toHaveLength(3);
+
+    /* The first page again, refused: the rows that stand stay, with Retry. */
+    scrollIntoView();
+    await turn();
+    expect(last()).toEqual({ ids: [], cursor: null });
+    await answer(new Response("unavailable", { status: 503 }));
+    expect(document.querySelector("[data-older-failed]")?.getAttribute("role")).toBe("alert");
+    expect(rows()).toEqual(["first", "last"]);
+    flushSync(() => document.querySelector<HTMLElement>("[data-older-failed] .show")!.click());
+    await turn();
+    expect(last()).toEqual({ ids: [], cursor: null });
+    /* The task that joined stands where the server lists it, ahead of a row the listing has not reached again. */
+    await answer(Response.json({ tasks: [finished("first"), finished("joined")], nextCursor: "after-joined" }));
+    expect(rows()).toEqual(["first", "joined", "last"]);
+    scrollIntoView();
+    await turn();
+    expect(last()).toEqual({ ids: [], cursor: "after-joined" });
+    await answer(Response.json({ tasks: [finished("last")], nextCursor: null }));
+    expect(rows()).toEqual(["first", "joined", "last"]);
+    expect(rows()).toHaveLength(3);
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+    expect(document.querySelector("[data-older-failed]")).toBeNull();
+
+    /* The joined row opens as any other, and a later render reads nothing more. */
+    const reads = asked.length;
+    flushSync(() => document.querySelector<HTMLElement>("[data-older-task='joined'] .show")!.click());
+    expect(shown.map(task => task.id)).toEqual(["joined"]);
+    render();
+    await turn();
+    expect(asked).toHaveLength(reads);
+    expect(answers).toHaveLength(0);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("a list that ended with no row is read again when the catalog moves what is omitted", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: URLSearchParams[] = [];
+  const pages = [{ tasks: [] as BoardTask[], nextCursor: null }, { tasks: [finished("arrived")], nextCursor: null }];
+  let signature = "set one";
+  globalThis.fetch = ((input: string) => {
+    asked.push(new URL(String(input), "http://localhost").searchParams);
+    return Promise.resolve(Response.json(pages.shift()));
+  }) as typeof fetch;
+  try {
+    const anchor = document.createElement("button");
+    const host = document.createElement("div");
+    document.body.append(anchor, host);
+    const root = createRoot(host);
+    roots.push(root);
+    const older = () => ({ count: 1, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature });
+    const render = () => flushSync(() => root.render(
+      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older()}
+        nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
+        onShowTask={(task) => wrote.push(task.id)} onOpenOlder={() => {}} onRestore={() => {}} />,
+    ));
+    const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+    render();
+    scrollIntoView();
+    await turn();
+    await turn();
+    render();
+    expect(asked).toHaveLength(1);
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+    /* The same catalog drawn again asks nothing. */
+    render();
+    await turn();
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+    signature = "set two";
+    render();
+    await turn();
+    render();
+    expect(document.querySelector("[data-older-more]")).not.toBeNull();
+    scrollIntoView();
+    await committed("[data-older-task=arrived]");
+    render();
+    expect(asked.map((params) => ({ ids: params.getAll("id"), cursor: params.get("cursor") }))).toEqual([{ ids: [], cursor: null }, { ids: [], cursor: null }]);
+    expect(document.querySelector("[data-older-more]")).toBeNull();
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -271,9 +410,9 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
     document.body.appendChild(host);
     const root = createRoot(host);
     roots.push(root);
-    const older = { count: 2, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature };
+    const older = () => ({ count: signature === "two omitted" ? 2 : 1, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature });
     const render = () => flushSync(() => root.render(
-      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older}
+      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older()}
         nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
         onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task)} onRestore={() => {}} />,
     ));
@@ -335,8 +474,8 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
     expect(checkOf(asked[3]!)).toEqual(["kept", "moved"]);
     show("kept");
     expect(shown).toEqual([]);
-    await answer(Response.json({ tasks: [finished("kept")] }));
-    expect(rows()).toEqual(["kept"]);
+    await answer(Response.json({ tasks: [finished("kept"), finished("moved")] }));
+    expect(rows()).toEqual(["kept", "moved"]);
     expect(document.querySelector("[data-older-failed]")).toBeNull();
     expect(document.querySelector("[data-older-more]")).toBeNull();
     expect(asked).toHaveLength(4);
@@ -371,6 +510,7 @@ test("the open tray draws an older task only while the server's answer for it st
       loading: () => document.querySelector("[data-older-more=loading]") !== null,
       failed: () => document.querySelector("[data-older-failed]") !== null,
       retry: () => flushSync(() => document.querySelector<HTMLElement>("[data-older-failed] .show")!.click()),
+      reveal: scrollIntoView,
     });
   } finally { board.restore(); }
 });

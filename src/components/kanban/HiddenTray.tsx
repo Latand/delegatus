@@ -111,7 +111,9 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
 }
 
 /** Finished tasks the board summary left out: the count, then the rows,
-    paged in as the end of the section scrolls into view. */
+    paged in as the end of the section scrolls into view. The count, the
+    loading line and the failure line are `line` rows: they say something and
+    are no row to act on, so they take no hover fill. */
 function OlderSection({ older, known, head, onClose, onOpenTask }: {
   older: OlderFinished;
   known: readonly BoardTask[];
@@ -127,7 +129,7 @@ function OlderSection({ older, known, head, onClose, onOpenTask }: {
   return (
     <div className="tray-section" data-tray-section="older" data-older-count={older.count}>
       {head(t("kanban.trayOlderHead"))}
-      <div className="row" data-older-summary="" role="presentation">
+      <div className="row line" data-older-summary="" role="presentation">
         <span className="t"><span className="meta">{t("kanban.trayOlderCount", { count: older.count })}</span></span>
       </div>
       {pages.rows.map((task) => (
@@ -140,12 +142,12 @@ function OlderSection({ older, known, head, onClose, onOpenTask }: {
         </div>
       ))}
       {pages.state === "failed" ? (
-        <div className="row" role="alert" data-older-failed="">
+        <div className="row line" role="alert" data-older-failed="">
           <span className="t"><span className="meta">{t("kanban.trayOlderFailed")}</span></span>
           <button type="button" className="show" onClick={pages.more}>{t("kanban.retry")}</button>
         </div>
       ) : pages.state !== "end" ? (
-        <div ref={end} className="row" data-older-more={pages.state} aria-busy={pages.state === "loading" || undefined}>
+        <div ref={end} className="row line" data-older-more={pages.state} aria-busy={pages.state === "loading" || undefined}>
           <span className="t"><span className="meta">{t("common.loadingCap")}</span></span>
         </div>
       ) : null}

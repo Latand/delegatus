@@ -7160,14 +7160,15 @@ describe("self-update reload notice", () => {
     } finally { await browser.close(); }
   }, 300_000);
 
-  browserTest("an older finished task opens from the Hidden tray as its card in Done, a refused read offers Retry and a task that is gone draws nothing", async () => {
+  browserTest("the Hidden tray's older section lists a task that joins at the same count, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task as its card in Done", async () => {
     const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
     const browser = await chromium.launch(LAUNCH);
     try {
       const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
       expect(result.failures).toEqual([]);
-      /* en and uk, light and dark, each read at the tray, the refused read, the opened card and the task that is gone. */
-      expect(result.frames).toBe(16);
+      /* en and uk, light and dark, each read at the tray, under the pointer, while the list is read again, at its
+         refusal, with the joined task, at the refused record, the opened card and the task that is gone. */
+      expect(result.frames).toBe(32);
     } finally { await browser.close(); }
   }, 300_000);
 });

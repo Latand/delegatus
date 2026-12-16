@@ -56,7 +56,9 @@ export function useOlderFinished(project: string, displayed?: readonly string[])
 export type OlderPages = {
   /** The loaded rows the server confirmed under the current catalog. */
   rows: BoardTask[];
-  /** `loading` also while loaded rows wait for that confirmation. */
+  /** `loading` also while loaded rows wait for that confirmation. `idle` has
+      a page left to ask for, also after a changed catalog started the list
+      over. */
   state: "idle" | "loading" | "failed" | "end";
   more: () => void;
   current: (task: BoardTask) => boolean;
@@ -96,6 +98,11 @@ export function olderFinishedIdsUrl(older: Pick<OlderFinished, "projects" | "ali
  * catalog changes which tasks it omits, the loaded ids are asked about again
  * and none is drawn until that answers; a refusal or a request that never
  * answers leaves Retry.
+ *
+ * The check can only say which loaded rows stay. A task that joined the
+ * omitted ones is found by listing again: when the confirmed rows are fewer
+ * than the catalog counts, the pages are read once more from the first, under
+ * that catalog, and their answer orders the list.
  */
 export function useOlderFinishedPages(older: OlderFinished | null, known: ReadonlySet<string>, fetcher: Fetcher = defaultFetcher): OlderPages {
   const [anchor] = useState(older);
@@ -115,12 +122,20 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
   const signature = useSyncExternalStore(subscribeFilesBoardWindow, liveSignature, () => 0);
   const excluded = new Set(known);
   for (const task of carried) excluded.add(task.id);
+  /* What the catalog counts and what this list leaves out, as last drawn: a
+     check that ends after later renders compares its rows against these. */
+  const drawn = useRef({ count: older?.count ?? 0, excluded });
+  useEffect(() => { drawn.current = { count: older?.count ?? 0, excluded }; });
   /* Each row remembers the signature it was read or confirmed under. */
   const [loaded, setLoaded] = useState<{ task: BoardTask; at: number }[]>([]);
   const [state, setState] = useState<OlderPages["state"]>(anchor ? "idle" : "end");
   const cursor = useRef<string | null>(null);
   /* The last page was read: a retry after a failed check has no page to ask for. */
   const ended = useRef(false);
+  /* The catalog the listing in progress started under (0: none yet), and the
+     ids it has answered so far, in the server's order. */
+  const listed = useRef(0);
+  const pass = useRef<string[]>([]);
   const busy = useRef(false);
   const live = useRef(true);
   /* The signature the last run started under: one automatic check for each. */
@@ -171,15 +186,33 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
   };
   const page = async () => {
     const at = liveSignature();
+    if (!cursor.current) listed.current = at;
     const body = await ask(olderFinishedUrl(anchor!, cursor.current));
     if (!live.current) return;
     const tasks = accept(body.tasks);
+    /* The rows this listing has answered lead, in its order; a row an earlier
+       listing loaded and this one has not reached yet follows them. */
     commit((rows) => {
-      const seen = new Set(rows.map((row) => row.task.id));
-      return [...rows, ...tasks.filter((task) => !seen.has(task.id)).map(task => ({ task, at }))];
+      const byId = new Map(rows.map((row) => [row.task.id, row] as const));
+      const led = new Set(pass.current);
+      for (const task of tasks) {
+        if (!led.has(task.id)) { led.add(task.id); pass.current.push(task.id); }
+        byId.set(task.id, { task, at });
+      }
+      return [...pass.current.flatMap((id) => byId.get(id) ?? []), ...rows.filter((row) => !led.has(row.task.id))];
     });
     cursor.current = typeof body.nextCursor === "string" ? body.nextCursor : null;
     ended.current = !cursor.current;
+  };
+  /* Fewer rows stand than the catalog counts, and the listing began under an
+     earlier catalog: a task that joined since was never asked for. */
+  const missesJoined = (at: number) => listed.current !== 0 && listed.current !== at
+    && rowsRef.current.filter((row) => !drawn.current.excluded.has(row.task.id)).length < drawn.current.count;
+  const listAgain = (at: number) => {
+    cursor.current = null;
+    ended.current = false;
+    pass.current = [];
+    listed.current = at;
   };
 
   const run = useCallback((wantsPage: boolean) => {
@@ -190,6 +223,7 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     void (async () => {
       try {
         if (rowsRef.current.some(row => row.at !== checked.current)) await confirm();
+        if (live.current && missesJoined(checked.current)) listAgain(checked.current);
         if (live.current && wantsPage && !ended.current) await page();
         if (live.current) setState(ended.current ? "end" : "idle");
       } catch {
@@ -204,10 +238,13 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
   const more = useCallback(() => { if (state !== "end") run(true); }, [run, state]);
 
   /* The catalog changed what it omits: confirm every loaded row again, also
-     when it changed while another read was out. */
+     when it changed while another read was out, and list again when rows are
+     missing, also when none was loaded. */
   useEffect(() => {
-    if (busy.current || checked.current === signature || !rowsRef.current.some(row => row.at !== signature)) return;
+    if (busy.current || checked.current === signature) return;
+    if (!rowsRef.current.some(row => row.at !== signature) && !missesJoined(signature)) return;
     run(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `missesJoined` reads refs; the count it compares arrives with the signature
   }, [signature, run, settled, loaded]);
 
   const waiting = loaded.some(row => row.at !== signature);

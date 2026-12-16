@@ -1,5 +1,5 @@
 "use client";
-import { useMaterializedCreationIds } from "@/hooks/useFiles";
+import { openOlderTaskRecord, useMaterializedCreationIds } from "@/hooks/useFiles";
 
 import { CardStatusBadge } from "@/components/CardStatusBadge";
 
@@ -66,7 +66,8 @@ import { buildPhoneKanban, columnEmpty, nearestWithWork, type PhoneCard, type Ph
 import { readPlace, usePhoneKanbanColumn, usePhoneKanbanDoneShown, writePlace } from "./phoneKanbanPlace";
 import { armTouchGuard, beginCardLift, CARD_LIFT_MS, liftStore } from "./phoneCardLift";
 import { LONG_PRESS_MS, SWIPE_LOCK_PX } from "./swipeIntent";
-import { usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./usePhoneBoard";
+import { cardOfTask, usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./usePhoneBoard";
+import { standOlderTask } from "./phoneOpenedOlder";
 import { OVERVIEW } from "@/components/projectModel";
 import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFinished } from "@/components/kanban/olderFinished";
 
@@ -873,12 +874,15 @@ type HiddenRow =
 
 /** The phone's form of the tray's older finished section: the count, then
     rows paged in as the end scrolls into view. */
-function PhoneOlderSection({ older, known, projectLabel, onOpenTask, onShowTask }: {
+function PhoneOlderSection({ older, known, projectLabel, onOpenTask, onOpenOlder }: {
   older: OlderFinished;
   known: readonly HiddenRow[];
   projectLabel?: (project: string) => string | null;
   onOpenTask: (task: BoardTask) => void;
-  onShowTask: (task: BoardTask) => void;
+  /** Stand the task's card on the board with its full record. It is a read:
+      the stored `board` preference cannot bring back a task past its
+      retention, so the row never goes through the sheet's `onShowTask`. */
+  onOpenOlder: (task: BoardTask) => void;
 }) {
   const { t } = useLocale();
   const knownIds = new Set(known.flatMap((row) => row.kind === "task" ? [row.task.id] : row.card.task ? [row.card.task.id] : []));
@@ -903,7 +907,8 @@ function PhoneOlderSection({ older, known, projectLabel, onOpenTask, onShowTask 
             type="button"
             data-phone-hidden-show=""
             className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full border border-border bg-card px-3.5 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-            onClick={() => { if (pages.current(task)) onShowTask(task); }}
+            data-phone-older-show=""
+            onClick={() => { if (pages.current(task)) onOpenOlder(task); }}
           >
             {t("kanban.showOnBoard")}
           </button>
@@ -932,7 +937,7 @@ function PhoneOlderSection({ older, known, projectLabel, onOpenTask, onShowTask 
  * list spans every project, so it is windowed, and each row names its project
  * there.
  */
-function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onOpenTask, onShowTask, onClose }: {
+function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onOpenTask, onShowTask, onOpenOlder, onClose }: {
   rows: readonly HiddenRow[];
   older?: OlderFinished | null;
   nowMs: number;
@@ -940,6 +945,7 @@ function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onO
   onShowGroup: (card: KanbanCardModel) => void;
   onOpenTask: (task: BoardTask) => void;
   onShowTask: (task: BoardTask) => void;
+  onOpenOlder: (task: BoardTask) => void;
   onClose: () => void;
 }) {
   const { t } = useLocale();
@@ -998,7 +1004,7 @@ function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onO
           </button>
         ) : null}
         {older?.count ? (
-          <PhoneOlderSection key={older.key} onOpenTask={onOpenTask} older={older} known={rows} projectLabel={projectLabel} onShowTask={(task) => { onClose(); onShowTask(task); }} />
+          <PhoneOlderSection key={older.key} onOpenTask={onOpenTask} older={older} known={rows} projectLabel={projectLabel} onOpenOlder={(task) => { onClose(); onOpenOlder(task); }} />
         ) : null}
         <p className="px-4 pb-2 pt-1.5 text-label text-muted">{rows.length || older?.count ? t("kanban.trayNote") : t("mobile2.kanban.hiddenNothing")}</p>
       </div>
@@ -1266,6 +1272,70 @@ export function MobileKanban(props: MobileKanbanProps) {
     });
   }, [controller, t]);
 
+  /* ── Open an older finished task from the sheet ───────────────────────── */
+  /* The desktop tray's read (`openOlder` in `KanbanBoard`): the board summary
+     left the task out, and the stored `board` preference cannot bring back a
+     task past its retention. Its full record is read for this document and its
+     card stands in its column; nothing is written, so the completion date is
+     as stored. The receipt waits for the card: a refused read says so with
+     Retry, and a task the server no longer answers says so without one. */
+  const awaitedOlder = useRef(new Map<string, { title: string; carried: boolean; retry: () => void }>());
+  const [olderTick, setOlderTick] = useState(0);
+  const openOlder = useCallback((task: BoardTask) => {
+    const title = task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+    const run = () => {
+      void openOlderTaskRecord(task.id).then((read) => {
+        if (read !== true) {
+          showReceipt(t("kanban.showFailed", { title, error: t(read === "missing" ? "kanban.olderTaskGone" : "kanban.taskReadFailed") }),
+            read === "missing" ? null : { kind: "act", label: t("kanban.retry"), run }, { error: true });
+          return;
+        }
+        awaitedOlder.current.set(task.id, { title, carried: false, retry: run });
+        standOlderTask(project, task.id);
+        setOlderTick((tick) => tick + 1);
+      });
+    };
+    run();
+  }, [project, t]);
+  useEffect(() => {
+    for (const [id, awaited] of awaitedOlder.current) {
+      const card = cardOfTask(model, id);
+      if (card && !card.hide.hidden) {
+        const column = phone.columns[card.status];
+        const index = model.columns[card.status].shown.findIndex((entry) => entry.id === card.id);
+        if ([...column.pinned, ...column.cards].some((item) => item.key === card.id)) {
+          awaitedOlder.current.delete(id);
+          choose(card.status);
+          /* Down its own column to the card: the oldest finished stands last. */
+          const page = pages.current.get(card.status);
+          const element = page ? [...page.querySelectorAll<HTMLElement>("[data-phone-card]")].find((entry) => entry.getAttribute("data-phone-card") === card.id) : undefined;
+          if (page && element) {
+            const [outer, inner] = [page.getBoundingClientRect(), element.getBoundingClientRect()];
+            if (inner.bottom > outer.bottom) page.scrollTop += inner.bottom - outer.bottom;
+            else if (inner.top < outer.top) page.scrollTop -= outer.top - inner.top;
+          }
+          showReceipt(t("kanban.shownReceipt", { title: awaited.title }));
+        } else if (card.status === "done" && index >= doneShown) {
+          // Past the Done window: the window grows to it, and the next model draws it.
+          writePlace(project, { doneShown: index + 1 });
+        } else {
+          // Nothing this board draws: nothing is claimed.
+          awaitedOlder.current.delete(id);
+        }
+      } else if (card) {
+        // Its group is hidden: the sheet lists it there, and nothing is claimed here.
+        awaitedOlder.current.delete(id);
+      } else if (storedTasks.some((task) => task.id === id)) {
+        if (!awaited.carried) awaitedOlder.current.set(id, { ...awaited, carried: true });
+      } else if (awaited.carried) {
+        // Its record left before a card could stand: the catalog no longer answers for it.
+        awaitedOlder.current.delete(id);
+        showReceipt(t("kanban.showFailed", { title: awaited.title, error: t("kanban.taskReadFailed") }), { kind: "act", label: t("kanban.retry"), run: awaited.retry }, { error: true });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` steers the pager when called; it is no input of what stands
+  }, [model, phone, storedTasks, olderTick, doneShown, project, t]);
+
   const [sheetFor, setSheetFor] = useState<string | null>(null);
   const itemsByKey = useMemo(() => {
     const map = new Map<string, PhoneCard>();
@@ -1526,6 +1596,7 @@ export function MobileKanban(props: MobileKanbanProps) {
           onShowGroup={showGroup}
           onOpenTask={props.onOpenTask}
           onShowTask={showTask}
+          onOpenOlder={openOlder}
           onClose={() => nav.closeSheet()}
         />
       ) : null}
