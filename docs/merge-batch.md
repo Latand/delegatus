@@ -51,8 +51,11 @@ bun scripts/merge-batch.ts land
 Read the receipt after each command. Selection prints and saves
 `$TMPDIR/merge-batch.json.selection` without building or writing to the
 forge. It fetches main and checks PR refs against full head SHAs. It runs
-`git merge-tree --write-tree` on main and each candidate, then every
-unordered candidate pair, even for main conflicts. Exit 1 means conflict.
+`git merge-tree --write-tree` on main and each candidate. Each main-clean
+result becomes an unreferenced commit on the pinned main, and every
+unordered pair of those results merges against that same main, so a branch
+that started before a later main change is judged by what it applies to
+today. A main conflict has no result to pair. Exit 1 means conflict.
 Other errors stop selection. The summary records pair count and conflicting
 edges. Ascending PR number wins. Each main-clean rejection names an already
 chosen neighbour, so the set is maximal. Retry those pair conflicts next
@@ -235,17 +238,26 @@ installation or type checking, stops with its own cause.
 A new failure gets three subsequent observations of its file. Every confirmation
 rerun discovers additional failures against the same baseline; a new identity
 needs its own three observations. Six rounds bound confirmation. A passing
-observation permits an intermittent failure; missing or skipped assertions never
-provide passing evidence. Exhausting the budget stops local validation.
+observation permits an intermittent failure. Missing or skipped assertions are
+no observation: they count as neither a pass nor a failure, and the receipt
+lists how many runs left the case unreported. Exhausting the budget stops local
+validation. Cases are identified by file, describe ancestry, name and
+occurrence, so a nested suite never aliases a literal suite whose name repeats
+Bun's flattened classname.
 
 For a selected batch, freeze the failed detector and test the all-removed
 control on the same main. On a clearing control, split ordered members in
 half and run only the failed check on both detached subjects with frozen
 dependencies. Follow every half reproducing the same case or diagnostic
-down to singletons. An unavailable probe, different diagnostic, or missing
+down to singletons. A culprit is assigned only after a second, fresh
+subject with that member alone fails the case again. One subject per member
+set and file serves every confirmed case of that file, and each case keeps
+its own outcomes. An unavailable probe, different diagnostic, or missing
 case stops attribution. If both halves pass, send the interaction for
 integration and leave the members in place. Compiler, lint and privacy
-diagnostics must repeat on the candidate before halving. The manual path
+gates must report the same diagnostic set twice on the candidate before
+halving. Each diagnostic halves to its own culprit over shared subjects,
+every culprit leaves together and the survivors are validated once. The manual path
 continues to use individual omissions and Git bisect for diagnostics.
 
 If all

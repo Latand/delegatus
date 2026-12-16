@@ -6,7 +6,6 @@ import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { decodeXML } from "entities";
 import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
@@ -21,9 +20,14 @@ export { batchTests as touchedTests, isBrowserTest } from "./gate-plan";
 // A between-test error, a runner disagreement and a file that produced no
 // usable report are one file-level fault: their messages vary between runs,
 // and native main's own fault in a file makes the candidate's pre-existing.
+// Bun flattens nested describe names into the JUnit classname, so a nested
+// `outer > inner` and a literal suite of the same text share it. The parser's
+// suite ancestry tells them apart and numbers occurrences by it; every
+// comparison, confirmation and attribution keys on that same ancestry.
+const suiteIdentity = (site: TestSite) => site.suitePath ?? site.suite;
 const testIdentity = (site: TestSite) => site.kind === "error" ? JSON.stringify([site.file, "<file fault>"])
-  : JSON.stringify([site.file, site.suite, site.name, site.occurrence ?? 0]);
-const namesakeIdentity = (site: TestSite) => JSON.stringify([site.file, site.suite, site.name]);
+  : JSON.stringify([site.file, suiteIdentity(site), site.name, site.occurrence ?? 0]);
+const namesakeIdentity = (site: TestSite) => JSON.stringify([site.file, suiteIdentity(site), site.name]);
 export const INCOMPLETE_FILE = "<incomplete file: no usable report>";
 export const fileFault = (file: string, name: string): TestSite => ({ file, suite: "", name, kind: "error" });
 /** A complete focused report without the requested case proves absence, even
@@ -52,6 +56,9 @@ export const MAX_TEST_CONFIRMATION_RUNS = MAX_TEST_CONFIRMATIONS * 2;
 type TestObservation = { removed: number[]; outcome: "pass" | "fail" };
 export type TestAttribution = {
   test: TestSite; prs: number[]; reason: string; confirmation: ("pass" | "fail")[]; removals: TestObservation[];
+  /** Confirmation runs that reported no result for the case. They count as
+   * neither a failure nor a pass. */
+  unreported?: number;
 };
 export type BatchTestDecision = {
   preExisting: TestSite[]; intermittent: TestSite[]; attributed: TestAttribution[]; uncompared?: TestSite[];
@@ -60,27 +67,24 @@ export type BatchTestDecision = {
   stale?: TestAttribution[];
 };
 export const UNATTRIBUTABLE_RULE = "rule: no removal clears it, so nothing narrows it to a PR";
-/** Missing, skipped and unreported assertions provide no passing evidence. */
-function observed(run: TestRun, test: TestSite): "pass" | "fail" {
+/** Missing, skipped and unreported assertions are no observation at all:
+ * they provide neither passing nor failing evidence. */
+function observed(run: TestRun, test: TestSite): "pass" | "fail" | "unreported" {
   if (run.failures.some(site => testIdentity(site) === testIdentity(test))) return "fail";
-  if (test.kind === "error") return run.completed.includes(test.file) ? "pass" : "fail";
-  return run.passed.some(site => testIdentity(site) === testIdentity(test)) ? "pass" : "fail";
+  if (test.kind === "error") return run.completed.includes(test.file) ? "pass" : "unreported";
+  return run.passed.some(site => testIdentity(site) === testIdentity(test)) ? "pass" : "unreported";
 }
+/** A removal that does not report the case did not clear it. */
+const removalOutcome = (run: TestRun, test: TestSite): "pass" | "fail" => observed(run, test) === "pass" ? "pass" : "fail";
 const addUnique = (sites: TestSite[], additions: TestSite[]) => {
   for (const site of additions) if (!sites.some(other => testIdentity(other) === testIdentity(site))) sites.push(site);
 };
-function registeredTests(xml: string, file: string): TestSite[] {
-  const occurrences = new Map<string, number>();
-  return [...xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>)/g)].map(match => {
-    const attrs = Object.fromEntries([...match[1]!.matchAll(/([\w-]+)="([^"]*)"/g)].map(attr => [attr[1]!, decodeXML(attr[2]!)]));
-    const identity = JSON.stringify([attrs.classname ?? "", attrs.name]);
-    const occurrence = occurrences.get(identity) ?? 0;
-    occurrences.set(identity, occurrence + 1);
-    return { file, suite: attrs.classname ?? "", name: attrs.name!, kind: "test", occurrence };
-  });
-}
+/** The parsed report's own registrations, with the ancestry and occurrence
+ * numbering its failures and passes use. */
+const registeredTests = (parsed: ReturnType<typeof parseReport>): TestSite[] =>
+  [...parsed.failures.filter(site => site.kind === "test"), ...parsed.passed, ...parsed.skipped ?? []];
 
-type ConfirmedFailure = { test: TestSite; confirmation: ("pass" | "fail")[] };
+type ConfirmedFailure = { test: TestSite; confirmation: ("pass" | "fail")[]; unreported: number };
 type AttributionOptions = {
   halve?: boolean;
   memberTests?: (sites: TestSite[]) => Promise<{ preExisting: TestSite[]; added: { test: TestSite; prs: number[] }[] }>;
@@ -107,7 +111,7 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
   addUnique(decision.preExisting, comparison.preExisting);
   addUnique(decision.uncompared!, comparison.uncompared);
   record?.(decision);
-  const pending = new Map(comparison.introduced.map(test => [testIdentity(test), { test, confirmation: [] as ("pass" | "fail")[] }]));
+  const pending = new Map<string, ConfirmedFailure>(comparison.introduced.map(test => [testIdentity(test), { test, confirmation: [], unreported: 0 }]));
   const files = [...new Set(comparison.introduced.map(test => test.file))];
   if (!files.length) return { decision, confirmed: [] };
   // A late discovery can already have passed in an earlier candidate sample.
@@ -120,9 +124,13 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
     addUnique(decision.preExisting, discovered.preExisting);
     addUnique(decision.uncompared!, discovered.uncompared);
     record?.(decision);
-    for (const entry of pending.values()) entry.confirmation.push(observed(run, entry.test));
+    for (const entry of pending.values()) {
+      const outcome = observed(run, entry.test);
+      if (outcome === "unreported") entry.unreported++;
+      else entry.confirmation.push(outcome);
+    }
     for (const test of discovered.introduced) {
-      if (!pending.has(testIdentity(test))) pending.set(testIdentity(test), { test, confirmation: [] });
+      if (!pending.has(testIdentity(test))) pending.set(testIdentity(test), { test, confirmation: [], unreported: 0 });
     }
     if ([...pending.values()].every(entry => entry.confirmation.length >= MAX_TEST_CONFIRMATIONS)) break;
   }
@@ -178,26 +186,45 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   if (!confirmed.length) return decision;
   // A removal or native inventory can itself refuse. Persist the confirmed
   // cases before awaiting either, so that refusal still has a full inventory.
-  decision.unattributed = failures.map(({ test, confirmation }) => ({ test, confirmation, prs: [], reason: "attribution pending", removals: [] }));
+  decision.unattributed = failures.map(({ test, confirmation, unreported }) => ({ test, confirmation, prs: [], reason: "attribution pending", removals: [],
+    ...unreported ? { unreported } : {} }));
   options.record?.(decision);
   if (options.halve) {
+    // Every confirmed case of a file is judged from the same detached subject
+    // for a member set: one sample per set and file serves all of them, and
+    // each case still records its own outcome. A repeat is a fresh subject.
+    const samples = new Map<string, Promise<TestRun>>();
+    const sample = (removed: number[], file: string, repeat: boolean) => {
+      const key = JSON.stringify([file, [...removed].sort((a, b) => a - b), repeat]);
+      let run = samples.get(key);
+      if (!run) samples.set(key, run = without(removed, [file], confirmed.filter(test => test.file === file)));
+      return run;
+    };
     for (const entry of decision.unattributed) {
       const { test } = entry;
-      const probe = async (kept: number[]): Promise<"pass" | "fail"> => {
+      const probe = async (kept: number[], repeat = false): Promise<"pass" | "fail"> => {
         const removed = prs.filter(pr => !kept.includes(pr));
-        const outcome = caseOutcome(await without(removed, [test.file], [test]), test);
+        const outcome = caseOutcome(await sample(removed, test.file, repeat), test);
         entry.removals.push({ removed, outcome });
         options.record?.(decision);
         return outcome;
       };
+      // One failing singleton is one observation. A culprit is assigned only
+      // when a second, fresh subject with that member alone fails again.
+      const reproduces = async (owners: number[]) => {
+        for (const pr of owners) if (await probe([pr], true) !== "fail") return false;
+        return true;
+      };
       if (await probe([]) === "pass") {
-        entry.prs = await halveMembers(prs, probe);
+        const culprits = await halveMembers(prs, probe);
+        if (!await reproduces(culprits)) throw new Error("Culprit did not reproduce in a repeated sample: " + test.name);
+        entry.prs = culprits;
         entry.reason = "isolated test regression";
       } else {
         const origin = await options.memberTests?.([test]);
         if (origin?.preExisting.length) { addUnique(decision.preExisting, [test]); continue; }
         const owners = origin?.added[0]?.prs;
-        if (owners?.length !== 1 || await probe(owners) !== "fail") throw new Error("No clearing control for " + test.name);
+        if (owners?.length !== 1 || await probe(owners) !== "fail" || !await reproduces(owners)) throw new Error("No clearing control for " + test.name);
         // The native control proved the case absent and this one patch
         // introduced it. The fixed detector alone fails even on bare main.
         entry.prs = owners;
@@ -213,7 +240,7 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   const removals: { removed: number[]; run: TestRun }[] = [];
   for (const pr of prs) removals.push({ removed: [pr], run: await without([pr], affected, confirmed) });
   const evidence = new Map(confirmed.map(test => [testIdentity(test),
-    removals.map((entry): TestObservation => ({ removed: entry.removed, outcome: observed(entry.run, test) }))]));
+    removals.map((entry): TestObservation => ({ removed: entry.removed, outcome: removalOutcome(entry.run, test) }))]));
   const cleared = (test: TestSite) => evidence.get(testIdentity(test))!.some(entry => entry.outcome === "pass");
   // Several independent changes can keep the same assertion red after each
   // single removal. One all-removed sample serves every such failure; one that
@@ -226,7 +253,7 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   for (const { test, confirmation } of failures) {
     const samples = evidence.get(testIdentity(test))!;
     if (held.includes(test)) {
-      samples.push({ removed: [...prs], outcome: observed(all!, test) });
+      samples.push({ removed: [...prs], outcome: removalOutcome(all!, test) });
       const added = origins.added.find(entry => testIdentity(entry.test) === testIdentity(test));
       if (added?.prs.length && !origins.preExisting.some(site => testIdentity(site) === testIdentity(test))) {
         decision.attributed.push({ test, prs: added.prs, reason: "member-specific: adds the failing test", confirmation, removals: samples });
@@ -237,10 +264,10 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
     const reason = responsible.length === 1 ? "test regression" : "integration: needs both";
     if (!responsible.length) {
       responsible = [...prs];
-      samples.push({ removed: [...responsible], outcome: observed(all!, test) });
+      samples.push({ removed: [...responsible], outcome: removalOutcome(all!, test) });
       for (const pr of prs) {
         const removed = responsible.filter(number => number !== pr);
-        const outcome = observed(await without(removed, [test.file], [test]), test);
+        const outcome = removalOutcome(await without(removed, [test.file], [test]), test);
         samples.push({ removed, outcome });
         if (outcome === "pass") responsible = removed;
       }
@@ -574,13 +601,29 @@ export type Selection = {
   chosen: ReviewedPr[]; excluded: { number: number; reason: string }[]; integration: Handoff[];
 };
 
-function conflicts(repo: string, left: string, right: string): boolean {
-  try { git(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", left, right]); }
-  catch (error) {
-    if ((error as { status?: number }).status === 1) return true;
+/** The merged tree, or null on a conflict. Other Git errors propagate. */
+function mergeTree(repo: string, left: string, right: string, base?: string): string | null {
+  try {
+    return git(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages",
+      ...base ? ["--merge-base=" + base] : [], left, right]).split("\n")[0]!;
+  } catch (error) {
+    if ((error as { status?: number }).status === 1) return null;
     throw error;
   }
-  return false;
+}
+const conflicts = (repo: string, left: string, right: string, base?: string) => mergeTree(repo, left, right, base) === null;
+
+// Selection compares results, never raw heads: a PR whose branch started
+// before main reverted a line another PR changes still applies cleanly to
+// current main. Each main-clean merge becomes an unreferenced commit whose
+// only parent is the pinned main, so every pair merges against that main.
+const SELECTION_PROBE_ENV = { GIT_AUTHOR_NAME: "merge-batch selection", GIT_AUTHOR_EMAIL: "noreply@invalid",
+  GIT_COMMITTER_NAME: "merge-batch selection", GIT_COMMITTER_EMAIL: "noreply@invalid",
+  GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" };
+function mainResult(repo: string, main: string, head: string): string | null {
+  const tree = mergeTree(repo, main, head);
+  return tree === null ? null
+    : git(repo, ["commit-tree", tree, "-p", main, "-m", "merge-batch selection probe"], undefined, { ...process.env, ...SELECTION_PROBE_ENV });
 }
 
 function validationMatches(state: RunState): boolean {
@@ -791,22 +834,26 @@ export class MergeBatch {
     const fetched = readFileSync(git(this.repo, ["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"]), "utf8").split("\n");
     if (!fetched.some(line => line.startsWith(main + "\t"))) throw new Error("Main moved during fetch");
     const result: Selection = { repository, main, scope, candidates, pairs: 0, conflicts: [], chosen: [], excluded, integration: [] };
-    for (const [index, pr] of candidates.entries()) {
+    const clean: { number: number; merged: string }[] = [];
+    for (const pr of candidates) {
       if (!fetched.some(line => line.startsWith(pr.head + "\t") && line.includes("pull/" + pr.number + "/head"))) {
         throw new Error("Fetched head moved, reselect #" + pr.number);
       }
-      const mainConflict = conflicts(this.repo, main, pr.head);
+      const merged = mainResult(this.repo, main, pr.head);
+      if (merged === null) {
+        result.integration.push({ number: pr.number, head: pr.head, lane: pr.lane, action: "integration", reason: "main conflict" });
+        excluded.push({ number: pr.number, reason: "main conflict" });
+        continue;
+      }
       let neighbour: number | undefined;
-      for (const earlier of candidates.slice(0, index)) {
+      for (const earlier of clean) {
         result.pairs++;
-        if (!conflicts(this.repo, earlier.head, pr.head)) continue;
+        if (!conflicts(this.repo, earlier.merged, merged, main)) continue;
         result.conflicts.push([earlier.number, pr.number]);
         if (result.chosen.some(pair => pair.number === earlier.number)) neighbour ??= earlier.number;
       }
-      if (mainConflict) {
-        result.integration.push({ number: pr.number, head: pr.head, lane: pr.lane, action: "integration", reason: "main conflict" });
-        excluded.push({ number: pr.number, reason: "main conflict" });
-      } else if (neighbour) excluded.push({ number: pr.number, reason: "conflicts with #" + neighbour });
+      clean.push({ number: pr.number, merged });
+      if (neighbour) excluded.push({ number: pr.number, reason: "conflicts with #" + neighbour });
       else result.chosen.push({ number: pr.number, reviewed: pr.head });
     }
     if (save) writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
@@ -837,7 +884,9 @@ export class MergeBatch {
       const lane = state.selected.candidates.find(pr => pr.number === row.number)?.lane;
       const action = row.status === "deferred" ? "integration" : "fix";
       if (action === "integration" && conflicts(state.work, state.base, row.head)) row.detail = "main conflict";
-      const diagnostic = state.attributionLog.find(entry => entry.prs.includes(row.number))?.diagnostic;
+      const diagnostics = [...new Set(state.attributionLog.filter(entry => entry.prs.includes(row.number) && entry.diagnostic)
+        .map(entry => entry.diagnostic!))];
+      const diagnostic = diagnostics.length ? diagnostics.join("\n") : undefined;
       routes.push({ number: row.number, head: row.head, lane, action, reason: row.detail, diagnostic });
     }
   }
@@ -1069,7 +1118,7 @@ export class MergeBatch {
           } catch { sample.failures.push(fileFault(file, INCOMPLETE_FILE)); }
         }
         if (parsed) {
-          addUnique(sample.registered ??= [], registeredTests(result.report!, file));
+          addUnique(sample.registered ??= [], registeredTests(parsed));
           if ((result.code === 0) !== (parsed.failures.length === 0)) parsed.failures.push(fileFault(file, `<runner exit ${result.code} disagrees with report>`));
           sample.failures.push(...parsed.failures); sample.passed.push(...parsed.passed); sample.completed.push(file);
           continue;
@@ -1105,7 +1154,7 @@ export class MergeBatch {
         const noMatch = result.code === 1 && !parsed.failures.length && !parsed.passed.length
           && /^error: regex "[^\n]*" matched 0 tests\. Searched 1 file \(skipping \d+ tests?\)/m.test(result.output);
         if ((!noMatch && (result.code === 0) !== (parsed.failures.length === 0)) || parsed.failures.some(site => site.kind !== "test")) return undefined;
-        const registered = registeredTests(result.report!, file);
+        const registered = registeredTests(parsed);
         return { ...parsed, registered };
       } finally { if (guard) rmSync(guard, { force: true }); }
     };
@@ -1115,7 +1164,7 @@ export class MergeBatch {
         const occurrence = site!.occurrence ?? 0;
         const executedCases = (parsed: { failures: TestSite[]; passed: TestSite[] }) => {
           const executed = [...parsed.failures, ...parsed.passed].sort((a, b) => (a.occurrence ?? 0) - (b.occurrence ?? 0));
-          return executed.some(other => other.suite !== site!.suite || other.name !== site!.name) ? undefined : executed;
+          return executed.some(other => namesakeIdentity(other) !== namesakeIdentity(site!)) ? undefined : executed;
         };
         // JUnit numbers a skipped namesake while the preload counts only
         // executed cases. A probe that lets no body run tells them apart.
@@ -1406,41 +1455,57 @@ export class MergeBatch {
     }
   }
 
-  private async isolateDiagnostic(state: RunState, gate: Gate, initial: CommandResult): Promise<AttributionRecord> {
+  /** Every diagnostic the gate reports is tracked: independent failures in
+   * different members each halve to their own culprit over shared probes, and
+   * the combined survivors are validated once after all culprits leave. */
+  private async isolateDiagnostics(state: RunState, gate: Gate, initial: CommandResult): Promise<AttributionRecord[]> {
     // Infrastructure exits and unrelated errors provide no evidence against
-    // this diagnostic. Never put raw compiler or scanner output in PR text.
-    const signature = (result: CommandResult) => {
-      if (!result.code) return null;
+    // these diagnostics. Never put raw compiler or scanner output in PR text.
+    const signatures = (result: CommandResult): Set<string> => {
+      if (!result.code) return new Set();
       if (gateCannotRun(gate, result) || (result.code !== 1 && !(gate.id === "tsc" && result.code === 2))) {
         throw new Error(gate.id + " probe unavailable");
       }
-      const pattern = gate.id === "tsc" ? /^.*error TS\d+: .+$/m
-        : gate.id === "eslint" ? /^.+:\d+:\d+ [^ ]+: .+$/m : /^(?:commit_content|commit_message|merge_boundary): .+$/m;
-      const line = result.output.match(pattern)?.[0];
-      if (!line || /configuration_error|inspection_error|tool_unavailable|range unreadable/.test(line)) {
+      const pattern = gate.id === "tsc" ? /^.*error TS\d+: .+$/gm
+        : gate.id === "eslint" ? /^.+:\d+:\d+ [^ ]+: .+$/gm : /^(?:commit_content|commit_message|merge_boundary): .+$/gm;
+      const lines = result.output.match(pattern) ?? [];
+      if (!lines.length || lines.some(line => /configuration_error|inspection_error|tool_unavailable|range unreadable/.test(line))) {
         throw new Error("Unrecognized " + gate.id + " diagnostic");
       }
-      return gate.id === "privacy" ? line.replace(/: [a-f0-9]{12} /, ": ") : line;
+      return new Set(lines.map(line => gate.id === "privacy" ? line.replace(/: [a-f0-9]{12} /, ": ") : line));
     };
-    const diagnostic = signature(initial)!;
+    const confirmed = signatures(initial);
+    const repeated = signatures(await this.gateCommand(state.work, gate));
+    if (repeated.size !== confirmed.size || [...repeated].some(line => !confirmed.has(line))) throw new Error("Local diagnostic did not repeat");
     const candidate = candidateOf(state);
     const members = candidate.prs.map(pr => pr.number);
-    const entry: AttributionRecord = { candidate, source: gate.id, diagnostic, prs: [], reason: "isolated local diagnostic",
-      test: fileFault(gate.id, createHash("sha256").update(diagnostic).digest("hex")), confirmation: [], removals: [] };
-    const probe = async (kept: number[]): Promise<"pass" | "fail"> => {
-      const removed = members.filter(pr => !kept.includes(pr));
-      const result = await this.subject(state, removed, work => this.gateCommand(work, gate));
-      const actual = signature(result);
-      if (actual && actual !== diagnostic) throw new Error("Different diagnostic during " + gate.id + " probe");
-      const outcome = actual ? "fail" : "pass";
-      entry.removals.push({ removed, outcome });
-      return outcome;
+    // One detached subject per member set reports every diagnostic at once.
+    const samples = new Map<string, Promise<Set<string>>>();
+    const sample = (removed: number[]) => {
+      const key = JSON.stringify([...removed].sort((a, b) => a - b));
+      let run = samples.get(key);
+      if (!run) samples.set(key, run = this.subject(state, removed, work => this.gateCommand(work, gate)).then(result => {
+        const found = signatures(result);
+        if ([...found].some(line => !confirmed.has(line))) throw new Error("Different diagnostic during " + gate.id + " probe");
+        return found;
+      }));
+      return run;
     };
-    if (signature(await this.gateCommand(state.work, gate)) !== diagnostic) throw new Error("Local diagnostic did not repeat");
-    entry.confirmation.push("fail");
-    if (await probe([]) !== "pass") throw new Error("Baseline fails " + gate.id);
-    entry.prs = await halveMembers(members, probe);
-    return entry;
+    const entries: AttributionRecord[] = [];
+    for (const diagnostic of confirmed) {
+      const entry: AttributionRecord = { candidate, source: gate.id, diagnostic, prs: [], reason: "isolated local diagnostic",
+        test: fileFault(gate.id, createHash("sha256").update(diagnostic).digest("hex")), confirmation: ["fail"], removals: [] };
+      const probe = async (kept: number[]): Promise<"pass" | "fail"> => {
+        const removed = members.filter(pr => !kept.includes(pr));
+        const outcome = (await sample(removed)).has(diagnostic) ? "fail" : "pass";
+        entry.removals.push({ removed, outcome });
+        return outcome;
+      };
+      if (await probe([]) !== "pass") throw new Error("Baseline fails " + gate.id);
+      entry.prs = await halveMembers(members, probe);
+      entries.push(entry);
+    }
+    return entries;
   }
 
   private async dropLocal(state: RunState, evidence: AttributionRecord[]) {
@@ -1484,9 +1549,9 @@ export class MergeBatch {
         if (!result.code) continue;
         if (gateCannotRun(gate, result)) throw new Error(`${gate.id} gate cannot run; batch not gated`);
         if (state.selected) {
-          const evidence = await this.isolateDiagnostic(state, gate, result);
-          state.attributionLog.push(evidence);
-          return this.dropLocal(state, [evidence]);
+          const evidence = await this.isolateDiagnostics(state, gate, result);
+          state.attributionLog.push(...evidence);
+          return this.dropLocal(state, evidence);
         }
         const row = await this.culprit(state, gate);
         state.attributionLog.push({ test: { file: gate.id, suite: "local gate", name: "failed", kind: "error" },
@@ -2021,7 +2086,7 @@ function testDecisionReport(decisions: BatchTestDecision[], log: AttributionReco
   const uncompared = new Map(decisions.flatMap(decision => decision.uncompared ?? []).map(site => [testIdentity(site), site]));
   const unattributed = decisions.flatMap(decision => decision.unattributed ?? []);
   const attributed = log.filter(entry => !entry.stale), stale = log.filter(entry => entry.stale);
-  const evidence = (entry: AttributionRecord) => `${entry.prs.map(number => `#${number}`).join(", ")}: ${entry.reason}: ${describe(entry.test)}; candidate failed; confirmations ${entry.confirmation.join(", ")}; `
+  const evidence = (entry: AttributionRecord) => `${entry.prs.map(number => `#${number}`).join(", ")}: ${entry.reason}: ${describe(entry.test)}; candidate failed; confirmations ${entry.confirmation.join(", ")}${entry.unreported ? ` (${entry.unreported} unreported)` : ""}; `
     + entry.removals.map(sample => `without ${sample.removed.map(number => `#${number}`).join(", ") || "none"}: ${sample.outcome}`).join("; ") + `; established on ${JSON.stringify(entry.candidate)} (${entry.source})`;
   return [
     "", "Pre-existing failures (permitted):", ...[...existing.values()].map(site => `- ${describe(site)}`),

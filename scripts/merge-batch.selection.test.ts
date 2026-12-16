@@ -6,7 +6,7 @@ import { git } from "./merge-batch";
 
 afterEach(cleanupBatchFixtures);
 
-test("all unordered pairs including main conflicts, with ascending greedy picks over a shuffled path", async () => {
+test("all unordered main-clean pairs, with ascending greedy picks over a shuffled path", async () => {
   const f = landingFixture();
   const c = f.addPr(14, "story.txt", "first\nsecond\nthird\nfourth\nC\n");
   f.addPr(13, "story.txt", "B\nsecond\nthird\nfourth\nB\n");
@@ -16,7 +16,8 @@ test("all unordered pairs including main conflicts, with ascending greedy picks 
   f.evidence();
   const receipt = await f.batch.select();
   expect(receipt.main).toBe(git(f.repo, ["rev-parse", "HEAD"]));
-  expect(receipt.pairs).toBe(6);
+  // #15 conflicts with main, so it has no main-relative result to pair.
+  expect(receipt.pairs).toBe(3);
   expect(receipt.conflicts).toEqual([[12, 13], [13, 14]]);
   expect(receipt.chosen).toEqual([{ number: 12, reviewed: a }, { number: 14, reviewed: c }]);
   expect(receipt.integration).toMatchObject([{ number: 15, head: d, lane: "lane-15", action: "integration" }]);
@@ -25,6 +26,26 @@ test("all unordered pairs including main conflicts, with ascending greedy picks 
   const built = await f.batch.build("--selected");
   expect(built.rows.map(row => row.number)).toEqual([12, 14]);
   expect(built.handoffs).toEqual(receipt.integration);
+});
+
+test("pairs merge main-clean results against the pinned main, so a branch from before a main revert stays compatible", async () => {
+  const f = landingFixture();
+  const original = "first\nsecond\nthird\nfourth\nfifth\n";
+  const a = f.addPr(12, "story.txt", original.replace("first", "A"));
+  f.seed("story.txt", original.replace("first", "B"));
+  const b = f.addPr(13, "other.txt", "new");
+  f.seed("story.txt", original);
+  f.evidence();
+  // The raw heads disagree on the line main changed and then reverted.
+  expect(() => git(f.repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b])).toThrow();
+  const receipt = await f.batch.select();
+  expect(receipt.pairs).toBe(1);
+  expect(receipt.conflicts).toEqual([]);
+  expect(receipt.chosen).toEqual([{ number: 12, reviewed: a }, { number: 13, reviewed: b }]);
+  expect(receipt.excluded).toEqual([]);
+  const built = await f.batch.build("--selected");
+  expect(built.rows.map(row => [row.number, row.status])).toEqual([[12, "clean"], [13, "clean"]]);
+  expect(git(built.work, ["show", `${built.tip}:story.txt`])).toBe(original.replace("first", "A").trimEnd());
 });
 
 test("approval on the current head, explicit review precedence, veto, dismissals and held work", async () => {
