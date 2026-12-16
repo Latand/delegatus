@@ -1497,6 +1497,14 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
    `workspaces-team` and `workspaces-page` mount the Team page's Workspaces tab and one workspace's page.
    `&member=1` signs the member in, `&ws=client|research|long|all` is the stored choice. The routes answer here. */
 const WORKSPACE_PARAMS = new URLSearchParams(location.search);
+/* `cold-summary&team=late`: the reader is unknown when the board's first read
+   goes out and is named while that read is in flight, the order a slow
+   network gives. */
+const COLD_TEAM_LATE = WORKSPACE_PARAMS.get("scenario") === "cold-summary" && WORKSPACE_PARAMS.get("team") === "late";
+const COLD_SOLO_VIEW = { mode: "solo" as const, me: null, members: [], methods: {
+  approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+} };
+let coldReaderNamed = false;
 const WORKSPACE_SCENE = WORKSPACE_PARAMS.get("scenario")?.startsWith("workspaces") ?? false;
 const WORKSPACES = WORKSPACE_SCENE ? workspacesFixture({
   uk: localStorage.getItem("llv_lang") === "uk",
@@ -1523,7 +1531,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
   // The board's read waits for the driver's release, so it starts on the throttled network.
   const scenario = new URLSearchParams(location.search).get("scenario") ?? "";
-  if (scenario === "cold-summary" && url.pathname === "/api/files") await (window as unknown as { coldReady?: Promise<void> }).coldReady;
+  if (scenario === "cold-summary" && url.pathname === "/api/files") {
+    await (window as unknown as { coldReady?: Promise<void> }).coldReady;
+    if (COLD_TEAM_LATE && !coldReaderNamed && url.searchParams.get("view") === "summary") {
+      coldReaderNamed = true;
+      setTimeout(() => setTeamViewForTests(COLD_SOLO_VIEW), 50);
+    }
+  }
   if (["stale-working", "task-summary", "cold-summary"].includes(scenario)
     && ["/api/files", "/api/tasks"].includes(url.pathname)) return serverFetch(input, init);
 
@@ -2197,11 +2211,7 @@ function VoiceFullSheet() {
 }
 /* The team view is read once the fetch double above answers it. */
 if (WORKSPACES) void refreshTeamView();
-if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") {
-  setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
-    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
-  } });
-}
+if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") setTeamViewForTests(COLD_TEAM_LATE ? null : COLD_SOLO_VIEW);
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")
