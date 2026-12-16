@@ -2,7 +2,7 @@
 
 Delegatus pins the generated app-server schemas for Codex 0.154.0, 0.159.0,
 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0, 0.167.0, 0.168.0, 0.169.0, 0.170.0,
-0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.175.0 and 0.177.1.
+0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.175.0, 0.177.1 and 0.178.0.
 Each version has the CLI's stable and experimental bundles and their SHA-256 digests under `src/lib/accounts/protocol/`. Each
 schema is read and checked against its digest when a protocol check first
 needs it, then cached for the process. Production server bundles retain the
@@ -27,8 +27,8 @@ the adapter's wire contract.
 
 ## CI coverage
 
-New installs select **0.177.1**. The native CI window covers **0.174.0,
-0.175.0 and 0.177.1**. Compatible 0.172.x patches still compare against 0.172.0.
+New installs select **0.178.0**. The native CI window covers **0.175.0,
+0.177.1 and 0.178.0**. Compatible 0.172.x patches still compare against 0.172.0.
 `src/lib/accounts/codexVersions.ts` selects them numerically from the retained
 protocol manifests. Adding a reviewed pin automatically rotates the oldest
 version out of the window. Historical schemas remain available for exact-version
@@ -383,6 +383,53 @@ default effort medium, efforts low through ultra plus `persistent`, Fast
 `priority` tier only, text, image and audio input). Delegatus offers the
 low…ultra scale. The `persistent` effort is not in its effort vocabulary yet,
 and that change is deferred.
+
+## Codex 0.178.0 compatibility review
+
+The npm package `@openai/codex@0.178.0` (dist-tag `latest` on 2026-12-16; the
+0.180.0 alphas were not taken), installed into a scratch prefix, reported
+`codex-cli 0.178.0` and generated the retained bundles with the command above.
+
+The stable bundle extends 0.177.1 additively. The experimental bundle has
+three breaks, so a 0.177.x CLI emitting it is refused under 0.177.1 and 0.178.0
+needs its exact pin:
+
+| Change | Delegatus handling |
+| --- | --- |
+| `thread/items/list` returns `ThreadListEntry` rows; `ThreadItemEntry` is removed. An entry's item may be a `ThreadItem` or a flat user message whose images are deferred references (`DeferredImageInput`, read back with `thread/image/read`). | Deferred images appear only when a request sets `deferImages`, which defaults to false. Delegatus never sets it, so the history reader receives the same items. |
+| `AccountSessionsSwitchResponse` gains optional `supportsChatgptAccountSwitching`. | Delegatus does not call `accountSession/switch`. |
+
+Additions the adapter does not use: `thread/image/read`, `accountSession/add`,
+turn metadata for agent activity, file edits, tool cards and provider credit,
+and the automation, site and browser definitions.
+
+**Video Understanding.** 0.178.0 adds no video variant to `UserInput` (text,
+image, localImage, audio, localAudio, skill, mention). Video reaches the model
+through the account's `codex_apps` server, which serves the Video
+Understanding app (`connector_openai_video_tool`) with
+`video_understanding.get_metadata` (an absolute local path in, duration,
+size, frame rate, audio presence and a `source_ref` out) and
+`video_understanding.video_view` (MP4 or WebM by `source_ref`, a time window,
+`fps` up to 60, frames and audio). It depends on the account's plan. Codex
+serves it under the `apps` feature, which the single-agent launch policy
+disables. A GPT-6.3 Astra host now enables `apps` with
+`apps._default.enabled=false`, destructive and open-world tools off by
+default, and only that connector enabled (`codexVideoAppArgs` in
+`src/lib/agent/codexSpawnPolicy.ts`). Under those overrides `app/list`
+reports exactly one enabled app. The thread config restates the same
+settings (`codexVideoAppThreadConfig`), because its `features` table replaces
+the app-server's and would otherwise leave `codex_apps` out of the thread.
+Attached videos are described in `src/lib/videoInput.ts`.
+
+**Strict launch overrides.** The 0.178.0 `app-server` subcommand validates
+`-c` keys against its config schema and refuses twenty feature names that
+`codex features list` still reports, among them `chatgpt_account_switching`
+and `pets` ("unknown configuration field"). 0.177.1 accepted them. The host
+now disables reported features with `app-server --disable <name>`, which every
+supported release accepts after the subcommand and checks against the
+inventory. It keeps `-c features.<key>` only for the keys other launch code
+sets explicitly (`multi_agent`, `multi_agent_v2`, `plugins`, `memories`,
+`apps`, `connectors`; `codexAppServerFeatureArgs`).
 
 ## Claude Code 2.1.337 compatibility review
 

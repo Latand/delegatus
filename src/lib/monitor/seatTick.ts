@@ -1,5 +1,5 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { agendaVersionFor, type SeatAgendaEntry } from "./seatAgenda";
+import { agendaVersionFor, legatusAgendaItem, type SeatAgendaEntry } from "./seatAgenda";
 import { seatWakeResponseBound } from "./seatWakeResponse";
 import { seatTickFormPage } from "./seatTickForms";
 import { OPERATOR_REQUEST_REMINDER_PREFIX, seatTickRequestPage } from "./operatorRequests";
@@ -7,7 +7,7 @@ import { reminderStamps, SEAT_TASK_REPEAT_KEY, seatTickTaskPage, taskKey } from 
 import { shortId } from "@/lib/shortIds";
 import { autonomyActive, pendingAutonomyReports, autonomyEndInstructions } from "./autonomy";
 import { createHash } from "node:crypto";
-import { seatTickBullet } from "./report";
+import { renderedSeatTickBullet } from "./report";
 import { redactMonitorText } from "./redact";
 import { maintenanceItemLabel, stuckLaneItemLabel, triageCounts } from "@/lib/boardMaintenance/text";
 import { maintenanceAnnouncements, maintenancePageToken } from "./seatMaintenanceDelivery";
@@ -1178,11 +1178,12 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
   const items = page.map((entry): SeatTickItem => ({
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
-    label: entry.kind === "legatus-message" ? `Legatus message: ${JSON.stringify(entry.text)}`
-      : entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
+    ...(entry.kind === "legatus-message" ? legatusAgendaItem(entry) : {
+      label: entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
       : entry.reportDigest ? `Delegatus issue report ${entry.reportDigest} in ${entry.source_project}`
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}${entry.text ? ` — ${entry.text}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
+    }),
     itemVersion: agendaVersionFor(entry),
   }));
   const reasons = [...new Set(page.map(entry => entry.kind))]
@@ -2388,7 +2389,7 @@ export function seatTickWakeCommitPlan(
   const pageRows = verdict.kind === "wake" ? [...(verdict.requestPage?.rows ?? []), ...(verdict.taskPage?.rows ?? []), ...(verdict.lanePage?.rows ?? [])]
     .filter(row => carries(redactMonitorText(row.line))) : [];
   if (verdict.kind === "proactive") return { ...response, proposal: true, reasons: [], fingerprint, eventsThrough, children: [], announcedLanes: [], announcedDeploys: [], announcedMaintenance: [], shownChildren: [], ...note, ...(formPage ? { formPage } : {}), ...(context.wakeIntervalMs ? { wakeIntervalMs: context.wakeIntervalMs } : {}) };
-  const items = verdict.items.filter(item => carries(redactMonitorText(item.manifestLine ?? seatTickBullet(item))));
+  const items = verdict.items.filter(item => carries(renderedSeatTickBullet(item)));
   // Delivery advances past only the merges its complete bullets carried.
   // A merge held back by the item or text bound keeps the cursor in front of it.
   const deliveredMerges = new Set(items.flatMap(item => item.mergeEventSeq === undefined ? [] : [item.mergeEventSeq]));
@@ -2457,7 +2458,7 @@ export function seatTickWakeCommitPlan(
       ...(item.stallToken ? [`stall:${item.stallToken}`] : []),
       ...seatTickOwedOutcomes([item]).filter(outcome => owedKeys.has(outcome.key)).map(outcome => `report:${outcome.key}`),
     ];
-    return keys.map(key => ({ key, line: redactMonitorText(item.manifestLine ?? seatTickBullet(item)) }));
+    return keys.map(key => ({ key, line: renderedSeatTickBullet(item) }));
   });
   if (catchUp && context.bridgeReports) {
     const line = context.frozenText?.split("\n").find(line => line.includes(`key ${catchUp.key} and coversOwed: true`));
@@ -2480,7 +2481,7 @@ export function seatTickWakeCommitPlan(
     ...(telegramFailuresShown.length ? { telegramFailuresShown } : {}),
     itemsShown: [...pageRows.flatMap(row => [row.item.itemVersion!, ...(row.item.creditVersions ?? [])]), ...items.flatMap(item => [item.itemVersion, ...(item.creditVersions ?? [])].filter((version): version is string => !!version))],
     itemLines: [...pageRows.flatMap(row => [row.item.itemVersion!, ...(row.item.creditVersions ?? [])].map(version => ({ version, line: redactMonitorText(row.line) }))), ...items.flatMap(item => [item.itemVersion, ...(item.creditVersions ?? [])].filter((version): version is string => !!version)
-      .map(version => ({ version, line: redactMonitorText(item.manifestLine ?? seatTickBullet(item)) })))],
+      .map(version => ({ version, line: renderedSeatTickBullet(item) })))],
     acknowledgmentLines,
     ...(reportsOwed.length > 0 ? { reportsOwed } : {}),
     ...(reportedStalls.length > 0 ? { reportedStalls } : {}),

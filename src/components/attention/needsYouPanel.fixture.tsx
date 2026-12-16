@@ -39,6 +39,10 @@
  *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
  *                         are still kept and only beyond the list's bound
  *                         (default 0: all of them are no longer kept)
+ *   &alarmDelivery=1      with `alarm=recovered`: the review lists five rows whose
+ *                         operator messages carry their delivery evidence
+ *                         (accepted, unknown, confirmed, lost) beside an agent's
+ *                         row, and counts the two still unconfirmed
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -879,6 +883,7 @@ const ALARM = params.get("alarm");
 const ALARM_SEAT = params.get("alarmSeat");
 const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
 const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
+const ALARM_DELIVERY = params.get("alarmDelivery") === "1";
 const fixtureWrites: Array<{ method: string; path: string }> = [];
 (window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
 /* The standing recovery alarm the seat read carries, as the server builds it. */
@@ -912,6 +917,22 @@ function unconfirmedFor(project: string) {
     operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
     text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
   }));
+  if (ALARM_DELIVERY) {
+    /* One operator row per delivery state the server reports, oldest first, around an agent's row. */
+    const states = [
+      { ago: 41 * MIN, delivery: { state: "accepted", wait: "awaiting-turn" }, uk: "Додай у звіт посилання на PR.", en: "Add the PR link to the report." },
+      { ago: 24 * MIN, sender: UNCONFIRMED_SAMPLES[1]!.sender, images: 1, uk: UNCONFIRMED_SAMPLES[1]!.uk, en: UNCONFIRMED_SAMPLES[1]!.en },
+      { ago: 19 * MIN, delivery: { state: "unknown" }, uk: UNCONFIRMED_SAMPLES[0]!.uk, en: UNCONFIRMED_SAMPLES[0]!.en },
+      { ago: 15 * MIN, delivery: { state: "confirmed", proof: "codex-queue" }, uk: UNCONFIRMED_SAMPLES[2]!.uk, en: UNCONFIRMED_SAMPLES[2]!.en },
+      { ago: 9 * MIN, delivery: { state: "lost", proof: "rejected" }, uk: "Запусти рев’ю ще раз.", en: "Run the review again." },
+    ];
+    const listed = states.map((sample, index) => ({
+      operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender ?? { kind: "operator" },
+      text: say(sample.uk, sample.en), images: sample.images ?? 0, settled: true, ...(sample.delivery ? { delivery: sample.delivery } : {}),
+    }));
+    return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total: listed.length, rows: listed, notListed: 0, notKept: 0,
+      unconfirmedListed: listed.filter(row => !row.delivery || row.delivery.state === "unknown").length };
+  }
   const notListed = Math.min(ALARM_BEYOND, total - rows.length);
   return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
 }

@@ -273,6 +273,8 @@ export interface SeatTickWakeReason {
 
 /** One line of the wake's body. Bounded and structural — never transcript text. */
 export interface SeatTickItem {
+  /** An indivisible agenda bullet, including its Viewer-owned link when present. */
+  legatusMessage?: { fullTextPath: string | null };
   reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped" | "operator-request";
   occurredAt?: string | null;
   /** Journal identity of a merge this visible line announces on delivery. */

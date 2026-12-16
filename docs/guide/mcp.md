@@ -88,9 +88,12 @@ When an orchestrator hits a Delegatus failure, it asks you first. An
 `issue-reporter` then writes the report and checks its privacy. The
 orchestrator shows you the exact title and body in chat, and you decide last,
 even when the privacy hints are not clean. It then asks in a decision form,
-under the preview and in the **Decisions** tab. The approving option names the
-whole text it approves, so an approval of an earlier wording does not carry
-over. Only your own choice of that option publishes: taking the form's
+under the preview and in the **Decisions** tab, with the choice it recommends
+marked: publish the report, publish it and have an agent fix the defect in a
+pull request to the Delegatus repository, fix it locally without publishing,
+ask for an edit, or decline. Both publishing options name the whole text they
+approve, so an approval of an earlier wording does not carry over. Only your
+own choice of one of them publishes: taking the form's
 recommendations, **Other** or a decision the orchestrator made on its own does
 not. One preview is filed once.
 
