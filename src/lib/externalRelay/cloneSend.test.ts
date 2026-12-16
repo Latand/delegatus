@@ -21,8 +21,23 @@ test.each([
   // Relay puts key_state on every send error, so only a 413 can arrive bare:
   // a front end refused the body unprocessed. Other bare answers stay unknown.
   expect(classifyCloneFailure(new ExternalRelayError(code, status), true)).toEqual(status === 413
-    ? { kind: "refused", code: "document_too_large", fallback: false, frontEndRefused: true } : null);
+    ? { kind: "refused", code: "document_too_large", fallback: true, frontEndRefused: true, keyUnreached: true } : null);
   expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { key_state: "pending" } }))).toMatchObject({ kind: "uncertain" });
+});
+
+test("an answer given before the upload body ended proves only that this request never reached Relay's ledger", () => {
+  const early = (status: number, code = "unreachable", payload?: unknown) => classifyCloneFailure(new ExternalRelayError(code, status, null, payload, true), true);
+  expect(early(400)).toEqual({ kind: "refused", code: "bad_request", fallback: true, keyUnreached: true });
+  expect(early(403, "forbidden")).toEqual({ kind: "refused", code: "chat_not_allowed", fallback: true, keyUnreached: true });
+  expect(early(413, "malformed")).toMatchObject({ kind: "refused", code: "document_too_large", keyUnreached: true });
+  expect(early(400, "malformed", { error: { code: "malformed", key_state: "unused" } })).toMatchObject({ kind: "refused", unusedKeyStatus: 400, keyUnreached: true });
+  // An earlier request's ledger state still wins over the early answer.
+  for (const key_state of ["pending", "uncertain", "taken"])
+    expect(early(409, "send_uncertain", { error: { key_state } })).toMatchObject({ kind: "uncertain" });
+  // Server errors, redirects, bare rate limits and conflicts prove nothing.
+  for (const status of [302, 409, 429, 500, 502, 504]) expect(early(status)).toBeNull();
+  // The same bare 400 after the whole body was written is not proof either.
+  expect(classifyCloneFailure(new ExternalRelayError("unreachable", 400), true)).toBeNull();
 });
 
 test("plain and HTML send preserve the contract and record both fresh and replayed references", async () => {

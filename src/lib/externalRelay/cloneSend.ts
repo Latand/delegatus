@@ -25,9 +25,13 @@ export type CloneSendResult = { kind: "sent"; messageId: number; messageIds?: nu
     /** HTTP status of a Relay answer whose `key_state` was `unused`: Relay's own proof that nothing was delivered under this key. */
     unusedKeyStatus?: number;
     /** An HTTP 413 without Relay's error envelope: whatever stands in front
-        of Relay refused the body, so this request was not processed. It says
-        nothing about an earlier request under the same key. */
-    frontEndRefused?: true }
+        of Relay refused the body, so this request was not processed. */
+    frontEndRefused?: true;
+    /** This request was answered before Relay could have admitted its key:
+        Relay claims a key only after parsing the whole multipart body. Like
+        `unusedKeyStatus`, it says nothing about an earlier request under the
+        same key. */
+    keyUnreached?: true }
   | { kind: "uncertain"; cause?: "send_uncertain" | "idempotency_conflict" | "send_in_progress" };
 const receipt = z.object({ message_id: z.number().int().positive(), message_key: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   message_ids: z.array(z.number().int().positive()).min(1).max(10).optional(),
@@ -55,7 +59,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
         : error.code === "clone_inactive" || error.code === "clone_not_in_chat" ? "bot_not_in_chat" : unused[error.status] ?? "telegram_failed";
       return { kind: "refused", code, fallback: code !== "rate_limited",
         ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
-        unusedKeyStatus: error.status,
+        unusedKeyStatus: error.status, ...(error.beforeBodyEnd ? { keyUnreached: true as const } : {}),
         ...(code === "rate_limited" ? { retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) } : {}),
         ...(["clone_inactive", "clone_not_in_chat", "not_enough_rights"].includes(error.code) ? { invalidate: "stale" as const } : {}) };
     }
@@ -69,10 +73,16 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
     if (error.status === 409 && error.code === "not_enough_rights")
       return { kind: "refused", code: "not_enough_rights", fallback: true, invalidate: "stale" };
     // Relay puts `key_state` on every error its send route answers, so a 413
-    // without one came from whatever stands in front of Relay. HTTP 413 means
-    // the request content was refused unprocessed; nothing was posted by it.
-    // It is no proof about other requests under the key, so no second transport.
-    if (error.status === 413) return { kind: "refused", code: "document_too_large", fallback: false, frontEndRefused: true };
+    // without one came from whatever stands in front of Relay (its proxy
+    // checks the declared length before forwarding anything). HTTP 413 means
+    // the content was refused unprocessed: the key never reached Relay.
+    if (error.status === 413) return { kind: "refused", code: "document_too_large", fallback: true, frontEndRefused: true, keyUnreached: true };
+    // Any other refusal given before the upload body ended was answered
+    // without the whole multipart, and Relay claims a key only after parsing
+    // all of it. Rate limits and conflicts keep their documented meanings;
+    // server errors and redirects stay unproven.
+    if (error.beforeBodyEnd && error.status >= 400 && error.status < 500 && error.status !== 429 && error.status !== 409)
+      return { kind: "refused", code: unused[error.status] ?? "telegram_failed", fallback: true, keyUnreached: true };
   }
   if (methods) return null;
   if (!(error instanceof ExternalRelayError)) {

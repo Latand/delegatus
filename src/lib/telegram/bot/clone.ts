@@ -68,12 +68,15 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
 }
 /** Whether a clone refusal may hand the send to a Bot API sender. A private
     chat falls back only on Relay's destination refusal, or, for an MP4 sent as
-    sendVideo, on Relay's 400 whose key state proves the key unused. */
+    sendVideo, on Relay's 400 whose key state proves the key unused. An MP4 or
+    a document also falls back on a refusal answered before the key could
+    reach Relay (a front-end 413, or any 4xx given before the body ended). */
 function cloneRefusalFallback(route: CloneRoute, method: string, result: CloneSendResult): boolean {
   if (result.kind !== "refused") return false;
   if (!route.privateChat) return result.fallback;
   return result.destinationRefused === true
-    || (method === "sendVideo" && result.fallback && result.code === "bad_request" && result.unusedKeyStatus === 400);
+    || (method === "sendVideo" && result.fallback && result.code === "bad_request" && result.unusedKeyStatus === 400)
+    || ((method === "sendVideo" || method === "sendDocument") && result.fallback && result.keyUnreached === true);
 }
 /** The trusted classification of a clone result without a receipt. */
 function cloneClassified(route: CloneRoute, method: string, result: Exclude<CloneSendResult, { kind: "sent" }>) {

@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -27,6 +28,7 @@ import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
 import { officeParts, officeZip } from "./officeDocuments.fixture";
 import { outboundState, scopedOutbound } from "./outbound";
 import { DOCUMENT_MAX_BYTES } from "./contracts";
+import { BOT_API_UPLOAD_MAX_BYTES, directUploadRefusal } from "./multiBot";
 import { telegramBotTokenPath } from "./transport";
 import { TelegramBotError } from "./errors";
 import { cloneTransport, type ClonePostingPort } from "./clone";
@@ -1098,7 +1100,6 @@ test.each([
   ["Celestia marks the key uncertain", () => ({ status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } }), "24 hours"],
   ["Celestia holds the key for other content", () => ({ status: 409, body: { error: { code: "idempotency_conflict", key_state: "taken" } } }), "different content"],
   ["Celestia still has it in flight", () => ({ status: 409, body: { error: { code: "send_in_progress", key_state: "pending", retry_after_s: 1 } } }), "in flight"],
-  ["a front end refuses the retry's body", () => ({ status: 413, raw: Buffer.from("<html>413 Request Entity Too Large</html>") }), "HTTP 413"],
   ["Celestia refuses the retry with an unused key", () => ({ status: 400, body: { error: { code: "bad_request", key_state: "unused" } } }), "does not show whether"],
   ["Celestia answers nothing again", () => ({ drop: true }), "same clientRequestId"],
 ] as const)("a resumed document stays pending with its reason when %s", async (_label, relayAnswer, reason) => {
@@ -1114,6 +1115,16 @@ test.each([
   // A later receipt under the same key still settles it.
   answer = receiptAnswer(170, true);
   expect(await document("resume-uncertain")).toMatchObject({ messageIds: [170] });
+});
+
+test("a resumed group document refused by a front end's 413 settles through the direct bot under no new key", async () => {
+  const { recorded, before } = await pendingAfterLostAnswer("document", "resume-413");
+  answer = () => ({ status: 413, raw: Buffer.from("<html>413 Request Entity Too Large</html>") });
+  expect(await document("resume-413")).toMatchObject({ messageIds: [201], alreadySent: false });
+  expect(sends).toHaveLength(before + 1);
+  expect(sends.every(send => send.input.client_key === recorded)).toBe(true);
+  expect(bot.callsOf("sendDocument")).toHaveLength(1);
+  expect(store.sendRow("document:fixture-writer", "resume-413")).toMatchObject({ state: "sent", messageIds: [201] });
 });
 
 test("a rate-limited resume keeps the claim and names the wait for the same key", async () => {
@@ -1170,7 +1181,7 @@ function largeVideoFile(bytes = 7_690_000) {
   fs.writeFileSync(file, Buffer.concat([mp4, Buffer.alloc(bytes - mp4.length, 7)]));
   return { path: file };
 }
-test("a front end's 413 on the first upload refuses the MP4 with nothing posted, and the same key may send again", async () => {
+test("a front end's 413 on a large private MP4 proves the clone key unused and the direct bot sends it once", async () => {
   advertiseVideo();
   store.recordLookedUpChat({ id: 700000115, type: "private" }, "member", new Date(now));
   service.setChat("700000115", "large-video", true);
@@ -1178,22 +1189,150 @@ test("a front end's 413 on the first upload refuses the MP4 with nothing posted,
   const video = largeVideoFile();
   const send = () => service.sendDocument({ ...common("large-video"), chat: "large-video", topicId: undefined, replyToMessageId: undefined, document: video });
   answer = () => ({ status: 413, raw: Buffer.from("<html><center><h1>413 Request Entity Too Large</h1></center></html>") });
-  const refused = await send().then(() => null, (error: TelegramBotError) => error);
-  expect(refused).toMatchObject({ code: "document_too_large" });
-  expect(refused!.message).toContain("HTTP 413");
+  expect(await send()).toMatchObject({ messageIds: [301], alreadySent: false });
   expect(sends).toHaveLength(1);
   expect(sends[0]!.files.get("video")!.size).toBe(7_690_000);
   expect(sends[0]!.input).toMatchObject({ method: "sendVideo", video: "attach://video" });
   expect(sends[0]!.input).not.toHaveProperty("supports_streaming");
-  expect(store.sendRow("document:fixture-writer", "large-video")).toMatchObject({ state: "failed", errorCode: "document_too_large", messageIds: [] });
-  // No second transport on a refusal that is not Celestia's own.
+  expect(bot.callsOf("sendVideo")).toHaveLength(1);
+  expect(bot.callsOf("sendVideo")[0]!.params).toMatchObject({ supports_streaming: true });
+  expect(store.sendRow("document:fixture-writer", "large-video")).toMatchObject({ state: "sent", messageIds: [301] });
+  // The same key replays the settled send without a second post on either route.
+  expect(await send()).toMatchObject({ messageIds: [301], alreadySent: true });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendVideo")).toHaveLength(1);
+});
+test("a front end's 413 on a private PDF goes once to the direct bot's sendDocument", async () => {
+  store.recordLookedUpChat({ id: 700000117, type: "private" }, "member", new Date(now));
+  service.setChat("700000117", "large-pdf", true);
+  answer = () => ({ status: 413, raw: Buffer.from("<html>413 Request Entity Too Large</html>") });
+  const send = () => service.sendDocument({ ...common("large-pdf"), chat: "large-pdf", topicId: undefined, replyToMessageId: undefined, document: { path: pdf } });
+  expect(await send()).toMatchObject({ messageIds: [201], alreadySent: false });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendDocument")).toHaveLength(1);
+  expect(store.sendRow("document:fixture-writer", "large-pdf")).toMatchObject({ state: "sent", messageIds: [201] });
+  expect(await send()).toMatchObject({ messageIds: [201], alreadySent: true });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendDocument")).toHaveLength(1);
+});
+
+/* A port-0 front end in place of the proxy before Celestia: it reads the
+   request head and part of the body, answers 413 and closes the connection
+   while the client is still uploading. */
+async function midBodyFront() {
+  const seen: Array<{ head: string; bodyBytes: number; body: string }> = [], sockets = new Set<net.Socket>();
+  const front = net.createServer(socket => {
+    sockets.add(socket);
+    let buffered = Buffer.alloc(0), done = false;
+    socket.on("error", () => {});
+    socket.on("data", chunk => {
+      if (done) return;
+      buffered = Buffer.concat([buffered, chunk]);
+      const head = buffered.indexOf("\r\n\r\n");
+      if (head < 0 || buffered.length - head - 4 < 65536) return;
+      done = true;
+      seen.push({ head: buffered.subarray(0, head).toString("latin1"), bodyBytes: buffered.length - head - 4, body: buffered.subarray(head + 4).toString("latin1") });
+      const html = "<html><center><h1>413 Request Entity Too Large</h1></center></html>";
+      socket.end(`HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: ${html.length}\r\nConnection: close\r\n\r\n${html}`,
+        () => socket.destroy());
+    });
+  });
+  await new Promise<void>(resolve => front.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(front.address() as net.AddressInfo).port}`;
+  port.send = (r, input, options) => sendAsClone({ ...r.relay, api_base: `${origin}/api/relay/v1` }, r.targetId, input,
+    { ...options, now: () => now, deadline: now + 500, sleep: async ms => { now += ms; } });
+  return { seen, close: async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => front.close(() => resolve()));
+  } };
+}
+test.each(["private", "group"] as const)("a %s MP4 refused with 413 mid-body by a closing front end goes once to the direct bot", async kind => {
+  advertiseVideo();
+  const front = await midBodyFront();
+  try {
+    bot.handlers.sendVideo = () => ok({ message_id: 302, date: Math.floor(now / 1000) });
+    let chat = "reports";
+    if (kind === "private") {
+      store.recordLookedUpChat({ id: 700000118, type: "private" }, "member", new Date(now));
+      service.setChat("700000118", "mid-body", true);
+      chat = "mid-body";
+    }
+    const send = () => service.sendDocument({ ...common(`mid-body-${kind}`), chat, ...(kind === "private" ? { topicId: undefined, replyToMessageId: undefined } : {}),
+      document: largeVideoFile() });
+    expect(await send()).toMatchObject({ messageIds: [302], alreadySent: false });
+    // One upload reached the front end and was cut short; Celestia saw none.
+    expect(front.seen).toHaveLength(1);
+    expect(front.seen[0]!.head).toMatch(/^POST \/api\/relay\/v1\/targets\/fixture-clone\/send HTTP\/1\.1/);
+    expect(front.seen[0]!.bodyBytes).toBeLessThan(7_690_000);
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendVideo")).toHaveLength(1);
+    expect(bot.callsOf("sendVideo")[0]!.params).toMatchObject({ supports_streaming: true });
+    expect(store.sendRow("document:fixture-writer", `mid-body-${kind}`)).toMatchObject({ state: "sent", messageIds: [302] });
+    expect(await send()).toMatchObject({ messageIds: [302], alreadySent: true });
+    expect(front.seen).toHaveLength(1);
+    expect(bot.callsOf("sendVideo")).toHaveLength(1);
+  } finally { await front.close(); }
+});
+
+/* The rows left by the reported sends: pending, sender a clone, no plan, no
+   attempts, clone_dispatch_started 0 and one recorded key. A same-key retry
+   asks again under that key; the front end's 413 proves it unsent, and the
+   direct bot posts the MP4 once. */
+test.each(["after the whole body", "mid-body and closes"] as const)("a pending MP4 row shaped like the reported ones resumes under its recorded key, meets a 413 %s and goes to the direct bot", async shape => {
+  advertiseVideo();
+  store.recordLookedUpChat({ id: 700000119, type: "private" }, "member", new Date(now));
+  service.setChat("700000119", "reported-video", true);
+  bot.handlers.sendVideo = () => ok({ message_id: 303, date: Math.floor(now / 1000) });
+  const video = largeVideoFile();
+  const send = () => service.sendDocument({ ...common("reported-video-1"), chat: "reported-video", topicId: undefined, replyToMessageId: undefined, document: video });
+  answer = () => ({ drop: true });
+  await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
+  const row = await outboundState(store.filename, false, db => db.query<{ state: string; chat_id: string; message_ids: string; parts: number; error_code: string | null;
+    bot_id: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number; clone_keys: string }, [string, string]>(
+    "SELECT state, chat_id, message_ids, parts, error_code, bot_id, clone_sender_id, resume_plan, attempts, clone_dispatch_started, clone_keys FROM sends WHERE caller_key=? AND client_request_id=?")
+    .get("document:fixture-writer", "reported-video-1"));
+  expect(row).toMatchObject({ state: "pending", chat_id: "700000119", message_ids: "[]", parts: 0, error_code: null, resume_plan: null, attempts: "[]", clone_dispatch_started: 0 });
+  expect(row!.bot_id).toStartWith("clone:");
+  expect(row!.clone_sender_id).toStartWith("clone:");
+  const keys = JSON.parse(row!.clone_keys) as Record<string, string>;
+  expect(Object.keys(keys)).toEqual(["0"]);
+  const before = sends.length;
+  expect(before).toBeGreaterThanOrEqual(1);
+  const front = shape === "mid-body and closes" ? await midBodyFront() : null;
+  try {
+    if (!front) answer = () => ({ status: 413, raw: Buffer.from("<html><center><h1>413 Request Entity Too Large</h1></center></html>") });
+    expect(await send()).toMatchObject({ messageIds: [303], alreadySent: false });
+    if (front) {
+      expect(sends).toHaveLength(before);
+      expect(front.seen).toHaveLength(1);
+      expect(front.seen[0]!.body).toContain(keys["0"]!);
+    } else {
+      expect(sends).toHaveLength(before + 1);
+      expect(sends.at(-1)!.input.client_key).toBe(keys["0"]);
+    }
+    expect(bot.callsOf("sendVideo")).toHaveLength(1);
+    expect(bot.callsOf("sendVideo")[0]!.params).toMatchObject({ supports_streaming: true });
+    expect(store.sendRow("document:fixture-writer", "reported-video-1")).toMatchObject({ state: "sent", messageIds: [303] });
+    expect(await send()).toMatchObject({ messageIds: [303], alreadySent: true });
+    expect(bot.callsOf("sendVideo")).toHaveLength(1);
+  } finally { await front?.close(); }
+});
+
+test("a file over the direct bot's 50 MB upload limit is refused before any send", async () => {
+  const oversized = new File([new Uint8Array(BOT_API_UPLOAD_MAX_BYTES + 1)], "large.mp4", { type: "video/mp4" });
+  expect(directUploadRefusal({ chat_id: 1, video: oversized })).toMatchObject({ code: "document_too_large" });
+  expect(directUploadRefusal({ chat_id: 1, document: oversized })!.message).toContain("at most 50 MB");
+  expect(directUploadRefusal({ chat_id: 1, video: new File([new Uint8Array(1024)], "small.mp4", { type: "video/mp4" }) })).toBeNull();
+  // Through the tool, a 51 MB MP4 stops at the file check: no Relay upload and no Bot API call.
+  advertiseVideo();
+  store.recordLookedUpChat({ id: 700000120, type: "private" }, "member", new Date(now));
+  service.setChat("700000120", "oversized-video", true);
+  bot.handlers.sendVideo = () => ok({ message_id: 304, date: Math.floor(now / 1000) });
+  await expect(service.sendDocument({ ...common("oversized-video"), chat: "oversized-video", topicId: undefined, replyToMessageId: undefined,
+    document: largeVideoFile(51 * 1024 * 1024) })).rejects.toMatchObject({ code: "document_too_large" });
+  expect(sends).toHaveLength(0);
   expect(bot.callsOf("sendVideo")).toHaveLength(0);
-  // Once the front end admits the body, the same key reaches Celestia under the same Relay key.
-  answer = receiptAnswer(190, false);
-  expect(await send()).toMatchObject({ messageIds: [190], alreadySent: false, sentBy: { name: "Report clone" } });
-  expect(sends).toHaveLength(2);
-  expect(sends[1]!.input.client_key).toBe(sends[0]!.input.client_key);
-  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 test("a 413 after a lost answer in the same call stays uncertain and resumes under the same key", async () => {
   answer = () => sends.length === 1 ? { drop: true } : { status: 413, raw: Buffer.from("<html>413</html>") };
