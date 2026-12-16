@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { AgentRegistry, type ViewerConversationId } from "@/lib/agent/registry";
+import { AgentRegistry } from "@/lib/agent/registry";
 import { setBoardFileForTests } from "@/lib/board/store";
 import { conversationDeliveryQueue } from "@/lib/conversation/deliverability";
 
-import type { SuccessorProviderPort } from "./contracts";
+import type { SuccessorProviderPort, ViewerConversationId } from "./contracts";
 import { reconcileMigrations, type HeldDeliveryPort } from "./coordinator";
 import { registerAccountMigrationTick, requestAccountMigrationTick } from "./controllerSignal";
 import { HeldDeliveryDrain, startHeldDeliveryDrain } from "./heldDeliveryDrain";
