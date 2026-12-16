@@ -17074,17 +17074,24 @@ describe("cold summary", () => {
     fs.mkdirSync(root, { recursive: true });
     let served = 0;
     let reused = 0;
-    const { FILES_SNAPSHOT_MAX_BYTES } = await import("@/lib/client/filesSnapshotStore");
+    const { FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, usableSnapshot } = await import("@/lib/client/filesSnapshotStore");
+    const { FILES_AUTHORITY_HEADER, SOLO_AUTHORITY, filesAuthorityStamp } = await import("@/lib/filesAuthority");
     const cacheable = text.length <= FILES_SNAPSHOT_MAX_BYTES;
+    /* Every catalog answer names the scope it was served under, as the real
+       route does for an installation without a team; the browser saves the
+       catalog only for that scope. `no-store` keeps the browser's own HTTP
+       cache out of the reload: a conditional request then comes only from the
+       page's saved catalog. */
+    const answer = { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY), "cache-control": "no-store", ETag: etag };
     const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
       "/api/files": (request: Request) => {
         if (request.method === "HEAD") return new Response(null, { status: 204 });
         if (request.headers.get("if-none-match") === etag) {
           reused++;
-          return new Response(null, { status: 304, headers: { ETag: etag } });
+          return new Response(null, { status: 304, headers: answer });
         }
         served += 1;
-        return new Response(gzip, { headers: { "content-type": "application/json", "content-encoding": "gzip", ETag: etag } });
+        return new Response(gzip, { headers: { ...answer, "content-type": "application/json", "content-encoding": "gzip" } });
       },
       "/api/tasks": () => Response.json({ tasks: [], nextCursor: null }),
     });
@@ -17112,6 +17119,7 @@ describe("cold summary", () => {
           transferEndMs: from(first?.responseEnd),
           transferBytes: first?.transferSize ?? null,
           decodedBytes: first?.decodedBodySize ?? null,
+          filesDecodedBytes: files.reduce((sum, entry) => sum + entry.decodedBodySize, 0),
           parseMs: state.coldParses.length ? Math.round(Math.max(...state.coldParses)) : null,
           firstCardMs: from(state.coldFirstCardMs),
           shellMs: Math.round(state.coldReleasedAt),
@@ -17119,7 +17127,26 @@ describe("cold summary", () => {
       });
       readings.push({ kind, run, ...reading });
       await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      return reading;
     };
+    /* The page's saved catalog, read straight from IndexedDB: with an ETag,
+       whether the record carries it (a plain boolean, cheap to poll); without
+       one, the record itself. */
+    const savedCatalog = (page: Page, expected: string | null) => page.evaluate(async (wanted): Promise<unknown> => {
+      const record = (await indexedDB.databases()).some((db) => db.name === "delegatus-boot") ? await new Promise<{ etag?: unknown } | null>((resolve) => {
+        const open = indexedDB.open("delegatus-boot");
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const db = open.result;
+          if (!db.objectStoreNames.contains("snapshot")) { db.close(); resolve(null); return; }
+          const read = db.transaction("snapshot").objectStore("snapshot").get("files");
+          read.onsuccess = () => resolve(read.result ?? null);
+          read.onerror = () => resolve(null);
+          db.close();
+        };
+      }) : null;
+      return wanted === null ? record : record?.etag === wanted;
+    }, expected);
     try {
       for (let run = 1; run <= runs; run += 1) {
         const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "uk-UA" });
@@ -17149,28 +17176,36 @@ describe("cold summary", () => {
           await cdp.send("Network.enable");
           await page.goto(`${server.base}?scenario=cold-summary#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
           await measure(page, cdp, "cold", run);
-          /* The saved catalog is written on idle or when the page hides. */
-          if (cacheable) await page.waitForFunction(async expected => {
-            const databases = await indexedDB.databases();
-            if (!databases.some(db => db.name === "delegatus-boot")) return false;
-            return await new Promise<boolean>(resolve => {
-              const open = indexedDB.open("delegatus-boot");
-              open.onerror = () => resolve(false);
-              open.onsuccess = () => {
-                const db = open.result;
-                const read = db.transaction("snapshot").objectStore("snapshot").get("files");
-                read.onsuccess = () => resolve(read.result?.etag === expected && read.result?.authority?.owner === "solo");
-                read.onerror = () => resolve(false);
-                db.close();
-              };
-            });
-          }, etag, { timeout: 30000 });
+          /* The saved catalog is written on idle or when the page hides. Each
+             poll is one awaited read that answers a plain boolean, under one
+             deadline. */
+          if (cacheable) {
+            const deadline = Date.now() + 30_000;
+            let saved = false;
+            while (!saved && Date.now() < deadline) {
+              saved = (await savedCatalog(page, etag)) === true;
+              if (!saved) await Bun.sleep(250);
+            }
+            const record = await savedCatalog(page, null);
+            expect(record).not.toBeNull();
+            const stored = record as { etag: string; version: number; text: string; authority?: { owner: string; signature: string } };
+            expect(stored.etag).toBe(etag);
+            expect(stored.version).toBe(FILES_SNAPSHOT_VERSION);
+            expect(stored.authority).toEqual({ owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY });
+            expect(usableSnapshot(record, Date.now())).toBe(true);
+            const catalog = JSON.parse(stored.text) as { tasks?: unknown[] };
+            expect(catalog.tasks?.length ?? 0).toBeGreaterThan(0);
+            expect(catalog.tasks?.length).toBe(parsed.tasks?.length);
+          }
           const before = { reused, served };
           await page.reload({ timeout: 300_000 });
-          await measure(page, cdp, "reload", run);
+          const reload = await measure(page, cdp, "reload", run);
           if (cacheable) {
             expect(reused).toBeGreaterThan(before.reused);
             expect(served).toBe(before.served);
+            /* Revalidated from the saved catalog: no catalog bytes came back. */
+            expect(reload.filesDecodedBytes).toBe(0);
+            expect(reload.decodedBytes).toBe(0);
           } else expect(served).toBeGreaterThan(before.served);
         } finally { await context.close(); }
       }
