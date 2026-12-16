@@ -7148,6 +7148,17 @@ describe("self-update reload notice", () => {
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
   }, 30_000);
+
+  browserTest("a task link the board cannot place keeps its notice clear of the release notice, in one type and border, at desktop widths", async () => {
+    const { captureShellNoticeFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureShellNoticeFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/desktop"), false);
+      expect(result.failures).toEqual([]);
+      /* 1440, 1000 and 700 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(36);
+    } finally { await browser.close(); }
+  }, 300_000);
 });
 
 /* #2594: the Updates dialog answers with the installation first. The dialog's

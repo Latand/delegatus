@@ -469,6 +469,25 @@ test("an older Overview task waits for its record and opens after retry", async 
   expect(host.querySelector("[data-task-read]")).toBeNull();
 });
 
+test("Close on an older task's failed link notice returns to the Overview and reads nothing more", async () => {
+  const requests: string[] = [];
+  stubFetch(async id => {
+    requests.push(id);
+    return new Response(null, { status: 503 });
+  });
+  const host = await mountOverview();
+  await act(async () => { getMobileNav().push({ kind: "task", id: "older" }); });
+  await until(() => !!host.querySelector('[data-task-link-notice] [data-task-read="failed"] button'));
+  /* The failure, its Retry and the way out are one notice. */
+  const notice = host.querySelector("[data-task-link-notice]")!;
+  expect(notice.querySelectorAll("button")).toHaveLength(2);
+  await tap(notice.querySelector("[data-task-link-close]"));
+  await until(() => !host.querySelector("[data-task-link-notice]"));
+  expect(getMobileNav().getState().stack.some(screen => screen.kind === "task")).toBe(false);
+  expect(host.querySelector('[data-mobile2-screen="task"]')).toBeNull();
+  expect(requests).toEqual(["older"]);
+});
+
 test("a screen the Overview cannot place sends the stack home, and the next card still opens its task", async () => {
   const host = await mountOverview();
   /* A task that is gone, reached again through the history. */

@@ -570,10 +570,11 @@ export function MobilePipelineScreen({
   const boardLinked = pipelineLinkedTasks(pipeline, tasks, [...flows], files);
   const presentTaskIds = new Set(tasks.map((task) => task.id));
   const missingTaskIds = (pipeline.taskIds ?? []).filter((id) => id !== cameFromTask && !presentTaskIds.has(id));
-  const olderLinked = useTasksByIds(missingTaskIds, navState.sheet === "menu");
+  const olderLinked = useTasksByIds(`${pipeline.project}\n${pipeline.id}`, missingTaskIds, navState.sheet === "menu");
   const linked = [...boardLinked, ...olderLinked.rows].filter((task) => task.id !== cameFromTask);
-  /* Until the read answers, a lane naming tasks the board lacks shows its row. */
-  const linkedCount = linked.length + (olderLinked.state === "done" ? 0 : olderLinked.state === "failed" ? 0 : missingTaskIds.length);
+  /* Until the read answers, and after it failed, the row counts the tasks the
+     lane names: only an answer can say that fewer of them are left. */
+  const linkedCount = linked.length + (olderLinked.state === "done" ? 0 : missingTaskIds.length);
   const past = usePastRows(pipeline, flows, flowsById, files, names, t);
 
   const sheets: SheetRenderer = (name, close) => {
@@ -660,7 +661,7 @@ export function MobilePipelineScreen({
               onSelect={() => nav.openSheet("links")}
               attrs={{ "data-mobile2-menu-row": "links" }}
             />
-            {linkedCount || olderLinked.state === "failed" ? (
+            {linkedCount ? (
               <MobileSheetRow
                 icon={<ClipboardList className="h-[18px] w-[18px]" aria-hidden />}
                 label={t("mobile2.pipeline.linkedTasks")}

@@ -342,13 +342,28 @@ test.each(["", "Local draft"])("a partial poll during a details edit preserves %
 test("current and retired seats can open notes omitted from their task rows", async () => {
   const { PreviousSeatsControl } = await import("@/components/orchestrator/PreviousSeats");
   const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const { setRuntimeBusForTests } = await import("@/hooks/runtimeBus");
+  const { emptyStore } = await import("@/components/runtime/runtimeModel");
   const fetcher = globalThis.fetch;
   const rows = ["current", "retired"].map(id => task(id, "done", id, { omitted: { details: true } }));
+  /* Every task read this test makes, whole and in order: an unexpected one
+     (a second read, another id, another filter) fails the exact list below.
+     The boards mounted earlier in this file left loaders running on their own
+     clocks. The tab's runtime bus, which keeps asking for its snapshot, is
+     replaced by an idle one for this test; any other path (a task icon
+     retry) is refused without being counted as a task read. */
   const requests: string[] = [];
-  globalThis.fetch = (async (url: string) => {
-    const id = new URL(url, "http://localhost").searchParams.get("id")!;
-    requests.push(id);
-    return Response.json({ tasks: [task(id, "done", id, { details: "Notes for " + id })] });
+  setRuntimeBusForTests({
+    getState: () => ({ store: emptyStore(), connection: "offline", resyncedAt: null, lastEventAt: null, enabled: false, structuredHostsEnabled: false }),
+    start() {}, stop() {}, refresh: async () => true, subscribe: () => () => {}, subscribeFilesRevision: () => () => {},
+  });
+  globalThis.fetch = (async (input: string) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname !== "/api/tasks") return new Response(null, { status: 404 });
+    requests.push(String(input));
+    const id = url.searchParams.get("id");
+    if (!rows.some(row => row.id === id)) return new Response(null, { status: 404 });
+    return Response.json({ tasks: [task(id!, "done", id!, { details: "Notes for " + id })] });
   }) as typeof fetch;
   resetFilesClientCacheForTests();
   const host = document.createElement("div");
@@ -373,10 +388,11 @@ test("current and retired seats can open notes omitted from their task rows", as
       while (notes() !== "Notes for " + row.id && performance.now() < deadline) await tick(0);
       expect(notes()).toBe("Notes for " + row.id);
     }
-    expect(requests).toEqual(["current", "retired"]);
+    expect(requests).toEqual(["/api/tasks?id=current", "/api/tasks?id=retired"]);
   } finally {
     flushSync(() => root.unmount());
     resetFilesClientCacheForTests();
+    setRuntimeBusForTests(null);
     globalThis.fetch = fetcher;
   }
 });

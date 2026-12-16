@@ -245,3 +245,87 @@ test("loaded older rows are confirmed again when the catalog moves what is omitt
     expect(shown.map(task => task.id)).toEqual(["kept"]);
   } finally { globalThis.fetch = realFetch; }
 });
+
+test("a failed recheck leaves no loaded row offering its action, a catalog back at its earlier value confirms nothing, and Retry asks only for the check", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  let signature = "two omitted";
+  globalThis.fetch = ((input: string) => {
+    asked.push(String(input));
+    if (asked.length === 1) return Promise.resolve(Response.json({ tasks: [finished("kept"), finished("moved")], nextCursor: null }));
+    return new Promise<Response>(resolve => answers.push(resolve));
+  }) as typeof fetch;
+  const shown: BoardTask[] = [];
+  try {
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    const older = { count: 2, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature };
+    const render = () => flushSync(() => root.render(
+      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older}
+        nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
+        onShowTask={(task) => shown.push(task)} onRestore={() => {}} />,
+    ));
+    const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+    const answer = async (response: Response) => {
+      expect(answers).toHaveLength(1);
+      answers.shift()!(response);
+      await turn();
+      await turn();
+      render();
+    };
+    const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
+    const show = (id: string) => flushSync(() => document.querySelector<HTMLElement>(`[data-older-task='${id}'] .show`)!.click());
+    const checkOf = (url: string) => new URL(url, "http://localhost").searchParams.getAll("id");
+    render();
+    scrollIntoView();
+    await committed("[data-older-task=moved]");
+    render();
+    expect(rows()).toEqual(["kept", "moved"]);
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+
+    /* The catalog moved what is omitted, and the check of the loaded rows is refused. */
+    signature = "one omitted";
+    render();
+    await turn();
+    expect(asked).toHaveLength(2);
+    expect(checkOf(asked[1]!)).toEqual(["kept", "moved"]);
+    await answer(new Response("unavailable", { status: 503 }));
+    expect(document.querySelector("[data-older-failed]")?.getAttribute("role")).toBe("alert");
+    show("kept");
+    show("moved");
+    expect(shown).toEqual([]);
+
+    /* Back at the value the rows were read under: they are still unconfirmed, and are asked about again. */
+    signature = "two omitted";
+    render();
+    show("kept");
+    show("moved");
+    expect(shown).toEqual([]);
+    await turn();
+    expect(asked).toHaveLength(3);
+    expect(checkOf(asked[2]!)).toEqual(["kept", "moved"]);
+    await answer(new Response("unavailable", { status: 503 }));
+    show("kept");
+    expect(shown).toEqual([]);
+
+    /* Retry confirms the rows; the list had ended, so no page is asked for. */
+    flushSync(() => document.querySelector<HTMLElement>("[data-older-failed] .show")!.click());
+    await turn();
+    expect(asked).toHaveLength(4);
+    expect(checkOf(asked[3]!)).toEqual(["kept", "moved"]);
+    show("kept");
+    expect(shown).toEqual([]);
+    await answer(Response.json({ tasks: [finished("kept")] }));
+    expect(rows()).toEqual(["kept"]);
+    expect(document.querySelector("[data-older-failed]")).toBeNull();
+    expect(document.querySelector("[data-older-more]")).toBeNull();
+    expect(asked).toHaveLength(4);
+    show("kept");
+    expect(shown.map(task => task.id)).toEqual(["kept"]);
+  } finally { globalThis.fetch = realFetch; }
+});

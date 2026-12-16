@@ -369,6 +369,159 @@ test("a lane's linked task the board summary left out is read by id, listed, and
   } finally { globalThis.fetch = realFetch; }
 });
 
+/* The older linked tasks of one lane, scripted: every task read is recorded
+   and held until the test answers it, so a read nobody expected shows up in
+   `asked` and in `waiting()`. The screen's other reads (its checks, the voice
+   backend) keep the file's own answer. */
+function scriptedTaskReads() {
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.startsWith("/api/tasks")) return realFetch(input, init);
+    asked.push(url);
+    return new Promise<Response>((resolve) => answers.push(resolve));
+  }) as typeof fetch;
+  const answer = async (response: Response) => {
+    const next = answers.shift();
+    if (!next) throw new Error("no task read is waiting");
+    next(response);
+    await settle();
+    await settle();
+  };
+  return { asked, answer, waiting: () => answers.length, restore: () => { globalThis.fetch = realFetch; } };
+}
+const olderTask = (id: string, project = "atlas") => ({ id, project, text: `Finished ${id}\nmore`, status: "done", assignments: [],
+  updatedAt: new Date((NOW - 7 * 86_400) * 1_000).toISOString() }) as unknown as BoardTask;
+const tasksRow = () => dom.document.querySelector('[data-mobile2-pipeline-menu] [data-mobile2-menu-row="tasks"]') as unknown as HTMLElement | null;
+const tasksCount = () => tasksRow()?.querySelector(".tabular-nums")?.textContent ?? null;
+const linkedIds = () => Array.from(dom.document.querySelectorAll("[data-mobile2-linked-task]")).map((row) => row.getAttribute("data-mobile2-linked-task"));
+const tasksFace = (name: "tasks" | "back") => {
+  click(dom.document.querySelector(name === "tasks" ? '[data-mobile2-pipeline-menu] [data-mobile2-menu-row="tasks"]' : '[data-mobile2-pipeline-tasks] [data-mobile2-menu-row="back"]'));
+  return settle();
+};
+
+test("the Linked tasks row counts the tasks the lane names while their read waits and after it fails, and the answer's own count after it lands", async () => {
+  const reads = scriptedTaskReads();
+  try {
+    const pipeline = parkedPipeline({ taskIds: ["week-old", "month-old"] } as unknown as Partial<Pipeline>);
+    const host = mount(<MobilePipelineScreen pipeline={pipeline} files={[IMPLEMENT]} tasks={[]} now={NOW} onOpenConversation={() => {}} onOpenTask={() => {}} />);
+    await opened(host);
+    expect(reads.asked).toEqual(["/api/tasks?id=week-old&id=month-old"]);
+    expect(tasksCount()).toBe("2");
+    await reads.answer(new Response("busy", { status: 503 }));
+    /* The lane did not change: a failed read never turns two named tasks into a labelled 0. */
+    expect(tasksCount()).toBe("2");
+    await tasksFace("tasks");
+    expect(dom.document.querySelector("[data-mobile2-linked-failed]")).not.toBeNull();
+    expect(linkedIds()).toEqual([]);
+    await tasksFace("back");
+    expect(tasksCount()).toBe("2");
+    await tasksFace("tasks");
+    click(dom.document.querySelector("[data-mobile2-linked-failed] button"));
+    await settle();
+    expect(dom.document.querySelector("[data-mobile2-linked-loading]")).not.toBeNull();
+    await tasksFace("back");
+    expect(tasksCount()).toBe("2");
+    /* One of the two is gone from the route: the answer, and only the answer, lowers the count. */
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    expect(tasksCount()).toBe("1");
+    expect(reads.asked).toHaveLength(2);
+    expect(reads.waiting()).toBe(0);
+  } finally { reads.restore(); }
+});
+
+test("re-opening the menu confirms the older linked tasks again: an earlier answer offers no row while the new read waits, fails or arrives late", async () => {
+  const reads = scriptedTaskReads();
+  try {
+    const store = nav();
+    const openedTasks: string[] = [];
+    const pipeline = parkedPipeline({ taskIds: ["week-old"] } as unknown as Partial<Pipeline>);
+    const host = mount(<MobilePipelineScreen pipeline={pipeline} files={[IMPLEMENT]} tasks={[]} now={NOW} onOpenConversation={() => {}} onOpenTask={(picked) => openedTasks.push(picked.id)} />, store);
+    const reopen = async () => { flushSync(() => store.closeSheet()); await settle(); await opened(host); await tasksFace("tasks"); };
+    await opened(host);
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    await tasksFace("tasks");
+    expect(linkedIds()).toEqual(["week-old"]);
+
+    /* The same ids, opened again: read again, and nothing of the first answer is offered meanwhile. */
+    await reopen();
+    expect(reads.asked).toHaveLength(2);
+    expect(linkedIds()).toEqual([]);
+    expect(dom.document.querySelector("[data-mobile2-linked-loading]")).not.toBeNull();
+    /* The task left the route since the first answer. */
+    await reads.answer(Response.json({ tasks: [] }));
+    expect(linkedIds()).toEqual([]);
+    expect(dom.document.querySelector("[data-mobile2-linked-loading]")).toBeNull();
+
+    /* A recheck that fails says so and still offers no earlier row. */
+    await reopen();
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    expect(linkedIds()).toEqual(["week-old"]);
+    await reopen();
+    await reads.answer(new Response("busy", { status: 503 }));
+    expect(dom.document.querySelector("[data-mobile2-linked-failed]")).not.toBeNull();
+    expect(linkedIds()).toEqual([]);
+
+    /* An answer that lands after its menu closed belongs to no later opening. */
+    await reopen();
+    expect(reads.waiting()).toBe(1);
+    flushSync(() => store.closeSheet());
+    await settle();
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    await opened(host);
+    await tasksFace("tasks");
+    expect(linkedIds()).toEqual([]);
+    expect(reads.waiting()).toBe(1);
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    click(dom.document.querySelector('[data-mobile2-linked-task="week-old"]'));
+    await settle();
+    expect(openedTasks).toEqual(["week-old"]);
+    expect(reads.asked).toEqual(Array.from({ length: 6 }, () => "/api/tasks?id=week-old"));
+  } finally { reads.restore(); }
+});
+
+test("the same task ids under another lane or project are read again, and the earlier lane's rows are not offered", async () => {
+  const reads = scriptedTaskReads();
+  try {
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host as unknown as Element);
+    roots.push(root);
+    const store = nav();
+    const render = (pipeline: Pipeline) => flushSync(() => root.render(
+      <MobileNavContext.Provider value={store}>
+        <MobilePipelineScreen pipeline={pipeline} files={[IMPLEMENT]} tasks={[]} now={NOW} onOpenConversation={() => {}} onOpenTask={() => {}} />
+      </MobileNavContext.Provider>,
+    ));
+    const lane = parkedPipeline({ taskIds: ["week-old"] } as unknown as Partial<Pipeline>);
+    render(lane);
+    await opened(host as unknown as HTMLElement);
+    await reads.answer(Response.json({ tasks: [olderTask("week-old")] }));
+    await tasksFace("tasks");
+    expect(linkedIds()).toEqual(["week-old"]);
+
+    /* The lane moved to another project while its menu stayed open. */
+    render({ ...lane, project: "borealis" });
+    await settle();
+    expect(reads.asked).toHaveLength(2);
+    expect(linkedIds()).toEqual([]);
+    expect(dom.document.querySelector("[data-mobile2-linked-loading]")).not.toBeNull();
+    await reads.answer(Response.json({ tasks: [olderTask("week-old", "borealis")] }));
+    expect(linkedIds()).toEqual(["week-old"]);
+
+    /* Another lane naming the same task. */
+    render({ ...lane, id: "p3", project: "borealis" });
+    await settle();
+    expect(reads.asked).toHaveLength(3);
+    expect(linkedIds()).toEqual([]);
+    await reads.answer(Response.json({ tasks: [] }));
+    expect(linkedIds()).toEqual([]);
+    expect(reads.waiting()).toBe(0);
+  } finally { reads.restore(); }
+});
+
 test("a lane with no linked task and no past attempt offers neither row", async () => {
   const host = mount(<MobilePipelineScreen pipeline={runningPipeline()} files={[BUILDING]} now={NOW} onOpenConversation={() => {}} />);
   await opened(host);

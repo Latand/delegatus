@@ -17049,6 +17049,16 @@ describe("cold summary", () => {
       await page.locator("[data-phone-task-gone]").waitFor({ timeout: 10000 });
     } finally { await browser.close(); server.stop(); }
   }, 90000);
+  browserTest("an older task's link notice stays clear of the release notice on a phone, in one type and border, with 44 px targets", async () => {
+    const { captureShellNoticeFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const browser = await launchChromium();
+    try {
+      const result = await captureShellNoticeFrames(browser, path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/phone"), true);
+      expect(result.failures).toEqual([]);
+      /* 390 and 320 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(24);
+    } finally { await browser.close(); }
+  }, 300_000);
   const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;
   const coldTest = bodyFile ? browserTest : test.skip;
   coldTest("cold summary: the first phone card over a throttled network", async () => {

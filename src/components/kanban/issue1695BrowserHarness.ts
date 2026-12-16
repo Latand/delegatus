@@ -6257,3 +6257,132 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
 }
+
+/**
+ * The shell's two notices drawn together: a `#task=` link to a task the board
+ * summary left out, while a release switch offers its reload. The task read is
+ * the driver's own: refused, then held, then answered with no task, so the
+ * link notice is read failed, loading and gone, each time beside the release
+ * notice. Neither may sit under the other or leave the screen, their text is
+ * one size, they share one border, and a finger gets 44 px targets. The phone
+ * runs the phone fixture over its Overview; the desktop runs the board's.
+ */
+export async function captureShellNoticeFrames(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  let mode: "refuse" | "hold" | "gone" = "refuse";
+  let release = () => {};
+  const server = await serveEvidenceFixture(out, phone ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, {
+    "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [],
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 1 } } } }),
+    "/api/tasks": async (request: Request) => {
+      if (!new URL(request.url).searchParams.has("id")) return Response.json({ tasks: [], nextCursor: null });
+      if (mode === "refuse") return new Response(null, { status: 503 });
+      if (mode === "hold") await new Promise<void>((resolve) => { release = resolve; });
+      return Response.json({ tasks: [] });
+    },
+  });
+  const url = `${server.base}?scenario=${phone ? "cold-summary&overview=1" : "board-timeline"}&self-update-reload=1#task=older`;
+  type Box = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+    };
+    const size = (element: Element | null) => (element ? getComputedStyle(element).fontSize : null);
+    const border = (element: Element | null) => {
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return `${style.borderTopWidth} ${style.borderTopStyle} ${style.borderTopColor}`;
+    };
+    const link = document.querySelector("[data-task-link-notice]");
+    const reload = document.querySelector("[data-release-reload]");
+    const message = link?.querySelector("[data-task-read] .msg, p[data-task-read], [data-phone-task-gone]") ?? null;
+    const retry = link?.querySelector("[data-task-read] button") ?? null;
+    const close = link?.querySelector("[data-task-link-close]") ?? null;
+    const reloadButton = reload?.querySelector("button") ?? null;
+    return {
+      screen: { width: innerWidth, height: innerHeight },
+      state: link?.querySelector("[data-task-read]")?.getAttribute("data-task-read") ?? (link?.querySelector("[data-phone-task-gone]") ? "gone" : null),
+      text: (link as HTMLElement | null)?.innerText.replace(/\n/g, " | ") ?? null,
+      link: box(link), reload: box(reload), message: box(message), retry: box(retry), close: box(close), reloadButton: box(reloadButton),
+      sizes: { message: size(message), retry: size(retry), close: size(close), reload: size(reload?.querySelector("span") ?? null), reloadButton: size(reloadButton) },
+      borders: { link: border(link), reload: border(reload), close: border(close) },
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const width of phone ? [390, 320] : [1440, 1000, 700]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      mode = "refuse";
+      const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+      const check = async (state: "failed" | "loading" | "gone") => {
+        const tag = `${width}-${lang}-${theme}-${state}`;
+        const reading = await read(page);
+        readings.push({ tag, ...reading });
+        await page.screenshot({ path: path.join(out, `${tag}.png`) });
+        const { link, reload, message, close, retry, reloadButton, screen: view } = reading;
+        if (reading.state !== state) failures.push(`${tag}: the link notice reads ${reading.state}`);
+        if (!link || !reload || !message || !close || !reloadButton) {
+          failures.push(`${tag}: a notice or one of its parts is missing`);
+          return;
+        }
+        /* Stacked under the top bar: the reload notice first, the link notice clear of it. */
+        if (link.top < reload.bottom) failures.push(`${tag}: the link notice starts at ${link.top}, above the release notice's end at ${reload.bottom}`);
+        for (const [name, part] of Object.entries({ link, reload }) as [string, Box][]) {
+          if (part.left < 0 || part.right > view.width || part.top < 0 || part.bottom > view.height) failures.push(`${tag}: the ${name} notice leaves the screen`);
+        }
+        const inside = (outer: Box, inner: Box) => inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+        for (const [name, part] of Object.entries({ message, close, ...(retry ? { retry } : {}) }) as [string, Box][]) {
+          if (!inside(link, part)) failures.push(`${tag}: ${name} leaves the link notice`);
+        }
+        if (!inside(reload, reloadButton)) failures.push(`${tag}: Reload leaves the release notice`);
+        if (state === "failed" && !retry) failures.push(`${tag}: the failed read offers no Retry`);
+        /* One UI text size for every message and action of both notices. */
+        const sizes = new Set(Object.entries(reading.sizes).filter(([name]) => name !== "retry" || retry).map(([, value]) => value));
+        if (sizes.size !== 1) failures.push(`${tag}: text sizes differ: ${JSON.stringify(reading.sizes)}`);
+        /* One border for both notices, and Close drawn as a bordered secondary button. */
+        if (reading.borders.link !== reading.borders.reload) failures.push(`${tag}: the notices' borders differ: ${reading.borders.link} and ${reading.borders.reload}`);
+        if (!reading.borders.link?.startsWith("1px solid")) failures.push(`${tag}: the link notice has border ${reading.borders.link}`);
+        if (!reading.borders.close?.startsWith("1px solid")) failures.push(`${tag}: Close has border ${reading.borders.close}`);
+        if (phone) {
+          for (const [name, part] of Object.entries({ close, reloadButton, ...(retry ? { retry } : {}) }) as [string, Box][]) {
+            if (part.height < 44 || (name !== "reloadButton" && part.width < 44)) failures.push(`${tag}: ${name} is ${part.width}x${part.height} on a phone`);
+          }
+        }
+      };
+      try {
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').waitFor({ timeout: 15_000 });
+        await page.waitForFunction(() => {
+          const evidence = (window as unknown as { evidence?: { presenceReplies?: number; presence?: unknown[] } }).evidence;
+          return Boolean(evidence?.presenceReplies || evidence?.presence?.length);
+        });
+        await page.keyboard.press("Shift");
+        await page.locator("[data-release-reload]").waitFor({ timeout: 15_000 });
+        await check("failed");
+        mode = "hold";
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').click();
+        await page.locator('[data-task-link-notice] [data-task-read="loading"]').waitFor({ timeout: 10_000 });
+        await check("loading");
+        mode = "gone";
+        release();
+        await page.locator("[data-task-link-notice] [data-phone-task-gone]").waitFor({ timeout: 10_000 });
+        await check("gone");
+        /* Close dismisses the link notice alone; the release notice stays with its Reload. */
+        await page.locator("[data-task-link-close]").click();
+        await page.locator("[data-task-link-notice]").waitFor({ state: "detached", timeout: 10_000 });
+        if (!(await page.locator("[data-release-reload] button").isVisible())) failures.push(`${width}-${lang}-${theme}: Close took the release notice away`);
+        if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        failures.push(`${width}-${lang}-${theme}: ${error instanceof Error ? error.message.split("\n", 1)[0] : String(error)}`);
+        await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-stopped.png`) }).catch(() => {});
+      } finally {
+        release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}

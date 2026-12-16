@@ -95,15 +95,29 @@ export function olderFinishedIdsUrl(older: Pick<OlderFinished, "projects" | "ali
 export function useOlderFinishedPages(older: OlderFinished | null, known: ReadonlySet<string>, fetcher: Fetcher = defaultFetcher): OlderPages {
   const [anchor] = useState(older);
   const carried = useSyncExternalStore(subscribeFilesBoardWindow, readBoardTasks, readBoardTasks);
+  /* Signatures are told apart by the order they were seen in, never by value:
+     a catalog that returns to an earlier value has still moved in between, so
+     a row read under the earlier one is confirmed again all the same. */
+  const [moveOf] = useState(() => {
+    let last: string | null = null;
+    let moves = 0;
+    return (value: string) => {
+      if (value !== last) { last = value; moves += 1; }
+      return moves;
+    };
+  });
+  const liveSignature = () => moveOf(anchor?.signature?.() ?? "");
   /* The catalog's own change of what is omitted: a loaded row was authorized
      against an earlier one when this moves. */
-  const signature = useSyncExternalStore(subscribeFilesBoardWindow, () => anchor?.signature?.() ?? "", () => "");
+  const signature = useSyncExternalStore(subscribeFilesBoardWindow, liveSignature, () => 0);
   const excluded = new Set(known);
   for (const task of carried) excluded.add(task.id);
   /* Each row remembers the signature it was read or confirmed under. */
-  const [loaded, setLoaded] = useState<{ task: BoardTask; at: string }[]>([]);
+  const [loaded, setLoaded] = useState<{ task: BoardTask; at: number }[]>([]);
   const [state, setState] = useState<OlderPages["state"]>(anchor ? "idle" : "end");
   const cursor = useRef<string | null>(null);
+  /* The last page was read: a retry after a failed check has no page to ask for. */
+  const ended = useRef(false);
   const busy = useRef(false);
   const live = useRef(true);
   /* The ref is the truth the handlers read; the state only draws it. */
@@ -117,7 +131,6 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     live.current = true;
     return () => { live.current = false; };
   }, []);
-  const liveSignature = () => anchor?.signature?.() ?? "";
   const confirmed = (task: BoardTask) => rowsRef.current.some(row => row.task.id === task.id && row.at === liveSignature());
   const current = (task: BoardTask) => live.current && Boolean(anchor?.current(task.project))
     && !excluded.has(task.id) && !readBoardTasks().some(row => row.id === task.id) && confirmed(task);
@@ -159,6 +172,10 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     void (async () => {
       try {
         if (rowsRef.current.some(row => row.at !== liveSignature()) && !(await reauthorize())) return;
+        if (ended.current) {
+          setState("end");
+          return;
+        }
         const at = liveSignature();
         const response = await fetcher(olderFinishedUrl(anchor, cursor.current));
         if (!response.ok) throw new Error(`tasks page ${response.status}`);
@@ -170,7 +187,8 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
           return [...current, ...page.filter((task) => !seen.has(task.id)).map(task => ({ task, at }))];
         });
         cursor.current = typeof body.nextCursor === "string" ? body.nextCursor : null;
-        setState(cursor.current ? "idle" : "end");
+        ended.current = !cursor.current;
+        setState(ended.current ? "end" : "idle");
       } catch {
         if (live.current) setState("failed");
       } finally {
