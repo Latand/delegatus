@@ -2861,6 +2861,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.activeUserUuid ??= userUuid;
       return;
     }
+    // An ID-less turn is named after the sequence its turn-started event will
+    // take, so anchor the cursor to the validated ledger before reading it.
+    // A refused ledger is reported by emit below, which repeats this check.
+    if (!messageId && !this.cursorReconciled) {
+      try { this.reconcileCursor(this.eventStore.load(this.identity.sessionId)); } catch { /* emit refuses the write */ }
+    }
     const token = messageId ? `message:${messageId}` : `sequence:${this.cursor + 1}`;
     const digest = crypto.createHash("sha256").update(JSON.stringify([this.identity.sessionId, token])).digest("hex");
     this.agentStateTurnStartedAt = Date.now();

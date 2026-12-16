@@ -965,6 +965,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const child = new FakeClaude(ledger);
     const recovered: unknown[] = [];
     let host: ClaudeStreamBrokerHost | undefined;
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     try {
       events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
       const filename = events.ledgerPath(sessionId);
@@ -983,12 +984,16 @@ describe("ClaudeStreamBrokerHost", () => {
         cwd: home, claudeConfigDir: home, eventStore: events, deliveryLedger: ledger,
         initialEventCursor: cursor, onEventCursorRecovery: value => recovered.push(value),
         readTranscript: () => [], spawnProcess: fakeSpawn(child, {}),
+        // Cleanup reaches the fake child only; no test signals a real group.
+        signalProcess: () => { throw new Error("fixture has no process group"); },
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
       });
       if (gap) {
         await expect(adopting).rejects.toThrow("sequence gap after 1");
         expect(fs.readFileSync(filename)).toEqual(before);
         expect(recovered).toEqual([]);
+        expect(child.signals.length).toBeGreaterThan(0);
+        expect(killSpy).not.toHaveBeenCalled();
         return;
       }
       host = await adopting;
@@ -1000,6 +1005,50 @@ describe("ClaudeStreamBrokerHost", () => {
       expect(await host.health()).toMatchObject({ eventCursor: 4, status: "idle" });
       expect(child.inputs.some(row => row.type === "user")).toBe(false);
     } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("names an ID-less background turn from the validated ledger during Viewer discovery", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-turn-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      // An earlier ID-less turn started at sequence 2 and the ledger ends at 7.
+      const earlier = `claude-background:${crypto.createHash("sha256").update(JSON.stringify([sessionId, "sequence:2"])).digest("hex")}`;
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "turn-started", turnId: earlier, seq: 2 });
+      events.append(sessionId, { kind: "turn-ended", turnId: earlier, status: "completed", seq: 3 });
+      for (const seq of [4, 5, 6, 7]) events.append(sessionId, { kind: "session-status", status: "idle", seq });
+      child.stdin.prependListener("data", chunk => {
+        const { request } = JSON.parse(String(chunk));
+        if (request?.subtype !== "mcp_status") return;
+        child.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "late" }] } });
+      });
+      host = await ClaudeStreamBrokerHost.adopt(sessionId, {
+        cwd: home, claudeConfigDir: home, eventStore: events, deliveryLedger: ledger,
+        initialEventCursor: 1, readTranscript: () => [], spawnProcess: fakeSpawn(child, {}),
+        signalProcess: () => { throw new Error("fixture has no process group"); },
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      });
+      const started = new FileRuntimeEventStore(path.join(home, "events")).load(sessionId)
+        .filter(event => event.kind === "turn-started");
+      expect(started.map(event => event.seq)).toEqual([2, 8]);
+      const current = (started[1] as { turnId: string }).turnId;
+      expect(current).not.toBe(earlier);
+      expect(current).toBe(`claude-background:${crypto.createHash("sha256").update(JSON.stringify([sessionId, "sequence:8"])).digest("hex")}`);
+      const writes = child.inputs.length;
+      await expect(host.interrupt(earlier)).rejects.toThrow("active turn fence is stale");
+      expect(child.inputs.length).toBe(writes);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
       await host?.release();
       fs.rmSync(home, { recursive: true, force: true });
     }
