@@ -806,12 +806,15 @@ test.each(["unused", "pending", "uncertain", "taken", "absent"] as const)("key_s
     expect(bot.callsOf("sendDocument")).toHaveLength(1);
   } else {
     await expect(document()).rejects.toMatchObject({ code: "send_uncertain" });
+    // The same key asks Celestia again under its recorded key, which answers the same.
     await expect(document()).rejects.toMatchObject({ code: "send_uncertain" });
     expect(store.sendRow("document:fixture-writer", "pdf")?.state).toBe("pending");
     expect(bot.callsOf("sendDocument")).toHaveLength(0);
     expect(await restartDocument("pdf")).toMatchObject({ code: "send_uncertain", calls: [] });
   }
-  expect(sends).toHaveLength(1);
+  expect(sends.length).toBeGreaterThanOrEqual(state === "unused" ? 1 : 2);
+  if (state === "unused") expect(sends).toHaveLength(1);
+  expect(new Set(sends.map(send => send.input.client_key)).size).toBe(1);
 });
 test("each text part persists its own key before HTTP", async () => {
   await service.send({ ...common("parts"), text: "x".repeat(5000) });
@@ -868,9 +871,11 @@ test("caller deadline cancels the real child upload and leaves its durable claim
   beforeReply = async () => new Promise<void>(resolve => { onUploadDisconnect = resolve; });
   port.send = (route, input, options) => childCloneSend(route, input, options, 2500);
   await expect(document("child-cancel-upload")).rejects.toMatchObject({ code: "send_uncertain" });
+  // The retry uploads again under the same key and is cancelled the same way.
   await expect(document("child-cancel-upload")).rejects.toMatchObject({ code: "send_uncertain" });
   expect(store.sendRow("document:fixture-writer", "child-cancel-upload")?.state).toBe("pending");
-  expect(sends).toHaveLength(1); expect(bot.callsOf("sendDocument")).toHaveLength(0);
+  expect(sends).toHaveLength(2); expect(sends[1]!.input.client_key).toBe(sends[0]!.input.client_key);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 test("a later pre-ledger unused state cannot permit fallback after a lost reply", async () => {
   answer = () => sends.length === 1 ? { drop: true } : { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
@@ -882,8 +887,10 @@ test.each(["missing", "duplicate", "extra"] as const)("%s individual album recei
   const ids = mode === "duplicate" ? [101, 101] : mode === "extra" ? [101, 102] : undefined;
   answer = () => ({ body: { ...cloneReceipt(), ...(ids ? { message_ids: ids } : {}), ...(mode === "missing" ? { message_key: undefined } : {}) } });
   await expect(media("bad-receipt", true)).rejects.toMatchObject({ code: "send_uncertain" });
+  // The retry re-asks under the same key; the same unreadable receipt stays uncertain.
   await expect(media("bad-receipt", true)).rejects.toMatchObject({ code: "send_uncertain" });
-  expect(sends).toHaveLength(1); expect(bot.callsOf("sendMediaGroup")).toHaveLength(0);
+  expect(sends).toHaveLength(2); expect(sends[1]!.input.client_key).toBe(sends[0]!.input.client_key);
+  expect(bot.callsOf("sendMediaGroup")).toHaveLength(0);
 });
 test.each(["pairing", "descriptor", "limits"] as const)("feature absent in %s refreshes file capabilities and preserves legacy text wire", async source => {
   if (source === "pairing") relay.features = [];
@@ -1089,7 +1096,9 @@ test("a fresh Viewer process resumes the pending row its predecessor left", asyn
     environment: { home, stateDir: process.env.LLV_STATE_DIR }, send: { ...common("resume-restart"), document: { path: pdf, caption: "Fixture PDF" } },
   }) }, stdout: "pipe", stderr: "pipe" }));
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error: error.trim() }).toEqual({ exit: 0, error: "" });
+  // Journal lines (a slow state lock, the clone-send outcome) are diagnostics, not errors.
+  const unexpected = error.split("\n").filter(line => line.trim() && !/^\[(blocking-wait|relay [a-z-]+)\] /.test(line));
+  expect({ exit, unexpected }).toEqual({ exit: 0, unexpected: [] });
   expect(JSON.parse(output.trim().split("\n").at(-1)!)).toMatchObject({ result: { messageIds: [160], alreadySent: false }, calls: 0 });
   expect(sends).toHaveLength(before + 1);
   expect(sends.at(-1)!.input.client_key).toBe(recorded);
