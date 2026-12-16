@@ -512,7 +512,7 @@ test("a conversation's link to an older task reads its record and opens the task
     await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
     await tap(cardTitled(host, "Sweep the stale mesh caches"));
     await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
-    const reading = [{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }];
+    const reading = [{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }] as const;
     expect(stack()).toEqual(reading);
 
     /* The id travels exactly as the link carries it, and the conversation stays while it is read. */
