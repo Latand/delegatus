@@ -421,6 +421,81 @@ test.each(["slices", "admission"] as const)("Viewer startup finishes with contin
   }
 }, 60_000);
 
+test("consecutive passes that exhaust their budget inside one resumed census each retry at the first delay", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-census-resume-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  let clock = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => clock);
+  setSystemTime(NOW);
+  const report = startupStatus.markStructuredHostStartupProgress;
+  const abort = new AbortController();
+  let retry = Promise.withResolvers<() => void>();
+  const failures: Array<{ delayMs: number; phase: string | undefined; completed: number | undefined }> = [];
+  const completedByAttempt: number[][] = [];
+  let lastMembership: number | undefined;
+  let completion: Promise<void> | undefined;
+  const progress = spyOn(startupStatus, "markStructuredHostStartupProgress").mockImplementation(value => {
+    report(value);
+    if (!value.membership) return;
+    completedByAttempt.at(-1)!.push(value.membership.completed);
+    lastMembership = value.membership.completed;
+    // Each census report costs just over a third of the pass budget, so a
+    // pass ends after its third report and 96 rows take three passes.
+    clock += STRUCTURED_STARTUP_PASS_DEADLINE_MS / 3 + 1;
+  });
+  try {
+    for (let index = 0; index < 96; index++) addStructuredRestartConversation(registry, root, {
+      sessionId: retirementSession(index), status: "idle", turn: "idle",
+    });
+    completion = runStructuredHostStartup(() => {
+      completedByAttempt.push([]);
+      return adoptStructuredHostsAtStartup({
+        registry, client: runtimeJournalClient(journal), signal: abort.signal, orchestratorSeats: () => [],
+        refreshTranscriptState: async () => {}, adopt: async () => [], adoptClaude: async () => [], schedule: () => ({}),
+      });
+    }, () => {}, {
+      signal: abort.signal, waitUntilReady: true, jitterRatio: 0,
+      schedule: (callback, delayMs) => {
+        const status = structuredStartupStatus();
+        failures.push({ delayMs, phase: status?.phase, completed: lastMembership });
+        retry.resolve(callback);
+        return {};
+      },
+    });
+    void completion.catch(() => {});
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const callback = await Promise.race([retry.promise, completion.then(() => null)]);
+      if (!callback) break;
+      retry = Promise.withResolvers<() => void>();
+      callback();
+    }
+    await completion;
+    expect(structuredStartupStatus()).toMatchObject({ state: "ready" });
+    const inCensus = failures.filter(failure => failure.phase === "reading startup memberships");
+    expect(inCensus.length, JSON.stringify({ failures, completedByAttempt })).toBeGreaterThanOrEqual(2);
+    // The first two attempts both ran out inside the census; the second
+    // continued the same census from the first one's cursor.
+    expect(failures[0]!.phase).toBe("reading startup memberships");
+    expect(failures[1]!.phase).toBe("reading startup memberships");
+    expect(completedByAttempt[1]![0]).toBe(failures[0]!.completed);
+    expect(failures[1]!.completed!).toBeGreaterThan(failures[0]!.completed!);
+    for (const failure of inCensus) expect(failure.delayMs).toBe(5_000);
+  } finally {
+    abort.abort();
+    await completion?.catch(() => {});
+    progress.mockRestore(); time.mockRestore(); setSystemTime();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close(); registry.close();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test.each(["off", "sqlite"] as const)("Viewer startup checkpoints transcript batches and re-reads changed transcripts (%s)", async sqliteMode => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-transcript-checkpoint-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode });

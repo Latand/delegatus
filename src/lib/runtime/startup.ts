@@ -3403,7 +3403,9 @@ async function prepareStructuredStartupRecipientOnce(
 }
 
 /** What a pass checkpoint holds: each read it kept, by identity. A read
-    replaced by a newer one is a new identity. */
+    replaced by a newer one is a new identity. A resumed membership census
+    keeps its object and advances its cursor in place, so its progress is a
+    read of its own. */
 function startupCheckpointReads(checkpoint: StartupPassCheckpoint): Set<unknown> {
   const reads = new Set<unknown>();
   for (const value of checkpoint.restartCuts.values()) reads.add(value);
@@ -3413,7 +3415,11 @@ function startupCheckpointReads(checkpoint: StartupPassCheckpoint): Set<unknown>
     for (const value of runtime.sessions.values()) reads.add(value);
     if (runtime.effects) reads.add(`effects:${runtime.effects.version ?? ""}:${runtime.effects.afterEventSeq}:${runtime.effects.complete}`);
   }
-  if (checkpoint.census) reads.add(checkpoint.census);
+  const census = checkpoint.census;
+  if (census) {
+    reads.add(census);
+    reads.add(`census:${census.completed}:${census.total ?? ""}:${census.value ? "done" : "open"}`);
+  }
   return reads;
 }
 

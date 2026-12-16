@@ -1,0 +1,212 @@
+{
+  "measured": "2026-12-16",
+  "procedure": "bun scripts/benchmark-file-scan-catalog.ts build|normalized|run, each under scripts/gate-slot.sh with private HOME, XDG directories, TMPDIR and LLV_STATE_DIR",
+  "paths": {
+    "base": "d3b4335d96 (complete read-only snapshot in the scan worker)",
+    "head": "ea6009c904 (row-at-a-time scan view)"
+  },
+  "worker": {
+    "capMiB": 3072,
+    "request": {
+      "persist": false,
+      "persistIndex": false,
+      "resource": false
+    }
+  },
+  "installation": {
+    "transcripts": 28700,
+    "conversations": {
+      "hot": 6307,
+      "cold": 28054
+    },
+    "hotBytes": {
+      "deliveryOperationOwners": 158470876,
+      "receipts": 82101455,
+      "heldDeliveries": 18780828,
+      "conversations": 13386272
+    },
+    "hotRows": {
+      "deliveryOperationOwners": 19546,
+      "receipts": 6582,
+      "heldDeliveries": 16741,
+      "entries": 5496,
+      "memberships": 5307
+    },
+    "coldRows": {
+      "deliveryOperationOwners": 53812,
+      "receipts": 29819,
+      "heldDeliveries": 47744,
+      "entries": 27161,
+      "memberships": 20175
+    },
+    "liveHotBytesTotal": 316173170
+  },
+  "fixture": {
+    "buildSeconds": 163,
+    "registryFileMiB": 2746,
+    "transcripts": 28700,
+    "hot": [
+      {
+        "collection": "conversations",
+        "rows": 6307,
+        "bytes": 14132877
+      },
+      {
+        "collection": "deliveryOperationOwners",
+        "rows": 16741,
+        "bytes": 158271430
+      },
+      {
+        "collection": "entries",
+        "rows": 6307,
+        "bytes": 2705703
+      },
+      {
+        "collection": "heldDeliveries",
+        "rows": 16741,
+        "bytes": 18567785
+      },
+      {
+        "collection": "memberships",
+        "rows": 4731,
+        "bytes": 1105388
+      },
+      {
+        "collection": "receipts",
+        "rows": 6307,
+        "bytes": 82019205
+      }
+    ],
+    "cold": [
+      {
+        "collection": "conversations",
+        "rows": 28054
+      },
+      {
+        "collection": "deliveryOperationOwners",
+        "rows": 47744
+      },
+      {
+        "collection": "entries",
+        "rows": 28054
+      },
+      {
+        "collection": "heldDeliveries",
+        "rows": 47744
+      },
+      {
+        "collection": "memberships",
+        "rows": 21040
+      },
+      {
+        "collection": "receipts",
+        "rows": 28054
+      }
+    ],
+    "hotBytes": 276802388
+  },
+  "normalizedSnapshot": {
+    "loadMs": 7446,
+    "peakRssMiB": 5745,
+    "collections": {
+      "entries": {
+        "rows": 34361,
+        "bytes": 15496811
+      },
+      "receipts": {
+        "rows": 34361,
+        "bytes": 446934558
+      },
+      "memberships": {
+        "rows": 25771,
+        "bytes": 6451855
+      },
+      "legacyResumePanes": {
+        "rows": 2,
+        "bytes": 6
+      },
+      "conversations": {
+        "rows": 34361,
+        "bytes": 77026252
+      },
+      "conversationRevision": {
+        "rows": 4,
+        "bytes": 4
+      },
+      "engineRouting": {
+        "rows": 4,
+        "bytes": 148
+      },
+      "autoBalance": {
+        "rows": 4,
+        "bytes": 708
+      },
+      "quotaObservations": {
+        "rows": 4,
+        "bytes": 8
+      },
+      "heldDeliveries": {
+        "rows": 64485,
+        "bytes": 55585709
+      },
+      "deliveryOperationOwners": {
+        "rows": 64485,
+        "bytes": 611617034
+      }
+    }
+  },
+  "runs": [
+    {
+      "label": "base",
+      "round": 1,
+      "outcome": "memory-cap",
+      "exit": null,
+      "signal": "SIGKILL",
+      "elapsedMs": 11283,
+      "peakRssMiB": 3218,
+      "capMiB": 3072,
+      "catalogConversations": null,
+      "complete": false,
+      "loadavg": "16.32 17.34 18.04"
+    },
+    {
+      "label": "head",
+      "round": 1,
+      "outcome": "complete",
+      "exit": 0,
+      "signal": null,
+      "elapsedMs": 32766,
+      "peakRssMiB": 872,
+      "capMiB": 3072,
+      "catalogConversations": 28700,
+      "complete": true,
+      "loadavg": "19.23 17.95 18.22"
+    },
+    {
+      "label": "base",
+      "round": 2,
+      "outcome": "memory-cap",
+      "exit": null,
+      "signal": "SIGKILL",
+      "elapsedMs": 14318,
+      "peakRssMiB": 3272,
+      "capMiB": 3072,
+      "catalogConversations": null,
+      "complete": false,
+      "loadavg": "19.05 17.97 18.22"
+    },
+    {
+      "label": "head",
+      "round": 2,
+      "outcome": "complete",
+      "exit": 0,
+      "signal": null,
+      "elapsedMs": 28359,
+      "peakRssMiB": 817,
+      "capMiB": 3072,
+      "catalogConversations": 28700,
+      "complete": true,
+      "loadavg": "17.07 17.60 18.09"
+    }
+  ]
+}
