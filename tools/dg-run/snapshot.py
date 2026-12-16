@@ -168,18 +168,27 @@ def _hash(fd, name, path, info):
             "x": bool(after.st_mode & 0o111)}
 
 
-def snapshot(root: Path, excludes=(), tracked_only=False) -> tuple[list[dict], dict[str, int]]:
+def snapshot(root: Path, excludes=(), tracked_only=False, only=()) -> tuple[list[dict], dict[str, int]]:
     """Return sorted source records and counts of pruned entries.
 
     Root .dgignore and excludes use shell globs, matching basenames by
     default and root-relative paths when a slash is present. A trailing
-    slash selects directories. Pruned directories count once.
+    slash selects directories. Pruned directories count once. The optional
+    positive selection is literal and never overrides an exclusion.
     """
     root = root.absolute()
     records = []
     skipped = Counter()
+    selected_roots = set()
+    parents = set()
+    for item in only:
+        name = Path(item)
+        if name.is_absolute() or not name.parts or ".." in name.parts or not _safe_text(item):
+            raise ValueError("--only expects a file or directory relative to the project")
+        selected_roots.add(str(name))
+        parents.update(str(parent) for parent in name.parents if parent.parts)
 
-    def visit(fd, prefix, git_rules):
+    def visit(fd, prefix, git_rules, whole):
         if selected is None:
             git_rules += _rules(fd, ".gitignore", prefix)
         with os.scandir(fd) as entries:
@@ -188,7 +197,10 @@ def snapshot(root: Path, excludes=(), tracked_only=False) -> tuple[list[dict], d
                 path = prefix + name
                 lower = name.lower()
                 is_dir = entry.is_dir(follow_symlinks=False)
-                if not _safe_text(name):
+                include = whole or path in selected_roots
+                if not include and not (is_dir and path in parents):
+                    skipped["outside_selection"] += 1
+                elif not _safe_text(name):
                     skipped["unsafe_name"] += 1
                 elif lower in _PRIVATE or (
                     not lower.endswith(_EXAMPLES) and _PRIVATE_FILE.search(lower)
@@ -205,7 +217,7 @@ def snapshot(root: Path, excludes=(), tracked_only=False) -> tuple[list[dict], d
                 elif is_dir:
                     child = os.open(name, _DIR, dir_fd=fd)
                     try:
-                        visit(child, path + "/", git_rules)
+                        visit(child, path + "/", git_rules, include)
                     finally:
                         os.close(child)
                 elif entry.is_symlink():
@@ -227,8 +239,19 @@ def snapshot(root: Path, excludes=(), tracked_only=False) -> tuple[list[dict], d
     try:
         selected = _git_paths(root, tracked_only)
         rules = _rules(fd, ".dgignore") + tuple(("", p) for p in excludes)
-        visit(fd, "", ())
+        visit(fd, "", (), not selected_roots)
     finally:
         os.close(fd)
+    if selected_roots:
+        missing = selected_roots.copy()
+        for row in records:
+            if not missing:
+                break
+            path = row["p"]
+            while path:
+                missing.discard(path)
+                path = path.rpartition("/")[0]
+        if missing:
+            raise ValueError("--only selected a missing, empty or excluded path. Check --list without --only")
     records.sort(key=lambda record: record["p"])
     return records, dict(skipped)
