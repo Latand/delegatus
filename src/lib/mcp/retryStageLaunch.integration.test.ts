@@ -42,7 +42,7 @@ afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 const { productionDomainDependencies, viewerMcpBindings, viewerMcpToolPolicy } = await import("./bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, SqliteMcpReceiptStore } = await import("./server");
 const { pipelineCorpus } = await import("@/lib/pipelines/fixtures/corpus");
-const { savePipelines, loadPipelines, pipelineIdentity } = await import("@/lib/pipelines/store");
+const { savePipelines, loadPipelines, pipelineIdentity, pipelineRevision } = await import("@/lib/pipelines/store");
 const { defaultPipelinePorts, getPipeline, patchPipeline, tickPipelines } = await import("@/lib/pipelines/engine");
 const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { publishRegistryBackendIdentity, REGISTRY_BACKEND_ENV } = await import("@/lib/agent/registryBackendIdentity");
@@ -193,7 +193,7 @@ test("retry-stage by stage retries a stage whose agent started and ended on a fa
   }
 });
 
-test.each([
+const failedSuspensionCases = [
   ["split", "confirmed exit"],
   ["split", "missing exit"],
   ["split", "new generation"],
@@ -203,7 +203,27 @@ test.each([
   ["shared", "confirmed exit"],
   ["shared", "delivery during writer admission"],
   ["shared", "host claim during writer admission"],
-] as const)("retry-stage preserves a failed suspension with %s storage and %s", async (layout, custody) => {
+] as const;
+const pausedResumeCases = [
+  ["split", "confirmed exit"],
+  ["shared", "pending override"],
+  ["split", "missing exit"],
+  ["split", "live host"],
+  ["split", "guarded decision"],
+  ["split", "guarded retry"],
+  ["split", "successor reservation"],
+  ["split", "delivery at commit"],
+  ["split", "delivery at decision commit"],
+] as const;
+
+test.each(failedSuspensionCases)("retry-stage preserves a failed suspension with %s storage and %s", (layout, custody) =>
+  exerciseSuspendedStage(layout, "retry-stage", custody));
+test.each(pausedResumeCases)("resume of a paused running stage with %s storage and %s", (layout, custody) =>
+  exerciseSuspendedStage(layout, "resume", custody));
+
+async function exerciseSuspendedStage(layout: "split" | "shared", action: "retry-stage" | "resume",
+  custody: (typeof failedSuspensionCases | typeof pausedResumeCases)[number][1]) {
+  const resuming = action === "resume";
   const root = fs.mkdtempSync(path.join(sandbox, "suspended-"));
   const pipeline = parkedPipeline();
   pipeline.repoDir = path.join(root, "repo");
@@ -289,12 +309,15 @@ test.each([
     const original = reservation(2, "limited", "fixture-original-attempt");
     const { sessionId, transcript } = settle(original.launchId, 2, "limited", identity);
     setSystemTime(new Date("2026-01-02T00:00:00.000Z"));
-    child.stdin!.end();
-    expect(await exited).toBe(0);
+    if (custody !== "live host") {
+      if (resuming) child.kill("SIGKILL");
+      else child.stdin!.end();
+      expect(await exited).toBe(resuming ? null : 0);
+    }
     setSystemTime(new Date("2026-01-03T00:00:00.000Z"));
     const exit = readHostExit(identity);
-    if (custody === "missing exit") expect(exit?.exit).toBeNull();
-    else expect(exit?.exit).toMatchObject({ code: 0, signal: null });
+    if (custody === "missing exit" || custody === "live host") expect(exit?.exit).toBeNull();
+    else expect(exit?.exit).toMatchObject(resuming ? { code: null, signal: "SIGKILL" } : { code: 0, signal: null });
 
     const startedAt = "2026-01-01T00:00:00.000Z";
     const completedAt = "2026-01-02T00:00:01.000Z";
@@ -307,6 +330,30 @@ test.each([
         startedAt, resumeAt: completedAt, resetsAt: null, retryCancelled: true },
       providerRecoveries: [{ at: startedAt, condition, action: "wait", summary: "Waiting for account capacity" }],
     });
+    if (resuming) {
+      pipeline.state = "paused";
+      pipeline.pausedState = "running";
+      pipeline.pausedAt = "2026-01-02T00:00:00.000Z";
+      pipeline.stateDetail = "Pipeline paused";
+      pipeline.srcConversationId = "conversation_orchestrator";
+      const attempt = run(pipeline).attempts[1]!;
+      Object.assign(attempt, { state: "running", completedAt: null, error: null, output: "Retained producer output",
+        suspension: { reason: "pause", detail: "Pipeline paused", requestedAt: pipeline.pausedAt, stoppedAt: pipeline.pausedAt } });
+      delete attempt.providerWait;
+      if (custody === "missing exit") {
+        attempt.backgroundWait = { openedAt: startedAt, since: startedAt, until: "2026-01-03T00:01:00.000Z", silentSince: null, tasks: [] };
+      }
+      if (custody === "confirmed exit") {
+        attempt.verdictRecovery = { state: "exhausted", checks: 3, maxChecks: 3, startedAt,
+          lastCheckedAt: pipeline.pausedAt, nextCheckAt: null, reason: "Verdict missing before pause", messageTs: null };
+      }
+      if (custody === "pending override") {
+        stage.prompt = "Use the pending override on the next attempt.";
+        pipeline.graphEdits = [{ seq: 1, at: pipeline.pausedAt, actor: { kind: "operator" },
+          action: "override-stage", stageId: stage.id, pipelineState: "paused", effect: "pending-next-attempt",
+          appliesFromAttempt: 3, summary: "Update the prompt" }];
+      }
+    }
     savePipelines([pipeline]);
     const read = () => loadPipelines()[0]!;
     const before = read();
@@ -404,7 +451,95 @@ test.each([
       readPipelineRecord: getPipeline, patchPipeline: patch,
     }, receipts);
     const args = { pipelineId: pipeline.id, action: "retry-stage", stageId: stage.id };
-    if (custody === "confirmed exit") {
+    if (resuming) {
+      if (custody === "successor reservation") {
+        const next = registry.beginSpawnRequest({ engine: "codex", cwd: checkout, transport: "structured", accountId: "limited",
+          launchProfile: { title: "Resume fixture" }, conversationId: original.conversationId,
+          purpose: "resume-successor", clientAttemptId: "fixture-pending-successor" });
+        expect(next.kind).toBe("created");
+      }
+      if (custody === "delivery at commit") {
+        ports.withRetryRegistryWriter = (filename, validate, commit) => {
+          registry.holdDelivery(original.conversationId, "Continue the fixture", "fixture-delivery-at-resume-commit");
+          return production.withRetryRegistryWriter!(filename, validate, commit);
+        };
+      }
+      const resume = await p.call("pipeline_action", { pipelineId: pipeline.id, action: "resume" });
+      const afterResume = read();
+      const priorAttempt = run(before).attempts[1]!;
+      const stoppedAttempt = run(afterResume).attempts[1]!;
+      if (custody === "missing exit" || custody === "live host") {
+        expect(resume.isError, resume.raw).toBe(false);
+        expect(afterResume).toMatchObject({ state: "running", pausedState: null, cursor: { state: "running" } });
+        expect(stoppedAttempt).toMatchObject({ state: "running", verdict: null, completedAt: null,
+          suspension: { requestedAt: afterResume.resumedAt } });
+        expect(stoppedAttempt.suspension?.stoppedAt).toBeUndefined();
+        expect(stoppedAttempt.backgroundWait).toEqual(priorAttempt.backgroundWait);
+        expect(spawns).toHaveLength(0);
+        expect(registryReceipts()).toHaveLength(1);
+      } else if (custody === "successor reservation" || custody === "delivery at commit") {
+        expect(resume.isError, resume.raw).toBe(true);
+        expect(resume.raw).toContain("host exit or current custody could not be verified");
+        expect(afterResume).toEqual(before);
+        expect(spawns).toHaveLength(0);
+        expect(registryReceipts()).toHaveLength(custody === "successor reservation" ? 2 : 1);
+        if (custody === "delivery at commit") expect(production.conversationDeliveryOutstanding!(original.conversationId)).toBe(true);
+      } else {
+        expect(resume.isError, resume.raw).toBe(false);
+        expect(afterResume).toMatchObject({ state: "needs_decision", pausedState: null, cursor: { stageId: stage.id, state: "pending" } });
+        if (!afterResume.resumedAt || !afterResume.stateDetail) throw new Error("Resume did not record the decision time and exit reason");
+        expect(afterResume.stateDetail).toContain("signal SIGKILL");
+        expect(stoppedAttempt).toEqual({ ...priorAttempt, state: "needs_decision", verdict: { status: "needs_decision" },
+          completedAt: afterResume.resumedAt, error: afterResume.stateDetail, pausedHostExit: afterResume.stateDetail });
+        expect(afterResume.graphEdits).toEqual(before.graphEdits);
+        if (custody === "confirmed exit") {
+          ports.durableTurnEvidence = async () => ({ turn: "terminal", message: { text: '```json\n{"status":"pass"}\n```', ts: Date.now() } });
+        }
+        await tickPipelines([], ports);
+        await tickPipelines([], ports);
+        expect(read()).toMatchObject({ state: "needs_decision", stateDetail: afterResume.stateDetail });
+        expect(run(read()).attempts).toHaveLength(2);
+        expect(registryReceipts()).toHaveLength(1);
+        expect(spawns).toHaveLength(0);
+
+        if (custody === "guarded decision" || custody === "guarded retry" || custody === "delivery at decision commit") {
+          const guard = { expectedStageId: stage.id, expectedAttempt: 2 };
+          const guarded = custody !== "guarded retry" ? { pipelineId: pipeline.id, action: "resolve-decision",
+            expectedRevision: pipelineRevision(read()), answer: "Continue in this checkout.", ...guard } : { ...args, ...guard };
+          expect((await p.call("pipeline_action", { ...guarded, expectedAttempt: 1 })).raw).toContain("STAGE_CHANGED");
+          if (custody === "delivery at decision commit") {
+            const beforeAnswer = read();
+            ports.withRetryRegistryWriter = (filename, validate, commit) => {
+              registry.holdDelivery(original.conversationId, "Continue the fixture", "fixture-delivery-at-decision-commit");
+              return production.withRetryRegistryWriter!(filename, validate, commit);
+            };
+            const refused = await p.call("pipeline_action", guarded);
+            expect(refused.isError, refused.raw).toBe(true);
+            expect(refused.raw).toContain("host exit or current custody could not be verified");
+            expect(read()).toEqual(beforeAnswer);
+            expect(registryReceipts()).toHaveLength(1);
+            expect(spawns).toHaveLength(0);
+          } else {
+            const accepted = await p.call("pipeline_action", { ...guarded, clientRequestId: "fixture-continue-paused-exit" });
+            expect(accepted.isError, accepted.raw).toBe(false);
+            expect(run(read()).attempts).toHaveLength(3);
+            expect(run(read()).attempts[2]).toMatchObject({ n: 3, state: "pending", launchId: null });
+            expect(registryReceipts()).toHaveLength(1);
+            await tickPipelines([], ports);
+            await tickPipelines([], ports);
+            expect(spawns).toHaveLength(1);
+            expect(spawns[0]).toMatchObject({ cwd: checkout, membership: { stageId: stage.id, round: 3 } });
+            expect(registryReceipts()).toHaveLength(2);
+            const replay = await p.call("pipeline_action", { ...guarded, clientRequestId: "fixture-continue-paused-exit" });
+            expect(replay.answer.replayed).toBe(true);
+            expect(run(read()).attempts).toHaveLength(3);
+            expect(spawns).toHaveLength(1);
+          }
+        }
+      }
+      expect(fs.readFileSync(transcript, "utf8")).toContain(sessionId);
+      expect(git("rev-parse", "HEAD")).toBe(pipeline.lastPassedCommit);
+    } else if (custody === "confirmed exit") {
       const guarded = { ...args, expectedStageId: stage.id, expectedAttempt: 2 };
       const keys = ["fixture-retry", "fixture-concurrent-retry"];
       const replies = await Promise.all(keys.map(clientRequestId => p!.client.callTool({ name: "pipeline_action", arguments: { ...guarded, clientRequestId } })));
@@ -475,7 +610,7 @@ test.each([
       expect(spawns).toHaveLength(0);
       if (custody === "queued delivery") expect(production.conversationDeliveryOutstanding!(original.conversationId)).toBe(true);
     }
-    expect(run(read()).attempts.slice(0, 2)).toEqual(run(before).attempts);
+    if (!resuming) expect(run(read()).attempts.slice(0, 2)).toEqual(run(before).attempts);
     expect(registry.spawnReceipt(original.launchId)).toEqual(originalReceipt);
     expect(readHostExit(identity)).toEqual(exit);
     expect(read()).toMatchObject({ id: pipeline.id, branch: pipeline.branch, worktreeDir: checkout });
@@ -488,7 +623,7 @@ test.each([
     await deliveryRace?.catch(() => undefined);
     writer?.close();
     setSystemTime(new Date("2026-01-03T00:00:00.000Z"));
-    if (!child.stdin!.writableEnded) child.stdin!.end();
+    if (child.exitCode === null && child.signalCode === null && !child.stdin!.writableEnded) child.stdin!.end();
     await exited;
     await p?.close();
     stopTick();
@@ -497,7 +632,7 @@ test.each([
     registry.close();
     receipts.close();
   }
-});
+}
 
 test("retry-stage by stage still retries a launch that failed, with or without its launchId", async () => {
   for (const launchId of [undefined, LAUNCH]) {

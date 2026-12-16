@@ -451,6 +451,8 @@ export type PipelineStageAttempt = {
     /** Explicit retry binds the current stage after stop and delivery settlement. */
     retryRequestedAt?: string;
     hold?: PipelineAccountHold };
+  /** Controller decision recorded when resume confirms this attempt's host exit. */
+  pausedHostExit?: string;
   /** Holds an account suspension of this attempt confirmed, kept when the
       attempt, never launched, launches again on another account. */
   accountHolds?: PipelineAccountHold[];
