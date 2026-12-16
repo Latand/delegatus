@@ -1624,3 +1624,39 @@ test("documents, photos and each album item carry native caption entities", asyn
     { type: "photo", media: "attach://photo0", ...siteCaption }, { type: "photo", media: "attach://photo1", ...personCaption },
   ]);
 });
+
+/* ---- group intake through a paired clone ---------------------------------- */
+
+test("the group intake switch turns on only for a group the paired owner belongs to, and always turns off", async () => {
+  const asked: string[] = [];
+  let wakes = 0;
+  let membership: "member" | "not_member" | "unavailable" = "not_member";
+  service = newService({ ownerGroupMembership: async (chatId) => { asked.push(chatId); return membership; }, wakeGroupIntake: () => { wakes++; } });
+  const PERSON = { id: SENDER.id, type: "private", first_name: "Person" };
+  await connectWithChats([joined(TEAM, 1), said(PERSON, 2, 5)]);
+  const team = String(TEAM.id);
+  const intakeOf = (status: Awaited<ReturnType<typeof service.setGroupIntake>>, chatId: string) => status.chats.find((chat) => chat.chatId === chatId)?.intake;
+
+  expect((await refusal(() => service.setGroupIntake(String(PERSON.id), true))).code).toBe("intake_not_owner_group");
+  expect((await refusal(() => service.setGroupIntake("-1000000000999", true))).code).toBe("chat_unknown");
+  expect(asked).toEqual([]);
+  expect(service.status().chats.find((chat) => chat.chatId === String(PERSON.id))?.intake).toBeUndefined();
+  expect(intakeOf(service.status(), team)).toEqual({ enabled: false, lastReadAt: null, reason: null });
+
+  expect((await refusal(() => service.setGroupIntake(team, true))).code).toBe("intake_not_owner_group");
+  membership = "unavailable";
+  expect((await refusal(() => service.setGroupIntake(team, true))).code).toBe("intake_unavailable");
+  expect(intakeOf(service.status(), team)?.enabled).toBe(false);
+  expect(wakes).toBe(0);
+
+  membership = "member";
+  expect(intakeOf(await service.setGroupIntake(team, true), team)).toEqual({ enabled: true, lastReadAt: null, reason: null });
+  expect(asked).toEqual([team, team, team]);
+  expect(wakes).toBe(1);
+
+  /* Off asks nothing, whatever Celestia would answer now. */
+  membership = "unavailable";
+  expect(intakeOf(await service.setGroupIntake(team, false), team)?.enabled).toBe(false);
+  expect(asked).toHaveLength(3);
+  expect(wakes).toBe(2);
+});
