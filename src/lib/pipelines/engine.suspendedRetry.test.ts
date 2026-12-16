@@ -1,5 +1,6 @@
 import { expect, test, harness, create, tickPipelines, loadPipelines, savePipelines, patchPipeline, PASS_TEXT, fs, path } from "./engine.fixture";
 import { STAGE_ACTIVATION_CANCELLED } from "./engine";
+import { pipelineRevision } from "./store";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
 import { ProjectAccountRefusedError } from "@/lib/accounts/manager";
@@ -373,7 +374,12 @@ async function withdrawalJamFixture(launch: JamLaunch) {
   const lane = f.current();
   const attempt = lane.runs[0]!.attempts[0]!;
   const { launchId, conversationId } = attempt;
-  if (launch !== "attempt-has-session") Object.assign(attempt, { agentPath: null, sessionId: null, paneId: null });
+  if (launch !== "attempt-has-session") {
+    Object.assign(attempt, { agentPath: null, sessionId: null, paneId: null });
+    // A conversation whose launch never dispatched has no transcript to rebind.
+    const pathFor = f.h.ports.pathForConversation;
+    f.h.ports.pathForConversation = id => id === conversationId ? null : pathFor(id);
+  }
   attempt.state = "needs_decision";
   attempt.error = STAGE_ACTIVATION_CANCELLED;
   lane.state = "needs_decision";
@@ -441,7 +447,7 @@ test.each(["dispatched-receipt", "attempt-has-session"] as const)(
 test("resolve-decision on a suspended stage without a verdict points to retry-stage", async () => {
   const f = await withdrawalJamFixture("cancelled");
   const refused = await patchPipeline(f.lane.id, { action: "resolve-decision", answer: "relaunch it", clientRequestId: "jam-answer",
-    expectedStageId: "build", expectedAttempt: 1 } as never, f.h.ports);
+    expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(f.current()) }, f.h.ports);
   expect(refused.status).toBe(409);
   expect(refused.error).toContain("requires a run attempt settled with a needs_decision verdict");
   expect(refused.error).toContain("stopped without a verdict under an account suspension, so use retry-stage");

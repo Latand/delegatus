@@ -159,7 +159,12 @@ test("guarded retry replay retains the stop key until termination is confirmed",
   };
   const request = { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: 1 };
   expect((await patchPipeline(f.lane.id, request, f.h.ports)).error).toBeUndefined();
-  expect((await patchPipeline(f.lane.id, request, f.h.ports)).error).toBeUndefined();
+  // The replay retries the same stop and, having changed nothing, names the hold.
+  const replay = await patchPipeline(f.lane.id, request, f.h.ports);
+  expect(replay.status).toBe(409);
+  expect(replay.error).toContain("retry-stage is already requested and cannot replace the suspended attempt yet");
+  expect(replay.error).toContain("stop pending: Error: runtime unavailable");
+  expect(keys.length).toBeGreaterThanOrEqual(2);
   expect(new Set(keys).size).toBe(1);
   expect(f.current().runs[0]!.attempts).toHaveLength(1);
 });
