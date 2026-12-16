@@ -173,7 +173,8 @@ test.each(["unused", "pending", "absent"] as const)("marked malformed with key s
     expect((attempts[1] as CloneSendInput).client_key).not.toBe(plain.client_key);
     expect(checks).toBe(2);
   } else {
-    expect(result).toEqual({ kind: "uncertain" });
+    // A pending key names the request Celestia still holds; an absent one names nothing.
+    expect(result).toEqual(state === "pending" ? { kind: "uncertain", cause: "send_in_progress" } : { kind: "uncertain" });
     expect(attempts).toEqual([marked]);
     expect(checks).toBe(1);
   }
@@ -228,7 +229,7 @@ test("a taken or pending key overrides a nominal refusal code", () => {
     expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state: "taken" } }), true))
       .toEqual({ kind: "uncertain", cause: "idempotency_conflict" });
     expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state: "pending" } }), true))
-      .toEqual({ kind: "uncertain" });
+      .toEqual({ kind: "uncertain", cause: "send_in_progress" });
   }
 });
 test("closed port remains uncertain; oversized payloads and withdrawn authority issue no request; logs contain only fixed metadata", async () => {

@@ -438,7 +438,7 @@ test("streamed sends retain length, authority, redirect refusal and error key st
 test("an upload answered mid-body keeps the status and marks the answer as given before the body ended", async () => {
   // A raw port-0 front end: read the headers and a little of the body,
   // answer without Relay's envelope and close the connection.
-  let answered!: () => void;
+  let answered: () => void = () => {};
   const served = new Promise<void>(resolve => { answered = resolve; });
   const status = { value: 400 }, sockets = new Set<net.Socket>();
   const front = net.createServer(socket => {
@@ -459,12 +459,20 @@ test("an upload answered mid-body keeps the status and marks the answer as given
   await new Promise<void>(resolve => front.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${(front.address() as net.AddressInfo).port}`;
   const chunk = Buffer.alloc(16384, 1);
-  // The upload withholds its last chunk until the front end has answered.
+  // The upload withholds its last chunk until the call has settled, so the
+  // answer necessarily arrives while the body is still being produced.
+  let settle!: () => void;
+  const settled = new Promise<void>(resolve => { settle = resolve; });
   const upload = () => ({ byteLength: chunk.length * 3, contentType: "application/octet-stream",
-    body: async function* () { yield chunk; yield chunk; await served; yield chunk; } });
+    body: async function* () { yield chunk; yield chunk; await settled; yield chunk; } });
   try {
-    await expect(relayCall(`${origin}/v1`, "/send", "POST", undefined, undefined, { upload: upload() }))
-      .rejects.toMatchObject({ status: 400, beforeBodyEnd: true });
+    const early = await relayCall(`${origin}/v1`, "/send", "POST", undefined, undefined, { upload: upload() })
+      .then(() => null, (error: unknown) => error);
+    settle();
+    await served;
+    expect(early).toBeInstanceOf(ExternalRelayError);
+    expect({ status: (early as ExternalRelayError).status, beforeBodyEnd: (early as ExternalRelayError).beforeBodyEnd })
+      .toEqual({ status: 400, beforeBodyEnd: true });
     // A request whose whole body was out before the answer carries no such mark.
     status.value = 400;
     const small = Buffer.alloc(2048, 2);

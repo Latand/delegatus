@@ -856,8 +856,15 @@ test.each(["file-default", "file-short", "text-default"] as const)("%s keeps its
     now += 125000;
     release();
     if (mode === "file-default") expect(await pending).toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
-    else { await expect(pending).rejects.toMatchObject({ code: "send_uncertain" }); await expect(send()).rejects.toMatchObject({ code: "send_uncertain" }); }
-    expect(sends).toHaveLength(1); expect(bot.callsOf(mode === "text-default" ? "sendMessage" : "sendDocument")).toHaveLength(0);
+    else if (mode === "file-short") { await expect(pending).rejects.toMatchObject({ code: "send_uncertain" }); await expect(send()).rejects.toMatchObject({ code: "send_uncertain" }); }
+    else {
+      await expect(pending).rejects.toMatchObject({ code: "send_uncertain" });
+      // The same key asks Celestia again under the recorded key, and its receipt settles the send.
+      expect(await send()).toMatchObject({ alreadySent: false, sentBy: { name: "Report clone" } });
+    }
+    expect(sends).toHaveLength(mode === "text-default" ? 2 : 1);
+    expect(new Set(sends.map(send => send.input.client_key)).size).toBe(1);
+    expect(bot.callsOf(mode === "text-default" ? "sendMessage" : "sendDocument")).toHaveLength(0);
   } finally { release(); await pending.catch(() => {}); }
 });
 test("multipart send survives a real child-process wait beyond the former 20-second cutoff", async () => {
