@@ -3767,6 +3767,201 @@ describe("ClaudeStreamBrokerHost", () => {
         observe.mockRestore();
       } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
     });
+
+    /* A replay of a different message is one that names an input a stored proof already settled, whichever
+       message it carries. It belongs to history, so it never becomes the stream held under another id. */
+    test.each([
+      { copy: "inside the handshake", after: false, shape: "assistant frame" },
+      { copy: "after the handshake", after: true, shape: "assistant frame" },
+      { copy: "inside the handshake", after: false, shape: "stream" },
+      { copy: "after the handshake", after: true, shape: "stream" },
+    ])("a stored input's replay under another message id never takes over a stream held with its own id ($copy, $shape)", async ({ after, shape }) => {
+      const fresh = crypto.randomUUID();
+      const replay = (frames: FakeClaude, ids: ProofIds) => {
+        if (shape === "stream") {
+          frames.emitJson(streamStart(ids.sessionId, ids.messageM, ids.inputA));
+          frames.emitJson(streamText(ids.sessionId, "old"));
+          frames.emitJson(streamStop(ids.sessionId));
+        }
+        frames.emitJson(assistantFrame(ids.sessionId, ids.messageM, ids.inputA, "old"));
+        frames.emitJson(resultOfA(ids));
+      };
+      const fixture = await proofFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.messageB));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+        frames.emitJson(noteFrame(ids.sessionId, "held-note-1"));
+        if (!after) replay(frames, ids);
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        if (after) replay(child, ids);
+        child.emitJson(streamText(sessionId, "!"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson({ ...successFrame(sessionId, ids.success), user_message_uuid: fresh });
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        expect(fixture.trail()).toEqual(["start", "delta:live", "note:held-note-1", "delta:live", "end:S"]);
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect(assistantItems(home, sessionId)).toEqual([]);
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", backgroundTurnFor(sessionId, ids.messageB)]);
+        expect(terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid]))
+          .toEqual([["confirmed-input", ids.resultA], [backgroundTurnFor(sessionId, ids.messageB), ids.success]]);
+        expect(fixture.held()).toBeNull();
+        expect(await host.health()).toMatchObject({ status: "idle" });
+      } finally { await fixture.done(); }
+    });
+
+    /* The child writes the rest of a stream while it is being stopped. When the stop is committed the
+       stream's held start is gone, so what follows it on the pipe belongs to the same discarded stream. */
+    test("the rest of a stream whose held start was discarded by a committed stop is dropped through the pipe drain and the reap", async () => {
+      const pending = await pendingStop();
+      const { fixture } = pending;
+      try {
+        const { child, home, sessionId, ids } = fixture;
+        child.emitJson(assistantFrame(sessionId, ids.messageM, ids.inputA, "old"));
+        child.emitJson(resultOfA(ids));
+        child.emitJson(streamStart(sessionId, ids.messageB));
+        child.emitJson(streamText(sessionId, "world"));
+        child.emitJson(noteFrame(sessionId, "held-note-2"));
+        child.emitJson(permissionFrame(ids));
+        await until(() => fixture.held()?.frames.length === 9);
+        expect(reread(home, sessionId).slice(pending.before)).toEqual([]);
+        // The child answers the signal with the end of that stream, and only then closes.
+        const close = child.kill.bind(child);
+        child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
+          setImmediate(() => {
+            child.emitJson(streamText(sessionId, "!"));
+            child.emitJson(streamStop(sessionId));
+            child.emitJson(successFrame(sessionId, ids.success));
+            setTimeout(() => close(signal), 20);
+          });
+          return true;
+        };
+        pending.decide(true);
+        await Promise.all(pending.attempts);
+        expect(pending.settled).toEqual([null, null]);
+        expect(fixture.trail()).toEqual(["status:unhosted"]);
+        expect(deltaText(home, sessionId)).toBe("");
+        expect(fixture.held()).toBeNull();
+      } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    /* Frames the host already took off the pipe are accounted against the hold before they are queued, so a
+       stop that starts while they wait for their reducers cannot make the sequence outgrow its bound. */
+    // A resumed CLI without a native writer reduces each frame as it is read, so no accepted frame waits for a reducer.
+    (native ? test : test.skip).each([
+      { decision: "committed" as const },
+      { decision: "refused" as const },
+    ])("a stop that starts after a chunk was accepted and before its reducers ran keeps the hold within its bound ($decision)", async ({ decision }) => {
+      let admit: (recorded: boolean) => void = () => {};
+      const attempts: Promise<void>[] = [];
+      const settled: Array<Error | null> = [];
+      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const fixture = await proofFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.messageB));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+      }, { captureProcessTree: () => ({ identities: [root], unresolved: [] }) }, true);
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        const port = host as unknown as { holdFrame: (held: { bytes: number }, line: string, owned: boolean) => void; unreducedFrames: number; unreducedBytes: number };
+        const holdFrame = port.holdFrame.bind(host);
+        let largest = 0;
+        const observe = spyOn(port, "holdFrame").mockImplementation((held, line, owned) => { holdFrame(held, line, owned); largest = Math.max(largest, held.bytes); });
+        host.setTerminationCapture(() => new Promise<boolean>(resolve => { admit = resolve; }));
+        // The listener runs right after the broker took the chunk and before any reducer.
+        child.stdout.once("data", () => { attempts.push(host.release().then(() => { settled.push(null); }, reason => { settled.push(reason as Error); })); });
+        const deltas = ["a", "b", "c", "d", "e", "f"].map(letter => streamText(sessionId, letter.repeat(61_000)));
+        child.stdout.write(wireOf([...deltas, noteFrame(sessionId, "held-note-1"), streamStop(sessionId), { ...successFrame(sessionId, ids.success), user_message_uuid: crypto.randomUUID() }]));
+        await until(() => attempts.length === 1);
+        await until(() => port.unreducedFrames === 0);
+        expect(largest).toBeLessThanOrEqual(HELD_BYTES);
+        expect(fixture.held()!.bytes).toBeLessThanOrEqual(HELD_BYTES);
+        expect(deltaText(home, sessionId)).toBe("");
+        admit(decision === "committed");
+        await Promise.all(attempts);
+        if (decision === "committed") {
+          expect(settled).toEqual([null]);
+          expect(fixture.trail()).toEqual(["status:unhosted"]);
+          expect(deltaText(home, sessionId)).toBe("");
+        } else {
+          expect(settled[0]).toBeInstanceOf(Error);
+          await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+          expect(deltaText(home, sessionId)).toBe(`world${deltas.map(frame => (frame.event.delta as { text: string }).text).join("")}`);
+          expect(notesOf(home, sessionId)).toHaveLength(1);
+          expect(terminals(home, sessionId).filter(event => event.claudeResultUuid === ids.success)).toHaveLength(1);
+          expect(await host.health()).toMatchObject({ status: "idle" });
+        }
+        expect(largest).toBeLessThanOrEqual(HELD_BYTES);
+        expect(fixture.held()).toBeNull();
+        observe.mockRestore();
+      } finally { admit(false); await Promise.all(attempts); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    /* The head frame of an unpinned sequence always passes, because one that overflows the sequence settles it
+       live. When the stop starts after such a frame was accepted, it cannot be held, and it cannot be written. */
+    (native ? test : test.skip).each([
+      { decision: "committed" as const },
+      { decision: "refused" as const },
+    ])("a lone frame that overflows the hold waits unread when the stop starts before its reducer ran ($decision)", async ({ decision }) => {
+      let admit: (recorded: boolean) => void = () => {};
+      const attempts: Promise<void>[] = [];
+      const settled: Array<Error | null> = [];
+      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const fixture = await proofFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.messageB));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+      }, { captureProcessTree: () => ({ identities: [root], unresolved: [] }) }, true);
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        const port = host as unknown as { unreducedFrames: number };
+        const first = streamText(sessionId, "a".repeat(100_000));
+        child.emitJson(first);
+        await until(() => fixture.held()!.bytes > 100_000);
+        host.setTerminationCapture(() => new Promise<boolean>(resolve => { admit = resolve; }));
+        child.stdout.once("data", () => { attempts.push(host.release().then(() => { settled.push(null); }, reason => { settled.push(reason as Error); })); });
+        const big = streamText(sessionId, "b".repeat(200_000));
+        child.stdout.write(wireOf([big, streamStop(sessionId), successFrame(sessionId, ids.success)]));
+        await until(() => attempts.length === 1);
+        await until(() => port.unreducedFrames === 0);
+        await Bun.sleep(50);
+        expect(fixture.held()!.bytes).toBeLessThanOrEqual(HELD_BYTES);
+        expect(fixture.held()!.frames).toHaveLength(3);
+        expect(deltaText(home, sessionId)).toBe("");
+        admit(decision === "committed");
+        await Promise.all(attempts);
+        if (decision === "committed") {
+          expect(settled).toEqual([null]);
+          expect(fixture.trail()).toEqual(["status:unhosted"]);
+          expect(deltaText(home, sessionId)).toBe("");
+        } else {
+          expect(settled[0]).toBeInstanceOf(Error);
+          await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+          expect(deltaText(home, sessionId)).toBe(`world${(first.event.delta as { text: string }).text}${(big.event.delta as { text: string }).text}`);
+          expect(terminals(home, sessionId).filter(event => event.claudeResultUuid === ids.success)).toHaveLength(1);
+          expect(await host.health()).toMatchObject({ status: "idle" });
+        }
+        expect(fixture.held()).toBeNull();
+      } finally { admit(false); await Promise.all(attempts); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    /* Counterexample to dropping a discarded stream's tail: a stream that had finished leaves nothing to drop,
+       so work that owes nothing to the discarded stream is still written once, before the host is released. */
+    test("a committed stop drops no frame of a stream that had already finished", async () => {
+      const pending = await pendingStop();
+      const { fixture } = pending;
+      try {
+        const { child, home, sessionId } = fixture;
+        const close = child.kill.bind(child);
+        child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
+          setImmediate(() => { child.emitJson(noteFrame(sessionId, "held-note-9")); setTimeout(() => close(signal), 20); });
+          return true;
+        };
+        pending.decide(true);
+        await Promise.all(pending.attempts);
+        expect(pending.settled).toEqual([null, null]);
+        expect(fixture.trail()).toEqual(["note:held-note-9", "status:unhosted"]);
+        expect(deltaText(home, sessionId)).toBe("");
+      } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
   });
 
   /** All delta text and sequences `host.attach(after)` yields up to the ledger's tail. */
