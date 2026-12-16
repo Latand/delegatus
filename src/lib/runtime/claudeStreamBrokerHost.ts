@@ -1062,8 +1062,20 @@ const REPLAYED_IDENTITY_LIMIT = 256;
  * exactly once, in place, whatever the stream turns out to be.
  */
 type HeldFrame = { line: string; owned: boolean };
-/** The ordered frames of a stream whose first frame named no input while stored work could still be replayed. */
-type HeldStream = { messageId: string | null; frames: HeldFrame[]; bytes: number; stopped: boolean; decided: boolean; timer: ReturnType<typeof setTimeout> | null };
+/**
+ * Where a held sequence stands. `open`: nothing has attributed it. `live` and
+ * `replay`: a frame decided it while the stop was being admitted; the decision
+ * is applied, once, when the release is settled, and every later frame waits
+ * behind it in wire order.
+ */
+type HeldVerdict = "open" | "live" | "replay";
+/**
+ * The ordered frames of a stream whose first frame named no input while stored work could still be replayed.
+ * `bytes` counts UTF-8 bytes. `deadline` is absolute: the first held frame fixes it and nothing postpones it.
+ * `replayMark` is how many replay identities had been decided when the stream began; an identity decided
+ * before that cannot be the stream's own attribution.
+ */
+type HeldStream = { messageId: string | null; frames: HeldFrame[]; bytes: number; stopped: boolean; verdict: HeldVerdict; deadline: number; replayMark: number; timer: ReturnType<typeof setTimeout> | null };
 
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
@@ -1208,7 +1220,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** Stdout is paused because a pinned held sequence is full; only a refused release resumes it. */
   private heldStdoutPaused = false;
   /** Identities decided to be replays, kept for the life of the host so a later frame of the same message agrees. */
-  private readonly replayedIdentities = new Set<string>();
+  private readonly replayedIdentities = new Map<string, number>();
+  /** Distinct replay identities decided so far; each identity keeps the number it was first decided under. */
+  private replayDecisions = 0;
   /** The command still owns the stream after its evidence promise settles. */
   private manualCompaction: PendingCompaction | null = null;
   private lastResultUuid: string | null = null;
@@ -2879,12 +2893,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       /* While shutdown is being admitted the held sequence cannot be written, so
          it cannot grow past its bound either: unread frames wait in the pipe. */
-      if (this.releasing && this.heldStream && this.heldSequenceFull(this.heldStream, newline)) {
+      const line = this.stdoutBuffer.slice(0, newline);
+      if (this.releasing && this.heldStream && this.heldSequenceFull(this.heldStream, Buffer.byteLength(line))) {
         this.heldStdoutPaused = true;
         this.child.stdout.pause();
         return;
       }
-      const line = this.stdoutBuffer.slice(0, newline);
       this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
       if (Buffer.byteLength(line) > MAX_LINE_BYTES) return this.fail(new Error("Claude emitted an oversized JSONL frame"));
       if (line) {
@@ -2895,7 +2909,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           try { envelope = record(JSON.parse(line)); } catch { /* normal parser refuses it below */ }
           // New requests belong after preceding result boundaries. Responses
           // to controls already in flight must remain serviceable during I/O.
-          const orderedControl = (this.nativeBoundaryPending > 0 || this.nativeControlPending > 0)
+          // While a stream awaits attribution a request is one of the frames that
+          // attribute it, so it keeps its place behind everything the stream sent before it.
+          const orderedControl = (this.nativeBoundaryPending > 0 || this.nativeControlPending > 0 || this.startup !== null || this.heldStream !== null)
             && ["control_request", "control_cancel_request"].includes(String(envelope?.type));
           if (!orderedControl && ["control_request", "control_response", "control_cancel_request"].includes(String(envelope?.type))) {
             const handled = this.acceptMessage(line);
@@ -3057,11 +3073,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         }
         // Stored work could still be replayed here, and only the assistant frame
         // that ends this stream may name its input. Write none of it before then.
-        if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()) {
-          this.heldStream = { messageId, frames: [{ line, owned: true }], bytes: line.length, stopped: false, decided: false, timer: null };
-          this.armHeldStreamTimer(this.heldStream);
-          return;
-        }
+        if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()
+          && this.beginHeldStream(messageId, line)) return;
         this.assistantCandidate = main && assistant?.role === "assistant" && !this.manualCompaction
           ? { id: stringField(assistant, "id"), userUuid }
           : null;
@@ -3228,10 +3241,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private rememberReplay(messageId: string | null, userUuid: string | null): void {
     for (const key of [messageId && `message:${messageId}`, userUuid && this.replaysStoredInput(userUuid) && `input:${userUuid}`]) {
       if (!key) continue;
+      const decided = this.replayedIdentities.get(key) ?? ++this.replayDecisions;
       this.replayedIdentities.delete(key);
-      this.replayedIdentities.add(key);
+      this.replayedIdentities.set(key, decided);
     }
-    while (this.replayedIdentities.size > REPLAYED_IDENTITY_LIMIT) this.replayedIdentities.delete(this.replayedIdentities.values().next().value!);
+    while (this.replayedIdentities.size > REPLAYED_IDENTITY_LIMIT) this.replayedIdentities.delete(this.replayedIdentities.keys().next().value!);
   }
 
   /** A stored delivery proof or a completed turn exists that the resumed CLI could replay. */
@@ -3239,6 +3253,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return this.lastResultUuid !== null || this.deliveries.some(state => state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary);
   }
 
+  /** Starts holding a stream; an opening frame larger than the whole bound is never held. */
+  private beginHeldStream(messageId: string | null, line: string): boolean {
+    const bytes = Buffer.byteLength(line);
+    if (bytes > HELD_STREAM_BYTES) return false;
+    const held: HeldStream = { messageId, frames: [{ line, owned: true }], bytes, stopped: false, verdict: "open",
+      deadline: Date.now() + this.heldStreamMs, replayMark: this.replayDecisions, timer: null };
+    this.heldStream = held;
+    this.armHeldStreamTimer(held);
+    return true;
+  }
+
+  /** The clock runs to the sequence's one absolute deadline; no frame restarts it. */
   private armHeldStreamTimer(held: HeldStream): void {
     if (held.timer) clearTimeout(held.timer);
     held.timer = setTimeout(() => {
@@ -3246,85 +3272,101 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // A pinned sequence is written by nothing until the release is decided.
       if (this.heldStream !== held || this.releasing) return;
       this.scheduleHeldFlush(held);
-    }, this.heldStreamMs);
+    }, Math.max(0, held.deadline - Date.now()));
     held.timer.unref?.();
   }
 
-  /** Writes the sequence live behind the frames already queued, as the frame that decides it would. */
+  /**
+   * Applies the sequence's outcome live behind the frames already queued, as the
+   * frame that decides it would: the verdict a pinned frame recorded, else live.
+   */
   private scheduleHeldFlush(held: HeldStream): void {
-    const flush = () => { if (this.heldStream === held && !this.releasing) this.flushHeldStream(); };
+    const flush = () => { if (this.heldStream === held && !this.releasing) this.settleHeldStream(held.verdict === "replay" ? "replay" : "live"); };
     if (this.nativeWriter) void this.enqueueNative(async () => flush(), false).catch(error => this.noteNativeFailure("reducer", error));
     else flush();
   }
 
-  private heldSequenceFull(held: HeldStream, lineLength = 0): boolean {
-    return held.frames.length >= HELD_STREAM_FRAMES || held.bytes + lineLength > HELD_STREAM_BYTES;
+  /** Whether one more frame of `lineBytes` UTF-8 bytes would pass the bound. */
+  private heldSequenceFull(held: HeldStream, lineBytes = 0): boolean {
+    return held.frames.length >= HELD_STREAM_FRAMES || held.bytes + lineBytes > HELD_STREAM_BYTES;
   }
 
   private holdFrame(held: HeldStream, line: string, owned: boolean): void {
     held.frames.push({ line, owned });
-    held.bytes += line.length;
-    this.armHeldStreamTimer(held);
+    held.bytes += Buffer.byteLength(line);
   }
 
   /**
-   * Takes a frame into the held sequence, or settles the sequence with it. One
-   * ordered, bounded sequence owns every frame that arrived since the stream
-   * began, so each exit settles all of them the same way:
-   * - The assistant frame that names the stream as a replay drops the stream's
-   *   own frames and writes the rest, in order, once.
-   * - Any other deciding frame, the time bound and the size bound make the
-   *   stream live: every frame is written first, in wire order, then that frame.
-   * - While shutdown is being admitted nothing is written and nothing is
-   *   dropped; the sequence waits for the release to be decided.
+   * What one frame does to a held sequence. One ordered, bounded sequence owns
+   * every frame that arrived since the stream began, so each exit settles all of
+   * them the same way:
+   * - own: the stream's own text, kept in order;
+   * - keep: a frame that belongs to no stream (a task notification, anything
+   *   after the sequence was decided), kept in place and written exactly once;
+   * - pass: says nothing about the stream, so it is handled on its own;
+   * - replay: the assistant frame that names the stream as a replay;
+   * - live: any other deciding frame, the size bound included.
    * A replay names the stream only by identity: the message id the stream began
    * with, or, where either side names none, an input a stored proof names. A
-   * replay of a different message never consumes it.
+   * replay of a different message never consumes it, and neither does a copy of
+   * a replay that was decided before the stream began: that copy is dropped on
+   * its own and the stream waits for its own attribution or bound.
    */
-  private resolveHeldStream(message: JsonObject, line: string, type: string | null): boolean {
-    const held = this.heldStream!;
+  private heldFrameAct(held: HeldStream, message: JsonObject, line: string, type: string | null): "own" | "keep" | "pass" | "replay" | "live" {
+    const notification = type === "system" && (message.subtype === "task_started" || message.subtype === "task_notification");
+    // Answers to the host's own requests and status frames say nothing about the stream.
+    if (!notification && type !== "user" && type !== "result" && type !== "control_request" && type !== "control_cancel_request"
+      && type !== "stream_event" && type !== "assistant") return "pass";
+    // A decided sequence waits whole for its release to be settled.
+    if (held.verdict !== "open") return "keep";
+    const pinned = this.releasing;
     const main = this.mainAssistantEnvelope(message);
-    const roomFor = !this.heldSequenceFull(held, line.length);
-    if (type === "stream_event" && main && !held.stopped) {
-      const kind = stringField(record(message.event), "type");
-      if (kind !== "message_start" && (roomFor || this.releasing)) {
-        this.holdFrame(held, line, true);
-        if (kind === "message_stop") held.stopped = true;
-        return true;
-      }
-    }
-    if (type === "system" && (message.subtype === "task_started" || message.subtype === "task_notification")) {
-      // Wire order: a notification that followed held text stays behind it.
-      if (roomFor || this.releasing) { this.holdFrame(held, line, false); return true; }
-      this.flushHeldStream();
-      return false;
-    }
+    const roomFor = !this.heldSequenceFull(held, Buffer.byteLength(line));
+    if (type === "stream_event" && main && !held.stopped && stringField(record(message.event), "type") !== "message_start" && (roomFor || pinned)) return "own";
+    // Wire order: a notification that followed held text stays behind it.
+    if (notification) return roomFor || pinned ? "keep" : "live";
     if (type === "assistant" && main) {
       const assistant = record(message.message);
-      const messageId = stringField(assistant, "id");
-      const userUuid = stringField(message, "user_message_uuid");
-      const idsAgree = held.messageId !== null
-        ? messageId === null || messageId === held.messageId
-        : messageId === null || userUuid !== null && this.replaysStoredInput(userUuid);
-      if (assistant?.role === "assistant" && idsAgree && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) {
-        this.rememberReplay(messageId ?? held.messageId, userUuid);
-        this.settleHeldStream("replay");
-        return true;
+      if (assistant?.role === "assistant") {
+        const messageId = stringField(assistant, "id");
+        const userUuid = stringField(message, "user_message_uuid");
+        const idsAgree = held.messageId !== null
+          ? messageId === null || messageId === held.messageId
+          : messageId === null || userUuid !== null && this.replaysStoredInput(userUuid);
+        const identity = messageId ? `message:${messageId}` : userUuid ? `input:${userUuid}` : null;
+        const decidedBefore = identity !== null && (this.replayedIdentities.get(identity) ?? Number.POSITIVE_INFINITY) <= held.replayMark;
+        if (idsAgree && !decidedBefore && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) return "replay";
+        // A replay of another message, or a known copy, is dropped on its own.
+        if (this.replaysMessage(messageId, userUuid)) return "pass";
       }
-      // A replay of another message is dropped on its own; the held stream still waits for its own frame.
-      if (assistant?.role === "assistant" && this.replaysMessage(messageId, userUuid)) return false;
     }
-    if (type === "user" && this.provenHistoricalEcho(message)) return false;
-    // Answers to the host's own requests and status frames say nothing about the stream.
-    if (type === "user" || type === "result" || type === "control_request" || type === "control_cancel_request"
-      || type === "stream_event" || type === "assistant") {
-      if (this.releasing) { held.decided = true; this.holdFrame(held, line, false); return true; }
-      this.flushHeldStream();
-    }
-    return false;
+    if (type === "user" && this.provenHistoricalEcho(message)) return pinned ? "keep" : "pass";
+    return "live";
   }
 
-  private flushHeldStream(): void { this.settleHeldStream("live"); }
+  private resolveHeldStream(message: JsonObject, line: string, type: string | null): boolean {
+    const held = this.heldStream!;
+    const act = this.heldFrameAct(held, message, line, type);
+    if (act === "pass") return false;
+    if (act === "own" || act === "keep") {
+      this.holdFrame(held, line, act === "own");
+      if (act === "own" && stringField(record(message.event), "type") === "message_stop") held.stopped = true;
+      return true;
+    }
+    if (act === "replay") {
+      const assistant = record(message.message);
+      this.rememberReplay(stringField(assistant, "id") ?? held.messageId, stringField(message, "user_message_uuid"));
+    }
+    // While shutdown is being admitted nothing is written: the decision is
+    // recorded and every later frame follows it, in order, until the release is settled.
+    if (this.releasing) {
+      held.verdict = act;
+      if (act === "live") this.holdFrame(held, line, false);
+      return true;
+    }
+    this.settleHeldStream(act);
+    return act === "replay";
+  }
 
   /**
    * The one place a held sequence ends. "live" writes every frame in order;
@@ -3338,6 +3380,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (held.timer) clearTimeout(held.timer);
     held.timer = null;
     if (decision === "drop") return;
+    // What is left of a replayed message's stream is the replay's too.
+    if (decision === "replay" && !held.stopped) this.assistantCandidate = "replay";
     const wasFlushing = this.flushingHeldStream;
     this.flushingHeldStream = true;
     try {
@@ -3375,12 +3419,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (held?.timer) { clearTimeout(held.timer); held.timer = null; }
   }
 
-  /** The release was refused and the child goes on: the sequence resumes whole, with a fresh time bound. */
+  /** The release was refused and the child goes on: the sequence resumes whole, still under its one deadline. */
   private unpinHeldStream(): void {
     const held = this.heldStream;
-    // A frame that would have decided it arrived while pinned: decide it now, in order.
-    if (held?.decided) this.scheduleHeldFlush(held);
-    else if (held) this.armHeldStreamTimer(held);
+    if (held) {
+      // A verdict recorded while pinned, or a deadline that passed meanwhile, is applied now, in order.
+      if (held.verdict !== "open" || Date.now() >= held.deadline) this.scheduleHeldFlush(held);
+      else this.armHeldStreamTimer(held);
+    }
     if (this.heldStdoutPaused && !this.dead && !this.released) {
       this.heldStdoutPaused = false;
       this.child.stdout.resume();
