@@ -51,7 +51,9 @@ def parse_args():
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="exclude files in addition to .dgignore")
     p.add_argument("--only", action="append", default=[], metavar="PATH", help="send only this file or folder relative to the project (repeatable, keeps privacy filters)")
     p.add_argument("--tracked-only", action="store_true", help="Git tracked files only, including current edits")
-    p.add_argument("--timeout", type=int, default=3600, help="timeout in seconds (default 3600)")
+    p.add_argument("--timeout", type=int, default=3600, help="execution timeout in seconds (default 3600)")
+    p.add_argument("--queue-timeout", type=int, metavar="SECONDS",
+                   help="slot and cache wait budget, separate from execution (default 10800, --light 3600)")
     p.add_argument("--list", action="store_true", help="print the file list locally without sending it")
     p.add_argument("--json", action="store_true", help="use JSON for receipt lines on stderr")
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -69,7 +71,7 @@ def parse_args():
             opts.command.pop(0)
     if opts.action == "run" and not opts.command and not opts.list:
         p.error("supply a command after --")
-    if opts.action != "run" and (opts.list or opts.no_cache or opts.clean_after or opts.cache or opts.only or opts.light):
+    if opts.action != "run" and (opts.list or opts.no_cache or opts.clean_after or opts.cache or opts.only or opts.light or opts.queue_timeout is not None):
         p.error("run options cannot be combined with maintenance commands")
     if opts.no_cache and opts.clean_after:
         p.error('choose --no-cache or --clean-after, not both')
@@ -77,6 +79,10 @@ def parse_args():
         p.error("use letters, digits, dashes, dots and underscores for the project name")
     if not 1 <= opts.timeout <= 86400:
         p.error("timeout must be between 1 and 86400 seconds")
+    if opts.queue_timeout is None:
+        opts.queue_timeout = 3600 if opts.light else 10800
+    if not 1 <= opts.queue_timeout <= 86400:
+        p.error("queue timeout must be between 1 and 86400 seconds")
     return opts
 
 
@@ -190,6 +196,8 @@ def main():
     req = dict(v=VERSION, action=cfg.action, project=proj, tree=tree, files=rows, argv=cfg.command,
                image="vm:docker" if cfg.docker else cfg.image, net=cfg.net, mounts=cfg.cache, transient=cfg.no_cache,
                clean_after=cfg.clean_after, timeout=cfg.timeout, light=cfg.light)
+    if cfg.action == "run":
+        req["queue_timeout"] = cfg.queue_timeout
     if cfg.action == "run" and not cfg.json:
         print(f"dg-run: {len(rows)} files, skipped {skipped}, tree {tree[:12]}", file=sys.stderr, flush=True)
     # No command, filename, key material or project content is sent as SSH arguments.

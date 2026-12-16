@@ -229,6 +229,8 @@ def validate(req):
     require(isinstance(argv, list) and argv and argv[0] and all(isinstance(x, str) and "\0" not in x for x in argv), "invalid command")
     require(req["image"] == VM_MODE or (IMAGE.fullmatch(req["image"]) and "//" not in req["image"] and ".." not in req["image"]), "use a fully qualified image name")
     require(type(req["timeout"]) is int and 1 <= req["timeout"] <= 86400, "invalid timeout")
+    budget = req.get("queue_timeout", 3600)
+    require(type(budget) is int and 1 <= budget <= 86400, "invalid queue timeout")
     require(all(type(req[k]) is bool for k in ("net", "transient", "clean_after")), "invalid switch")
     require(type(req.get("light", False)) is bool, "invalid runner size")
     require(not (req.get("light") and req["image"] == VM_MODE), "VM requires a regular slot")
@@ -379,12 +381,12 @@ def try_admit(rows, key, job, pool):
 
 
 @contextlib.contextmanager
-def admission(key, job, pool, announce):
+def admission(key, job, pool, announce, budget=3600):
     with dispatch_lock():
         ticket = ROOT/"waiting"/f"{time.monotonic_ns():020d}-{pool}-{key}-{job}"
         record = ticket.open("xb")
         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    end = time.monotonic()+3600
+    end = time.monotonic() + budget
     claims = None
     shown, last_notice = None, 0
     try:
@@ -393,6 +395,8 @@ def admission(key, job, pool, announce):
                 raise Cancelled()
             with dispatch_lock():
                 rows = waiting()
+                if time.monotonic() >= end:
+                    break
                 claims, reason = try_admit(rows, key, job, pool)
                 if claims:
                     # The original open file stays locked across the rename,
@@ -410,10 +414,13 @@ def admission(key, job, pool, announce):
                         "capacity": f"waiting for a free {pool} slot, all {limit} busy"}[reason]
                 announce(f"{text}, {pool} queue #{q['position']}, waited {q['seconds']}s, job {job}")
                 shown, last_notice = reason, time.monotonic()
-            if select.select([SOURCE], [], [], .5)[0]:
+            remaining = max(0, end - time.monotonic())
+            if select.select([SOURCE], [], [], min(.5, remaining))[0]:
                 raise Cancelled()
-        if not claims:
-            raise ProtocolError("timed out after one hour in the runner queue")
+        if not claims or time.monotonic() >= end:
+            raise ProtocolError(f"job {job}: {pool} queue timeout after {budget}s, command did not start")
+        if select.select([SOURCE], [], [], 0)[0]:
+            raise Cancelled()
         yield claims
     finally:
         try:
@@ -872,8 +879,11 @@ def serve():
         light = req.get("light", False)
         label = "light" if light else "regular"
         info["profile"] = "docker" if req["image"] == VM_MODE else label
+        info["queue_timeout"] = req.get("queue_timeout", 3600)
         announce(f"requesting {label} slot for project {key[:12]}, job {info['id']}")
-        with admission(key, info["id"], label, announce) as (project_lease, slot):
+        requested = time.monotonic()
+        with admission(key, info["id"], label, announce, info["queue_timeout"]) as (project_lease, slot):
+            info["queue_seconds"] = round(time.monotonic() - requested, 3)
             settle_jobs(key)
             code = run(req, sizes, total, info, announce, project_lease, slot)
         message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
