@@ -945,15 +945,12 @@ test("phone: switching project through the project sheet paints the revisited bo
   expect(probe.snapshot().mounts.BranchPane ?? 0).toBe(1);
 });
 
-test("phone: the bar's badge counts every project's waits, the one list the Legatus sheet behind it holds", async () => {
-  /* Since slice 4 of docs/design/legatus/build-plan.md the ⚠ counts what the
-     desktop's «Needs you» counts, every project's, and opens the Legatus
-     column as a sheet that lists each of them: a wait in another project is
-     reached from there, not from the board under the bar. A pipeline waiting
-     on a decision is a wait like any other. */
+test("phone: workers' questions and a stopped lane are no forms: the bar draws no ⚠, and the board under it marks its own project's question alone", async () => {
+  /* The ⚠ counts what the desktop's «Needs you» counts, the forms that wait
+     for an answer (operator, 2026-12-04). A worker's question stays on its
+     card, and a lane waiting on a decision goes to its seat. */
   mobile = true;
-  /* Workers that ask in projects with no seat: «Needs you» holds their
-     questions (docs/design/legatus/build-plan.md, slice 1). */
+  /* Workers that ask in projects with no seat. */
   const worker = { kind: "spawn", role: "builder", depth: 1, parentConversationId: null, reviewsConversationId: null, memberships: [] } as unknown as NonNullable<FileEntry["durableLineage"]>;
   const asked = (path: string) => ({ kind: "question", toolUseId: `tool-${path}`, transcriptPath: path, pid: 1, askedAt: new Date(4_102_487_400_000).toISOString(), questions: [{ question: "Which layout stays?", header: "Layout", multiSelect: false, options: [] }] }) as unknown as FileEntry["pendingQuestion"];
   waiting = [
@@ -977,29 +974,12 @@ test("phone: the bar's badge counts every project's waits, the one list the Lega
 
   const host = await mountViewer("alpha");
   await until(() => onBoard(host) && boardRow(host, "/sessions/alpha/waiting.jsonl") !== null);
-  const badge = () => host.querySelector("[data-mobile2-attention-count]");
-  await until(() => badge() !== null);
-
-  /* This project's queued conversation, the other project's and this project's lane: three. */
-  expect(badge()!.getAttribute("data-mobile2-attention-count")).toBe("3");
-  /* The board under the bar still shows its own project's two. */
-  const queuedRows = Array.from(host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-needs="1"]'));
-  expect(queuedRows).toHaveLength(2);
+  /* The board under the bar marks its own project's question; the stopped lane is its seat's. */
+  await until(() => host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-needs="1"]').length === 1);
+  expect(host.querySelector('[data-phone-kanban] [data-phone-card-pipeline="pipeline_alpha_lane"]')?.getAttribute("data-needs") ?? null).toBeNull();
   expect(host.querySelector('[data-phone-card-agent="/sessions/beta/waiting.jsonl"]')).toBeNull();
-
-  /* The sheet the badge opens lists all three, in the same words. */
-  await click(badge()!);
-  const sheet = host.querySelector('[data-mobile2-sheet="attention"]')!;
-  expect(sheet).not.toBeNull();
-  expect(sheet.querySelector("[data-legatus-sheet]")).not.toBeNull();
-  expect(sheet.textContent).toContain("Alpha needs a decision");
-  expect(sheet.textContent).toContain("Beta needs a decision");
-  expect(sheet.textContent).toContain("Rebuild the board status projection");
-  expect(sheet.querySelectorAll('[data-legatus-wait="conversation"]')).toHaveLength(2);
-  expect(sheet.querySelectorAll('[data-legatus-wait="pipeline"]')).toHaveLength(1);
-  /* Each waiting conversation says how long it has waited, as the panel these rows replace did. */
-  expect(sheet.querySelectorAll('[data-legatus-wait="conversation"] [data-attention-age]')).toHaveLength(2);
-  expect(sheet.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("3");
+  expect(host.querySelector("[data-mobile2-open='attention']")).toBeNull();
+  expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
 });
 
 

@@ -57,7 +57,7 @@ which are the separate environment variables the operator meets.
 
 **Every key path is write-only by design.** The reader comments say so in four
 places: «never logged, never returned by a route»
-(`src/lib/asks/settings.ts:13-17`), «never answered back … There is no GET on
+(`src/lib/keys/openRouter.ts`), «never answered back … There is no GET on
 this path» (`src/app/api/transcribe/key/route.ts:12-17`), «Write-only»
 (`src/app/api/voice-companion/key/route.ts:8`), «Never read into an input»
 (`OpenRouterKeyField.tsx:5-7`). R2–R5 reverse that invariant on purpose. §5
@@ -76,7 +76,7 @@ read at the moment of the call so a change needs no restart.
 
 | Key | Variable | File | Read at | Written today by | Used by | Portable |
 |-----|----------|------|---------|------------------|---------|----------|
-| OpenRouter | `OPENROUTER_API_KEY` | `<config>/openrouter-api-key` (0600, atomic) | `src/lib/asks/settings.ts:91-112` | Settings → key page, `src/app/api/asks-you/key/route.ts:15-41`; writer `settings.ts:115-138` | «Питає вас» classifier, shared memory; `scripts/memory-selection.ts:631` (env only) | yes |
+| OpenRouter | `OPENROUTER_API_KEY` | `<config>/openrouter-api-key` (0600, atomic) | `src/lib/keys/openRouter.ts` | Settings → «Keys», writer `src/lib/keys/openRouter.ts` (the «Питає вас» key route was removed on 2026-12-04) | shared memory; `scripts/memory-selection.ts:631` (env only) | yes |
 | OpenAI | `OPENAI_API_KEY` | `<config>/openai-api-key` (0600) | `src/lib/ttsBackend.ts:59-61`; `src/lib/voiceCompanion/storage.ts:342-371` | voice companion dialog, `voice-companion/key/route.ts:9-19`; writer `storage.ts:347-351` | voice companion (API backend), read-aloud via OpenAI | yes |
 | ElevenLabs | `ELEVENLABS_API_KEY` | `<config>/elevenlabs-api-key` (0600) | `src/lib/transcribeBackend.ts:116-125` (TTS reuses it, `ttsBackend.ts:6`) | setup guide voice step, `transcribe/key/route.ts:18-46`; writer `transcribeBackend.ts:74-76` | live dictation, read-aloud | yes |
 | Soniox | `SONIOX_API_KEY` | `<config>/soniox-api-key` (0600) | `transcribeBackend.ts:128-137` | same route as ElevenLabs | live dictation, read-aloud | yes |

@@ -1,6 +1,6 @@
 import type { Pipeline, PipelineEdgeKind, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { latestAttempt, stageFailEdgeRoundsUsed, stagePromptExtra, type StageChipState } from "@/components/pipelines/pipelineModel";
-import { failEdgeMaxRounds, terminalReviewBudgetSpent } from "@/lib/pipelines/failEdgeBudget";
+import { failEdgeMaxRounds, terminalReviewBudgetSpent, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 
 import { graphOrder, operationalAttempts, type StageView } from "./pipelineGraph";
 
@@ -134,7 +134,7 @@ export interface PipelineActionOption {
  * own preconditions would give (`patchPipeline`): a draft is only started or
  * edited elsewhere, an ended pipeline takes nothing, pause and resume swap,
  * retry and skip apply to the stage a `needs_decision` pipeline waits on, and
- * taking the head as it is (`accept-head`, #2187) applies to `needs_review`.
+ * taking the head as it is (`accept-head`, #2187) applies to `needs_review` and legacy terminal review parks.
  * New continuation grants are refused by the fixed budget rule.
  */
 export function pipelineActionOptions(pipeline: Pipeline): PipelineActionOption[] {
@@ -152,7 +152,7 @@ export function pipelineActionOptions(pipeline: Pipeline): PipelineActionOption[
     { action: "skip-stage", refusal: general ?? (terminalReviewBudgetSpent(decisionAttempt) ? "no-decision" : decisionStage ? null : "no-decision"), stageId: decisionStage, attempt },
     { action: "close", refusal: general, stageId: null, attempt: null },
     { action: "continue-review", refusal: general ?? "budget-fixed", stageId: null, attempt: null },
-    { action: "accept-head", refusal: general ?? (pipeline.state === "needs_review" ? null : "no-review"), stageId: null, attempt: null },
+    { action: "accept-head", refusal: general ?? (pipeline.state === "needs_review" || terminalReviewPark(pipeline) ? null : "no-review"), stageId: null, attempt: null },
     /* A completed lane's stopped merge (#2187 §4.6): tried again, or left
        with its PR open, which is a dismissal of the need. */
     { action: "retry-merge", refusal: pipeline.state === "completed" && (pipeline.merge?.state === "blocked" || pipeline.merge?.state === "cancelled") ? null : "no-merge", stageId: null, attempt: null },
@@ -171,7 +171,7 @@ export function actionObserved(action: PipelineActionKind, stageId: string | nul
   if (action === "resume") return now.state !== "paused" && !pipelineEnded(now);
   if (action === "close") return now.state === "closed";
   if (action === "continue-review") return now.state !== "needs_review" && now.state !== "needs_decision";
-  if (action === "accept-head") return now.state !== "needs_review";
+  if (action === "accept-head") return now.state !== "needs_review" && !terminalReviewPark(now);
   if (action === "retry-merge") return now.merge !== undefined && now.merge.state !== "blocked" && now.merge.state !== "cancelled";
   if (action === "dismiss") return Boolean(now.dismissedAt);
   return now.state !== "needs_decision" || now.cursor?.stageId !== stageId;

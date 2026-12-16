@@ -140,7 +140,7 @@ function masked(value: string, key: string, bare: boolean): boolean {
 // Credential names the shared archive classifier leaves as data. A key with
 // surrounding whitespace or separators names the same field. `pin: true` and
 // `otp: 3` stay data through masked(), as for every other credential key.
-const OWNER_CREDENTIAL_FIELD = /(?:^|_)(?:pass(?:_?phrases?|codes?)?|pins?|otps?|mnemonics?|seed_?phrases?|(?:signing|encryption|master)_?keys?|(?:secret_?)?access_?keys?|passwords?_(?:confirmation|confirm|again|repeat|new|old|current|plain(?:text)?|raw|input|text))(?:_?(?:value|hash))?$/i;
+const OWNER_CREDENTIAL_FIELD = /(?:^|_)(?:pass(?:_?(?:phrases?|codes?))?|pins?|otps?|mnemonics?|seed_?phrases?|(?:signing|encryption|master)_?keys?|(?:secret_?)?access_?keys?|passwords?_(?:confirmation|confirm|again|repeat|new|old|current|plain(?:text)?|raw|input|text))(?:_?(?:value|hash))?$/i;
 function credentialKey(key: string): boolean {
   const trimmed = key.replace(/^[\s_.:=-]+|[\s_.:=-]+$/g, "");
   if (sensitiveKey(key) || sensitiveKey(trimmed)) return true;

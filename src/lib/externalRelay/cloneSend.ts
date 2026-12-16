@@ -21,7 +21,9 @@ export interface CloneMethodInput {
 /** Legacy text producers keep their existing required fields. */
 export interface CloneSendInput extends CloneMethodInput { text: string; parse_mode: "HTML" | null }
 export type CloneSendResult = { kind: "sent"; messageId: number; messageIds?: number[]; messageKey: string; sentAt: number; replayed: boolean }
-  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; destinationRefused?: true; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported" }
+  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; destinationRefused?: true; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported";
+    /** HTTP status of a Relay answer whose `key_state` was `unused`: Relay's own proof that nothing was delivered under this key. */
+    unusedKeyStatus?: number }
   | { kind: "uncertain"; cause?: "send_uncertain" | "idempotency_conflict" };
 const receipt = z.object({ message_id: z.number().int().positive(), message_key: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   message_ids: z.array(z.number().int().positive()).min(1).max(10).optional(),
@@ -49,6 +51,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
         : error.code === "clone_inactive" || error.code === "clone_not_in_chat" ? "bot_not_in_chat" : unused[error.status] ?? "telegram_failed";
       return { kind: "refused", code, fallback: code !== "rate_limited",
         ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
+        unusedKeyStatus: error.status,
         ...(code === "rate_limited" ? { retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) } : {}),
         ...(["clone_inactive", "clone_not_in_chat", "not_enough_rights"].includes(error.code) ? { invalidate: "stale" as const } : {}) };
     }
@@ -71,7 +74,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
-  onPublicationRefused?: () => void;
+  onPublicationRefused?: (input: CloneMethodInput) => void | Promise<void>;
   partIndex?: number;
   now?: () => number; sleep?: (ms: number) => Promise<void>;
   payload?: CloneMethodPayload;
@@ -140,7 +143,7 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
             upload = files?.length ? cloneMultipart({ input, files }) : undefined;
             // The proved unused key leaves the unmarked send its own retry budget.
             ({ attemptMs, deadline } = timing(now()));
-            options.onPublicationRefused?.();
+            await options.onPublicationRefused?.(input);
             continue;
           }
           if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }

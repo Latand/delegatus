@@ -81,27 +81,21 @@ test("assigned bot delivers in the report topic and replays its persisted receip
   expect(count(1)).toBe(1);
 });
 
-test("reassigning a group requires document approval for its new sender", async () => {
+test("reassigning a group preserves document credential refusal", async () => {
   const folder = path.join(root, "handoff");
   fs.mkdirSync(folder, { recursive: true });
   const filename = path.join(folder, "report.txt");
   fs.writeFileSync(filename, ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
   const input = { conversationId: "conversation_writer", chat: "reports", document: { path: filename } };
-  const confirm = async (clientRequestId: string) => {
+  const send = async (clientRequestId: string) => {
     const error = await failure(() => service.sendDocument({ ...input, clientRequestId }));
     expect(error.code).toBe("document_secret");
-    return service.fileConfirmation(error.extra.confirmation!.id);
+    expect(error.extra).toEqual({ secretClass: "private_key", line: 1, location: "raw document bytes" });
   };
-  const first = await confirm("first");
-  fakes[0]!.script("sendDocument", sent(101));
-  await service.decideFileConfirmation(first.id, first.digest, true, () => {});
+  await send("first");
   await service.assignBot(String(group.id), usernames[1]);
-  const second = await confirm("reassigned");
-  expect(second.digest).not.toBe(first.digest);
-  expect(fakes.map(fake => fake.callsOf("sendDocument").length)).toEqual([1, 0]);
-  fakes[1]!.script("sendDocument", sent(102));
-  expect(await service.decideFileConfirmation(second.id, second.digest, true, () => {})).toMatchObject({ sentBy: { name: names[1] } });
-  expect(fakes.map(fake => fake.callsOf("sendDocument").length)).toEqual([1, 1]);
+  await send("reassigned");
+  expect(fakes.map(fake => fake.callsOf("sendDocument").length)).toEqual([0, 0]);
 });
 
 test("kicked assigned bot commits refusal before the next bot delivers once", async () => {
@@ -367,7 +361,7 @@ for (const [status, description, code, fallback] of [
 ] as const) {
   test(`explicit refusal ${status}/${code} fallback=${fallback}`, async () => {
     const result = refused(status, description);
-    expect(sendFailure(result as Extract<typeof result, { ok: false }>, store.chat(String(group.id))!).code).toBe(code);
+    expect(sendFailure(result as Extract<typeof result, { ok: false }>).code).toBe(code);
     fakes[0]!.script("sendMessage", result);
     fakes[1]!.script("sendMessage", sent());
     if (fallback) expect((await send("classification")).sentBy?.name).toBe(names[1]);

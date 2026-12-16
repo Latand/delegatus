@@ -5,6 +5,7 @@ import { KeyedRows, type KeyedRowsView } from "@/lib/state/keyedRows";
 import type { DocumentRow } from "@/lib/state/legacyDocumentStore";
 import { legacyDatabasePath } from "@/lib/state/legacyImport";
 import { smallStore } from "@/lib/state/smallStore";
+import { readStateCollectionSelection } from "@/lib/state/sqliteStateStore";
 
 /*
  * The reaper's durable authorship evidence (#112, #125), in `state.sqlite`,
@@ -165,8 +166,18 @@ function evidenceView(): KeyedRowsView<PathEvidence> | null {
  * reaper cycle cost a map lookup each. A store that cannot be read yields no
  * evidence, which pins every worker as unverified (fail closed).
  */
-export function readReaperEvidence(): ReaperEvidence {
+export function readReaperEvidence(paths?: readonly string[]): ReaperEvidence {
   try {
+    if (paths) {
+      const selected = readStateCollectionSelection(legacyDatabasePath(reaperStatePath()), REAPER_STATE_COLLECTION,
+        { keys: paths.map(pathname => PATH_PREFIX + pathname) });
+      const evidence = new Map(selected?.rows.map(row =>
+        [row.key.slice(PATH_PREFIX.length), evidenceOf((JSON.parse(row.valueJson) as DocumentRow).value)] as const));
+      return {
+        authored: pathname => evidence.get(pathname)?.authored === true,
+        scannedAt: pathname => evidence.get(pathname)?.scannedAt,
+      };
+    }
     const view = evidenceView();
     if (view) {
       view.rows();

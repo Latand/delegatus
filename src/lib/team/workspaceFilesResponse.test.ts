@@ -137,3 +137,37 @@ test("overlapping refresh and eviction retain the byte bound", async () => {
   await (await respond(b, scope, after)).body?.cancel();
   expect(validators).toEqual([null, null]);
 });
+
+test("a scanner cap warning and its stale status reach 200 and 304 answers, then clear after recovery", async () => {
+  const scope = scopeFor(["alpha"]);
+  let diagnostics: Record<string, string> = { "x-llv-files-warning": "memory-cap", "x-llv-files-cache": "stale" };
+  let sourceEtag = '"source-one"';
+  const respond = createWorkspaceFilesResponder(async request => {
+    if (request.headers.get("if-none-match") === sourceEtag) {
+      return new Response(null, { status: 304, headers: { etag: sourceEtag, ...diagnostics } });
+    }
+    return Response.json(board, { headers: { etag: sourceEtag, ...diagnostics } });
+  }, () => scope);
+  const request = (etag?: string) => new Request("http://localhost/api/files?view=summary", {
+    headers: etag ? { "if-none-match": etag } : {},
+  });
+  const first = await respond(request(), scope, after);
+  expect(first.status).toBe(200);
+  expect(first.headers.get("x-llv-files-warning")).toBe("memory-cap");
+  expect(first.headers.get("x-llv-files-cache")).toBe("stale");
+  const etag = first.headers.get("etag")!;
+  const unchanged = await respond(request(etag), scope, after);
+  expect(unchanged.status).toBe(304);
+  expect(unchanged.headers.get("x-llv-files-warning")).toBe("memory-cap");
+  expect(unchanged.headers.get("x-llv-files-cache")).toBe("stale");
+  // Only the two known names pass; nothing else a scanner reports does.
+  diagnostics = { "x-llv-files-warning": "unrecognized-warning-text", "x-llv-files-cache": "stale" };
+  const hostile = await respond(request(etag), scope, after);
+  expect(hostile.headers.get("x-llv-files-warning")).toBeNull();
+  expect(hostile.headers.get("x-llv-files-cache")).toBeNull();
+  diagnostics = { "x-llv-files-cache": "hit" };
+  sourceEtag = '"source-two"';
+  const recovered = await respond(request(etag), scope, after);
+  expect(recovered.headers.get("x-llv-files-warning")).toBeNull();
+  expect(recovered.headers.get("x-llv-files-cache")).toBeNull();
+});

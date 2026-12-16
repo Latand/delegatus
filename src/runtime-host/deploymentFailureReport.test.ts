@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { ViewerDeploymentStatus, ViewerHealthEvidence } from "@/lib/runtime/contracts";
 
-import { deploymentFailureReport } from "./deploymentFailureReport";
+import { adapterFailureReason, deploymentFailureReport } from "./deploymentFailureReport";
 
 const CANDIDATE = "http://127.0.0.1:19106";
 
@@ -114,6 +114,14 @@ test("a deployment that failed before any health check says so instead of render
     "no health evidence was recorded before the failure",
   ]);
   expect(deploymentFailureReport(null)).toEqual([]);
+});
+
+test("adapter refusal redacts complete root paths and EAI_AGAIN operands before clipping", () => {
+  const reason = adapterFailureReason("[deployment adapter failure] getaddrinfo EAI_AGAIN cachebox at /root/fixture owner/private cache\n");
+  expect(reason).toContain("getaddrinfo EAI_AGAIN [redacted-host]");
+  expect(reason).toContain("[redacted-path]");
+  expect(reason).not.toContain("cachebox");
+  expect(reason).not.toContain("fixture owner");
 });
 
 

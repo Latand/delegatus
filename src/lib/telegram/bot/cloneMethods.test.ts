@@ -19,6 +19,8 @@ import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, sendAsClone } from "@/lib/externalRelay/cloneSend";
 import { publishedRelayReference } from "@/lib/externalRelay/publishedReferences";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { destinationTarget } from "@/lib/externalRelay/ownerDestination.fixture";
+import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { externalRelayFile, updateRelayStore, writeRelayFile } from "@/lib/externalRelay/store";
 import { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
@@ -39,18 +41,19 @@ let limits: ReturnType<typeof cloneMethodLimits>, rights: CloneSendRights | null
 let answer: () => { status?: number; body?: unknown; drop?: boolean };
 let pdf: string, photo: string, descriptors: number, rightsReads: number;
 let relayRequests: Array<string | undefined>;
-let confirmationSequence: number;
 let advertised: boolean, limitsPresent: boolean;
+let publicationFeature: boolean;
 let targetCatalog: ReturnType<typeof cloneTargets>;
 let beforeReply: (() => Promise<void>) | null;
 let onUploadDisconnect: (() => void) | null;
 beforeEach(async () => {
   now = cloneMethodsNow; sends = []; limits = cloneMethodLimits(); rights = cloneMethodRights(); descriptors = 0; rightsReads = 0;
-  relayRequests = []; confirmationSequence = 0;
+  relayRequests = [];
   beforeReply = null;
   onUploadDisconnect = null;
   advertised = true;
   limitsPresent = true;
+  publicationFeature = false;
   targetCatalog = cloneTargets();
   const home = path.join(root, String(++sequence), "home"), state = path.join(root, String(sequence), "state"); process.env.LLV_STATE_DIR = state;
   answer = () => ({ body: { ...cloneReceipt(100 + sends.length), message_ids: [100 + sends.length] } });
@@ -59,7 +62,7 @@ beforeEach(async () => {
     req.socket.once("close", () => onUploadDisconnect?.());
     if (req.url === "/.well-known/delegatus-relay.json") {
       descriptors++; const descriptor = cloneMethodDescriptor(server.origin, limits);
-      return { body: { ...descriptor, features: advertised ? ["clone_send_methods"] : [], limits: limitsPresent ? descriptor.limits : relay.limits } };
+      return { body: { ...descriptor, features: [...(advertised ? ["clone_send_methods"] : []), ...(publicationFeature ? ["relay_publication_kind"] : [])], limits: limitsPresent ? descriptor.limits : relay.limits } };
     }
     if (req.url!.includes("include=rights")) { rightsReads++; return { body: { chats: [{ chat_id: group.id, send_rights: rights }], next_cursor: null } }; }
     if (req.url!.includes("include=chats")) return { body: targetCatalog };
@@ -85,8 +88,8 @@ beforeEach(async () => {
   relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    supportsPublicationKind: route => directory.supportsPublicationKind(route),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat),
     privateRefusal: () => directory.privateRefusal(),
     discoverChats: () => directory.discoverChats(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
@@ -99,7 +102,6 @@ beforeEach(async () => {
   for (const [index, method] of ["sendMessage", "sendDocument", "sendPhoto", "sendRichMessage"].entries()) bot.handlers[method] = () => ok({ message_id: 200 + index, date: Math.floor(now / 1000) });
   bot.handlers.sendMediaGroup = () => ok([101, 102].map(message_id => ({ message_id, date: Math.floor(now / 1000) })));
   service = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: port, now: () => new Date(now),
-    fileConfirmationId: () => `clone-methods-confirmation-${++confirmationSequence}`,
     transportFor: () => bot, documentEnvironment: () => ({ home, stateDir: state }) });
   await service.connect(fakeBotToken("4242424"));
   store = productionTelegramBotDependencies().openStore();
@@ -180,6 +182,101 @@ test("PDF and photo use the clone with exact bytes, topic, reply, silence and re
   expect(await document()).toMatchObject({ alreadySent: true }); expect(sends).toHaveLength(2);
   expect(await restartDocument("pdf")).toMatchObject({ result: { alreadySent: true, messageIds: [101] }, calls: [] });
 });
+const mp4 = Buffer.from(fs.readFileSync(path.join(import.meta.dir, "../../externalRelay/fixtures/media/valid-video.mp4.b64"), "utf8"), "base64");
+function videoFile() {
+  const file = path.join(path.dirname(pdf), "preview.mp4");
+  fs.writeFileSync(file, mp4);
+  return { path: file, caption: "<b>Preview</b>" };
+}
+function advertiseVideo() {
+  limits.methods.push("sendVideo");
+  limits.files.video = { mime_types: ["video/mp4"], max_bytes: DOCUMENT_MAX_BYTES };
+}
+
+test.each([
+  ["method", "does not advertise sendVideo"],
+  ["rights", "lacks the right to send video"],
+  ["mime", "does not allow video MIME type video/mp4"],
+] as const)("clone MP4 refusal for missing %s never falls back to a document or local bot", async (missing, reason) => {
+  if (missing !== "method") advertiseVideo();
+  if (missing === "rights") rights = cloneMethodRights({ can_send_videos: false });
+  if (missing === "mime") limits.files.video.mime_types = ["video/webm"];
+  await expect(service.sendDocument({ ...common("blocked-video"), document: videoFile() })).rejects.toMatchObject({
+    code: "clone_files_unsupported", message: expect.stringContaining(reason),
+  });
+  expect(store.sendRow("document:fixture-writer", "blocked-video")).toMatchObject({
+    state: "failed", errorCode: "clone_files_unsupported", messageIds: [],
+  });
+  expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+});
+
+function privateVideoChat(id: string) {
+  advertiseVideo();
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "member", new Date(now));
+  service.setChat(id, "video-inbox", true);
+  bot.handlers.sendVideo = () => ok({ message_id: 301, date: Math.floor(now / 1000) });
+  return (key: string) => service.sendDocument({ ...common(key), chat: "video-inbox", topicId: undefined, replyToMessageId: undefined, document: videoFile() });
+}
+test.each([
+  ["a 400 bad_request", 400, "bad_request", "bad_request"],
+  ["a destination refusal", 403, "chat_not_allowed", "chat_not_allowed"],
+] as const)("a private MP4 that Relay refuses with %s on an unused key goes once through the direct bot's sendVideo", async (_label, status, code, recorded) => {
+  const send = privateVideoChat("700000111");
+  answer = () => ({ status, body: { error: { code, key_state: "unused" } } });
+  const result = await send("video-fallback");
+  expect(result).toMatchObject({ messageIds: [301], sentBy: { name: "Fixture bot" }, refusals: [{ bot: { name: "Report clone" }, code: recorded }] });
+  expect(sends).toHaveLength(1);
+  expect(sends[0]!.input).toMatchObject({ method: "sendVideo", chat_id: 700000111 });
+  const direct = bot.callsOf("sendVideo");
+  expect(direct).toHaveLength(1);
+  expect(direct[0]!.params).toMatchObject({ chat_id: 700000111, supports_streaming: true });
+  expect(Buffer.from(await (direct[0]!.params.video as File).arrayBuffer())).toEqual(mp4);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+  expect(store.sendRow("document:fixture-writer", "video-fallback")).toMatchObject({ state: "sent", messageIds: [301] });
+  // A replay of the same request, in this process and in a fresh one, sends nothing again.
+  expect(await send("video-fallback")).toMatchObject({ alreadySent: true, messageIds: [301] });
+  expect(await restartDocument("video-fallback", videoFile())).toMatchObject({ result: { alreadySent: true, messageIds: [301] }, calls: [] });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendVideo")).toHaveLength(1);
+});
+test.each([
+  ["an uncertain key", () => ({ status: 400, body: { error: { code: "bad_request", key_state: "uncertain" } } })],
+  ["a pending key", () => ({ status: 400, body: { error: { code: "bad_request", key_state: "pending" } } })],
+  ["no key state", () => ({ status: 400, body: { error: { code: "bad_request" } } })],
+  ["an unreadable body", () => ({ status: 400, raw: Buffer.from("not json") })],
+  ["a send_uncertain conflict", () => ({ status: 409, body: { error: { code: "send_uncertain" } } })],
+  ["a dropped connection", () => ({ drop: true })],
+  ["a 400 unused key after a lost first answer", () => sends.length === 1 ? { drop: true }
+    : { status: 400, body: { error: { code: "bad_request", key_state: "unused" } } }],
+] as const)("a private MP4 stays uncertain without a direct send after %s", async (_label, relayAnswer) => {
+  const send = privateVideoChat("700000112");
+  answer = relayAnswer;
+  await expect(send("video-uncertain")).rejects.toMatchObject({ code: "send_uncertain" });
+  const attempted = sends.length;
+  expect(attempted).toBeGreaterThanOrEqual(1);
+  expect(new Set(sends.map(value => value.input.client_key)).size).toBe(1);
+  await expect(send("video-uncertain")).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(store.sendRow("document:fixture-writer", "video-uncertain")).toMatchObject({ state: "pending", messageIds: [] });
+  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+});
+test.each([
+  ["a private PDF", "document"],
+  ["a private MP4 refused with 413", "video413"],
+] as const)("%s refused by Relay with an unused-key bad_request keeps the clone refusal without a direct send", async (_label, kind) => {
+  const send = privateVideoChat("700000113");
+  answer = () => ({ status: kind === "video413" ? 413 : 400, body: { error: { code: "bad_request", key_state: "unused" } } });
+  const request = kind === "document"
+    ? service.sendDocument({ ...common("private-refused"), chat: "video-inbox", topicId: undefined, replyToMessageId: undefined, document: { path: pdf } })
+    : send("private-refused");
+  await expect(request).rejects.toMatchObject({ code: "bad_request" });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+});
+
 const officeFormats = [
   ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
   ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
@@ -279,7 +376,7 @@ test("a fresh relay descriptor enables retry of a refused Office send under the 
   expect(sends[0]!.files.get("document")).toMatchObject({ name: office.filename, type: mime });
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
-test("a clone-only Office send retains the multipart size refusal after local fallback fails", async () => {
+test("a clone-only Office send identifies the multipart request size cap after local fallback fails", async () => {
   bot.handlers.getChatMember = () => ok({ status: "kicked" });
   limits.files.document.mime_types.push(officeFormats[0][1]);
   limits.max_body_bytes = 1;
@@ -287,9 +384,12 @@ test("a clone-only Office send retains the multipart size refusal after local fa
   await expect(service.sendDocument({ ...common("oversize-envelope"), document: officeFile("xlsx") })).rejects.toMatchObject({
     code: "document_too_large",
     message: "The multipart upload exceeds the clone relay's request size limit.",
-    extra: { refusals: [expect.objectContaining({ code: "document_too_large", source: "send" })] },
+    extra: { refusals: [expect.objectContaining({ code: "document_too_large", reason: "The multipart upload exceeds the clone relay's request size limit.", source: "send" })] },
   });
-  expect(store.sendRow("document:fixture-writer", "oversize-envelope")).toMatchObject({ state: "failed", errorCode: "document_too_large", messageIds: [] });
+  expect(store.sendRow("document:fixture-writer", "oversize-envelope")).toMatchObject({
+    state: "failed", errorCode: "document_too_large", messageIds: [],
+    attempts: [expect.objectContaining({ code: "document_too_large", reason: "The multipart upload exceeds the clone relay's request size limit.", source: "send" })],
+  });
   expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]);
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
@@ -383,132 +483,58 @@ test.each(documentGateCases.flatMap(([mode, code]) => [
     expect(sends).toEqual([]);
     expect(bot.callsOf("sendDocument")).toHaveLength(0);
   });
-test("document pixel-limit refusal names the attachment and dimension check", async () => {
+test("document pixel-limit refusal identifies the document dimension check", async () => {
   bot.handlers.getChatMember = () => ok({ status: "kicked" });
   const [extension, mime] = officeFormats[0]; limits.files.document.mime_types.push(mime);
   limits.files.document.max_pixels = 20_000_000;
+  const sendClone = spyOn(port, "send");
   await expect(service.sendDocument({ ...common("document-pixel-limit"), document: officeFile(extension) })).rejects.toMatchObject({
-    code: "photo_invalid", message: expect.stringContaining("The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read."),
+    code: "photo_invalid", message: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
+    extra: { refusals: [expect.objectContaining({ code: "photo_invalid", reason: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.", source: "send" })] },
   });
+  expect(store.sendRow("document:fixture-writer", "document-pixel-limit")).toMatchObject({
+    state: "failed", errorCode: "photo_invalid", messageIds: [],
+    attempts: [expect.objectContaining({ code: "photo_invalid", reason: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.", source: "send" })],
+  });
+  expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
-test.each(["approve", "revoke", "replace", "refresh"] as const)("pairing-only file confirmation handles %s", async mode => {
-  fs.rmSync(telegramBotTokenPath());
-  if (mode === "refresh") await document("warm-file-capabilities");
-  const before = sends.length;
-  const filename = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, filename);
-  let id = "";
-  try { await service.sendDocument({ ...common("pairing-confirmation"), document: { path: filename } }); }
-  catch (error) { id = (error as { extra: { confirmation: { id: string } } }).extra.confirmation.id; }
-  expect(id).not.toBe(""); expect(sends).toHaveLength(before);
-  const confirmation = service.fileConfirmation(id);
-  if (mode === "revoke") relay.paused = true;
-  if (mode === "replace") relay = { ...relay, id: "replacement-fixture", pairedAt: new Date(now).toISOString() };
-  if (mode === "refresh") {
-    now += 61_000;
-    rights = cloneMethodRights({ read_at: new Date(now).toISOString() });
-  }
-  const decision = service.decideFileConfirmation(id, confirmation.digest, true, () => {});
-  if (mode === "approve" || mode === "refresh") {
-    expect(await decision).toMatchObject({ sentBy: { name: "Report clone" } });
-    expect(sends).toHaveLength(before + 1);
-    if (mode === "refresh") { expect(descriptors).toBe(2); expect(rightsReads).toBe(2); }
-  } else {
-    await expect(decision).rejects.toMatchObject({ code: "confirmation_invalid" });
-    expect(service.fileConfirmation(id).state).toBe("failed");
-    expect(sends).toHaveLength(before);
-    expect(bot.callsOf("sendDocument")).toHaveLength(0);
-  }
-});
-test("pairing replacement just before HTTP requires a fresh confirmation even with the same clone ID", async () => {
-  fs.rmSync(telegramBotTokenPath());
-  const filename = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, filename);
-  const input = { ...common("confirm-pairing-change"), document: { path: filename } };
-  async function requestConfirmation() {
-    const id = `clone-methods-confirmation-${confirmationSequence + 1}`;
-    await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots", extra: { confirmation: { id } } });
-    return service.fileConfirmation(id);
-  }
-  const original = await requestConfirmation();
-  const send = port.send;
-  port.send = (route, params, options) => {
-    const beforeSend = options.beforeSend;
-    return send(route, params, { ...options, beforeSend: async () => {
-      expect(route.relay).toEqual(relay);
-      relay = { ...relay, credential: `${relay.credential} replacement` };
-      await beforeSend?.();
-    } });
-  };
-  await expect(service.decideFileConfirmation(original.id, original.digest, true, () => {}))
-    .rejects.toMatchObject({ code: "confirmation_invalid" });
-  expect(service.fileConfirmation(original.id).state).toBe("failed");
-  expect(store.sendRow("confirmed-document:fixture-writer", `file-confirmation:${original.id}`))
-    .toMatchObject({ state: "failed", errorCode: "confirmation_invalid", messageIds: [] });
+test.each(["multipart", "pixels"] as const)("the clone transport retains the internal %s diagnostic before public classification", async mode => {
+  const [extension, mime] = officeFormats[0];
+  limits.files.document.mime_types.push(mime);
+  if (mode === "multipart") limits.max_body_bytes = 1;
+  else limits.files.document.max_pixels = 20_000_000;
+  const route = await port.route(String(group.id), { discoverFileCapabilities: true });
+  if (!route) throw new Error("Expected a fixture clone route");
+  const persistKey = spyOn({ persist: async () => {} }, "persist");
+  const sendClone = spyOn(port, "send");
+  const transport = cloneTransport(port, route, "fixture-writer", `internal-${mode}`, async () => {}, persistKey);
+  const result = await transport.call("sendDocument", {
+    chat_id: group.id,
+    document: new File([Uint8Array.from(officeZip(officeParts(extension)))], `report.${extension}`, { type: mime }),
+  });
+  expect(result).toMatchObject({
+    ok: false,
+    description: mode === "multipart" ? "The multipart upload exceeds the clone relay's request size limit."
+      : "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
+    classified: { code: mode === "multipart" ? "document_too_large" : "photo_invalid", fallback: false },
+  });
+  expect(persistKey).toHaveBeenCalledTimes(0);
+  expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]);
-  expect(bot.callsOf("sendDocument")).toHaveLength(0);
-
-  port.send = send;
-  const fresh = await requestConfirmation();
-  expect(fresh.digest).not.toBe(original.digest);
-  expect(await service.decideFileConfirmation(fresh.id, fresh.digest, true, () => {}))
-    .toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
-  expect(sends).toHaveLength(1);
 });
-test("a cold directory with multiple possible clone senders requires coverage before confirmation", async () => {
-  fs.rmSync(telegramBotTokenPath());
-  relay.targets.push({ ...relay.targets[0]!, id: "another-clone" });
-  const filename = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, filename);
-  const input = { ...common("confirm-after-coverage"), document: { path: filename } };
-  await expect(service.sendDocument(input)).rejects.toMatchObject({
-    code: "document_outside_roots", message: expect.stringContaining("Refresh the chat's sender"),
-  });
-  await directory.idle();
-  expect(relayRequests).toEqual([]);
-  expect(confirmationSequence).toBe(0);
-
-  await service.discoverCloneChats();
-  const id = "clone-methods-confirmation-1";
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots", extra: { confirmation: { id } } });
-  const confirmation = service.fileConfirmation(id);
-  expect(await service.decideFileConfirmation(id, confirmation.digest, true, () => {}))
-    .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
-  expect(sends).toHaveLength(1);
-});
-test.each([false, true])("cold private file approval follows active install coverage, active=%s", async active => {
-  const owner = relay.owner.id;
-  store.recordLookedUpChat({ id: Number(owner), type: "private" }, null, new Date(now));
-  service.setChat(owner, "owner-inbox", true);
-  const install = targetCatalog.targets[0]!;
-  install.active = active;
-  const serviceClone = { ...install, target_id: "service-clone", name: "Service clone", active: true, chats: [] };
-  const binding = relay.targets[0]!;
-  relay.targets.unshift({ ...binding, id: serviceClone.target_id, answered_by: "service" });
-  targetCatalog.targets.unshift(serviceClone);
-  if (active) {
-    relay.targets.splice(1, 0, { ...binding, id: "second-clone" });
-    targetCatalog.targets.splice(1, 0, { ...install, target_id: "second-clone", name: "Second clone", chats: [] });
-  }
-  const outside = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, outside);
-  const input = { ...common("private-confirmation"), chat: "owner-inbox", topicId: undefined, document: { path: outside } };
-  const confirmationId = "clone-methods-confirmation-1";
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots",
-    ...(active ? { extra: { confirmation: { id: confirmationId } } } : { message: expect.stringContaining("Refresh the chat's sender") }),
-  });
-  expect(relayRequests).toContain("/api/relay/v1/targets?include=chats");
-  expect(sends).toHaveLength(0);
-  if (active) {
-    expect(await directory.route(owner)).toMatchObject({ targetId: install.target_id });
-    const confirmation = service.fileConfirmation(confirmationId);
-    expect(await service.decideFileConfirmation(confirmationId, confirmation.digest, true, () => {}))
-      .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
-    expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual([`/api/relay/v1/targets/${install.target_id}/send`]);
-    expect(sends).toHaveLength(1);
-  } else {
-    expect(await directory.route(owner)).toBeNull();
-    expect(confirmationSequence).toBe(0);
-    expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual([]);
-  }
-  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+test("an owner clone without either advertised method refuses without trying the Bot API", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  limits.methods = ["sendPhoto"];
+  const input = { clientRequestId: "owner-without-text-method", message: { markdown: "Decision", images: [] } };
+  try {
+    await expect(service.sendOwnerReview(input)).rejects.toMatchObject({ code: "chat_not_allowed" });
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+    expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { known.mockRestore(); }
 });
 
 test("a rate-limited review resumes only the original clone and exact part plan", async () => {
@@ -534,6 +560,84 @@ test("a rate-limited review resumes only the original clone and exact part plan"
   await expect(sendReview()).resolves.toMatchObject({ messageIds: [101, 103] });
   expect(relayRequests.filter(url => url?.includes("/send")).every(url => url?.includes("fixture-clone"))).toBe(true);
   expect(sends[2]!.input.chat_id).toBe(Number(id));
+});
+test("a rich owner review restores its per-part wire plan after publication capability changes", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  publicationFeature = true;
+  now += 16 * 60_000;
+  const chat = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  const ownerRoute = await directory.route(chat, { discoverFileCapabilities: true });
+  expect(ownerRoute).toMatchObject({ privateChat: true });
+  expect(ownerRoute && directory.supportsPublicationKind(ownerRoute)).toBe(true);
+  const original = [
+    { markdown: "Confirmed review prefix", plainText: "Confirmed review prefix", images: [] as Array<{ id: string; blob: Blob }> },
+    { markdown: "Original review continuation", plainText: "Original review continuation", images: [] as Array<{ id: string; blob: Blob }> },
+  ];
+  const submit = (parts = original) => service.sendOwnerReview({ clientRequestId: "marked-rich-review", publicationKind: "form",
+    message: parts[0]!, cloneParts: async () => parts });
+  answer = () => sends.length === 1 ? { body: cloneReceipt(102) }
+    : { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "rate_limited" });
+    const saved = store.sendRow("prototype-review", "marked-rich-review")!.resumePlan!;
+    expect(JSON.parse(saved)).toMatchObject({ kind: "rich-review", method: "sendRichMessage", publicationMarked: [true, true],
+      parts: [{ markdown: "Confirmed review prefix" }, { markdown: "Original review continuation" }] });
+    const confirmedPrefix = sends[0]!;
+    const limitedContinuation = sends[1]!;
+    expect(confirmedPrefix.input.publication_kind).toBe("form");
+    expect(limitedContinuation.input.publication_kind).toBe("form");
+    expect(store.sendRow("prototype-review", "marked-rich-review")?.messageIds).toEqual([102]);
+
+    publicationFeature = false;
+    now += 16 * 60_000;
+    await directory.discoverChats();
+    answer = () => ({ body: cloneReceipt(103) });
+    await expect(submit([{ ...original[0]!, markdown: "Changed prefix output" },
+      { ...original[1]!, markdown: "Changed continuation output" }])).resolves.toMatchObject({ messageIds: [102, 103] });
+    expect(sends).toHaveLength(3);
+    expect(sends[2]!.input).toEqual(limitedContinuation.input);
+    expect(sends[2]!.raw).toEqual(limitedContinuation.raw);
+    expect(sends[2]!.input).toMatchObject({ rich_message: { markdown: "Original review continuation" } });
+  } finally { known.mockRestore(); }
+});
+test("a same-key report retry restores the persisted publication fallback key", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  publicationFeature = true;
+  now += 16 * 60_000;
+  const chat = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  const ownerRoute = await directory.route(chat, { discoverFileCapabilities: true });
+  expect(ownerRoute).toMatchObject({ privateChat: true });
+  expect(ownerRoute && directory.supportsPublicationKind(ownerRoute)).toBe(true);
+  const submit = () => service.send({ conversationId: "fixture-writer", clientRequestId: "report-publication-retry",
+    chat: "owner-inbox", text: "[Person](tg://user?id=7) report", publicationKind: "report" });
+  answer = () => sends.length === 1
+    ? { status: 400, body: { error: { code: "malformed", key_state: "unused" } } }
+    : sends.length === 2 ? { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } }
+      : { body: cloneReceipt(104) };
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "rate_limited" });
+    expect(sends).toHaveLength(2);
+    expect(sends[0]!.input.publication_kind).toBe("report");
+    expect(sends[1]!.input.publication_kind).toBeUndefined();
+    const fallbackKey = sends[1]!.input.client_key;
+    const row = store.sendRow("text:fixture-writer", "report-publication-retry")!;
+    expect(JSON.parse(row.cloneKeys.__publication_fallbacks!)).toEqual({ 0: fallbackKey });
+
+    now += 16 * 60_000;
+    await directory.discoverChats();
+    await expect(submit()).resolves.toMatchObject({ messageIds: [104] });
+    expect(sends).toHaveLength(3);
+    expect(sends[2]!.input).toEqual(sends[1]!.input);
+    expect(sends[2]!.raw).toEqual(sends[1]!.raw);
+  } finally { known.mockRestore(); }
 });
 test("a first-part rate limit binds destination and clone before retry", async () => {
   const id = "700000107";
@@ -714,42 +818,15 @@ test("each text part persists its own key before HTTP", async () => {
   expect(JSON.parse(row!.clone_keys)).toEqual({ 0: sends[0]!.input.client_key, 1: sends[1]!.input.client_key });
   expect(sends[0]!.input.client_key).not.toBe(sends[1]!.input.client_key);
 });
-test.each(["roots", "detector"] as const)("%s confirmation gates stay before clone transport", async mode => {
+test.each(["roots", "detector"] as const)("%s refuses before clone discovery or Bot API transport", async mode => {
   const filename = path.join(path.dirname(path.dirname(pdf)), mode === "roots" ? "outside.md" : "handoff/secret.md");
   fs.writeFileSync(filename, mode === "roots" ? "Fixture outside roots" : ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
-  const input = { ...common("confirmation"), document: { path: filename } };
-  let id = "";
-  try { await service.sendDocument(input); throw new Error("confirmation was bypassed"); }
-  catch (error) {
-    const refusal = error as { code: string; extra?: { confirmation?: { id: string } } };
-    expect(refusal.code).toBe(mode === "roots" ? "document_outside_roots" : "document_secret");
-    id = refusal.extra!.confirmation!.id;
-  }
-  expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
-  const confirmation = service.fileConfirmation(id);
-  expect(await service.decideFileConfirmation(id, confirmation.digest, true, () => {})).toMatchObject({ messageIds: [101] });
-  expect(service.fileConfirmation(id).state).toBe("sent");
-  expect(sends).toHaveLength(1); expect(sends[0]!.input.method).toBe("sendDocument");
-});
-test("owner revocation before clone dispatch leaves the exact document gated", async () => {
-  const filename = path.join(path.dirname(pdf), "review.md");
-  fs.writeFileSync(filename, ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
-  const input = { ...common("clone-review"), document: { path: filename } };
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_secret" });
-  const pending = service.fileConfirmation("clone-methods-confirmation-1");
-  let authorized = true;
-  const send = port.send;
-  port.send = (route, payload, options) => {
-    authorized = false;
-    return send(route, payload, options);
-  };
-  await expect(service.decideFileConfirmation(pending.id, pending.digest, true, () => {
-    if (!authorized) throw new TelegramBotError("forbidden", "Owner session revoked");
-  })).rejects.toMatchObject({ code: "forbidden" });
-  expect(authorized).toBe(false);
-  await expect(service.sendDocument({ ...input, clientRequestId: "clone-retry" })).rejects.toMatchObject({
-    code: "document_secret", extra: { confirmation: { id: "clone-methods-confirmation-2" } },
-  });
+  await expect(service.sendDocument({ ...common("local-refusal"), document: { path: filename } }))
+    .rejects.toMatchObject(mode === "roots"
+      ? { code: "document_outside_roots", extra: {} }
+      : { code: "document_secret", extra: { secretClass: "private_key", line: 1 } });
+  expect(descriptors).toBe(0);
+  expect(rightsReads).toBe(0);
   expect(sends).toEqual([]);
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
@@ -834,7 +911,12 @@ test("local pairing invalidation before emission cannot trigger bot fallback", a
   await expect(document("revoked")).rejects.toMatchObject({ code: "chat_not_allowed" });
   expect(sends).toEqual([]);
 });
-test.each(["document", "media", "album"] as const)("SDK MCP %s reaches real service, transport and port-0 relay", async kind => {
+test.each(["document", "video", "media", "album"] as const)("SDK MCP %s reaches real service, transport and port-0 relay", async kind => {
+  const name = kind === "document" || kind === "video" ? "telegram_bot_send_document" : "telegram_bot_send_media";
+  if (kind === "video") {
+    advertiseVideo();
+    rights = cloneMethodRights({ can_send_documents: false });
+  }
   const date = spyOn(Date, "now").mockReturnValue(cloneMethodsNow);
   writeRelayFile(externalRelayFile("relays"), { v: 1, installId: "fixture-install", label: "Fixture", relays: [relay], pending: [] });
   let tick = 0, timerId = 0;
@@ -865,8 +947,9 @@ test.each(["document", "media", "album"] as const)("SDK MCP %s reaches real serv
     await client.connect(new StreamableHTTPClientTransport(new URL("/api/mcp", listener.url), { requestInit: { headers: { "x-llv-spawn-capability": capability } } }));
     if (kind === "album") answer = () => ({ body: cloneReceipt(100 + sends.length) });
     const args = { clientRequestId: "mcp-file", chat: "reports", topicId: 12, ...(kind === "document" ? { document: { path: pdf } }
+      : kind === "video" ? { document: videoFile(), format: "html", silent: true, replyToMessageId: 17 }
       : { images: (kind === "album" ? [photo, photo] : [photo]).map(path => ({ path, caption: "Fixture" })) }) };
-    const call = () => client.callTool({ name: kind === "document" ? "telegram_bot_send_document" : "telegram_bot_send_media", arguments: args }, undefined, { timeout: 480000 });
+    const call = () => client.callTool({ name, arguments: args }, undefined, { timeout: 480000 });
     const pending = call();
     if (kind === "document") {
       await Promise.race([arrived, pending.then(() => { throw new Error("file call ended before relay admission"); })]);
@@ -876,18 +959,30 @@ test.each(["document", "media", "album"] as const)("SDK MCP %s reaches real serv
     }
     const receipt = await pending; await finished;
     expect(receipt.structuredContent).toMatchObject({ ok: true, messageIds: kind === "album" ? [101, 102] : [101], sentBy: { name: "Report clone" } });
+    if (kind === "video") {
+      const { input, files } = sends[0]!;
+      expect(input).toMatchObject({ method: "sendVideo", video: "attach://video", supports_streaming: true,
+        caption: "<b>Preview</b>", parse_mode: "HTML", silent: true, message_thread_id: 12, reply_to_message_id: 17 });
+      expect(input).not.toHaveProperty("document");
+      const video = files.get("video")!;
+      expect(video.name).toBe("preview.mp4");
+      expect(video.type).toBe("video/mp4");
+      expect(Buffer.from(await video.arrayBuffer())).toEqual(mp4);
+      expect(bot.callsOf("sendDocument")).toHaveLength(0);
+      expect(bot.callsOf("sendVideo")).toHaveLength(0);
+    }
     expect(callBudgets[0]).toBe(480000);
     expect((await call()).structuredContent).toMatchObject({ ok: true, replayed: true }); expect(sends).toHaveLength(kind === "album" ? 2 : 1);
     service.setChat(String(group.id), "reports", false);
-    expect((await client.callTool({ name: kind === "document" ? "telegram_bot_send_document" : "telegram_bot_send_media",
+    expect((await client.callTool({ name,
       arguments: { ...args, clientRequestId: "not-allowed" } })).structuredContent).toMatchObject({ ok: false, code: "chat_not_allowed" });
     expect(sends).toHaveLength(kind === "album" ? 2 : 1);
-    expect((await client.callTool({ name: kind === "document" ? "telegram_bot_send_document" : "telegram_bot_send_media",
+    expect((await client.callTool({ name,
       arguments: { ...args, clientRequestId: "short-caller" }, _meta: { "delegatus/deadlineAt": cloneMethodsNow + 2000 } })).structuredContent).toMatchObject({ ok: false, code: "chat_not_allowed" });
     expect(callBudgets.at(-1)).toBe(2000);
     service.setChat(String(group.id), "reports", true); relay.features = []; advertised = false; now += 60_001;
     updateRelayStore(store => ({ ...store, relays: [relay] }));
-    expect((await client.callTool({ name: kind === "document" ? "telegram_bot_send_document" : "telegram_bot_send_media",
+    expect((await client.callTool({ name,
       arguments: { ...args, clientRequestId: "feature-absent" } })).structuredContent).toMatchObject({ ok: false, code: "clone_files_unsupported" });
     expect(sends).toHaveLength(kind === "album" ? 2 : 1);
     expect(callBudgets.at(-1)).toBe(30000);

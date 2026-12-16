@@ -1,5 +1,6 @@
 import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
 import { queueLegatusMessage, SeatAgendaRefusal } from "@/lib/monitor/seatAgenda";
+import { deliverLegatusSeatMessage } from "@/app/api/conversation-host/legatusSeatMessage";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
@@ -49,10 +50,16 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
       || typeof body.clientMessageId !== "string" || !body.clientMessageId.trim() || body.clientMessageId.length > 128) {
       return NextResponse.json({ error: "a local seat and clientMessageId are required for the agenda", admission: "refused" }, { status: 400 });
     }
+    const input = { conversationId: caller, project,
+      recipient: typeof body.conversationId === "string" ? body.conversationId : undefined,
+      clientMessageId: body.clientMessageId, text: body.text, urgent: body.urgent === true };
+    if (input.urgent) {
+      const result = await deliverLegatusSeatMessage(req, input);
+      if (!result.ok) return NextResponse.json(result, { status: result.status });
+      return NextResponse.json({ ...result, project, state: result.outcome === "delivered" ? "delivered" : "queued", outcome: "accepted" }, { status: 202 });
+    }
     try {
-      return NextResponse.json(await queueLegatusMessage({ conversationId: caller, project,
-        recipient: typeof body.conversationId === "string" ? body.conversationId : undefined,
-        clientMessageId: body.clientMessageId, text: body.text, urgent: body.urgent === true }), { status: 202 });
+      return NextResponse.json(await queueLegatusMessage(input), { status: 202 });
     } catch (error) {
       if (error instanceof SeatAgendaRefusal) return NextResponse.json({ error: error.message, admission: "refused" }, { status: 409 });
       throw error;

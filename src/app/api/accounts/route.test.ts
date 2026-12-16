@@ -325,7 +325,7 @@ test("credential-bearing accounts project a fresh negative auth observation as s
   }));
 });
 
-test("credential-bearing accounts project a fresh failed auth check as an error", async () => {
+test("credential-bearing Codex accounts project a legacy failed quota check as unknown auth", async () => {
   const account = createManagedCodexAccount("Auth error");
   authenticateCodex(account);
   const observedAt = new Date().toISOString();
@@ -352,7 +352,7 @@ test("credential-bearing accounts project a fresh failed auth check as an error"
   };
   expect(body.codex.accounts.find((item) => item.id === account.id)).toEqual(expect.objectContaining({
     authPresent: true,
-    auth: expect.objectContaining({ state: "error" }),
+    auth: expect.objectContaining({ state: "unknown", checkedAt: null }),
   }));
 });
 

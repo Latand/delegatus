@@ -201,3 +201,28 @@ export function testFile(h: Harness, name: string, body: string): string {
 export const privateValue = () => `pv${randomBytes(9).toString("hex")}`;
 
 export const withoutRunnerLines = (text: string) => text.split("\n").filter(line => !line.startsWith("gate-runner: ")).join("\n");
+
+/** Replaces the fixture's own privacy gate with one that first records each
+ * call's pid and arguments, then holds while `gate.hold` exists. Both files
+ * are found in the first ancestor of the scan's directory that has the
+ * record, so the captured tree carries no absolute path. */
+export function instrumentGate(h: Harness, options: { hold?: boolean } = {}) {
+  const gate = path.join(h.fixture, "scripts", "privacy-publication-gate.ts");
+  const record = path.join(h.root, "gate-calls.jsonl"), hold = path.join(h.root, "gate.hold");
+  fs.writeFileSync(record, "");
+  if (options.hold) fs.writeFileSync(hold, "");
+  fs.writeFileSync(gate, `import { appendFileSync as recordCall, existsSync as hasRecord } from "node:fs";
+import { dirname as parentOf, join as joinPath } from "node:path";
+for (let dir = process.cwd(); dir !== parentOf(dir); dir = parentOf(dir)) if (hasRecord(joinPath(dir, "gate-calls.jsonl"))) {
+  recordCall(joinPath(dir, "gate-calls.jsonl"), JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + "\\n");
+  // A guard only: tests release the hold or stop the process.
+  const until = Date.now() + 120_000;
+  while (hasRecord(joinPath(dir, "gate.hold")) && Date.now() < until) await Bun.sleep(20);
+  break;
+}
+${fs.readFileSync(gate, "utf8")}`);
+  return {
+    calls: (): { pid: number; args: string[] }[] => fs.readFileSync(record, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)),
+    release: () => fs.rmSync(hold, { force: true }),
+  };
+}

@@ -72,6 +72,9 @@ export function runControllerStopReadLane<T>(id: string, ports: PipelinePorts, r
     if (!hasCapacity()) return { outcome: "deferred" };
     return boundedPort("pipelines.stage-stop", () => withViewerOperation("pipelines.evidence", () => ports.stopStageAgent(target, options)));
   } };
+  const stopReceipt = ports.stageStopReceipt;
+  if (stopReceipt) localPorts.stageStopReceipt = operationId => boundedPort("pipelines.stage-stop-receipt", () =>
+    withViewerOperation("pipelines.evidence", () => stopReceipt.call(ports, operationId)));
   if (read) localPorts.conversationOperatorStopped = (...args) => boundedPort("pipelines.operator-stop-evidence", () =>
     withViewerOperation("pipelines.operator-stop-evidence", () => read.apply(ports, args)));
   const withdraw = ports.invalidateProviderContinuation;

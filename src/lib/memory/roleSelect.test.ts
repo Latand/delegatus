@@ -130,8 +130,8 @@ if (selected.reason !== 'jev-cap,bm25' || decisions) throw Error(JSON.stringify(
   const watchdog = setTimeout(() => child.kill("SIGKILL"), 20_000);
   try { const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]); expect({ exit, stderr }).toEqual({ exit: 0, stderr: expect.any(String) }); }
   finally { clearTimeout(watchdog); if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; } }
-  const { writeAsksYouSettings } = await import("@/lib/asks/settings");
-  writeAsksYouSettings({ capUsd: 50 });
+  const { setMemorySpendCapForTests } = await import("./spendCap.fixture");
+  setMemorySpendCapForTests(50);
   const { fetcher, requests } = provider();
   expect(await selectRoleMemory(scopes, brief, { apiKey: "fixture", fetch: fetcher })).toMatchObject({ reason: "jev-cap,bm25" });
   expect(requests).toHaveLength(0);

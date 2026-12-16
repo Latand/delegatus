@@ -848,7 +848,7 @@ is handed to another project.
 | Pass as the owner | The author row, the launch binding and the server-written headers name the member; the text is one JSON string (§3.6). |
 | Keep authority after a later author | The launch binding wins over every later author, an owner's browser send included (S5); the dispatch check reads no author state. |
 | Settle the owner's open report question | Only a delivered legacy owner row records the answer (§3.6). |
-| Approve a confirmation (file sends, trusted requesters, voice tools) | Those need the owner's own browser session (`authenticatedOwner`, `src/lib/team/actor.ts:59-77`); a Telegram message is no session. |
+| Approve a trusted requester or a voice tool | Those need the owner's own browser session (`authenticatedOwner`, `src/lib/team/actor.ts:59-77`); a Telegram message is no session. |
 | Answer a decision form or a prototype review | Those are answered on the board, or by the relay owner's reply through the relay path (`docs/guide/telegram.md:153-156`); this receiver reads no button presses or votes (B1). |
 | Become a relay owner turn or a trusted requester | The bot path never writes the relay store; those paths keep their own proofs (R2-R4). |
 

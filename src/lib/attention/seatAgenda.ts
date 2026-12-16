@@ -1,3 +1,4 @@
+import { terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 import { attentionReason } from "@/components/attention";
 import { laneState } from "@/components/kanban/cardState";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
@@ -84,7 +85,7 @@ function mergeStep(pipeline: Pipeline): string {
   if (reason === MERGE_REASONS.conflict || reason === MERGE_REASONS.mainMoving || reason === MERGE_REASONS.headChanged) {
     return "refresh it first: a lane that merges current main into this branch, resolves the conflict and has one review of the resolution, then pipeline_action retry-merge";
   }
-  if (reason === MERGE_REASONS.checksTimeout || reason === MERGE_REASONS.noChecks || (reason && MERGE_REASON_PATTERNS.check.test(reason))) {
+  if (reason?.startsWith(MERGE_REASONS.checksTimeout) || reason === MERGE_REASONS.noChecks || (reason && MERGE_REASON_PATTERNS.check.test(reason))) {
     return "pipeline_action retry-merge to re-read required checks; fix required failures first; optional failures are notes; unknown requirements keep every red check blocking";
   }
   return "repair it and pipeline_action retry-merge";
@@ -101,8 +102,11 @@ function laneLine(pipeline: Pipeline): string {
     case "lane-merge":
       return `${kind}${mergeStep(pipeline)}; ${title} — completed; merge reason: ${clip(pipeline.merge?.reason ?? "no reason recorded", QUESTION_MAX)}; ${escalate}`;
     case "lane-review":
-      return `${kind}${title} —${stage} review budget spent, the last fix was not re-reviewed; pipeline_action accept-head once it holds; ${escalate}`;
+      return `${kind}${title} —${stage} this lane resumes when you use pipeline_action accept-head. If it completes, Delegatus can merge it when the project merge setting is on and required checks are green. ${escalate}`;
     default: {
+      if (terminalReviewPark(pipeline)) {
+        return `${kind}${title} —${stage} legacy terminal review stopped after the final fix. Use pipeline_action accept-head with the current revision to resume the lane and deliver the retained head. If it completes, Delegatus can merge it when the project merge setting is on and required checks are green. File any remaining findings as board tasks after merging.`;
+      }
       if (stop?.kind === "review") {
         return `${kind}${title} —${stage} ${laneQuestion(pipeline)}; inspect the retained review and its findings; review budget is fixed; close the lane with pipeline_action close if work cannot continue; ${escalate}`;
       }

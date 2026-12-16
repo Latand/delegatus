@@ -1,6 +1,7 @@
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
+import { captureSetupScope } from "@/lib/agent/setupTreeProof";
 import { withStructuredSetupCustody } from "./structuredSetupCustody";
 import { assertMemberLaunchAllowed } from "@/lib/team/memberLaunchAuthority";
 import { recordHostStop, withHostStopOrigin } from "./hostExit";
@@ -20,6 +21,7 @@ import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnv
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
@@ -1707,6 +1709,7 @@ export async function terminalizeStaleStructuredSpawns(
   client: RuntimeHostClient | null,
   options: StructuredSpawnRecoveryOptions & {
     reconcile?: typeof reconcileStructuredSpawnReplay;
+    pageRegistry?: boolean;
   } = {},
 ): Promise<{ examined: number; terminalized: string[]; recovered: string[] }> {
   const assertActive = () => { options.signal?.throwIfAborted(); options.assertActive?.(); };
@@ -1785,10 +1788,9 @@ export async function terminalizeStaleStructuredSpawns(
   await registry.deliveryWrite({ label: "spawn.orphan-hygiene" }, () => {
     options.assertActive?.();
     options.signal?.throwIfAborted();
-    return registry.terminalizeAbandonedSpawnEntries({ now: now(), timeoutMs, limit: actuationCap });
+    return registry.terminalizeAbandonedSpawnEntries({ now: now(), timeoutMs, limit: actuationCap, paged: options.pageRegistry });
   });
-  const openReceipts = registry.openSpawnReceipts();
-  const snapshot = registry.spawnRecoverySnapshot(openReceipts.map(receipt => receipt.launchId));
+  const openReceipts = options.pageRegistry ? registry.reaperOpenSpawnReceipts() : registry.openSpawnReceipts();
   const terminalized = deferred.terminalized;
   const recovered: string[] = [];
   let examined = deferred.examined;
@@ -1803,7 +1805,7 @@ export async function terminalizeStaleStructuredSpawns(
       if (receipt.transport === "structured" && !client) continue;
       examined += 1;
       try {
-        const supersededReason = supersededQueuedSpawnReason(snapshot, receipt);
+        const supersededReason = supersededQueuedSpawnReason(registry.spawnRecoverySnapshot([receipt.launchId]), receipt);
         const recoveredReceipt = supersededReason
           ? await failQueuedPinnedSpawn(registry, receipt, supersededReason)
           : await actuateQueuedPinnedSpawn(registry, client, receipt, options);
@@ -2082,7 +2084,7 @@ async function releaseAdoptionClaim(
 }
 
 export interface StructuredSpawnDependencies {
-  startHost?(input: StructuredSpawnInput, capability: string): Promise<SpawnedStructuredHost>;
+  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number): Promise<SpawnedStructuredHost>;
   bindHost?(
     registry: AgentRegistry,
     key: SessionKey,
@@ -2353,13 +2355,13 @@ async function recoverPendingStructuredSpawnPass(
       }
       continue;
     }
-    const createdAt = structuredSetupStartedAt(receipt);
-    if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead"
-      && (!Number.isFinite(createdAt) || (options.now ?? Date.now)() - createdAt < (options.timeoutMs ?? STALE_STRUCTURED_SPAWN_TIMEOUT_MS))) continue;
     if (stagedLaunchRecovery(receipt)) {
       await recoverStagedStructuredLaunch(receipt.launchId, registry, client, { assertActive, reap: { assertActive } });
       continue;
     }
+    const createdAt = structuredSetupStartedAt(receipt);
+    if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead"
+      && (!Number.isFinite(createdAt) || (options.now ?? Date.now)() - createdAt < (options.timeoutMs ?? STALE_STRUCTURED_SPAWN_TIMEOUT_MS))) continue;
     if (receipt.state !== "path-pending" || !receipt.key || !receipt.artifactPath) continue;
     const entry = snapshot.entries[sessionKeyId(receipt.key)];
     const operation = await client.operationStatus(receipt.launchId);
@@ -2778,6 +2780,7 @@ export async function defaultStartHost(
     antigravity?: Partial<Pick<AntigravityAcpHostOptions, "spawnProcess">>;
   } = {},
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
+  mcpInitializeDeadline?: number,
 ): Promise<SpawnedStructuredHost> {
   input = admittedStructuredLaunchInput(input);
   const memoryCell = structuredHostCell(input.registry, input.engine, input.receipt.launchId, input.receipt.conversationId, input.receipt);
@@ -2805,6 +2808,7 @@ export async function defaultStartHost(
   }
   const access = await materializeAttemptAccess(input, capability);
   const env = access.env;
+  if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
     const options: CodexAppServerHostOptions = {
@@ -3215,6 +3219,7 @@ function stagedRecoveryFailureReason(error: unknown): string {
 }
 type StagedContinuation = {
   host: SpawnedStructuredHost;
+  pendingRelease?: { registry: AgentRegistry; owner: ProcessIdentity };
   owns: () => Promise<boolean>;
   publish: (eligible?: () => boolean) => Promise<void>;
   deliver: (eligible?: () => boolean, deadlineExpired?: () => boolean, admissionDeadline?: number) => Promise<void | "held">;
@@ -3252,6 +3257,22 @@ export async function recoverStagedStructuredLaunch(
   if (inFlight) return inFlight;
   const work = async (): Promise<SpawnReceipt> => {
     const read = () => registry.spawnReceipt(launchId)!;
+    const continuation = stagedContinuations.get(launchId);
+    const release = continuation?.pendingRelease;
+    // Only the foreground call that finished setup can leave this handoff.
+    // Retry once per wake, under the original admission owner fence. A
+    // refused writer leaves both the handoff and recovery budget untouched.
+    if (continuation && release?.registry === registry) {
+      const result = await registry.deliveryWrite({ label: "spawn.admission.release", operationId: launchId }, () => {
+        options.assertActive?.();
+        if (stagedContinuations.get(launchId) !== continuation || continuation.pendingRelease !== release) return;
+        return registry.releaseStructuredSpawnAdmissionOwner(launchId, release.owner);
+      });
+      options.assertActive?.();
+      if (!result.acquired || !result.value) return read();
+      if (result.value.released || !result.value.receipt.admissionOwner
+        || !sameRecordedProcessIdentity(result.value.receipt.admissionOwner, release.owner)) delete continuation.pendingRelease;
+    }
     const initial = registry.spawnRecoverySnapshot([launchId]);
     const receipt = initial.receipts[launchId];
     if (!receipt) throw new Error("unknown staged launch receipt");
@@ -3315,7 +3336,6 @@ export async function recoverStagedStructuredLaunch(
     if (!options.eligible && pipelineMember) return receipt;
     if (!recovery || receipt.state !== "path-pending" || recovery.stopped || now() < recovery.nextTryAt
       || options.eligible?.() === false) return receipt;
-    const continuation = stagedContinuations.get(launchId);
     const host = continuation?.host ?? structuredDeliveryHostForConversation(receipt.conversationId);
     const writer = receipt.key ? startupHostSnapshot(registry, receipt.key).entries[sessionKeyId(receipt.key)] : null;
     // A successor with no local host still observes the original operations.
@@ -3879,13 +3899,23 @@ export async function spawnStructuredConversation(
         throw error;
       }
     };
+    let setupWaiter: ProcessIdentity | undefined;
     const setupCustody = foregroundAdmissionOwner
       ? { enabled: () => setupCustodyActive,
         beforeExec: () => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner),
         beforeExecOffLoop: () => writeSetupCustodyOffLoop(),
         record: (native: ProcessIdentity) => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner, native),
-        recordOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native),
-        recordWaiterOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native, true),
+        recordOffLoop: async (native: ProcessIdentity, unit?: string | null) => {
+          if (unit && setupWaiter) {
+            const scope = await captureSetupScope(setupWaiter, native, unit);
+            if (scope) setupCleanupEvidence.cleanupScope = scope;
+          }
+          await writeSetupCustodyOffLoop(native);
+        },
+        recordWaiterOffLoop: async (native: ProcessIdentity) => {
+          await writeSetupCustodyOffLoop(native, true);
+          setupWaiter = native;
+        },
         startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
@@ -3899,9 +3929,10 @@ export async function spawnStructuredConversation(
       if (state.pid && state.pid > 1) await writeSetupCustodyOffLoop(captureProcessIdentity(state.pid, undefined, state.processStartIdentity));
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
+    const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
-      ? dependencies.startHost(input, capability)
-      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }));
+      ? dependencies.startHost(input, capability, mcpInitializeDeadline)
+      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {
@@ -4165,7 +4196,23 @@ export async function spawnStructuredConversation(
     await withinDurableSetup(
       withRuntimeAdmissionRetry(() => input.client.transitionOperation(operationId, "delivered"), admissionRetry),
     );
-    const settled = (await input.registry.deliveryWriteOrBusy({ label: "registry.finalizeStructuredSpawn" }, input.registry.finalizeStructuredSpawn.bind(input.registry, input.receipt.launchId)));
+    // Both the staged identity and delivery are durable. A refused writer
+    // leaves settlement to replay under the original operation. Running the
+    // setup failure path here would tear down a host that received its turn.
+    const settled = await input.registry.deliveryWriteOrBusy({ label: "registry.finalizeStructuredSpawn", operationId },
+      () => input.registry.finalizeStructuredSpawn(operationId)).catch(error => {
+      if (error instanceof RegistryWriterBusyError && error.label === "registry.finalizeStructuredSpawn") return null;
+      throw error;
+    });
+    if (!settled) {
+      clearDurableSetupTimeout();
+      return {
+        ok: true, target: null, path: null, launchId: operationId, conversationId: input.receipt.conversationId,
+        memoryCap: input.receipt.memoryCap, launched: true, retrySafe: false, initialMessage: "delivered",
+        state: "path-pending", transport: "structured",
+        ...(input.engine === "claude" ? { effectivePermissionMode: input.spec.launchProfile?.permissionMode ?? "default" } : {}),
+      };
+    }
     stagedContinuations.delete(operationId);
     if (settled.kind === "conflict") throw new Error(`structured spawn registry conflict: ${settled.code}`);
     clearDurableSetupTimeout();
@@ -4360,8 +4407,12 @@ export async function spawnStructuredConversation(
     if (foregroundAdmissionOwner && !admissionDeferred && !settlingUnstagedFailure
       && (!hostStartRequested || neverExecuted || setupCleanupConfirmed || durableHost) && !(durableSetupTimedOut && nativeSetupPending)) {
       try {
-        await withoutOperationLease(() => input.registry.deliveryWrite({ label: "spawn.admission.release", operationId },
+        const released = await withoutOperationLease(() => input.registry.deliveryWrite({ label: "spawn.admission.release", operationId },
           () => input.registry.releaseStructuredSpawnAdmissionOwner(operationId, foregroundAdmissionOwner)));
+        const continuation = stagedContinuations.get(operationId);
+        if (!released.acquired && continuation && continuation.host === host) {
+          continuation.pendingRelease = { registry: input.registry, owner: foregroundAdmissionOwner };
+        }
       } catch (releaseError) {
         const privacyDeferral = roleMemoryDeferralReason(caughtFailure);
         spawnDiagnosticErrorFor(input.receipt.clientAttemptId, "[spawn] structured admission owner release acknowledgement failed", {

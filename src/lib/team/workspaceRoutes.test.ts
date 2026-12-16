@@ -35,5 +35,6 @@ test("dynamic route policies use whole segments, and new routes are owner-only",
     expect(WORKSPACE_ROUTES[path]).toBe("owner");
   }
   expect(workspaceRouteDecision("/api/new-route")).toBe("owner");
+  expect(WORKSPACE_ROUTES["/api/self-update/agent"]).toBe("owner");
   expect(workspaceRouteDecision("/api/forge/app-connect")).toBe("owner");
 });

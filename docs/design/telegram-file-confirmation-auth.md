@@ -1,5 +1,8 @@
 # Telegram file confirmation: the owner sign-in loop
 
+> Historical design for the retired Telegram file approval flow. See
+> [Agent file sends](telegram-bot-account.md#agent-file-sends) for current behavior.
+
 ## Requirement
 
 On 2026-11-25 the operator reported, through the operator terminal and this

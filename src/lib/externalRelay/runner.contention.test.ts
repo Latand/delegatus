@@ -130,7 +130,7 @@ test("a reply below a long bot answer resumes the same owner conversation with o
     author: { ...root.author, self: true } };
   const next = { ...root, id: "chain-next", reply_to: parent.id, text: "Поясни висновок" };
   const followup = { ...first, request_id: "bounded_chain_reply", input: { ...first.input, respond_to: next.id,
-    owner_instructions: "Updated style. ".repeat(1000), conversation: [root, parent, next] } };
+    owner_instructions: "Updated style. ".repeat(950), conversation: [root, parent, next] } };
   const ports: OwnerRunPorts = {
     launch: async (body: Record<string, unknown>) => {
       launches++; assertStructuredTextEnvelope(String(body.prompt));
@@ -140,7 +140,7 @@ test("a reply below a long bot answer resumes the same owner conversation with o
       continuations++; expect(turn.conversationId).toBe("conversation_bounded_chain");
       assertStructuredTextEnvelope(prompt);
       expect(JSON.parse(prompt.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)![1]!))
-        .toEqual([{ ...next, text: undefined, text_reference: "owner_request.text" }]);
+        .toEqual([{ ...next, sent_at_local: expect.any(String), text: undefined, text_reference: "owner_request.text" }]);
       expect(JSON.parse(prompt.match(/<owner_request>\n([\s\S]*?)\n<\/owner_request>/)![1]!))
         .toEqual({ message_id: next.id, text: next.text, request_text: followup.input.request_text });
       expect(JSON.parse(prompt.match(/<owner_instructions>\n([\s\S]*?)\n<\/owner_instructions>/)![1]!))

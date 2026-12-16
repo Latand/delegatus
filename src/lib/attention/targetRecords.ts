@@ -63,6 +63,9 @@ export interface AttentionRecordSources {
   pipelines(): readonly Pipeline[];
   /** Select these ids in store order; production decodes only the returned rows. */
   tasks(ids: ReadonlySet<string>, limit: number): readonly BoardTask[];
+  /** The chosen lanes as the board's own projection shows them: who answers a
+      waiting one, and no controller evidence. Absent, they go out as stored. */
+  present?(pipelines: readonly Pipeline[], now: Date): Pipeline[];
 }
 
 /**
@@ -144,7 +147,8 @@ export function attentionTargetRecords(
     if (wanted.taskId) targetTaskIds.add(wanted.taskId);
   }
   const echoed = (options.echoedPipelineIds ?? []).slice(0, MAX_ECHOED_IDS);
-  const admittedSince = (options.now?.getTime() ?? Date.now()) - ADMISSION_WINDOW_MS;
+  const now = options.now ?? new Date();
+  const admittedSince = now.getTime() - ADMISSION_WINDOW_MS;
 
   const storedPipelines = sources.pipelines();
   const pipelines: Pipeline[] = [];
@@ -182,5 +186,5 @@ export function attentionTargetRecords(
 
   return pipelines.length === 0 && tasks.length === 0 && withdrawn.length === 0
     ? null
-    : { pipelines, tasks, withdrawn };
+    : { pipelines: sources.present?.(pipelines, now) ?? pipelines, tasks, withdrawn };
 }

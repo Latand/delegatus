@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import type { TelegramBotRefusal, TelegramChatBot, TelegramLastDelivery, TelegramPostingBot } from "./contracts";
+import { TELEGRAM_BOT_ERROR_TEXT, type TelegramBotRefusal, type TelegramChatBot, type TelegramLastDelivery, type TelegramPostingBot } from "./contracts";
 import { scrubTelegramDiagnostic } from "./diagnostics";
 import { adaptTelegramLinks } from "./plainText";
 import { TelegramBotError, sendFailure } from "./errors";
@@ -15,21 +15,27 @@ import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication"
 export interface PostingAuthority {
   cloneRoute?: CloneRoute | null;
   publicationKind?: ClonePublicationKind;
+  legacyReview?: { marked: boolean };
+  publicationFallbacks?: Record<number, string>;
+  publicationPlan?: Record<number, boolean>;
   beforeBot?: (bot: PostingBot) => Promise<void>;
-  file?: (bot?: PostingBot, dispatch?: boolean) => void;
   senderId?: string;
 }
 
 export type PostingBot = TelegramPostingBot & { id: string; transport: BotTransport; clone?: CloneRoute };
 export type BotAttempt = TelegramBotRefusal & { botId: string };
-export type Membership = Omit<TelegramChatBot, "name" | "username" | "assigned"> & { expiresAt: string; source: "check" | "refusal" | "update" };
+export type Membership = Omit<TelegramChatBot, "name" | "username" | "assigned"> & {
+  canSendVideos?: boolean | null; // Absent from cached memberships written before video support.
+  expiresAt: string; source: "check" | "refusal" | "update";
+};
 export const publicBot = (b: Pick<PostingBot, "name" | "username">) => ({ name: b.name, username: b.username });
-export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, source, at }) => ({ bot, code, reason, source, at,
+export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, retryAfterSeconds, source, at }) => ({ bot, code, reason,
+  ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}), source, at,
   ...(botId.startsWith("clone:") ? { clone: true as const } : {}) }));
 const mayFallback = (r: BotCallResult, code: string) => !r.ok && (r.classified ? r.classified.fallback : r.kind === "http"
   && ["forbidden", "bot_not_in_chat", "not_enough_rights", "token_rejected"].includes(code));
 
-type PostingCapability = "canPost" | "canSendPhotos" | "canSendDocuments";
+export type PostingCapability = "canPost" | "canSendPhotos" | "canSendDocuments" | "canSendVideos";
 
 function botPostingRefusal(bot: PostingBot, membership: Membership | null, capability: PostingCapability): TelegramBotError | null {
   if (bot.tokenState === "rejected") return new TelegramBotError("token_rejected", "Telegram rejected the bot token");
@@ -49,14 +55,15 @@ export class BotSelector {
   constructor(private readonly store: TelegramBotStore, private readonly now: () => Date,
     private readonly bots: () => PostingBot[], private readonly clones?: ClonePostingPort) {}
 
-  async check(bot: PostingBot, chat: ChatRow, force = false): Promise<Membership | null> {
+  async check(bot: PostingBot, chat: ChatRow, force = false, capability?: PostingCapability): Promise<Membership | null> {
     if (chat.type === "private") return null;
     const key = JSON.stringify([chat.chatId, bot.id]);
     const running = this.#checks.get(key);
     if (running?.transport === bot.transport) return running.work;
     const work = withViewerOperation("telegram.membership-check", async () => {
       const old = await this.membership(chat.chatId, bot.id);
-      if (!force && old && Date.parse(old.expiresAt) > this.now().getTime()) return old;
+      if (!force && old && Date.parse(old.expiresAt) > this.now().getTime()
+        && (capability !== "canSendVideos" || old.canSendVideos !== undefined)) return old;
       const result = await bot.transport.call<Record<string, unknown>>("getChatMember", {
         chat_id: Number(chat.chatId), user_id: Number(bot.id),
       }, { timeoutMs: 5000 });
@@ -65,12 +72,12 @@ export class BotSelector {
       let member: boolean | null = null;
       let reason: string | null = null;
       if (!result.ok) {
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (error.code === "token_rejected") { await this.rejectToken(bot); return null; }
         if (!mayFallback(result, error.code)) return null;
         reason = error.code === "not_enough_rights" ? "not_enough_rights" : "bot_not_in_chat";
         member = error.code === "not_enough_rights" ? true : false;
-        if (member) rights = { can_send_messages: false, can_send_photos: false, can_send_documents: false };
+        if (member) rights = { can_send_messages: false, can_send_photos: false, can_send_documents: false, can_send_videos: false };
         if (/kicked/i.test(result.description ?? "")) status = "kicked";
       } else {
         const m = result.result;
@@ -79,20 +86,20 @@ export class BotSelector {
         member = status !== "left" && status !== "kicked" && !(status === "restricted" && m.is_member === false);
         if (!member) reason = "bot_not_in_chat";
         else if (status === "creator" || (status === "administrator" && (chat.type !== "channel" || m.can_post_messages === true))) {
-          rights = { can_send_messages: true, can_send_photos: true, can_send_documents: true,
+          rights = { can_send_messages: true, can_send_photos: true, can_send_documents: true, can_send_videos: true,
             can_manage_topics: status === "creator" || m.can_manage_topics === true };
-        } else if (chat.type === "channel") rights = { can_send_messages: false, can_send_photos: false, can_send_documents: false };
+        } else if (chat.type === "channel") rights = { can_send_messages: false, can_send_photos: false, can_send_documents: false, can_send_videos: false };
         else if (status === "restricted") rights = m;
         else {
           const full = await bot.transport.call<{ permissions?: Record<string, unknown> }>("getChat", { chat_id: Number(chat.chatId) }, { timeoutMs: 5000 });
           if (full.ok) rights = full.result?.permissions ?? {};
           else {
-            const error = sendFailure(full, chat);
+            const error = sendFailure(full);
             if (error.code === "token_rejected") { await this.rejectToken(bot); return null; }
             if (!mayFallback(full, error.code)) return null;
             reason = error.code === "not_enough_rights" ? "not_enough_rights" : "bot_not_in_chat";
             member = error.code === "not_enough_rights";
-            rights = { can_send_messages: false, can_send_photos: false, can_send_documents: false };
+            rights = { can_send_messages: false, can_send_photos: false, can_send_documents: false, can_send_videos: false };
             status = /kicked/i.test(full.description ?? "") ? "kicked" : null;
           }
         }
@@ -102,8 +109,8 @@ export class BotSelector {
       if (canPost === false && !reason) reason = "not_enough_rights";
       const at = this.now();
       const row: Membership = { source: "check", member, status, canPost, canSendPhotos: bool("can_send_photos"), canSendDocuments: bool("can_send_documents"),
-        canManageTopics: bool("can_manage_topics"), reason, checkedAt: at.toISOString(),
-        expiresAt: new Date(at.getTime() + ([canPost, bool("can_send_photos"), bool("can_send_documents")].includes(false) ? 10 * 60_000 : 6 * 3600_000)).toISOString() };
+        canSendVideos: bool("can_send_videos"), canManageTopics: bool("can_manage_topics"), reason, checkedAt: at.toISOString(),
+        expiresAt: new Date(at.getTime() + ([canPost, bool("can_send_photos"), bool("can_send_documents"), bool("can_send_videos")].includes(false) ? 10 * 60_000 : 6 * 3600_000)).toISOString() };
       await this.saveMembership(bot, chat, row);
       return row;
     });
@@ -135,6 +142,7 @@ export class BotSelector {
     const at = this.now();
     const canPost = permission("can_send_messages");
     await this.saveMembership(bot, chat, { source: "update", member, status, canPost, canSendPhotos: permission("can_send_photos"), canSendDocuments: permission("can_send_documents"),
+      canSendVideos: permission("can_send_videos"),
       canManageTopics: !member ? false : status === "creator" ? true : typeof update.can_manage_topics === "boolean" ? update.can_manage_topics as boolean : null,
       reason: !member ? "bot_not_in_chat" : canPost === false ? "not_enough_rights" : null,
       checkedAt: at.toISOString(), expiresAt: new Date(at.getTime() + (canPost === false ? 600_000 : canPost === null ? 0 : 6 * 3600_000)).toISOString() });
@@ -269,9 +277,8 @@ export class BotSelector {
     const attempts: BotAttempt[] = [];
     const available = (bot: PostingBot) => bot.clone ? this.clones?.valid(bot.clone, chat.chatId) === true : this.bots().some(b => b.id === bot.id);
     const assignedBot = () => this.assignedBot(chat.chatId);
-    const authorize = (bot?: PostingBot, destination?: unknown, dispatch = false) => {
+    const authorize = (bot?: PostingBot, destination?: unknown) => {
       authorizePosting(bot, destination === undefined ? undefined : String(destination));
-      authority?.file?.(bot, dispatch);
     };
     const fields = () => ({ ...(selected ? { sentBy: publicBot(selected) } : {}), ...(attempts.length ? { refusals: publicRefusals(attempts) } : {}) });
     const delivery = async (state: TelegramLastDelivery["state"]) => {
@@ -283,7 +290,9 @@ export class BotSelector {
       }
     };
     const record = async (bot: Pick<PostingBot, "id" | "name" | "username">, error: TelegramBotError, source: "send" | "check") => {
-      const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code, reason: scrubTelegramDiagnostic(error.message), source, at: this.now().toISOString() };
+      const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
+        reason: error.code === "rate_limited" ? TELEGRAM_BOT_ERROR_TEXT.rate_limited : scrubTelegramDiagnostic(error.message),
+        ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}), source, at: this.now().toISOString() };
       const previous = attempts.findIndex(a => a.botId === bot.id);
       if (previous < 0) attempts.push(refusal); else attempts[previous] = refusal;
       // The next bot is unreachable until this transaction has committed.
@@ -307,6 +316,7 @@ export class BotSelector {
             canPost: capability === "canPost" ? false : refreshed?.canPost ?? null,
             canSendPhotos: capability === "canSendPhotos" ? false : refreshed?.canSendPhotos ?? null,
             canSendDocuments: capability === "canSendDocuments" ? false : refreshed?.canSendDocuments ?? null,
+            canSendVideos: capability === "canSendVideos" ? false : refreshed?.canSendVideos ?? null,
             canManageTopics: refreshed?.canManageTopics ?? null, reason: error.code, checkedAt: at.toISOString(),
             expiresAt: new Date(at.getTime() + 600_000).toISOString() });
         }
@@ -319,7 +329,7 @@ export class BotSelector {
       const readable = adaptTelegramLinks(params, "omitMentions");
       if (readable === params) return result;
       if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
-      authorize(bot, params.chat_id, true);
+      authorize(bot, params.chat_id);
       return bot.transport.call<T>(method, readable, options);
     };
     const transport: BotTransport = { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]): Promise<BotCallResult<T>> => {
@@ -328,12 +338,12 @@ export class BotSelector {
       if (selected && !available(selected))
         throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
       if (pinned && selected) {
-        authorize(selected, params.chat_id, !selected.clone);
+        authorize(selected, params.chat_id);
         const result = await dispatch<T>(selected, method, params, options);
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
-            const error = sendFailure(result, chat);
+            const error = sendFailure(result);
             await record(selected, error, "send");
             if (!selected.clone && mayFallback(result, error.code)) await refreshRefusal(selected, result, error);
             await delivery("refused");
@@ -358,23 +368,42 @@ export class BotSelector {
           candidates.length = 0;
         } else if (usable) {
           const clone: PostingBot = { id: route.id, name: route.name, username: null, receiving: false, tokenState: "ok", clone: route,
-            transport: cloneTransport(this.clones, route, caller, key, async () => authorize(clone, chat.chatId), async (input, part) => {
+            transport: cloneTransport(this.clones, route, caller, key, async () => authorize(clone, chat.chatId), async (input, part, publicationFallback = false) => {
               await outboundState(this.store.filename, true, db => {
-                const row = db.query<{ clone_keys: string }, [string, string]>("SELECT clone_keys FROM sends WHERE caller_key=? AND client_request_id=? AND state='pending'").get(caller, key);
+                const row = db.query<{ clone_keys: string; resume_plan: string | null }, [string, string]>("SELECT clone_keys, resume_plan FROM sends WHERE caller_key=? AND client_request_id=? AND state='pending'").get(caller, key);
                 if (!row) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
                 const keys = parseSqliteJson(row.clone_keys, db) as Record<string, string>;
-                if (keys[part] && keys[part] !== input.client_key) throw new TelegramBotError("send_uncertain", "the clone send key changed");
+                if (!publicationFallback && keys[part] && keys[part] !== input.client_key)
+                  throw new TelegramBotError("send_uncertain", "the clone send key changed");
                 keys[part] = input.client_key;
-                db.query("UPDATE sends SET clone_keys=? WHERE caller_key=? AND client_request_id=? AND state='pending'").run(JSON.stringify(keys), caller, key);
+                if (publicationFallback) {
+                  const saved = keys.__publication_fallbacks ? parseSqliteJson(keys.__publication_fallbacks, db) as Record<string, string> : {};
+                  saved[String(part)] = input.client_key;
+                  keys.__publication_fallbacks = JSON.stringify(saved);
+                }
+                let resumePlan = row.resume_plan;
+                if (resumePlan) {
+                  try {
+                    const plan = JSON.parse(resumePlan) as Record<string, unknown>;
+                    if (plan.kind === "rich-review" && Array.isArray(plan.publicationMarked)
+                      && plan.publicationMarked.every(value => typeof value === "boolean") && part >= 0 && part < plan.publicationMarked.length) {
+                      const publicationMarked = [...plan.publicationMarked];
+                      publicationMarked[part] = input.publication_kind !== undefined;
+                      resumePlan = JSON.stringify({ ...plan, publicationMarked });
+                    } else if (publicationFallback && plan.method === "sendMessage" && typeof plan.text === "string" && typeof plan.marked === "boolean")
+                      resumePlan = JSON.stringify({ ...plan, marked: false, fallbackKey: input.client_key });
+                  } catch { /* Non-JSON plans retain their immutable digest; the fallback key still records the exact wire variant. */ }
+                }
+                db.query("UPDATE sends SET clone_keys=?, resume_plan=? WHERE caller_key=? AND client_request_id=? AND state='pending'")
+                  .run(JSON.stringify(keys), resumePlan, caller, key);
               });
             }, async () => {
-              authority?.file?.(clone, true);
               if (!authority || !("notice" in authority) || !authority.notice) return;
               await outboundState(this.store.filename, true, db => {
                 const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
                 if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
-            }, publicationKind) };
+            }, publicationKind, authority?.legacyReview, authority?.publicationFallbacks, authority?.publicationPlan) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;
@@ -391,7 +420,7 @@ export class BotSelector {
         // A Relay round trip can outlive a private chat's membership change.
         // Refresh Bot API eligibility after that await, immediately before dispatch.
         const membership = candidate.checked ? candidate.membership ?? null : bot.tokenState === "rejected" ? null
-          : await this.check(bot, chat, chat.type === "private");
+          : await this.check(bot, chat, chat.type === "private", capability);
         const dispatchChat = this.store.chat(chat.chatId) ?? chat;
         if (dispatchChat.type === "private" && bot.receiving && (dispatchChat.botStatus === "kicked" || dispatchChat.botStatus === "left")) {
           await record(bot, new TelegramBotError("bot_not_in_chat", "the receiving bot was removed from this private chat"), "check");
@@ -440,7 +469,6 @@ export class BotSelector {
         authorize(bot, params.chat_id);
         if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
         retryBot = null;
-        authorize(bot, params.chat_id, !bot.clone);
         const result = await dispatch<T>(bot, method, params, options);
         if (result.ok) {
           pinned = true;
@@ -457,7 +485,7 @@ export class BotSelector {
           return result;
         }
         if (result.migrateToChatId) { retryBot = bot.id; return result; }
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (!mayFallback(result, error.code)) {
           await record(bot, error, "send");
           await delivery("refused");
@@ -480,7 +508,6 @@ export class BotSelector {
       // Surface the clone's file refusal after local file senders are exhausted.
       if (capability !== "canPost" && chat.type !== "private" && this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
         const route = await this.clones.route(chat.chatId, { discoverFileCapabilities: true });
-        authority?.file?.();
         if (route && this.clones.valid(route, chat.chatId)) {
           try {
             authorize(undefined, chat.chatId);
@@ -488,7 +515,9 @@ export class BotSelector {
             const error = cause instanceof TelegramBotError ? cause : new TelegramBotError("chat_not_allowed", "posting permission changed");
             const bot = { id: route.id, name: route.name, username: null };
             const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
-              reason: scrubTelegramDiagnostic(error.message), source: "check", at: this.now().toISOString() };
+              reason: error.code === "rate_limited" ? TELEGRAM_BOT_ERROR_TEXT.rate_limited : scrubTelegramDiagnostic(error.message),
+              ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}),
+              source: "check", at: this.now().toISOString() };
             attempts.push(refusal);
             try {
               await outboundState(this.store.filename, true, db => {
@@ -518,7 +547,7 @@ export class BotSelector {
       });
       throw new TelegramBotError(first?.code ?? "bot_not_in_chat", first?.reason ?? "no connected bot can post here", { refusals: publicRefusals(attempts) });
       } catch (error) {
-        if (!pinned && error instanceof TelegramBotError && (["confirmation_invalid", "chat_not_allowed"].includes(error.code) || (authority?.file && error.code === "forbidden"))) {
+        if (!pinned && error instanceof TelegramBotError && error.code === "chat_not_allowed") {
           await outboundState(this.store.filename, true, db => {
             db.query("UPDATE sends SET state='failed', error_code=? WHERE caller_key=? AND client_request_id=? AND state='pending'")
               .run(error.code, caller, key);
