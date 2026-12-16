@@ -20,24 +20,40 @@ export interface Recipient {
 type Proofs = Map<string, ArrivalProof>;
 
 /** One stream per target generation, irrespective of how many messages the
- * visible page contains. Keep only the answers for requested operation ids. */
+ * visible page contains. Keep only the answers for requested operation ids.
+ *
+ * Recipient histories are append-only and keep growing while the recipient
+ * handles the very message being checked, so growth during the read is not a
+ * change of evidence. The read stops at the size observed before it started;
+ * afterwards the same file (device and inode) must still be at least that
+ * long. A replaced or truncated history proves nothing. A final line still
+ * being written cannot be parsed yet and is left for the next check. */
 async function scan(path: string, signal: AbortSignal, filter: (line: string) => boolean,
   visit: (record: Record<string, unknown>) => void) {
   const stat = async () => {
     const s = await fs.stat(path, { bigint: true });
     if (!s.isFile()) throw new Error("Missing recipient history");
-    return [s.dev, s.ino, s.size, s.ctimeNs].join("/");
+    return s;
   };
   const before = await stat();
-  const stream = createReadStream(path, { signal });
+  if (before.size === BigInt(0)) return;
+  const stream = createReadStream(path, { signal, start: 0, end: Number(before.size - BigInt(1)) });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  let held: string | undefined;
   try {
     for await (const line of lines) {
       signal.throwIfAborted();
-      if (filter(line)) visit(JSON.parse(line));
+      if (held !== undefined) visit(JSON.parse(held));
+      held = filter(line) ? line : undefined;
     }
     signal.throwIfAborted();
-    if (before !== await stat()) throw new Error("Recipient history changed");
+    if (held !== undefined) {
+      let record: Record<string, unknown> | undefined;
+      try { record = JSON.parse(held); } catch { /* A partial final append. */ }
+      if (record) visit(record);
+    }
+    const after = await stat();
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size < before.size) throw new Error("Recipient history changed");
   } finally { lines.close(); stream.destroy(); }
 }
 

@@ -357,3 +357,59 @@ test("a second recipient needs its own authority even when both sends use the sa
     arrivals: async () => { granted = false; return new Map([["first", "claude-echo"]]); },
   })).toMatchObject([{ state: "unknown" }]);
 });
+
+test("a Codex rollout that keeps growing during the read still proves arrival; a replaced or truncated one does not", async () => {
+  const { operatorArrivals } = await import("./operatorMessageArrival");
+  const row = reserve("growing", "codex");
+  registry.recordDeliveryOutcome(row.id, "delivered");
+  let captured: Parameters<typeof operatorArrivals> | undefined;
+  await operatorMessageDelivery(registry, [{ operationId: "growing" }], {
+    arrivals: async (...args) => { captured = args; return new Map(); },
+  });
+  const [target, owners] = captured!;
+  expect(target.path).toBe(history);
+  const message = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, origin, deliveryDedupToken("growing"));
+  const marker = JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } }) + "\n";
+  const padding = (n: number) => JSON.stringify({ type: "response_item", payload: { type: "reasoning", n, summary: [] } }) + "\n";
+  const base = marker + Array.from({ length: 2000 }, (_, n) => padding(n)).join("");
+  const scan = () => operatorArrivals(target, owners, new AbortController().signal);
+  fs.writeFileSync(history, base);
+  expect([...await scan()]).toEqual([["growing", "codex-rollout"]]);
+
+  // Change the history right after the scan measured it, before the read opens.
+  const realStat = fs.promises.stat;
+  const afterFirstStat = async (change: () => void, run: () => Promise<Map<string, unknown>>) => {
+    let calls = 0;
+    fs.promises.stat = (async (...args: Parameters<typeof realStat>) => {
+      const result = await realStat(...args);
+      if (++calls === 1) change();
+      return result;
+    }) as typeof realStat;
+    try { return [...await run()]; } finally { fs.promises.stat = realStat; }
+  };
+
+  // Whole records appended while the read runs.
+  let appended = 0;
+  const append = () => fs.appendFileSync(history, padding(10_000 + appended++));
+  const writer = setInterval(append, 0);
+  try {
+    for (let attempt = 0; attempt < 5; attempt++)
+      expect(await afterFirstStat(append, scan)).toEqual([["growing", "codex-rollout"]]);
+  } finally { clearInterval(writer); }
+  expect(appended).toBeGreaterThan(5);
+
+  // A record still being written at the measured end is left for the next check.
+  fs.writeFileSync(history, base + marker.slice(0, -12));
+  expect([...await scan()]).toEqual([["growing", "codex-rollout"]]);
+
+  // A history truncated after it was measured is shorter at the end: no proof.
+  fs.writeFileSync(history, base);
+  expect(await afterFirstStat(() => fs.truncateSync(history, marker.length), scan)).toEqual([]);
+
+  // A rotated history is another inode, even when it is longer: no proof.
+  fs.writeFileSync(history, base);
+  expect(await afterFirstStat(() => {
+    fs.writeFileSync(history + ".next", base + padding(-1));
+    fs.renameSync(history + ".next", history);
+  }, scan)).toEqual([]);
+});

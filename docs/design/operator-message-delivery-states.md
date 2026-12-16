@@ -79,6 +79,11 @@ barriers. Acknowledging a warning changes attention only
   repair at `78c362f5a4` enforces this in `lib/runtime/confirmedSend.ts:25–35`
   and `lib/runtime/structuredDeliveryQueue.ts:3149–3162,3760–3782`.
   Without retained placement proof, keep the outcome unknown.
+* **Reading a history.** Rollouts and transcripts are append-only and grow
+  while the recipient handles the message being checked. Read up to the size
+  measured before the read. Afterwards require the same device and inode
+  and at least that size. A replaced or truncated file proves nothing. Leave
+  an unparsable final line, which may still be in progress, for the next check.
 * **Refusals.** Placement can be refused before writing
   (`lib/runtime/codexAppServerHost.ts:2680–2686`). A missed acknowledgement
   can trigger a conditional fence (`lib/runtime/structuredMessageDelivery.ts:1812–1821,2406–2413`).
@@ -121,7 +126,9 @@ unknown (`lib/agent/registry.ts:4533–4543,14341–14385`).
   gone (`lib/runtime/messageOrigin.ts:74–86`). Ignore optimistic success,
   stale progress and unverified retry hints from POST, stream, operation
   and original-key lookups (`lib/runtime/http.ts:449–483,664–702,1391–1436`).
-  A missing projection leaves delivery unconfirmed. In seat review, show
+  A missing projection leaves delivery unconfirmed. A new revision of the
+  same submission (adoption, a receipt, an operation ID) triggers a new read.
+  Until it answers, the row keeps the state the server last reported. In seat review, show
   accepted separately and count only unknown operator rows as unconfirmed.
   Preserve other origins and disclose partial coverage
   (`components/orchestrator/SeatRecoveryAlarm.tsx:151–180`).

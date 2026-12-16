@@ -158,6 +158,7 @@ export function useDeliveryProgress(operationIds: readonly string[], active: boo
 export function resetDeliveryProgressPollerForTests(next: ReadonlyMap<string, DeliveryProgressRecord> = new Map(), readAt = 0): void {
   observations.clear();
   retired.clear();
+  answered.clear();
   for (const id of new Set([...subscribers.keys(), ...next.keys()])) {
     observations.set(id, { record: next.get(id), at: readAt });
     if (!subscribers.has(id)) retired.add(id);
@@ -178,6 +179,19 @@ interface MessageWatch {
 // Only mounted submissions own a reading. Coalesce mount/adoption in one frame
 // and retire a response if the row changed or a newer check took its place.
 const watched = new Map<string, MessageWatch>();
+// The last state the server reported for a submission in one conversation. A
+// revision change (adoption, a receipt, an operation id) re-reads the message;
+// until that answer arrives the row keeps what the server said last, never an
+// unknown the server did not report. Bounded, oldest answer evicted first.
+const answered = new Map<string, OperatorMessageState>();
+const ANSWERED_LIMIT = 512;
+const answerKey = (conversation: string, key: string) => JSON.stringify([conversation, key]);
+function remember(row: MessageWatch) {
+  const id = answerKey(row.conversation, row.key);
+  answered.delete(id);
+  answered.set(id, row.value);
+  if (answered.size > ANSWERED_LIMIT) answered.delete(answered.keys().next().value!);
+}
 const queued = new Set<MessageWatch>();
 let messageTimer: ReturnType<typeof setInterval> | undefined;
 function queryMessages(rows: MessageWatch[], poll = false) {
@@ -218,6 +232,7 @@ function queryMessages(rows: MessageWatch[], poll = false) {
           row.pending = undefined;
           const matches = messages.filter(m => m?.conversationId === conversation && m.submissionId === row.key && m.operationId === row.operationId);
           row.value = matches.length === 1 ? parseOperatorState(matches[0]) : unconfirmed;
+          remember(row);
           if (poll && matches.length === 1 && row.value.state === "unknown") closed.push(row);
           for (const listener of row.listeners) listener();
         }
@@ -237,7 +252,8 @@ export function useOperatorMessage(conversation: string | undefined, key: string
     return {
       subscribe(listener: () => void) {
         if (!conversation || !key || typeof document === "undefined") return () => {};
-        const row = watched.get(identity) ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: unconfirmed };
+        const row = watched.get(identity)
+          ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: answered.get(answerKey(conversation, key)) ?? unconfirmed };
         row.listeners.add(listener);
         watched.set(identity, row);
         if (!messageTimer) {
@@ -266,7 +282,8 @@ export function useOperatorMessage(conversation: string | undefined, key: string
         const row = watched.get(identity);
         if (row) queryMessages([row]);
       },
-      read: () => watched.get(identity)?.value ?? unconfirmed,
+      read: () => watched.get(identity)?.value
+        ?? (conversation && key ? answered.get(answerKey(conversation, key)) : undefined) ?? unconfirmed,
     };
   }, [conversation, key, revision, operationId]);
   return { delivery: useSyncExternalStore(selection.subscribe, selection.read, () => unconfirmed), check: selection.check };

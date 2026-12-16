@@ -675,3 +675,67 @@ test("operator delivery evidence follows adoption and a late check only reads th
     expect(methods).toEqual(Array(5).fill("GET key-1213"));
   } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
 });
+
+test("a revision change keeps the last reported state drawn until the new answer arrives", async () => {
+  const { OperatorMessageRow } = await import("./OperatorMessageRow");
+  const original = globalThis.fetch;
+  const conversationId = "conversation_revision", submissionId = "key-revision";
+  const pending: Array<(value: object) => void> = [];
+  globalThis.fetch = ((input: RequestInfo | URL) => new Promise<Response>(resolve => pending.push(value => resolve(Response.json({ operatorMessages: [{
+    conversationId, submissionId, operationId: new URL(String(input), "http://localhost").searchParams.get("operationId") ?? undefined, ...value,
+  }] }))))) as unknown as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const local = entry({ id: submissionId, operationId: "revision", deliveryReceipt: {
+    operationId: "revision", idempotencyKey: submissionId, conversationId, kind: "send", status: "accepted",
+    resend: "never", at: new Date(SUBMITTED_AT).toISOString(), revision: 1,
+  } });
+  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {} };
+  const draw = (next: { canonical?: boolean; revision?: number }) => act(async () => root.render(<OperatorMessageRow
+    conversationId={conversationId} submissionId={submissionId} actions={actions}
+    entry={next.canonical ? null : { ...local, deliveryReceipt: { ...local.deliveryReceipt!, revision: next.revision ?? 1 } }}
+    canonical={next.canonical ? { text: local.text } : null} />));
+  const state = () => host.querySelector("[data-operator-delivery]")?.getAttribute("data-operator-delivery");
+  // Every value the attribute held, including ones replaced within one task.
+  const seen: Array<string | null | undefined> = [];
+  const observer = new dom.MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === "attributes") seen.push(record.oldValue, (record.target as unknown as Element).getAttribute("data-operator-delivery"));
+      for (const node of record.addedNodes) {
+        const element = node as unknown as Element;
+        if (typeof element.querySelectorAll !== "function") continue;
+        for (const row of [element, ...element.querySelectorAll("[data-operator-delivery]")])
+          if (row.hasAttribute?.("data-operator-delivery")) seen.push(row.getAttribute("data-operator-delivery"));
+      }
+    }
+  });
+  try {
+    await draw({});
+    await act(async () => pending.shift()!({ state: "accepted", wait: "awaiting-turn" }));
+    expect(state()).toBe("accepted");
+    observer.observe(host, { subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-operator-delivery"] });
+
+    // A newer receipt revision re-reads the message and keeps «accepted» meanwhile.
+    await draw({ revision: 2 });
+    expect(pending).toHaveLength(1);
+    expect(state()).toBe("accepted");
+    expect(host.querySelector("[data-outbox-check]")).toBeNull();
+    await act(async () => pending.shift()!({ state: "accepted" }));
+
+    // Adoption: the canonical row arrives, its check is still pending.
+    await draw({ canonical: true });
+    expect(pending).toHaveLength(1);
+    expect(state()).toBe("accepted");
+    expect(host.querySelector("[data-outbox-check]")).toBeNull();
+    await act(async () => pending.shift()!({ state: "confirmed", proof: "codex-rollout" }));
+    expect(state()).toBe("confirmed");
+    expect(seen).toContain("confirmed");
+    expect(seen.filter(value => value !== "accepted" && value !== "confirmed")).toEqual([]);
+  } finally {
+    observer.disconnect();
+    await act(async () => root.unmount());
+    host.remove();
+    globalThis.fetch = original;
+  }
+});
