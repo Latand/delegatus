@@ -32,6 +32,8 @@ export interface RuntimeEventStore {
    * read of a long history.
    */
   loadPinned?(threadId: string): RuntimeEvent[];
+  /** Write a bounded discovery suffix under one prefix check and one fsync. */
+  appendPinnedBatch?(threadId: string, events: readonly RuntimeEvent[]): void;
   /**
    * Optional, with `loadPinned`. Throws unless the file is exactly the pinned
    * bytes followed by the records this store appended since, byte for byte.
@@ -1095,30 +1097,49 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
   }
 
   append(threadId: string, event: RuntimeEvent): void {
-    if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
+    this.appendRecords(threadId, [event]);
+  }
+
+  appendPinnedBatch(threadId: string, events: readonly RuntimeEvent[]): void {
+    if (!this.pins.has(threadId)) throw new Error("runtime event ledger is no longer pinned");
+    if (events.length) this.appendRecords(threadId, events);
+  }
+
+  private appendRecords(threadId: string, events: readonly RuntimeEvent[]): void {
+    for (const event of events) if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
     const pin = this.pins.get(threadId);
     const filename = this.filename(threadId);
-    // A ledger pinned with records never restarts: opening it would create it.
-    if (pin && pin.prefixBytes + pin.appendedBytes > 0 && !fs.existsSync(filename)) throw pinnedRecordsLost(pin);
-    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const fd = fs.openSync(filename, "a+", 0o600);
+    // A ledger pinned with records must still exist at open time.
+    const required = pin && pin.prefixBytes + pin.appendedBytes > 0;
+    if (!required) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    let fd: number;
+    try { fd = fs.openSync(filename, required ? fs.constants.O_RDWR | fs.constants.O_APPEND : "a+", 0o600); }
+    catch (error) {
+      if (pin && required && (error as NodeJS.ErrnoException).code === "ENOENT") throw pinnedRecordsLost(pin);
+      throw error;
+    }
     try {
       const beforeStat = fs.fstatSync(fd);
-      if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
-      if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity)) {
+      if (!tail || pin && tail.racy || !sameLedgerIdentity(tail.identity, beforeIdentity)) {
         tail = pin ? this.reconcilePinnedTail(threadId, filename, fd, pin) : this.reconcileTail(threadId, filename, fd);
         beforeIdentity = tail.identity;
       }
-      if (tail.lastSeq > 0 && event.seq !== tail.lastSeq + 1) {
-        throw new Error(`runtime event ledger sequence gap after ${tail.lastSeq}`);
+      let lastSeq = tail.lastSeq;
+      let lines = "";
+      for (const event of events) {
+        if (lastSeq > 0 && event.seq !== lastSeq + 1) throw new Error(`runtime event ledger sequence gap after ${lastSeq}`);
+        lines += `${JSON.stringify(event)}\n`;
+        lastSeq = event.seq;
       }
-      const line = `${JSON.stringify(event)}\n`;
-      fs.writeSync(fd, line);
-      if (pin) { pin.appended.update(line); pin.appendedBytes += Buffer.byteLength(line); pin.lastSeq = event.seq; }
+      if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
+      const written = fs.writeSync(fd, lines);
+      if (written !== Buffer.byteLength(lines)) throw new Error("runtime event ledger short write");
       fs.fsyncSync(fd);
-      if ((event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") && event.accountingAt) {
+      if (pin) { pin.appended.update(lines); pin.appendedBytes += written; pin.lastSeq = lastSeq; }
+      for (const event of events) {
+        if (!(event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") || !event.accountingAt) continue;
         try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${fs.fstatSync(fd).dev}:${fs.fstatSync(fd).ino}`); this.timingGaps.delete(threadId); }
         catch {
           if (this.timingGaps.size < 128) this.timingGaps.add(threadId); else this.timingOverflow = true;
@@ -1127,15 +1148,15 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       }
       const current = fs.fstatSync(fd);
       const nextIdentity = ledgerIdentity(current);
-      const nextTail: LedgerTail = { lastSeq: event.seq, bytes: current.size, identity: nextIdentity,
-        ...(pin ? { racy: Date.now() - nextIdentity.mtimeMs < PINNED_RACY_MS } : {}) };
+      // The write itself cannot certify the prefix against a concurrent rewrite.
+      const nextTail: LedgerTail = { lastSeq, bytes: current.size, identity: nextIdentity, racy: !!pin };
       this.tails.set(threadId, nextTail);
       const cached = ledgerCache().get(filename);
       if (cached && sameLedgerIdentity(cached.identity, beforeIdentity) && (cached.events.at(-1)?.seq ?? 0) === tail.lastSeq) {
         /* The cache owns its array and hands out copies, so an append extends
            it in place. Copying it twice per append made every streamed delta
            of a cached ledger cost O(ledger). */
-        cached.events.push(event);
+        for (const event of events) cached.events.push(event);
         rememberLedger(filename, nextIdentity, cached.events, true);
       } else {
         forgetLedger(filename);

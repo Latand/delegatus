@@ -828,9 +828,28 @@ test("a same-size rewrite that shares its timestamps with the last append fails 
       const rewritten = Buffer.from(original.toString("utf8").replace(/idle/, "dead"));
       expect(rewritten.length).toBe(original.length);
       fs.writeSync(writer, rewritten, 0, rewritten.length, 0);
+      expect(() => store.append(threadId, idle(5))).toThrow("lost the records pinned through sequence 3");
+      expect(() => store.appendPinnedBatch(threadId, [idle(5), idle(6)])).toThrow("lost the records pinned through sequence 3");
       expect(() => store.verifyPinned(threadId)).toThrow("lost the records pinned through sequence 3");
+      expect(fs.readFileSync(file)).toEqual(rewritten);
     } finally { stat.mockRestore(); }
   } finally { fs.closeSync(writer); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a pinned batch checks every sequence before writing and survives reopen", () => {
+  const { directory, threadId, store, file } = pinFixture(1, false);
+  try {
+    store.loadPinned(threadId);
+    store.append(threadId, idle(2));
+    const first = fs.readFileSync(file);
+    expect(() => store.appendPinnedBatch(threadId, [idle(3), idle(5)])).toThrow("sequence gap after 3");
+    expect(fs.readFileSync(file)).toEqual(first);
+    store.appendPinnedBatch(threadId, [idle(3), idle(4)]);
+    store.verifyPinned(threadId);
+    store.unpin(threadId);
+    expect(() => store.appendPinnedBatch(threadId, [idle(5)])).toThrow("no longer pinned");
+    expect(new FileRuntimeEventStore(directory).load(threadId)).toEqual([1, 2, 3, 4].map(idle));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("a proof that digests the prefix after an append keeps the validated tail for later appends", () => {
