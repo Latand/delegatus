@@ -8,6 +8,7 @@ import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIden
 import { fixtureReport, ownFixtureTree, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { expect, test, crypto, AgentRegistry, fs, path, setAgentRegistryForTests, loadPipelines, savePipelines,
   patchPipeline, tickPipelines, reserveActivationOnly, spyOn, defaultPipelinePorts } from "./engine.fixture";
+import { STAGE_ACTIVATION_CANCELLED } from "./engine";
 
 async function unreservedPark(replacement = true, engine?: "codex" | "claude") {
   const h = await reserveActivationOnly(engine ? [
@@ -72,6 +73,20 @@ test.each([{ replacement: false }, { replacement: true }])("retry-stage starts a
     expect(attempts.at(-1)).toMatchObject({ n: f.attempt.n + 1, state: "running", launchId: "launch-1", spawnCalls: 1 });
     expect(f.h.spawnInputs).toHaveLength(1);
     expect(f.h.spawnInputs[0]!.clientAttemptId).toBe(`pipeline_${f.lane.id}_plan_${f.attempt.n + 1}`);
+  } finally { f.close(); }
+});
+
+test("only an engine-cancelled, unstaged launch projects as cancelled before dispatch, without widening neverBegan", async () => {
+  const f = await unreservedPark();
+  try {
+    const cancelled = f.reserve(2);
+    const other = f.reserve(3);
+    expect([cancelled.kind, other.kind]).toEqual(["created", "created"]);
+    expect((await f.registry.failStructuredSpawnOffLoop(cancelled.receipt.launchId, STAGE_ACTIVATION_CANCELLED)).claimed).toBe(true);
+    expect((await f.registry.failStructuredSpawnOffLoop(other.receipt.launchId, "runtime host failed before dispatch")).claimed).toBe(true);
+    expect(defaultPipelinePorts().spawnReceipt(cancelled.receipt.launchId)).toMatchObject({
+      state: "failed", error: STAGE_ACTIVATION_CANCELLED, staged: false, cancelledBeforeDispatch: true, neverBegan: false });
+    expect(defaultPipelinePorts().spawnReceipt(other.receipt.launchId)).toMatchObject({ state: "failed", cancelledBeforeDispatch: false });
   } finally { f.close(); }
 });
 

@@ -286,6 +286,10 @@ export type PipelineStageStopResult =
   | { outcome: "failed"; error: string };
 
 export type PipelineStageLaunchReservation = Pick<PipelineStageSpawn, "launchId" | "conversationId" | "accountId">;
+/** Receipt error the engine writes when it cancels its own fresh reservation
+    before the adapter dispatched anything. */
+export const STAGE_ACTIVATION_CANCELLED = "stage activation cancelled before dispatch";
+
 export type PipelineSpawnReceipt = PipelineStageSpawn & {
   state: "starting" | "pane-bound" | "host-verified" | "prompt-delivered" | "path-pending" | "completed" | "failed" | "conflicted";
   error?: string | null;
@@ -296,6 +300,11 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
   staged?: boolean;
   /** Durable pre-dispatch failure with no host or conversation generation. */
   neverBegan?: boolean;
+  /** The engine cancelled its own fresh reservation before dispatch
+      (`STAGE_ACTIVATION_CANCELLED`), with no session key, host, transcript or
+      generation. No provider continuation can be queued for such a launch.
+      Narrower than `neverBegan`: it grants no automatic relaunch. */
+  cancelledBeforeDispatch?: boolean;
   /** Exact pre-dispatch role-memory refusal, no user-authored transcript, and every recorded
       host owner proven gone by the registry evidence read. */
   roleMemoryRetrySafe?: boolean;
@@ -1053,7 +1062,7 @@ async function spawnPipelineAgent(
   } catch (error) {
     if ((error instanceof ActivationSuperseded || error instanceof RuntimeSwitchSuperseded || error instanceof OperationLeaseExpiredError) && begun.kind !== "replay") {
       // This adapter has not dispatched; only its own fresh reservation is safe to cancel.
-      await withoutOperationLease(() => registry.failStructuredSpawnOffLoop(begun.receipt.launchId, "stage activation cancelled before dispatch"));
+      await withoutOperationLease(() => registry.failStructuredSpawnOffLoop(begun.receipt.launchId, STAGE_ACTIVATION_CANCELLED));
     }
     throw error;
   }
@@ -2327,6 +2336,9 @@ export function defaultPipelinePorts(
           && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error))
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
           && !evidence.generation,
+        cancelledBeforeDispatch: receipt.state === "failed" && !receipt.rejection && receipt.error === STAGE_ACTIVATION_CANCELLED
+          && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
+          && !receipt.hostSetup && !receipt.hostSetupStartedAt && !evidence.generation,
         roleMemoryRetrySafe: receipt.state === "failed" && !receipt.rejection
           && isRoleMemoryDeferralReason(receipt.error) && receipt.key !== null && receipt.artifactPath !== null
           && evidence.generation?.path === receipt.artifactPath && evidence.entry?.artifactPath === receipt.artifactPath
@@ -10306,6 +10318,20 @@ function suspensionStopKey(pipeline: Pipeline, stage: PipelineStage, attempt: Pi
   return `stage-suspend-${pipeline.id}-${stage.id}-${attempt.n}-${Date.parse(attempt.suspension!.requestedAt)}-${attempt.suspension!.stopRevision ?? 0}`;
 }
 
+/** The attempt's only launch is a receipt the engine itself failed before
+ * dispatch, and nothing of a session (path, identity, pane) reached the attempt. */
+function launchCancelledBeforeDispatch(attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+  if (!attempt.launchId || !attempt.conversationId || attempt.agentPath || attempt.sessionId || attempt.paneId
+    || attempt.retiredLaunches?.some(launch => launch.conversationId === attempt.conversationId)) return false;
+  try {
+    const receipt = ports.spawnReceipt(attempt.launchId);
+    return receipt?.cancelledBeforeDispatch === true && receipt.launchId === attempt.launchId
+      && receipt.conversationId === attempt.conversationId;
+  } catch {
+    return false; // Unreadable evidence keeps the withdrawal requirement.
+  }
+}
+
 /** Persist the stop before contacting the runtime. Replays use the same key and
  * retain custody until termination and pending delivery settlement are proven. */
 async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
@@ -10315,7 +10341,9 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
   const withdraw = async (): Promise<string | undefined> => {
     try {
       const alreadyWithdrawn = attempt.providerWait?.retryCancelled && attempt.error === PROVIDER_RETRY_CANCELLED_BY_PAUSE;
-      if (attempt.conversationId && !alreadyWithdrawn) {
+      // A launch cancelled before dispatch never had a session to queue a
+      // continuation on, so the runtime can never prove one to withdraw.
+      if (attempt.conversationId && !alreadyWithdrawn && !launchCancelledBeforeDispatch(attempt, ports)) {
         const withdrawalKey = `stage-continuation-withdrawal:${pipeline.id}:${stage.id}:${attempt.n}:${suspension.requestedAt}`;
         await ports.invalidateProviderContinuation?.(attempt.conversationId, { key: withdrawalKey, artifactPath: attempt.agentPath });
       }
@@ -17767,6 +17795,10 @@ async function resolveDecision(
   const providerError = attempt && parkedProviderError(pipeline, attempt);
   if (stage?.kind !== "run" || !attempt || (!attempt.completedAt && !custodyDecision) || (!publicationDecision && !providerError
     && (attempt.state !== "needs_decision" || attempt.verdict?.status !== "needs_decision"))) {
+    // A stage held without a verdict has no question to answer; name the action that moves it.
+    if (pipeline.state === "needs_decision" && stage?.kind === "run" && attempt && !attempt.verdict && !attempt.report) {
+      return { error: `resolve-decision requires a run attempt settled with a needs_decision verdict; stage ${stage.id} attempt ${attempt.n} stopped without a verdict${attempt.suspension ? " under an account suspension" : ""}, so use retry-stage to relaunch it on the stage's configured runtime`, status: 409 };
+    }
     return { error: "resolve-decision requires a run attempt settled with a needs_decision verdict", status: 409 };
   }
   if (recoverableRuntimeSwitch(attempt)) {
@@ -19156,6 +19188,7 @@ async function applyPipelinePatch(
           if (result.pipeline) requestPipelineTick();
           return result;
         }
+        const unchanged = JSON.stringify(pipeline);
         attempt.suspension ??= { reason: "account", detail: stageAccountBlocked(pipeline, attempt, ports)!, requestedAt: ports.now() };
         attempt.suspension.retryRequestedAt ??= ports.now();
         if (attempt.suspension?.operatorStoppedAt) {
@@ -19166,6 +19199,12 @@ async function applyPipelinePatch(
         }
         await reconcileStageAccountGuard(pipeline, stage, attempt, ports, persist);
         await persist(); requestPipelineTick();
+        // A retry already on record that is still held by the same fence would
+        // answer success with nothing changed. Name what holds it instead.
+        if (JSON.stringify(pipeline) === unchanged) {
+          return { error: `retry-stage is already requested and cannot replace the suspended attempt yet: ${
+            pipeline.stateDetail ?? attempt.suspension?.detail ?? "the suspension still holds"}`, status: 409 };
+        }
         return { pipeline };
       }
       if (!unreservedSpawnRetry && stage?.kind === "run" && attempt?.restartContext?.previousAttempt !== undefined

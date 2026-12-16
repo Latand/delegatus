@@ -1,4 +1,5 @@
 import { expect, test, harness, create, tickPipelines, loadPipelines, savePipelines, patchPipeline, PASS_TEXT, fs, path } from "./engine.fixture";
+import { STAGE_ACTIVATION_CANCELLED } from "./engine";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
 import { ProjectAccountRefusedError } from "@/lib/accounts/manager";
@@ -361,4 +362,88 @@ test.each([false, true])("operator stops fence explicit recovery only after its 
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(2);
   expect(f.h.spawnInputs[1]!.role.engine).toBe("claude");
+});
+
+// Observed jam: an account guard cancelled the activation before dispatch,
+// the queued-continuation withdrawal could never prove session authority, and
+// retry-stage answered success while nothing moved.
+type JamLaunch = "cancelled" | "dispatched-receipt" | "attempt-has-session";
+async function withdrawalJamFixture(launch: JamLaunch) {
+  const f = await suspendedFixture();
+  const lane = f.current();
+  const attempt = lane.runs[0]!.attempts[0]!;
+  const { launchId, conversationId } = attempt;
+  if (launch !== "attempt-has-session") Object.assign(attempt, { agentPath: null, sessionId: null, paneId: null });
+  attempt.state = "needs_decision";
+  attempt.error = STAGE_ACTIVATION_CANCELLED;
+  lane.state = "needs_decision";
+  lane.cursor!.state = "spawning";
+  savePipelines([lane]);
+  f.h.ports.spawnReceipt = id => id === launchId ? {
+    launchId: launchId!, conversationId: conversationId!, sessionId: null, "transcript": null, paneId: null,
+    state: "failed", error: STAGE_ACTIVATION_CANCELLED, staged: false, neverBegan: false,
+    cancelledBeforeDispatch: launch !== "dispatched-receipt",
+  } : null;
+  let withdrawals = 0;
+  f.h.ports.invalidateProviderContinuation = async () => {
+    withdrawals++;
+    throw new Error("provider withdrawal cannot prove session authority");
+  };
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  if (launch === "cancelled") {
+    // Nothing was dispatched, so nothing is withdrawn; the pinned account's exhaustion is the only wait.
+    expect(withdrawals).toBe(0);
+    expect(f.current().stateDetail).toContain("waiting for account");
+  } else {
+    // With dispatch evidence the lane holds exactly as observed.
+    expect(f.current().stateDetail).toContain("waiting to withdraw queued continuation: Error: provider withdrawal cannot prove session authority");
+  }
+  return { ...f, withdrawals: () => withdrawals };
+}
+
+test("retry-stage relaunches a stage whose activation was cancelled before dispatch on its configured runtime", async () => {
+  const f = await withdrawalJamFixture("cancelled");
+  expect((await f.override()).error).toBeUndefined();
+  expect((await f.retry()).error).toBeUndefined();
+  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.attempts()[0]).toMatchObject({ n: 1, state: "failed" });
+  expect(f.attempts()[1]).toMatchObject({ n: 2, state: "running", effectiveRole: { engine: "claude", model: "opus", effort: "high" },
+    restartContext: { previousAttempt: 1, transcriptPath: null } });
+  expect(f.h.spawnInputs).toHaveLength(2);
+  expect(f.h.spawnInputs[1]!.role).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
+  expect(f.withdrawals()).toBe(0);
+  expect(f.current().cursor).toMatchObject({ stageId: "build", state: "running" });
+});
+
+test.each(["dispatched-receipt", "attempt-has-session"] as const)(
+  "a jammed attempt with dispatch evidence (%s) is never relaunched blindly and retry-stage names the hold", async launch => {
+    const f = await withdrawalJamFixture(launch);
+    expect((await f.override()).error).toBeUndefined();
+    const before = f.withdrawals();
+    // The first retry records the operator's request; it changes the lane.
+    expect((await f.retry()).error).toBeUndefined();
+    expect(f.current().runs[0]!.attempts[0]!.suspension?.retryRequestedAt).toBeDefined();
+    await tickPipelines([], f.h.ports);
+    const revision = JSON.stringify(f.current());
+    // A repeat that changes nothing is refused with the fence that holds it.
+    const repeat = await f.retry();
+    expect(repeat.status).toBe(409);
+    expect(repeat.error).toContain("retry-stage is already requested and cannot replace the suspended attempt yet");
+    expect(repeat.error).toContain("provider withdrawal cannot prove session authority");
+    expect(JSON.stringify(f.current())).toBe(revision);
+    expect(f.withdrawals()).toBeGreaterThan(before);
+    expect(f.attempts()).toHaveLength(1);
+    expect(f.h.spawnInputs).toHaveLength(1);
+  });
+
+test("resolve-decision on a suspended stage without a verdict points to retry-stage", async () => {
+  const f = await withdrawalJamFixture("cancelled");
+  const refused = await patchPipeline(f.lane.id, { action: "resolve-decision", answer: "relaunch it", clientRequestId: "jam-answer",
+    expectedStageId: "build", expectedAttempt: 1 } as never, f.h.ports);
+  expect(refused.status).toBe(409);
+  expect(refused.error).toContain("requires a run attempt settled with a needs_decision verdict");
+  expect(refused.error).toContain("stopped without a verdict under an account suspension, so use retry-stage");
+  expect(f.attempts()).toHaveLength(1);
 });
