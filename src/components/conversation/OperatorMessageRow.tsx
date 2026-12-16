@@ -50,7 +50,7 @@ export function OperatorMessageRow({ conversationId, submissionId, ...props }: C
           <button type="button" data-outbox-retry={key} disabled={!!actions.sendBlockedReason}
             onClick={() => actions.onRetry(entry.id)} className={ROW_ACTION}>{t("outbox.action.retry")}</button>
         ) : row?.failure?.action === "edit" && actions.onEdit ? (
-          <button type="button" data-outbox-edit={key} onClick={() => actions.onEdit?.(entry)}
+          <button type="button" data-outbox-edit={key} onClick={() => actions.onEdit?.(entry.id)}
             className={ROW_ACTION}>{t("outbox.action.edit")}</button>
         ) : null
       )}

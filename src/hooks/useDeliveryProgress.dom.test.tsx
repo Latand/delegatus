@@ -215,7 +215,7 @@ test("late answers cannot overwrite a newer check or move to another conversatio
   const { useOperatorMessage } = await import("./useDeliveryProgress");
   const pending: Array<(value: Response) => void> = [];
   const original = globalThis.fetch;
-  globalThis.fetch = (() => new Promise<Response>(resolve => pending.push(resolve))) as typeof fetch;
+  globalThis.fetch = Object.assign(() => new Promise<Response>(resolve => pending.push(resolve)), { preconnect() {} });
   const container = document.createElement("div");
   const root = createRoot(container);
   function Reading({ conversation }: { conversation: string }) {
