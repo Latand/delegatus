@@ -115,7 +115,7 @@ interface CurrentReleaseControllerLoaders {
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
   /** Optional for the same reason. */
-  loadTelegramBotPoller?: () => Promise<{ ensureTelegramBotPoller: () => void }>;
+  loadTelegramBotPoller?: () => Promise<{ ensureTelegramBotPoller: () => void; ensureTelegramGroupIntake?: () => void }>;
   loadExternalRelayPollers?: () => Promise<{ ensureExternalRelayPollers: () => void }>;
   /** Optional for the same reason. */
   loadTelegramConnectorBoot?: () => Promise<{ provisionTelegramConnectorAtStartup: () => Promise<unknown> }>;
@@ -576,6 +576,12 @@ export async function startCurrentReleaseControllers(
     bot?.ensureTelegramBotPoller();
   } catch (error) {
     console.error("[telegram bot] poller start failed", error instanceof Error ? error.name : "unknown");
+  }
+  /* Group intake through a paired clone reads nothing until a group is switched on. */
+  try {
+    (await loaded(loaders.loadTelegramBotPoller?.()))?.ensureTelegramGroupIntake?.();
+  } catch (error) {
+    console.error("[telegram group-intake] start failed", error instanceof Error ? error.name : "unknown");
   }
   try {
     const relays = await loaded(loaders.loadExternalRelayPollers?.());
@@ -1492,6 +1498,11 @@ export async function registerViewerRuntime(): Promise<void> {
         await declineHeldRelayRequests(5000);
       } catch (error) {
         console.error("[external relay] poller stop failed", error instanceof Error ? error.name : "unknown");
+      }
+      try {
+        await (await import("@/lib/telegram/bot/groupIntake")).stopGroupIntake();
+      } catch (error) {
+        console.error("[telegram group-intake] stop failed", error instanceof Error ? error.name : "unknown");
       }
       /* The successor owns the Telegram connector from here: this Viewer
          stops starting or replacing one and ends the runner it started. */
