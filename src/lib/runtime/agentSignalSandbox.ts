@@ -486,7 +486,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
     // Main's launch path: the engine under its memory and CPU wrapper only.
     const child = start(launch.command, launch.args, routedOptions);
     await (child as ChildProcess & { spawnReady?: Promise<void> }).spawnReady;
-    await retainStructuredSetupProcessOffLoop(child.pid);
+    await retainStructuredSetupProcessOffLoop(child.pid, scope);
     recordSignalBoundaryOff(child, prepared.off, "managed");
     return child;
   }
@@ -517,7 +517,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
       if (fs.existsSync(receipt)) {
         const parsed = readReceipt(receipt);
         if ("off" in parsed) {
-          await retainStructuredSetupProcessOffLoop(child.pid);
+          await retainStructuredSetupProcessOffLoop(child.pid, scope);
           recordSignalBoundaryOff(child, parsed.off, "managed");
           if (assertCurrent) {
             if (!parsed.execAck) throw new Error("agent signal sandbox unavailable: fallback exec acknowledgement is unavailable");
@@ -533,7 +533,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
         const domain = parsed.domain;
         if (parsed.handle !== child.pid || domain.directory !== directory || !agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         domains.set(child, domain);
-        await retainStructuredSetupProcessOffLoop(domain.native.pid);
+        await retainStructuredSetupProcessOffLoop(domain.native.pid, scope);
         if (!agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);
         assertCurrent?.();

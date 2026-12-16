@@ -2116,7 +2116,7 @@ test("a timed-out lane retries old duplicate green checks and merges after a rea
   await sweepAutoMerge(ports);
   clock += MERGE_WAIT_LIMIT_MS;
   await sweepAutoMerge(ports);
-  expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for privacy-tracker-audit` });
   clock += 1;
   const unregister = registerPipelineTick(async () => {});
   try {

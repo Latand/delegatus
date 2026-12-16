@@ -5,6 +5,7 @@ import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { directReviewFlows } from "@/components/flows/directReviewGroups";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
+import { MERGE_REASONS } from "@/lib/forge/mergeReasons";
 import { createChecksFixtureRoute, type ChecksFixtureMode } from "@/components/pipelines/pipelineChecksFixture";
 import { RelayChatsView } from "@/components/externalRelay/RelayChats";
 import type { RelayChatsPayload } from "@/lib/externalRelay/relayChats";
@@ -1437,6 +1438,13 @@ const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
   ];
 })() : [];
 
+const draftChecks = MERGE_STATES && new URLSearchParams(location.search).has("pending") ? [
+  ["pending", "waiting for runtime-gate"],
+  ["failed", 'check "runtime-gate" failed'],
+  ["unknown", MERGE_REASONS.requiredUnknown],
+  ["unconfigured", MERGE_REASONS.requiredEmpty],
+] as const : [];
+
 const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
   const readOnly = { ...role("reviewer", "codex"), access: "read-only" };
   const pass = { status: "pass", findings: [] };
@@ -1455,13 +1463,16 @@ const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
       { stageId: "review", attempts: [attempt(1, "passed", conv(`merge-${key}-review`, "Review pass 1", from), { effectiveRole: readOnly, startedAt: iso(from + 18 * MIN), completedAt: iso(from), verdict: pass, activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
     ], null, { lastPassedCommit: HEAD, closedAt: iso(from), stateDetail: "completed", merge: mergeRecord });
   return [
-    lane("wait", L("Deploy failure notifies the seat and the phone", "Невдалий деплой сповіщає сесію і телефон"), "t-merge-wait", 12 * MIN, merge("waiting-checks", 12 * MIN)),
+    lane("wait", L("Deploy failure notifies the seat and the phone", "Невдалий деплой сповіщає сесію і телефон"), "t-merge-wait", 12 * MIN, merge("waiting-checks", 12 * MIN,
+      { reason: new URLSearchParams(location.search).has("pending") ? "waiting for runtime-gate" : null })),
     lane("update", L("Composer model pills: one width at 390", "Кнопки моделі в композері: одна ширина на 390"), "t-merge-update", 20 * MIN,
       merge("updating", 20 * MIN, { updates: [{ requestedAt: iso(2 * MIN), head: null }] })),
     lane("stop", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "t-merge-stop", 45 * MIN,
       merge("blocked", 45 * MIN, { reason: 'check "privacy-publication" failed', blockedAt: iso(30 * MIN) })),
     lane("done", L("Conversation: wider agent replies", "Розмова: ширші відповіді агентів"), "t-merge-done", 90 * MIN,
       merge("merged", 90 * MIN, { by: "auto-merge", ...(new URLSearchParams(location.search).get("optional") === "1" ? { optionalFailedChecks: ["Minimum macOS SQLite", "Windows (native)", "build"] } : {}), mergedHead: HEAD, mergeCommit: "e0d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a6f7e8d9", method: "squash", mergedAt: iso(70 * MIN) })),
+    ...draftChecks.map(([key, detail]) => lane(key, L("Review draft checks", "Перевірити чернетку"), `t-merge-${key}`, 30 * MIN,
+      merge("blocked", 30 * MIN, { reason: `${MERGE_REASONS.draft}: ${detail}`, blockedAt: iso(20 * MIN) }))),
   ];
 })() : [];
 
@@ -2327,6 +2338,7 @@ const tasks: BoardTask[] = [
     task("t-merge-update", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), "", 20 * MIN),
     task("t-merge-stop", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "", 30 * MIN),
     task("t-merge-done", AUTO_REFRESH ? "assigned" : "done", L("Conversation: wider agent replies", "Ширші відповіді агентів"), "", 70 * MIN),
+    ...draftChecks.map(([key]) => task(`t-merge-${key}`, "assigned", L("Review draft checks", "Перевірити чернетку"), "", 20 * MIN)),
   ] : []),
   ...(TASK_FINISH ? [
     task("t-finish-marked", "assigned", L("Pipelines that finish their task", "Пайплайни, що завершують задачу"), "", 25 * MIN),
