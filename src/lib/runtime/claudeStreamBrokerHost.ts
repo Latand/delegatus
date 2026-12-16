@@ -959,28 +959,73 @@ function owesClaudeTurn(state: ClaudeDeliveryState): boolean {
 const CLAUDE_BACKGROUND_TURN_PREFIX = "claude-background:";
 const STALLED_TURN_HELD = "claude-stalled-turn-held";
 
-/** What survives Viewer discovery of the ledger read before it: never the events. */
-type PinnedLedger = { tailSeq: number; cursor: number; count: number; digest: string };
+/**
+ * What startup keeps of the ledger earlier generations left while Viewer tool
+ * discovery is pending: a summary of its turns and requests, never its records.
+ */
+type PriorLedger = {
+  tailSeq: number;
+  /** Records before discovery; the only evidence for a store that cannot pin. */
+  count: number;
+  /** Turns started and never ended, oldest start first. */
+  openTurns: string[];
+  /** The result UUID of the newest turn in turn order, which no late repair can erase. */
+  lastResultUuid: string | null;
+  /** Requests still open when the previous generation ended. */
+  attentions: Set<string>;
+  /** Turns whose recovery was held and no later turn boundary has released. */
+  heldTurns: Set<string>;
+  /** Result UUIDs of recorded turn ends that a stored delivery proof also names. */
+  projected: Set<string>;
+};
 
-/** Order-sensitive digest of ledger records; it holds no record. */
-class LedgerDigest {
-  private readonly hash = crypto.createHash("sha256");
-  count = 0;
-
-  /** `text` is the record's canonical JSON, so a rewrite of any field changes it. */
-  add(text: string): void {
-    this.hash.update(text);
-    this.hash.update("\n");
-    this.count += 1;
+/** Reads the whole prior ledger once, in ledger order, and keeps only the summary. */
+function summarizePriorLedger(events: readonly RuntimeEvent[], proofUuids: ReadonlySet<string>): PriorLedger {
+  const open = new Map<string, number>();
+  const attentions = new Set<string>();
+  const heldTurns = new Set<string>();
+  const projected = new Set<string>();
+  let lastResultUuid: string | null = null;
+  let lastResultStart = Number.NEGATIVE_INFINITY;
+  for (const event of events) {
+    if (event.kind === "item" && event.turnId && event.phase === "completed" && record(event.item)?.reason === STALLED_TURN_HELD) {
+      heldTurns.add(event.turnId);
+    }
+    if (event.kind === "turn-started") {
+      open.delete(event.turnId);
+      open.set(event.turnId, event.seq);
+    }
+    if (event.kind === "turn-ended") {
+      // A later turn boundary proves the conversation advanced past the
+      // recovered request, so its temporary hold no longer applies.
+      if (!heldTurns.has(event.turnId)) heldTurns.clear();
+      // The newest result is the one of the turn that started last. A repair
+      // appended late for an earlier turn, whatever it carries, does not reset it.
+      const startedAt = open.get(event.turnId) ?? event.seq;
+      open.delete(event.turnId);
+      if (startedAt >= lastResultStart) {
+        lastResultUuid = event.claudeResultUuid ?? null;
+        lastResultStart = startedAt;
+      }
+      if (event.claudeResultUuid && proofUuids.has(event.claudeResultUuid)) projected.add(event.claudeResultUuid);
+    }
+    if (event.kind === "attention") attentions.add(event.id);
+    if (event.kind === "attention-resolved") attentions.delete(event.id);
+    // A host status is not a terminal outcome for its last started turn.
+    if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) attentions.clear();
   }
-
-  result(): string { return this.hash.digest("hex"); }
+  return { tailSeq: events.at(-1)?.seq ?? 0, count: events.length, openTurns: [...open.keys()], lastResultUuid, attentions, heldTurns, projected };
 }
 
-/** The form a record has once it has been through the ledger file: key order included. */
-function canonicalRecord(record: unknown): string {
-  return JSON.stringify(JSON.parse(JSON.stringify(record)));
-}
+/** What the current child did while discovery was pending, as it touches the prior ledger. */
+type StartupObservation = {
+  prior: PriorLedger;
+  /** Records this host appended since the prior ledger was read. */
+  writes: number;
+  /** Prior open turns and requests the current child has already ended or resolved. */
+  endedTurns: Set<string>;
+  resolvedAttentions: Set<string>;
+};
 
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
@@ -1124,9 +1169,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private ledgerFailed = false;
   /** The first refused ledger write, so startup can refuse with its cause. */
   private ledgerFailure: Error | null = null;
-  /** What this host appended between the pin and the revalidating read of startup. */
-  private startupWrites: LedgerDigest | null = null;
-  private startupCacheRelease = false;
+  /** The prior ledger's summary and what the current child did to it, until startup settles. */
+  private startup: StartupObservation | null = null;
   private writerFence: (() => boolean) | null = null;
   private releasePromise: Promise<void> | null = null;
   private releaseCleanup: (() => void) | null;
@@ -1430,15 +1474,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
     try {
-      // The CLI can report background work while discovery is pending. Pin the
-      // earlier generations' ledger first so the cursor, and the turn name an
-      // ID-less turn takes from it, come from one validated read. Only the
-      // pin's identity crosses the wait; restore reads the ledger again.
-      const pin = host.pinPriorLedger();
+      // The CLI can report background work while discovery is pending. Read the
+      // earlier generations' ledger and the stored deliveries first, so the
+      // cursor, the turn name an ID-less turn takes from it, and the ownership of
+      // every earlier result are known before the child can speak. Only a summary
+      // of the ledger crosses the wait.
+      host.openPriorLedger(initialDeliveries);
       if (options.claudeConfigDir) await host.verifyViewerMcp();
       host.assertLedgerWritable();
       if (stalledTurn) options.assertCurrent?.();
-      host.restore(initialDeliveries, pin, stalledTurn);
+      host.restore(stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
         : defaultTranscriptUsers(options.cwd, sessionId, options.claudeProjectsDir));
@@ -1453,6 +1498,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         throw new StructuredHostAdoptionCleanupError(safeError(error), host, { cause: cleanupError });
       }
       throw new Error(safeError(error));
+    } finally {
+      host.eventStore.unpin?.(sessionId);
     }
   }
 
@@ -2447,84 +2494,84 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   /**
-   * Reads the validated ledger left by earlier generations and anchors the
-   * cursor to it. A resumed CLI can emit background events while Viewer tool
-   * discovery is still pending, so this runs before the child is read. A failed
-   * read propagates and refuses startup; no event is named or written first.
-   * Only the tail, the count and a digest of the prefix are kept across
-   * discovery: the events are released, and so is the store's cached copy of
-   * them, which would otherwise hold the whole history for the length of the wait.
+   * Reads the validated ledger left by earlier generations, anchors the cursor
+   * to it and installs the stored deliveries, all before the child is read. A
+   * resumed CLI can emit background events while Viewer tool discovery is still
+   * pending, and those events need the cursor, the ownership of every earlier
+   * result and the replay window to be what a quiet startup would have had. A
+   * failed read propagates and refuses startup; no event is named or written
+   * first. The events are released once summarised: the store pins their bytes
+   * by digest and keeps the append tail they imply, so an early write extends the
+   * file without reading it again, and restore proves the pinned prefix intact
+   * from bytes, not from a second parse of the history.
    */
-  private pinPriorLedger(): PinnedLedger {
-    let pin: PinnedLedger;
+  private openPriorLedger(initialDeliveries: ClaudeDeliveryState[]): void {
+    const proofUuids = new Set<string>();
+    for (const delivery of initialDeliveries) {
+      const proof = delivery.nativeResult ?? delivery.nativeTerminal ?? delivery.nativeTurnBoundary;
+      if (proof) proofUuids.add(proof.resultUuid);
+    }
+    let prior: PriorLedger;
     try {
-      const prior = this.eventStore.load(this.identity.sessionId);
-      const digest = new LedgerDigest();
-      for (const event of prior) digest.add(JSON.stringify(event));
-      const tailSeq = prior.at(-1)?.seq ?? 0;
-      this.cursor = reconcileRuntimeEventCursor(
-        this.identity.sessionId,
-        tailSeq,
-        this.cursor,
-        this.onEventCursorRecovery,
-      );
-      pin = { tailSeq, cursor: this.cursor, count: digest.count, digest: digest.result() };
+      const events = this.eventStore.loadPinned
+        ? this.eventStore.loadPinned(this.identity.sessionId)
+        : this.eventStore.load(this.identity.sessionId);
+      prior = summarizePriorLedger(events, proofUuids);
+      this.cursor = reconcileRuntimeEventCursor(this.identity.sessionId, prior.tailSeq, this.cursor, this.onEventCursorRecovery);
+      // The window is a contiguous suffix of the ledger: what discovery appends extends it.
+      this.eventWindow.restore(events);
     } catch (error) {
       return this.refuseLedger(error);
     }
-    // The file store keeps the append tail it validated and fences the pinned
-    // prefix: an early write extends that tail without reading the history
-    // again, and refuses a file that lost records meanwhile.
-    if (this.eventStore.pinAppendTail) this.eventStore.pinAppendTail(this.identity.sessionId, pin.tailSeq);
-    else this.eventStore.invalidate?.(this.identity.sessionId);
-    this.startupWrites = new LedgerDigest();
-    return pin;
+    if (!this.eventStore.loadPinned) this.eventStore.invalidate?.(this.identity.sessionId);
+    this.startup = { prior, writes: 0, endedTurns: new Set(), resolvedAttentions: new Set() };
+    for (const delivery of initialDeliveries) {
+      const entry = normalizeQueueEntry(delivery.entry);
+      this.deliveries.push({ ...delivery, ...(delivery.native ? { nativeReplayShape: nativeReplayShape(entry) } : {}),
+        entry: delivery.nativeTerminal || delivery.nativeTurnBoundary || delivery.nativeNoWrite || delivery.delivered && delivery.confirmation !== "unverified" ? settledDeliveryEntry(entry) : entry });
+    }
+    this.nativeUncertain = this.deliveries.some(state => state.nativeUnverified || state.native && !state.nativeResult && !state.nativeNoWrite && !state.delivered);
+    // Results the current child reports during discovery replace it.
+    this.lastResultUuid = prior.lastResultUuid;
+  }
+
+  /** Records what an event the current child caused did to the prior ledger's open work. */
+  private observeStartupWrite(event: RuntimeEvent): void {
+    const startup = this.startup;
+    if (!startup) return;
+    startup.writes += 1;
+    if (event.kind === "turn-ended") {
+      if (!startup.prior.heldTurns.has(event.turnId)) startup.prior.heldTurns.clear();
+      if (startup.prior.openTurns.includes(event.turnId)) startup.endedTurns.add(event.turnId);
+      if (event.claudeResultUuid) startup.prior.projected.add(event.claudeResultUuid);
+    }
+    if (event.kind === "attention-resolved" && startup.prior.attentions.has(event.id)) startup.resolvedAttentions.add(event.id);
   }
 
   /**
-   * Reads the ledger again after discovery and proves it holds the pinned
-   * prefix unchanged, followed by exactly the records the current child's
-   * events were appended as. A truncated, replaced or rewritten prefix, or a
-   * record that is not the one this host wrote, refuses startup before any
-   * replay or success is published; a ledger that was empty at the pin has no
-   * prefix.
+   * Proves after discovery that the ledger holds the pinned prefix unchanged,
+   * followed by exactly the records the current child's events were appended
+   * as. A truncated, replaced or rewritten prefix, or a record this host did not
+   * write, refuses startup before any replay or success is published; a ledger
+   * that was empty at the pin has no prefix.
    */
-  private reloadPinnedLedger(pin: PinnedLedger): RuntimeEvent[] {
-    const writes = this.startupWrites;
-    this.startupWrites = null;
+  private settleStartupLedger(startup: StartupObservation): void {
     try {
-      const stored = this.eventStore.load(this.identity.sessionId);
-      const prefix = new LedgerDigest();
-      let index = 0;
-      for (; index < stored.length && stored[index]!.seq <= pin.tailSeq; index++) prefix.add(JSON.stringify(stored[index]));
-      if (prefix.count !== pin.count || prefix.result() !== pin.digest) {
-        throw new Error("runtime event ledger lost events recorded before Claude discovery");
+      if (this.eventStore.verifyPinned) this.eventStore.verifyPinned(this.identity.sessionId);
+      else {
+        // A store that cannot pin is small: it is read again and counted.
+        const stored = this.eventStore.load(this.identity.sessionId);
+        const tail = startup.writes > 0 ? this.cursor : startup.prior.tailSeq;
+        if (stored.length !== startup.prior.count + startup.writes || (stored.at(-1)?.seq ?? 0) !== tail) {
+          throw new Error("runtime event ledger changed while Claude discovery was pending");
+        }
       }
-      const suffix = new LedgerDigest();
-      for (; index < stored.length; index++) suffix.add(JSON.stringify(stored[index]));
-      if (suffix.count !== (writes?.count ?? 0) || suffix.result() !== writes?.result()) {
-        throw new Error("runtime event ledger holds records the Claude host did not append during discovery");
-      }
-      return stored;
     } catch (error) {
       return this.refuseLedger(error);
+    } finally {
+      this.eventStore.unpin?.(this.identity.sessionId);
+      this.startup = null;
     }
-  }
-
-  /**
-   * An append that had to replay the file leaves its parsed copy in the store.
-   * Startup holds only evidence of the prior ledger, so the copy is released
-   * once the events that arrived together have been written; the validated
-   * append tail stays, and the next write does not read the file again.
-   */
-  private releaseStartupLedgerCache(): void {
-    const evict = this.eventStore.evictParsed ?? this.eventStore.invalidate;
-    if (!this.startupWrites || this.startupCacheRelease || !evict) return;
-    this.startupCacheRelease = true;
-    queueMicrotask(() => {
-      this.startupCacheRelease = false;
-      if (this.startupWrites) evict.call(this.eventStore, this.identity.sessionId);
-    });
   }
 
   /**
@@ -2538,54 +2585,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     throw error;
   }
 
-  /** `pin` names the ledger before discovery; events after its tail belong to the current child. */
-  private restore(initialDeliveries: ClaudeDeliveryState[], pin: PinnedLedger, stalledTurn?: string): void {
-    // One fresh read after discovery: the window stays a contiguous suffix of
-    // the validated ledger, and a failed read refuses startup.
-    const stored = this.reloadPinnedLedger(pin);
-    const priorTail = pin.tailSeq;
-    this.eventWindow.restore(stored);
-    for (const delivery of initialDeliveries) {
-      const entry = normalizeQueueEntry(delivery.entry);
-      this.deliveries.push({ ...delivery, ...(delivery.native ? { nativeReplayShape: nativeReplayShape(entry) } : {}),
-        entry: delivery.nativeTerminal || delivery.nativeTurnBoundary || delivery.nativeNoWrite || delivery.delivered && delivery.confirmation !== "unverified" ? settledDeliveryEntry(entry) : entry });
-    }
-    this.nativeUncertain = this.deliveries.some(state => state.nativeUnverified || state.native && !state.nativeResult && !state.nativeNoWrite && !state.delivered);
-    let restoredTurn: string | null = null;
-    let priorResultUuid: string | null = null;
-    const heldTurns = new Set<string>();
-    // Only a previous generation's unresolved work is abandoned by this restart.
-    const priorAttentions = new Map<string, JsonObject>();
-    // Requests the current child already resolved are not restart resolutions.
-    const resolvedByCurrent = new Set<string>();
-    // Turns the current child ended; its turns are never the abandoned one.
-    const endedByCurrent = new Set<string>();
-    for (const event of stored) {
-      if (event.kind === "item" && event.turnId && event.phase === "completed" && record(event.item)?.reason === STALLED_TURN_HELD) {
-        heldTurns.add(event.turnId);
-      }
-      // A later turn boundary, from either generation and in ledger order,
-      // proves the conversation advanced past the recovered request, so its
-      // temporary hold no longer applies.
-      if (event.kind === "turn-ended" && !heldTurns.has(event.turnId)) heldTurns.clear();
-      if (event.seq > priorTail) {
-        if (event.kind === "attention-resolved") resolvedByCurrent.add(event.id);
-        if (event.kind === "turn-ended") endedByCurrent.add(event.turnId);
-        continue;
-      }
-      // Restart abandonment below considers the previous generations' work only.
-      if (event.kind === "turn-started") restoredTurn = event.turnId;
-      if (event.kind === "turn-ended") priorResultUuid = event.claudeResultUuid ?? null;
-      if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
-      if (event.kind === "attention") priorAttentions.set(event.id, record(event.attention) ?? {});
-      if (event.kind === "attention-resolved") priorAttentions.delete(event.id);
-      if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) {
-        // A host status is not a terminal outcome for its last started turn.
-        priorAttentions.clear();
-      }
-    }
-    // A result the current child already reported is newer than the prior ledger's.
-    this.lastResultUuid ??= priorResultUuid;
+  /** What discovery left to settle: stored proofs, interrupted turns and requests of the previous generation. */
+  private restore(stalledTurn?: string): void {
+    const startup = this.startup!;
+    this.settleStartupLedger(startup);
+    const prior = startup.prior;
+    const heldTurns = prior.heldTurns;
     const owedTurns = this.deliveries.filter(state => owesClaudeTurn(state) && state.nativeConsumed?.turnId === state.entry.id);
     const restoredHeldTurn = owedTurns.find(state => heldTurns.has(state.entry.id));
     this.stalledTurnHeld = Boolean(restoredHeldTurn);
@@ -2600,11 +2605,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.stalledTurnHeld = true;
       this.stalledTurnId = stalledTurn;
     }
-    const projected = new Set(stored.filter(event => event.kind === "turn-ended").map(event => event.claudeResultUuid));
+    const open = new Set(prior.openTurns);
     const restoredProofs = new Set<string>();
     // A replay ends the running turn at any turn-ended record. The current
     // child's live turn started during discovery, so its start is already in the
-    // ledger before any earlier completion this restore projects.
+    // ledger before any earlier completion or repair this restore projects.
     const liveTurn = this.activeTurnId;
     let endedEarlier = false;
     for (const state of this.deliveries) {
@@ -2612,21 +2617,25 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (proof?.resultUuid === this.lastResultUuid) {
         this.agentStateDeliveredNativePromptId = "inputUuids" in proof ? proof.inputUuids.at(-1)! : proof.inputUuid;
       }
-      if (!proof || projected.has(proof.resultUuid) || restoredProofs.has(proof.resultUuid)) continue;
+      if (!proof || prior.projected.has(proof.resultUuid) || restoredProofs.has(proof.resultUuid)) continue;
       restoredProofs.add(proof.resultUuid);
       this.emit({ kind: "turn-ended", turnId: proof.turnId, status: proof.status, claudeResultUuid: proof.resultUuid });
       if (liveTurn !== null && proof.turnId !== liveTurn) endedEarlier = true;
       this.agentStateDeliveredNativePromptId = "inputUuids" in proof ? proof.inputUuids.at(-1)! : proof.inputUuid;
-      if (restoredTurn === proof.turnId) restoredTurn = null;
+      open.delete(proof.turnId);
     }
-    // The completions above ended earlier work, and any replay ends the running
-    // turn at them. Start the live turn again behind them, as a successor turn is.
+    // Every turn an earlier generation left running ends with this restart,
+    // except the ones the current child owns or has already ended.
+    for (const turnId of open) {
+      if (turnId === liveTurn || startup.endedTurns.has(turnId)) continue;
+      this.emit({ kind: "turn-ended", turnId, status: "error" });
+      if (liveTurn !== null) endedEarlier = true;
+    }
+    // Those completions end the running turn in any replay. Start the live turn
+    // again behind them, as a successor turn is.
     if (endedEarlier && liveTurn !== null && !this.ledgerFailed) this.emit({ kind: "turn-started", turnId: liveTurn });
-    // A turn the current child owns or already ended is not the abandoned one.
-    const currentTurn = restoredTurn !== null && (restoredTurn === this.activeTurnId || endedByCurrent.has(restoredTurn));
-    if (restoredTurn && !currentTurn && liveTurn === null) this.emit({ kind: "turn-ended", turnId: restoredTurn, status: "error" });
-    for (const attentionId of priorAttentions.keys()) {
-      if (this.attentions.has(attentionId) || resolvedByCurrent.has(attentionId)) continue;
+    for (const attentionId of prior.attentions) {
+      if (this.attentions.has(attentionId) || startup.resolvedAttentions.has(attentionId)) continue;
       this.emit({ kind: "attention-resolved", id: attentionId, resolution: "host-restarted" });
     }
   }
@@ -2696,11 +2705,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const sequenced = { ...event, seq: nextCursor } as RuntimeEvent;
     try {
       const persisted = durableTail ? { ...durableTail, seq: nextCursor } : this.projectLedgerEvent(sequenced);
-      // Startup compares the file with exactly what was appended to it.
-      const written = this.startupWrites ? canonicalRecord(persisted) : null;
       this.eventStore.append(this.identity.sessionId, persisted);
-      if (written !== null) this.startupWrites?.add(written);
-      this.releaseStartupLedgerCache();
+      this.observeStartupWrite(persisted);
     } catch (error) {
       this.cursor = this.events.at(-1)?.seq ?? Math.max(0, this.cursor - 1);
       this.ledgerFailed = true;

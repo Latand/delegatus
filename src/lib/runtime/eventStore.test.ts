@@ -625,66 +625,147 @@ test("Claude result correlation round-trips with legacy rows and repairs a torn 
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-function pinFixture(seeded: number) {
+function pinFixture(seeded: number, age = true) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pinned-tail-events-"));
   const threadId = `thread-${seeded}`;
   const store = new FileRuntimeEventStore(directory);
   for (let seq = 1; seq <= seeded; seq++) store.append(threadId, { kind: "session-status", status: "idle", seq });
-  return { directory, threadId, store, file: store.ledgerPath(threadId) };
+  const file = store.ledgerPath(threadId);
+  // A file modified moments ago may share its timestamps with a rewrite, so the
+  // store proves it from bytes. An aged file is proven from its stat identity.
+  if (age) { const old = new Date(Date.now() - 60_000); fs.utimesSync(file, old, old); }
+  return { directory, threadId, store, file };
 }
+const idle = (seq: number) => ({ kind: "session-status", status: "idle", seq }) as const;
 const cachedEvents = (store: FileRuntimeEventStore, threadId: string) =>
   (globalThis as { __llvRuntimeEventLedgers?: Map<string, { events: unknown[] }> })
     .__llvRuntimeEventLedgers?.get(store.ledgerPath(threadId))?.events.length ?? 0;
 
-test("a pinned append tail frees the parsed ledger and appends without reading it again", () => {
+test("a pinned ledger frees its parsed records and appends without reading the file again", () => {
   const { directory, threadId, store } = pinFixture(5);
   try {
     store.load(threadId);
     expect(cachedEvents(store, threadId)).toBe(5);
-    store.pinAppendTail(threadId, 5);
+    expect(store.loadPinned(threadId).map(event => event.seq)).toEqual([1, 2, 3, 4, 5]);
     expect(cachedEvents(store, threadId)).toBe(0);
     const load = spyOn(store, "load");
-    for (let seq = 6; seq <= 20; seq++) store.append(threadId, { kind: "session-status", status: "idle", seq });
+    const read = spyOn(fs, "readFileSync");
+    for (let seq = 6; seq <= 20; seq++) store.append(threadId, idle(seq));
     expect(load).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
     expect(cachedEvents(store, threadId)).toBe(0);
+    // The ledger is proven from the tail the store kept: no digest pass over its bytes.
+    expect(() => store.verifyPinned(threadId)).not.toThrow();
     expect(new FileRuntimeEventStore(directory).load(threadId).map(event => event.seq)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
     // The tail is the validated one: a gap is still refused without a replay.
-    expect(() => store.append(threadId, { kind: "session-status", status: "idle", seq: 22 })).toThrow("sequence gap after 20");
+    expect(() => store.append(threadId, idle(22))).toThrow("sequence gap after 20");
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("evicting the parsed ledger keeps the stat-validated append tail", () => {
-  const { directory, threadId, store } = pinFixture(3);
-  try {
-    store.append(threadId, { kind: "session-status", status: "idle", seq: 4 });
-    expect(cachedEvents(store, threadId)).toBe(0);
-    store.load(threadId);
-    expect(cachedEvents(store, threadId)).toBe(4);
-    store.evictParsed(threadId);
-    expect(cachedEvents(store, threadId)).toBe(0);
-    const load = spyOn(store, "load");
-    store.append(threadId, { kind: "session-status", status: "idle", seq: 5 });
-    expect(load).not.toHaveBeenCalled();
-  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+test("a pinned read parses the ledger once whether or not the file was just written", () => {
+  for (const age of [true, false]) {
+    const { directory, threadId, store } = pinFixture(4, age);
+    try {
+      const load = spyOn(store, "load");
+      expect(store.loadPinned(threadId)).toHaveLength(4);
+      store.append(threadId, idle(5));
+      store.append(threadId, idle(6));
+      store.verifyPinned(threadId);
+      expect(load).not.toHaveBeenCalled();
+      expect(cachedEvents(store, threadId)).toBe(0);
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }
 });
 
 test.each([
   { name: "unlinked", damage: (file: string) => fs.unlinkSync(file), left: undefined },
   { name: "truncated to zero bytes", damage: (file: string) => fs.truncateSync(file, 0), left: "" },
-  { name: "replaced by a shorter ledger", left: `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n`,
-    damage: (file: string) => fs.writeFileSync(file, `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n`) },
-  { name: "replaced by a shorter ledger with a torn final record", left: `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n{"kind"`,
-    damage: (file: string) => fs.writeFileSync(file, `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n{"kind"`) },
+  { name: "replaced by a shorter ledger", left: `${JSON.stringify(idle(1))}\n`,
+    damage: (file: string) => fs.writeFileSync(file, `${JSON.stringify(idle(1))}\n`) },
+  { name: "replaced by a shorter ledger with a torn final record", left: `${JSON.stringify(idle(1))}\n{"kind"`,
+    damage: (file: string) => fs.writeFileSync(file, `${JSON.stringify(idle(1))}\n{"kind"`) },
+  { name: "shortened at the start with the same tail", left: undefined,
+    damage: (file: string) => fs.writeFileSync(file, fs.readFileSync(file, "utf8").split("\n").slice(1).join("\n")) },
+  { name: "rewritten in its first record with the same length and tail", left: undefined,
+    damage: (file: string) => fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/idle/, "dead")) },
+  { name: "rewritten in its last record only", left: undefined,
+    damage: (file: string) => fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/idle","seq":3\}\n$/, 'dead","seq":3}\n')) },
 ])("a pinned ledger $name refuses the next append and leaves what is on disk untouched", ({ damage, left }) => {
+  for (const age of [true, false]) {
+    const { directory, threadId, store, file } = pinFixture(3, age);
+    try {
+      store.loadPinned(threadId);
+      damage(file);
+      const damaged = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
+      if (left !== undefined || damaged === undefined) expect(damaged).toBe(left);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(() => store.append(threadId, idle(4))).toThrow("lost the records pinned through sequence 3");
+        expect(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined).toBe(damaged);
+      }
+      expect(() => store.verifyPinned(threadId)).toThrow("lost the records pinned through sequence 3");
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("a pinned ledger refuses records it did not append, before and after its own appends", () => {
+  for (const age of [true, false]) {
+    const { directory, threadId, store, file } = pinFixture(3, age);
+    try {
+      store.loadPinned(threadId);
+      store.append(threadId, idle(4));
+      expect(() => store.verifyPinned(threadId)).not.toThrow();
+      // Another writer extends the file: the next append and the proof both refuse it.
+      fs.appendFileSync(file, `${JSON.stringify(idle(5))}\n`);
+      const extended = fs.readFileSync(file, "utf8");
+      expect(() => store.append(threadId, idle(5))).toThrow("holds records this host did not append");
+      expect(() => store.verifyPinned(threadId)).toThrow("holds records this host did not append");
+      expect(fs.readFileSync(file, "utf8")).toBe(extended);
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("a record this store appended and another writer rewrote fails the proof", () => {
+  for (const age of [true, false]) {
+    const { directory, threadId, store, file } = pinFixture(3, age);
+    try {
+      store.loadPinned(threadId);
+      store.append(threadId, idle(4));
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/idle","seq":4\}/, 'dead","seq":4}'));
+      expect(() => store.verifyPinned(threadId)).toThrow("holds records this host did not append");
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("an unpinned ledger accepts a replacement again", () => {
   const { directory, threadId, store, file } = pinFixture(3);
   try {
-    store.load(threadId);
-    store.pinAppendTail(threadId, 3);
-    damage(file);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect(() => store.append(threadId, { kind: "session-status", status: "idle", seq: 4 })).toThrow("lost the 3 records pinned");
-      expect(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined).toBe(left);
-    }
+    store.loadPinned(threadId);
+    store.unpin(threadId);
+    fs.writeFileSync(file, `${JSON.stringify(idle(1))}\n`);
+    store.append(threadId, idle(2));
+    expect(store.load(threadId).map(event => event.seq)).toEqual([1, 2]);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a pinned torn final record is repaired by the first append and becomes the pinned prefix", () => {
+  const { directory, threadId, store, file } = pinFixture(3);
+  try {
+    fs.appendFileSync(file, '{"kind"');
+    expect(store.loadPinned(threadId).map(event => event.seq)).toEqual([1, 2, 3]);
+    store.append(threadId, idle(4));
+    expect(store.load(threadId).map(event => event.seq)).toEqual([1, 2, 3, 4]);
+    expect(cachedEvents(store, threadId)).toBe(4);
+    store.verifyPinned(threadId);
+    // A torn record that reads as a complete one is kept, not dropped.
+    const kept = pinFixture(2);
+    try {
+      fs.appendFileSync(kept.file, JSON.stringify(idle(3)));
+      expect(kept.store.loadPinned(kept.threadId).map(event => event.seq)).toEqual([1, 2, 3]);
+      kept.store.append(kept.threadId, idle(4));
+      expect(kept.store.load(kept.threadId).map(event => event.seq)).toEqual([1, 2, 3, 4]);
+      kept.store.verifyPinned(kept.threadId);
+    } finally { fs.rmSync(kept.directory, { recursive: true, force: true }); }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -692,13 +773,32 @@ test("a ledger pinned empty starts at any sequence and a later pin replaces the 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pinned-empty-events-"));
   try {
     const store = new FileRuntimeEventStore(directory);
-    store.pinAppendTail("thread", 0);
-    store.append("thread", { kind: "session-status", status: "idle", seq: 6 });
-    store.pinAppendTail("thread", 6);
+    expect(store.loadPinned("thread")).toEqual([]);
+    store.append("thread", idle(6));
+    store.verifyPinned("thread");
+    expect(store.loadPinned("thread").map(event => event.seq)).toEqual([6]);
     fs.unlinkSync(store.ledgerPath("thread"));
-    expect(() => store.append("thread", { kind: "session-status", status: "idle", seq: 7 })).toThrow("lost the 6 records pinned");
-    store.pinAppendTail("thread", 0);
-    store.append("thread", { kind: "session-status", status: "idle", seq: 7 });
+    expect(() => store.append("thread", idle(7))).toThrow("lost the records pinned through sequence 6");
+    expect(store.loadPinned("thread")).toEqual([]);
+    store.append("thread", idle(7));
     expect(store.load("thread").map(event => event.seq)).toEqual([7]);
+    // A file another writer created while the ledger was pinned empty is not this store's to extend.
+    expect(store.loadPinned("other")).toEqual([]);
+    fs.writeFileSync(store.ledgerPath("other"), `${JSON.stringify(idle(1))}\n`);
+    expect(() => store.append("other", idle(2))).toThrow("holds records this host did not append");
+    expect(() => store.verifyPinned("other")).toThrow("holds records this host did not append");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("pinning a malformed or gapped ledger refuses it as load does", () => {
+  const { directory, threadId, store, file } = pinFixture(2);
+  try {
+    fs.appendFileSync(file, `${JSON.stringify(idle(4))}\n`);
+    expect(() => store.loadPinned(threadId)).toThrow("sequence gap after 2");
+    fs.writeFileSync(file, "");
+    expect(() => store.loadPinned(threadId)).toThrow("empty record");
+    // A failed pin leaves nothing that fences a later writer.
+    fs.writeFileSync(file, `${JSON.stringify(idle(1))}\n`);
+    store.append(threadId, idle(2));
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
