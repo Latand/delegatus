@@ -1207,6 +1207,49 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     } finally { warn.mockRestore(); }
   });
 
+  test("a catalog names the scope it was served under exactly as that member's browser does", async () => {
+    const { FILES_AUTHORITY_HEADER, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const { browserCreationAuthority } = await import("@/hooks/useFiles");
+    const { setTeamViewForTests } = await import("@/components/team/teamClient");
+    const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+    const { GET: teamGET } = await import("@/app/api/team/route");
+    release?.();
+    await held;
+    placeProject(store, owner, "repo-alpha-two", W1);
+    try {
+      const stamps = new Set<string>();
+      for (const actor of [owner, manager, member]) {
+        const served = await filesGET(request("/api/files?view=summary", actor));
+        expect(served.status).toBe(200);
+        await served.arrayBuffer();
+        setTeamViewForTests(await (await teamGET(request("/api/team", actor))).json());
+        setWorkspacesForTests(await (await workspacesGET(request("/api/team/workspaces", actor))).json());
+        const authority = browserCreationAuthority()!;
+        expect(authority.owner).toBe(actor.id);
+        const stamp = filesAuthorityStamp(authority.owner, authority.signature);
+        expect(served.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);
+        stamps.add(stamp);
+        const again = request("/api/files?view=summary", actor);
+        again.headers.set("if-none-match", served.headers.get("etag")!);
+        const unchanged = await filesGET(again);
+        expect([200, 304]).toContain(unchanged.status);
+        await unchanged.arrayBuffer();
+        expect(unchanged.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);
+        // A placement change moves the stamp with the reach it names.
+        if (actor === member) {
+          placeProject(store, owner, "repo-alpha-two", W2);
+          const moved = await filesGET(request("/api/files?view=summary", actor));
+          await moved.arrayBuffer();
+          expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
+        }
+      }
+      expect(stamps.size).toBe(3);
+    } finally {
+      setTeamViewForTests(null);
+      setWorkspacesForTests(null);
+    }
+  }, 60_000);
+
   test("a foreign conversation is refused before the queue is touched", async () => {
     const before = queue.diagnostics();
     const response = await filesGET(pinned(foreignId, member));
@@ -1255,4 +1298,30 @@ test("a member pages older finished tasks of their projects only, and an id read
   // The owner pages every project.
   const all = await (await tasksGET(request("/api/tasks?doneBefore=2026-11-28T00:00:00.000Z", owner))).json() as { tasks: Array<{ id: string }> };
   expect(all.tasks.map(task => task.id)).toEqual(["done-beta-3", "done-alpha-3", "done-beta-2", "done-alpha-2", "done-beta-1", "done-alpha-1"]);
+});
+
+test("a task's links never name a lane of a project the reader cannot see, keyed or paged", async () => {
+  /* The task moved between projects and the other project's lane still names it. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const link = (number: number) => ({ repository: "owner/repo", number, kind: "issue" as const, addedAt: at, addedBy: "operator" as const });
+  const lane = (name: string, number: number, taskIds: string[]) => ({ ...buildPipeline({
+    id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds,
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  }), workLinks: [link(number)] });
+  saveTasks(["bound", "foreign-only"].map(id => ({
+    id, project: "repo-alpha", text: id, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: at, createdAt: at, updatedAt: at,
+  })));
+  savePipelines([lane("alpha", 11, ["bound"]), lane("beta", 22, ["bound", "foreign-only"])]);
+  type Answer = { tasks: Array<{ id: string }>; workLinks?: Record<string, { links: Array<{ number: number }> }> };
+  for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z"]) {
+    const read = async (actor: Member) => {
+      const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
+      expect(body.tasks.map(task => task.id).sort()).toEqual(["bound", "foreign-only"]);
+      return Object.fromEntries(Object.entries(body.workLinks ?? {}).map(([id, entry]) => [id, entry.links.map(row => row.number).sort()]));
+    };
+    expect(await read(member)).toEqual({ bound: [11] });
+    expect(await read(manager)).toEqual({ bound: [11] });
+    expect(await read(owner)).toEqual({ bound: [11, 22], "foreign-only": [22] });
+  }
 });

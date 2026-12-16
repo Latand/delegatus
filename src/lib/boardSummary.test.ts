@@ -186,13 +186,28 @@ const ids = (rows: readonly { id: string }[]) => rows.map(entry => entry.id).sor
 test("the summary carries open tasks, recent finishes and every task a rule names, and counts the rest", () => {
   const summary = boardSummary(input());
   expect(ids(summary.tasks)).toEqual(["admitted", "asked", "held", "inbox", "lane-bound", "noticed", "open", "recent", "seat"]);
-  expect(summary.boardWindow).toEqual({ retainedAt: iso(NOW_MS - DONE_TASK_BOARD_RETENTION_MS), textClip: BOARD_TEXT_CLIP, omitted: { fixture: { tasks: 2 } } });
+  expect(summary.boardWindow).toEqual({ retainedAt: iso(NOW_MS - DONE_TASK_BOARD_RETENTION_MS), textClip: BOARD_TEXT_CLIP, omitted: { fixture: { tasks: 2, set: expect.stringMatching(/^[0-9a-f]{16}$/) } } });
   // The window moves in whole hours, so an unchanged store rebuilds the same body.
   expect(boardSummary(input({ now: NOW_MS + 59 * 60 * 1000 }))).toEqual(summary);
   expect(boardSummary(input({ now: NOW_MS + 60 * 60 * 1000 })).boardWindow.retainedAt).toBe(iso(NOW_MS - DONE_TASK_BOARD_RETENTION_MS + 60 * 60 * 1000));
   expect(ids(summary.pipelines)).toEqual(["old-done", "parked", "recent-done", "running"]);
   // An alias-mapped route resolves to a carried conversation; the other cannot.
   expect(summary.launchRoutes).toEqual({ "spawn:launch-a": "conversation_alias_0" });
+});
+
+test("a project's omitted tasks carry a fingerprint that moves with their membership and revisions alone", () => {
+  const old = (id: string, revision: string, project = "fixture") => ({ ...task(id, "done", [], { project, doneAt: iso(NOW_MS - 30 * DAY), updatedAt: iso(NOW_MS - 30 * DAY) }), revision }) as BoardTask;
+  const omitted = (rows: BoardTask[]) => boardSummary(input({ tasks: rows, pipelines: [], notices: [], seat: null })).boardWindow.omitted;
+  const base = omitted([old("one", "r1"), old("two", "r1"), old("far", "r1", "elsewhere")]);
+  expect(base.fixture!.tasks).toBe(2);
+  expect(omitted([old("far", "r1", "elsewhere"), old("two", "r1"), old("one", "r1")])).toEqual(base);
+  // One task replaced by another at the same count, and one edited in place.
+  for (const rows of [[old("one", "r1"), old("three", "r1")], [old("one", "r2"), old("two", "r1")]]) {
+    const next = omitted([...rows, old("far", "r1", "elsewhere")]);
+    expect(next.fixture!.tasks).toBe(2);
+    expect(next.fixture!.set).not.toBe(base.fixture!.set);
+    expect(next.elsewhere).toEqual(base.elsewhere!);
+  }
 });
 
 test("without a readable seat record the seat's expired task is not kept for the seat", () => {

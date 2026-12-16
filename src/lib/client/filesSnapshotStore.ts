@@ -16,7 +16,9 @@
  * (its token rotated, so the HTML itself is refused) never runs this code:
  * its record stays until the seven days run out. Pinned deep-link scopes are
  * never stored. The body carries nothing the page was not already
- * served (`servedPayloadSecrets.test.ts`).
+ * served (`servedPayloadSecrets.test.ts`). It is stored only for the member the
+ * server says it was served to (`filesAuthority.ts`): another session can
+ * take over the cookie while the page still shows the previous member.
  */
 
 export const FILES_SNAPSHOT_VERSION = 1;

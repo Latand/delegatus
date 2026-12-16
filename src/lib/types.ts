@@ -461,8 +461,10 @@ export interface BoardWindow {
   retainedAt: string;
   /** Long free text on carried rows is clipped at this many characters. */
   textClip: number;
-  /** Per project, the tasks not carried. */
-  omitted: Record<string, { tasks: number }>;
+  /** Per project, the tasks not carried: how many, and a fingerprint of which
+      records at which revision, so a holder of one sees the set change even
+      when the count does not. */
+  omitted: Record<string, { tasks: number; set?: string }>;
 }
 
 export interface FilesResponse {

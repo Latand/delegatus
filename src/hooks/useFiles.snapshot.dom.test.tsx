@@ -25,6 +25,7 @@ mock.module("./runtimeBus", () => ({
 }));
 
 const { createFilesClientCache, filesApiUrl, resetFilesClientCacheForTests, persistFilesSnapshotForTests, useFiles } = await import("./useFiles");
+const { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature } = await import("@/lib/filesAuthority");
 const { FILES_SNAPSHOT_MAX_AGE_MS, FILES_SNAPSHOT_VERSION, memoryFilesSnapshotStore, usableSnapshot } = await import("@/lib/client/filesSnapshotStore");
 
 const dom = new Window();
@@ -378,7 +379,7 @@ test("the board's rows paint from the stored answer before the request answers, 
 test("what a document certified is stored for the next one, and an unchanged answer is not rewritten", async () => {
   const store = memoryFilesSnapshotStore();
   resetFilesClientCacheForTests(store);
-  globalThis.fetch = mock(async () => new Response(JSON.stringify(BODY), { status: 200, headers: { ETag: ETAG } })) as unknown as typeof fetch;
+  globalThis.fetch = mock(async () => new Response(JSON.stringify(BODY), { status: 200, headers: { ETag: ETAG, [FILES_AUTHORITY_HEADER]: filesAuthorityStamp("solo", "solo") } })) as unknown as typeof fetch;
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host as unknown as Element);
@@ -563,4 +564,80 @@ test("a receipt-free catalog never paints after an owner switch while network an
     setTeamViewForTests(null);
     setWorkspacesForTests(null);
   }
+});
+
+const memberView = (id: string): TeamView => ({ mode: "team", me: {
+  id, name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
+}, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+const memberWorkspaces = (project: string): WorkspacesView => ({ mode: "team", canManage: false, workspaces: [
+  { id: `space-${project}`, name: "Space", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: [project] },
+] });
+const memberStamp = (id: string, project: string) => filesAuthorityStamp(id, memberAuthoritySignature({
+  memberId: id, role: "member", canManage: false, managedWorkspaceIds: [], workspaces: [{ id: `space-${project}`, projects: [project] }],
+}));
+
+test("a catalog is stored only for the member it was served to, whoever the tab still shows", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const bodyOf = (project: string) => ({ ...BODY, files: [{ path: `/sessions/${project}.jsonl`, title: "Private", project }] });
+  const open = async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    flushSync(() => root.render(<Probe />));
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+    return { text: () => host.textContent, close: () => flushSync(() => root.unmount()) };
+  };
+  try {
+    setTeamViewForTests(memberView("member-a"));
+    setWorkspacesForTests(memberWorkspaces("atlas"));
+    for (const [name, stamp, kept] of [
+      ["another member's session", memberStamp("member-b", "secret"), false],
+      ["the same member with another reach", memberStamp("member-a", "secret"), false],
+      ["an answer that names no scope", null, false],
+      ["this member", memberStamp("member-a", "atlas"), true],
+    ] as const) {
+      const store = memoryFilesSnapshotStore();
+      resetFilesClientCacheForTests(store);
+      globalThis.fetch = (async () => Response.json(bodyOf("secret"), { headers: { ETag: ETAG, ...(stamp ? { [FILES_AUTHORITY_HEADER]: stamp } : {}) } })) as unknown as typeof fetch;
+      const first = await open();
+      expect(first.text()).toBe("/sessions/secret.jsonl");
+      persistFilesSnapshotForTests();
+      await Promise.resolve();
+      expect({ name, stored: store.current()?.text ?? null }).toEqual({ name, stored: kept ? JSON.stringify(bodyOf("secret")) : null });
+      first.close();
+      // The next document of the same member, its network held: only its own catalog paints.
+      resetFilesClientCacheForTests(store);
+      globalThis.fetch = (() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+      const second = await open();
+      expect({ name, text: second.text() }).toEqual({ name, text: kept ? "/sessions/secret.jsonl" : "empty" });
+      second.close();
+    }
+  } finally {
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
+test("an unchanged answer re-stamps the catalog it confirms", async () => {
+  const first = memberStamp("member-a", "atlas");
+  const second = memberStamp("member-b", "atlas");
+  let stamp: string | null = first;
+  let status = 200;
+  const { fetcher } = recordingFetcher(() => {
+    const headers = { ETag: ETAG, ...(stamp ? { [FILES_AUTHORITY_HEADER]: stamp } : {}) };
+    return status === 200 ? Response.json(BODY, { headers }) : new Response(null, { status, headers });
+  });
+  const cache = createFilesClientCache(fetcher);
+  await cache.revalidate();
+  expect(cache.certifiedGlobal()?.served).toBe(first);
+  status = 304;
+  stamp = second;
+  await cache.revalidate();
+  expect(cache.certifiedGlobal()?.served).toBe(second);
+  stamp = null;
+  await cache.revalidate();
+  expect(cache.certifiedGlobal()?.served).toBeUndefined();
+  cache.dispose();
 });

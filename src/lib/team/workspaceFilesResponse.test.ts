@@ -142,17 +142,17 @@ test("a member's board window counts only their projects' omitted tasks", async 
   const scope = scopeFor(["alpha"]);
   const summary: FilesResponse = {
     ...board, readProjection: "board-summary",
-    boardWindow: { retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { alpha: { tasks: 4 }, beta: { tasks: 900 } } },
+    boardWindow: { retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { alpha: { tasks: 4, set: "a1" }, beta: { tasks: 900, set: "b1" } } },
   };
   const respond = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"window"' } }), () => scope);
   const response = await respond(new Request("http://localhost/api/files?view=summary"), scope, after);
   const body = await response.json() as FilesResponse;
-  expect(body.boardWindow).toEqual({ retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { alpha: { tasks: 4 } } });
+  expect(body.boardWindow).toEqual({ retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { alpha: { tasks: 4, set: "a1" } } });
   // The owner reads the whole window.
   const ownerScope = { ...scope, owner: true };
   const owner = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"window"' } }), () => ownerScope);
   const whole = await (await owner(new Request("http://localhost/api/files?view=summary"), ownerScope, after)).json() as FilesResponse;
-  expect(whole.boardWindow?.omitted).toEqual({ alpha: { tasks: 4 }, beta: { tasks: 900 } });
+  expect(whole.boardWindow?.omitted).toEqual({ alpha: { tasks: 4, set: "a1" }, beta: { tasks: 900, set: "b1" } });
 });
 
 test("a scanner cap warning and its stale status reach 200 and 304 answers, then clear after recovery", async () => {

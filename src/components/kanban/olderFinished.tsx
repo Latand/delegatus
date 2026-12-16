@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import { OVERVIEW } from "@/components/projectModel";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { readBoardTasks, readBoardAliases, readBoardAuthority, readFilesBoardWindow, subscribeFilesBoardWindow } from "@/hooks/useFiles";
+import { boundedRead } from "@/hooks/boundedRead";
+import { readBoardTasks, readBoardAliases, readBoardAuthority, readFilesBoardWindow, readOmittedMembership, subscribeFilesBoardWindow } from "@/hooks/useFiles";
 import type { BoardTask } from "@/lib/tasks/types";
 
 /**
@@ -29,9 +30,9 @@ export interface OlderFinished {
   aliases: Record<string, string>;
   key: string;
   current: (project: string) => boolean;
-  /** What the loaded rows were authorized against: the authority, the project
-      list and every project's omitted count, read live. A loaded row stays
-      offered only while it was confirmed against the current value. */
+  /** What the loaded rows were authorized against, read live: the authority
+      and which tasks the catalog omits from each of these projects. A loaded
+      row is shown only while it was confirmed against the current value. */
   signature?: () => string;
 }
 
@@ -47,23 +48,22 @@ export function useOlderFinished(project: string, displayed?: readonly string[])
     const key = JSON.stringify([authority, projects, aliases]);
     const current = (id: string) => authority === readBoardAuthority() && aliases === readBoardAliases()
       && projects.includes(id) && Boolean(readFilesBoardWindow()?.omitted[id]?.tasks);
-    const signature = () => {
-      const live = readFilesBoardWindow();
-      return JSON.stringify([readBoardAuthority(), projects.map(id => [id, live?.omitted[id]?.tasks ?? 0]), live?.retainedAt ?? null]);
-    };
+    const signature = () => readOmittedMembership(projects);
     return count ? { count, doneBefore: window.retainedAt, projects, aliases, key, current, signature } : null;
   }, [aliases, authority, displayed, project, window]);
 }
 
 export type OlderPages = {
+  /** The loaded rows the server confirmed under the current catalog. */
   rows: BoardTask[];
+  /** `loading` also while loaded rows wait for that confirmation. */
   state: "idle" | "loading" | "failed" | "end";
   more: () => void;
   current: (task: BoardTask) => boolean;
 };
 
-type Fetcher = (url: string) => Promise<Response>;
-const defaultFetcher: Fetcher = (url) => fetch(url, { cache: "no-store" });
+type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
+const defaultFetcher: Fetcher = (url, init) => fetch(url, { cache: "no-store", ...init });
 
 /** The URL of one page; exported for its test. */
 export function olderFinishedUrl(older: Pick<OlderFinished, "projects" | "aliases" | "doneBefore">, cursor: string | null, limit = OLDER_FINISHED_PAGE): string {
@@ -91,6 +91,11 @@ export function olderFinishedIdsUrl(older: Pick<OlderFinished, "projects" | "ali
  * fixed when the surface opens: a later summary moves its window forward,
  * which must not restart a list the operator is reading. A late answer for
  * an earlier project or a closed surface is dropped.
+ *
+ * A row is shown only while the server's answer for it still stands. When the
+ * catalog changes which tasks it omits, the loaded ids are asked about again
+ * and none is drawn until that answers; a refusal or a request that never
+ * answers leaves Retry.
  */
 export function useOlderFinishedPages(older: OlderFinished | null, known: ReadonlySet<string>, fetcher: Fetcher = defaultFetcher): OlderPages {
   const [anchor] = useState(older);
@@ -107,8 +112,6 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     };
   });
   const liveSignature = () => moveOf(anchor?.signature?.() ?? "");
-  /* The catalog's own change of what is omitted: a loaded row was authorized
-     against an earlier one when this moves. */
   const signature = useSyncExternalStore(subscribeFilesBoardWindow, liveSignature, () => 0);
   const excluded = new Set(known);
   for (const task of carried) excluded.add(task.id);
@@ -120,6 +123,8 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
   const ended = useRef(false);
   const busy = useRef(false);
   const live = useRef(true);
+  /* The signature the last run started under: one automatic check for each. */
+  const checked = useRef(0);
   /* The ref is the truth the handlers read; the state only draws it. */
   const rowsRef = useRef(loaded);
   const commit = (update: (rows: typeof loaded) => typeof loaded) => {
@@ -141,54 +146,52 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
     return anchor!.current(project) ? [{ ...task, project }] : [];
   });
 
+  const ask = (url: string) => boundedRead(async (signal) => {
+    const response = await fetcher(url, { signal });
+    if (!response.ok) throw new Error(`tasks read ${response.status}`);
+    return await response.json() as { tasks?: BoardTask[]; nextCursor?: string | null };
+  });
+
   /* Confirm the loaded rows under the current signature: a row the server no
      longer answers under the page's filters (moved to a project this reader
      cannot see, deleted, reopened) is dropped; the rest take its fresh copy. */
-  const reauthorize = useCallback(async (): Promise<boolean> => {
-    if (!anchor) return true;
+  const confirm = async () => {
     const at = liveSignature();
     const stale = rowsRef.current.filter(row => row.at !== at).map(row => row.task.id);
-    for (let from = 0; from < stale.length; from += ID_CHUNK) {
-      const ids = stale.slice(from, from + ID_CHUNK);
-      const response = await fetcher(olderFinishedIdsUrl(anchor, ids));
-      if (!response.ok) throw new Error(`tasks check ${response.status}`);
-      const body = await response.json() as { tasks?: BoardTask[] };
-      if (!live.current) return false;
+    for (let from = 0; from < stale.length && live.current; from += ID_CHUNK) {
+      const ids = new Set(stale.slice(from, from + ID_CHUNK));
+      const body = await ask(olderFinishedIdsUrl(anchor!, [...ids]));
       const fresh = new Map(accept(body.tasks).map(task => [task.id, task]));
       commit(rows => rows.flatMap(row => {
-        if (!ids.includes(row.task.id)) return [row];
+        if (!ids.has(row.task.id)) return [row];
         const task = fresh.get(row.task.id);
         return task ? [{ task, at }] : [];
       }));
     }
-    return true;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anchor, fetcher]);
+  };
+  const page = async () => {
+    const at = liveSignature();
+    const body = await ask(olderFinishedUrl(anchor!, cursor.current));
+    if (!live.current) return;
+    const tasks = accept(body.tasks);
+    commit((rows) => {
+      const seen = new Set(rows.map((row) => row.task.id));
+      return [...rows, ...tasks.filter((task) => !seen.has(task.id)).map(task => ({ task, at }))];
+    });
+    cursor.current = typeof body.nextCursor === "string" ? body.nextCursor : null;
+    ended.current = !cursor.current;
+  };
 
-  const more = useCallback(() => {
-    if (!anchor || busy.current || state === "end") return;
+  const run = useCallback((wantsPage: boolean) => {
+    if (!anchor || busy.current) return;
     busy.current = true;
+    checked.current = liveSignature();
     setState("loading");
     void (async () => {
       try {
-        if (rowsRef.current.some(row => row.at !== liveSignature()) && !(await reauthorize())) return;
-        if (ended.current) {
-          setState("end");
-          return;
-        }
-        const at = liveSignature();
-        const response = await fetcher(olderFinishedUrl(anchor, cursor.current));
-        if (!response.ok) throw new Error(`tasks page ${response.status}`);
-        const body = await response.json() as { tasks?: BoardTask[]; nextCursor?: string | null };
-        if (!live.current) return;
-        const page = accept(body.tasks);
-        commit((current) => {
-          const seen = new Set(current.map((row) => row.task.id));
-          return [...current, ...page.filter((task) => !seen.has(task.id)).map(task => ({ task, at }))];
-        });
-        cursor.current = typeof body.nextCursor === "string" ? body.nextCursor : null;
-        ended.current = !cursor.current;
-        setState(ended.current ? "end" : "idle");
+        if (rowsRef.current.some(row => row.at !== checked.current)) await confirm();
+        if (live.current && wantsPage && !ended.current) await page();
+        if (live.current) setState(ended.current ? "end" : "idle");
       } catch {
         if (live.current) setState("failed");
       } finally {
@@ -197,18 +200,19 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anchor, fetcher, state, reauthorize]);
+  }, [anchor, fetcher]);
+  const more = useCallback(() => { if (state !== "end") run(true); }, [run, state]);
 
-  /* The catalog moved what is omitted: confirm every loaded row again. */
+  /* The catalog changed what it omits: confirm every loaded row again, also
+     when it changed while another read was out. */
   useEffect(() => {
-    if (!anchor || busy.current || !rowsRef.current.some(row => row.at !== signature)) return;
-    busy.current = true;
-    void reauthorize().catch(() => { if (live.current) setState("failed"); }).finally(() => { busy.current = false; });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anchor, signature, reauthorize, settled, loaded]);
+    if (busy.current || checked.current === signature || !rowsRef.current.some(row => row.at !== signature)) return;
+    run(false);
+  }, [signature, run, settled, loaded]);
 
-  const rows = loaded.map(row => row.task).filter(task => !excluded.has(task.id));
-  return { rows, state, more, current };
+  const waiting = loaded.some(row => row.at !== signature);
+  const rows = loaded.filter(row => row.at === signature && !excluded.has(row.task.id)).map(row => row.task);
+  return { rows, state: waiting && state !== "failed" ? "loading" : state, more, current };
 }
 
 /** Calls `onVisible` when the element scrolls into view; without an

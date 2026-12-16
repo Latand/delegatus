@@ -1008,3 +1008,26 @@ test("⋯ › Hidden tasks counts the finished tasks the summary left out and pa
     resetFilesClientCacheForTests();
   }
 });
+
+test("the open Hidden tasks sheet draws an older task only while the server's answer for it stands, and offers Retry when it does not answer", async () => {
+  const { CatalogFeed, olderListStaysConfirmed, scriptOlderTasks, until } = await import("@/hooks/olderTaskReads.fixture");
+  const board = scriptOlderTasks("fixture");
+  const feed = createRoot(dom.document.createElement("div") as unknown as Element);
+  roots.push(feed);
+  const body = dom.document.body as unknown as HTMLElement;
+  try {
+    flushSync(() => feed.render(<CatalogFeed />));
+    const counts: number[] = [];
+    const { nav, opened } = mount({ files: [], tasks: [], onHiddenCount: (count) => counts.push(count) });
+    await until(() => counts.at(-1) === 2, "the omitted count");
+    flushSync(() => nav.openSheet("hidden"));
+    await olderListStaysConfirmed({
+      board, project: "fixture", opened: () => opened.tasks, text: () => q(body, "[data-phone-older]")?.textContent ?? "",
+      rows: () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row")),
+      hold: (id) => { const open = q(body, `[data-phone-older-row="${id}"] button`)!; return () => flushSync(() => open.click()); },
+      loading: () => q(body, "[data-phone-older-more=loading]") !== null,
+      failed: () => q(body, "[data-phone-older-failed]") !== null,
+      retry: () => flushSync(() => q(body, "[data-phone-older-failed] button")!.click()),
+    });
+  } finally { board.restore(); }
+});

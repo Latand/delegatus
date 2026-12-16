@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { createFilesClientCache, filesApiUrl, filesPollCadence, filesRequestHeaders, type FilesData } from "./useFiles";
 import { memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp } from "@/lib/filesAuthority";
 import { buildPipeline } from "@/lib/pipelines/store";
 import { laneRouteKey, laneRouteNow } from "@/lib/attention/routeTypes";
 import type { BoardTask, TaskAssignment } from "@/lib/tasks/types";
@@ -195,7 +196,7 @@ test("an ID read materializes once and reload retains its locator until a certif
   const pipeline = creationPipeline("queued-stored");
   let catalog = false;
   const cache = createFilesClientCache(async url => url.startsWith("/api/pipelines/")
-    ? Response.json({ pipeline }) : Response.json({ files: [], pipelines: catalog ? [pipeline] : [] }, { headers: { ETag: catalog ? '"new"' : '"old"' } }),
+    ? Response.json({ pipeline }) : Response.json({ files: [], pipelines: catalog ? [pipeline] : [] }, { headers: { ETag: catalog ? '"new"' : '"old"', [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(owner.owner, owner.signature) } }),
   { authority: () => owner, creationStore: () => storage });
   await cache.revalidate();
   const intent = cache.reserveCreation()!;
@@ -1509,8 +1510,9 @@ test("Show counts a paged task once through overlay rollback, confirmation and a
     expect(await cache.readTaskRecord(older.id)).toBe(true);
     cache.applyTask(older);
     check(true);
+    // The opened record carries the confirmed row on; it still counts once.
     await cache.revalidate();
-    check(false);
+    check(true);
   } finally { cache.dispose(); }
 });
 
@@ -1597,10 +1599,15 @@ test("an omitted task follows the catalog project and expires on replacement, de
     expect(await cache.readTaskRecord("old")).toBe(true);
     expect(cache.read().tasks[0]?.project).toBe("target");
     expect(cache.readBoardWindow()?.omitted.target?.tasks).toBe(0);
+    response = async () => Response.json({ tasks: [full("v2")] });
     cache.applyTask({ ...full("v2"), project: "target" } as BoardTask);
     await cache.revalidate();
-    expect(cache.read().tasks).toEqual([]);
+    await settled();
+    expect(cache.read().tasks).toMatchObject([{ revision: "v2", project: "target" }]);
     response = async () => Response.json({ tasks: [] });
+    await cache.revalidate();
+    await settled();
+    expect(cache.read().tasks).toEqual([]);
     expect(await cache.readTaskRecord("old")).toBe("missing");
     let release!: (answer: Response) => void;
     response = () => new Promise(resolve => { release = resolve; });
@@ -1661,14 +1668,17 @@ test("33 lane reads settle at capacity, retain routing and restore attempt conte
   } finally { cache.dispose(); }
 });
 
+/** Let every read already answered run its course. */
+const settled = async () => { for (let turn = 0; turn < 40; turn++) await Promise.resolve(); };
+
 /* An older task opened by id has no catalog row (docs/design/board-cold-load-summary.md). */
 const OLD_LINKS = { links: [{ key: "owner/repo#7", kind: "issue", repository: "owner/repo", number: 7, url: "https://example.test/7", source: "manual", via: ["manual"], state: null, checkedAt: null }], noPr: false };
 function olderBoard(unrelated: () => string) {
   const old = { ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined };
-  const state = { answer: (): Promise<Response> => Promise.resolve(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } })) };
+  const state = { set: "0000000000000001", answer: (): Promise<Response> => Promise.resolve(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } })) };
   const { cache, requests } = summaryCache({
     summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], projectDisplayNames: { unrelated: unrelated() },
-      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 1 } } } }),
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 1, set: state.set } } } }),
     tasks: () => state.answer(),
   });
   return { cache, requests, state, old };
@@ -1705,7 +1715,7 @@ test("an open older task stays through unrelated updates, follows a replacement 
   let title = "one";
   const { cache, requests, state, old } = olderBoard(() => title);
   const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
-  const settle = async () => { for (let turn = 0; turn < 8; turn++) await Promise.resolve(); };
+  const settle = settled;
   try {
     await cache.revalidate();
     expect(await cache.readTaskRecord("old")).toBe(true);
@@ -1717,6 +1727,7 @@ test("an open older task stays through unrelated updates, follows a replacement 
     expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
     expect(cache.read().workLinks.tasks.old).toBeDefined();
     title = "three";
+    state.set = "0000000000000002";
     await cache.revalidate();
     expect(reads()).toBe(2);
     const replaced = { tasks: [{ ...old, revision: "task-v1:replaced", details: "New body" }], workLinks: {} };
@@ -1727,7 +1738,7 @@ test("an open older task stays through unrelated updates, follows a replacement 
     // A replacement revision replaces the record, one more check follows for the update that arrived meanwhile.
     expect(cache.read().tasks[0]?.details).toBe("New body");
     expect(cache.read().workLinks.tasks.old).toBeUndefined();
-    // A failed check proves nothing.
+    // A failed check after an update elsewhere proves nothing.
     state.answer = () => Promise.resolve(new Response("busy", { status: 503 }));
     title = "four";
     await cache.revalidate();
@@ -1739,5 +1750,127 @@ test("an open older task stays through unrelated updates, follows a replacement 
     await cache.revalidate();
     await settle();
     expect(cache.read().tasks).toEqual([]);
+  } finally { cache.dispose(); }
+});
+
+test("an older-task read held while its project's set moves is asked again before anything is drawn", async () => {
+  const { cache, requests, state, old } = olderBoard(() => "same");
+  const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
+  for (const outcome of ["gone", "refused", "unavailable", "replaced"] as const) {
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    await cache.revalidate();
+    const before = reads();
+    const first = cache.readTaskRecord("old");
+    const second = cache.readTaskRecord("old");
+    const sent = release;
+    state.set = `moved-${outcome}`;
+    await cache.revalidate();
+    sent(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    // The answer that preceded the move draws nothing while the next one is out.
+    expect(cache.read().tasks).toEqual([]);
+    expect(reads()).toBe(before + 2);
+    release(outcome === "gone" ? Response.json({ tasks: [] })
+      : outcome === "refused" ? new Response("refused", { status: 403 })
+      : outcome === "unavailable" ? new Response("busy", { status: 503 })
+      : Response.json({ tasks: [{ ...old, revision: "task-v1:next", details: "Next body" }] }));
+    expect(await first).toBe(outcome === "gone" ? "missing" : outcome === "replaced");
+    expect(await second).toBe(await first);
+    expect(cache.read().tasks.map(task => task.details)).toEqual(outcome === "replaced" ? ["Next body"] : []);
+    expect(reads()).toBe(before + 2);
+  }
+  cache.dispose();
+});
+
+test("an older task whose project's set keeps moving under its read ends unread after a bounded number of requests", async () => {
+  const { cache, requests, state, old } = olderBoard(() => "same");
+  try {
+    await cache.revalidate();
+    let move = 0;
+    state.answer = async () => {
+      state.set = `move-${++move}`;
+      await cache.revalidate();
+      return Response.json({ tasks: [old] });
+    };
+    expect(await cache.readTaskRecord("old")).toBe(false);
+    expect(cache.read().tasks).toEqual([]);
+    expect(requests.filter(url => url.startsWith("/api/tasks"))).toHaveLength(3);
+  } finally { cache.dispose(); }
+});
+
+test("a check that fails after the open task's set moved closes the record, and one that a move overtakes confirms nothing", async () => {
+  const { cache, state, old } = olderBoard(() => "same");
+  const open = () => cache.read().tasks.map(task => task.id);
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    state.answer = () => Promise.resolve(new Response("busy", { status: 503 }));
+    state.set = "moved";
+    await cache.revalidate();
+    await settled();
+    expect(open()).toEqual([]);
+    expect(cache.read().workLinks.tasks.old).toBeUndefined();
+
+    state.answer = () => Promise.resolve(Response.json({ tasks: [old] }));
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    const releases: Array<(answer: Response) => void> = [];
+    state.answer = () => new Promise(resolve => { releases.push(resolve); });
+    state.set = "moved-again";
+    await cache.revalidate();
+    state.set = "moved-once-more";
+    await cache.revalidate();
+    releases.shift()!(Response.json({ tasks: [old] }));
+    await settled();
+    expect(releases).toHaveLength(1);
+    releases.shift()!(new Response("busy", { status: 503 }));
+    await settled();
+    expect(open()).toEqual([]);
+  } finally { cache.dispose(); }
+});
+
+test("the publish that shows an older task already carries its links in both scopes", async () => {
+  const { cache } = olderBoard(() => "same");
+  const seen: Array<[boolean, boolean, boolean]> = [];
+  const note = (data: FilesData) => { if (data.tasks.some(task => task.id === "old")) seen.push([data === cache.readScope(), Boolean(data.workLinks.tasks.old), Boolean(cache.readScope().workLinks.tasks.old)]); };
+  try {
+    await cache.revalidate();
+    const stop = cache.subscribe(note);
+    cache.watch(() => { note(cache.read()); note(cache.readScope()); });
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(([, links, scoped]) => links && scoped)).toBe(true);
+    expect(cache.readScope().workLinks).toBe(cache.readScope().workLinks);
+    stop?.();
+  } finally { cache.dispose(); }
+});
+
+test("a saved edit updates the opened older task in place and an earlier check cannot undo it", async () => {
+  const { cache, state, old } = olderBoard(() => "same");
+  const row = () => cache.read().tasks.find(task => task.id === "old");
+  const history = [{ conversationId: "conversation-1", state: "linked" }];
+  const saved = { ...old, assignments: history, details: "Edited body", revision: "task-v1:edited", updatedAt: "2030-01-03T00:00:00Z" } as unknown as BoardTask;
+  try {
+    await cache.revalidate();
+    state.answer = () => Promise.resolve(Response.json({ tasks: [{ ...old, assignments: history }], workLinks: { old: OLD_LINKS } }));
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    await cache.revalidate();
+    const early = release;
+    cache.acceptTaskEcho(saved);
+    expect(row()).toMatchObject({ details: "Edited body", assignments: history });
+    expect(cache.read().workLinks.tasks.old).toEqual(OLD_LINKS as never);
+    early(Response.json({ tasks: [{ ...old, assignments: history }], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    expect(row()).toMatchObject({ details: "Edited body" });
+    release(Response.json({ tasks: [saved], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    expect(row()).toMatchObject({ details: "Edited body", assignments: history });
+    expect(cache.read().workLinks.tasks.old).toEqual(OLD_LINKS as never);
+    // An echo older than the record, and one of a task nobody opened, change nothing.
+    cache.acceptTaskEcho(old as unknown as BoardTask);
+    cache.acceptTaskEcho({ ...saved, id: "unopened" });
+    expect(cache.read().tasks.map(task => [task.id, task.details])).toEqual([["old", "Edited body"]]);
   } finally { cache.dispose(); }
 });

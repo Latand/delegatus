@@ -522,6 +522,73 @@ test("the same task ids under another lane or project are read again, and the ea
   } finally { reads.restore(); }
 });
 
+test("an open Linked tasks menu follows what the catalog leaves out and who reads it: an earlier row is neither drawn nor pressed", async () => {
+  const { CatalogFeed, olderTask: older, scriptOlderTasks, tasksAnswer } = await import("@/hooks/olderTaskReads.fixture");
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const board = scriptOlderTasks("atlas", 1);
+  try {
+    const openedTasks: string[] = [];
+    const pipeline = parkedPipeline({ taskIds: ["week-old"] } as unknown as Partial<Pipeline>);
+    const host = mount(<><CatalogFeed /><MobilePipelineScreen pipeline={pipeline} files={[IMPLEMENT]} tasks={[]} now={NOW} onOpenConversation={() => {}} onOpenTask={(picked) => openedTasks.push(picked.id)} /></>);
+    await board.settle();
+    await opened(host);
+    await board.answer(tasksAnswer(older("week-old", "atlas")));
+    await tasksFace("tasks");
+    const drawn = () => dom.document.querySelector('[data-mobile2-linked-task="week-old"]');
+    const loading = () => dom.document.querySelector("[data-mobile2-linked-loading]") !== null;
+    expect(linkedIds()).toEqual(["week-old"]);
+
+    /* An update elsewhere reads nothing again. */
+    const asked = board.asked.length;
+    await board.unrelated();
+    expect(board.asked).toHaveLength(asked);
+    expect(linkedIds()).toEqual(["week-old"]);
+
+    /* The set moved at the same count: the row leaves while it is asked about again. */
+    let held = drawn();
+    await board.move("set-2");
+    expect(board.asked).toHaveLength(asked + 1);
+    expect({ rows: linkedIds(), loading: loading() }).toEqual({ rows: [], loading: true });
+    click(held);
+    expect(openedTasks).toEqual([]);
+    await board.answer(tasksAnswer());
+    expect({ rows: linkedIds(), loading: loading() }).toEqual({ rows: [], loading: false });
+
+    /* Back within reach, then refused, then never answered: Retry each time. */
+    await board.move("set-3");
+    await board.answer(tasksAnswer(older("week-old", "atlas")));
+    expect(linkedIds()).toEqual(["week-old"]);
+    await board.move("set-4");
+    await board.answer(new Response("busy", { status: 503 }));
+    expect(linkedIds()).toEqual([]);
+    click(dom.document.querySelector("[data-mobile2-linked-failed] button"));
+    await board.settle();
+    expect(loading()).toBe(true);
+    await board.expire();
+    expect(linkedIds()).toEqual([]);
+    click(dom.document.querySelector("[data-mobile2-linked-failed] button"));
+    await board.answer(tasksAnswer(older("week-old", "atlas")));
+    expect(linkedIds()).toEqual(["week-old"]);
+
+    /* Another member signs in while the menu stays open. */
+    held = drawn();
+    setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [] });
+    setTeamViewForTests({ mode: "team", me: { id: "member-b", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
+      members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+    await board.settle();
+    expect(linkedIds()).toEqual([]);
+    click(held);
+    expect(openedTasks).toEqual([]);
+    while (board.waiting()) await board.answer(tasksAnswer());
+    expect(linkedIds()).toEqual([]);
+  } finally {
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+    board.restore();
+  }
+});
+
 test("a lane with no linked task and no past attempt offers neither row", async () => {
   const host = mount(<MobilePipelineScreen pipeline={runningPipeline()} files={[BUILDING]} now={NOW} onOpenConversation={() => {}} />);
   await opened(host);

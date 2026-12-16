@@ -13,6 +13,7 @@ import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "@/compone
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
 import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, type FilesDelta } from "@/lib/filesDelta";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
 import { FILES_CHANGED_EVENT } from "@/lib/filesEvents";
@@ -28,6 +29,7 @@ import type { StateWriteHealth } from "@/lib/state/diskFull";
 import type { BoardWindow, FileEntry, FilesResponse, ProjectCatalogEntry } from "@/lib/types";
 import type { Workflow } from "@/lib/workflows/types";
 
+import { boundedRead } from "./boundedRead";
 import { createBoundedPublisher, type BoundedPublisher } from "./boundedTransition";
 import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeFrame } from "./runtimeBus";
 
@@ -45,16 +47,21 @@ export type CreationReservation = { signal: AbortSignal; current(): boolean; rel
 const EMPTY_CREATIONS: readonly CreationCard[] = [];
 const EMPTY_CREATION_IDS: readonly string[] = [];
 
-function browserCreationAuthority(): CreationAuthority | null {
+/** Whether the server served this catalog under `authority`. An answer that
+    names no scope, or another one, is never stored as this member's: the
+    session cookie can move to another member while the tab still shows the
+    previous one's views. */
+const servedTo = (catalog: { served?: string }, authority: CreationAuthority | null): boolean =>
+  Boolean(authority && catalog.served === filesAuthorityStamp(authority.owner, authority.signature));
+
+export function browserCreationAuthority(): CreationAuthority | null {
   const { view, signInRequired } = readTeamAuthority();
   if (signInRequired || !view) return null;
-  if (view.mode === "solo") return { owner: "solo", signature: "solo" };
+  if (view.mode === "solo") return { owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY };
   const workspaces = readConfirmedWorkspaces();
   if (!view.me || workspaces?.mode !== "team") return null;
-  return { owner: view.me.id, signature: JSON.stringify([view.me.id, view.me.role, workspaces.canManage,
-    [...workspaces.managedWorkspaceIds ?? []].sort(),
-    workspaces.workspaces.map(workspace => [workspace.id, [...workspace.projects].sort()]).sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
-  ]) };
+  return { owner: view.me.id, signature: memberAuthoritySignature({ memberId: view.me.id, role: view.me.role,
+    canManage: workspaces.canManage, managedWorkspaceIds: workspaces.managedWorkspaceIds ?? [], workspaces: workspaces.workspaces }) };
 }
 /** Debounce after a `files.revision` event before the pure GET fires. */
 const FILES_DEBOUNCE_MS = 400;
@@ -171,6 +178,10 @@ type Representation = {
   /** What the server built `data` from (#2072). A 304 re-dates it: the same
       body confirmed later is the same state as of later. */
   built?: FilesBuilt;
+  /** The stamp of the authority the server last served or confirmed these
+      bytes under (`filesAuthority.ts`). Only bytes stamped for the member this
+      browser confirmed are kept for the next document. */
+  served?: string;
   /** This scope's rows while `data` is older than the screen, kept for as
       long as neither side moves. */
   forward?: { base: FilesData; data: FilesData };
@@ -211,6 +222,13 @@ export interface FilesClientCache {
     listener: (data: FilesData, priority?: "background" | "urgent") => void,
     pinnedPath?: string | null,
   ): () => void;
+  /** Hear every publish of the newest state, in any scope, without keeping a
+      scope subscribed. */
+  watch(listener: () => void): () => void;
+  /** One string for the older tasks the catalog left out (of `projects`, or
+      of every project): it moves when one leaves, joins or changes, and stays
+      through every other update. */
+  omittedMarks(projects?: readonly string[]): string;
   /** Layer one pipeline record over the server snapshot without a refetch — an
       optimistic local mutation (`confirmed: false`, held until reverted or
       confirmed) or a PATCH/POST echo (`confirmed: true`, held only until a scan
@@ -225,6 +243,9 @@ export interface FilesClientCache {
       unconfirmed (an optimistic local write), until it is confirmed or
       reverted. */
   applyTask(task: BoardTask, confirmed?: boolean): void;
+  /** A write the server confirmed: bring an opened older task up to the row
+      it answered. Only such a row needs it; the next scan carries the rest. */
+  acceptTaskEcho(task: BoardTask): void;
   /** Drop a task overlay (a failed optimistic write). */
   revertTask(id: string): void;
   /** Read one task's full record (`/api/tasks?id=`) into the bounded hydrated
@@ -248,8 +269,9 @@ export interface FilesClientCache {
       document is conditional. Ignored once anything has loaded. */
   hydrate(record: { etag: string; text: string }): boolean;
   /** The global scope's representation, when the network certified it in
-      this document: what the snapshot store keeps. */
-  certifiedGlobal(): { etag: string; raw: Record<string, unknown> } | null;
+      this document: what the snapshot store keeps, and only while `served`
+      names the authority it is stored for. */
+  certifiedGlobal(): { etag: string; raw: Record<string, unknown>; served?: string } | null;
   /** The tab hid: abort completion retries in flight and park every retry
       chain until {@link resumeCompletionRetries}. Idempotent. */
   pauseCompletionRetries(): void;
@@ -327,8 +349,8 @@ function boardWindowOf(value: unknown): BoardWindow | undefined {
   const omitted: BoardWindow["omitted"] = {};
   if (row.omitted && typeof row.omitted === "object" && !Array.isArray(row.omitted)) {
     for (const [project, entry] of Object.entries(row.omitted)) {
-      const tasks = (entry as { tasks?: unknown } | null)?.tasks;
-      if (typeof tasks === "number" && Number.isSafeInteger(tasks) && tasks > 0) omitted[project] = { tasks };
+      const { tasks, set } = (entry ?? {}) as { tasks?: unknown; set?: unknown };
+      if (typeof tasks === "number" && Number.isSafeInteger(tasks) && tasks > 0) omitted[project] = { tasks, ...(typeof set === "string" ? { set } : {}) };
     }
   }
   return { retainedAt: row.retainedAt, textClip: row.textClip, omitted };
@@ -424,6 +446,9 @@ export function createFilesClientCache(
     (data: FilesData, priority?: "background" | "urgent") => void,
     string
   >();
+  /* Readers of the newest state whatever scope it arrived in. A scoped
+     listener hears only its own URL's answers. */
+  const watchers = new Set<() => void>();
   const completionRetries = new Map<string, CompletionRetry>();
   let requestedGeneration = 0;
   let appliedGeneration = 0;
@@ -728,7 +753,11 @@ export function createFilesClientCache(
      first out. A summary row is shown as its full record exactly while both
      carry the same revision; a newer summary row displaces it. Cleared with
      the rest of the cache on a principal change. */
-  const hydratedTasks = new Map<string, { task: BoardTask; insert: boolean; workLinks?: ResolvedWorkLinks }>();
+  type HydratedTask = { task: BoardTask; insert: boolean; workLinks?: ResolvedWorkLinks;
+    /** For a row the catalog does not carry: its project's omitted set when
+        the server last answered it ({@link omittedMark}). */
+    mark?: string };
+  const hydratedTasks = new Map<string, HydratedTask>();
   // A mounted detail reader may outlive the LRU entry it requested.
   // Re-arm only on explicit retry or a replacement projection.
   const evicted = new WeakSet<Pipeline | BoardTask>();
@@ -835,7 +864,7 @@ export function createFilesClientCache(
       const count = value.omitted[task.project]?.tasks;
       if (!count) continue;
       if (value === source) value = { ...source, omitted: { ...source.omitted } };
-      value.omitted[task.project] = { tasks: count - 1 };
+      value.omitted[task.project] = { ...value.omitted[task.project], tasks: count - 1 };
     }
     windowMemo = { source, tasks, value };
     return value;
@@ -893,6 +922,37 @@ export function createFilesClientCache(
     return composed;
   };
 
+  /* Which older tasks the catalog left out of one project, as one string: the
+     server's fingerprint of the set, so it moves exactly when a task leaves,
+     joins or changes, and an unrelated update leaves it standing. A catalog
+     that sends no fingerprint gives no such proof, so there every accepted
+     body counts as a change. */
+  type Omission = { window: BoardWindow | undefined; epoch: number };
+  const omission = (): Omission => ({ window: snapshot.boardWindow, epoch: catalogEpoch });
+  const omittedMark = (project: string, { window, epoch }: Omission = omission()): string => {
+    const entry = window?.omitted[project];
+    if (entry?.set) return entry.set;
+    return window && !entry ? "" : `${entry?.tasks ?? "?"}@${epoch}`;
+  };
+  const omittedMarks = (projects?: readonly string[]): string => {
+    const at = omission();
+    const ids = projects ?? Object.keys(at.window?.omitted ?? {}).sort();
+    return JSON.stringify(at.window ? ids.map(project => [project, omittedMark(project, at)]) : at.epoch);
+  };
+
+  /* An older task opened by id has no row in the catalog's link map: the
+     links its read answered stand in until the catalog carries the task. Every
+     scope composes them, so the publish that shows the task shows its links. */
+  const workLinksMemo = new WeakMap<FilesWorkLinks, { version: number; value: FilesWorkLinks }>();
+  const withHydratedWorkLinks = (links: FilesWorkLinks): FilesWorkLinks => {
+    const held = workLinksMemo.get(links);
+    if (held?.version === hydratedVersion) return held.value;
+    const extra = [...hydratedTasks].flatMap(([id, entry]) => entry.insert && entry.workLinks && !links.tasks[id] ? [[id, entry.workLinks] as const] : []);
+    const value = extra.length ? { ...links, tasks: { ...links.tasks, ...Object.fromEntries(extra) } } : links;
+    workLinksMemo.set(links, { version: hydratedVersion, value });
+    return value;
+  };
+
   const withPipelineOverlays = (data: FilesData): FilesData => {
     /* No overlay of either kind: the representation itself is the answer,
        identity intact, so a consumer reading an unchanged scope sees an
@@ -902,6 +962,7 @@ export function createFilesClientCache(
       ...data,
       ...(pipelineOverlays.size || creations.size || hydratedPipelines.size ? { pipelines: pipelinesWithOverlays(data.pipelines) } : {}),
       ...(taskOverlays.size || hydratedTasks.size ? { tasks: tasksWithOverlays(data.tasks) } : {}),
+      ...(hydratedTasks.size ? { workLinks: withHydratedWorkLinks(data.workLinks) } : {}),
     };
   };
 
@@ -1006,6 +1067,7 @@ export function createFilesClientCache(
       }
       listener(exactScopeRepresentation(scope), priority);
     }
+    for (const watcher of watchers) watcher();
   };
 
   /* Every settled `/api/files` attempt lands here. The count is the only thing
@@ -1042,18 +1104,6 @@ export function createFilesClientCache(
     snapshot = { ...snapshot, pipelines: pipelinesWithOverlays(serverPipelines) };
   };
 
-  /* An older task opened by id has no row in the catalog's link map: the
-     links its read answered stand in until the catalog carries the task. */
-  let workLinksMemo: { source: FilesWorkLinks; version: number; value: FilesWorkLinks } | null = null;
-  const withHydratedWorkLinks = (links: FilesWorkLinks): FilesWorkLinks => {
-    const extra = [...hydratedTasks].flatMap(([id, entry]) => entry.insert && entry.workLinks && !links.tasks[id] ? [[id, entry.workLinks] as const] : []);
-    if (!extra.length) return links;
-    if (workLinksMemo?.source === links && workLinksMemo.version === hydratedVersion) return workLinksMemo.value;
-    const value = { ...links, tasks: { ...links.tasks, ...Object.fromEntries(extra) } };
-    workLinksMemo = { source: links, version: hydratedVersion, value };
-    return value;
-  };
-
   const composeTasks = () => {
     const workLinks = withHydratedWorkLinks(serverWorkLinks);
     snapshot = { ...snapshot, tasks: tasksWithOverlays(serverTasks), ...(workLinks === snapshot.workLinks ? {} : { workLinks }) };
@@ -1072,7 +1122,7 @@ export function createFilesClientCache(
         cards = [...creations.values()].filter(entry => !entry.stored || entry.locator.link).map(entry => entry.card);
         // The locator is retired only after its certified raw catalog is saved.
         const global = certifiedGlobal();
-        if (!creationWritePending && global && materialized.every(id => (global.raw.pipelines as Pipeline[] | undefined)?.some(pipeline => pipeline.id === id))) {
+        if (!creationWritePending && global && servedTo(global, authority) && materialized.every(id => (global.raw.pipelines as Pipeline[] | undefined)?.some(pipeline => pipeline.id === id))) {
           const store = hooks.creationStore?.();
           const generation = authorityGeneration;
           creationWritePending = true;
@@ -1106,9 +1156,9 @@ export function createFilesClientCache(
     }
   };
 
-  const rememberRepresentation = (url: string, data: FilesData, etag?: string, raw?: RawFilesResponse, built?: FilesBuilt) => {
+  const rememberRepresentation = (url: string, data: FilesData, etag?: string, raw?: RawFilesResponse, built?: FilesBuilt, served?: string) => {
     representations.delete(url);
-    representations.set(url, { data, etag, raw, built });
+    representations.set(url, { data, etag, raw, built, served });
     trimRepresentations();
   };
 
@@ -1116,11 +1166,11 @@ export function createFilesClientCache(
      The scope keeps it as the server's representation — its ETag is what the
      next conditional request names — and shows the newest rows with its own
      pin rows; its listeners hear only if that changed what they see. */
-  const refuseOlder = (url: string, data: FilesData, etag: string | undefined, raw: RawFilesResponse | undefined, built: FilesBuilt | undefined, healthRequest?: number): FilesData => {
+  const refuseOlder = (url: string, data: FilesData, etag: string | undefined, raw: RawFilesResponse | undefined, built: FilesBuilt | undefined, served: string | undefined, healthRequest?: number): FilesData => {
     const before = exactScopeRepresentation(url);
     if (healthRequest !== undefined) acceptWriteHealth(data.systemHealth?.storage?.writes, healthRequest);
     const previous = representations.get(url);
-    rememberRepresentation(url, data, etag, raw, built);
+    rememberRepresentation(url, data, etag, raw, built, served);
     /* A 304 confirming the same old rows keeps the view it already had. */
     if (previous?.data === data && previous.forward) representations.get(url)!.forward = previous.forward;
     const after = exactScopeRepresentation(url);
@@ -1237,6 +1287,7 @@ export function createFilesClientCache(
     );
     const protocol = response.headers.get(BOARD_PROTOCOL_HEADER);
     if (protocol !== null && protocol !== "2") throw new FilesDeltaMismatch("unsupported board protocol");
+    const served = response.headers.get(FILES_AUTHORITY_HEADER) ?? undefined;
     if (response.status === 304) {
       if (!representation) throw new Error("files request returned 304 without a cached representation");
       if (generation < appliedGeneration) return snapshot;
@@ -1245,7 +1296,7 @@ export function createFilesClientCache(
       const header = parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER));
       const built = confirmedBuilt(header, representation.built);
       if (header ? filesBuiltBefore(built, shownBuilt) : filesBuiltSuperseded(built, shownBuilt)) {
-        const refused = refuseOlder(url, representation.data, representation.etag, representation.raw, built);
+        const refused = refuseOlder(url, representation.data, representation.etag, representation.raw, built, served);
         scheduleOrCancelCompletionRetry(generationIncomplete, completionTargetGeneration, url, pinnedPath, revision, logicalGeneration ?? generation, completionRetryAttempt, completionRetry);
         return refused;
       }
@@ -1270,7 +1321,7 @@ export function createFilesClientCache(
       }
       appliedGeneration = generation;
       shownBuilt = built;
-      rememberRepresentation(url, snapshot, representation.etag, representation.raw, built);
+      rememberRepresentation(url, snapshot, representation.etag, representation.raw, built, served);
       settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
       // Generation-completion probes commonly return the same bodyless 304
       // for minutes while a large catalog scan is active. Keep React asleep
@@ -1331,7 +1382,7 @@ export function createFilesClientCache(
     };
     if (filesBuiltBefore(built, shownBuilt)) {
       const raw = Array.isArray(parsed) ? undefined : rawSharingRows(parsed as unknown as RawFilesResponse, incoming);
-      const refused = refuseOlder(url, incoming, etag ?? undefined, etag ? raw : undefined, built, healthRequest);
+      const refused = refuseOlder(url, incoming, etag ?? undefined, etag ? raw : undefined, built, served, healthRequest);
       scheduleOrCancelCompletionRetry(generationIncomplete, completionTargetGeneration, url, pinnedPath, revision, logicalGeneration ?? generation, completionRetryAttempt, completionRetry);
       return refused;
     }
@@ -1366,7 +1417,7 @@ export function createFilesClientCache(
     if (url === filesApiUrl() && etag && raw && deltaBase === null && text.length <= FILES_SNAPSHOT_MAX_BYTES) {
       fullCatalogText.set(raw, text);
     }
-    rememberRepresentation(url, snapshot, etag ?? undefined, etag ? raw : undefined, built);
+    rememberRepresentation(url, snapshot, etag ?? undefined, etag ? raw : undefined, built, served);
     settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
     publish(url);
     for (const [id, entry] of hydratedTasks) if (entry.insert) void revalidateInserted(id);
@@ -1553,12 +1604,26 @@ export function createFilesClientCache(
     publish(undefined, "urgent");
   };
 
+  /* No later catalog carries an opened older task, so the record itself takes
+     the server's row and keeps its links. An echo older than the record, or a
+     projected row that lost fields, changes nothing. */
+  const updateInserted = (task: BoardTask): boolean => {
+    const entry = hydratedTasks.get(task.id);
+    if (!entry?.insert || task.omitted || Date.parse(task.updatedAt) < Date.parse(entry.task.updatedAt)) return false;
+    const project = canonicalClientProject(task.project, snapshot.projectAliases);
+    hydratedTasks.set(task.id, { ...entry, task: project === task.project ? task : { ...task, project } });
+    hydratedVersion += 1;
+    return true;
+  };
+  const acceptTaskEcho = (task: BoardTask) => {
+    if (disposed || !updateInserted(task)) return;
+    composeTasks();
+    publish(undefined, "urgent");
+  };
+
   const applyTask = (task: BoardTask, confirmed = true) => {
     if (disposed) return;
-    if (confirmed && hydratedTasks.get(task.id)?.insert) {
-      hydratedTasks.delete(task.id);
-      hydratedVersion++;
-    }
+    if (confirmed) updateInserted(task);
     taskOverlays.set(task.id, { task, minGeneration: confirmed ? requestedGeneration + 1 : Number.POSITIVE_INFINITY });
     composeTasks();
     publish(undefined, "urgent");
@@ -1602,6 +1667,23 @@ export function createFilesClientCache(
   const projectStands = (project: string) => !snapshot.loaded || Boolean(snapshot.boardWindow?.omitted[project]?.tasks)
     || snapshot.projectCatalog.some(row => row.project === project) || serverTasks.some(row => row.project === project);
 
+  type TasksAnswer = { tasks?: BoardTask[]; workLinks?: Record<string, ResolvedWorkLinks> } | null;
+  /** One task read under the shared deadline; null is the server's own
+      refusal of the record, any other failure throws. */
+  const taskAnswer = (id: string): Promise<TasksAnswer> => boundedRead(async (signal) => {
+    const response = await fetcher(taskUrl(id), { cache: "no-store", signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 401 || response.status === 403 || response.status === 404) return null;
+      throw new Error(`task read ${response.status}`);
+    }
+    return await response.json() as TasksAnswer;
+  });
+  const omittedRecord = (task: BoardTask, project: string, answer: TasksAnswer): HydratedTask => {
+    const workLinks = answer?.workLinks?.[task.id];
+    return { task: project === task.project ? task : { ...task, project }, insert: true, mark: omittedMark(project), ...(workLinks ? { workLinks } : {}) };
+  };
+
   /* One check at a time per open older task, however many catalog updates
      arrive meanwhile: an update during a check asks for one more after it. */
   const revalidating = new Map<string, { again: boolean; done: Promise<void> }>();
@@ -1611,35 +1693,46 @@ export function createFilesClientCache(
     composeTasks();
     publish(undefined, "urgent");
   };
-  const checkInserted = async (id: string) => {
+  /** Resolves true when the answer settles nothing and one more is owed. */
+  const checkInserted = async (id: string): Promise<boolean> => {
     const generation = authorityGeneration;
-    if (!hydratedTasks.get(id)?.insert) return;
-    let body: unknown;
+    const asked = hydratedTasks.get(id);
+    if (!asked?.insert) return false;
+    const before = omission();
+    let answer: TasksAnswer;
     try {
-      const response = await fetcher(taskUrl(id), { cache: "no-store" });
-      if (disposed || generation !== authorityGeneration) { await response.body?.cancel(); return; }
-      // The server's own refusal or denial of this record ends it.
-      if (response.status === 401 || response.status === 403 || response.status === 404) { await response.body?.cancel(); evictInserted(id); return; }
-      if (!response.ok) { await response.body?.cancel(); return; }
-      body = await response.json();
+      answer = await taskAnswer(id);
+      if (answer && !Array.isArray(answer.tasks)) throw new Error("task read answered no list");
     } catch {
-      return; // A failed check proves nothing: the open record stays.
+      if (disposed || generation !== authorityGeneration) return false;
+      /* A failed check proves nothing about an update elsewhere, so the open
+         record stays. Once the set it was read from has changed, only an
+         answer can keep it: its surface reads again and offers Retry. */
+      const entry = hydratedTasks.get(id);
+      if (entry?.insert && entry.mark !== omittedMark(entry.task.project)) evictInserted(id);
+      return false;
     }
-    if (disposed || generation !== authorityGeneration) return;
+    if (disposed || generation !== authorityGeneration) return false;
     const entry = hydratedTasks.get(id);
-    if (!entry?.insert) return;
-    const answer = body as { tasks?: BoardTask[]; workLinks?: Record<string, ResolvedWorkLinks> } | null;
-    if (!Array.isArray(answer?.tasks)) return;
-    const task = answer.tasks.find(row => row?.id === id);
+    if (!entry?.insert) return false;
+    // A confirmed write replaced the record while this read was out.
+    if (entry !== asked) return true;
+    const task = answer?.tasks?.find(row => row?.id === id);
     const project = task ? canonicalClientProject(task.project, snapshot.projectAliases) : "";
-    // Deleted, moved out of reach or carried by the catalog now: the catalog decides.
-    if (!task || task.omitted || typeof revisionOf(task) !== "string" || serverTasks.some(row => row.id === id) || !projectStands(project)) { evictInserted(id); return; }
-    const workLinks = answer.workLinks?.[id];
+    // Refused, deleted, moved out of reach or carried by the catalog now: the catalog decides.
+    if (!task || task.omitted || typeof revisionOf(task) !== "string" || serverTasks.some(row => row.id === id) || !projectStands(project)) { evictInserted(id); return false; }
+    // The set moved again while this answer was out: it confirms nothing.
+    if (omittedMark(project, before) !== omittedMark(project)) return true;
+    const next = omittedRecord(task, project, answer);
     if (revisionOf(entry.task) === revisionOf(task) && entry.task.project === project
-      && JSON.stringify(entry.workLinks ?? null) === JSON.stringify(workLinks ?? null)) return;
-    remember(hydratedTasks, id, { task: project === task.project ? task : { ...task, project }, insert: true, ...(workLinks ? { workLinks } : {}) }, serverTasks);
+      && JSON.stringify(entry.workLinks ?? null) === JSON.stringify(next.workLinks ?? null)) {
+      entry.mark = next.mark;
+      return false;
+    }
+    remember(hydratedTasks, id, next, serverTasks);
     composeTasks();
     publish(undefined, "urgent");
+    return false;
   };
   const revalidateInserted = (id: string): Promise<void> => {
     const running = revalidating.get(id);
@@ -1650,41 +1743,76 @@ export function createFilesClientCache(
       try {
         do {
           state.again = false;
-          await checkInserted(id);
+          if (await checkInserted(id)) state.again = true;
         } while (state.again && !disposed);
       } finally { revalidating.delete(id); }
     })();
     return state.done;
   };
 
+  /** A row the catalog lacks has no revision to key on: one read serves every
+      caller until it settles, across catalog updates. An answer is shown only
+      if its project's omitted set still stands as it did when the read left;
+      otherwise the server is asked again first, so a task that moved away
+      meanwhile is never drawn from the answer that preceded the move. */
+  const OMITTED_READS = 3;
+  const readOmittedTask = (id: string): Promise<RecordResult> => {
+    const generation = authorityGeneration;
+    const key = JSON.stringify([generation, `task:${id}`, "id-only"]);
+    const pending = taskReads.get(key);
+    if (pending) return pending;
+    const read = (async (): Promise<RecordResult> => {
+      try {
+        for (let turn = 0; turn < OMITTED_READS; turn++) {
+          const before = omission();
+          const answer = await taskAnswer(id);
+          if (disposed || generation !== authorityGeneration || taskOverlays.has(id)) return false;
+          const tasks = answer?.tasks;
+          if (!Array.isArray(tasks)) return false;
+          const current = serverTasks.find(row => row.id === id);
+          if (!tasks.length && !current) return "missing";
+          const task = tasks.find(row => row?.id === id);
+          if (!task || task.omitted || typeof revisionOf(task) !== "string") return false;
+          // The catalog carries it now, so the ordinary fenced record applies.
+          if (current) return acceptCarried(current, task);
+          const project = canonicalClientProject(task.project, snapshot.projectAliases);
+          if (!projectStands(project)) return "missing";
+          if (omittedMark(project, before) !== omittedMark(project)) continue;
+          remember(hydratedTasks, id, omittedRecord(task, project, answer), serverTasks);
+          composeTasks();
+          publish(undefined, "urgent");
+          // An unrelated update landed meanwhile: ask once more, with the record shown.
+          if (before.epoch !== catalogEpoch) void revalidateInserted(id);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })().finally(() => taskReads.delete(key));
+    taskReads.set(key, read);
+    return read;
+  };
+
+  const acceptCarried = (current: BoardTask, task: BoardTask): boolean => {
+    if (revisionOf(task) !== revisionOf(current)) return false;
+    if (current.omitted?.assignments && current.omitted.positions?.length !== current.assignments.length) return false;
+    evicted.delete(current);
+    const project = canonicalClientProject(task.project, snapshot.projectAliases);
+    remember(hydratedTasks, task.id, { task: project === task.project ? task : { ...task, project }, insert: false }, serverTasks);
+    composeTasks();
+    publish(undefined, "urgent");
+    return true;
+  };
+
   const readTaskRecord = (id: string, retry = false): Promise<RecordResult> => {
     const original = serverTasks.find(row => row.id === id);
-    if (original && !retry && evicted.has(original)) return Promise.resolve(false);
-    const epoch = catalogEpoch;
-    /* A row the catalog lacks has no revision to key on: one read serves every
-       caller until it settles, across catalog updates. */
-    return fullRead<RecordResult>(taskReads, `task:${id}`, original ? revisionOf(original) : "id-only", taskUrl(id), (body) => {
-      if (!original && taskOverlays.has(id)) return false;
-      const answer = body as { tasks?: BoardTask[]; workLinks?: Record<string, ResolvedWorkLinks> } | null;
-      const tasks = answer?.tasks;
-      if (!Array.isArray(tasks)) return false;
-      if (!tasks.length && !original && !serverTasks.some(row => row.id === id)) return "missing";
-      const task = tasks.find(row => row?.id === id);
-      if (!task || task.omitted || typeof revisionOf(task) !== "string") return false;
+    if (!original) return readOmittedTask(id);
+    if (!retry && evicted.has(original)) return Promise.resolve(false);
+    return fullRead<RecordResult>(taskReads, `task:${id}`, revisionOf(original), taskUrl(id), (body) => {
+      const task = (body as TasksAnswer)?.tasks?.find?.(row => row?.id === id);
       const current = serverTasks.find(row => row.id === id);
-      if (original && !current) return false;
-      if (current && revisionOf(task) !== revisionOf(current)) return false;
-      const project = canonicalClientProject(task.project, snapshot.projectAliases);
-      if (!current && !projectStands(project)) return "missing";
-      if (current?.omitted?.assignments && current.omitted.positions?.length !== current.assignments.length) return false;
-      if (current) evicted.delete(current);
-      const workLinks = !current ? answer?.workLinks?.[id] : undefined;
-      remember(hydratedTasks, id, { task: project === task.project ? task : { ...task, project }, insert: !current, ...(workLinks ? { workLinks } : {}) }, serverTasks);
-      composeTasks();
-      publish(undefined, "urgent");
-      // A catalog update landed while the read was out: ask once more.
-      if (!current && epoch !== catalogEpoch) void revalidateInserted(id);
-      return true;
+      return Boolean(task && !task.omitted && typeof revisionOf(task) === "string" && current && acceptCarried(current, task));
     });
   };
 
@@ -1745,7 +1873,7 @@ export function createFilesClientCache(
     if (!representation?.data.loaded || representation.data.cached || !representation.etag || !representation.raw) return null;
     /* The next document starts from what this one last showed, never older. */
     if (filesBuiltSuperseded(representation.built, shownBuilt)) return null;
-    return { etag: representation.etag, raw: representation.raw };
+    return { etag: representation.etag, raw: representation.raw, ...(representation.served ? { served: representation.served } : {}) };
   };
 
   const subscribe = (
@@ -1762,6 +1890,12 @@ export function createFilesClientCache(
       if (!hasSubscriber(requestScope)) cancelCompletionRetry(requestScope);
       trimRepresentations();
     };
+  };
+
+  const watch = (listener: () => void) => {
+    if (disposed) return () => {};
+    watchers.add(listener);
+    return () => { watchers.delete(listener); };
   };
 
   const revalidateWriteHealth = async (signal?: AbortSignal): Promise<void> => {
@@ -1808,10 +1942,11 @@ export function createFilesClientCache(
     for (const controller of healthControllers) controller.abort();
     for (const requestScope of [...completionRetries.keys()]) cancelCompletionRetry(requestScope);
     listeners.clear();
+    watchers.clear();
   };
 
   return { catalogEpoch: () => catalogEpoch, creationCards: () => cards, materializedCreationIds: () => materializedIds, reserveCreation, restoreCreations, reconcileCreations, dismissCreation, attachCreationLink, refreshCreationAuthority,
-    read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, applyPipeline, revertPipeline, applyTask, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readBoardWindow, readTaskRecord, readPipelineRecord, dispose };
+    read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, watch, omittedMarks, applyPipeline, revertPipeline, applyTask, acceptTaskEcho, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readBoardWindow, readTaskRecord, readPipelineRecord, dispose };
 }
 
 const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
@@ -1932,6 +2067,8 @@ function persistFilesSnapshot(): void {
   const store = snapshotStore;
   const current = filesClientCache.certifiedGlobal();
   if (!store || !current || current.etag === persistedEtag || current.raw.secretRequestNotices) return;
+  const authority = browserCreationAuthority();
+  if (!authority || !servedTo(current, authority)) return;
   let text: string;
   try {
     text = catalogText(current.raw);
@@ -1939,8 +2076,6 @@ function persistFilesSnapshot(): void {
     return;
   }
   if (text.length > FILES_SNAPSHOT_MAX_BYTES) return;
-  const authority = browserCreationAuthority();
-  if (!authority) return;
   const epoch = snapshotEpoch;
   persistedEtag = current.etag;
   void store.write({ authority, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
@@ -2012,6 +2147,12 @@ export function applyTaskSnapshot(task: BoardTask, confirmed = true): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(PIPELINES_PATCHED_EVENT));
 }
 
+/** Bring an opened older task up to the row a confirmed write answered: no
+    later catalog carries it. Other rows wait for their scan. */
+export function acceptTaskEchoSnapshot(task: BoardTask): void {
+  filesClientCache.acceptTaskEcho(task);
+}
+
 /** Roll back a failed optimistic task write to the server snapshot. */
 export function revertTaskSnapshot(id: string): void {
   flushSync(() => filesClientCache.revertTask(id));
@@ -2041,7 +2182,15 @@ export function readFilesBoardWindow(): BoardWindow | undefined {
 
 /** Subscribe to the cache for {@link readFilesBoardWindow}. */
 export function subscribeFilesBoardWindow(notify: () => void): () => void {
-  return filesClientCache.subscribe(() => notify());
+  return filesClientCache.watch(notify);
+}
+
+/** What a list of older tasks was authorized against: who reads, and which
+    older tasks the catalog leaves out (of `projects`, or of every project).
+    Equal strings mean the same reader and the same set; see
+    {@link FilesClientCache.omittedMarks}. */
+export function readOmittedMembership(projects?: readonly string[]): string {
+  return `${snapshotEpoch}:${filesClientCache.omittedMarks(projects)}`;
 }
 
 /** Whether an opened surface holds the full record it shows. */
@@ -2064,7 +2213,7 @@ function useFullRecord<T extends { id: string }>(
 ): { record: T | null; read: FullRecordRead; retry: () => void } {
   /* A closed card subscribes to nothing: a board of many cards must not scan
      the task list once per card on every update. */
-  const subscribe = useCallback((notify: () => void) => (wanted ? filesClientCache.subscribe(() => notify()) : () => {}), [wanted]);
+  const subscribe = useCallback((notify: () => void) => (wanted ? filesClientCache.watch(notify) : () => {}), [wanted]);
   const get = useCallback(() => (id && wanted ? pick(filesClientCache.read(), id) : null), [id, wanted, pick]);
   const record = useSyncExternalStore(subscribe, get, () => null);
   const incomplete = partial(record);

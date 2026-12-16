@@ -296,10 +296,13 @@ test("GET refuses bad paging input and a cursor it did not issue", async () => {
   saveTasks(pageRows);
   savePipelines([]);
   const issued = (await read("?doneBefore=2026-11-28T00:00:00.000Z&limit=1")).body.nextCursor!;
-  const tampered = Buffer.from(Buffer.from(issued, "base64url").toString("utf8").replace("page-d", "page-x|y"), "utf8").toString("base64url");
+  const coded = (text: string) => Buffer.from(text, "utf8").toString("base64url");
+  const forged = [
+    "no separator", "[]", "{}", "null", '["2026-11-22",1]', '[1,"a","b"]', '[1,2]', '[1e99,"a"]', ' [1,"a"]', '[1.0,"a"]',
+  ].map(text => `?cursor=${coded(text)}`);
   for (const query of [
     "?limit=0", "?limit=101", "?limit=two", "?limit=1&limit=2", "?doneBefore=yesterday", "?doneBefore=2026-11-28",
-    "?cursor=not*base64", `?cursor=${Buffer.from("no separator").toString("base64url")}`, `?cursor=${tampered}`,
+    "?cursor=not*base64", "?cursor=", `?cursor=${issued}=`, `?cursor=${issued}&cursor=${issued}`, ...forged,
     "?id=", `?${Array.from({ length: 51 }, (_, index) => `id=t${index}`).join("&")}`, "?pageSize=2",
   ]) {
     const { status, body } = await read(query);
@@ -327,6 +330,25 @@ test("a page ending at a legacy offset timestamp issues a cursor the route accep
     if (!cursor) break;
   }
   expect(seen).toEqual(["page-new", "page-legacy", "page-old"]);
+});
+
+test("every id the store holds can end a page, whatever characters it has", async () => {
+  const ids = ["plain", "pipe|in|it", "|", "quote\"and\\slash", "naïve-идея-📌", " spaced id ", "x".repeat(2_000), "line\nbreak"];
+  const at = "2026-11-21T00:00:00.000Z";
+  // The last one carries the offset stamp of an older writer, at the same instant.
+  saveTasks([...ids.map(id => finished(id, at)), { ...finished("legacy|offset", at), doneAt: undefined, updatedAt: "2026-11-21T02:00:00+02:00" }]);
+  savePipelines([]);
+  const seen: string[] = [];
+  let cursor: string | null | undefined;
+  for (let pages = 0; pages < 20; pages += 1) {
+    const { status, body } = await read(`?status=done&limit=1${cursor ? `&cursor=${cursor}` : ""}`);
+    expect({ after: seen.at(-1), status }).toEqual({ after: seen.at(-1), status: 200 });
+    seen.push(...body.tasks!.map(task => task.id));
+    cursor = body.nextCursor;
+    if (!cursor) break;
+  }
+  expect(seen).toHaveLength(ids.length + 1);
+  expect([...seen].sort()).toEqual([...ids, "legacy|offset"].sort());
 });
 
 test("a keyed or paged read carries the resolved links of exactly the tasks it answers", async () => {

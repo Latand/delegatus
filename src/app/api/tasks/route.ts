@@ -17,7 +17,7 @@ import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { createTask, type CreateTaskInput, type CreateTaskResult } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
-import { decodeTaskCursor, encodeTaskCursor, finishedAt, ISO_INSTANT, newerFirst, TASK_ID_LIMIT, TASK_PAGE_DEFAULT, TASK_PAGE_MAX } from "@/lib/tasks/pageCursor";
+import { decodeTaskCursor, encodeTaskCursor, ISO_INSTANT, newerFirst, newerThan, TASK_ID_LIMIT, TASK_PAGE_DEFAULT, TASK_PAGE_MAX } from "@/lib/tasks/pageCursor";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
@@ -82,15 +82,15 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
        pipelines. */
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
     const before = doneBefore === null ? null : Date.parse(doneBefore);
-    let tasks = filterWorkspaceRows(requestWorkspaceScope(req), rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+    const scope = requestWorkspaceScope(req);
+    let tasks = filterWorkspaceRows(scope, rows).filter((task) => (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status))
-      && (before === null || (task.status === "done" && Date.parse(finishedAt(task)) < before)));
+      && (before === null || (task.status === "done" && Date.parse(task.doneAt ?? task.updatedAt) < before)));
     let nextCursor: string | null | undefined;
     if (paged) {
       tasks.sort(newerFirst);
       if (cursor) {
-        const anchor = { id: cursor.id, doneAt: cursor.at, updatedAt: cursor.at } as BoardTask;
-        tasks = tasks.filter((task) => newerFirst(anchor, task) < 0);
+        tasks = tasks.filter((task) => newerThan(cursor, task));
       }
       const page = tasks.slice(0, limit!);
       nextCursor = tasks.length > page.length ? encodeTaskCursor(page.at(-1)!) : null;
@@ -100,8 +100,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines));
     /* A keyed or paged read opens tasks the board summary left out: their
        resolved PR and issue links travel with them, for exactly the tasks this
-       caller's scope let through. */
-    const workLinks = ids.size || paged ? workLinksForBoard(pipelines, tasks).tasks : undefined;
+       caller's scope let through. A lane's links reach a task by its id alone,
+       and a binding outlives a move to another project, so only lanes the
+       caller could read themselves contribute. */
+    const workLinks = ids.size || paged ? workLinksForBoard(filterWorkspaceRows(scope, pipelines), tasks).tasks : undefined;
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
     return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}), ...(workLinks && Object.keys(workLinks).length ? { workLinks } : {}) });

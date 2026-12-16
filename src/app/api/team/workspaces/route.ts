@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { workspaceScope } from "@/lib/team/workspaceAccess";
+import { managedWorkspaceIds, workspaceScope } from "@/lib/team/workspaceAccess";
 import type { WorkspacesView } from "@/lib/team/contract";
 import { crossOrigin, readJson, requireMember, requireOwner, teamErrorResponse, teamJson } from "@/lib/team/http";
 import { existingTeamStore } from "@/lib/team/store";
@@ -25,7 +25,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const view: WorkspacesView = {
       mode: "team",
       canManage: authed.live.member.role === "owner",
-      managedWorkspaceIds: scope.workspaces.filter(workspace => ["owner", "manager"].includes(scope.role(workspace.id))).map(workspace => workspace.id),
+      managedWorkspaceIds: managedWorkspaceIds(scope),
       workspaces: scope.workspaces,
     };
     if (req.nextUrl.searchParams.get("catalog") === "1") {

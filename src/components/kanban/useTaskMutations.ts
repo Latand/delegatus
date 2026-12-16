@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { fireTasksChanged } from "@/components/tasks/taskApi";
+import { acceptTaskEchoSnapshot } from "@/hooks/useFiles";
 import { admissionSnapshot } from "@/lib/tasks/groupHide";
 import { taskPriority, type BoardTask, type TaskBoardVisibility, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
 
@@ -668,7 +669,10 @@ export const browserTaskMutationPorts: TaskMutationPorts = {
       body: JSON.stringify(body),
     });
     const json = (await response.json().catch(() => null)) as { task?: BoardTask; error?: string; code?: string } | null;
-    if (response.ok && json?.task) return { ok: true, task: json.task };
+    if (response.ok && json?.task) {
+      acceptTaskEchoSnapshot(json.task);
+      return { ok: true, task: json.task };
+    }
     return { ok: false, status: response.status, error: json?.error ?? `HTTP ${response.status}`, ...(json?.code ? { code: json.code } : {}) };
   },
   async read(id) {

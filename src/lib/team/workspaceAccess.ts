@@ -51,6 +51,11 @@ export function workspaceScope(store: TeamStore, memberId: string) {
   };
 }
 
+/** The workspaces this scope owns or manages, as the browser's view names them. */
+export function managedWorkspaceIds(scope: Pick<ReturnType<typeof workspaceScope>, "workspaces" | "role">): string[] {
+  return scope.workspaces.filter(workspace => ["owner", "manager"].includes(scope.role(workspace.id))).map(workspace => workspace.id);
+}
+
 export function workspaceAccess(actor: TeamActor, project: string | null | undefined): WorkspaceAccess {
   if (actor.kind === "operator") return "owner";
   if (actor.kind !== "member") return "none";

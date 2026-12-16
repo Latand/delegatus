@@ -716,6 +716,8 @@ export function MobilePipelineScreen({
                   trailing={<span className="text-caption text-muted">{t(`tasks.status.${task.status}`)}</span>}
                   disabled={!onOpenTask}
                   onSelect={() => {
+                    /* A row read by id opens only while its answer still stands. */
+                    if (olderLinked.rows.includes(task) && !olderLinked.current()) return;
                     close();
                     onOpenTask?.(task);
                   }}

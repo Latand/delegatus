@@ -225,6 +225,7 @@ test("loaded older rows are confirmed again when the catalog moves what is omitt
     render();
     const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
     expect(rows()).toEqual(["kept", "moved"]);
+    const held = document.querySelector<HTMLElement>("[data-older-task='moved'] .show")!;
     // A new catalog with one fewer omitted task: the loaded ids are asked about under the page's filters.
     signature = "one omitted";
     render();
@@ -234,8 +235,10 @@ test("loaded older rows are confirmed again when the catalog moves what is omitt
     expect(check.getAll("id")).toEqual(["kept", "moved"]);
     expect(check.get("status")).toBe("done");
     expect(check.getAll("project")).toEqual(["fixture"]);
-    // Until it answers, no row offers an action.
-    flushSync(() => document.querySelector<HTMLElement>("[data-older-task='moved'] .show")!.click());
+    // Until it answers, no loaded row is drawn, and a button held from before does nothing.
+    expect(rows()).toEqual([]);
+    expect(document.querySelector("[data-older-more=loading]")).not.toBeNull();
+    flushSync(() => held.click());
     expect(shown).toEqual([]);
     answer(Response.json({ tasks: [finished("kept")] }));
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -279,7 +282,13 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
       render();
     };
     const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
-    const show = (id: string) => flushSync(() => document.querySelector<HTMLElement>(`[data-older-task='${id}'] .show`)!.click());
+    /* Pressed on the button that was drawn while the row stood: an unconfirmed row draws none. */
+    const buttons = new Map<string, HTMLElement>();
+    const show = (id: string) => {
+      const drawn = document.querySelector<HTMLElement>(`[data-older-task='${id}'] .show`);
+      if (drawn) buttons.set(id, drawn);
+      flushSync(() => buttons.get(id)!.click());
+    };
     const checkOf = (url: string) => new URL(url, "http://localhost").searchParams.getAll("id");
     render();
     scrollIntoView();
@@ -287,6 +296,7 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
     render();
     expect(rows()).toEqual(["kept", "moved"]);
     expect(document.querySelector("[data-older-more]")).toBeNull();
+    for (const id of ["kept", "moved"]) buttons.set(id, document.querySelector<HTMLElement>(`[data-older-task='${id}'] .show`)!);
 
     /* The catalog moved what is omitted, and the check of the loaded rows is refused. */
     signature = "one omitted";
@@ -296,6 +306,7 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
     expect(checkOf(asked[1]!)).toEqual(["kept", "moved"]);
     await answer(new Response("unavailable", { status: 503 }));
     expect(document.querySelector("[data-older-failed]")?.getAttribute("role")).toBe("alert");
+    expect(rows()).toEqual([]);
     show("kept");
     show("moved");
     expect(shown).toEqual([]);
@@ -328,4 +339,34 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
     show("kept");
     expect(shown.map(task => task.id)).toEqual(["kept"]);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("the open tray draws an older task only while the server's answer for it stands, and offers Retry when it does not answer", async () => {
+  const { CatalogFeed, olderListStaysConfirmed, scriptOlderTasks, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { useOlderFinished } = await import("./olderFinished");
+  const board = scriptOlderTasks("fixture");
+  const shown: string[] = [];
+  const anchor = document.createElement("button");
+  const host = document.createElement("div");
+  document.body.append(anchor, host);
+  const root = createRoot(host);
+  roots.push(root);
+  function Tray() {
+    const older = useOlderFinished("fixture");
+    return <><CatalogFeed /><HiddenTray anchor={anchor} groups={[]} offBoard={[]} closed={[]} older={older} nowMs={Date.parse("2026-12-01T12:00:00.000Z")}
+      onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}} onShowTask={(task) => shown.push(task.id)} /></>;
+  }
+  try {
+    flushSync(() => root.render(<Tray />));
+    await until(() => document.querySelector("[data-older-more]") !== null, "the older section");
+    scrollIntoView();
+    await olderListStaysConfirmed({
+      board, project: "fixture", opened: () => shown, text: () => document.querySelector("[data-tray-section=older]")?.textContent ?? "",
+      rows: () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")),
+      hold: (id) => { const open = document.querySelector<HTMLElement>(`[data-older-task="${id}"] .show`)!; return () => flushSync(() => open.click()); },
+      loading: () => document.querySelector("[data-older-more=loading]") !== null,
+      failed: () => document.querySelector("[data-older-failed]") !== null,
+      retry: () => flushSync(() => document.querySelector<HTMLElement>("[data-older-failed] .show")!.click()),
+    });
+  } finally { board.restore(); }
 });

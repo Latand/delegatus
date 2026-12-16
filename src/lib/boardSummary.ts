@@ -2,6 +2,7 @@ import type { Flow } from "./flows/types";
 import type { FilesWorkLinks } from "./forge/workLinks";
 import type { Pipeline, PipelineStageAttempt, PipelineStageReport, StageVerdict } from "./pipelines/types";
 import type { PrototypeReviewNotice } from "./prototypeReview/types";
+import { setFingerprint } from "./fingerprint";
 import { DONE_TASK_BOARD_RETENTION_MS } from "./tasks/boardVisibility";
 import { withTaskCompletion } from "./tasks/completion";
 import { admissionKeys, isSeatConversation, seatAssignment, seatOnlyTask, type SeatRefs } from "./tasks/groupHide";
@@ -431,12 +432,21 @@ export function boardSummary(input: BoardSummaryInput): BoardSummary {
     for (const round of flow.rounds ?? []) { addKey(round.reviewerConversationId); addKey(round.reviewerPath); }
   }
   lookup.workKeys = workKeys;
-  const omitted: Record<string, { tasks: number }> = {};
+  /* Each project's omitted tasks by count and by what they are. A browser
+     holds some of these records (a paged list, an opened task); the count
+     alone cannot tell it that one left and another took its place. */
+  const left = new Map<string, { tasks: number; set: ReturnType<typeof setFingerprint> }>();
   const tasks: BoardTask[] = [];
   for (const task of input.tasks) {
     if (carried.has(task.id)) tasks.push(taskSummaryRow(task, lookup, seat, attemptIdentities(task.id)));
-    else (omitted[task.project] ??= { tasks: 0 }).tasks += 1;
+    else {
+      let entry = left.get(task.project);
+      if (!entry) left.set(task.project, entry = { tasks: 0, set: setFingerprint() });
+      entry.tasks += 1;
+      entry.set.add(JSON.stringify([task.id, (task as { revision?: string }).revision ?? task.updatedAt]));
+    }
   }
+  const omitted = Object.fromEntries([...left].map(([project, entry]) => [project, { tasks: entry.tasks, set: entry.set.value() }]));
   const pipelines = input.pipelines
     .map(pipeline => laneSummary(pipeline, input.revisionOf?.(pipeline.id)));
   const workLinks = input.workLinks ? {

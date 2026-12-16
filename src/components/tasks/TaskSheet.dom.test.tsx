@@ -147,3 +147,24 @@ test("the Tasks list reaches finished tasks the board summary left out, leaving 
     globalThis.fetch = realFetch;
   }
 });
+
+test("the open Tasks list draws an older task only while the server's answer for it stands, and offers Retry when it does not answer", async () => {
+  const { CatalogFeed, olderListStaysConfirmed, scriptOlderTasks } = await import("@/hooks/olderTaskReads.fixture");
+  const board = scriptOlderTasks("orbit-api");
+  const opened: string[] = [];
+  const { host, root } = mount(<><CatalogFeed /><TaskSheet project="orbit-api" tasks={[]} files={[]} initialView="list" onClose={() => {}} onOpenTask={(task) => opened.push(task.id)} /></>);
+  const rowOf = (id: string) => host.querySelector<HTMLElement>(`[data-task-sheet-row="${id}"]`)!;
+  try {
+    await olderListStaysConfirmed({
+      board, project: "orbit-api", opened: () => opened, text: () => host.textContent ?? "",
+      rows: () => [...host.querySelectorAll("[data-task-sheet-row]")].map((row) => row.getAttribute("data-task-sheet-row")),
+      hold: (id) => { const row = rowOf(id); return () => flushSync(() => row.click()); },
+      loading: () => host.querySelector("[data-task-sheet-older-more=loading]") !== null,
+      failed: () => host.querySelector("[data-task-sheet-older-failed]") !== null,
+      retry: () => flushSync(() => host.querySelector<HTMLElement>("[data-task-sheet-older-failed] button")!.click()),
+    });
+  } finally {
+    flushSync(() => root.unmount());
+    board.restore();
+  }
+});
