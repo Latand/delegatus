@@ -124,6 +124,33 @@ test.each(cases)(
     } finally { ids.mockRestore(); }
   });
 
+test("a concealed quota refusal stays concealed on later guard passes", async () => {
+  const h = harness();
+  h.ports.projectForCwd = () => "concealed-admission";
+  h.ports.accountLabel = () => "Private subscription";
+  const reset = Date.parse("2026-09-02T10:05:00Z") / 1000;
+  h.ports.spawnAgent = async () => {
+    throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: reset, allowedAccountIds: ["account-a"] },
+      "codex", "concealed-admission", undefined, true);
+  };
+  const lane = await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" },
+    account: "account-a", prompt: "Build", next: null }] as never);
+  const notices: string[] = [];
+  for (let tick = 0; tick < 4; tick++) {
+    await tickPipelines([], h.ports);
+    await deliverUsageLimits(lane.project!, async (_key, text) => { notices.push(text); return true; });
+    h.ports.accountExhausted = () => true;
+  }
+  const stopped = loadPipelines()[0]!;
+  expect(stopped.state).toBe("needs_decision");
+  expect(stopped.runs[0]!.attempts).toHaveLength(1);
+  expect(notices).toEqual([stopped.stateDetail!]);
+  expect(notices[0]).toContain("Usage limit reached");
+  expect(notices[0]).not.toContain("Private subscription");
+  expect(notices[0]).not.toContain(new Date(reset * 1000).toISOString());
+  expect(h.calls).not.toContain("stop-host:build:1:none");
+});
+
 test.each(["before-dispatch", "after-success"] as const)(
   "an explicit account override stays pinned through a quota stop and manual retry (%s)", async when => {
     let sequence = 0;
@@ -161,11 +188,14 @@ test.each(["before-dispatch", "after-success"] as const)(
       };
       const originalSpawn = h.ports.spawnAgent;
       let refuseFirstPinnedAdmission = when === "before-dispatch";
+      let admissionReset: number | undefined;
       h.ports.spawnAgent = async (input, reserved) => {
         if (refuseFirstPinnedAdmission && input.requestedAccountId === "account-b") {
           refuseFirstPinnedAdmission = false;
           observations.find(item => item.accountId === "account-b")!.limits!.weekly!.usedPercent = 100;
-          throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: Math.floor(now / 1000) + 3600,
+          // Admission has newer evidence than the periodic observation.
+          admissionReset = Math.floor(now / 1000) + 3600;
+          throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: admissionReset,
             allowedAccountIds: ["account-b"] }, "codex", lane.project!);
         }
         return { ...await originalSpawn(input, reserved), accountId: input.requestedAccountId ?? "account-a" };
@@ -216,11 +246,15 @@ test.each(["before-dispatch", "after-success"] as const)(
       expect(attempt).toMatchObject({ state: "needs_decision", accountId: "account-b", runtimeAccountPin: "account-b" });
       expect(attemptAccountPin(stopped.stages[0]!, attempt)).toBe("account-b");
       if (dispatched) expect(attempt.suspension?.stoppedAt).toBeDefined();
-      else expect(attempt.launchId).toBeNull();
+      else {
+        expect(attempt.launchId).toBeNull();
+        expect(attempt.suspension?.stoppedAt).toBe(attempt.completedAt);
+        expect(h.calls).not.toContain("stop-host:build:2:none");
+      }
       expect(selectionRequests).toHaveLength(selections);
       expect(notices).toEqual([stopped.stateDetail!]);
       expect(notices[0]).toContain("Second subscription");
-      expect(notices[0]).toContain(new Date(quota.limits!.weekly!.resetsAt! * 1000).toISOString());
+      expect(notices[0]).toContain(new Date((admissionReset ?? quota.limits!.weekly!.resetsAt!) * 1000).toISOString());
 
       const retry = () => patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 2 }, h.ports);
       expect((await retry()).error).toBeUndefined();

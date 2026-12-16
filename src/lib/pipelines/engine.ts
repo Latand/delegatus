@@ -9591,6 +9591,13 @@ async function spawnCorrelatedRunStage(
       const account = attempt.accountId ?? attemptStage(stage, attempt).account ?? error.resolution.allowedAccountIds[0] ?? null;
       attempt.accountId = account;
       attempt.completedAt = ports.now();
+      // Admission refused before reservation. There is no host to stop. Keep
+      // this incident on the attempt so the next guard pass cannot report it
+      // again with a newer quota reading or disclose a concealed account.
+      if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId) {
+        attempt.suspension = { reason: "account", detail: USAGE_GUARD_DETAIL,
+          requestedAt: attempt.startedAt ?? attempt.completedAt, stoppedAt: attempt.completedAt };
+      }
       await parkAccountLimit(pipeline, stage, attempt, account, error.resolution.resetsAt, ports, error.concealed);
     } else if (wait?.condition.kind === "auth_required" && wait.turnTs === 0 && wait.switchedAccountId
       && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId

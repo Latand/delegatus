@@ -1,6 +1,7 @@
 import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, create, realWorktreeLane, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, SPARE_ACCOUNT_LABEL, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, usageLimitPorts, usageLimitStage, CYCLE_STAGES, BUDGET_STAGES, movingHeadHarness, critiqueRound, buildRound, driveWithController, BUILD_ONLY } from "./engine.fixture";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
 import { deliverUsageLimits } from "@/lib/monitor/usageLimit";
+import { advanceProvisioningJob } from "./provisioningJob";
 
 async function stoppedAtLimit(pinned: boolean) {
   const h = harness();
@@ -888,7 +889,7 @@ test("structural draft edits preserve intentional pass and fail edges (#353)", a
 test("closing an initial pending stage does not allocate a future attempt (#353)", async () => {
   const h = harness();
   const pipeline = await create(h.ports); // RUN_STAGES: plan → build
-  await tickPipelines([], h.ports); // provision → running, cursor plan pending, no attempts
+  await advanceProvisioningJob(pipeline, h.ports, { parked: () => {} });
   const before = loadPipelines()[0]!;
   expect(before.cursor).toMatchObject({ stageId: "plan", state: "pending" });
   expect(before.runs.every((run) => run.attempts.length === 0)).toBe(true);
@@ -906,7 +907,6 @@ test("closing an initial pending stage does not allocate a future attempt (#353)
 test("closing after pre-reservation account admission settles the pending attempt", async () => {
   const h = harness();
   const pipeline = await create(h.ports);
-  await tickPipelines([], h.ports); // provision
   h.ports.spawnAgent = async () => { throw new AccountMutationBusyError(); };
   await tickPipelines([], h.ports); // admission refuses before onReserved
   const admissionDeferred = loadPipelines().find(item => item.id === pipeline.id)!;

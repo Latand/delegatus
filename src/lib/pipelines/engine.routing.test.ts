@@ -2111,6 +2111,8 @@ test("retry-stage leaves an idle host whose transcript is still growing, and sto
   const idle: PipelinePorts = { ...h.ports,
     restartRecoveryBootId: () => "same-boot",
     restartRecoveryBootStartedAt: () => Date.parse(attempt.startedAt!) - 60_000,
+    spawnReceipt: () => ({ state: "completed", conversationId: attempt.conversationId,
+      paneId: null, transcript: attempt.agentPath }) as ReturnType<PipelinePorts["spawnReceipt"]>,
     conversationTurnInterrupted: async () => "idle" };
   const stops = () => h.calls.filter((call) => call.startsWith("stop-host:"));
   // The continuation wrote a record two seconds ago.
@@ -2126,9 +2128,12 @@ test("retry-stage leaves an idle host whose transcript is still growing, and sto
   expect(await patchPipeline(pipeline.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, idle)).toMatchObject({ status: 409 });
   expect(stops()).toEqual([]);
   h.advanceWallClock(60_000);
-  await patchPipeline(pipeline.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, idle);
+  const retry = await patchPipeline(pipeline.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, idle);
+  expect(retry.error).toBeUndefined();
   expect(stops()).toEqual([`stop-host:build:1:${attempt.conversationId}`]);
-  expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: "confirmed stalled attempt was stopped for retry" });
+  const retried = loadPipelines()[0]!;
+  expect(retried.runs[0]!.attempts[0]).toMatchObject({ state: "needs_decision", error: "confirmed stalled attempt was stopped for retry" });
+  expect(retried.cursor).toMatchObject({ stageId: "build", state: "pending" });
 });
 
 test("retry-stage accepts a gone host without waiting for its busy transcript to become silent", async () => {
