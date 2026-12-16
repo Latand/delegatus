@@ -3084,6 +3084,7 @@ export function createMcpToolService(
         && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
       const dismissalTarget = typedTool === "dismiss_attention" && isRecord(effectiveArgs.target) ? effectiveArgs.target : null;
       const bypassReceipt = liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+        || (typedTool === "get_orchestrator" && effectiveArgs.seatTextPath !== undefined)
         || (dismissalTarget?.kind === "unconfirmed-delivery" && dismissalTarget.operationId === undefined)
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
@@ -4489,7 +4490,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   get_orchestrator: "Read a project's designated orchestrator: designation, health and activity, model and prompt version, transcript size, message/tool/compaction counts, context usage against its model's configured window (clearly labelled when estimated), predecessor lineage, and a bounded rotation recommendation — STRONGLY_RECOMMEND_ROTATION once usage reaches the configured threshold. Compact by default: the seat record without its mandate and role table, and counts for intentHistory and lineage; full:true returns them whole. Words only: it never rotates, creates, or interrupts anything itself.",
   create_orchestrator: "Create a project's orchestrator or adopt one eligible registered conversation: designate it as the project's selected orchestrator and deliver the approved versioned mandate (editable). Idempotent by clientRequestId.",
   send_message_to_orchestrator: [
-    "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary.",
+    "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary. Messages over 1200 UTF-16 units or 1400 JSON-encoded units arrive as a preview with a full text file path.",
     "A designated orchestrator seat may relay to another project's designated seat. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. Ask one short question for an unresolved ambiguous approval before creating work. Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
     "Only a live owner-tier relay may omit project. The Viewer uses the project configured for the relay target and requires its designated seat. For explicit cross-project requests or report replies, pass the intended project. When the project cannot be resolved, ask the owner which project should receive the request.",
     "For a shared project, pass machine as the linked machine label, install id or prefix; get_orchestrator names linkedSeats. Both machines must support seat messages. Unshared, revoked, unreachable and older peers are refused with project_not_linked, link_revoked, peer_unreachable or peer_cannot_relay. Only the shared project's seat sends remotely. Replies use the same tool back to the sending machine. A remote operationId has prefix seatmsg_; message_receipt reports queued, accepted or refused.",
@@ -5495,6 +5496,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     ref: z.number().int().positive().optional().describe("seq of the report this answers, when it answers one."),
   }).passthrough(),
   get_orchestrator: z.object({
+    seatTextPath: z.string().optional().describe("For sandboxed recipients, the exact full text path in a handoff or Legatus message. Returns a page of text. Repeat with byteOffset set to nextByteOffset until null."),
+    byteOffset: z.number().int().nonnegative().optional(),
     clientRequestId: clientRequestIdSchema.optional(),
     project: z.string().min(1).describe("Project key, display name or repository name whose designated orchestrator to report on. Case and surrounding whitespace are ignored; lookup never waits for a completed catalog scan."),
     full: z.boolean().optional().describe("Compact by default: the seat without its mandate and role table, and counts for intentHistory and lineage. true returns every record whole."),
@@ -5532,7 +5535,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     project: z.string().min(1).describe("Known project key, display name or repository name whose orchestrator seat rotates to a fresh successor. Case and surrounding whitespace are ignored."),
     mandate: z.string().optional().describe("Successor mandate. Omitted: render the current built-in default and stamp its current prompt version, including when the incumbent has bespoke rules. Bounded predecessor handoff history is retained. Explicit text overrides the core; custom rules carry no default-version stamp."),
     keepIncumbentMandate: z.boolean().optional().describe("Deprecated compatibility flag; accepted and ignored. Omitted mandate always selects the current built-in default. To retain custom rules, pass their text explicitly as mandate."),
-    handoffNotes: z.string().optional().describe("Bounded free-text handoff notes appended for the successor."),
+    handoffNotes: z.string().optional().describe("The successor receives the notes inline up to 2000 UTF-16 units and the remaining launch budget. Longer notes arrive as a preview with a full text file path."),
     cwd: z.string().optional(),
     engine: z.enum(["claude", "codex"]).optional(),
     model: z.string().optional(),

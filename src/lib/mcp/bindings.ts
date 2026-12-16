@@ -1,4 +1,5 @@
 import { relayBinding } from "@/lib/monitor/legatusRelay";
+import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
@@ -225,7 +226,7 @@ import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
@@ -10350,6 +10351,24 @@ export function viewerMcpBindings(
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
+      if (args.seatTextPath !== undefined) {
+        const project = required(args, "project");
+        const refused = () => new McpToolRefusal("Seat text is unavailable for this caller, project, path or offset.",
+          { code: "seat_text_unavailable", retryable: false });
+        const authorize = () => {
+          assertWorkspaceMcpCall(project);
+          context?.assertCaller?.();
+          const caller = attributionOf(domainDependencies);
+          if (caller.kind !== "agent" || !caller.conversationId || caller.via) throw refused();
+          const seat = orchestratorSeatSlotFor(project).active;
+          if (seat?.conversationId !== caller.conversationId) throw refused();
+          return seat.seatEpoch;
+        };
+        const epoch = authorize();
+        const page = await readSeatText(project, args.seatTextPath, args.byteOffset ?? 0).catch(() => null);
+        if (authorize() !== epoch || !page) throw refused();
+        return { project, ...page };
+      }
       const [seat, startup] = await Promise.all([getOrchestrator(args, domainDependencies), readViewerStartupStatus(controlDependencies, context)]);
       return startup ? { ...seat, structuredHostStartup: redactPayload(startup) } : seat;
     }),
