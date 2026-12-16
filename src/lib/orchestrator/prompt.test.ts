@@ -46,7 +46,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(79);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(80);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -144,7 +144,8 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(76)).toBe(true);
   expect(orchestratorMandateStale(77)).toBe(true);
   expect(orchestratorMandateStale(78)).toBe(true);
-  expect(orchestratorMandateStale(79)).toBe(false);
+  expect(orchestratorMandateStale(79)).toBe(true);
+  expect(orchestratorMandateStale(80)).toBe(false);
 });
 
 test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
@@ -262,6 +263,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   77: "499148065d989f19a95c1306e15962e5dfacf1a4aa4563d556eb2c4f0dcf6adb",
   78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
   79: "2abb471dbb7233967d5711224c76a185102b2aa5fbfd9c29c64cf3fb6bb1ec9e",
+  80: "e2463c80242e05c14424f95ffc6f972341426e37137223cc307a61f1b7dd2a72",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -796,6 +798,13 @@ test("the decision-form mandate upgrades every shipped pointer once and preserve
    form is kept for what stays materially ambiguous. These tests prove how the
    text is composed and delivered; no model reads it here. */
 const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/mandate-v64.txt"), "utf8");
+
+test("the stored batch policy migrates to the default exactly once", () => {
+  const prior = v64Mandate();
+  const upgraded = orchestratorMandateUpgraded(prior);
+  expect(orchestratorMandateUpgraded(upgraded)).toBe(upgraded);
+  expect(withoutBoardReport(orchestratorMandateForDelivery(upgraded))).toBe(withoutBoardReport(orchestratorMandateForDelivery(ORCHESTRATOR_SYSTEM_PROMPT)));
+});
 
 test("fresh and upgraded mandates deliver the spent review policy", () => {
   const v75Mandate = ORCHESTRATOR_SYSTEM_PROMPT.replace(
