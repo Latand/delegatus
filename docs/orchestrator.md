@@ -104,13 +104,15 @@ fix, because a later stage still reviews that head. The project's **Merge when t
 (the default), the seat reports "PR ready" and merges only when you ask. On,
 Delegatus merges completed lanes itself once their checks are settled green;
 the seat leaves those alone and acts on a merge that stopped. A red check holds
-the merge either way. When two or more ready pull requests are authorized to
-merge, the seat sends one `merger` stage their `N@reviewedHead` pairs and
-excludes every pull request whose live `merge.state` Delegatus holds. The
-merger builds clean reviewed patches onto current main and lands when the
-required GitHub checks finish green on the batch tip. Local batch checks are
-opt-in. `needs-review` sends a conflict resolution to an independent review
-before a later batch, and `culprit` returns to its lane as a finding.
+the merge either way. For authorized batch work launch one `merger` to discover compatible
+PRs with current-head review evidence. Supply pairs only to restrict scope.
+Exclude live merge and refresh work. The queue's final-fix allowance alone
+cannot qualify a batch member. Verify one heavy validation per membership
+and the required checks on the batch PR. Route main conflicts to the owner
+or a successor for integration on the same branch and independent review.
+Send isolated failures back for lane fixes or create board tasks for unowned
+PRs. Return verified lane or task IDs to the merger before it validates the
+survivors together and lands them.
 See [the merger procedure](merge-batch.md).
 
 **Merge wakes.** A recorded lane merge wakes the project's designated
