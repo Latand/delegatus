@@ -212,6 +212,71 @@ test.each([
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 
+function privateVideoChat(id: string) {
+  advertiseVideo();
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "member", new Date(now));
+  service.setChat(id, "video-inbox", true);
+  bot.handlers.sendVideo = () => ok({ message_id: 301, date: Math.floor(now / 1000) });
+  return (key: string) => service.sendDocument({ ...common(key), chat: "video-inbox", topicId: undefined, replyToMessageId: undefined, document: videoFile() });
+}
+test.each([
+  ["a 400 bad_request", 400, "bad_request", "bad_request"],
+  ["a destination refusal", 403, "chat_not_allowed", "chat_not_allowed"],
+] as const)("a private MP4 that Relay refuses with %s on an unused key goes once through the direct bot's sendVideo", async (_label, status, code, recorded) => {
+  const send = privateVideoChat("700000111");
+  answer = () => ({ status, body: { error: { code, key_state: "unused" } } });
+  const result = await send("video-fallback");
+  expect(result).toMatchObject({ messageIds: [301], sentBy: { name: "Fixture bot" }, refusals: [{ bot: { name: "Report clone" }, code: recorded }] });
+  expect(sends).toHaveLength(1);
+  expect(sends[0]!.input).toMatchObject({ method: "sendVideo", chat_id: 700000111 });
+  const direct = bot.callsOf("sendVideo");
+  expect(direct).toHaveLength(1);
+  expect(direct[0]!.params).toMatchObject({ chat_id: 700000111, supports_streaming: true });
+  expect(Buffer.from(await (direct[0]!.params.video as File).arrayBuffer())).toEqual(mp4);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+  expect(store.sendRow("document:fixture-writer", "video-fallback")).toMatchObject({ state: "sent", messageIds: [301] });
+  // A replay of the same request, in this process and in a fresh one, sends nothing again.
+  expect(await send("video-fallback")).toMatchObject({ alreadySent: true, messageIds: [301] });
+  expect(await restartDocument("video-fallback", videoFile())).toMatchObject({ result: { alreadySent: true, messageIds: [301] }, calls: [] });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendVideo")).toHaveLength(1);
+});
+test.each([
+  ["an uncertain key", () => ({ status: 400, body: { error: { code: "bad_request", key_state: "uncertain" } } })],
+  ["a pending key", () => ({ status: 400, body: { error: { code: "bad_request", key_state: "pending" } } })],
+  ["no key state", () => ({ status: 400, body: { error: { code: "bad_request" } } })],
+  ["an unreadable body", () => ({ status: 400, raw: Buffer.from("not json") })],
+  ["a send_uncertain conflict", () => ({ status: 409, body: { error: { code: "send_uncertain" } } })],
+  ["a dropped connection", () => ({ drop: true })],
+  ["a 400 unused key after a lost first answer", () => sends.length === 1 ? { drop: true }
+    : { status: 400, body: { error: { code: "bad_request", key_state: "unused" } } }],
+] as const)("a private MP4 stays uncertain without a direct send after %s", async (_label, relayAnswer) => {
+  const send = privateVideoChat("700000112");
+  answer = relayAnswer;
+  await expect(send("video-uncertain")).rejects.toMatchObject({ code: "send_uncertain" });
+  const attempted = sends.length;
+  expect(attempted).toBeGreaterThanOrEqual(1);
+  expect(new Set(sends.map(value => value.input.client_key)).size).toBe(1);
+  await expect(send("video-uncertain")).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(store.sendRow("document:fixture-writer", "video-uncertain")).toMatchObject({ state: "pending", messageIds: [] });
+  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+});
+test.each([
+  ["a private PDF", "document"],
+  ["a private MP4 refused with 413", "video413"],
+] as const)("%s refused by Relay with an unused-key bad_request keeps the clone refusal without a direct send", async (_label, kind) => {
+  const send = privateVideoChat("700000113");
+  answer = () => ({ status: kind === "video413" ? 413 : 400, body: { error: { code: "bad_request", key_state: "unused" } } });
+  const request = kind === "document"
+    ? service.sendDocument({ ...common("private-refused"), chat: "video-inbox", topicId: undefined, replyToMessageId: undefined, document: { path: pdf } })
+    : send("private-refused");
+  await expect(request).rejects.toMatchObject({ code: "bad_request" });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+});
+
 const officeFormats = [
   ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
   ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
