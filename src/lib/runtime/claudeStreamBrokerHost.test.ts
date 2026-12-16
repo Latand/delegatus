@@ -2980,6 +2980,277 @@ describe("ClaudeStreamBrokerHost", () => {
         fs.rmSync(home, { recursive: true, force: true });
       }
     });
+
+    /* One held sequence owns every frame since an unattributed stream began, and
+       each way out of it (replay, live decision, bound, timer, refused release,
+       real release) has to keep wire order and ownership. */
+    const idlessStart = (sessionId: string) =>
+      ({ type: "stream_event", session_id: sessionId, event: { type: "message_start", message: { role: "assistant" } } });
+    const noteFrame = (sessionId: string, id: string) => ({ type: "system", subtype: "task_notification", task_id: id, session_id: sessionId });
+    const successFrame = (sessionId: string, uuid: string) => ({ type: "result", subtype: "success", session_id: sessionId, uuid, result: "done" });
+    const notesOf = (home: string, sessionId: string) => reread(home, sessionId)
+      .filter(event => event.kind === "item" && (event.item as { task_id?: string } | undefined)?.task_id?.startsWith("held-note-"))
+      .map(event => event as Extract<RuntimeEvent, { kind: "item" }>);
+    const assistantItems = (home: string, sessionId: string) => reread(home, sessionId)
+      .filter(event => event.kind === "item" && (event.item as { type?: string } | undefined)?.type === "assistant");
+    /** What a reader of the ledger sees after the seeded prefix, in order; the projection may split one run of text, so adjacent deltas read as one. */
+    const shape = (home: string, sessionId: string) => reread(home, sessionId).slice(4).flatMap(event =>
+      event.kind === "turn-started" ? ["start"]
+        : event.kind === "delta" ? ["delta"]
+        : event.kind === "item" && (event.item as { task_id?: string } | undefined)?.task_id?.startsWith("held-note-") ? ["note"]
+        : event.kind === "turn-ended" ? [`end:${event.claudeResultUuid}`] : [])
+      .filter((entry, index, all) => entry !== "delta" || all[index - 1] !== "delta");
+
+    /** A ledger with one completed background turn, a resumed child that speaks during discovery, and a host adopting it. */
+    async function heldFixture(during: (frames: FakeClaude, ids: ReturnType<typeof heldIds>) => void, extra: Partial<ClaudeStreamBrokerHostOptions> = {}, withPid = native) {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-held-seq-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      const ids = heldIds(sessionId);
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "turn-started", turnId: ids.turnA, seq: 2 });
+      events.append(sessionId, { kind: "turn-ended", turnId: ids.turnA, status: "completed", claudeResultUuid: ids.resultR, seq: 3 });
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 4 });
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 4, frames => {
+        replyOnImmediate(frames);
+        during(frames, ids);
+      }, { ...nativeExtra(deliveries, version), ...extra }, withPid);
+      const host = await adopting;
+      return {
+        home, sessionId, child, host, ids, killSpy,
+        liveTurn: () => startsOf(home, sessionId)[1]!,
+        async done() { killSpy.mockRestore(); await host.release(); fs.rmSync(home, { recursive: true, force: true }); },
+      };
+    }
+    function heldIds(sessionId: string) {
+      const messageA = crypto.randomUUID();
+      return { sessionId, messageA, userU: crypto.randomUUID(), resultR: crypto.randomUUID(), live: crypto.randomUUID(), success: crypto.randomUUID(),
+        turnA: backgroundTurnFor(sessionId, messageA) };
+    }
+
+    test.each([
+      { stream: "without a message id", idless: true, split: false },
+      { stream: "without a message id", idless: true, split: true },
+      { stream: "with a distinct message id", idless: false, split: false },
+      { stream: "with a distinct message id", idless: false, split: true },
+    ])("a replay of another completed message never consumes a stream held $stream (split: $split)", async ({ idless, split }) => {
+      const fixture = await heldFixture((frames, ids) => {
+        const sessionId = ids.sessionId;
+        frames.emitJson(idless ? idlessStart(sessionId) : streamStart(sessionId, ids.live));
+        frames.emitJson(streamText(sessionId, "world"));
+        if (!split) frames.emitJson(assistantFrame(sessionId, ids.messageA, ids.userU, "old"));
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        if (split) child.emitJson(assistantFrame(sessionId, ids.messageA, ids.userU, "old"));
+        child.emitJson(streamText(sessionId, "!"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        expect(startsOf(home, sessionId)).toEqual([ids.turnA, fixture.liveTurn()]);
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect(reread(home, sessionId).filter(event => event.kind === "delta").every(event => event.turnId === fixture.liveTurn())).toBe(true);
+        expect(assistantItems(home, sessionId)).toEqual([]);
+        expect(terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid])).toEqual([[ids.turnA, ids.resultR], [fixture.liveTurn(), ids.success]]);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+      } finally { await fixture.done(); }
+    });
+
+    test.each([
+      { refusal: "after the refusal", pending: false },
+      { refusal: "while the stop is being admitted", pending: true },
+    ])("a refused release keeps held text and its dispatch fence, then completes the live turn whole ($refusal)", async ({ pending }) => {
+      let unresolved = !pending;
+      let admit: (recorded: boolean) => void = () => {};
+      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const fixture = await heldFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.live));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+      }, { heldStreamMs: pending ? 30 : 60_000, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [5151] : [] }) }, true);
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        host.setTerminationCapture(() => pending ? new Promise<boolean>(resolve => { admit = resolve; }) : Promise.resolve(true));
+        const released = host.release();
+        const refused = released.then(() => null, reason => reason);
+        if (pending) {
+          // Neither the clock nor the rest of the stream may write anything while the stop is undecided.
+          child.emitJson(noteFrame(sessionId, "held-note-1"));
+          child.emitJson(streamText(sessionId, "!"));
+          child.emitJson(streamStop(sessionId));
+          child.emitJson(successFrame(sessionId, ids.success));
+          await Bun.sleep(90);
+          expect(startsOf(home, sessionId)).toEqual([ids.turnA]);
+          expect(deltaText(home, sessionId)).toBe("");
+          expect(terminals(home, sessionId)).toHaveLength(1);
+          admit(false);
+        }
+        expect(await refused).toBeInstanceOf(Error);
+        unresolved = false;
+        if (!pending) {
+          child.emitJson(streamText(sessionId, "!"));
+          child.emitJson(streamStop(sessionId));
+          child.emitJson(successFrame(sessionId, ids.success));
+        }
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        expect(startsOf(home, sessionId)).toEqual([ids.turnA, fixture.liveTurn()]);
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect(reread(home, sessionId).filter(event => event.kind === "delta").every(event => event.turnId === fixture.liveTurn())).toBe(true);
+        expect(shape(home, sessionId).filter(entry => entry !== `end:${ids.success}`)).toEqual(pending ? ["start", "delta", "note", "delta"] : ["start", "delta"]);
+        expect(terminals(home, sessionId).map(event => event.claudeResultUuid)).toEqual([ids.resultR, ids.success]);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+      } finally { admit(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    test("a release that succeeds after a refusal writes none of the unattributed stream", async () => {
+      let unresolved = true;
+      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const fixture = await heldFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.live));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+        frames.emitJson(noteFrame(ids.sessionId, "held-note-1"));
+      }, { heldStreamMs: 30, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [5151] : [] }) }, true);
+      try {
+        const { host, home, sessionId } = fixture;
+        host.setTerminationCapture(async () => true);
+        await expect(host.release()).rejects.toThrow();
+        unresolved = false;
+        const before = reread(home, sessionId).length;
+        await host.release();
+        const after = reread(home, sessionId).slice(before);
+        expect(after.filter(event => event.kind === "delta" || event.kind === "turn-started" || event.kind === "item")).toEqual([]);
+        expect(startsOf(home, sessionId)).toEqual([fixture.ids.turnA]);
+        expect(deltaText(home, sessionId)).toBe("");
+      } finally { await fixture.done(); }
+    });
+
+    test("compaction is fenced while a held stream may own the turn, then runs normally after it settles", async () => {
+      const fixture = await heldFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.live));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        await expect(host.compact({ operationId: "held-compact-1", threadId: sessionId })).rejects.toThrow();
+        expect(userWrites(child)).toEqual([]);
+        child.emitJson(streamText(sessionId, "!"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect(reread(home, sessionId).filter(event => event.kind === "delta").every(event => event.turnId === fixture.liveTurn())).toBe(true);
+        expect(userWrites(child)).toEqual([]);
+        const compaction = host.compact({ operationId: "held-compact-2", threadId: sessionId });
+        await until(() => userWrites(child).length === 1);
+        child.emitJson({ type: "system", subtype: "compact_boundary", session_id: sessionId, uuid: "held-boundary" });
+        expect(await compaction).toEqual({ compactionId: "held-boundary" });
+        expect(terminals(home, sessionId).map(event => event.claudeResultUuid)).toEqual([ids.resultR, ids.success]);
+      } finally { await fixture.done(); }
+    });
+
+    test.each([
+      { outcome: "live", split: false },
+      { outcome: "live", split: true },
+      { outcome: "replay", split: false },
+      { outcome: "replay", split: true },
+    ])("a notification keeps its place in the held sequence and its owner ($outcome, split: $split)", async ({ outcome, split }) => {
+      const replay = outcome === "replay";
+      const closing = (frames: FakeClaude, ids: ReturnType<typeof heldIds>) => {
+        const sessionId = ids.sessionId;
+        if (replay) {
+          frames.emitJson(streamStop(sessionId));
+          frames.emitJson(assistantFrame(sessionId, ids.messageA, ids.userU, "old"));
+        } else {
+          frames.emitJson(streamText(sessionId, "!"));
+          frames.emitJson(streamStop(sessionId));
+          frames.emitJson(unattributedAssistant(sessionId, ids.live, "world!"));
+        }
+      };
+      const fixture = await heldFixture((frames, ids) => {
+        const sessionId = ids.sessionId;
+        const streamId = replay ? ids.messageA : ids.live;
+        frames.emitJson(streamStart(sessionId, streamId));
+        frames.emitJson(streamText(sessionId, replay ? "old" : "world"));
+        frames.emitJson(noteFrame(sessionId, "held-note-1"));
+        if (!split) closing(frames, ids);
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        if (split) closing(child, ids);
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success) || replay && notesOf(home, sessionId).length === 1);
+        await handledThroughMarker(child, home, sessionId);
+        const notes = notesOf(home, sessionId);
+        expect(notes).toHaveLength(1);
+        if (replay) {
+          expect(startsOf(home, sessionId)).toEqual([ids.turnA]);
+          expect(deltaText(home, sessionId)).toBe("");
+          expect(assistantItems(home, sessionId)).toEqual([]);
+          expect(notes[0]!.turnId ?? null).toBeNull();
+          expect(terminals(home, sessionId).map(event => event.claudeResultUuid)).toEqual([ids.resultR]);
+        } else {
+          expect(shape(home, sessionId).slice(0, 4)).toEqual(["start", "delta", "note", "delta"]);
+          expect(notes[0]!.turnId).toBe(fixture.liveTurn());
+          expect(deltaText(home, sessionId)).toBe("world!");
+        }
+        expect(await host.health()).toMatchObject({ status: replay ? "idle" : "idle" });
+      } finally { await fixture.done(); }
+    });
+
+    test("a held sequence past its frame bound writes every frame once, in order, as the live stream", async () => {
+      const total = 1_100;
+      const fixture = await heldFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.live));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+        for (let index = 0; index < total; index++) frames.emitJson(noteFrame(ids.sessionId, `held-note-${String(index).padStart(5, "0")}`));
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        child.emitJson(streamText(sessionId, "!"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        const taskIds = notesOf(home, sessionId).map(event => (event.item as { task_id: string }).task_id);
+        expect(taskIds).toEqual(Array.from({ length: total }, (_, index) => `held-note-${String(index).padStart(5, "0")}`));
+        expect(notesOf(home, sessionId).every(event => event.turnId === fixture.liveTurn())).toBe(true);
+        expect(shape(home, sessionId).slice(0, 3)).toEqual(["start", "delta", "note"]);
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect((host as unknown as { heldStream: unknown }).heldStream).toBeNull();
+      } finally { await fixture.done(); }
+    });
+
+    test("frames flooding in while a stop is admitted stay bounded and are all written once after a refusal", async () => {
+      const total = 2_000;
+      let admit: (recorded: boolean) => void = () => {};
+      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const fixture = await heldFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.live));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+      }, { heldStreamMs: 60_000, captureProcessTree: () => ({ identities: [root], unresolved: [] }) }, true);
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        host.setTerminationCapture(() => new Promise<boolean>(resolve => { admit = resolve; }));
+        const refused = host.release().then(() => null, reason => reason);
+        for (let index = 0; index < total; index++) child.emitJson(noteFrame(sessionId, `held-note-${String(index).padStart(5, "0")}`));
+        await Bun.sleep(150);
+        const held = (host as unknown as { heldStream: { frames: unknown[] } | null }).heldStream;
+        // The hold and the frames already queued behind it are bounded; the rest waits unread.
+        expect(held).not.toBeNull();
+        expect(held!.frames.length).toBeLessThanOrEqual(1024 + 512);
+        expect(notesOf(home, sessionId)).toEqual([]);
+        admit(false);
+        expect(await refused).toBeInstanceOf(Error);
+        child.emitJson(streamText(sessionId, "!"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        const taskIds = notesOf(home, sessionId).map(event => (event.item as { task_id: string }).task_id);
+        expect(taskIds).toEqual(Array.from({ length: total }, (_, index) => `held-note-${String(index).padStart(5, "0")}`));
+        expect(shape(home, sessionId)[0]).toBe("start");
+        expect(deltaText(home, sessionId)).toBe("world!");
+      } finally { admit(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
   });
 
   /** All delta text and sequences `host.attach(after)` yields up to the ledger's tail. */

@@ -1055,8 +1055,15 @@ const HELD_STREAM_FRAMES = 1024;
 /** Message and input identities already decided to be replays of earlier work. */
 const REPLAYED_IDENTITY_LIMIT = 256;
 
-/** The raw frames of a stream whose first frame named no input while stored work could still be replayed. */
-type HeldStream = { messageId: string | null; lines: string[]; bytes: number; stopped: boolean; timer: ReturnType<typeof setTimeout> | null };
+/**
+ * One frame of the held sequence in wire order. An `owned` frame is the held
+ * stream's own text; the others (task notifications, anything that arrived
+ * while shutdown was being admitted) belong to no stream and are written
+ * exactly once, in place, whatever the stream turns out to be.
+ */
+type HeldFrame = { line: string; owned: boolean };
+/** The ordered frames of a stream whose first frame named no input while stored work could still be replayed. */
+type HeldStream = { messageId: string | null; frames: HeldFrame[]; bytes: number; stopped: boolean; decided: boolean; timer: ReturnType<typeof setTimeout> | null };
 
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
@@ -1198,6 +1205,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private heldStream: HeldStream | null = null;
   /** True while a held stream's frames are written: they began during discovery and keep that origin after it. */
   private flushingHeldStream = false;
+  /** Stdout is paused because a pinned held sequence is full; only a refused release resumes it. */
+  private heldStdoutPaused = false;
   /** Identities decided to be replays, kept for the life of the host so a later frame of the same message agrees. */
   private readonly replayedIdentities = new Set<string>();
   /** The command still owns the stream after its evidence promise settles. */
@@ -2267,6 +2276,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (this.activeTurnId) {
       throw new StructuredCompactError("a turn is active; compaction would race it", "refused");
     }
+    // A stream held for attribution may be the live turn; `/compact` typed under it would be queued behind it.
+    if (this.streamHoldsTurn()) {
+      throw new StructuredCompactError("a stream awaiting attribution may own the turn; compaction would race it", "refused");
+    }
     if (this.manualCompaction) {
       throw new StructuredCompactError("a compaction is already running on this conversation", "refused");
     }
@@ -2864,6 +2877,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.child.stdout.pause();
         return;
       }
+      /* While shutdown is being admitted the held sequence cannot be written, so
+         it cannot grow past its bound either: unread frames wait in the pipe. */
+      if (this.releasing && this.heldStream && this.heldSequenceFull(this.heldStream, newline)) {
+        this.heldStdoutPaused = true;
+        this.child.stdout.pause();
+        return;
+      }
       const line = this.stdoutBuffer.slice(0, newline);
       this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
       if (Buffer.byteLength(line) > MAX_LINE_BYTES) return this.fail(new Error("Claude emitted an oversized JSONL frame"));
@@ -3038,7 +3058,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         // Stored work could still be replayed here, and only the assistant frame
         // that ends this stream may name its input. Write none of it before then.
         if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()) {
-          this.heldStream = { messageId, lines: [line], bytes: line.length, stopped: false, timer: null };
+          this.heldStream = { messageId, frames: [{ line, owned: true }], bytes: line.length, stopped: false, decided: false, timer: null };
           this.armHeldStreamTimer(this.heldStream);
           return;
         }
@@ -3223,65 +3243,108 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (held.timer) clearTimeout(held.timer);
     held.timer = setTimeout(() => {
       held.timer = null;
-      if (this.heldStream !== held) return;
-      const flush = () => { if (this.heldStream === held) this.flushHeldStream(); };
-      if (this.nativeWriter) void this.enqueueNative(async () => flush(), false).catch(error => this.noteNativeFailure("reducer", error));
-      else flush();
+      // A pinned sequence is written by nothing until the release is decided.
+      if (this.heldStream !== held || this.releasing) return;
+      this.scheduleHeldFlush(held);
     }, this.heldStreamMs);
     held.timer.unref?.();
   }
 
+  /** Writes the sequence live behind the frames already queued, as the frame that decides it would. */
+  private scheduleHeldFlush(held: HeldStream): void {
+    const flush = () => { if (this.heldStream === held && !this.releasing) this.flushHeldStream(); };
+    if (this.nativeWriter) void this.enqueueNative(async () => flush(), false).catch(error => this.noteNativeFailure("reducer", error));
+    else flush();
+  }
+
+  private heldSequenceFull(held: HeldStream, lineLength = 0): boolean {
+    return held.frames.length >= HELD_STREAM_FRAMES || held.bytes + lineLength > HELD_STREAM_BYTES;
+  }
+
+  private holdFrame(held: HeldStream, line: string, owned: boolean): void {
+    held.frames.push({ line, owned });
+    held.bytes += line.length;
+    this.armHeldStreamTimer(held);
+  }
+
   /**
-   * Takes a frame that continues a held stream, or resolves the hold with it.
-   * The assistant frame ending the stream either proves a replay, which drops
-   * every held frame unwritten, or proves nothing, which writes them first, in
-   * order, as the live stream they must be. Any other frame, and a held stream
-   * past its size or time bound, is live as well.
+   * Takes a frame into the held sequence, or settles the sequence with it. One
+   * ordered, bounded sequence owns every frame that arrived since the stream
+   * began, so each exit settles all of them the same way:
+   * - The assistant frame that names the stream as a replay drops the stream's
+   *   own frames and writes the rest, in order, once.
+   * - Any other deciding frame, the time bound and the size bound make the
+   *   stream live: every frame is written first, in wire order, then that frame.
+   * - While shutdown is being admitted nothing is written and nothing is
+   *   dropped; the sequence waits for the release to be decided.
+   * A replay names the stream only by identity: the message id the stream began
+   * with, or, where either side names none, an input a stored proof names. A
+   * replay of a different message never consumes it.
    */
   private resolveHeldStream(message: JsonObject, line: string, type: string | null): boolean {
     const held = this.heldStream!;
     const main = this.mainAssistantEnvelope(message);
+    const roomFor = !this.heldSequenceFull(held, line.length);
     if (type === "stream_event" && main && !held.stopped) {
       const kind = stringField(record(message.event), "type");
-      if (kind !== "message_start" && held.lines.length < HELD_STREAM_FRAMES && held.bytes + line.length <= HELD_STREAM_BYTES) {
-        held.lines.push(line);
-        held.bytes += line.length;
+      if (kind !== "message_start" && (roomFor || this.releasing)) {
+        this.holdFrame(held, line, true);
         if (kind === "message_stop") held.stopped = true;
-        this.armHeldStreamTimer(held);
         return true;
       }
+    }
+    if (type === "system" && (message.subtype === "task_started" || message.subtype === "task_notification")) {
+      // Wire order: a notification that followed held text stays behind it.
+      if (roomFor || this.releasing) { this.holdFrame(held, line, false); return true; }
+      this.flushHeldStream();
+      return false;
     }
     if (type === "assistant" && main) {
       const assistant = record(message.message);
       const messageId = stringField(assistant, "id");
       const userUuid = stringField(message, "user_message_uuid");
-      if (assistant?.role === "assistant" && (!held.messageId || !messageId || messageId === held.messageId)
-        && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) {
+      const idsAgree = held.messageId !== null
+        ? messageId === null || messageId === held.messageId
+        : messageId === null || userUuid !== null && this.replaysStoredInput(userUuid);
+      if (assistant?.role === "assistant" && idsAgree && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) {
         this.rememberReplay(messageId ?? held.messageId, userUuid);
-        this.discardHeldStream();
+        this.settleHeldStream("replay");
         return true;
       }
-      // A replay of another message already decided is dropped on its own; the held stream still waits for its own frame.
-      if (assistant?.role === "assistant" && messageId && messageId !== held.messageId && this.replaysMessage(messageId, userUuid)) return false;
+      // A replay of another message is dropped on its own; the held stream still waits for its own frame.
+      if (assistant?.role === "assistant" && this.replaysMessage(messageId, userUuid)) return false;
     }
     if (type === "user" && this.provenHistoricalEcho(message)) return false;
     // Answers to the host's own requests and status frames say nothing about the stream.
     if (type === "user" || type === "result" || type === "control_request" || type === "control_cancel_request"
-      || type === "stream_event" || type === "assistant") this.flushHeldStream();
+      || type === "stream_event" || type === "assistant") {
+      if (this.releasing) { held.decided = true; this.holdFrame(held, line, false); return true; }
+      this.flushHeldStream();
+    }
     return false;
   }
 
-  private flushHeldStream(): void {
+  private flushHeldStream(): void { this.settleHeldStream("live"); }
+
+  /**
+   * The one place a held sequence ends. "live" writes every frame in order;
+   * "replay" writes the frames that are not the replayed stream's own; "drop"
+   * writes nothing and is for a host that has ended.
+   */
+  private settleHeldStream(decision: "live" | "replay" | "drop"): void {
     const held = this.heldStream;
     if (!held) return;
     this.heldStream = null;
     if (held.timer) clearTimeout(held.timer);
+    held.timer = null;
+    if (decision === "drop") return;
     const wasFlushing = this.flushingHeldStream;
     this.flushingHeldStream = true;
     try {
-      for (const line of held.lines) {
+      for (const frame of held.frames) {
         if (this.dead || this.released) return;
-        this.acceptMessage(line, true);
+        if (decision === "replay" && frame.owned) continue;
+        this.acceptMessage(frame.line, true);
       }
     } finally { this.flushingHeldStream = wasFlushing; }
   }
@@ -3303,10 +3366,26 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       && (this.replayedIdentities.has(`input:${uuid}`) || this.replaysStoredInput(uuid));
   }
 
-  private discardHeldStream(): void {
+  /** The host ended; frames no decision attributed are never written. */
+  private discardHeldStream(): void { this.settleHeldStream("drop"); }
+
+  /** Shutdown is being admitted and may be refused: stop the clock, keep every frame. */
+  private pinHeldStream(): void {
     const held = this.heldStream;
-    this.heldStream = null;
-    if (held?.timer) clearTimeout(held.timer);
+    if (held?.timer) { clearTimeout(held.timer); held.timer = null; }
+  }
+
+  /** The release was refused and the child goes on: the sequence resumes whole, with a fresh time bound. */
+  private unpinHeldStream(): void {
+    const held = this.heldStream;
+    // A frame that would have decided it arrived while pinned: decide it now, in order.
+    if (held?.decided) this.scheduleHeldFlush(held);
+    else if (held) this.armHeldStreamTimer(held);
+    if (this.heldStdoutPaused && !this.dead && !this.released) {
+      this.heldStdoutPaused = false;
+      this.child.stdout.resume();
+      this.acceptStdout("");
+    }
   }
 
   private startBackgroundTurn(messageId: string | null, userUuid: string | null): void {
@@ -3425,13 +3504,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private async releaseAndReap(): Promise<void> {
     this.releasing = true;
-    // Text no frame has yet attributed was never written, and a released host writes none.
-    this.discardHeldStream();
+    /* Text no frame has yet attributed is kept, whole and in order, until the
+       stop is admitted: a refused release leaves the child writing the rest of
+       that stream, and it must still be written live. */
+    this.pinHeldStream();
     /* Pending work hears "released" only from `finishRelease`, once the child
        is reaped. A stop that cannot prove the child ended says so instead, so
        no receipt reads "released" beside a process still writing (#2790). */
     if (!await this.startTermination() && this.releaseFence) {
       this.releasing = false;
+      this.unpinHeldStream();
       throw new Error("Claude child identity changed before signalling");
     }
     /* A tree that could not be recorded whole was not signalled at all: the
@@ -3439,8 +3521,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
        than leaving a process nothing could name afterwards. */
     if (!this.terminationStarted && !this.reaped) {
       this.releasing = false;
+      this.unpinHeldStream();
       throw new Error(CLAUDE_TREE_UNCAPTURED);
     }
+    // The stop is committed: a released host writes none of the unattributed text.
+    this.discardHeldStream();
     if (!await this.waitForReap(this.shutdownGraceMs * 2)) {
       if (!this.signalReleaseGroup("SIGKILL") && this.releaseFence) {
         this.releasing = false;
