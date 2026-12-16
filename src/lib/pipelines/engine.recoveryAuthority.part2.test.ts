@@ -1,17 +1,17 @@
 import { expect, test, fs, path, tickPipelines, loadPipelines, savePipelines, patchPipeline, LIMITED_ACCOUNT, stageTranscript, readFixtures, providerQuotaRecord, recoveryReport, providerRecoveryHarness } from "./engine.fixture";
 
-test("a parked retry survives temporarily unreadable operator-stop authority", async () => {
+test("a usage limit stays stopped across a temporary operator journal failure", async () => {
   const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000, true);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
   savePipelines([lane]);
   await tickPipelines([], f.h.ports);
   const before = loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry;
-  expect(before).toBeDefined();
+  expect(before).toBeUndefined();
   f.h.ports.conversationOperatorStopped = async () => { throw new Error("temporary journal read failure"); };
   f.advance(181_000);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.stateDetail).toContain("waiting for durable operator-stop evidence");
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toEqual(before);
   expect(f.h.spawnInputs).toHaveLength(1);
   f.h.ports.conversationOperatorStopped = async () => false;
@@ -19,11 +19,10 @@ test("a parked retry survives temporarily unreadable operator-stop authority", a
     kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
-  expect(f.h.spawnInputs).toHaveLength(2);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(1);
   expect(f.sends).toHaveLength(0);
 });
-
 
 test("a delayed automatic host-death kill keeps recovery custody after compaction and restart", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
@@ -73,7 +72,6 @@ test("a delayed automatic host-death kill keeps recovery custody after compactio
   } finally { journal.close(); }
 });
 
-
 test.each([false, true])("post-stop authority lookup fences a delivered prompt (operator=%s)", async operator => {
   const { encodeCodexStructuredUserText } = await import("@/lib/runtime/codexStructuredUserText.server");
   const f = await providerRecoveryHarness("codex", "turn_aborted", "stage turn aborted before completion");
@@ -106,7 +104,6 @@ test.each([false, true])("post-stop authority lookup fences a delivered prompt (
   expect(f.sends).toHaveLength(0);
   if (operator) expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.retryCancelled).toBe(true);
 });
-
 
 test.each(["unavailable", "incomplete"].flatMap(evidence => ["busy", "abort"].flatMap(turn => [false, true].flatMap(operator =>
   (operator ? [0, 1000] : [0]).map(skew => ({ evidence, turn, operator, skew }))))))
@@ -159,7 +156,6 @@ test.each(["unavailable", "incomplete"].flatMap(evidence => ["busy", "abort"].fl
   expect(f.sends).toHaveLength(0);
 });
 
-
 test.each((["codex", "claude"] as const).flatMap(engine => (["busy", "abort"] as const).flatMap(turn =>
   [200_000, 9 * 1024 * 1024].flatMap(bytes => [false, true].map(operator => ({ engine, turn, bytes, operator }))))))
 ("restart recovery verifies long native history without a saved wait ($engine, $turn, bytes=$bytes, operator=$operator)", async ({ engine, turn, bytes, operator }) => {
@@ -210,7 +206,6 @@ test.each((["codex", "claude"] as const).flatMap(engine => (["busy", "abort"] as
   if (operator && engine === "claude") expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
 
-
 test.each(["codex", "claude"] as const)("%s work after an old restart keeps provider recovery after a large historical prefix", async engine => {
   const f = await providerRecoveryHarness(engine, "turn_aborted", "stage turn aborted before completion");
   const at = f.now();
@@ -237,7 +232,6 @@ test.each(["codex", "claude"] as const)("%s work after an old restart keeps prov
   expect(f.sends).toHaveLength(1);
   expect(f.h.spawnInputs).toHaveLength(1);
 });
-
 
 test("a reviewer completion notice after a deploy abort keeps provider recovery automatic", async () => {
   const { encodeCodexStructuredUserText } = await import("@/lib/runtime/codexStructuredUserText.server");
@@ -270,9 +264,8 @@ test("a reviewer completion notice after a deploy abort keeps provider recovery 
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("passed");
 });
 
-
 test.each(["automatic", "operator-before", "operator-during", "operator-stop", "report", "newer-work"] as const)
-("a recorded deploy cut owns a genuinely parked provider retry (%s)", async activity => {
+("a recorded deploy cut cannot restart a stage stopped at its usage limit (%s)", async activity => {
   const { encodeCodexStructuredUserText } = await import("@/lib/runtime/codexStructuredUserText.server");
   const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000, true);
   f.h.ports.conversationOperatorStopped = async () => false;
@@ -286,7 +279,7 @@ test.each(["automatic", "operator-before", "operator-during", "operator-stop", "
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
   expect(parked.runs[0]!.attempts[0]!.state).toBe("needs_decision");
-  expect(parked.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
+  expect(parked.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
   f.advance(1_000);
   const automatic = await encodeCodexStructuredUserText("Review completed", undefined, null, { kind: "agent", role: "reviewer" });
   const append = (type: string, extra: Record<string, unknown> = {}) => fs.appendFileSync(file,
@@ -311,14 +304,9 @@ test.each(["automatic", "operator-before", "operator-during", "operator-stop", "
   await tickPipelines([], f.h.ports);
   const after = loadPipelines()[0]!;
   if (activity === "report") expect(after.runs[0]!.attempts[0]!.state).toBe("passed");
-  else expect(after.runs[0]!.attempts).toHaveLength(activity === "automatic" ? 2 : 1);
-  if (activity === "automatic") {
-    expect(after.runs[0]!.attempts[1]!.restartContext?.cause).toBe("restart");
-    expect(f.now()).toBeLessThan(f.resetsAt! * 1_000);
-  }
+  else expect(after.runs[0]!.attempts).toHaveLength(1);
   expect(f.sends).toHaveLength(0);
 });
-
 
 test.each(["turn_cut", "auth_required", "quota-fallback", "transient"].flatMap(kind =>
   ["automatic", "work", "operator", "operator-work", "operator-during", "stop", "pause", "report", "unreadable", "late-message"].map(activity => ({ kind, activity }))))
@@ -376,12 +364,38 @@ test.each(["turn_cut", "auth_required", "quota-fallback", "transient"].flatMap(k
   for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
   const after = loadPipelines()[0]!;
   if (activity === "report") expect(after.runs[0]!.attempts[0]!.state).toBe("passed");
-  else expect(after.runs[0]!.attempts).toHaveLength(["automatic", "work", "unreadable"].includes(activity) ? 2 : 1);
+  else {
+    const canRecover = kind !== "quota-fallback" && kind !== "auth_required";
+    expect(after.runs[0]!.attempts).toHaveLength(canRecover && ["automatic", "work", "unreadable"].includes(activity) ? 2 : 1);
+  }
   expect(f.sends).toHaveLength(0);
 });
 
+test("a restart between recording the usage limit and confirming the stop cannot replace the attempt", async () => {
+  const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
+  const running = loadPipelines()[0]!;
+  await tickPipelines([], f.h.ports);
+  const attempt = running.runs[0]!.attempts[0]!;
+  attempt.providerWait = loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait;
+  expect(attempt.providerWait?.condition.kind).toBe("usage_limit");
+  savePipelines([running]);
+  f.advance(1_000);
+  const recordedAt = f.h.ports.now();
+  f.h.ports.conversationRestartCut = () => ({ recordedAt });
+  f.h.durableTurns.set(attempt.agentPath!, { turn: "terminal", message: null, lastRecordAt: f.now(),
+    terminalProviderMessage: { text: "stage turn aborted before completion", errorClass: "turn_aborted", ts: f.now() } });
+  await tickPipelines([], f.h.ports);
+  f.advance(181_000);
+  await tickPipelines([], f.h.ports);
+  const stopped = loadPipelines()[0]!;
+  expect(stopped.state).toBe("needs_decision");
+  expect(stopped.runs[0]!.attempts).toHaveLength(1);
+  expect(stopped.runs[0]!.attempts[0]!.providerWait?.condition.kind).toBe("usage_limit");
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(f.sends).toEqual([]);
+});
 
-test.each(["turn_cut", "host_death", "transient", "usage_limit", "auth_required"] as const)("a recorded restart owns its replacement over a persisted %s wait", async kind => {
+test.each(["turn_cut", "host_death", "transient", "auth_required"] as const)("a recorded restart owns its replacement over a persisted %s wait", async kind => {
   const f = await providerRecoveryHarness("codex", "turn_aborted", "stage turn aborted before completion");
   await tickPipelines([], f.h.ports);
   const lane = loadPipelines()[0]!;

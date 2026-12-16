@@ -43,7 +43,6 @@ test("a stop of ours whose replacement waited for a later tick still names the s
   expect(lane.runs[0]!.attempts[1]!.restartContext).toMatchObject({ cause: "engine-stop" });
 });
 
-
 test("a host that worked on after an earlier stop of ours and is then found dead is a lost host", async () => {
   const h = harness();
   let exitRecordAt = 0;
@@ -67,7 +66,6 @@ test("a host that worked on after an earlier stop of ours and is then found dead
   expect(lane.runs[0]!.attempts[1]!.restartContext).toMatchObject({ cause: "host-lost" });
   expect(lane.runs[0]!.attempts[0]!.restartRecovery!.stopped).toBeUndefined();
 });
-
 
 test("a withdrawn automatic stop leaves no recovery reservation on the attempt, whatever the transcript did meanwhile", async () => {
   const h = harness();
@@ -94,7 +92,6 @@ test("a withdrawn automatic stop leaves no recovery reservation on the attempt, 
   expect(after[0]).toMatchObject({ state: "running" });
   expect(after[0]!.restartRecovery).toBeUndefined();
 });
-
 
 /* The park text of a second interruption describes the replacement's own
    interruption, and says "too" or "again" only when the attempt it replaced is
@@ -136,7 +133,6 @@ test.each([
   expect(parkedLane.stateDetail).not.toContain("restart");
 });
 
-
 test("an OOM death retries once after headroom recovers in the same worktree, then parks", async () => {
   const h = harness();
   await runningStructuredStage(h);
@@ -172,7 +168,6 @@ test("an OOM death retries once after headroom recovers in the same worktree, th
   expect(loadPipelines()[0]!.stateDetail).toContain("automatic retry was killed the same way");
   expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
 });
-
 
 test("#3054: an OOM retry asks for the headroom of its own scoped launch, and waits until that much is free", async () => {
   const GIB = 2 ** 30;
@@ -310,12 +305,9 @@ test("a read-only OOM uses memory retry, and positive verdict evidence still win
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("passed");
 });
 
-
-
 test("an auto scope admission failure retries with a fresh launch before delivery", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const baseSpawn = h.ports.spawnAgent;
   let spawnCalls = 0;
   const clientAttemptIds: string[] = [];
@@ -328,6 +320,7 @@ test("an auto scope admission failure retries with a fresh launch before deliver
   };
 
   await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
 
   expect(spawnCalls).toBe(3);
   expect(new Set(clientAttemptIds).size).toBe(3);
@@ -339,7 +332,6 @@ test("an auto scope admission failure retries with a fresh launch before deliver
   });
   expect(current.runs[0]!.attempts[0]!.state).toBe("running");
 });
-
 
 // Recovery regressions use the existing injected controller ports.
 test.each([false, true])("Codex unavailable prompt metadata lets both lanes settle (reverse=%s)", async reverse => {
@@ -371,14 +363,13 @@ test.each([false, true])("Codex unavailable prompt metadata lets both lanes sett
   }
 });
 
-
-test("Codex unavailable prompt metadata cancels a parked quota retry", async () => {
+test("Codex unavailable prompt metadata cannot restart a stopped stage", async () => {
   const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000, true);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
   savePipelines([lane]);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.stateDetail).toMatch(/Automatic retry|Автоповтор/);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
   const cut = f.now();
   f.advance(1000);
   const file = stageTranscript("unavailable-marker-parked", [providerQuotaRecord("codex", cut),
@@ -392,9 +383,8 @@ test("Codex unavailable prompt metadata cancels a parked quota retry", async () 
   await tickPipelines([], f.h.ports);
   expect(f.sends).toHaveLength(0);
   expect(f.h.spawnInputs).toHaveLength(1);
-  expect(loadPipelines()[0]!.stateDetail).toContain("newer stage activity");
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
-
 
 for (const parked of [false, true]) {
   test(`recorded report wins with an unreadable transcript, parked=${parked}`, async () => {
@@ -477,15 +467,13 @@ for (const engine of ["claude", "codex"] as const) {
   });
 }
 
-
 test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authentication", "signed-out"] as const)
   .flatMap(kind => (["automatic", "pause-resume", "closed", ...(kind === "capacity" ? ["stale-capacity" as const] : [])] as const)
     .map(control => ({ engine, kind, control })))))
-("a fresh allowed $engine account resumes unlaunched $kind admission with control=$control", async ({ engine, kind, control }) => {
+("a fresh allowed $engine account leaves unlaunched $kind admission stopped with control=$control", async ({ engine, kind, control }) => {
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", engine, model: engine === "claude" ? "fable" : "gpt-5.6-sol",
     role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
-  await tickPipelines([], h.ports);
   let available = false;
   const project = loadPipelines()[0]!.project;
   h.ports.allowedAccountIds = () => available ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT];
@@ -505,6 +493,7 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
     return spawn(input, reserved);
   };
   await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
   expect(h.spawnInputs).toHaveLength(0);
@@ -520,18 +509,16 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
   available = true;
   for (let tick = 0; tick < 4; tick++) await tickPipelines([], { ...h.ports });
   const resumed = loadPipelines()[0]!;
-  expect(h.spawnInputs).toHaveLength(control === "automatic" ? 1 : 0);
+  expect(h.spawnInputs).toHaveLength(0);
   expect(resumed.runs[0]!.attempts).toHaveLength(1);
   expect(resumed.worktreeDir).toBe(parked.worktreeDir);
 });
-
 
 test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authentication"] as const).map(kind => ({ engine, kind }))))
 ("unlaunched $engine $kind recovery fences a stale refused source through spawn", async ({ engine, kind }) => {
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", engine, model: engine === "claude" ? "fable" : "gpt-5.6-sol",
     role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
-  await tickPipelines([], h.ports);
   const project = loadPipelines()[0]!.project;
   const accounts = [{ id: LIMITED_ACCOUNT, authPresent: true }, { id: SPARE_ACCOUNT, authPresent: true }];
   const observations: DurableQuotaObservation[] = [{ engine, accountId: LIMITED_ACCOUNT, authenticated: kind === "capacity",
@@ -562,22 +549,21 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
     return spawn({ ...input, requestedAccountId: selected.account.accountId }, reserved);
   };
   await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
   expect(h.spawnInputs).toHaveLength(0);
   h.advanceWallClock(10 * 60_000);
   available = true;
   for (let tick = 0; tick < 4; tick++) await tickPipelines([], h.ports);
-  expect(h.spawnInputs).toHaveLength(1);
-  expect(h.spawnInputs[0]!.requestedAccountId).toBe(SPARE_ACCOUNT);
+  expect(h.spawnInputs).toHaveLength(0);
   expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.accountId).toBe(SPARE_ACCOUNT);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
   expect(loadPipelines()[0]!.worktreeDir).toBe(parked.worktreeDir);
 });
 
-
 test.each(parkedAccountCases.flatMap(item => (["binding", "login", "capacity"] as const).map(event => ({ ...item, event }))))
-("a fresh allowed $engine account resumes a parked $kind stage after $event", async ({ engine, kind, event }) => {
+("a spare account leaves a parked $engine $kind stage stopped after $event", async ({ engine, kind, event }) => {
   const f = await parkedAccountHarness(engine, kind);
   if (event !== "binding") f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
   if (event === "login") f.accounts[1]!.authPresent = false;
@@ -591,59 +577,15 @@ test.each(parkedAccountCases.flatMap(item => (["binding", "login", "capacity"] a
   if (event === "capacity") f.observations[1]!.limits!.session!.usedPercent = 25;
   // A fresh port object models a Viewer restart, with no in-memory event.
   await tickPipelines([], { ...f.h.ports });
-  expect(f.h.spawnInputs).toHaveLength(2);
   for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
   const resumed = loadPipelines()[0]!;
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
-  expect(resumed.runs[0]!.attempts).toHaveLength(2);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(resumed.state).toBe("needs_decision");
+  expect(resumed.runs[0]!.attempts).toHaveLength(1);
   expect(resumed.runs[0]!.attempts[0]!.launchId).toBe(receipt);
   expect(resumed.worktreeDir).toBe(parked.worktreeDir);
-  expect(resumed.runs[0]!.attempts[1]!.input).toBe(parked.runs[0]!.attempts[0]!.input);
   expect(f.sends).toHaveLength(0);
   expect(f.h.calls.some(call => /reset --hard|clean -/.test(call))).toBe(false);
-});
-
-
-test.each(parkedAccountCases)("a pinned $engine $kind park requires fresh proof on its own account", async ({ engine, kind }) => {
-  const f = await parkedAccountHarness(engine, kind, true);
-  await tickPipelines([], f.h.ports);
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
-  f.accounts[0]!.authPresent = true;
-  f.observations[0]!.authenticated = true;
-  f.observations[0]!.limits!.session!.usedPercent = 25;
-  let recovered = false;
-  f.h.ports.accountRecovered = (_engine, id) => recovered && id === LIMITED_ACCOUNT;
-  await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  recovered = true;
-  await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(LIMITED_ACCOUNT);
-  expect(f.h.spawnInputs[1]!.unavailableAccountIds).not.toContain(LIMITED_ACCOUNT);
-});
-
-
-test.each(["claude", "codex"] as const)("a fresh allowed %s account replaces an authentication target refused before reservation", async engine => {
-  const f = await parkedAccountHarness(engine, "auth_required");
-  await tickPipelines([], f.h.ports);
-  const spawn = f.h.ports.spawnAgent;
-  f.h.ports.spawnAgent = async (input, reserved) => {
-    if (input.requestedAccountId === SPARE_ACCOUNT) throw new AccountAuthenticationRequiredError(engine, SPARE_ACCOUNT);
-    return spawn(input, reserved);
-  };
-  f.advance(1000);
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
-  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  expect(loadPipelines()[0]!.stateDetail).toContain("target preflight failed");
-  f.accounts.push({ id: "account-c", authPresent: true });
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT, "account-c"]);
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe("account-c");
-  expect(f.h.spawnInputs[1]!.unavailableAccountIds).toContain(SPARE_ACCOUNT);
-  expect(f.sends).toHaveLength(0);
 });
 
 test("a lost stage names its exit and sender in the attempt error and lane detail", async () => {

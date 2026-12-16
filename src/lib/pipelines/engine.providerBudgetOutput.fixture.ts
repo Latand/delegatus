@@ -11,7 +11,7 @@ export function registerProviderOutputBudgetCases(
 ) {
   for (const engine of engines) {
     for (const pool of pools) {
-      test.each([...activities])(`${engine} a provider cut after agent output owes its own recovery (pool=${pool}, %s)`, async activity => {
+      test.each([...activities])(`${engine} a usage limit stays stopped after later agent output (pool=${pool}, %s)`, async activity => {
         const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", null, !pool);
         f.advance(Date.parse("2026-10-05T17:22:09Z") - f.now());
         const firstReset = Date.parse("2026-10-05T19:00:00Z") / 1000;
@@ -96,10 +96,11 @@ export function registerProviderOutputBudgetCases(
           await patchPipeline(loadPipelines()[0]!.id, { action: "pause" }, f.h.ports);
           await patchPipeline(loadPipelines()[0]!.id, { action: "resume" }, f.h.ports);
         }
-        while (f.now() < Date.parse("2026-10-05T23:05:00Z")) { f.advance(30_000); await tickPipelines([], { ...f.h.ports }); }
-        const owed = !["reply-after", "control-after", "operator-refused"].includes(activity);
-        expect({ sends: f.sends.length, state: loadPipelines()[0]!.state, detail: loadPipelines()[0]!.stateDetail?.split("\n")[0] ?? null })
-          .toMatchObject(owed ? { sends: 1, state: "running" } : activity === "reply-after" ? { sends: 0 } : { sends: 0, state: "needs_decision" });
+        f.advance(Date.parse("2026-10-05T23:05:00Z") - f.now());
+        await tickPipelines([], { ...f.h.ports });
+        expect(f.sends).toEqual([]);
+        expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+        expect(loadPipelines()[0]!.state).toBe("needs_decision");
         expect(f.h.spawnInputs).toHaveLength(1);
       }, 60_000);
     }

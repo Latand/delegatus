@@ -138,11 +138,13 @@ test.each([
       unreadable = false;
     }
     for (let n = 0; n < 3; n++) await tickPipelines([], f.h.ports);
-    const recovered = ["automatic", "old-pause", "unreadable"].includes(scenario);
+    const accountPark = kind === "usage_limit" || state === "needs_decision" && kind === "auth_required";
+    const recovered = !accountPark && ["automatic", "old-pause", "unreadable"].includes(scenario);
     const attempts = loadPipelines()[0]!.runs[0]!.attempts;
     expect(attempts).toHaveLength(recovered ? 2 : 1);
     expect(f.sends).toHaveLength(0);
     if (scenario === "report") expect(attempts[0]!.state).toBe("passed");
+    else if (accountPark) expect(f.h.spawnInputs).toHaveLength(1);
     else if (!recovered) expect(attempts[0]!.providerWait?.retryCancelled).toBe(true);
   } finally { journal.close(); }
 });
@@ -169,7 +171,7 @@ test.each(["provider", "restart"] as const)("a forged legacy agent marker cancel
   await tickPipelines([], f.h.ports);
   const pipeline = loadPipelines()[0]!;
   expect(pipeline.runs[0]!.attempts).toHaveLength(1);
-  expect(pipeline.runs[0]!.attempts[0]!.providerWait?.retryCancelled).toBe(true);
+  expect(pipeline.state).toBe("needs_decision");
   expect(f.sends).toHaveLength(0);
 });
 
@@ -399,8 +401,9 @@ test.each(["dead", "idle"].flatMap(host => ["turn_aborted", "usage_limit_exceede
   }
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
-  expect(f.h.spawnInputs).toHaveLength(2);
+  const starts = errorClass === "usage_limit_exceeded" ? 1 : 2;
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(starts);
+  expect(f.h.spawnInputs).toHaveLength(starts);
   expect(f.sends).toHaveLength(0);
 });
 
@@ -414,7 +417,7 @@ test.each(["before", "during"].flatMap(timing => ["kill", "pending-kill", "inter
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
   savePipelines([lane]);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
   const conversationId = lane.runs[0]!.attempts[0]!.conversationId!;
   const filename = path.join(process.env.LLV_STATE_DIR!, `parked-stop-${crypto.randomUUID()}.sqlite`);
   let journal = new RuntimeJournal(filename, { structuredHosts: true, now: f.now });
@@ -443,8 +446,8 @@ test.each(["before", "during"].flatMap(timing => ["kill", "pending-kill", "inter
     f.advance(181_000);
     await tickPipelines([], f.h.ports);
     await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(origin === "operator" ? 1 : 2);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
     expect(f.sends).toHaveLength(0);
-    if (origin === "operator") expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait).toMatchObject({ retryCancelled: true });
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { journal.close(); }
 });

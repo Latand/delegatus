@@ -2,11 +2,9 @@ import { expect, test, tickPipelines, loadPipelines, savePipelines, patchPipelin
 
 export function registerParkedRetryChainCases(engines: readonly ("claude" | "codex")[]) {
 
-
-// A parked retry holds while its stage works and follows the chain the turn ends in.
 for (const engine of engines) {
   for (const pool of [false, true]) {
-    test.each(["harness", "harness-fresh", "harness-three", "harness-busy", "operator-busy", "reply-after", "control-after", "harness-no-output", "operator-refused"] as const)(`${engine} a parked retry follows the open cut chain (pool=${pool}, %s)`, async activity => {
+    test.each(["harness", "harness-fresh", "harness-three", "harness-busy", "operator-busy", "reply-after", "control-after", "harness-no-output", "operator-refused"] as const)(`${engine} a stopped stage ignores later reset notices (pool=${pool}, %s)`, async activity => {
       const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", null, !pool);
       f.advance(Date.parse("2026-10-05T17:22:09Z") - f.now());
       let reset = CHAIN_RESET["10pm"];
@@ -30,7 +28,7 @@ for (const engine of engines) {
       readFixtures(f.h, { "/codex/stage-1.jsonl": file });
       await tickPipelines([], f.h.ports);
       expect(loadPipelines()[0]!.state).toBe("needs_decision");
-      expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
+      expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
       const tick = async () => { await tickPipelines([], { ...f.h.ports }); };
       let due = reset;
       if (activity === "harness-no-output" || activity === "operator-refused") {
@@ -51,7 +49,7 @@ for (const engine of engines) {
         k.write();
         if (activity.endsWith("busy")) {
           // The turn stays busy across the first chain's retry time.
-          while (f.now() < Date.parse("2026-10-05T21:29:00Z")) { f.advance(f.now() < Date.parse("2026-10-05T19:05:00Z") ? 30_000 : 10 * 60_000); await tick(); }
+          f.advance(Date.parse("2026-10-05T21:29:00Z") - f.now()); await tick();
           expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
           f.advance(Date.parse("2026-10-05T21:30:00Z") - f.now());
           k.finishTool();
@@ -85,14 +83,11 @@ for (const engine of engines) {
         }
         await tick();
       }
-      while (f.now() < due * 1000 + 30_000) { f.advance(due * 1000 - f.now() > 10 * 60_000 ? 10 * 60_000 : 30_000); await tick(); }
+      f.advance(due * 1000 + 5 * 60_000 - f.now());
+      await tick();
       expect(f.h.spawnInputs).toHaveLength(1);
-      while (f.now() < due * 1000 + 5 * 60_000) { f.advance(30_000); await tick(); }
-      const owed = !["reply-after", "control-after", "operator-refused"].includes(activity);
-      // An owed chain retries the stage at its own reset, never at the parked cut's.
-      expect({ spawns: f.h.spawnInputs.length, sends: f.sends.length })
-        .toEqual(owed ? { spawns: 2, sends: 0 } : { spawns: 1, sends: 0 });
-      if (!owed) expect(loadPipelines()[0]!.state).toBe("needs_decision");
+      expect(f.sends).toEqual([]);
+      expect(loadPipelines()[0]!.state).toBe("needs_decision");
     });
   }
 }

@@ -1,4 +1,4 @@
-import { expect, test, fs, tickPipelines, loadPipelines, savePipelines, patchPipeline, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, providerQuotaRecord, stampPipelinePrompt, providerRecoveryHarness, pipelineRevision, engineModule } from "./engine.fixture";
+import { expect, test, fs, tickPipelines, loadPipelines, savePipelines, patchPipeline, LIMITED_ACCOUNT, stageTranscript, readFixtures, providerQuotaRecord, providerRecoveryHarness, pipelineRevision, engineModule } from "./engine.fixture";
 
 async function parkedProviderErrorFixture(name: string, receiptState: "completed" | "path-pending" = "completed") {
   const f = await providerRecoveryHarness("codex", "other", "Provider refused the turn");
@@ -105,7 +105,7 @@ for (const action of ["retry-stage", "resolve-decision"] as const) {
         }) + "\n");
         if (change === "new delivery") fixture.setPending();
         if (change === "active turn") fixture.f.h.setConversationActive(true);
-        const allowed = await options?.admissionGuard?.();
+        const allowed = await options!.admissionGuard!();
         if (allowed) effects++;
         return allowed ? { outcome: "stopped" } : { outcome: "deferred", detail: "provider-cut authority changed" };
       };
@@ -113,8 +113,10 @@ for (const action of ["retry-stage", "resolve-decision"] as const) {
       expect(result).toMatchObject({ status: 409 });
       expect(effects).toBe(0);
       expect(fixture.stops).toHaveLength(0);
-      expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: fixture.attempt.error,
-        runs: [{ attempts: [{ state: "needs_decision", error: fixture.attempt.error }] }] });
+      const current = loadPipelines()[0]!;
+      expect(current).toMatchObject({ state: "needs_decision", stateDetail: fixture.attempt.error });
+      expect(current.runs[0]!.attempts).toHaveLength(1);
+      expect(current.runs[0]!.attempts[0]).toMatchObject({ state: "needs_decision", error: fixture.attempt.error });
     },
   );
 }
@@ -135,7 +137,6 @@ test("an explicit launch retry uses the idle fence for a provider-cut attempt wi
   expect(stops).toHaveLength(1);
   expect(stops[0]?.[1]).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true });
 });
-
 
 for (const engine of ["claude", "codex"] as const) {
   test.each(["first-tick", "running", "parked"] as const)(`${engine} %s backdated context after a large native record retains human cancellation`, async mode => {
@@ -161,12 +162,12 @@ for (const engine of ["claude", "codex"] as const) {
     f.advance(31 * 60_000);
     await tickPipelines([], f.h.ports);
     expect(f.sends).toHaveLength(0);
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
     expect(f.h.spawnInputs).toHaveLength(1);
-    expect(loadPipelines()[0]!.stateDetail).toContain("newer stage activity");
   });
 }
 for (const engine of ["claude", "codex"] as const) {
-  test.each([false, true])(`${engine} large historical prefix permits named reset recovery (parked=%s)`, async parked => {
+  test.each([false, true])(`${engine} large historical prefix preserves the reset without a retry (parked=%s)`, async parked => {
     const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000, true);
     const cutAt = Date.parse("2026-10-05T10:00:00Z");
     f.advance(cutAt - f.now());
@@ -192,15 +193,15 @@ for (const engine of ["claude", "codex"] as const) {
     f.advance(1000);
     await tickPipelines([], f.h.ports);
     const wait = loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait!;
-    expect(wait.resumeAt).toBe(new Date(reset * 1000 + 60000).toISOString());
-    if (parked) expect(wait.stageRetry).toBeDefined();
+    expect(wait.resetsAt).toBe(reset);
+    expect(wait.stageRetry).toBeUndefined();
     f.advance(reset * 1000 + 61000 - f.now());
     f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine, accountId: LIMITED_ACCOUNT,
       kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
     await tickPipelines([], f.h.ports);
     await tickPipelines([], f.h.ports);
-    expect(f.sends).toHaveLength(parked ? 0 : 1);
-    expect(f.h.spawnInputs).toHaveLength(parked ? 2 : 1);
+    expect(f.sends).toHaveLength(0);
+    expect(f.h.spawnInputs).toHaveLength(1);
   });
 }
 
@@ -247,64 +248,14 @@ for (const engine of ["claude", "codex"] as const) {
     f.advance(180_000);
     await tickPipelines([], { ...f.h.ports });
     await tickPipelines([], { ...f.h.ports });
-    expect(f.h.spawnInputs).toHaveLength(shape === "before-cut" ? 2 : 1);
-    if (shape !== "before-cut") expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
-  });
-}
-
-for (const engine of ["claude", "codex"] as const) {
-  test.each(["human", "operator-control", "automatic"] as const)(`${engine} zero-time successor preserves its first cut across %s activity`, async author => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000);
-    const third = "fixture-account-c";
-    f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT, third];
-    f.h.ports.accountForTranscript = (_engine, pathname) => ({ accountId: pathname.includes("stage-1") ? LIMITED_ACCOUNT : pathname.includes("stage-2") ? SPARE_ACCOUNT : third, label: "selected account" });
-    f.h.ports.resolveProjectSpawn = (_engine, request) => ({ kind: "available", account: { engine,
-      accountId: request.unavailableIds?.includes(SPARE_ACCOUNT) ? third : SPARE_ACCOUNT,
-      kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
-    await tickPipelines([], f.h.ports);
-    await tickPipelines([], f.h.ports);
-    expect(f.h.spawnInputs).toHaveLength(2);
-    const lane = loadPipelines()[0]!;
-    const successor = lane.runs[0]!.attempts.at(-1)!;
-    expect(successor.providerWait?.turnTs).toBe(0);
-    const stops = f.h.calls.filter(call => call.startsWith("stop-host:")).length;
-    f.advance(1_000);
-    const firstAt = f.now();
-    const automatic = author === "automatic" || author === "operator-control";
-    const first = providerQuotaRecord(engine, firstAt);
-    const latest = providerQuotaRecord(engine, firstAt + 2_000);
-    const prompt = engine === "claude" ? { type: "user", timestamp: new Date(firstAt + 1_000).toISOString(),
-      ...(automatic ? { origin: { kind: "task-notification" }, promptSource: "system" } : { promptSource: "sdk" }), message: { content: "Continue the same stage" } }
-      : { type: "event_msg", timestamp: new Date(firstAt + 1_000).toISOString(), payload: { type: "user_message", message: automatic
-        ? await (await import("@/lib/runtime/codexStructuredUserText.server")).encodeCodexStructuredUserText("Continue the same stage", undefined, null, { kind: "agent", role: "pipeline" })
-        : "Continue the same stage" } };
-    const file = stageTranscript(`successor-first-cut-${engine}-${author}`, [first, prompt, latest]);
-    readFixtures(f.h, { "/codex/stage-2.jsonl": file });
-    if (author === "operator-control") {
-      // Restored controls from an older controller have no cancellation marker.
-      lane.pausedAt = new Date(firstAt + 500).toISOString();
-      lane.resumedAt = new Date(firstAt + 1_500).toISOString();
-      lane.controlGeneration = "restored-successor-control";
-      savePipelines([lane]);
-    }
-    f.advance(3_000);
-    await tickPipelines([], { ...f.h.ports });
-    await tickPipelines([], { ...f.h.ports });
-    f.advance(180_000);
-    await tickPipelines([], { ...f.h.ports });
-    expect(f.sends).toHaveLength(0);
-    expect(f.h.spawnInputs).toHaveLength(author === "automatic" ? 3 : 2);
-    expect(f.h.calls.filter(call => call.startsWith("stop-host:"))).toHaveLength(stops + (author === "automatic" ? 1 : 0));
-    if (author !== "automatic") {
-      expect(loadPipelines()[0]!.state).toBe("needs_decision");
-      expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerWait?.stageRetry).toBeUndefined();
-    }
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
   });
 }
 
 for (const engine of ["claude", "codex"] as const) {
   test.each(["proved", "human", "unknown"] as const)(`${engine} an accepted continuation retains recovery after %s execution refusal`, async outcome => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 60_000, true);
+    const f = await providerRecoveryHarness(engine, "server_error", "Failed to refresh OAuth token: retry in a minute", 60_000, true);
     let sends = 0;
     let completed = false;
     let retryable = outcome !== "unknown";
@@ -341,71 +292,3 @@ for (const engine of ["claude", "codex"] as const) {
     } else expect(loadPipelines()[0]!.state).toBe("needs_decision");
   });
 }
-
-for (const engine of ["claude", "codex"] as const) {
-  test.each(["reply-before", "control-before", "large-work", "reply-after", "control-after"] as const)(`${engine} stage progress makes the next provider cut own cancellation (%s)`, async activity => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", null, true);
-    f.advance(Date.parse("2026-10-05T17:22:09Z") - f.now());
-    const firstAt = f.now();
-    const notice = (at: number, reset: string) => engine === "claude"
-      ? { ...providerQuotaRecord(engine, at), message: { model: "<synthetic>", stop_reason: "end_turn", content: [{ type: "text", text: `You've hit your session limit · resets ${reset} (Europe/Kyiv)` }] } }
-      : providerQuotaRecord(engine, at);
-    const firstReset = Date.parse("2026-10-05T19:00:00Z") / 1000;
-    const secondReset = Date.parse("2026-10-05T23:00:00Z") / 1000;
-    const quota = (at: number, reset: number) => ({ type: "event_msg", timestamp: new Date(at).toISOString(), payload: { type: "token_count", rate_limits: { primary: { used_percent: 100, resets_at: reset } } } });
-    const records: Record<string, unknown>[] = engine === "claude" ? [notice(firstAt, "10pm")] : [quota(firstAt, firstReset), notice(firstAt, "10pm")];
-    const file = stageTranscript(`next-provider-cut-${engine}-${activity}`, records);
-    readFixtures(f.h, { "/codex/stage-1.jsonl": file });
-    await tickPipelines([], f.h.ports);
-    f.advance(Date.parse("2026-10-05T19:01:30Z") - f.now());
-    await tickPipelines([], f.h.ports);
-    expect(f.sends).toHaveLength(1);
-    f.advance(1000);
-    const text = "Continue the same stage";
-    const prompt = engine === "claude" ? { type: "user", uuid: "continued-stage", timestamp: f.h.ports.now(), message: { content: text } }
-      : { type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "user_message", message: await (await import("@/lib/runtime/codexStructuredUserText.server")).encodeCodexStructuredUserText(text, undefined, null, { kind: "agent", role: "pipeline" }) } };
-    records.push(prompt, engine === "claude" ? { type: "assistant", timestamp: f.h.ports.now(), message: { stop_reason: null, content: [{ type: "text", text: "Working on the stage" }] } }
-      : { type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "agent_message", message: "Working on the stage" } });
-    fs.writeFileSync(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
-    if (engine === "claude") await stampPipelinePrompt(file, "continued-stage", text);
-    await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait).toBeUndefined();
-    f.advance(Date.parse("2026-10-05T20:02:00Z") - f.now());
-    if (activity === "reply-before") records.push(engine === "claude" ? { type: "user", timestamp: f.h.ports.now(), message: { content: "Continue reviewing" } }
-      : { type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "user_message", message: "Continue reviewing" } });
-    if (activity === "control-before") {
-      // Restore a control from before pause interrupted active hosts. Its
-      // historical continuation remains evidence for the next cut's boundary.
-      const prior = loadPipelines()[0]!;
-      prior.pausedAt = prior.resumedAt = f.h.ports.now();
-      prior.controlGeneration = "legacy-control-before-cut";
-      savePipelines([prior]);
-    }
-    if (activity === "large-work") {
-      const work = { type: "queue-operation", timestamp: f.h.ports.now(), padding: "x".repeat(1100) };
-      for (let row = 0; row < 8500; row++) records.push(work);
-    }
-    f.advance(Date.parse("2026-10-05T21:30:00Z") - f.now());
-    if (engine === "codex") records.push(quota(f.now(), secondReset));
-    records.push(notice(f.now(), "2am"));
-    fs.writeFileSync(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
-    f.h.setConversationActive(false);
-    await tickPipelines([], { ...f.h.ports });
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.turnTs).toBe(f.now());
-    f.advance(1000);
-    if (activity === "reply-after") {
-      fs.appendFileSync(file, JSON.stringify(engine === "claude" ? { type: "user", timestamp: f.h.ports.now(), message: { content: "Wait for my review" } }
-        : { type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "user_message", message: "Wait for my review" } }) + "\n");
-    }
-    if (activity === "control-after") {
-      await patchPipeline(loadPipelines()[0]!.id, { action: "pause" }, f.h.ports);
-      await patchPipeline(loadPipelines()[0]!.id, { action: "resume" }, f.h.ports);
-    }
-    f.advance(secondReset * 1000 + 60000 - f.now());
-    await tickPipelines([], { ...f.h.ports });
-    expect(f.sends).toHaveLength(activity.endsWith("after") ? 1 : 2);
-    expect(f.h.spawnInputs).toHaveLength(1);
-  });
-}
-
-// A cut after agent output opens a new chain: activity before it cancels nothing.

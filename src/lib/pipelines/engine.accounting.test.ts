@@ -12,8 +12,6 @@ test("controller persists admission before launch and keeps an exact unknown rem
   const lane = await create(h.ports, BUILD_ONLY as never);
   now += 1000;
   await tickPipelines([], h.ports);
-  now += 2000;
-  await tickPipelines([], h.ports);
   let stored = loadPipelines()[0]!;
   const attempt = stored.runs[0]!.attempts[0]!;
   expect(attempt.accounting).toMatchObject({ admittedAt: lane.createdAt, startedAt: new Date(now).toISOString(), repeatReason: null });
@@ -56,8 +54,7 @@ test("unknown and declared operator repeat causes persist through the real retry
     expect(next.accounting!.repeatReason).toBe(repeatReason ?? "unknown");
     expect(isStoredPipeline(loadPipelines()[0])).toBe(true);
   }
-});
-
+}, 30_000);
 
 test("reopening an attempt clears its old split and a later completion records its new interval", async () => {
   const h = harness();
@@ -129,20 +126,20 @@ for (const [finding, interrupted] of [[true, false], [false, false], [true, true
   const attempts = loadPipelines()[0]!.runs[1]!.attempts;
   expect(attempts).toHaveLength(2);
   expect(attempts[1]!.accounting!.repeatReason).toBe(finding ? "review-finding" : "unknown");
-});
+}, 30_000);
 
-test("automatic retry after provider quota retains its known account-limit reason", async () => {
+test("a usage limit adds no automatic retry to stage accounting", async () => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120000, true);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
   savePipelines([lane]);
   await tickPipelines([], f.h.ports);
   const parked = loadPipelines()[0]!.runs[0]!.attempts[0]!;
-  expect(parked.providerWait?.stageRetry).toBeDefined();
+  expect(parked.providerWait?.stageRetry).toBeUndefined();
   f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: LIMITED_ACCOUNT, kind: "managed", home: "/fixture", transcriptRoot: "/fixture/sessions", env: { NODE_ENV: "test" } } });
   f.advance(210000);
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
   const attempts = loadPipelines()[0]!.runs[0]!.attempts;
-  expect(attempts).toHaveLength(2);
-  expect(attempts[1]!.accounting!.repeatReason).toBe("account-limit");
+  expect(attempts).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(1);
 });

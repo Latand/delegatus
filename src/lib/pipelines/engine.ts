@@ -1626,7 +1626,7 @@ export async function stopPipelineStageAgent(
         ...(probes.admissionGuard ? { admissionGuard: probes.admissionGuard } : {}),
       }));
     const body = result.body as { ok?: boolean; error?: string; code?: string; operationId?: string; receipt?: { status?: string } };
-    if (binding && strictLaunch && body.code === "provider_recovery_admission_refused") {
+    if (binding && (strictLaunch || probes.admissionGuard) && body.code === "provider_recovery_admission_refused") {
       if (!await markIdleStopDispatchSkipped(ownerKey!, binding)) {
         return { outcome: "unconfirmed", operationId: binding.operationId,
           detail: "the refused provider recovery stop could not preserve its retryable custody binding" };
@@ -3857,8 +3857,11 @@ function providerPendingSpentAccountsOn(pipeline: Pipeline, attempt: PipelineSta
 }
 
 function providerTargetAccountOn(attempt: PipelineStageAttempt, engine: FlowEngine): string | undefined {
-  return (attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === engine
-    ? attempt.providerWait?.switchedAccountId : undefined;
+  // Only a model-capacity retry reuses its own account. Older records can
+  // still contain a quota-selected destination, which has no launch authority.
+  const wait = attempt.providerWait;
+  return wait && modelCapacity(wait.condition) && (attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === engine
+    ? wait.accountId ?? undefined : undefined;
 }
 
 function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAttempt, accountId: string, limitedAt: number | null, resetsAt: number | null, ports: PipelinePorts): boolean {
@@ -4131,7 +4134,7 @@ async function recoverCodexCybersecurityRefusal(pipeline: Pipeline, stage: Pipel
     // re-enters through the engine mismatch below and relaunches on Claude.
     await persist();
   }
-  return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, null);
+  return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist);
 }
 
 function shouldOpenProviderWait(wait: PipelineStageAttempt["providerWait"], notice: { ts: number; condition: ProviderCondition }): boolean {
@@ -4260,7 +4263,7 @@ async function recoverProviderCut(
   const condition = wait.condition;
   const sameConversationOnly = workspaceRequirementsFailure(condition);
   if (stage.effectiveRole.engine !== attempt.effectiveRole.engine) {
-    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, null);
+    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist);
   }
   if (codexCybersecurityRefusal(condition) && attempt.effectiveRole.engine === "codex" && !wait.actionAt) {
     return await recoverCodexCybersecurityRefusal(pipeline, stage, attempt, condition, ports, persist);
@@ -4270,7 +4273,7 @@ async function recoverProviderCut(
   if (wait.actionAt) return true;
   if (condition.kind === "auth_required" || condition.kind === "other"
     || condition.kind === "turn_cut" && wait.tries >= 2 || condition.kind === "transient" && wait.tries >= 3) {
-    await parkCut("stage cut by " + condition.label + " after " + wait.tries + " tries. " + wait.text);
+    await parkCut(`stage cut by ${condition.label} after ${wait.tries} tries; last: ${wait.text}`);
     return true;
   }
   if (unixMs(attempt.controllerWait?.retryAfter ?? "") > time) return true;
@@ -4284,7 +4287,7 @@ async function recoverProviderCut(
       await waitForProviderTransport(pipeline, attempt, condition, "same-conversation continuation is unavailable", ports, persist);
       return true;
     }
-    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, null);
+    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist);
   }
   if (wait.accountId) {
     try {
@@ -4484,7 +4487,7 @@ export async function invalidateProviderContinuation(conversationId: string, cli
   if (issued.value && !await settled(issued.value)) throw pending();
 }
 
-async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, condition: ProviderCondition, ports: PipelinePorts, persist: () => void | Promise<void>, target: string | null): Promise<boolean> {
+async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, condition: ProviderCondition, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   if (unixMs(attempt.controllerWait?.retryAfter ?? "") > unixMs(ports.now())) return true;
   const attempts = runFor(pipeline, stage.id)?.attempts ?? [];
   let losses = 0;
@@ -4565,7 +4568,7 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
     // A refusal is counted from the stage history; the fresh turn owes no
     // spent provider budget, on Codex or on the Claude move.
     if (!codexCybersecurityRefusal(condition)) retry.providerRecoveryBudget = { ...attempt.providerRecoveryBudget, engine: attempt.effectiveRole.engine,
-      ...(target ? { triedAccounts: [...new Set([...(attempt.providerRecoveryBudget?.triedAccounts ?? []), target])] } : {}), tries: (attempt.providerRecoveryBudget?.tries ?? attempt.providerWait?.tries ?? 0) + 1,
+      tries: (attempt.providerRecoveryBudget?.tries ?? attempt.providerWait?.tries ?? 0) + 1,
       startedAt: providerBackoffStartedAt(attempt, now) };
     // A refusal relaunches as a fresh turn; a carried wait would read as its own cut.
     if (!configuredRetry && attempt.providerWait && condition.kind !== "host_death" && !codexCybersecurityRefusal(condition)
@@ -4573,9 +4576,9 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
       retry.providerWait = { ...attempt.providerWait, turnTs: 0, tries: attempt.providerWait.tries + 1, actionAt: now,
         resumeAt: now,
         ...(modelCapacity(condition) && attempt.providerWait.accountId
-          ? { switchedAccountId: attempt.providerWait.accountId } : target ? { switchedAccountId: target } : {}) };
+          ? { switchedAccountId: attempt.providerWait.accountId } : {}) };
     }
-    if (!configuredRetry) retry.accountId = target ?? attempt.accountId;
+    if (!configuredRetry) retry.accountId = attempt.accountId;
   }
   pipeline.state = "running";
   pipeline.stateDetail = `relaunching after ${condition.label}; keeping uncommitted work`;
@@ -11594,6 +11597,12 @@ async function tickRunStage(
   const restartCut = !oomDeath && !heldForDeployCut && !attempt.report
     && !attempt.providerWait?.retryCancelled && !newerExternalProviderPrompt(attempt, durable)
     && await restartCutOf(attempt, durable, ports);
+  // The provider wait is durable before stop confirmation. A service restart
+  // in that gap must finish the stop even if the CLI has appended an abort.
+  if (restartCut && attempt.providerWait?.condition.kind === "usage_limit" && !attempt.providerWait.actionAt) {
+    await recoverProviderCut(pipeline, stage, attempt, null, ports, persist);
+    return;
+  }
   // OOM recovery owns the slot immediately after recorded reports.
   const terminalProviderMessage = durable?.turn === "terminal" ? durable.terminalProviderMessage : null;
   const notice = terminalProviderMessage && terminalProviderMessage.ts > unixMs(attemptEvidenceFloor(attempt))
@@ -12667,13 +12676,16 @@ async function reconcileParkedRestartCut(pipeline: Pipeline, stage: PipelineStag
   return true;
 }
 
-/** Re-read account admission on every parked tick. Old cuts and failed targets
-    stay excluded until fresh provider evidence proves that account recovered. */
+/** A recorded report can settle a cut even when the provider cannot retry. */
 async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   if (pipeline.state !== "needs_decision" || pipeline.closedAt || pipeline.hiddenAt || pipeline.remoteAction?.state === "pending") return false;
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   const wait = attempt?.providerWait;
+  if (stage?.kind === "run" && attempt?.report && wait && await restartCutOf(attempt, null, ports)) {
+    await settleOnRecordedReport(pipeline, stage, attempt, ports, persist);
+    return true;
+  }
   if (wait?.condition.kind === "usage_limit" || wait?.condition.kind === "auth_required") return false;
   if (stage && attempt && await reconcileMisclassifiedProviderCancellation(pipeline, stage, attempt, ports, persist)) return true;
   if (attempt && wait && !wait.retryCancelled
@@ -17177,7 +17189,7 @@ async function releaseParkedProviderHost(
     providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: n,
       turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null,
       ...(parkedRefusal ? { launchId: launchId! } : {}) },
-    ...(parkedRefusal ? { admissionGuard: parkedProviderAdmissionGuard(pipeline, attempt, target, ports) } : {}),
+    admissionGuard: parkedProviderAdmissionGuard(pipeline, attempt, target, ports),
   });
   if (stopped.outcome === "unresolved") {
     rememberUnresolvedTermination(attempt, stopped, ports.now());

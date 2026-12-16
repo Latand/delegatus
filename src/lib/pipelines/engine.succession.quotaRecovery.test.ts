@@ -1,7 +1,7 @@
 import { expect, test, fs, path, tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, patchPipeline, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, providerQuotaRecord, providerRecoveryHarness } from "./engine.fixture";
 
 for (const mode of ["running", "pinned-park", "pool-park"] as const) {
-  test.each(["operator", "task-notification", "scheduled"] as const)(`${mode} quota cut distinguishes a newer %s turn`, async origin => {
+  test.each(["operator", "task-notification", "scheduled"] as const)(`${mode} quota cut stays stopped after a newer %s turn`, async origin => {
     const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, mode !== "pool-park");
     const lane = loadPipelines()[0]!;
     if (mode !== "running") lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now(),
@@ -32,20 +32,14 @@ for (const mode of ["running", "pinned-park", "pool-park"] as const) {
     records.push(notice(f.h.ports.now()));
     fs.writeFileSync(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
     await tickPipelines([], f.h.ports);
-    if (mode !== "running" && origin !== "operator") expect(loadPipelines()[0]!.stateDetail).toMatch(/Automatic retry|Автоповтор/);
     for (let tick = 0; tick < 8; tick++) { f.advance(30_000); await tickPipelines([], f.h.ports); }
-    expect(f.sends.length).toBe(mode === "running" && origin !== "operator" ? 1 : 0);
-    expect(f.h.spawnInputs.length).toBe(mode !== "running" && origin !== "operator" ? 2 : 1);
-    if (origin === "operator") {
-      expect(loadPipelines()[0]!.state).toBe("needs_decision");
-      expect(loadPipelines()[0]!.stateDetail).toContain("newer stage activity");
-    }
+    expect(f.sends).toEqual([]);
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
   });
 }
 
-
-
-test("quota continuation waits for a decision when prompt history exceeds the read bound", async () => {
+test("the saved limit stays visible when prompt history exceeds the read bound", async () => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, true);
   await tickPipelines([], f.h.ports);
   const cutAt = f.now();
@@ -65,13 +59,11 @@ test("quota continuation waits for a decision when prompt history exceeds the re
   await tickPipelines([], f.h.ports);
   expect(f.sends).toHaveLength(0);
   expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.stateDetail).toContain("prompt history is incomplete");
+  expect(loadPipelines()[0]!.stateDetail).toContain("Usage limit reached");
 });
 
-
-
 for (const engine of ["claude", "codex"] as const) {
-  test.each(["pipeline", "startup-recovery"] as const)(`${engine} parked retry retains a delivered %s continuation`, async role => {
+  test.each(["pipeline", "startup-recovery"] as const)(`${engine} limit stays stopped after a delivered %s continuation`, async role => {
     const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000, true);
     const cutAt = f.now();
     const lane = loadPipelines()[0]!;
@@ -108,14 +100,12 @@ for (const engine of ["claude", "codex"] as const) {
     readFixtures(f.h, { "/codex/stage-1.jsonl": file });
     f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine, accountId: LIMITED_ACCOUNT, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
     await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
     for (let tick = 0; tick < 8; tick++) { f.advance(30_000); await tickPipelines([], f.h.ports); }
-    expect(f.h.spawnInputs).toHaveLength(2);
+    expect(f.h.spawnInputs).toHaveLength(1);
     expect(f.sends).toHaveLength(0);
   });
 }
-
-
 
 test.each(["claude", "codex"] as const)("%s pause and resume withdraws a running provider reset obligation", async engine => {
   const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000, true);
@@ -129,7 +119,6 @@ test.each(["claude", "codex"] as const)("%s pause and resume withdraws a running
   expect(f.h.spawnInputs).toHaveLength(1);
   expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
-
 
 test("capacity relaunch preserves idle-only retirement and rechecks operator input after termination", async () => {
   const f = await providerRecoveryHarness("codex", "other", "Selected model is at capacity. Please try a different model.");
@@ -150,10 +139,9 @@ test("capacity relaunch preserves idle-only retirement and rechecks operator inp
   expect(loadPipelines()[0]!.stateDetail).toContain("newer stage activity");
 });
 
-
 for (const mode of ["running", "pinned-park", "pool-park"] as const) {
   for (const wrapper of ["task-notification", "scheduled-trigger", "task", "bare-task"] as const) {
-    test.each(["native-human", "ledger-human", "harness"] as const)(`Claude ${mode} ${wrapper} %s authorship controls quota recovery`, async author => {
+    test.each(["native-human", "ledger-human", "harness"] as const)(`Claude ${mode} ${wrapper} %s authorship cannot restart a stopped stage`, async author => {
       const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, mode !== "pool-park");
       const lane = loadPipelines()[0]!;
       if (mode !== "running") lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now(),
@@ -182,13 +170,12 @@ for (const mode of ["running", "pinned-park", "pool-park"] as const) {
       }
       readFixtures(f.h, { "/codex/stage-1.jsonl": file });
       await tickPipelines([], f.h.ports);
-      if (mode !== "running" && author === "harness") expect(loadPipelines()[0]!.stateDetail).toMatch(/Automatic retry|Автоповтор/);
       f.advance(180_000);
       await tickPipelines([], f.h.ports);
       await tickPipelines([], f.h.ports);
-      expect(f.sends).toHaveLength(mode === "running" && author === "harness" ? 1 : 0);
-      expect(f.h.spawnInputs).toHaveLength(mode !== "running" && author === "harness" ? 2 : 1);
-      if (author !== "harness") expect(loadPipelines()[0]!.stateDetail).toContain("newer stage activity");
+      expect(f.sends).toEqual([]);
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(loadPipelines()[0]!.state).toBe("needs_decision");
     });
   }
 }
