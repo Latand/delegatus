@@ -18,7 +18,10 @@ test.each([
     .toMatchObject({ kind: "refused", code: expected, fallback: true });
   for (const key_state of ["pending", "uncertain", "taken"])
     expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state } }), true)).toMatchObject({ kind: "uncertain" });
-  expect(classifyCloneFailure(new ExternalRelayError(code, status), true)).toBeNull();
+  // Relay puts key_state on every send error, so only a 413 can arrive bare:
+  // a front end refused the body unprocessed. Other bare answers stay unknown.
+  expect(classifyCloneFailure(new ExternalRelayError(code, status), true)).toEqual(status === 413
+    ? { kind: "refused", code: "document_too_large", fallback: false, frontEndRefused: true } : null);
   expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { key_state: "pending" } }))).toMatchObject({ kind: "uncertain" });
 });
 

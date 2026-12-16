@@ -4,7 +4,7 @@ import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication"
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
 import { adaptTelegramLinks } from "./plainText";
-import type { BotTransport } from "./transport";
+import type { BotTransport, CloneOutcomeReason } from "./transport";
 import { cloneHasFileMethod, cloneMethodAdmission, cloneMethodPayload, cloneMultipartFits } from "@/lib/externalRelay/cloneMethods";
 
 export interface ClonePostingPort {
@@ -74,6 +74,16 @@ function cloneRefusalFallback(route: CloneRoute, method: string, result: CloneSe
   if (!route.privateChat) return result.fallback;
   return result.destinationRefused === true
     || (method === "sendVideo" && result.fallback && result.code === "bad_request" && result.unusedKeyStatus === 400);
+}
+/** The trusted classification of a clone result without a receipt. */
+function cloneClassified(route: CloneRoute, method: string, result: Exclude<CloneSendResult, { kind: "sent" }>) {
+  if (result.kind === "uncertain") {
+    const reason: CloneOutcomeReason | undefined = result.cause === "send_in_progress" ? "key_pending"
+      : result.cause === "send_uncertain" ? "key_uncertain" : result.cause === "idempotency_conflict" ? "key_taken" : undefined;
+    return { code: "send_uncertain" as const, fallback: false, ...(reason ? { reason } : {}) };
+  }
+  return { code: result.code, fallback: cloneRefusalFallback(route, method, result),
+    ...(result.frontEndRefused ? { reason: "front_end_too_large" as const } : {}) };
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
   persistKey?: (input: CloneMethodInput, part: number, publicationFallback?: boolean) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
@@ -194,8 +204,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           if (receipt.kind === "refused" && receipt.invalidate) port.invalidate(route, receipt.invalidate);
           return { ok: false as const, kind: receipt.kind === "uncertain" ? "network_failed" as const : "http" as const,
             status: null, description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
-            classified: { code: receipt.kind === "uncertain" ? "send_uncertain" as const : receipt.code,
-              fallback: cloneRefusalFallback(route, method, receipt) } };
+            classified: cloneClassified(route, method, receipt) };
         }
         messages.push({ message_id: receipt.messageId, date: receipt.sentAt, chat: { id: input.chat_id },
           ...(input.message_thread_id ? { message_thread_id: input.message_thread_id } : {}) });
@@ -222,7 +231,6 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
     return { ok: false as const, kind: result.kind === "uncertain" ? "network_failed" as const : "http" as const,
       status: null, description: null, migrateToChatId: null,
       retryAfterSeconds: result.kind === "refused" ? result.retryAfterSeconds ?? null : null,
-      classified: { code: result.kind === "uncertain" ? "send_uncertain" as const : result.code,
-        fallback: cloneRefusalFallback(route, method, result) } };
+      classified: cloneClassified(route, method, result) };
   } };
 }
