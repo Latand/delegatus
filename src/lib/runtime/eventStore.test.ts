@@ -655,7 +655,8 @@ test("a pinned ledger frees its parsed records and appends without reading the f
     expect(read).not.toHaveBeenCalled();
     read.mockRestore();
     expect(cachedEvents(store, threadId)).toBe(0);
-    // The ledger is proven from the tail the store kept: no digest pass over its bytes.
+    // The appends were just made, so the proof reads the pinned bytes back once
+    // through a descriptor; it never parses the ledger again.
     expect(() => store.verifyPinned(threadId)).not.toThrow();
     expect(new FileRuntimeEventStore(directory).load(threadId).map(event => event.seq)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
     // The tail is the validated one: a gap is still refused without a replay.
@@ -800,5 +801,64 @@ test("pinning a malformed or gapped ledger refuses it as load does", () => {
     // A failed pin leaves nothing that fences a later writer.
     fs.writeFileSync(file, `${JSON.stringify(idle(1))}\n`);
     store.append(threadId, idle(2));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+/** Makes every stat of the ledger file report the timestamps it has now, as a rewrite within one clock tick would. */
+function freezeTimestamps(file: string) {
+  const frozen = fs.statSync(file);
+  const original = fs.fstatSync.bind(fs);
+  return spyOn(fs, "fstatSync").mockImplementation(((fd: number, ...rest: unknown[]) => {
+    const stats = (original as (...args: unknown[]) => fs.Stats)(fd, ...rest);
+    if (stats.ino !== frozen.ino || stats.dev !== frozen.dev) return stats;
+    return new Proxy(stats, { get: (target, key) => key === "mtimeMs" ? frozen.mtimeMs : key === "ctimeMs" ? frozen.ctimeMs : Reflect.get(target, key) });
+  }) as typeof fs.fstatSync);
+}
+
+test("a same-size rewrite that shares its timestamps with the last append fails the proof", () => {
+  const { directory, threadId, store, file } = pinFixture(3);
+  const writer = fs.openSync(file, "r+");
+  try {
+    store.loadPinned(threadId);
+    store.append(threadId, idle(4));
+    const stat = freezeTimestamps(file);
+    try {
+      // A descriptor opened earlier rewrites the first record in place: same size, same timestamps.
+      const original = fs.readFileSync(file);
+      const rewritten = Buffer.from(original.toString("utf8").replace(/idle/, "dead"));
+      expect(rewritten.length).toBe(original.length);
+      fs.writeSync(writer, rewritten, 0, rewritten.length, 0);
+      expect(() => store.verifyPinned(threadId)).toThrow("lost the records pinned through sequence 3");
+    } finally { stat.mockRestore(); }
+  } finally { fs.closeSync(writer); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a proof that digests the prefix after an append keeps the validated tail for later appends", () => {
+  const { directory, threadId, store, file } = pinFixture(3);
+  try {
+    store.loadPinned(threadId);
+    store.append(threadId, idle(4));
+    store.verifyPinned(threadId);
+    store.unpin(threadId);
+    const load = spyOn(store, "load");
+    const read = spyOn(fs, "readFileSync");
+    store.append(threadId, idle(5));
+    store.append(threadId, idle(6));
+    expect(load).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+    expect(new FileRuntimeEventStore(directory).load(threadId).map(event => event.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(fs.existsSync(file)).toBe(true);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a pinned ledger with no append in the quiet period is proven from its stat identity alone", () => {
+  const { directory, threadId, store } = pinFixture(3);
+  try {
+    store.loadPinned(threadId);
+    const digest = spyOn(fs, "readSync");
+    store.verifyPinned(threadId);
+    expect(digest).not.toHaveBeenCalled();
+    digest.mockRestore();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

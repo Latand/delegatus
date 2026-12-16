@@ -975,9 +975,12 @@ type PriorLedger = {
   attentions: Set<string>;
   /** Turns whose recovery was held and no later turn boundary has released. */
   heldTurns: Set<string>;
-  /** Result UUIDs of recorded turn ends that a stored delivery proof also names. */
+  /** Recorded turn ends that a stored delivery proof names, as its owning turn and result together. */
   projected: Set<string>;
 };
+
+/** A stored proof is projected only by the turn end of the turn that owns it. */
+const projectedProofKey = (turnId: string, resultUuid: string) => JSON.stringify([turnId, resultUuid]);
 
 /** Reads the whole prior ledger once, in ledger order, and keeps only the summary. */
 function summarizePriorLedger(events: readonly RuntimeEvent[], proofUuids: ReadonlySet<string>): PriorLedger {
@@ -1000,14 +1003,16 @@ function summarizePriorLedger(events: readonly RuntimeEvent[], proofUuids: Reado
       // recovered request, so its temporary hold no longer applies.
       if (!heldTurns.has(event.turnId)) heldTurns.clear();
       // The newest result is the one of the turn that started last. A repair
-      // appended late for an earlier turn, whatever it carries, does not reset it.
-      const startedAt = open.get(event.turnId) ?? event.seq;
+      // appended late for an earlier turn, whatever it carries, does not reset it,
+      // and a turn end whose start the ledger never recorded is such a repair: it
+      // ranks before every turn that did start.
+      const startedAt = open.get(event.turnId) ?? Number.NEGATIVE_INFINITY;
       open.delete(event.turnId);
       if (startedAt >= lastResultStart) {
         lastResultUuid = event.claudeResultUuid ?? null;
         lastResultStart = startedAt;
       }
-      if (event.claudeResultUuid && proofUuids.has(event.claudeResultUuid)) projected.add(event.claudeResultUuid);
+      if (event.claudeResultUuid && proofUuids.has(event.claudeResultUuid)) projected.add(projectedProofKey(event.turnId, event.claudeResultUuid));
     }
     if (event.kind === "attention") attentions.add(event.id);
     if (event.kind === "attention-resolved") attentions.delete(event.id);
@@ -1481,6 +1486,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // of the ledger crosses the wait.
       host.openPriorLedger(initialDeliveries);
       if (options.claudeConfigDir) await host.verifyViewerMcp();
+      // The reply to a control request is answered ahead of the native frames the
+      // CLI wrote before it. Their reducers finish first, so the ledger the next
+      // steps verify and extend already holds every event discovery caused.
+      await host.joinNativePersistence("Claude native startup events could not be persisted before discovery ended");
       host.assertLedgerWritable();
       if (stalledTurn) options.assertCurrent?.();
       host.restore(stalledTurn);
@@ -2335,7 +2344,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     await this.joinNativePersistence();
   }
 
-  private async joinNativePersistence(): Promise<void> {
+  private async joinNativePersistence(timeout = "Claude native persistence cleanup could not be confirmed"): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const drain = async () => {
@@ -2344,7 +2353,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         do { await this.nativeWork; } while (this.nativeWorkCount > 0);
       };
       await Promise.race([drain(), new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Claude native persistence cleanup could not be confirmed")), this.requestTimeoutMs);
+        timer = setTimeout(() => reject(new Error(timeout)), this.requestTimeoutMs);
       })]);
     } finally { if (timer) clearTimeout(timer); }
   }
@@ -2543,7 +2552,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (event.kind === "turn-ended") {
       if (!startup.prior.heldTurns.has(event.turnId)) startup.prior.heldTurns.clear();
       if (startup.prior.openTurns.includes(event.turnId)) startup.endedTurns.add(event.turnId);
-      if (event.claudeResultUuid) startup.prior.projected.add(event.claudeResultUuid);
+      if (event.claudeResultUuid) startup.prior.projected.add(projectedProofKey(event.turnId, event.claudeResultUuid));
     }
     if (event.kind === "attention-resolved" && startup.prior.attentions.has(event.id)) startup.resolvedAttentions.add(event.id);
   }
@@ -2617,7 +2626,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (proof?.resultUuid === this.lastResultUuid) {
         this.agentStateDeliveredNativePromptId = "inputUuids" in proof ? proof.inputUuids.at(-1)! : proof.inputUuid;
       }
-      if (!proof || prior.projected.has(proof.resultUuid) || restoredProofs.has(proof.resultUuid)) continue;
+      if (!proof || prior.projected.has(projectedProofKey(proof.turnId, proof.resultUuid)) || restoredProofs.has(proof.resultUuid)) continue;
       restoredProofs.add(proof.resultUuid);
       this.emit({ kind: "turn-ended", turnId: proof.turnId, status: proof.status, claudeResultUuid: proof.resultUuid });
       if (liveTurn !== null && proof.turnId !== liveTurn) endedEarlier = true;
@@ -2840,7 +2849,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       let echoOperationId: string | null = null;
       const content = claudeMessageContent(message);
       const directUserEcho = stringField(message.message, "role") === "user" && content !== null;
-      const directMatches = directUserEcho && !this.deliveries.some(state => state.native && state.native.inputUuid === message.uuid || state.nativeUnverified)
+      // While discovery is pending the stored deliveries belong to earlier
+      // generations, and a frame the resumed CLI replays can only be one of its
+      // old history. It confirms nothing here: the transcript pass after
+      // discovery weighs it against each input's queue time and uniqueness.
+      const directMatches = directUserEcho && !this.startup && !this.deliveries.some(state => state.native && state.native.inputUuid === message.uuid || state.nativeUnverified)
         ? this.deliveries.filter((candidate) => (!candidate.delivered || candidate.confirmation === "unverified") && !candidate.native && !candidate.nativeUnverified && matchesClaudeUserContent(candidate.entry, {
             contentDigest: content.contentDigest,
             text: content.content.text,
@@ -3045,6 +3058,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const nativeUuid = stringField(message, "uuid");
     const resultUuid = nativeUuid && nativeUuid.length <= 128 ? nativeUuid : null;
     if (resultUuid && resultUuid === this.lastResultUuid) return;
+    // A result an earlier turn's stored proof already names ends that turn, whether
+    // or not this child can write native inputs. A resumed CLI replays it while the
+    // current child's own turn is running; that turn is not the one it closes, and
+    // its restart projection ends the earlier turn exactly once.
+    if (resultUuid && this.activeTurnId && this.deliveries.some(state => {
+      const proof = state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary;
+      return proof?.resultUuid === resultUuid && proof.turnId !== this.activeTurnId;
+    })) return;
     // A foreground delivery can already own a turn despite the queue barrier.
     // Its result retains that ownership; compact frames cannot start a turn.
     if (this.manualCompaction && !this.activeTurnId) {

@@ -1988,6 +1988,218 @@ describe("ClaudeStreamBrokerHost", () => {
     }
   });
 
+  const nativeExtra = (deliveries: FileClaudeDeliveryLedger, version = "2.1.325"): Partial<ClaudeStreamBrokerHostOptions> => ({
+    deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+    readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version }),
+  });
+  /** Stores a confirmed native result of an earlier turn, as an earlier generation left it. */
+  async function seedConfirmedResult(deliveries: FileClaudeDeliveryLedger, sessionId: string, entryId: string) {
+    const entry = { id: entryId, text: "fixture earlier input" };
+    const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
+      process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+    const resultUuid = crypto.randomUUID();
+    await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
+    await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
+      contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
+    await deliveries.confirmNativeResult(sessionId, { ...native, resultUuid, inputUuids: [native.inputUuid], turnId: entry.id, status: "completed" });
+    return { inputUuid: native.inputUuid, resultUuid };
+  }
+  const echoes = (home: string, sessionId: string) => reread(home, sessionId).filter(event => "deliveryEcho" in event && event.deliveryEcho);
+
+  test.each([
+    { name: "an old replay from before the input was queued", offsets: [-60_000], confirmed: false },
+    { name: "two replays after the input was queued", offsets: [1_000, 2_000], confirmed: false },
+    { name: "one replay after the input was queued", offsets: [1_000], confirmed: true },
+  ])("a legacy queued input is confirmed by $name only through the transcript pass", async ({ offsets, confirmed }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-legacy-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const directory = path.join(home, "deliveries");
+    const deliveries = new FileClaudeDeliveryLedger(directory);
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const entry = { id: "legacy-input", text: "fixture legacy input" };
+      deliveries.recordQueued(sessionId, entry, "turn-started");
+      const queuedAt = Date.parse(deliveries.load(sessionId)[0]!.queuedAt!);
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const users = offsets.map(offset => ({ uuid: crypto.randomUUID(), text: entry.text, timestamp: new Date(queuedAt + offset).toISOString() }));
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 1, frames => {
+        // The resumed CLI replays history while it discovers its tools.
+        frames.emitJson({ type: "user", isReplay: true, uuid: users[0]!.uuid, session_id: sessionId, message: { role: "user", content: entry.text } });
+      }, { ...nativeExtra(deliveries, "2.1.197"), readTranscript: () => users });
+      host = await adopting;
+      expect(echoes(home, sessionId)).toEqual([]);
+      expect(child.inputs.some(row => row.type === "user")).toBe(false);
+      const stored = new FileClaudeDeliveryLedger(directory).load(sessionId)[0];
+      expect(stored?.delivered).toBe(confirmed);
+      expect(stored?.engineMessageId ?? null).toBe(confirmed ? users[0]!.uuid : null);
+      // A retry of the unconfirmed input is dispatched, not answered from a false receipt.
+      if (!confirmed) {
+        const retry = host.send({ ...entry, expectedTurnId: undefined });
+        void retry.catch(() => {});
+        await until(() => child.inputs.some(row => row.type === "user"));
+      }
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("native frames queued ahead of the discovery reply are written before the startup status", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-burst-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, 1, frames => {
+        for (const task of ["first", "second"]) frames.emitJson({ type: "system", subtype: "task_notification", task_id: task, session_id: sessionId });
+      }, nativeExtra(deliveries), true);
+      host = await adopting;
+      expect(reread(home, sessionId).map(event => [event.seq, event.kind])).toEqual([
+        [1, "session-status"], [2, "item"], [3, "item"], [4, "session-status"],
+      ]);
+      expect(await host.health()).toMatchObject({ eventCursor: 4 });
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    { name: "the second early event is refused", limit: false },
+    { name: "the second early event reaches the last safe sequence", limit: true },
+  ])("startup is refused without a success or cleanup record when $name", async ({ limit }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-burst-fail-"));
+    const sessionId = crypto.randomUUID();
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const tail = limit ? Number.MAX_SAFE_INTEGER - 2 : 1;
+    const stored: RuntimeEvent[] = [{ kind: "session-status", status: "idle", seq: tail }];
+    let items = 0;
+    const events: RuntimeEventStore = {
+      load: () => structuredClone(stored),
+      append: (_id, event) => {
+        if (!limit && event.kind === "item" && ++items === 2) throw new Error("EIO: second early event");
+        stored.push(structuredClone(event));
+      },
+    };
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, tail, frames => {
+        for (const task of ["first", "second"]) frames.emitJson({ type: "system", subtype: "task_notification", task_id: task, session_id: sessionId });
+      }, nativeExtra(deliveries), true);
+      await expect(adopting).rejects.toThrow();
+      // Both early events are in the ledger or the refusal names the one that was not
+      // written; nothing follows them, so the last successful cursor stays the tail.
+      expect(stored.map(event => event.kind)).toEqual(limit ? ["session-status", "item", "item"] : ["session-status", "item"]);
+      expect(stored.map(event => event.seq)).toEqual(limit ? [tail, tail + 1, tail + 2] : [tail, tail + 1]);
+      expect(child.signals.length).toBeGreaterThan(0);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    { writer: "a resumed CLI with no native writer", version: "2.1.197", withPid: false },
+    { writer: "a bound native writer", version: "2.1.325", withPid: true },
+  ])("a stored result an earlier turn owns completes that turn once and leaves the live turn and its permission alone ($writer)", async ({ version, withPid }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-proof-owner-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const earlier = "earlier-owner-input";
+      const proof = await seedConfirmedResult(deliveries, sessionId, earlier);
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "turn-started", turnId: earlier, seq: 2 });
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, frames => {
+        frames.emitJson(textFrame(sessionId, "other work"));
+        frames.emitJson({ type: "control_request", request_id: "live-permission", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "true" } } });
+        frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: proof.resultUuid, user_message_uuids: [proof.inputUuid], result: "done" });
+        delayDiscoveryReply(frames);
+      }, nativeExtra(deliveries, version), withPid);
+      host = await adopting;
+      const started = reread(home, sessionId);
+      const live = (started.findLast(event => event.kind === "turn-started") as { turnId: string }).turnId;
+      expect(live).not.toBe(earlier);
+      expect(terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid])).toEqual([[earlier, proof.resultUuid]]);
+      expect(started.some(event => event.kind === "attention-resolved")).toBe(false);
+      expect(await host.health()).toMatchObject({ status: "attention", activeTurnRef: live, pendingAttention: ["live-permission"] });
+      // The permission is still answerable, and only the live turn's own result ends it.
+      const answered = host.answer("live-permission", { behavior: "allow" });
+      await until(() => child.inputs.some(frame => frame.type === "control_response"
+        && (frame.response as { request_id?: string })?.request_id === "live-permission"));
+      child.emitJson({ type: "control_response", response: { subtype: "success", request_id: "live-permission" } });
+      await answered;
+      const own = crypto.randomUUID();
+      child.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: own, result: "done" });
+      await until(() => terminals(home, sessionId).length === 2);
+      expect(terminals(home, sessionId).map(event => [event.turnId, event.status, event.claudeResultUuid])).toEqual([
+        [earlier, "completed", proof.resultUuid], [live, "completed", own],
+      ]);
+      expect(reread(home, sessionId).filter(event => event.kind === "attention-resolved")).toEqual([
+        expect.objectContaining({ id: "live-permission", resolution: "answered" }),
+      ]);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    { seeded: "an empty event ledger", seedIdle: false },
+    { seeded: "only a status record", seedIdle: true },
+  ])("a stored proof whose turn start is missing does not replace the newer result on reopen ($seeded)", async ({ seedIdle }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-startless-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    const hosts: ClaudeStreamBrokerHost[] = [];
+    try {
+      const earlier = "startless-input";
+      const older = await seedConfirmedResult(deliveries, sessionId, earlier);
+      if (seedIdle) events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const newer = crypto.randomUUID();
+      const first = await adoptWithEarlyFrames(home, sessionId, events, seedIdle ? 1 : 0, frames => {
+        frames.emitJson(textFrame(sessionId, "other work"));
+        frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: newer, result: "done" });
+        delayDiscoveryReply(frames);
+      }, nativeExtra(deliveries), true);
+      const firstHost = await first.adopting;
+      expect(terminals(home, sessionId).map(event => event.claudeResultUuid)).toEqual([newer, older.resultUuid]);
+      await firstHost.release();
+      const second = await adoptWithEarlyFrames(home, sessionId, events, reread(home, sessionId).at(-1)!.seq, () => {}, nativeExtra(deliveries), true);
+      hosts.push(await second.adopting);
+      second.child.emitJson(textFrame(sessionId, "next turn"));
+      await until(() => reread(home, sessionId).filter(event => event.kind === "turn-started").length === 2);
+      // The CLI replays the newer result while the next turn runs.
+      second.child.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: newer, result: "done" });
+      await Bun.sleep(50);
+      expect(terminals(home, sessionId).filter(event => event.claudeResultUuid === newer)).toHaveLength(1);
+      expect(terminals(home, sessionId).filter(event => event.claudeResultUuid === older.resultUuid)).toHaveLength(1);
+      expect(await hosts[0]!.health()).toMatchObject({ status: "active" });
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      for (const host of hosts) await host.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("fails closed before Claude emission advances beyond the safe-integer cursor range", async () => {
     const sessionId = "claude-cursor-near-safe-limit";
     const eventStore = new MemoryEventStore();

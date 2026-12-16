@@ -851,6 +851,19 @@ type LedgerPin = {
   appended: Hash;
 };
 
+/** The durable tail this store owns for a ledger, under the file identity it was recorded at. */
+type LedgerTail = {
+  lastSeq: number;
+  bytes: number;
+  identity: LedgerIdentity;
+  /**
+   * The identity was taken so soon after the file was last modified that a
+   * same-size rewrite could share its timestamps, so it does not prove the
+   * bytes before it unchanged. Only meaningful while the ledger is pinned.
+   */
+  racy?: boolean;
+};
+
 /** A file modified this recently may share its timestamps with a later rewrite. */
 const PINNED_RACY_MS = 100;
 const DIGEST_CHUNK_BYTES = 1024 * 1024;
@@ -894,7 +907,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
      starving snapshot and concurrent admission for the length of a turn. */
   private readonly timingGaps = new Set<string>();
   private timingOverflow = false;
-  private readonly tails = new Map<string, { lastSeq: number; bytes: number; identity: LedgerIdentity }>();
+  private readonly tails = new Map<string, LedgerTail>();
   /** Ledgers fixed by `loadPinned`, until `unpin`. */
   private readonly pins = new Map<string, LedgerPin>();
 
@@ -944,7 +957,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const terminated = bytes.length > 0 && bytes[bytes.length - 1] === 0x0a;
       // An unterminated final record is repaired by the first append's replay.
       if (terminated && observedAt - identity.mtimeMs >= PINNED_RACY_MS) {
-        this.tails.set(threadId, { lastSeq: tailSeq, bytes: bytes.length, identity });
+        this.tails.set(threadId, { lastSeq: tailSeq, bytes: bytes.length, identity, racy: false });
       }
       return events;
     }
@@ -970,11 +983,19 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if (pin.appendedBytes > 0 && digestRange(fd, pin.prefixBytes, pin.appendedBytes) !== pin.appended.copy().digest("hex")) {
         throw pinnedForeignRecords();
       }
-      // The pinned bytes are proven by an unchanged stat identity since the last
-      // append that checked them, and otherwise by their digest.
+      // The pinned bytes are proven by an unchanged stat identity that was taken
+      // long enough after the file's last change to tell a rewrite apart, and
+      // otherwise by their digest. An identity recorded right after an append
+      // proves nothing about a rewrite in the same clock tick.
       const tail = this.tails.get(threadId);
-      const unchanged = tail !== undefined && tail.bytes === expected && sameLedgerIdentity(tail.identity, ledgerIdentity(stats));
-      if (!unchanged && digestRange(fd, 0, pin.prefixBytes) !== pin.prefixDigest) throw pinnedRecordsLost(pin);
+      const identity = ledgerIdentity(stats);
+      const unchanged = tail !== undefined && !tail.racy && tail.bytes === expected && sameLedgerIdentity(tail.identity, identity);
+      if (!unchanged) {
+        if (digestRange(fd, 0, pin.prefixBytes) !== pin.prefixDigest) throw pinnedRecordsLost(pin);
+        // The proven tail stays for the notifications that follow, trusted once
+        // the file has been quiet for longer than a timestamp can collide.
+        if (tail && tail.bytes === expected && sameLedgerIdentity(tail.identity, identity)) tail.racy = Date.now() - identity.mtimeMs < PINNED_RACY_MS;
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -1106,7 +1127,8 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       }
       const current = fs.fstatSync(fd);
       const nextIdentity = ledgerIdentity(current);
-      const nextTail = { lastSeq: event.seq, bytes: current.size, identity: nextIdentity };
+      const nextTail: LedgerTail = { lastSeq: event.seq, bytes: current.size, identity: nextIdentity,
+        ...(pin ? { racy: Date.now() - nextIdentity.mtimeMs < PINNED_RACY_MS } : {}) };
       this.tails.set(threadId, nextTail);
       const cached = ledgerCache().get(filename);
       if (cached && sameLedgerIdentity(cached.identity, beforeIdentity) && (cached.events.at(-1)?.seq ?? 0) === tail.lastSeq) {
@@ -1160,7 +1182,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
      nothing else may. A shortened, replaced or foreign-extended file is refused
      whatever its last sequence says. Only a torn final record of the pinned
      bytes is repaired, and the repaired file becomes the pinned prefix. */
-  private reconcilePinnedTail(threadId: string, filename: string, fd: number, pin: LedgerPin): { lastSeq: number; bytes: number; identity: LedgerIdentity } {
+  private reconcilePinnedTail(threadId: string, filename: string, fd: number, pin: LedgerPin): LedgerTail {
     const stats = fs.fstatSync(fd);
     const expected = pin.prefixBytes + pin.appendedBytes;
     if (stats.size < expected || digestRange(fd, 0, pin.prefixBytes) !== pin.prefixDigest) throw pinnedRecordsLost(pin);
@@ -1179,7 +1201,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       pin.lastSeq = repaired.lastSeq;
       return repaired;
     }
-    const tail = { lastSeq: pin.lastSeq, bytes: stats.size, identity: ledgerIdentity(stats) };
+    const tail: LedgerTail = { lastSeq: pin.lastSeq, bytes: stats.size, identity: ledgerIdentity(stats), racy: Date.now() - stats.mtimeMs < PINNED_RACY_MS };
     this.tails.set(threadId, tail);
     return tail;
   }
