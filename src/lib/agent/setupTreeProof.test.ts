@@ -294,3 +294,85 @@ linux("the seat script leaves unrelated setups and staged launches untouched", (
   expect(script(["--apply"])).toBe("");
   expect(snapshots()).toEqual(before);
 });
+
+const deadOwner = captureProcessIdentity(5_000_009, undefined, "5000009:9");
+
+/** The production record: a resume successor left "starting" after both setup
+    roots exited. Its artifact path is the transcript it resumes, and the
+    setup never staged. By default its admitting Viewer is this live process. */
+function stuckResume(owner: "dead" | "live" = "live") {
+  const { launchId, admissionOwner } = begin();
+  const stat = fs.statSync(directory + manager, { bigint: true });
+  const scope: SetupScope = { waiter, native, unit, uid, work: true, manager: `${stat.dev}:${stat.ino}` };
+  registry.recordStructuredHostSetup(launchId, admissionOwner, native);
+  expect(registry.confirmStructuredHostSetupCleanup(launchId, admissionOwner, { cleanupScope: scope })).toBeFalse();
+  const transcript = path.join(directory, "resumed.jsonl");
+  registry.agentStateWrite(file => {
+    const receipt = file.receipts[launchId]!;
+    receipt.purpose = "resume-successor";
+    receipt.resumeSourcePath = transcript;
+    receipt.artifactPath = transcript;
+    receipt.artifactLifecycle = "materialized";
+    receipt.hostSetup!.cleanupIncomplete = true;
+    if (owner === "dead") receipt.admissionOwner = deadOwner;
+  });
+  expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "starting", key: null, verifiedHost: null,
+    admissionOwner: owner === "live" ? admissionOwner : deadOwner,
+    hostSetup: { phase: "executing", execPermitGranted: true, execProcessRecorded: true,
+      cleanupIncomplete: true, cleanupTreeUnverified: true, cleanupUnresolvedPids: [waiter.pid, native.pid] } });
+  expect(registry.launchSetupBlocker()).toBe(launchId);
+  return launchId;
+}
+
+async function expectUntouched(launchId: string) {
+  const before = registry.spawnReceipt(launchId);
+  await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+  for (const apply of [false, true]) {
+    for (const result of await repair(apply)) expect(result).toMatchObject({ launchId, verdict: "leave-alone" });
+  }
+  expect(registry.spawnReceipt(launchId)).toEqual(before);
+  expect(registry.launchSetupBlocker()).toBe(launchId);
+}
+
+for (const owner of ["live", "dead"] as const) {
+  for (const mode of ["deploy", "apply", "script"] as const) {
+    linux(`a starting resume setup with gone roots and a ${owner} owner is failed and confirmed by ${mode}`, async () => {
+      const launchId = stuckResume(owner);
+      const before = registry.spawnReceipt(launchId);
+      expect(await repair(false)).toMatchObject([{ launchId, verdict: "would-confirm", proof: "empty scope" }]);
+      expect(registry.spawnReceipt(launchId)).toEqual(before);
+      if (mode === "deploy") await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+      else if (mode === "apply") expect(await repair(true)).toMatchObject([{ launchId, verdict: "confirmed" }]);
+      else expect(JSON.parse(script(["--apply"]))).toMatchObject({ launchId, verdict: "confirmed", proof: "empty scope" });
+      registry.close();
+      registry = open();
+      const saved = registry.spawnReceipt(launchId)!;
+      expect(saved).toMatchObject({ state: "failed", hostSetup: { cleanupConfirmed: true, cleanupUnresolvedPids: [] } });
+      expect(saved.error).toContain("died unadopted");
+      expect(saved.hostSetup?.cleanupTreeUnverified).toBeUndefined();
+      expect(saved.hostSetup?.cleanupIncomplete).toBeUndefined();
+      expect(registry.launchSetupBlocker()).toBeNull();
+    });
+  }
+}
+
+for (const kind of ["live root", "live descendant", "unreadable scope", "live survivor", "adopted"] as const) {
+  linux(`a starting setup with ${kind} is left untouched and still blocks`, async () => {
+    const launchId = stuckResume();
+    if (kind === "live descendant") fs.writeFileSync(events, "populated 1\n");
+    if (kind === "unreadable scope") onRead = () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); };
+    registry.agentStateWrite(file => {
+      const setup = file.receipts[launchId]!.hostSetup!;
+      if (kind === "live root") setup.processes.push(captureProcessIdentity(process.pid));
+      if (kind === "live survivor") setup.cleanupSurvivors = [captureProcessIdentity(process.pid)];
+      if (kind === "adopted") setup.adoptionClaimEpoch = 1;
+    });
+    await expectUntouched(launchId);
+    if (kind === "live descendant") {
+      fs.writeFileSync(events, "populated 0\n");
+      await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+      expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", hostSetup: { cleanupConfirmed: true } });
+      expect(registry.launchSetupBlocker()).toBeNull();
+    }
+  });
+}
