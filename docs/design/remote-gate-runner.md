@@ -646,16 +646,47 @@ public main and verifies the received tree before starting the command.
 An unavailable cloud runner or a missing completion record returns 75.
 The existing static SSH mode retains its local fallback.
 
-A machine flock serializes listing, creation, execution and deletion. The
-controller lists again before creating a server with a stable unique name.
-An independent systemd user timer checks once a minute while the server
-exists. An active run keeps the lock and records activity on disk. After a
-crash, the next check uses the last recorded activity or the provider's
-creation time. Keep the settings and client in place until teardown.
+A machine flock serializes listing, creation, execution and deletion.
+The controller lists again before creating a server with a stable unique name.
 
-Run `bun scripts/gate-runner/client.ts --hetzner-sweep FILE` at controller
-startup to reconcile idle machines even without new work. Each eligible
-gate call also reconciles the server. For immediate teardown run
+Idle time counts from the server's creation or from the last moment a command
+ran on it. Waiting for readiness, failed probes and failed uploads renew
+nothing: only the remote command's own start, its heartbeat and its end write
+the activity record. A server that never becomes usable is therefore deleted
+30 minutes after its creation, however many callers keep trying.
+
+An independent systemd user timer checks once a minute while the server
+exists. It does not depend on the checkout that armed it. Arming copies this
+module (it imports only built-ins) and the validated settings into the private
+runner directory, writes persistent unit files in the account's own systemd
+user directory and enables them, so the timer runs the private copy even after
+the worktree is removed, the machine file moves or the machine restarts.
+`OnStartupSec` makes its first pass after a restart the startup reconciliation,
+which also covers a create whose reply was lost. Arming repairs a missing,
+stale or disabled unit each time, and tries `loginctl enable-linger` so the user
+manager exists without a login. Each eligible gate call also reconciles.
+
+Deletion removes the server's dedicated SSH host file and activity record only
+after a complete list proves that no labelled server exists. A lost delete
+reply, a crash or a signal during confirmation leaves them in place; the next
+reconciliation that sees an empty complete list removes them before it stops
+the timer. A failed or incomplete list keeps them.
+
+Below both thresholds the command always runs locally. The cleanup pass there
+is bounded to a few seconds, and a missing credential, a refused request or a
+hung provider is reported on one line while the timer retries; it never
+decides where the command runs.
+
+The cloud upload archive carries fixed numeric ownership with no account or
+group names. Output from the worker, on both streams, has the worker's host
+name and public addresses replaced before it is recorded, also when one is
+split across chunks. A browser driver is accepted only after the worker has
+fetched the Chromium revision of the tree's pinned `playwright-core`, its
+system libraries are installed (done at creation) and that browser launches
+headless; otherwise the run returns 75 with the reason.
+
+Run `bun scripts/gate-runner/client.ts --hetzner-sweep FILE` for a manual
+reconciliation. For immediate teardown run
 `bun scripts/gate-runner/client.ts --hetzner-delete FILE`. Both commands
 use the same configuration file. Removal waits for the labelled server
 to disappear and removes its dedicated SSH host file.

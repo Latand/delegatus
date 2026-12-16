@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pinnedBunVersion } from "../gate-plan";
-import { api, cloudInit, connection, overloaded, reconcile, schedule, settings, type Connection, type Settings } from "./hetzner";
+import { browserScript, cloudInit, connection, controllerFor, overloaded, reconcile, Scrubber, settings, sweepMain, tidy, type Connection, type Settings } from "./hetzner";
 import { machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
 import { envClass } from "./env-classes";
@@ -759,7 +759,7 @@ const write = (fd: number, bytes: Buffer) => { try { fs.writeSync(fd, bytes); } 
 
 interface Session { child: ChildProcess; started: boolean; ended: Control | null; startedAt: number }
 
-async function remoteRun(alias: Endpoint, env: Env, id: string, treeId: string, onSession: (child: ChildProcess) => void): Promise<{ started: boolean; end: Control | null; setup: Control | null; sshCode: number | null; seconds: number }> {
+async function remoteRun(alias: Endpoint, env: Env, id: string, treeId: string, onSession: (child: ChildProcess) => void, onStarted: () => void = () => {}): Promise<{ started: boolean; end: Control | null; setup: Control | null; sshCode: number | null; seconds: number }> {
   const nonce = randomBytes(32).toString("hex");
   const lock = typeof alias === "string" ? "" : "flock -w 3600 ~/.runner.lock ";
   const command = `${lock}~/.bun/bin/bun ~/runs/${id}/serve.ts run ~/runs/${id}`;
@@ -774,19 +774,25 @@ async function remoteRun(alias: Endpoint, env: Env, id: string, treeId: string, 
   // The push budget travels with the nonce, measured as the session opens.
   const remaining = env.LLV_GATE_PUSH_DEADLINE ? Math.floor(Number(env.LLV_GATE_PUSH_DEADLINE) - Date.now()) : NaN;
   child.stdin!.write(`${nonce} ${Number.isFinite(remaining) ? Math.max(0, remaining) : "-"}\n`);
-  const demux = new Demux(nonce, bytes => { if (session.started) write(2, bytes); }, record => {
+  // A cloud worker's own names and addresses never reach the caller's log.
+  const scrub = typeof alias === "string" ? null : { out: new Scrubber(alias.hidden), err: new Scrubber(alias.hidden) };
+  const out = (bytes: Buffer) => write(1, scrub ? scrub.out.push(bytes) : bytes);
+  const err = (bytes: Buffer) => write(2, scrub ? scrub.err.push(bytes) : bytes);
+  const demux = new Demux(nonce, bytes => { if (session.started) err(bytes); }, record => {
     if (!record) return;
     if (record.kind === "started" && !session.started) {
       session.started = true; session.startedAt = Date.now();
+      onStarted();
       say(`gate-runner: running on the gate runner (run ${id}, tree ${treeId.slice(0, 12)})`);
-      for (const bytes of held.splice(0)) write(1, bytes);
+      for (const bytes of held.splice(0)) out(bytes);
     } else if (record.kind === "setup-failed" && !session.started) setup = record;
     else if ((record.kind === "end" || record.kind === "no-verdict") && session.started && !session.ended) session.ended = record;
   });
-  child.stdout!.on("data", (chunk: Buffer) => { if (session.started) write(1, chunk); else held.push(chunk); });
+  child.stdout!.on("data", (chunk: Buffer) => { if (session.started) out(chunk); else held.push(chunk); });
   child.stderr!.on("data", (chunk: Buffer) => demux.push(chunk));
   const code = await new Promise<number | null>(resolve => child.on("close", exit => resolve(exit)));
   demux.end();
+  if (scrub) { write(1, scrub.out.end()); write(2, scrub.err.end()); }
   child.stdin!.end();
   return { started: session.started, end: session.ended, setup, sshCode: code, seconds: Math.round((Date.now() - session.startedAt) / 1000) };
 }
@@ -796,14 +802,6 @@ const removeTimeout = (env: Env) => Math.min(60_000, Number(env.LLV_GATE_RUNNER_
 
 function sshSync(env: Env, alias: Endpoint, command: string, timeout: number, input?: Buffer) {
   return spawnSync(sshCommand(env, alias), sshArgs(alias, command), { input, timeout, maxBuffer: MAX_RETURN_BYTES + 1024 * 1024, env: process.env });
-}
-
-function controller(c: Settings, file: string) {
-  return {
-    request: api(c), now: Date.now,
-    timer: (enable: boolean) => schedule(c, file, import.meta.path, enable),
-    report: (line: string) => say("gate-runner: " + line),
-  };
 }
 
 /** Check the immutable snapshot, including deleted files retained in the
@@ -820,12 +818,26 @@ export function cloudVersion(shipment: Shipment, head: string): string {
   return pinnedBunVersion(read("show", shipment.tree + ":Dockerfile"));
 }
 
+/** The playwright-core version the shipped tree pins exactly, if any. */
+export function cloudPlaywright(shipment: Shipment): string | undefined {
+  try {
+    const manifest = JSON.parse(gitOrThrow("cloud snapshot", ["--git-dir", shipment.gitDir, "show", shipment.tree + ":package.json"])) as Record<string, Record<string, string> | undefined>;
+    const pin = manifest.dependencies?.["playwright-core"] ?? manifest.devDependencies?.["playwright-core"];
+    return pin && /^\d+\.\d+\.\d+$/.test(pin) ? pin : undefined;
+  } catch { return undefined; }
+}
+
+/** A cloud archive carries fixed numeric ownership and no account or group
+ * name, so nothing about the invoking machine's accounts leaves with it. */
+export function packUpload(upload: string, cloud: boolean) {
+  const owner = cloud ? ["--owner=0", "--group=0", "--numeric-owner"] : [];
+  return spawnSync("tar", [...owner, "-cf", "-", "-C", upload, "manifest.json", "run.bundle", "serve.ts"], { maxBuffer: 1024 * 1024 * 1024 });
+}
+
 async function main(argv: string[]): Promise<number> {
   const env = process.env;
   if (argv.length === 2 && (argv[0] === "--hetzner-sweep" || argv[0] === "--hetzner-delete")) {
-    const file = argv[1];
-    const c = settings(JSON.parse(fs.readFileSync(file, "utf8")).hetzner);
-    return reconcile(c, controller(c, file), argv[0] === "--hetzner-delete" ? "delete" : "sweep");
+    return sweepMain([argv[0] === "--hetzner-delete" ? "delete" : "sweep", argv[1]!], line => say("gate-runner: " + line));
   }
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
@@ -862,8 +874,10 @@ async function main(argv: string[]): Promise<number> {
   let alias: Endpoint = "alias" in target ? target.alias : "";
   let main: string | undefined;
   if (cloud) {
-    if (!overloaded(cloud)) {
-      await reconcile(cloud, controller(cloud, configFile(env)), "sweep");
+    let busy = false;
+    try { busy = overloaded(cloud); } catch { /* an unreadable lock table never selects the cloud */ }
+    if (!busy) {
+      await tidy(() => reconcile(cloud, controllerFor(cloud, line => say("gate-runner: " + line)), "sweep"), line => say("gate-runner: " + redact(line)));
       return here("below cloud thresholds", "ineligible");
     }
     selected = true;
@@ -934,9 +948,10 @@ async function main(argv: string[]): Promise<number> {
     if (!cloud) return dispatch(shipment);
     const head = tree.kind === "git" ? shipment.head! : tree.record.head;
     const version = cloudVersion(shipment, head);
-    return reconcile(cloud, controller(cloud, configFile(env)), {
-      init: () => cloudInit(cloud, version),
-      run: async server => {
+    const playwright = cloudPlaywright(shipment);
+    return reconcile(cloud, controllerFor(cloud, line => say("gate-runner: " + line)), {
+      init: () => cloudInit(cloud, version, playwright),
+      run: async (server, activity) => {
         alias = connection(cloud, server);
         const deadline = Date.now() + 10 * 60_000;
         while (!cancelled && Date.now() < deadline) {
@@ -944,7 +959,12 @@ async function main(argv: string[]): Promise<number> {
           if (ready.status === 0) {
             const status = parseProbe(String(ready.stdout), version);
             if (!status.healthy) return here(status.reason ?? "runner probe failed", "here");
-            return dispatch(shipment);
+            if (shape.driver) {
+              if (!playwright) throw new Error("the tree pins no playwright-core for its browser driver");
+              const browser = sshSync(env, alias, browserScript(playwright), 600_000);
+              if (browser.status !== 0) throw new Error("the cloud runner has no working Chromium for the browser driver");
+            }
+            return dispatch(shipment, activity.begin);
           }
           await delay(3000);
         }
@@ -953,7 +973,7 @@ async function main(argv: string[]): Promise<number> {
     });
   };
 
-  const dispatch = async (shipment: Shipment): Promise<number> => {
+  const dispatch = async (shipment: Shipment, onStarted?: () => void): Promise<number> => {
     const manifest = {
       version: 1, id, kind: tree.kind, tree: shipment.tree,
       ...(tree.kind === "git" ? { head: shipment.head, base: shipment.base } : { parent: shipment.parent }),
@@ -968,7 +988,7 @@ async function main(argv: string[]): Promise<number> {
     if (cloud) fs.writeFileSync(path.join(upload, "serve.ts"), gitOrThrow("cloud snapshot",
       ["--git-dir", shipment.gitDir, "show", shipment.tree + ":scripts/gate-runner/serve.ts"]));
     else fs.copyFileSync(path.join(import.meta.dir, "serve.ts"), path.join(upload, "serve.ts"));
-    const archive = spawnSync("tar", ["-cf", "-", "-C", upload, "manifest.json", "run.bundle", "serve.ts"], { maxBuffer: 1024 * 1024 * 1024 });
+    const archive = packUpload(upload, !!cloud);
     if (archive.status !== 0) return here("packing the upload failed", "here");
     uploaded = true;
     const sent = sshSync(env, alias, `mkdir -p ~/runs/${id} && tar -xf - -C ~/runs/${id}`, 120_000, archive.stdout);
@@ -979,7 +999,7 @@ async function main(argv: string[]): Promise<number> {
       return here(`upload failed: ssh exited ${sent.status ?? "on timeout"}`, "here");
     }
     phase = "run";
-    const result = await remoteRun(alias, env, id, shipment.tree, child => { session = child; });
+    const result = await remoteRun(alias, env, id, shipment.tree, child => { session = child; }, onStarted);
     if (cancelled) return -1;
     if (!result.started) {
       if (!cloud) markUnhealthy(env, "a run failed before it started");

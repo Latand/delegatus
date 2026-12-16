@@ -67,11 +67,12 @@ export function overloaded(c: Settings, load = os.loadavg()[0], count = () => {
 
 export interface Server {
   id: number;
+  name?: string;
   created: string;
   server_type: { name: string };
   location: { name: string };
   labels: Record<string, string>;
-  public_net: { ipv4: { ip: string } | null };
+  public_net: { ipv4: { ip: string } | null; ipv6?: { ip: string } | null };
 }
 interface Answer {
   servers?: Server[];
@@ -105,8 +106,9 @@ export function api(c: Settings, send: (url: string, init: RequestInit) => Promi
   };
 }
 
-export function cloudInit(c: Settings, version: string): string {
+export function cloudInit(c: Settings, version: string, playwright?: string): string {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("invalid Bun pin");
+  if (playwright !== undefined && !/^\d+\.\d+\.\d+$/.test(playwright)) throw new Error("invalid playwright-core pin");
   const pub = fs.readFileSync(c.identityFile + ".pub", "utf8").trim().split(/\s+/).slice(0, 2).join(" ");
   if (!/^ssh-(ed25519|rsa) [A-Za-z0-9+/]+=*$/.test(pub)) throw new Error("invalid runner public key");
   const setup = [
@@ -115,21 +117,40 @@ export function cloudInit(c: Settings, version: string): string {
     "ln -s bun ~/.bun/bin/bunx",
     `test "$(~/.bun/bin/bun --version)" = '${version}'`,
     `git clone --quiet --bare --single-branch --branch main --no-tags '${c.repository}' ~/mirror/delegatus.git`,
-    "echo LLV_GATE_SLOTS=1 > ~/.gate-runner.env", "touch ~/.ready",
+    "echo LLV_GATE_SLOTS=1 > ~/.gate-runner.env",
   ].join("\n");
+  // The browser's system libraries need the administrator; the browser itself
+  // is fetched and launched as the runner account when a driver arrives. The
+  // machine is marked ready only after every step succeeded.
+  const steps = ["home=$(getent passwd gate | cut -d: -f6)", 'runuser -u gate -- bash -c "$SETUP"'];
+  if (playwright) steps.push(`PLAYWRIGHT_BROWSERS_PATH="$home/.cache/ms-playwright" "$home/.bun/bin/bun" x playwright-core@${playwright} install-deps chromium`);
+  steps.push('runuser -u gate -- touch "$home/.ready"');
   return "#cloud-config\n" + JSON.stringify({
     users: [{ name: "gate", shell: "/bin/bash", lock_passwd: true, ssh_authorized_keys: [pub] }],
     ssh_pwauth: false, disable_root: true,
     package_update: true, packages: ["git", "python3", "curl", "ca-certificates", "dbus-user-session", "nodejs"],
-    runcmd: [["loginctl", "enable-linger", "gate"], ["runuser", "-u", "gate", "--", "bash", "-c", setup]],
+    runcmd: [["loginctl", "enable-linger", "gate"], ["env", "SETUP=" + setup, "bash", "-ec", steps.join("\n")]],
   });
 }
 
-export interface Connection { host: string; options: string[] }
+/** What the worker calls itself. Output that reaches a recorded log never
+ * carries these: its host name, its public addresses and its provider names. */
+export interface Hidden { names: string[]; v4: string[]; v6: string[] }
+export const runnerName = (c: Settings) => "gate-" + digest(c.label).slice(0, 16);
+export function hiddenIdentifiers(c: Settings, server: Server): Hidden {
+  const v6 = server.public_net.ipv6?.ip?.split("/")[0]?.replace(/::?[0-9a-f]*$/i, "");
+  return {
+    names: [...new Set([runnerName(c), server.name].filter((n): n is string => !!n))],
+    v4: [server.public_net.ipv4?.ip].filter((n): n is string => !!n),
+    v6: v6 ? [v6] : [],
+  };
+}
+
+export interface Connection { host: string; options: string[]; hidden: Hidden }
 export function connection(c: Settings, server: Server): Connection {
   const host = server.public_net.ipv4?.ip;
   if (!host || !isIPv4(host)) throw new Error("runner address unavailable");
-  return { host, options: [
+  return { host, hidden: hiddenIdentifiers(c, server), options: [
     "-F", "/dev/null", "-l", "gate", "-i", c.identityFile, "-o", "IdentitiesOnly=yes",
     "-o", "ForwardAgent=no", "-o", "StrictHostKeyChecking=accept-new",
     "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + hosts(c, server),
@@ -173,18 +194,107 @@ export async function locked<T>(c: Settings, wait: boolean, work: () => Promise<
   } finally { fs.closeSync(fd); }
 }
 
-export function schedule(c: Settings, file: string, entry: string, enable: boolean) {
+const WORKER = "<worker>";
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Replaces the worker's identifiers in a byte stream, also when one is split
+ * across chunks. Bytes pass through unchanged (latin1 round trip) otherwise;
+ * a suffix that could still become an identifier waits for the next chunk or
+ * for `end()`. One instance serves one stream. */
+export class Scrubber {
+  private tail = "";
+  private readonly pattern: RegExp | null;
+  private readonly starts: string[];
+  constructor(hidden: Hidden) {
+    const parts = [
+      ...hidden.names.map(escape),
+      ...hidden.v4.map(ip => `(?<![0-9.])${escape(ip)}(?![0-9])`),
+      ...hidden.v6.map(prefix => `${escape(prefix)}[0-9a-f:]*`),
+    ];
+    this.pattern = parts.length ? new RegExp(parts.join("|"), "gi") : null;
+    this.starts = [...hidden.names, ...hidden.v4, ...hidden.v6].map(s => s.toLowerCase());
+  }
+  private flush(text: string, final: boolean): Buffer {
+    if (!this.pattern) return Buffer.from(text, "latin1");
+    const matches = [...text.matchAll(this.pattern)].filter(m => m[0].length > 0);
+    let cut = text.length;
+    if (!final) {
+      const last = matches.at(-1);
+      if (last && last.index! + last[0].length === text.length) cut = last.index!;
+      else {
+        const longest = Math.max(...this.starts.map(s => s.length));
+        for (let size = Math.min(longest - 1, text.length); size > 0; size--) {
+          const suffix = text.slice(text.length - size).toLowerCase();
+          if (this.starts.some(s => s.startsWith(suffix))) { cut = text.length - size; break; }
+        }
+      }
+      for (const m of matches) if (m.index! < cut && m.index! + m[0].length > cut) cut = m.index!;
+    }
+    this.tail = text.slice(cut);
+    return Buffer.from(text.slice(0, cut).replace(this.pattern, WORKER), "latin1");
+  }
+  push(chunk: Buffer): Buffer { return this.flush(this.tail + chunk.toString("latin1"), false); }
+  end(): Buffer { return this.flush(this.tail, true); }
+}
+
+// ---------------------------------------------------------------- idle timer
+
+/** Where the independent idle timer lives. The defaults are the account's own
+ * systemd user manager, never a sandboxed XDG directory. */
+export interface Scheduler { unitDir: string; systemctl: string; runtime: string }
+export const defaultScheduler = (): Scheduler => ({
+  unitDir: path.join(os.userInfo().homedir, ".config", "systemd", "user"),
+  systemctl: "systemctl", runtime: process.execPath,
+});
+
+function put(file: string, content: string): boolean {
+  try { if (fs.readFileSync(file, "utf8") === content) return false; } catch { /* absent */ }
+  const next = `${file}.${process.pid}.next`;
+  fs.writeFileSync(next, content, { mode: 0o600 });
+  fs.renameSync(next, file);
+  return true;
+}
+
+/** The timer must outlive the checkout that armed it and the process that
+ * created the server. It runs a private copy of this file (it imports only
+ * built-ins) with a private copy of the settings, both beside the runner's
+ * other state, so removing a worktree or moving the machine file breaks nothing.
+ * The unit files are persistent: `enable` brings the timer back after a reboot,
+ * and OnStartupSec makes its first pass the startup reconciliation. */
+export function install(c: Settings, sched: Scheduler, source = import.meta.path) {
+  const entry = path.join(c.stateDir, "sweeper.ts");
+  const config = path.join(c.stateDir, "sweeper.json");
+  for (const value of [sched.runtime, sched.unitDir, entry, config])
+    if (!path.isAbsolute(value) || /[\s%"\\$]/.test(value)) throw new Error("unsafe idle timer path");
+  fs.mkdirSync(c.stateDir, { recursive: true, mode: 0o700 });
+  put(entry, fs.readFileSync(source, "utf8"));
+  put(config, JSON.stringify({ hetzner: c }));
   const name = timer(c);
-  const control = (...args: string[]) => spawnSync("systemctl", ["--user", ...args, name + ".timer"], { stdio: "ignore", timeout: 10_000 }).status === 0;
+  fs.mkdirSync(sched.unitDir, { recursive: true });
+  const changed = [
+    put(path.join(sched.unitDir, name + ".service"),
+      `[Unit]\nDescription=Idle sweep for the on-demand gate runner\n\n[Service]\nType=oneshot\nExecStart="${sched.runtime}" "${entry}" sweep "${config}"\n`),
+    put(path.join(sched.unitDir, name + ".timer"),
+      `[Unit]\nDescription=Minutely idle sweep for the on-demand gate runner\n\n[Timer]\nOnStartupSec=1min\nOnActiveSec=1min\nOnUnitActiveSec=1min\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n`),
+  ].includes(true);
+  return { name, changed };
+}
+
+export function schedule(c: Settings, enable: boolean, sched: Scheduler = defaultScheduler()) {
+  const name = timer(c);
+  const control = (...args: string[]) => spawnSync(sched.systemctl, ["--user", ...args], { stdio: "ignore", timeout: 15_000 }).status === 0;
   if (!enable) {
-    if (control("is-active", "--quiet") && !control("stop")) throw new Error("could not retire idle timer");
+    const live = control("is-active", "--quiet", name + ".timer") || control("is-enabled", "--quiet", name + ".timer");
+    if (live && !control("disable", "--now", name + ".timer")) throw new Error("could not retire idle timer");
     return;
   }
-  if (control("is-active", "--quiet")) return;
-  const result = spawnSync("systemd-run", ["--user", "--quiet", "--collect", "--unit=" + name,
-    "--on-active=1min", "--on-unit-active=1min", "--timer-property=AccuracySec=1s",
-    process.execPath, entry, "--hetzner-sweep", path.resolve(file)], { stdio: "ignore", timeout: 10_000 });
-  if (result.status !== 0) throw new Error("could not arm independent runner idle timer");
+  const { changed } = install(c, sched);
+  if (changed && !control("daemon-reload")) throw new Error("could not load the independent runner idle timer");
+  if (!control("is-active", "--quiet", name + ".timer") || !control("is-enabled", "--quiet", name + ".timer")) {
+    // Without lingering, a user manager exits at logout and the timer with it.
+    spawnSync("loginctl", ["enable-linger"], { stdio: "ignore", timeout: 10_000 });
+    if (!control("enable", "--now", name + ".timer")) throw new Error("could not arm independent runner idle timer");
+  }
 }
 
 export interface Controller {
@@ -193,9 +303,20 @@ export interface Controller {
   now: () => number;
   report: (line: string) => void;
 }
+/** The command has started: from here on the machine counts as busy. */
+export interface Activity { begin: () => void }
 export interface Job {
   init: () => string;
-  run: (server: Server) => Promise<number>;
+  run: (server: Server, activity: Activity) => Promise<number>;
+}
+
+export const controllerFor = (c: Settings, report: (line: string) => void): Controller =>
+  ({ request: api(c), now: Date.now, timer: enable => schedule(c, enable), report });
+
+/** Server ids name files here, and only servers this runner created. Called
+ * only after a complete list proved that no labelled server exists. */
+function purge(c: Settings) {
+  for (const name of fs.readdirSync(c.stateDir)) if (/^\d+(\.known_hosts)?$/.test(name)) fs.rmSync(path.join(c.stateDir, name), { force: true });
 }
 
 async function remove(c: Settings, server: Server, control: Controller) {
@@ -204,8 +325,7 @@ async function remove(c: Settings, server: Server, control: Controller) {
   for (let attempt = 0; attempt < 30; attempt++) {
     if (!await listRunner(c, request)) {
       report("deleted " + new Date(control.now()).toISOString());
-      fs.rmSync(hosts(c, server), { force: true });
-      fs.rmSync(stamp(c, server), { force: true });
+      purge(c);
       return;
     }
     await delay(2000);
@@ -214,13 +334,17 @@ async function remove(c: Settings, server: Server, control: Controller) {
 }
 
 /** Invoked on startup, at each timer tick and by explicit teardown. Neither
- * a failed list nor an ambiguous POST can fall through to a second create. */
+ * a failed list nor an ambiguous POST can fall through to a second create.
+ * Idle time counts from the server's creation or from the last moment a
+ * command ran on it; preparing a run that never starts renews nothing. */
 export async function reconcile(c: Settings, control: Controller, action: Job | "sweep" | "delete"): Promise<number> {
   const { request, timer, now, report } = control;
   const code = await locked(c, action !== "sweep", async () => {
     let server = await listRunner(c, request);
-    if (server) {
-      const last = fs.statSync(stamp(c, server), { throwIfNoEntry: false })?.mtimeMs ?? Date.parse(server.created);
+    if (!server) purge(c);
+    else {
+      const used = fs.statSync(stamp(c, server), { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      const last = Math.max(used, Date.parse(server.created));
       if (action === "delete" || now() - last >= c.idleSeconds * 1000) {
         await remove(c, server, control);
         server = undefined;
@@ -239,7 +363,7 @@ export async function reconcile(c: Settings, control: Controller, action: Job | 
       server = await listRunner(c, request);
       if (!server) {
         const created = await request("POST", "/servers", {
-          name: "gate-" + digest(c.label).slice(0, 16), server_type: c.serverType, location: c.location,
+          name: runnerName(c), server_type: c.serverType, location: c.location,
           image: "ubuntu-24.04", labels: { [key]: value }, ssh_keys: [c.sshKey], user_data: userData,
         });
         server = verify(c, created.server!);
@@ -252,10 +376,54 @@ export async function reconcile(c: Settings, control: Controller, action: Job | 
       fs.closeSync(fs.openSync(file, "a", 0o600));
       fs.utimesSync(file, time, time);
     };
-    touch();
-    const heartbeat = setInterval(touch, 30_000);
-    try { return await action.run(server); }
-    finally { clearInterval(heartbeat); touch(); }
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const activity: Activity = { begin: () => { if (!heartbeat) { touch(); heartbeat = setInterval(touch, 30_000); } } };
+    try { return await action.run(server, activity); }
+    finally { if (heartbeat) { clearInterval(heartbeat); touch(); } }
   });
   return code ?? 0;
+}
+
+/** `sweep` and `delete` against the settings file; the timer and the client's
+ * manual commands both end here. */
+export async function sweepMain(argv: string[], report = (line: string) => console.error("gate-runner: " + line), make: (c: Settings, report: (line: string) => void) => Controller = controllerFor): Promise<number> {
+  const [verb, file] = argv;
+  if ((verb !== "sweep" && verb !== "delete") || !file) throw new Error("usage: sweep|delete SETTINGS");
+  const c = settings(JSON.parse(fs.readFileSync(file, "utf8")).hetzner);
+  return reconcile(c, make(c, report), verb);
+}
+
+/** Housekeeping below the thresholds must never decide where a command runs:
+ * a refused credential or a hung provider is reported once, bounded in time,
+ * and the independent timer retries. Never throws. */
+export async function tidy(sweep: () => Promise<unknown>, report: (line: string) => void, limitMs = 5000): Promise<boolean> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([sweep(), new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("did not finish within " + limitMs / 1000 + " s")), limitMs); })]);
+    return true;
+  } catch (error) {
+    report("idle cleanup of the cloud runner was not confirmed (" + (error as Error).message.slice(0, 200) + "); the idle timer retries it");
+    return false;
+  } finally { clearTimeout(timeout); }
+}
+
+/** Runs as the runner account before a browser driver is dispatched: fetches
+ * the Chromium revision the shipped tree's pinned playwright-core names, then
+ * launches the newest installed one the way the run will, so a worker without
+ * a working browser refuses the driver instead of failing inside it. */
+export function browserScript(playwright: string): string {
+  if (!/^\d+\.\d+\.\d+$/.test(playwright)) throw new Error("invalid playwright-core pin");
+  return [
+    "set -eu", 'export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"',
+    `~/.bun/bin/bun x playwright-core@${playwright} install chromium >&2`,
+    'cd "$PLAYWRIGHT_BROWSERS_PATH"',
+    'chrome="$PWD/$(ls -d chromium-[0-9]* | sort -t- -k2 -n | tail -n 1)/chrome-linux64/chrome"',
+    'scratch=$(mktemp -d)', 'trap \'rm -rf "$scratch"\' EXIT',
+    'TMPDIR="$scratch" timeout 60 "$chrome" --headless --no-sandbox --disable-gpu --dump-dom about:blank >/dev/null 2>&1',
+  ].join("\n");
+}
+
+if (import.meta.main) {
+  try { process.exit(await sweepMain(process.argv.slice(2))); }
+  catch (error) { console.error("gate-runner: " + (error as Error).message); process.exit(75); }
 }
