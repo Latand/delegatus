@@ -377,8 +377,9 @@ test("three assertions from one member of four isolate it from shared subjects, 
   await f.batch.build("--selected");
   const before = installs;
   const red = await f.batch.gate();
-  // The native baseline plus six removal subjects: five halving samples and one repeat.
-  expect(installs - before).toBe(7);
+  // The candidate checkout, the native baseline and six removal subjects
+  // shared by all three cases: five halving samples and one fresh repeat.
+  expect(installs - before).toBe(8);
   expect(red.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual(names.map(name => [name, [12]]));
   expect(red.handoffs?.map(route => [route.number, route.lane, route.action])).toEqual([[12, "lane-12", "fix"]]);
   writeFileSync(join(f.root, "merge-batch-handoffs.json"), JSON.stringify(red.handoffs!.map(route => ({ ...route, laneId: route.lane }))));

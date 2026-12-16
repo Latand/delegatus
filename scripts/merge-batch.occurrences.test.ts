@@ -129,7 +129,7 @@ test("a selected batch never exempts a literal suite through a nested suite's fl
   f.seed("mode.js", "exports.mode = 'nested';\n");
   // Main fails the nested case; the candidate moves the failure to the
   // literal suite whose name repeats the nested classname.
-  f.seed("suites.test.ts", "const { describe, test, expect } = require('bun:test');\nconst { mode } = require('./mode.js');\n"
+  f.seed("mode.test.ts", "const { describe, test, expect } = require('bun:test');\nconst { mode } = require('./mode.js');\n"
     + "describe('outer', () => describe('inner', () => test('case', () => expect(mode).not.toBe('nested'))));\n"
     + "describe('inner > outer', () => test('case', () => expect(mode).not.toBe('literal')));\n");
   f.addPr(12, "mode.js", "exports.mode = 'literal';\n");
