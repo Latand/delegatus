@@ -803,11 +803,21 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
       transactions: body.systemHealth.registry.transactionCount,
     };
   };
+  /* Reads a scope until it answers from its cache. The first read of a fresh
+     state directory initializes stores, which moves their signatures once. */
+  const warm = async (url = "http://127.0.0.1/api/files") => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await read(url);
+      await settled();
+      const answer = await read(url);
+      if (answer.status === "hit") return answer;
+    }
+    throw new Error(`${url} never answered from its cache`);
+  };
 
   test("registry writes inside the idle floor cause no build, and one build follows the floor", async () => {
     heartbeat();
-    const first = await read();
-    expect(first.status).toBe("miss");
+    const first = await warm();
     const start = clock;
     for (let write = 1; write <= 10; write++) {
       heartbeat();
@@ -826,7 +836,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
 
   test("a visible board view takes the short floor", async () => {
     visible = true;
-    const first = await read();
+    const first = await warm();
     const start = clock;
     heartbeat();
     clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS - 1;
@@ -841,6 +851,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
 
   test("internal readers keep the idle floor while a board view is visible", async () => {
     visible = true;
+    await warm("http://127.0.0.1/api/files?view=summary");
     const first = await operatorBoardRepresentation() as unknown as { systemHealth: { registry: { transactionCount: number } } };
     const start = clock;
     heartbeat();
@@ -855,7 +866,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
   });
 
   test("a store change inside the floor rebuilds at once", async () => {
-    const first = await read();
+    const first = await warm();
     heartbeat();
     clock += 1_000;
     fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
@@ -866,7 +877,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
 
   test("without a coalescing clock every registry write rebuilds, as before", async () => {
     setFilesProjectionCoalescingForTests(null);
-    const first = await read();
+    const first = await warm();
     heartbeat();
     expect((await read()).status).not.toBe("coalesced");
     await settled();
@@ -892,10 +903,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
       /* Builds once, then leaves an ordinary registry write held behind the
          floor, and returns the sequence of the build being served. */
       const churnPending = async () => {
-        await read();
-        await settled();
-        const built = await read();
-        expect(built.status).toBe("hit");
+        const built = await warm();
         heartbeat();
         clock += 500;
         expect(await read()).toEqual({ ...built, status: "coalesced" });
