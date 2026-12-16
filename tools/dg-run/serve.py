@@ -288,10 +288,10 @@ def dispatch_lock():
     return acquire(["dispatch-v1"], timeout=20)
 
 
-def waiting():
+def waiting(bucket="waiting"):
     """Under dispatch_lock. A crashed SSH receiver leaves an unlocked file."""
     rows = []
-    for path in sorted((ROOT / "waiting").iterdir()):
+    for path in sorted((ROOT / bucket).iterdir()):
         match = TICKET.fullmatch(path.name)
         if not match:
             continue
@@ -310,6 +310,18 @@ def waiting():
         finally:
             os.close(fd)
     return rows
+
+
+def active_jobs():
+    """Current lease owners, plus older clients and unreaped workspaces."""
+    owners = waiting("granted")
+    jobs = {p + "-" + job: pool == "light" for _, pool, p, job in owners}
+    granted = {p for _, _, p, _ in owners}
+    for folder in (ROOT/"jobs").iterdir():
+        match = JOB.fullmatch(folder.name)
+        if match and match[1] not in granted:
+            jobs[folder.name] = (folder/"light").is_file()
+    return jobs
 
 
 def waiting_summary(rows, key):
@@ -380,7 +392,9 @@ def admission(key, job, pool, announce):
                 rows = waiting()
                 claims, reason = try_admit(rows, key, job, pool)
                 if claims:
-                    ticket.unlink()
+                    # The original open file stays locked across the rename,
+                    # shutdown of an earlier job and the final cache cleanup.
+                    ticket = ticket.rename(ROOT / "granted" / ticket.name)
                     break
                 _, mine = waiting_summary(rows, key)
                 q = next(r for r in mine if r["id"] == job)
@@ -399,11 +413,17 @@ def admission(key, job, pool, announce):
             raise ProtocolError("timed out after one hour in the runner queue")
         yield claims
     finally:
-        if claims:
-            for fd in claims:
-                fd.close()
-        record.close()
-        ticket.unlink(missing_ok=True)
+        try:
+            with dispatch_lock():
+                if claims:
+                    for fd in claims:
+                        fd.close()
+                ticket.unlink(missing_ok=True)
+        finally:
+            record.close()
+            if claims:
+                for fd in claims:
+                    fd.close()
 
 
 def prune():
@@ -415,7 +435,10 @@ def prune():
         try:
             if folder.stat().st_mtime > cutoff:
                 continue
-            lease = lock("p-" + folder.name)
+            with dispatch_lock():
+                if any(row[2] == folder.name for row in waiting()):
+                    continue
+                lease = lock("p-" + folder.name)
             if lease:
                 with lease:
                     settle_jobs(folder.name)
@@ -773,7 +796,7 @@ def serve():
     req = unpack(buf)
     del buf
     sizes, total = validate(req)
-    for p in [ROOT, ROOT / "jobs", ROOT / "locks", ROOT / "cache", ROOT / "waiting"]:
+    for p in [ROOT, ROOT / "jobs", ROOT / "locks", ROOT / "cache", ROOT / "waiting", ROOT / "granted"]:
         directory(p)
     reap_orphans()
     info = dict(host=HOST, id=secrets.token_hex(12), project=req["project"], tree=req["tree"])
@@ -787,10 +810,10 @@ def serve():
     if op == "status":
         with dispatch_lock():
             counts, queued = waiting_summary(waiting(), key)
-            all_jobs = [i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name)]
+            all_jobs = active_jobs()
         info.update(queue=counts, waiting=queued)
         active = sorted(name[len(key)+1:] for name in all_jobs if name.startswith(key + "-"))
-        small = sum((ROOT/"jobs"/name/"light").is_file() for name in all_jobs)
+        small = sum(all_jobs.values())
         ordinary = len(all_jobs)-small
         info.update(active=active, running_jobs=len(all_jobs), slots=SLOTS+LIGHT_SLOTS,
                     regular_jobs=ordinary, regular_slots=SLOTS, light_jobs=small, light_slots=LIGHT_SLOTS,
