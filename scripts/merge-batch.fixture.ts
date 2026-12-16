@@ -99,6 +99,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   const saveLanes = () => writeFileSync(join(f.root, "merge-batch-lanes.json"), JSON.stringify(lanes));
   const evidence = () => {
     for (const [number, view] of f.views) {
+      view.statusCheckRollup ??= [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
       lanes.pulls[number] = { held: false, owner: { id: "lane-" + number, ownerId: "lane-" + number,
         repository: lanes.repository, number, branch: "refs/heads/" + view.headRefName,
         review: { state: "passed", verdict: "pass", provenance: String(view.headRefOid) } } };
@@ -150,7 +151,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
           [`p${alias}`, f.views.get(Number(number))])) });
     }
     if (args[0] === "api" && args[1] === "graphql") return f.gh(args);
-    const batch = JSON.parse(readFileSync(stateFile, "utf8"));
+    const batch = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : null;
     if (args[0] === "api" && args[1] === "installation/repositories?per_page=100") {
       expect(args).toContain("--hostname");
       expect(args[args.indexOf("--hostname") + 1]).toBe("github.com");
@@ -165,13 +166,20 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     if (args[0] === "api" && args[1]!.includes("/commits/") && args[1]!.includes("/check-runs")) {
       const sha = /\/commits\/([a-f0-9]+)\/check-runs/.exec(args[1]!)?.[1];
       const member = [...f.views.values()].find(view => view.headRefOid === sha);
-      const checks = member ? (member.statusCheckRollup as Record<string, unknown>[] | undefined) ?? [] : sha === batch.tip ? batchChecks : [];
+      const checks = member ? (member.statusCheckRollup as Record<string, unknown>[] | undefined) ?? [] : sha === batch?.tip ? batchChecks : [];
       return checks.map(check => JSON.stringify({ name: check.name, status: String(check.status).toLowerCase(), conclusion: String(check.conclusion).toLowerCase(),
         detailsUrl: check.detailsUrl, app_id: (check.app as { databaseId?: number; id?: number } | undefined)?.databaseId
           ?? ((check.app as { id?: number } | undefined)?.id), })).join("\n");
     }
     if (args[0] === "api" && args[1]!.includes("/pulls/") && !isBatchMerge(args)) return "https://github.com/example/fixture.git";
     if (args[0] === "pr" && args[1] === "view" && Number(args[2]) !== 99) return f.gh(args);
+    if (args[0] === "pr" && args[1] === "ready") {
+      const view = f.views.get(Number(args[2]))!;
+      expect(args).toContain(lanes.repository);
+      expect(view.isDraft).toBeTrue();
+      view.isDraft = false;
+      return "";
+    }
     if (args[0] === "pr" && args[1] === "create") {
       baseAtCreation = git(f.repo, ["rev-parse", "origin/main"]);
       const body = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
