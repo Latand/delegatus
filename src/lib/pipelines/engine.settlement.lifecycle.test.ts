@@ -1,111 +1,91 @@
-import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, create, realWorktreeLane, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, usageLimitPorts, usageLimitStage, CYCLE_STAGES, BUDGET_STAGES, movingHeadHarness, critiqueRound, buildRound, driveWithController, BUILD_ONLY } from "./engine.fixture";
+import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, create, realWorktreeLane, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, SPARE_ACCOUNT_LABEL, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, usageLimitPorts, usageLimitStage, CYCLE_STAGES, BUDGET_STAGES, movingHeadHarness, critiqueRound, buildRound, driveWithController, BUILD_ONLY } from "./engine.fixture";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
+import { deliverUsageLimits } from "@/lib/monitor/usageLimit";
 
-test("a failover whose remaining capacity disappears waits with the limit detail (#1371)", async () => {
+async function stoppedAtLimit(pinned: boolean) {
   const h = harness();
-  const resetsAt = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
-  const pipeline = await create(h.ports, usageLimitStage() as never);
+  const reset = Date.parse("2026-09-02T10:05:00Z") / 1000;
+  const pipeline = await create(h.ports, usageLimitStage(pinned ? LIMITED_ACCOUNT : undefined) as never);
+  const current = () => loadPipelines().find(row => row.id === pipeline.id)!;
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  readFixtures(h, { "/codex/stage-1.jsonl": codexUsageLimitTranscript("failover-capacity-race", resetsAt) });
-  usageLimitPorts(h, {
-    kind: "available",
-    account: {
-      engine: "codex",
-      accountId: SPARE_ACCOUNT,
-      kind: "managed",
-      home: process.env.LLV_STATE_DIR!,
-      transcriptRoot: process.env.LLV_STATE_DIR!,
-      env: { NODE_ENV: "test" },
-    },
-  });
-  await tickPipelines([], h.ports);
-  usageLimitPorts(h, {
-    kind: "exhausted",
-    resetsAt,
-    allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT],
-  });
+  const first = current().runs[0]!.attempts[0]!;
+  const notices: string[] = [];
+  const tick = async () => {
+    await tickPipelines([], h.ports);
+    await deliverUsageLimits(pipeline.project!, async (_key, text) => { notices.push(text); return true; });
+  };
+  readFixtures(h, { [first.agentPath!]: codexUsageLimitTranscript("source-limit", reset) });
+  usageLimitPorts(h, { kind: "available", account: {
+    engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!,
+    transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" },
+  } });
+  const resolve = h.ports.resolveProjectSpawn!;
+  let selections = 0;
+  h.ports.resolveProjectSpawn = (...args) => { selections++; return resolve(...args); };
+  await tick();
+  const stopped = current();
+  expect(stopped.state).toBe("needs_decision");
+  expect(stopped.runs[0]!.attempts).toHaveLength(1);
+  expect(stopped.runs[0]!.attempts[0]).toMatchObject({ state: "needs_decision", accountId: LIMITED_ACCOUNT,
+    agentPath: first.agentPath, error: stopped.stateDetail, definition: { account: pinned ? LIMITED_ACCOUNT : null } });
+  expect(stopped.runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeDefined();
+  expect(selections).toBe(0);
+  expect(notices).toEqual([stopped.stateDetail!]);
+  expect(notices[0]).toContain(LIMITED_ACCOUNT_LABEL);
+  expect(notices[0]).toContain(new Date(reset * 1000).toISOString());
+  return { h, current, tick, notices, first, stopped, reset, selections: () => selections };
+}
 
-  await tickPipelines([], h.ports);
+test("losing spare capacity after a limit leaves the original stop and notice intact", async () => {
+  const f = await stoppedAtLimit(false);
+  usageLimitPorts(f.h, { kind: "exhausted", resetsAt: f.reset + 3600, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] });
+  await f.tick();
+  expect(f.current()).toMatchObject({ state: "needs_decision", stateDetail: f.stopped.stateDetail });
+  expect(f.current().runs[0]!.attempts).toHaveLength(1);
+  expect(f.current().runs[0]!.attempts[0]!.accountId).toBe(LIMITED_ACCOUNT);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(f.notices).toHaveLength(1);
+});
 
-  const parked = loadPipelines().find((candidate) => candidate.id === pipeline.id)!;
+test("successive limits name each reset once across an explicit account move", async () => {
+  const f = await stoppedAtLimit(false);
+  const { h, stopped, current, tick, notices } = f;
+  expect((await patchPipeline(stopped.id, { action: "override-stage", stageId: "build", account: SPARE_ACCOUNT }, h.ports)).error).toBeUndefined();
+  await tick();
   expect(h.spawnInputs).toHaveLength(1);
-  expect(parked).toMatchObject({
-    state: "running",
-    stateDetail: expect.stringContaining("waiting for codex usage limit"),
-  });
+  expect((await patchPipeline(stopped.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, h.ports)).error).toBeUndefined();
+  await tick();
+  await tick();
+  const second = current().runs[0]!.attempts[1]!;
+  expect(second).toMatchObject({ state: "running", accountId: SPARE_ACCOUNT, input: f.first.input,
+    restartContext: { previousAttempt: 1, transcriptPath: f.first.agentPath } });
+  expect(h.spawnInputs[1]).toMatchObject({ cwd: stopped.worktreeDir, requestedAccountId: SPARE_ACCOUNT });
+  const secondReset = Date.parse("2026-09-07T10:05:00Z") / 1000;
+  readFixtures(h, { [second.agentPath!]: codexUsageLimitTranscript("second-account-limit", secondReset) });
+  await tick();
+  await tick();
+  const parked = current();
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.runs[0]!.attempts).toHaveLength(2);
+  expect(parked.runs[0]!.attempts[1]!.accountId).toBe(SPARE_ACCOUNT);
+  expect(h.spawnInputs).toHaveLength(2);
+  expect(notices).toEqual([stopped.stateDetail!, parked.stateDetail!]);
+  expect(notices[1]).toContain(SPARE_ACCOUNT_LABEL);
+  expect(notices[1]).toContain(new Date(secondReset * 1000).toISOString());
 });
 
-test("successive usage limits wait on the current source reset across failed-over accounts (#1371)", async () => {
-  const h = harness();
-  h.setStageHost("conversation_stage_1", { outcome: "stopped" });
-  h.setStageHost("conversation_stage_2", { outcome: "stopped" });
-  const firstReset = Math.floor(Date.parse("2026-09-02T10:05:00.000Z") / 1_000);
-  const secondReset = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
-  const pipeline = await create(h.ports, usageLimitStage() as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  readFixtures(h, { "/codex/stage-1.jsonl": codexUsageLimitTranscript("first-account-usage-limit", firstReset) });
-  usageLimitPorts(h, {
-    kind: "available",
-    account: {
-      engine: "codex",
-      accountId: SPARE_ACCOUNT,
-      kind: "managed",
-      home: process.env.LLV_STATE_DIR!,
-      transcriptRoot: process.env.LLV_STATE_DIR!,
-      env: { NODE_ENV: "test" },
-    },
-  });
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-
-  readFixtures(h, { "/codex/stage-2.jsonl": codexUsageLimitTranscript("second-account-usage-limit", secondReset) });
-  usageLimitPorts(h, {
-    kind: "unavailable",
-    allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT],
-  });
-  await tickPipelines([], h.ports);
-
-  const parked = loadPipelines().find((candidate) => candidate.id === pipeline.id)!;
-  expect(parked).toMatchObject({
-    state: "running",
-    stateDetail: expect.stringContaining(new Date(secondReset * 1_000).toISOString()),
-  });
-  expect(parked.runs[0]!.attempts[1]?.usageLimitedAccounts).toMatchObject([
-    { accountId: LIMITED_ACCOUNT, engine: "codex", resetsAt: firstReset },
-    { accountId: SPARE_ACCOUNT, engine: "codex", resetsAt: secondReset },
-  ]);
-});
-
-test("a pinned usage-limited stage waits on its account and names the reset (#1371)", async () => {
-  const h = harness();
-  const resetsAt = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
-  const pipeline = await create(h.ports, usageLimitStage(LIMITED_ACCOUNT) as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  readFixtures(h, { "/codex/stage-1.jsonl": codexUsageLimitTranscript("pinned-usage-limit", resetsAt) });
-  let selectionCalls = 0;
-  usageLimitPorts(h, {
-    kind: "available",
-    account: {
-      engine: "codex",
-      accountId: SPARE_ACCOUNT,
-      kind: "managed",
-      home: process.env.LLV_STATE_DIR!,
-      transcriptRoot: process.env.LLV_STATE_DIR!,
-      env: { NODE_ENV: "test" },
-    },
-  });
-  Object.assign(h.ports, { resolveProjectSpawn: () => { selectionCalls += 1; throw new Error("pinned failover must not select"); } });
-
-  await tickPipelines([], h.ports);
-
-  const parked = loadPipelines().find((candidate) => candidate.id === pipeline.id)!;
-  const detail = expect.stringContaining(new Date(resetsAt * 1_000).toISOString());
-  expect(parked).toMatchObject({ state: "running", stateDetail: detail });
-  expect(parked.runs[0]!.attempts[0]).toMatchObject({ state: "running", error: null });
-  expect(selectionCalls).toBe(0);
+test("a pinned usage-limited stage names the reset and stays stopped past it", async () => {
+  const f = await stoppedAtLimit(true);
+  f.h.advanceWallClock(f.reset * 1000 + 60_000 - Date.parse(f.h.ports.now()));
+  await f.tick();
+  await f.tick();
+  expect(f.current().stages[0]!.account).toBe(LIMITED_ACCOUNT);
+  expect(f.current()).toMatchObject({ state: "needs_decision", stateDetail: f.stopped.stateDetail });
+  expect(f.current().runs[0]!.attempts).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(f.selections()).toBe(0);
+  expect(f.notices).toHaveLength(1);
 });
 
 test("retry-stage settles a passed read-only stage after output discovery fails without relaunching it", async () => {

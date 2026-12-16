@@ -1,5 +1,6 @@
 import { expect, test, crypto, spyOn, harness, create, tickPipelines, patchPipeline, loadPipelines,
   savePipelines, IDLE_TURN_QUIET_MS, fs, path } from "./engine.fixture";
+import { deliverUsageLimits } from "@/lib/monitor/usageLimit";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { attemptAccountPin } from "./runtimeSwitch";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
@@ -124,10 +125,10 @@ test.each(cases)(
   });
 
 test.each(["before-dispatch", "after-success"] as const)(
-  "an explicit account override stays pinned when quota blocks recovery ($when)", async when => {
+  "an explicit account override stays pinned through a quota stop and manual retry (%s)", async when => {
     let sequence = 0;
     const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
-      `95000002-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`);
+      `95000002-0000-4000-${when === "before-dispatch" ? "8000" : "8001"}-${(++sequence).toString(16).padStart(12, "0")}`);
     try {
       for (const account of listCodexAccounts()) {
         fs.mkdirSync(account.home, { recursive: true });
@@ -140,6 +141,8 @@ test.each(["before-dispatch", "after-success"] as const)(
         account: "account-a", prompt: "Build", next: null }] as never);
       const accounts = ["account-a", "account-b"].map(id => ({ id, authPresent: true }));
       let now = Date.parse(h.ports.now());
+      h.ports.now = () => new Date(now).toISOString();
+      h.ports.accountLabel = (_engine, id) => id === "account-b" ? "Second subscription" : "First subscription";
       const observations: DurableQuotaObservation[] = accounts.map(({ id }) => ({ engine: "codex", accountId: id,
         authenticated: true, authCheckedAt: new Date(now).toISOString(), observedAt: new Date(now).toISOString(), bootId: "fixture",
         provenance: { source: "live", reason: null, staleSince: null },
@@ -188,75 +191,59 @@ test.each(["before-dispatch", "after-success"] as const)(
       }
       expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).error).toBeUndefined();
 
-      for (let tick = 0; tick < 4; tick++) { await tickPipelines([], h.ports); now = Date.parse(h.ports.now()); }
-      let current = loadPipelines().find(row => row.id === lane.id)!;
-      expect(current.runs[0]!.attempts).toHaveLength(2);
-      let attempt = current.runs[0]!.attempts[1]!;
-      expect(current.stages[0]!.account).toBe("account-b");
-      expect(attempt.runtimeAccountPin).toBe("account-b");
-      expect(attemptAccountPin(current.stages[0]!, attempt)).toBe("account-b");
-
-      if (when === "after-success") {
-        expect(attempt.state).toBe("running");
+      const current = () => loadPipelines().find(row => row.id === lane.id)!;
+      const notices: string[] = [];
+      const tick = async () => {
+        now += 1000;
+        await tickPipelines([], h.ports);
+        await deliverUsageLimits(lane.project!, async (_key, text) => { notices.push(text); return true; });
+      };
+      for (let i = 0; i < 4; i++) await tick();
+      const quota = observations.find(item => item.accountId === "account-b")!;
+      const dispatched = when === "after-success";
+      if (dispatched) {
+        expect(current().runs[0]!.attempts[1]!.state).toBe("running");
         expect(h.spawnInputs.at(-1)?.requestedAccountId).toBe("account-b");
-        observations.find(item => item.accountId === "account-b")!.limits!.weekly!.usedPercent = 100;
+        quota.limits!.weekly!.usedPercent = 100;
       }
-      for (let tick = 0; tick < 4; tick++) { await tickPipelines([], h.ports); now = Date.parse(h.ports.now()); }
-      current = loadPipelines().find(row => row.id === lane.id)!;
-      expect(current.runs[0]!.attempts).toHaveLength(2);
-      attempt = current.runs[0]!.attempts[1]!;
-      expect(attempt.accountId).toBe("account-b");
-      expect(attemptAccountPin(current.stages[0]!, attempt)).toBe("account-b");
-      expect(h.spawnInputs).toHaveLength(when === "before-dispatch" ? 1 : 2);
+      const selections = selectionRequests.length;
+      for (let i = 0; i < 4; i++) await tick();
+      const stopped = current();
+      expect(stopped.state).toBe("needs_decision");
+      expect(stopped.stages[0]!.account).toBe("account-b");
+      expect(stopped.runs[0]!.attempts).toHaveLength(2);
+      const attempt = stopped.runs[0]!.attempts[1]!;
+      expect(attempt).toMatchObject({ state: "needs_decision", accountId: "account-b", runtimeAccountPin: "account-b" });
+      expect(attemptAccountPin(stopped.stages[0]!, attempt)).toBe("account-b");
+      if (dispatched) expect(attempt.suspension?.stoppedAt).toBeDefined();
+      else expect(attempt.launchId).toBeNull();
+      expect(selectionRequests).toHaveLength(selections);
+      expect(notices).toEqual([stopped.stateDetail!]);
+      expect(notices[0]).toContain("Second subscription");
+      expect(notices[0]).toContain(new Date(quota.limits!.weekly!.resetsAt! * 1000).toISOString());
+
+      const retry = () => patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 2 }, h.ports);
+      expect((await retry()).error).toBeUndefined();
       expect(selectionRequests.at(-1)).toMatchObject({ requestedId: "account-b", requireCapacity: true });
-      expect(h.spawnInputs.every(input => input.requestedAccountId !== "account-a" || input === h.spawnInputs[0])).toBe(true);
-      expect(current.stateDetail).toContain("account-b");
-      if (when === "before-dispatch") {
-        expect((await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 2 }, h.ports)).error)
-          .toBeUndefined();
-        current = loadPipelines().find(row => row.id === lane.id)!;
-        expect(current.runs[0]!.attempts).toHaveLength(2);
-        expect(current.runs[0]!.attempts[1]!.runtimeAccountPin).toBe("account-b");
-        const recoveredQuota = observations.find(item => item.accountId === "account-b")!;
-        h.advanceWallClock(120_000);
-        now = Date.parse(h.ports.now());
-        recoveredQuota.observedAt = recoveredQuota.authCheckedAt = new Date(now).toISOString();
-        recoveredQuota.limits!.weekly!.usedPercent = 20;
-        for (let tick = 0; tick < 5; tick++) { await tickPipelines([], h.ports); now = Date.parse(h.ports.now()); }
-        current = loadPipelines().find(row => row.id === lane.id)!;
-        expect(current.runs[0]!.attempts).toHaveLength(2);
-        expect(current.runs[0]!.attempts[1]).toMatchObject({ accountId: "account-b", runtimeAccountPin: "account-b",
-          definition: { account: "account-b" } });
-        expect(h.spawnInputs.at(-1)?.requestedAccountId).toBe("account-b");
-        recoveredQuota.observedAt = recoveredQuota.authCheckedAt = new Date(now).toISOString();
-        recoveredQuota.limits!.weekly!.usedPercent = 100;
-        for (let tick = 0; tick < 5; tick++) { await tickPipelines([], h.ports); now = Date.parse(h.ports.now()); }
-        current = loadPipelines().find(row => row.id === lane.id)!;
-        expect(current.runs[0]!.attempts).toHaveLength(2);
-        expect(current.runs[0]!.attempts[1]!.runtimeAccountPin).toBe("account-b");
-        expect(selectionRequests.at(-1)).toMatchObject({ requestedId: "account-b", requireCapacity: true });
-        expect(h.spawnInputs.at(-1)?.requestedAccountId).toBe("account-b");
-      }
-      if (when === "after-success") {
-        const recoveredQuota = observations.find(item => item.accountId === "account-b")!;
-        h.advanceWallClock(120_000);
-        now = Date.parse(h.ports.now());
-        recoveredQuota.observedAt = recoveredQuota.authCheckedAt = new Date(now).toISOString();
-        recoveredQuota.limits!.weekly!.usedPercent = 20;
-        for (let tick = 0; tick < 4; tick++) { await tickPipelines([], h.ports); now = Date.parse(h.ports.now()); }
-        current = loadPipelines().find(row => row.id === lane.id)!;
-        expect(current.runs[0]!.attempts).toHaveLength(3);
-        expect(current.runs[0]!.attempts[2]).toMatchObject({ accountId: "account-b", runtimeAccountPin: "account-b",
-          definition: { account: "account-b" } });
-        expect(h.spawnInputs.at(-1)?.requestedAccountId).toBe("account-b");
+      expect(current().runs[0]!.attempts[1]!.suspension?.retryRequestedAt).toBeUndefined();
+      now += 120_000;
+      quota.observedAt = quota.authCheckedAt = new Date(now).toISOString();
+      quota.limits!.weekly!.usedPercent = 20;
+      for (let i = 0; i < 4; i++) await tick();
+      expect(notices).toHaveLength(1);
+      expect(current().state).toBe("needs_decision");
+      expect(current().runs[0]!.attempts).toHaveLength(2);
+      expect(h.spawnInputs).toHaveLength(dispatched ? 2 : 1);
 
-        recoveredQuota.observedAt = recoveredQuota.authCheckedAt = new Date(now).toISOString();
-        recoveredQuota.limits!.weekly!.usedPercent = 100;
-        for (let tick = 0; tick < 4; tick++) { await tickPipelines([], h.ports); now = Date.parse(h.ports.now()); }
-        current = loadPipelines().find(row => row.id === lane.id)!;
-        expect(current.runs[0]!.attempts).toHaveLength(3);
-        expect(current.runs[0]!.attempts[2]!.runtimeAccountPin).toBe("account-b");
-        expect(selectionRequests.at(-1)).toMatchObject({ requestedId: "account-b", requireCapacity: true });
-      }
+      expect((await retry()).error).toBeUndefined();
+      for (let i = 0; i < 4; i++) await tick();
+      const resumed = current();
+      expect(resumed.runs[0]!.attempts).toHaveLength(dispatched ? 3 : 2);
+      expect(resumed.runs[0]!.attempts.at(-1)).toMatchObject({ state: "running", accountId: "account-b",
+        runtimeAccountPin: "account-b", definition: { account: "account-b" },
+        ...(dispatched ? { restartContext: { previousAttempt: 2, transcriptPath: attempt.agentPath } } : {}) });
+      expect(h.spawnInputs).toHaveLength(dispatched ? 3 : 2);
+      expect(h.spawnInputs.at(-1)).toMatchObject({ requestedAccountId: "account-b", cwd: lane.worktreeDir });
+      expect(notices).toHaveLength(1);
     } finally { ids.mockRestore(); }
   });
