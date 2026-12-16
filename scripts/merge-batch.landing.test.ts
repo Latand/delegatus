@@ -472,7 +472,7 @@ test.each([
   const gh = async (args: string[]) => {
     if (args[0] === "api" && args[1]!.includes("/12/reviews?")) {
       reads++; expect(args).toContain("--paginate");
-      expect(args.at(-1)).toBe('.[] | {reviewer: .user.login, isBot: (.user.type == "Bot"), state} | @json');
+      expect(args.at(-1)).toBe('.[] | {reviewer: .user.login, isBot: (.user.type == "Bot"), state, commit_id} | @json');
       return reviews.join("\n");
     }
     return f.batch.gh(args);
@@ -874,4 +874,42 @@ test("an unknown batch merge retains its reservation and only reconciles on rest
   expect((await restart().land()).rows[0]!.status).toBe("merged");
   expect(dispatches).toBe(1);
   expect(held.size).toBe(0);
+});
+
+test("selected publication requires the exact gate and recovers one ordered landing across restarts", async () => {
+  const f = landingFixture("lost-response");
+  f.addPr(13, "second.txt", "second");
+  f.addPr(12, "first.txt", "first");
+  f.evidence();
+  await f.batch.select();
+  await f.batch.build("--selected");
+  await expect(restartBatch(f).land()).rejects.toThrow("gate --local");
+  expect(f.calls.some(args => args[1] === "create")).toBeFalse();
+  const green = await restartBatch(f).gate();
+  const invalid = structuredClone(green);
+  invalid.gated!.members!.reverse();
+  f.batch.save(invalid);
+  await expect(restartBatch(f).land()).rejects.toThrow("gate --local");
+  f.batch.save(green);
+  await restartBatch(f).gate();
+  expect(f.commands.filter(args => args.includes("tsc"))).toHaveLength(1);
+  const landed = await restartBatch(f).land();
+  expect(landed.rows.map(row => [row.number, row.status])).toEqual([[12, "merged"], [13, "merged"]]);
+  expect(f.commands.filter(args => args[0]?.endsWith("/delegatus-heavy"))).toHaveLength(2);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  expect(f.calls.filter(args => args[1] === "close").map(args => args[2])).toEqual(["12", "13"]);
+});
+
+test("approval withdrawn after selection blocks publication even with a green local receipt", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "first.txt", "first");
+  f.evidence().pulls[12]!.owner = null;
+  f.saveLanes();
+  f.votes.set(12, JSON.stringify({ reviewer: "one", state: "APPROVED", isBot: false, commit_id: head }));
+  await f.batch.select();
+  await f.batch.build("--selected");
+  await f.batch.gate();
+  f.votes.clear();
+  await expect(restartBatch(f).land()).rejects.toThrow("Eligibility changed");
+  expect(f.calls.some(args => args[1] === "create")).toBeFalse();
 });

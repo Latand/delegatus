@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { BotSelector, botRows, publicBot, publicRefusals, type PostingAuthority, type PostingBot } from "./multiBot";
+import { BotSelector, botRows, publicBot, publicRefusals, type PostingAuthority, type PostingBot, type PostingCapability } from "./multiBot";
 import { cloneInput, clonePayloadSupported, productionClonePosting, type ClonePostingPort } from "./clone";
 import { TelegramBotError, sendFailure } from "./errors";
 export { TelegramBotError } from "./errors";
@@ -504,7 +504,7 @@ export class TelegramBotService {
   private receiptFields(row: import("./store").SendRow) {
     return { ...(row.botIdentity ? { sentBy: row.botIdentity } : {}), ...(row.attempts.length ? { refusals: publicRefusals(row.attempts) } : {}) };
   }
-  private selection(chat: ChatRow, caller: string, key: string, capability: "canPost" | "canSendPhotos" | "canSendDocuments",
+  private selection(chat: ChatRow, caller: string, key: string, capability: PostingCapability,
     authority?: PostingAuthority & { owner?: () => void }) {
     if (!authority?.publicationFallbacks) {
       const saved = this.store().sendRow(caller, key)?.cloneKeys.__publication_fallbacks;
@@ -1893,7 +1893,7 @@ export class TelegramBotService {
     return { chat: current?.alias ?? chatId, chatId, messageIds: sent.map((message) => message.messageId), sentAt: now.toISOString(), attributedTo, parts: sent.length, ...selection.fields(), alreadySent: false };
   }
 
-  /** One file as a Telegram document, under the text send's claim and
+  /** One file as a Telegram document or streaming video, under the text send's claim and
       outgoing-message journal. The file is checked against the operator's
       document roots, its type, its size and the secret scan, and loaded,
       before Telegram is called; any refusal settles the claim as failed with
@@ -1937,13 +1937,15 @@ export class TelegramBotService {
       throw refused;
     }
 
-    const selection = this.selection(chat, callerKey, clientRequestId, "canSendDocuments");
+    const video = document.file.type === "video/mp4";
+    const method = video ? "sendVideo" : "sendDocument";
+    const selection = this.selection(chat, callerKey, clientRequestId, video ? "canSendVideos" : "canSendDocuments");
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const params: Record<string, unknown> = {
       chat_id: Number(chat.chatId),
-      document: document.file,
+      ...(video ? { video: document.file, supports_streaming: true } : { document: document.file }),
       ...caption,
       ...(replyTo !== null ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
       ...(topicId !== null ? { message_thread_id: topicId } : {}),
@@ -1951,12 +1953,12 @@ export class TelegramBotService {
     };
     let chatId = chat.chatId;
     const publication = this.publicationMetadata(null, "agent", `${callerKey}:${clientRequestId}`, input.conversationId, replyTo);
-    let result = await transport.call<TgSent>("sendDocument", params);
+    let result = await transport.call<TgSent>(method, params);
     if (!result.ok && result.migrateToChatId) {
       store.migrateChat(chatId, result.migrateToChatId);
       chatId = result.migrateToChatId;
       selection.migrate(chatId);
-      result = await transport.call<TgSent>("sendDocument", { ...params, chat_id: Number(chatId) });
+      result = await transport.call<TgSent>(method, { ...params, chat_id: Number(chatId) });
     }
     if (!result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the document, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
