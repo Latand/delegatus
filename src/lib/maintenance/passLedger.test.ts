@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_STEPS_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
+import { BACKOFF_STEPS_MS, SCAN_CAP_RETRY_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
   resetPassLedgerForTests, type PassResult } from "./passLedger";
 
 const NOW = Date.UTC(2026, 10, 30, 14);
@@ -108,4 +108,23 @@ test("a deferral note keeps the last result and a later pass drops it", async ()
   expect(await readPassState("temporary-data")).toMatchObject({ failures: 1, waiting: { reason: "memory" }, last: { errors: 3 } });
   recordPass("temporary-data", pass(10, { removed: 1 }));
   expect(passState("temporary-data").waiting).toBeUndefined();
+});
+
+test.each(["memory-cap", "time-cap"] as const)("a %s file scan waits one fixed pause that never grows and a success clears it", (outcome) => {
+  expect(SCAN_CAP_RETRY_MS).toBe(30_000);
+  for (const round of [0, 1, 2]) {
+    const at = round * 100_000;
+    recordPass("file-scan", pass(at, { outcome, reason: outcome }));
+    expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: NOW + at + SCAN_CAP_RETRY_MS });
+    expect(backoffUntil("file-scan", NOW + at + SCAN_CAP_RETRY_MS - 1)).toBe(NOW + at + SCAN_CAP_RETRY_MS);
+    expect(backoffUntil("file-scan", NOW + at + SCAN_CAP_RETRY_MS)).toBeNull();
+  }
+  // A reload keeps the pause and shortens a longer wait an older Viewer saved.
+  const file = path.join(state, "maintenance", "file-scan.json");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...saved, failures: 6, notBefore: NOW + 200_000 + 600_000 }));
+  resetPassLedgerForTests();
+  expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: NOW + 200_000 + SCAN_CAP_RETRY_MS });
+  recordPass("file-scan", pass(300_000, { errors: 0 }));
+  expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: null, last: { outcome: "done" } });
 });
