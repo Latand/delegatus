@@ -1073,10 +1073,12 @@ type HeldVerdict = "open" | "live" | "replay";
  * `bytes` counts UTF-8 bytes. `deadline` is absolute: the first held frame fixes it and nothing postpones it.
  * `replayMark` is how many replay identities had been decided when the stream began; an identity decided
  * before that cannot be the stream's own attribution. `tail` is the main stream the newest held frame leaves
- * unfinished, if any: what a discard must keep dropping when the child writes the rest of it.
+ * unfinished, if any: what a discard must keep dropping when the child writes the rest of it. `queuedReplay` is
+ * set while the newest queued stream is a replay that interrupted `tail`: it owns the frames up to its stop, and
+ * the stream it interrupted resumes afterwards, under any verdict.
  */
 type HeldStream = { messageId: string | null; frames: HeldFrame[]; bytes: number; stopped: boolean; verdict: HeldVerdict; deadline: number; replayMark: number;
-  tail: { messageId: string | null } | null; timer: ReturnType<typeof setTimeout> | null };
+  tail: { messageId: string | null } | null; queuedReplay: boolean; timer: ReturnType<typeof setTimeout> | null };
 
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
@@ -1231,6 +1233,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private heldStdoutPaused = false;
   /** Identities decided to be replays, kept for the life of the host so a later frame of the same message agrees. */
   private readonly replayedIdentities = new Map<string, number>();
+  /** The message a replay named an input with; a later close of that input that omits its message id is that message's. */
+  private readonly replayedInputOwners = new Map<string, string>();
   /** Distinct replay identities decided so far; each identity keeps the number it was first decided under. */
   private replayDecisions = 0;
   /** The command still owns the stream after its evidence promise settles. */
@@ -3300,6 +3304,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.replayedIdentities.set(key, decided);
     }
     while (this.replayedIdentities.size > REPLAYED_IDENTITY_LIMIT) this.replayedIdentities.delete(this.replayedIdentities.keys().next().value!);
+    if (messageId && userUuid && this.replaysStoredInput(userUuid) && !this.replayedInputOwners.has(userUuid)) {
+      this.replayedInputOwners.set(userUuid, messageId);
+      while (this.replayedInputOwners.size > REPLAYED_IDENTITY_LIMIT) this.replayedInputOwners.delete(this.replayedInputOwners.keys().next().value!);
+    }
   }
 
   /** A stored delivery proof or a completed turn exists that the resumed CLI could replay. */
@@ -3312,7 +3320,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const bytes = Buffer.byteLength(line);
     if (bytes > HELD_STREAM_BYTES) return false;
     const held: HeldStream = { messageId, frames: [{ line, owned: true }], bytes, stopped: false, verdict: "open",
-      deadline: Date.now() + this.heldStreamMs, replayMark: this.replayDecisions, tail: { messageId }, timer: null };
+      deadline: Date.now() + this.heldStreamMs, replayMark: this.replayDecisions, tail: { messageId }, queuedReplay: false, timer: null };
     this.heldStream = held;
     this.assistantCandidate = null;
     this.armHeldStreamTimer(held);
@@ -3370,12 +3378,24 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     held.bytes += Buffer.byteLength(line);
   }
 
-  /** Records which main stream the sequence's newest frame leaves unfinished. */
+  /**
+   * Records which main stream the sequence's newest frame leaves unfinished. A queued start that is a
+   * replay interrupts that stream without taking it over, exactly as it does on the wire while the
+   * sequence is open, so a verdict fixed in the meantime does not change whose frames follow.
+   */
   private trackStreamTail(held: HeldStream, message: JsonObject): void {
-    if (message.type === "stream_event" && this.mainAssistantEnvelope(message)) {
-      const event = record(message.event);
-      if (event?.type === "message_start") held.tail = { messageId: stringField(record(event.message), "id") };
-      else if (event?.type === "message_stop") held.tail = null;
+    if (message.type !== "stream_event" || !this.mainAssistantEnvelope(message)) return;
+    const event = record(message.event);
+    if (event?.type === "message_start") {
+      const assistant = record(event.message);
+      const messageId = stringField(assistant, "id");
+      const userUuid = stringField(message, "user_message_uuid");
+      held.queuedReplay = assistant?.role === "assistant" && this.replaysMessage(messageId, userUuid, true);
+      if (held.queuedReplay) this.rememberReplay(messageId, userUuid);
+      else held.tail = { messageId };
+    } else if (event?.type === "message_stop") {
+      if (held.queuedReplay) held.queuedReplay = false;
+      else held.tail = null;
     }
   }
 
@@ -3422,7 +3442,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const cutoff = held.messageId === null ? this.replayDecisions : held.replayMark;
         const decidedBefore = [messageId && `message:${messageId}`, userUuid && `input:${userUuid}`]
           .some(key => !!key && (this.replayedIdentities.get(key) ?? Number.POSITIVE_INFINITY) <= cutoff);
-        if (idsAgree && !decidedBefore && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) return "replay";
+        // A close that omits its id for an input another replay message already took is that message's close.
+        const owner = userUuid !== null ? this.replayedInputOwners.get(userUuid) : undefined;
+        const closesOtherReplay = messageId === null && owner !== undefined && owner !== held.messageId;
+        if (idsAgree && !decidedBefore && !closesOtherReplay && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) return "replay";
         // A replay of another message, or a known copy, is dropped on its own, and remembered: the
         // handshake ending changes nothing about whose history it is, and it never names this stream's turn.
         if (this.replaysMessage(messageId, userUuid, true)) { this.rememberReplay(messageId, userUuid); return "pass"; }
@@ -3461,6 +3484,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
    * writes of that stream until its end, through the pipe drain and the reap, is dropped with its start.
    */
   private forgetStreamTail(held: HeldStream): void {
+    // A replay still being written owns the pipe up to its stop; the stream it interrupted resumes after it.
+    if (held.queuedReplay) this.replayOnWire = true;
     if (!held.tail) return;
     if (held.tail.messageId) this.rememberReplay(held.tail.messageId, null);
     this.assistantCandidate = "discard";
@@ -3594,6 +3619,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const nativeUuid = stringField(message, "uuid");
     const resultUuid = nativeUuid && nativeUuid.length <= 128 ? nativeUuid : null;
     if (resultUuid && resultUuid === this.lastResultUuid) return;
+    // A result an earlier generation already proved ends the turn it belongs to and speaks for no
+    // stream the current child has started: the candidate that stream established stands.
+    const liveCandidate = this.historicalResult(message) ? this.assistantCandidate : null;
     // A result an earlier turn's stored proof already names ends that turn, whether
     // or not this child can write native inputs. A resumed CLI replays it while the
     // current child's own turn is running; that turn is not the one it closes, and
@@ -3612,7 +3640,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     const turnId = this.activeTurnId;
     if (!turnId) {
-      this.assistantCandidate = null;
+      this.assistantCandidate = liveCandidate;
       return;
     }
     const userUuid = stringField(message, "user_message_uuid");
@@ -3633,6 +3661,15 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.lastResultTurnId = resultUuid ? turnId : null;
     if (this.turnQueue[0] === turnId) this.turnQueue.shift();
     this.finishResultTurn(turnId);
+    if (liveCandidate) this.assistantCandidate = liveCandidate;
+  }
+
+  /** The result is one a stored delivery proof or the newest completed turn already names, or answers an input such a proof names. */
+  private historicalResult(message: JsonObject): boolean {
+    const uuid = stringField(message, "uuid");
+    if (uuid && (uuid === this.lastResultUuid || this.deliveries.some(state => (state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary)?.resultUuid === uuid))) return true;
+    const inputs = [message.user_message_uuid, ...(Array.isArray(message.user_message_uuids) ? message.user_message_uuids : [])];
+    return inputs.some(input => typeof input === "string" && this.replaysStoredInput(input));
   }
 
   private finishResultTurn(turnId: string, promote = true): void {
