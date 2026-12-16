@@ -1085,7 +1085,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private stderrTail = "";
   private terminalExit: string | null = null;
   private cursor: number;
-  private cursorReconciled = false;
   private activeTurnId: string | null = null;
   private assistantCandidate: { id: string | null; userUuid: string | null } | null = null;
   private activeUserUuid: string | null = null;
@@ -1403,9 +1402,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
     try {
+      // The CLI can report background work while discovery is pending. Pin the
+      // earlier generations' ledger first so the cursor, and the turn name an
+      // ID-less turn takes from it, come from one validated read.
+      const prior = host.pinPriorLedger();
       if (options.claudeConfigDir) await host.verifyViewerMcp();
       if (stalledTurn) options.assertCurrent?.();
-      host.restore(initialDeliveries, stalledTurn);
+      host.restore(initialDeliveries, prior, stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
         : defaultTranscriptUsers(options.cwd, sessionId, options.claudeProjectsDir));
@@ -2406,20 +2409,28 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return requests;
   }
 
-  private reconcileCursor(stored: readonly RuntimeEvent[]): void {
+  /**
+   * Reads the validated ledger left by earlier generations and anchors the
+   * cursor to it. A resumed CLI can emit background events while Viewer tool
+   * discovery is still pending, so this runs before the child is read. A failed
+   * read propagates and refuses startup; no event is named or written first.
+   */
+  private pinPriorLedger(): readonly RuntimeEvent[] {
+    const prior = this.eventStore.load(this.identity.sessionId);
     this.cursor = reconcileRuntimeEventCursor(
       this.identity.sessionId,
-      stored.at(-1)?.seq ?? 0,
+      prior.at(-1)?.seq ?? 0,
       this.cursor,
       this.onEventCursorRecovery,
     );
-    this.cursorReconciled = true;
+    return prior;
   }
 
-  private restore(initialDeliveries: ClaudeDeliveryState[], stalledTurn?: string): void {
-    const stored = this.eventStore.load(this.identity.sessionId);
+  /** `prior` is the ledger pinned before discovery; events appended since belong to the current child. */
+  private restore(initialDeliveries: ClaudeDeliveryState[], prior: readonly RuntimeEvent[], stalledTurn?: string): void {
+    // Without events from the current child the pinned ledger is the whole ledger.
+    const stored = this.events.length === 0 ? prior : this.eventStore.load(this.identity.sessionId);
     this.eventWindow.restore(stored);
-    this.reconcileCursor(stored);
     for (const delivery of initialDeliveries) {
       const entry = normalizeQueueEntry(delivery.entry);
       this.deliveries.push({ ...delivery, ...(delivery.native ? { nativeReplayShape: nativeReplayShape(entry) } : {}),
@@ -2427,26 +2438,31 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     this.nativeUncertain = this.deliveries.some(state => state.nativeUnverified || state.native && !state.nativeResult && !state.nativeNoWrite && !state.delivered);
     let restoredTurn: string | null = null;
+    let priorResultUuid: string | null = null;
     const heldTurns = new Set<string>();
-    for (const event of stored) {
+    // Only a previous generation's unresolved work is abandoned by this restart.
+    const priorAttentions = new Map<string, JsonObject>();
+    for (const event of prior) {
       if (event.kind === "turn-started") restoredTurn = event.turnId;
       if (event.kind === "turn-ended") {
-        this.lastResultUuid = event.claudeResultUuid ?? null;
+        priorResultUuid = event.claudeResultUuid ?? null;
         // A later turn boundary proves the conversation advanced past the
         // recovered request, so its temporary hold no longer applies.
         if (!heldTurns.has(event.turnId)) heldTurns.clear();
       }
       if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
-      if (event.kind === "attention") this.attentions.set(event.id, record(event.attention) ?? {});
-      if (event.kind === "attention-resolved") this.attentions.delete(event.id);
+      if (event.kind === "attention") priorAttentions.set(event.id, record(event.attention) ?? {});
+      if (event.kind === "attention-resolved") priorAttentions.delete(event.id);
       if (event.kind === "item" && event.turnId && event.phase === "completed" && record(event.item)?.reason === STALLED_TURN_HELD) {
         heldTurns.add(event.turnId);
       }
       if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) {
         // A host status is not a terminal outcome for its last started turn.
-        this.attentions.clear();
+        priorAttentions.clear();
       }
     }
+    // A result the current child already reported is newer than the prior ledger's.
+    this.lastResultUuid ??= priorResultUuid;
     const owedTurns = this.deliveries.filter(state => owesClaudeTurn(state) && state.nativeConsumed?.turnId === state.entry.id);
     const restoredHeldTurn = owedTurns.find(state => heldTurns.has(state.entry.id));
     this.stalledTurnHeld = Boolean(restoredHeldTurn);
@@ -2474,11 +2490,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.agentStateDeliveredNativePromptId = "inputUuids" in proof ? proof.inputUuids.at(-1)! : proof.inputUuid;
       if (restoredTurn === proof.turnId) restoredTurn = null;
     }
-    if (restoredTurn) this.emit({ kind: "turn-ended", turnId: restoredTurn, status: "error" });
-    for (const attentionId of this.attentions.keys()) {
+    // A turn the current child owns or already ended is not the abandoned one.
+    const currentTurn = restoredTurn !== null && (restoredTurn === this.activeTurnId
+      || stored.some(event => event.kind === "turn-ended" && event.turnId === restoredTurn && event.seq > (prior.at(-1)?.seq ?? 0)));
+    if (restoredTurn && !currentTurn) this.emit({ kind: "turn-ended", turnId: restoredTurn, status: "error" });
+    for (const attentionId of priorAttentions.keys()) {
+      if (this.attentions.has(attentionId)) continue;
       this.emit({ kind: "attention-resolved", id: attentionId, resolution: "host-restarted" });
     }
-    this.attentions.clear();
   }
 
   private reconcileTranscript(users: ClaudeTranscriptUser[]): void {
@@ -2535,10 +2554,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     let nextCursor: number;
     try {
-      // A resumed CLI can send a task notification during MCP discovery,
-      // before restore runs. Anchor the first such write to the validated
-      // ledger. Restore will then see the events appended during discovery.
-      if (!this.cursorReconciled) this.reconcileCursor(this.eventStore.load(this.identity.sessionId));
       nextCursor = nextRuntimeEventSequence(this.cursor);
     } catch (error) {
       this.ledgerFailed = true;
@@ -2860,12 +2875,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (this.activeTurnId) {
       this.activeUserUuid ??= userUuid;
       return;
-    }
-    // An ID-less turn is named after the sequence its turn-started event will
-    // take, so anchor the cursor to the validated ledger before reading it.
-    // A refused ledger is reported by emit below, which repeats this check.
-    if (!messageId && !this.cursorReconciled) {
-      try { this.reconcileCursor(this.eventStore.load(this.identity.sessionId)); } catch { /* emit refuses the write */ }
     }
     const token = messageId ? `message:${messageId}` : `sequence:${this.cursor + 1}`;
     const digest = crypto.createHash("sha256").update(JSON.stringify([this.identity.sessionId, token])).digest("hex");
