@@ -531,6 +531,8 @@ export interface ClaudeStreamBrokerHostOptions {
   releaseCleanup?: () => void;
   requestTimeoutMs?: number;
   shutdownGraceMs?: number;
+  /** How long an unattributed startup stream waits for the assistant frame that names its input. */
+  heldStreamMs?: number;
   initialEventCursor?: number;
   onEventCursorRecovery?: RuntimeEventCursorRecoveryReporter;
   memoryCell?: AgentMemoryCell | null;
@@ -1046,6 +1048,15 @@ type StartupObservation = {
 
 const STARTUP_BATCH_BYTES = 1024 * 1024;
 const STARTUP_BATCH_EVENTS = 256;
+/** An unattributed stream that began during discovery is held at most this long, this large. */
+const HELD_STREAM_MS = 2_000;
+const HELD_STREAM_BYTES = 256 * 1024;
+const HELD_STREAM_FRAMES = 1024;
+/** Message and input identities already decided to be replays of earlier work. */
+const REPLAYED_IDENTITY_LIMIT = 256;
+
+/** The raw frames of a stream whose first frame named no input while stored work could still be replayed. */
+type HeldStream = { messageId: string | null; lines: string[]; bytes: number; stopped: boolean; timer: ReturnType<typeof setTimeout> | null };
 
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
@@ -1099,6 +1110,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly compactEvidenceTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly shutdownGraceMs: number;
+  private readonly heldStreamMs: number;
   private readonly onEventCursorRecovery: RuntimeEventCursorRecoveryReporter | undefined;
   private readonly signalProcess: ProcessSignal;
   private readonly processIdentity: (pid: number) => string | null;
@@ -1182,6 +1194,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private lastResultTurnId: string | null = null;
   private assistantCandidate: { id: string | null; userUuid: string | null } | "replay" | null = null;
   private activeUserUuid: string | null = null;
+  /** A discovery-time stream that cannot yet be told from a replay; nothing of it is written until it can. */
+  private heldStream: HeldStream | null = null;
+  /** Identities decided to be replays, kept for the life of the host so a later frame of the same message agrees. */
+  private readonly replayedIdentities = new Set<string>();
   /** The command still owns the stream after its evidence promise settles. */
   private manualCompaction: PendingCompaction | null = null;
   private lastResultUuid: string | null = null;
@@ -1241,6 +1257,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.compactEvidenceTimeoutMs = options.compactEvidenceTimeoutMs ?? DEFAULT_COMPACT_EVIDENCE_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+    this.heldStreamMs = options.heldStreamMs ?? HELD_STREAM_MS;
     this.onEventCursorRecovery = options.onEventCursorRecovery;
     this.signalProcess = options.signalProcess ?? process.kill;
     this.processIdentity = options.processIdentity ?? ((pid) => procBackend.processIdentity(pid));
@@ -2889,7 +2906,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
   }
 
-  private acceptMessage(line: string): void | Promise<void> {
+  private acceptMessage(line: string, fromHold = false): void | Promise<void> {
     if (this.released || this.dead) return;
     const receivedAt = new Date().toISOString();
     let message: JsonObject | null = null;
@@ -2901,6 +2918,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (this.nativeWriter) { this.nativeUncertain = this.nativeProtocolUncertain = true; return; }
       return this.fail(new Error("Claude emitted a different session id"));
     }
+    if (this.heldStream && this.resolveHeldStream(message, line, type)) return;
     if (type === "system" && message.subtype === "init") {
       if (message.apiKeySource !== "none") return this.fail(new Error("Claude stream process did not use subscription OAuth"));
       return;
@@ -3003,8 +3021,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (event?.type === "message_start") {
         const assistant = record(event.message);
         const userUuid = stringField(message, "user_message_uuid");
-        if (main && assistant?.role === "assistant" && this.replaysStoredInput(userUuid)) {
+        const messageId = stringField(assistant, "id");
+        if (main && assistant?.role === "assistant" && this.replaysMessage(messageId, userUuid)) {
+          this.rememberReplay(messageId, userUuid);
           this.assistantCandidate = "replay";
+          return;
+        }
+        // Stored work could still be replayed here, and only the assistant frame
+        // that ends this stream may name its input. Write none of it before then.
+        if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()) {
+          this.heldStream = { messageId, lines: [line], bytes: line.length, stopped: false, timer: null };
+          this.armHeldStreamTimer(this.heldStream);
           return;
         }
         this.assistantCandidate = main && assistant?.role === "assistant" && !this.manualCompaction
@@ -3039,7 +3066,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       const assistant = record(message.message);
       if (this.mainAssistantEnvelope(message) && assistant?.role === "assistant") {
         const userUuid = stringField(message, "user_message_uuid");
-        if (this.replaysStoredInput(userUuid)) return;
+        const messageId = stringField(assistant, "id");
+        // Decide before this frame can change the running turn or emit any text.
+        if (this.replaysMessage(messageId, userUuid)) {
+          this.rememberReplay(messageId, userUuid);
+          return;
+        }
         if (Array.isArray(assistant.content) && assistant.content.some(block => this.meaningfulAssistantBlock(block))) {
           this.startBackgroundTurn(stringField(assistant, "id"), userUuid);
         }
@@ -3134,22 +3166,128 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   // Delivery proof can precede its turn end in the event ledger. Keep a
   // replay's text and input identity out of any different live turn.
   private replaysStoredInput(userUuid: string | null): boolean {
-    if (!this.startup || !userUuid) return false;
+    if (!userUuid) return false;
     return this.deliveries.some(state => {
       const proof = state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary;
       return proof && ("inputUuids" in proof ? proof.inputUuids.includes(userUuid) : proof.inputUuid === userUuid);
     });
   }
 
+  private backgroundTurnIdFor(messageId: string): string {
+    const token = `message:${messageId}`;
+    return `${CLAUDE_BACKGROUND_TURN_PREFIX}${crypto.createHash("sha256").update(JSON.stringify([this.identity.sessionId, token])).digest("hex")}`;
+  }
+
+  /** The message the newest completed turn was derived from; no later frame of it can begin a turn. */
+  private completedMessage(messageId: string | null): boolean {
+    return messageId !== null && this.lastResultUuid !== null && this.backgroundTurnIdFor(messageId) === this.lastResultTurnId;
+  }
+
+  /**
+   * Whether a main-thread assistant message is one an earlier generation already
+   * answered. The decision keys on message identity: whichever frame of a message
+   * (its stream start, its stream deltas, its full assistant frame) is seen first
+   * settles all the others, across discovery completion. While discovery is
+   * pending an input a stored proof names, or the message the newest completed
+   * turn was derived from, identifies a replay.
+   */
+  private replaysMessage(messageId: string | null, userUuid: string | null, provisional = false): boolean {
+    if (messageId && this.replayedIdentities.has(`message:${messageId}`) || userUuid && this.replayedIdentities.has(`input:${userUuid}`)) return true;
+    if (this.completedMessage(messageId)) return true;
+    return (this.startup !== null || provisional) && this.replaysStoredInput(userUuid);
+  }
+
+  private rememberReplay(messageId: string | null, userUuid: string | null): void {
+    for (const key of [messageId && `message:${messageId}`, userUuid && this.replaysStoredInput(userUuid) && `input:${userUuid}`]) {
+      if (!key) continue;
+      this.replayedIdentities.delete(key);
+      this.replayedIdentities.add(key);
+    }
+    while (this.replayedIdentities.size > REPLAYED_IDENTITY_LIMIT) this.replayedIdentities.delete(this.replayedIdentities.values().next().value!);
+  }
+
+  /** A stored delivery proof or a completed turn exists that the resumed CLI could replay. */
+  private mayReplayStoredWork(): boolean {
+    return this.lastResultUuid !== null || this.deliveries.some(state => state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary);
+  }
+
+  private armHeldStreamTimer(held: HeldStream): void {
+    if (held.timer) clearTimeout(held.timer);
+    held.timer = setTimeout(() => {
+      held.timer = null;
+      if (this.heldStream !== held) return;
+      const flush = () => { if (this.heldStream === held) this.flushHeldStream(); };
+      if (this.nativeWriter) void this.enqueueNative(async () => flush(), false).catch(error => this.noteNativeFailure("reducer", error));
+      else flush();
+    }, this.heldStreamMs);
+    held.timer.unref?.();
+  }
+
+  /**
+   * Takes a frame that continues a held stream, or resolves the hold with it.
+   * The assistant frame ending the stream either proves a replay, which drops
+   * every held frame unwritten, or proves nothing, which writes them first, in
+   * order, as the live stream they must be. Any other frame, and a held stream
+   * past its size or time bound, is live as well.
+   */
+  private resolveHeldStream(message: JsonObject, line: string, type: string | null): boolean {
+    const held = this.heldStream!;
+    const main = this.mainAssistantEnvelope(message);
+    if (type === "stream_event" && main && !held.stopped) {
+      const kind = stringField(record(message.event), "type");
+      if (kind !== "message_start" && held.lines.length < HELD_STREAM_FRAMES && held.bytes + line.length <= HELD_STREAM_BYTES) {
+        held.lines.push(line);
+        held.bytes += line.length;
+        if (kind === "message_stop") held.stopped = true;
+        this.armHeldStreamTimer(held);
+        return true;
+      }
+    }
+    if (type === "assistant" && main) {
+      const assistant = record(message.message);
+      const messageId = stringField(assistant, "id");
+      const userUuid = stringField(message, "user_message_uuid");
+      if (assistant?.role === "assistant" && (!held.messageId || !messageId || messageId === held.messageId)
+        && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) {
+        this.rememberReplay(messageId ?? held.messageId, userUuid);
+        this.discardHeldStream();
+        return true;
+      }
+    }
+    // Answers to the host's own requests and status frames say nothing about the stream.
+    if (type === "user" || type === "result" || type === "control_request" || type === "control_cancel_request"
+      || type === "stream_event" || type === "assistant") this.flushHeldStream();
+    return false;
+  }
+
+  private flushHeldStream(): void {
+    const held = this.heldStream;
+    if (!held) return;
+    this.heldStream = null;
+    if (held.timer) clearTimeout(held.timer);
+    for (const line of held.lines) {
+      if (this.dead || this.released) return;
+      this.acceptMessage(line, true);
+    }
+  }
+
+  private discardHeldStream(): void {
+    const held = this.heldStream;
+    this.heldStream = null;
+    if (held?.timer) clearTimeout(held.timer);
+  }
+
   private startBackgroundTurn(messageId: string | null, userUuid: string | null): void {
     if (this.manualCompaction || this.unavailable(true)) return;
+    // The message the newest completed turn came from owns no new turn and gives
+    // no running turn its input identity.
+    if (this.completedMessage(messageId)) return;
     if (this.activeTurnId) {
       this.activeUserUuid ??= userUuid;
       return;
     }
     const token = messageId ? `message:${messageId}` : `sequence:${(this.startup?.pending.at(-1)?.seq ?? this.cursor) + 1}`;
     const digest = crypto.createHash("sha256").update(JSON.stringify([this.identity.sessionId, token])).digest("hex");
-    if (this.startup && messageId && this.lastResultUuid && `${CLAUDE_BACKGROUND_TURN_PREFIX}${digest}` === this.lastResultTurnId) return;
     this.agentStateTurnStartedAt = Date.now();
     const follower = this.deliveries.find(state => state.entry.id === this.turnQueue[0]);
     // Actual assistant work after an incomplete boundary can start the next
@@ -3255,6 +3393,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private async releaseAndReap(): Promise<void> {
     this.releasing = true;
+    // Text no frame has yet attributed was never written, and a released host writes none.
+    this.discardHeldStream();
     /* Pending work hears "released" only from `finishRelease`, once the child
        is reaped. A stop that cannot prove the child ended says so instead, so
        no receipt reads "released" beside a process still writing (#2790). */
@@ -3305,6 +3445,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** Settle only the turn whose start was published. Queued inputs retain
       their existing delivery evidence; termination cannot confirm them. */
   private endActiveTurn(): void {
+    this.discardHeldStream();
     this.assistantCandidate = null;
     this.activeUserUuid = null;
     this.manualCompaction = null;
@@ -3358,6 +3499,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private failWithoutLedger(error: Error): void {
+    this.discardHeldStream();
     this.assistantCandidate = null;
     this.activeUserUuid = null;
     this.manualCompaction = null;

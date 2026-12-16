@@ -2419,6 +2419,322 @@ describe("ClaudeStreamBrokerHost", () => {
     }
   });
 
+  /* The reply to the host's discovery request follows on the next event-loop turn,
+     after every frame the child sent with it has been read. */
+  function replyOnImmediate(frames: FakeClaude): void {
+    const reply = frames.emitJson.bind(frames);
+    frames.emitJson = (value: unknown) => {
+      if ((value as { type?: string }).type !== "control_response") return reply(value);
+      setImmediate(() => reply(value));
+    };
+  }
+  const streamStart = (sessionId: string, messageId: string, userUuid?: string) =>
+    ({ type: "stream_event", session_id: sessionId, ...(userUuid ? { user_message_uuid: userUuid } : {}),
+      event: { type: "message_start", message: { id: messageId, role: "assistant" } } });
+  const streamText = (sessionId: string, text: string) =>
+    ({ type: "stream_event", session_id: sessionId, event: { type: "content_block_delta", delta: { type: "text_delta", text } } });
+  const streamStop = (sessionId: string) => ({ type: "stream_event", session_id: sessionId, event: { type: "message_stop" } });
+  const unattributedAssistant = (sessionId: string, messageId: string, text: string) =>
+    ({ type: "assistant", session_id: sessionId, message: { id: messageId, role: "assistant", content: [{ type: "text", text }] } });
+  /** The turns that started, once each in order: a restart projection starts a live turn again behind an earlier completion. */
+  const startsOf = (home: string, sessionId: string) => [...new Set(
+    reread(home, sessionId).filter(event => event.kind === "turn-started").map(event => (event as { turnId: string }).turnId))];
+  const deltaText = (home: string, sessionId: string) =>
+    reread(home, sessionId).filter(event => event.kind === "delta").map(event => event.text).join("");
+
+  describe.each([
+    { writer: "a resumed CLI with no native writer", native: false },
+    { writer: "a bound native writer", native: true },
+  ])("a streamed replay is decided by message identity ($writer)", ({ native }) => {
+    const version = native ? "2.1.325" : "2.1.197";
+
+    test.each([
+      { when: "before the handshake", split: false, live: false },
+      { when: "across the handshake", split: true, live: false },
+      { when: "before the handshake beside a live turn", split: false, live: true },
+      { when: "across the handshake beside a live turn", split: true, live: true },
+    ])("a replay without an input on its stream start completes the stored turn once and adds no turn ($when)", async ({ split, live }) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stream-replay-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      const hosts: ClaudeStreamBrokerHost[] = [];
+      try {
+        const turnId = "confirmed-input";
+        const proof = await seedConfirmedResult(deliveries, sessionId, turnId);
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+        events.append(sessionId, { kind: "turn-started", turnId, seq: 2 });
+        const messageId = crypto.randomUUID();
+        const finish = (frames: FakeClaude) => {
+          frames.emitJson(assistantFrame(sessionId, messageId, proof.inputUuid, "old"));
+          frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: proof.resultUuid, user_message_uuids: [proof.inputUuid], result: "done" });
+        };
+        const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, frames => {
+          replyOnImmediate(frames);
+          if (live) frames.emitJson(textFrame(sessionId, "live work"));
+          frames.emitJson(streamStart(sessionId, messageId));
+          frames.emitJson(streamText(sessionId, "old"));
+          frames.emitJson(streamStop(sessionId));
+          if (!split) finish(frames);
+        }, nativeExtra(deliveries, version), native);
+        const host = await adopting;
+        hosts.push(host);
+        if (split) finish(child);
+        await handledThroughMarker(child, home, sessionId);
+        const liveTurn = startsOf(home, sessionId).at(-1)!;
+        expect(startsOf(home, sessionId)).toEqual(live ? [turnId, liveTurn] : [turnId]);
+        expect(terminals(home, sessionId).map(event => [event.turnId, event.status, event.claudeResultUuid])).toEqual([[turnId, "completed", proof.resultUuid]]);
+        expect(deltaText(home, sessionId)).toBe(live ? "live work" : "");
+        expect(await host.health()).toMatchObject(live ? { status: "active", activeTurnRef: liveTurn } : { status: "idle" });
+        if (live) {
+          // The unrelated turn still ends once with its own result.
+          const own = crypto.randomUUID();
+          child.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: own, result: "done" });
+          await until(() => terminals(home, sessionId).length === 2);
+          expect(terminals(home, sessionId).at(-1)).toMatchObject({ turnId: liveTurn, status: "completed", claudeResultUuid: own });
+          expect(await host.health()).toMatchObject({ status: "idle" });
+        }
+        const settled = reread(home, sessionId).length;
+        await host.release();
+        hosts.pop();
+        // Release writes no error end and no turn of the replay, and a reopened host is idle.
+        expect(reread(home, sessionId).slice(settled).filter(event => event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "delta")).toEqual([]);
+        expect(terminals(home, sessionId).filter(event => event.status === "error")).toEqual([]);
+        const reopened = await (await adoptWithEarlyFrames(home, sessionId, events, reread(home, sessionId).at(-1)!.seq, () => {}, nativeExtra(deliveries, version), native)).adopting;
+        hosts.push(reopened);
+        expect(await reopened.health()).toMatchObject({ status: "idle" });
+        expect(terminals(home, sessionId)).toHaveLength(live ? 2 : 1);
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        for (const host of hosts) await host.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    test.each([
+      { when: "a replay inside the handshake", split: false, form: "assistant" },
+      { when: "a replay streamed inside the handshake", split: false, form: "stream" },
+      { when: "a stream before the handshake and its full assistant after it", split: true, form: "stream" },
+    ])("a replayed completed message beside a live turn gives it no text, input or result ($when)", async ({ split, form }) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-completed-replay-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      const hosts: ClaudeStreamBrokerHost[] = [];
+      try {
+        const [messageA, userU, resultR, liveMessage, userV] = Array.from({ length: 5 }, () => crypto.randomUUID());
+        const turnA = backgroundTurnFor(sessionId, messageA!);
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+        events.append(sessionId, { kind: "turn-started", turnId: turnA, seq: 2 });
+        events.append(sessionId, { kind: "turn-ended", turnId: turnA, status: "completed", claudeResultUuid: resultR!, seq: 3 });
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 4 });
+        const replayStream = (frames: FakeClaude) => {
+          frames.emitJson(streamStart(sessionId, messageA!));
+          frames.emitJson(streamText(sessionId, "old"));
+          frames.emitJson(streamStop(sessionId));
+        };
+        const replayDone = (frames: FakeClaude) => {
+          frames.emitJson(assistantFrame(sessionId, messageA!, userU!, "old"));
+          frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: resultR, user_message_uuid: userU, result: "done" });
+        };
+        const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 4, frames => {
+          replyOnImmediate(frames);
+          frames.emitJson(unattributedAssistant(sessionId, liveMessage!, "live B"));
+          if (form === "stream") replayStream(frames);
+          if (!split) replayDone(frames);
+        }, nativeExtra(new FileClaudeDeliveryLedger(path.join(home, "deliveries")), native ? "2.1.325" : "2.1.197"), native);
+        const host = await adopting;
+        hosts.push(host);
+        if (split) replayDone(child);
+        child.emitJson({ type: "result", subtype: "success", session_id: sessionId, user_message_uuid: userV, uuid: "fresh-b", result: "done" });
+        await handledThroughMarker(child, home, sessionId);
+        const liveTurn = backgroundTurnFor(sessionId, liveMessage!);
+        expect(startsOf(home, sessionId)).toEqual([turnA, liveTurn]);
+        // Only the live turn has its text, and only its own result ends it; the replayed result stays unique.
+        expect(deltaText(home, sessionId)).toBe("live B");
+        expect(reread(home, sessionId).filter(event => event.kind === "delta").every(event => event.turnId === liveTurn)).toBe(true);
+        expect(terminals(home, sessionId).map(event => [event.turnId, event.status, event.claudeResultUuid])).toEqual([
+          [turnA, "completed", resultR], [liveTurn, "completed", "fresh-b"],
+        ]);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        for (const host of hosts) await host.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    test.each([
+      { form: "assistant frame" },
+      { form: "stream and assistant frames" },
+    ])("a replayed completed message alone adds no turn, text or item ($form)", async ({ form }) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-completed-alone-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      let host: ClaudeStreamBrokerHost | undefined;
+      try {
+        const [messageA, userU, resultR] = Array.from({ length: 3 }, () => crypto.randomUUID());
+        const turnA = backgroundTurnFor(sessionId, messageA!);
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+        events.append(sessionId, { kind: "turn-started", turnId: turnA, seq: 2 });
+        events.append(sessionId, { kind: "turn-ended", turnId: turnA, status: "completed", claudeResultUuid: resultR!, seq: 3 });
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 4 });
+        const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 4, frames => {
+          replyOnImmediate(frames);
+          if (form !== "assistant frame") {
+            frames.emitJson(streamStart(sessionId, messageA!));
+            frames.emitJson(streamText(sessionId, "old"));
+            frames.emitJson(streamStop(sessionId));
+          }
+          frames.emitJson(assistantFrame(sessionId, messageA!, userU!, "old"));
+          frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: resultR, user_message_uuid: userU, result: "done" });
+        }, nativeExtra(new FileClaudeDeliveryLedger(path.join(home, "deliveries")), native ? "2.1.325" : "2.1.197"), native);
+        host = await adopting;
+        await handledThroughMarker(child, home, sessionId);
+        expect(startsOf(home, sessionId)).toEqual([turnA]);
+        expect(deltaText(home, sessionId)).toBe("");
+        expect(reread(home, sessionId).filter(event => event.kind === "item" && (event.item as { type?: string } | undefined)?.type === "assistant")).toEqual([]);
+        expect(terminals(home, sessionId)).toHaveLength(1);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        await host?.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    test("an ordinary stream during discovery is written whole, in order, once, and ends with its own result", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stream-live-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      let host: ClaudeStreamBrokerHost | undefined;
+      try {
+        // Stored work exists, so the stream must wait for the frame that proves it is not a replay of it.
+        const proof = await seedConfirmedResult(deliveries, sessionId, "confirmed-input");
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+        events.append(sessionId, { kind: "turn-started", turnId: "confirmed-input", seq: 2 });
+        const messageId = crypto.randomUUID();
+        const toolUse = { type: "tool_use", id: "toolu_live", name: "Bash", input: { command: "true" } };
+        const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, frames => {
+          replyOnImmediate(frames);
+          frames.emitJson(streamStart(sessionId, messageId));
+          frames.emitJson(streamText(sessionId, "run "));
+          frames.emitJson({ type: "stream_event", session_id: sessionId, event: { type: "content_block_start", index: 1, content_block: toolUse } });
+          frames.emitJson({ type: "stream_event", session_id: sessionId, event: { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } } });
+          frames.emitJson(streamText(sessionId, "it"));
+          frames.emitJson(streamStop(sessionId));
+          frames.emitJson({ type: "assistant", session_id: sessionId, message: { id: messageId, role: "assistant", content: [{ type: "text", text: "run it" }, toolUse] } });
+        }, nativeExtra(deliveries, version), native);
+        host = await adopting;
+        await handledThroughMarker(child, home, sessionId);
+        const liveTurn = backgroundTurnFor(sessionId, messageId);
+        const stored = reread(home, sessionId);
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", liveTurn]);
+        expect(stored.filter(event => event.kind === "delta").map(event => [event.turnId, event.text])).toEqual([[liveTurn, "run "], [liveTurn, "it"]]);
+        // Held frames reach the ledger after the turn that owns them started, before the assistant item.
+        const startIndex = stored.findIndex(event => event.kind === "turn-started" && event.turnId === liveTurn);
+        const firstDelta = stored.findIndex(event => event.kind === "delta");
+        const assistantItem = stored.findIndex(event => event.kind === "item" && (event.item as { type?: string } | undefined)?.type === "assistant");
+        expect(startIndex).toBeGreaterThan(-1);
+        expect(firstDelta).toBeGreaterThan(startIndex);
+        expect(assistantItem).toBeGreaterThan(firstDelta);
+        expect(stored.filter(event => event.kind === "delta" && event.turnId === "unknown")).toEqual([]);
+        child.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: proof.resultUuid, user_message_uuids: [proof.inputUuid], result: "done" });
+        const own = crypto.randomUUID();
+        child.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: own, result: "done" });
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === own));
+        expect(terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid])).toEqual([["confirmed-input", proof.resultUuid], [liveTurn, own]]);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        await host?.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    test("a held stream past its size bound is written live in order and a later frame of it adds no turn or text", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stream-overflow-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      let host: ClaudeStreamBrokerHost | undefined;
+      try {
+        await seedConfirmedResult(deliveries, sessionId, "confirmed-input");
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+        events.append(sessionId, { kind: "turn-started", turnId: "confirmed-input", seq: 2 });
+        const messageId = crypto.randomUUID();
+        const chunks = Array.from({ length: 6 }, (_, index) => `${index}`.repeat(60_000));
+        const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, frames => {
+          replyOnImmediate(frames);
+          frames.emitJson(streamStart(sessionId, messageId));
+          for (const chunk of chunks) frames.emitJson(streamText(sessionId, chunk));
+        }, nativeExtra(deliveries, version), native);
+        host = await adopting;
+        child.emitJson(streamStop(sessionId));
+        await handledThroughMarker(child, home, sessionId);
+        const liveTurn = backgroundTurnFor(sessionId, messageId);
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", liveTurn]);
+        expect(deltaText(home, sessionId)).toBe(chunks.join(""));
+        expect(reread(home, sessionId).filter(event => event.kind === "delta" && event.turnId !== liveTurn)).toEqual([]);
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        await host?.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    test("a held stream no frame attributes is written live after its bound and released hosts write none of it", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stream-held-"));
+      const sessionId = crypto.randomUUID();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      const hosts: ClaudeStreamBrokerHost[] = [];
+      try {
+        await seedConfirmedResult(deliveries, sessionId, "confirmed-input");
+        events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+        events.append(sessionId, { kind: "turn-started", turnId: "confirmed-input", seq: 2 });
+        for (const [heldStreamMs, released] of [[40, false], [60_000, true]] as const) {
+          const messageId = crypto.randomUUID();
+          const before = reread(home, sessionId).length;
+          const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, before, frames => {
+            replyOnImmediate(frames);
+            frames.emitJson(streamStart(sessionId, messageId));
+            frames.emitJson(streamText(sessionId, `text ${heldStreamMs}`));
+          }, { ...nativeExtra(deliveries, version), heldStreamMs }, native);
+          const host = await adopting;
+          hosts.push(host);
+          if (released) {
+            expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta")).toEqual([]);
+            await host.release();
+            hosts.pop();
+            expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta" || event.kind === "turn-started")).toEqual([]);
+          } else {
+            await until(() => deltaText(home, sessionId).includes(`text ${heldStreamMs}`));
+            expect(startsOf(home, sessionId)).toContain(backgroundTurnFor(sessionId, messageId));
+            await host.release();
+            hosts.pop();
+          }
+        }
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        for (const host of hosts) await host.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+  });
+
   /** All delta text and sequences `host.attach(after)` yields up to the ledger's tail. */
   async function attachedText(host: ClaudeStreamBrokerHost, after: number, last: number, stream = host.attach(after)) {
     const attached = stream[Symbol.asyncIterator]();
