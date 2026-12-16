@@ -722,7 +722,9 @@ test.each(["completed", "open"] as const)("a held restart proposal waits for led
         conversationRestartCut: production.conversationRestartCut,
         conversationRestartCutHeld: production.conversationRestartCutHeld,
         stopInterruptedStageAgent: async (...args) => { stops += 1; return production.stopInterruptedStageAgent!(...args); },
-        conversationHostUnavailableSince: async () => new Date(Date.now() - 5 * 60_000).toISOString(),
+        /* Within the bounded restart hold: past it, a gone host is replaced
+           whatever the evidence reads (engine.succession.test.ts). */
+        conversationHostUnavailableSince: async () => new Date(Date.parse(h.ports.now()) - 90_000).toISOString(),
       };
       for (let tick = 0; tick < 3; tick += 1) await tickPipelines([entry(transcriptPath)], ports);
       expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
