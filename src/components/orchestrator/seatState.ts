@@ -763,7 +763,7 @@ export function deriveOrchestratorPanelState(input: {
     const gone = input.incumbentFresh && incumbent?.designated && incumbent.liveness?.hostState === "gone"
       && incumbent.conversationId === active.conversationId && file?.conversationId === active.conversationId
       && file.path === incumbent.transcriptPath && file.proc !== "running" && !file.controlHost
-      && (input.surface === "structured" || input.surface === "unresolved");
+      && seatHostClaimed(input.surface);
     const liveness = input.transcriptMissing ? "missing" : seatLivenessOf({
       file: input.file,
       surface: gone ? "dead" : input.surface,
@@ -944,6 +944,12 @@ export function deriveRotateDraftState(input: {
  * Applied to `live` only. `stalled`, `resumable` and `dead` are stronger
  * statements about the HOST, and an idle turn does not soften any of them.
  */
+/** The runtime snapshot still claims a host for the seat: the one surface a
+    fresh incumbent read reporting the engine gone may override. */
+export function seatHostClaimed(surface: StripSurface | null): boolean {
+  return surface === "structured" || surface === "unresolved";
+}
+
 export function seatLivenessOf(input: {
   file: FileEntry | null;
   surface: StripSurface | null;
