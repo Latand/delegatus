@@ -624,3 +624,81 @@ test("Claude result correlation round-trips with legacy rows and repairs a torn 
     expect(new FileRuntimeEventStore(directory).load("session").at(-1)).toEqual(bounded);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+function pinFixture(seeded: number) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pinned-tail-events-"));
+  const threadId = `thread-${seeded}`;
+  const store = new FileRuntimeEventStore(directory);
+  for (let seq = 1; seq <= seeded; seq++) store.append(threadId, { kind: "session-status", status: "idle", seq });
+  return { directory, threadId, store, file: store.ledgerPath(threadId) };
+}
+const cachedEvents = (store: FileRuntimeEventStore, threadId: string) =>
+  (globalThis as { __llvRuntimeEventLedgers?: Map<string, { events: unknown[] }> })
+    .__llvRuntimeEventLedgers?.get(store.ledgerPath(threadId))?.events.length ?? 0;
+
+test("a pinned append tail frees the parsed ledger and appends without reading it again", () => {
+  const { directory, threadId, store } = pinFixture(5);
+  try {
+    store.load(threadId);
+    expect(cachedEvents(store, threadId)).toBe(5);
+    store.pinAppendTail(threadId, 5);
+    expect(cachedEvents(store, threadId)).toBe(0);
+    const load = spyOn(store, "load");
+    for (let seq = 6; seq <= 20; seq++) store.append(threadId, { kind: "session-status", status: "idle", seq });
+    expect(load).not.toHaveBeenCalled();
+    expect(cachedEvents(store, threadId)).toBe(0);
+    expect(new FileRuntimeEventStore(directory).load(threadId).map(event => event.seq)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+    // The tail is the validated one: a gap is still refused without a replay.
+    expect(() => store.append(threadId, { kind: "session-status", status: "idle", seq: 22 })).toThrow("sequence gap after 20");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("evicting the parsed ledger keeps the stat-validated append tail", () => {
+  const { directory, threadId, store } = pinFixture(3);
+  try {
+    store.append(threadId, { kind: "session-status", status: "idle", seq: 4 });
+    expect(cachedEvents(store, threadId)).toBe(0);
+    store.load(threadId);
+    expect(cachedEvents(store, threadId)).toBe(4);
+    store.evictParsed(threadId);
+    expect(cachedEvents(store, threadId)).toBe(0);
+    const load = spyOn(store, "load");
+    store.append(threadId, { kind: "session-status", status: "idle", seq: 5 });
+    expect(load).not.toHaveBeenCalled();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test.each([
+  { name: "unlinked", damage: (file: string) => fs.unlinkSync(file), left: undefined },
+  { name: "truncated to zero bytes", damage: (file: string) => fs.truncateSync(file, 0), left: "" },
+  { name: "replaced by a shorter ledger", left: `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n`,
+    damage: (file: string) => fs.writeFileSync(file, `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n`) },
+  { name: "replaced by a shorter ledger with a torn final record", left: `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n{"kind"`,
+    damage: (file: string) => fs.writeFileSync(file, `${JSON.stringify({ kind: "session-status", status: "idle", seq: 1 })}\n{"kind"`) },
+])("a pinned ledger $name refuses the next append and leaves what is on disk untouched", ({ damage, left }) => {
+  const { directory, threadId, store, file } = pinFixture(3);
+  try {
+    store.load(threadId);
+    store.pinAppendTail(threadId, 3);
+    damage(file);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(() => store.append(threadId, { kind: "session-status", status: "idle", seq: 4 })).toThrow("lost the 3 records pinned");
+      expect(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined).toBe(left);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a ledger pinned empty starts at any sequence and a later pin replaces the fence", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pinned-empty-events-"));
+  try {
+    const store = new FileRuntimeEventStore(directory);
+    store.pinAppendTail("thread", 0);
+    store.append("thread", { kind: "session-status", status: "idle", seq: 6 });
+    store.pinAppendTail("thread", 6);
+    fs.unlinkSync(store.ledgerPath("thread"));
+    expect(() => store.append("thread", { kind: "session-status", status: "idle", seq: 7 })).toThrow("lost the 6 records pinned");
+    store.pinAppendTail("thread", 0);
+    store.append("thread", { kind: "session-status", status: "idle", seq: 7 });
+    expect(store.load("thread").map(event => event.seq)).toEqual([7]);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

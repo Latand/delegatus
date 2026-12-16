@@ -23,6 +23,15 @@ export interface RuntimeEventStore {
   ledgerPath?(threadId: string): string;
   /** Drop any cached copy/tail for this thread so the next read reloads from disk. */
   invalidate?(threadId: string): void;
+  /**
+   * Free the parsed copy of this ledger and keep the validated append tail, so
+   * the next append does not read the file again. Appends from then on refuse a
+   * file that no longer holds `tailSeq` records or more, and refuse to create
+   * one. A store without it is only ever asked `invalidate`.
+   */
+  pinAppendTail?(threadId: string, tailSeq: number): void;
+  /** Drop only the parsed copy; the stat-validated append tail stays. */
+  evictParsed?(threadId: string): void;
 }
 
 export interface RuntimeEventCursorRecoveryDiagnostic {
@@ -831,6 +840,8 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
   private readonly timingGaps = new Set<string>();
   private timingOverflow = false;
   private readonly tails = new Map<string, { lastSeq: number; bytes: number; identity: LedgerIdentity }>();
+  /** Least tail an append may extend, per thread; set by `pinAppendTail`. */
+  private readonly floors = new Map<string, number>();
 
   constructor(private readonly directory = statePath("structured-host-events")) {}
 
@@ -841,6 +852,39 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
   invalidate(threadId: string): void {
     this.tails.delete(threadId);
     forgetLedger(this.filename(threadId));
+  }
+
+  evictParsed(threadId: string): void {
+    forgetLedger(this.filename(threadId));
+  }
+
+  /* The caller has just loaded this ledger and holds `tailSeq` as its last
+     sequence. Its parsed copy is freed, the append tail it implies is kept
+     under the file's stat identity, and appends refuse to extend a file that
+     lost records since: a truncated or replaced file would otherwise accept the
+     next sequence as the start of a ledger. Zero pins nothing. */
+  pinAppendTail(threadId: string, tailSeq: number): void {
+    const filename = this.filename(threadId);
+    if (tailSeq > 0) this.floors.set(threadId, tailSeq); else this.floors.delete(threadId);
+    this.tails.delete(threadId);
+    try {
+      const stats = fs.statSync(filename);
+      const identity = ledgerIdentity(stats);
+      const cached = ledgerCache().get(filename);
+      if (cached && sameLedgerIdentity(cached.identity, identity) && (cached.events.at(-1)?.seq ?? 0) === tailSeq) {
+        let terminated = stats.size === 0;
+        if (!terminated) {
+          const fd = fs.openSync(filename, "r");
+          try {
+            const last = Buffer.allocUnsafe(1);
+            terminated = fs.readSync(fd, last, 0, 1, stats.size - 1) === 1 && last[0] === 0x0a;
+          } finally { fs.closeSync(fd); }
+        }
+        // An unterminated final record is repaired by the first append's replay.
+        if (terminated) this.tails.set(threadId, { lastSeq: tailSeq, bytes: stats.size, identity });
+      }
+    } catch { /* no file or unreadable: the first append replays it */ }
+    forgetLedger(filename);
   }
 
   load(threadId: string): RuntimeEvent[] {
@@ -943,8 +987,11 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
 
   append(threadId: string, event: RuntimeEvent): void {
     if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
-    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const floor = this.floors.get(threadId) ?? 0;
     const filename = this.filename(threadId);
+    // A ledger pinned with records never restarts: opening it would create it.
+    if (floor > 0 && !fs.existsSync(filename)) throw new Error(`runtime event ledger lost the ${floor} records pinned before this append`);
+    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const fd = fs.openSync(filename, "a+", 0o600);
     try {
       const beforeStat = fs.fstatSync(fd);
@@ -952,7 +999,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
       if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity)) {
-        tail = this.reconcileTail(threadId, filename, fd);
+        tail = this.reconcileTail(threadId, filename, fd, floor);
         beforeIdentity = tail.identity;
       }
       if (tail.lastSeq > 0 && event.seq !== tail.lastSeq + 1) {
@@ -990,14 +1037,18 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
   /* First touch of a ledger, or any on-disk divergence from the owned tail
      (a torn crash tail, external replacement or truncation), replays the file
      once to re-establish the durable tail and repair an unterminated final record. */
-  private reconcileTail(threadId: string, filename: string, fd: number): { lastSeq: number; bytes: number; identity: LedgerIdentity } {
+  private reconcileTail(threadId: string, filename: string, fd: number, floor = 0): { lastSeq: number; bytes: number; identity: LedgerIdentity } {
+    const lost = () => new Error(`runtime event ledger lost the ${floor} records pinned before this append`);
     const initialStat = fs.fstatSync(fd);
     if (initialStat.size === 0) {
+      if (floor > 0) throw lost();
       const empty = { lastSeq: 0, bytes: 0, identity: ledgerIdentity(initialStat) };
       this.tails.set(threadId, empty);
       return empty;
     }
     const events = this.load(threadId);
+    // Refuse before the torn-tail repair below writes to a file that lost records.
+    if ((events.at(-1)?.seq ?? 0) < floor) throw lost();
     const size = fs.fstatSync(fd).size;
     const trailingByte = Buffer.allocUnsafe(1);
     const terminated = size > 0 && fs.readSync(fd, trailingByte, 0, 1, size - 1) === 1 && trailingByte[0] === 0x0a;

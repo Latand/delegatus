@@ -1280,11 +1280,19 @@ describe("ClaudeStreamBrokerHost", () => {
   test.each([
     { name: "truncated to zero bytes during quiet discovery", seeded: 1, rewrite: (file: string) => fs.truncateSync(file, 0), early: false },
     { name: "truncated to zero bytes before an early event", seeded: 1, rewrite: (file: string) => fs.truncateSync(file, 0), early: true },
+    { name: "truncated to zero bytes before an early event with a lagging registry cursor", seeded: 1, cursor: 0,
+      rewrite: (file: string) => fs.truncateSync(file, 0), early: true },
     { name: "truncated to a shorter prefix during quiet discovery", seeded: 3,
       rewrite: (file: string) => fs.writeFileSync(file, fs.readFileSync(file, "utf8").split("\n")[0] + "\n"), early: false },
+    { name: "truncated to a shorter prefix before an early event", seeded: 3,
+      rewrite: (file: string) => fs.writeFileSync(file, fs.readFileSync(file, "utf8").split("\n")[0] + "\n"), early: true },
     { name: "rewritten with the same sequences during quiet discovery", seeded: 1,
       rewrite: (file: string) => fs.writeFileSync(file, JSON.stringify({ kind: "session-status", status: "dead", seq: 1 }) + "\n"), early: false },
-  ])("refuses startup when the pinned ledger is $name", async ({ seeded, rewrite, early }) => {
+    { name: "unlinked during quiet discovery", seeded: 1, rewrite: (file: string) => fs.unlinkSync(file), early: false },
+    { name: "unlinked before an early event", seeded: 1, rewrite: (file: string) => fs.unlinkSync(file), early: true },
+    { name: "unlinked before an early event with a lagging registry cursor", seeded: 1, cursor: 0,
+      rewrite: (file: string) => fs.unlinkSync(file), early: true },
+  ])("refuses startup when the pinned ledger is $name", async ({ seeded, rewrite, early, cursor }) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-truncated-"));
     const sessionId = crypto.randomUUID();
     const events = new FileRuntimeEventStore(path.join(home, "events"));
@@ -1293,28 +1301,290 @@ describe("ClaudeStreamBrokerHost", () => {
       for (let seq = 1; seq <= seeded; seq++) events.append(sessionId, { kind: "session-status", status: "idle", seq });
       const filename = events.ledgerPath(sessionId);
       let rewritten: Buffer<ArrayBuffer> | undefined;
-      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, seeded, frames => {
+      const registryCursor = cursor ?? seeded;
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, registryCursor, frames => {
         rewrite(filename);
-        if (!early) rewritten = fs.readFileSync(filename);
-        else frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "late" }] } });
+        rewritten = fs.existsSync(filename) ? fs.readFileSync(filename) : undefined;
+        if (early) frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "late" }] } });
       });
-      await expect(adopting).rejects.toThrow(early ? "lost events recorded before Claude discovery" : /runtime event ledger/);
-      // Startup published no idle status: after the rewrite the ledger holds only
-      // the current child's early events and at most the refused startup's own
-      // release marker, which the ledger accepts only where it is contiguous.
-      const after = fs.readFileSync(filename);
-      if (rewritten) expect(after.subarray(0, rewritten.length).equals(rewritten)).toBe(true);
-      const left = after.subarray(rewritten?.length ?? 0).toString("utf8").split("\n").filter(Boolean)
-        .map(line => JSON.parse(line) as RuntimeEvent);
-      const statuses = left.filter(event => event.kind === "session-status");
-      expect(statuses.every(event => event.status === "unhosted")).toBe(true);
-      expect(statuses.length).toBeLessThanOrEqual(1);
-      if (early) expect(left[0]?.seq).toBe(seeded + 1);
-      else expect(left).toEqual(statuses);
+      await expect(adopting).rejects.toThrow(early ? /runtime event ledger lost the \d+ records pinned/ : /runtime event ledger/);
+      // The refused startup writes nothing more: neither an early event on top of
+      // the replacement nor the release marker of its own cleanup, which would
+      // otherwise start the file at a later sequence and look like a ledger.
+      const after = fs.existsSync(filename) ? fs.readFileSync(filename) : undefined;
+      expect(after === undefined ? undefined : after.equals(rewritten ?? Buffer.alloc(0))).toBe(rewritten === undefined ? undefined : true);
       expect(child.inputs.some(row => row.type === "user")).toBe(false);
+      expect(child.signals.length).toBeGreaterThan(0);
+      expect(killSpy).not.toHaveBeenCalled();
+      // A second adoption does not take the emptied file as a ledger, and a
+      // ledger that is gone starts empty at the registry cursor, with nothing
+      // of the refused attempt's suffix.
+      if (rewritten?.length === 0) {
+        const again = await adoptWithEarlyFrames(home, sessionId, events, registryCursor, () => {});
+        await expect(again.adopting).rejects.toThrow(/runtime event ledger/);
+      } else if (rewritten === undefined) {
+        const again = await adoptWithEarlyFrames(home, sessionId, events, registryCursor, () => {});
+        const second = await again.adopting;
+        try {
+          const left = reread(home, sessionId);
+          expect(left.map(event => [event.seq, event.kind])).toEqual([[Math.max(registryCursor, 0) + 1, "session-status"]]);
+        } finally { await second.release(); }
+      }
+    } finally {
+      killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses startup when a record the current child appended is rewritten before discovery ends", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-rewrite-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const filename = events.ledgerPath(sessionId);
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 1, frames => {
+        frames.emitJson({ type: "control_request", request_id: "live", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "true" } } });
+        // The reply follows the rewrite, so the host has appended the record by then.
+        const reply = frames.emitJson.bind(frames);
+        frames.emitJson = (value: unknown) => {
+          if ((value as { type?: string }).type !== "control_response") return reply(value);
+          setTimeout(() => {
+            const text = fs.readFileSync(filename, "utf8");
+            expect(text).toContain("\"id\":\"live\"");
+            fs.writeFileSync(filename, text.replace("\"id\":\"live\"", "\"id\":\"fake\""));
+            reply(value);
+          }, 25);
+        };
+      });
+      await expect(adopting).rejects.toThrow("holds records the Claude host did not append");
+      // Nothing is replayed or published for the request, and cleanup adds no record.
+      const left = fs.readFileSync(filename, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as RuntimeEvent);
+      expect(left.map(event => event.kind)).toEqual(["session-status", "attention"]);
+      expect(left[1]).toMatchObject({ id: "fake" });
+      expect(child.signals.length).toBeGreaterThan(0);
       expect(killSpy).not.toHaveBeenCalled();
     } finally {
       killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("keeps the current child's early turn running in the broker and in a journal replay", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-replay-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const journal = new RuntimeJournal(path.join(home, "runtime.sqlite"), { structuredHosts: true });
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    const conversationId = "conversation-early-turn";
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      // An earlier generation's turn never ended, and the registry cursor lags it.
+      events.append(sessionId, { kind: "turn-started", turnId: "previous-turn", seq: 2 });
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 0, frames => {
+        frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "early" }] } });
+      });
+      host = await adopting;
+      const stored = reread(home, sessionId);
+      expect(stored.filter(event => event.kind === "turn-ended")).toEqual([]);
+      expect(stored.map(event => event.seq)).toEqual(stored.map((_, index) => index + 1));
+      expect(stored.at(-1)).toMatchObject({ kind: "session-status", status: "active" });
+      expect(await host.health()).toMatchObject({ eventCursor: stored.length, status: "active" });
+      const current = (stored.findLast(event => event.kind === "turn-started") as { turnId: string }).turnId;
+      expect(current).not.toBe("previous-turn");
+
+      journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+        conversationId, sessionKey: { engine: "claude", sessionId }, hostKind: "claude-broker",
+        host: "hosted", turn: "idle", activeTurnId: null, capabilities: { steer: false, structuredAttention: true },
+      } });
+      for (const event of stored) {
+        const projected = projectEngineHostEvent(conversationId, `claude:${sessionId}`, event);
+        if (projected) journal.append(projected);
+      }
+      expect(journal.sessionState(conversationId)).toMatchObject({ turn: "running", activeTurnId: current });
+
+      // The early turn's real result still ends it, in the broker and in the replay.
+      child.emitJson({ type: "result", subtype: "success", session_id: sessionId, result: "done" });
+      await until(() => reread(home, sessionId).some(event => event.kind === "turn-ended"));
+      for (const event of reread(home, sessionId).filter(event => event.seq > stored.length)) {
+        const projected = projectEngineHostEvent(conversationId, `claude:${sessionId}`, event);
+        if (projected) journal.append(projected);
+      }
+      expect(journal.sessionState(conversationId)).toMatchObject({ turn: "idle", activeTurnId: null });
+      expect(await host.health()).toMatchObject({ status: "idle" });
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      journal.close?.();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([false, true])("holds no copy of the prior ledger while discovery is pending (early event: %p)", async early => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-heap-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const seeded = 40;
+      for (let seq = 1; seq <= seeded; seq++) events.append(sessionId, { kind: "session-status", status: "idle", seq });
+      const cached = () => (globalThis as { __llvRuntimeEventLedgers?: Map<string, { events: unknown[] }> })
+        .__llvRuntimeEventLedgers?.get(events.ledgerPath(sessionId))?.events.length ?? 0;
+      events.load(sessionId);
+      expect(cached()).toBeGreaterThan(0);
+      const held: number[] = [];
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, seeded, frames => {
+        if (early) frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "early" }] } });
+        // The reply follows the reading, after the host has handled the early event.
+        const reply = frames.emitJson.bind(frames);
+        frames.emitJson = (value: unknown) => {
+          if ((value as { type?: string }).type !== "control_response") return reply(value);
+          setTimeout(() => { held.push(cached()); reply(value); }, 25);
+        };
+      });
+      host = await adopting;
+      // No cached copy of the history crosses the wait, with or without an
+      // early write, which reads the whole ledger to find the tail it extends.
+      expect(held).toEqual([0]);
+      const stored = reread(home, sessionId);
+      expect(stored.map(event => event.seq)).toEqual(stored.map((_, index) => index + 1));
+      expect(stored.length).toBeGreaterThan(early ? seeded + 1 : seeded);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("early events separated by event-loop turns read the prior ledger once before and once after discovery", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-reads-"));
+    const sessionId = crypto.randomUUID();
+    let loads = 0;
+    class CountingStore extends FileRuntimeEventStore {
+      override load(threadId: string) { loads++; return super.load(threadId); }
+    }
+    const events = new CountingStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const seeded = 300;
+      for (let seq = 1; seq <= seeded; seq++) events.append(sessionId, { kind: "session-status", status: "idle", seq });
+      loads = 0;
+      const held: number[] = [];
+      const cached = () => (globalThis as { __llvRuntimeEventLedgers?: Map<string, { events: unknown[] }> })
+        .__llvRuntimeEventLedgers?.get(events.ledgerPath(sessionId))?.events.length ?? 0;
+      let separated!: Promise<void>;
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, seeded, frames => {
+        const reply = frames.emitJson.bind(frames);
+        let round = 0;
+        separated = new Promise(resolve => {
+          const next = () => {
+            if (round++ >= 16) return resolve();
+            reply({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: `early ${round}` }] } });
+            setImmediate(next);
+          };
+          next();
+        });
+        frames.emitJson = (value: unknown) => {
+          if ((value as { type?: string }).type !== "control_response") return reply(value);
+          void separated.then(() => { held.push(cached()); reply(value); });
+        };
+      });
+      host = await adopting;
+      // The first read pins the ledger; the second proves it after discovery.
+      // Each early write extends the tail the store validated, without a replay.
+      expect(loads).toBe(2);
+      expect(held).toEqual([0]);
+      const stored = reread(home, sessionId);
+      expect(stored.map(event => event.seq)).toEqual(stored.map((_, index) => index + 1));
+      expect(stored.filter(event => event.kind === "item").length).toBeGreaterThanOrEqual(16);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("projects an earlier durable completion once when a different turn starts during discovery", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-proof-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const journal = new RuntimeJournal(path.join(home, "runtime.sqlite"), { structuredHosts: true });
+    const conversationId = "conversation-earlier-proof";
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    const extra = {
+      deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
+    };
+    const hosts: ClaudeStreamBrokerHost[] = [];
+    try {
+      const entry = { id: "earlier-input", text: "fixture earlier input" };
+      const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
+        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+      const resultUuid = crypto.randomUUID();
+      await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
+      await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
+        contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
+      await deliveries.confirmNativeResult(sessionId, { ...native, resultUuid, inputUuids: [native.inputUuid], turnId: entry.id, status: "completed" });
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "turn-started", turnId: entry.id, seq: 2 });
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, frames => {
+        frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "other work" }] } });
+      }, extra);
+      const host = await adopting;
+      hosts.push(host);
+      const stored = reread(home, sessionId);
+      const current = (stored.findLast(event => event.kind === "turn-started") as { turnId: string }).turnId;
+      expect(current).not.toBe(entry.id);
+      // The earlier completion reaches the ledger, and so the event stream, once.
+      expect(stored.filter(event => event.kind === "turn-ended")).toEqual([
+        expect.objectContaining({ turnId: entry.id, status: "completed", claudeResultUuid: resultUuid }),
+      ]);
+      // It comes before the live turn's start in the replay, so it cannot close it.
+      expect(stored.at(-1)).toMatchObject({ kind: "session-status", status: "active" });
+      const ended = stored.findIndex(event => event.kind === "turn-ended");
+      expect(stored.slice(ended + 1).find(event => event.kind === "turn-started")).toMatchObject({ turnId: current });
+      expect(await host.health()).toMatchObject({ status: "active" });
+
+      journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+        conversationId, sessionKey: { engine: "claude", sessionId }, hostKind: "claude-broker",
+        host: "hosted", turn: "idle", activeTurnId: null, capabilities: { steer: false, structuredAttention: true },
+      } });
+      for (const event of stored) {
+        const projected = projectEngineHostEvent(conversationId, `claude:${sessionId}`, event);
+        if (projected) journal.append(projected);
+      }
+      expect(journal.sessionState(conversationId)).toMatchObject({ turn: "running", activeTurnId: current });
+
+      // The current turn's own result ends it and is a second, distinct completion.
+      child.emitJson({ type: "result", subtype: "success", session_id: sessionId, result: "done" });
+      await until(() => reread(home, sessionId).filter(event => event.kind === "turn-ended").length === 2);
+      for (const event of reread(home, sessionId).filter(event => event.seq > stored.length)) {
+        const projected = projectEngineHostEvent(conversationId, `claude:${sessionId}`, event);
+        if (projected) journal.append(projected);
+      }
+      const finished = reread(home, sessionId).filter(event => event.kind === "turn-ended");
+      expect(finished.map(event => (event as { turnId: string }).turnId)).toEqual([entry.id, current]);
+      expect(journal.sessionState(conversationId)).toMatchObject({ turn: "idle", activeTurnId: null });
+
+      // A later adoption finds the completion in the ledger and does not repeat it.
+      await host.release();
+      hosts.pop();
+      const again = await adoptWithEarlyFrames(home, sessionId, events, reread(home, sessionId).at(-1)!.seq, () => {}, extra);
+      hosts.push(await again.adopting);
+      expect(reread(home, sessionId).filter(event => event.kind === "turn-ended" && event.claudeResultUuid === resultUuid)).toHaveLength(1);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      for (const host of hosts) await host.release();
+      journal.close?.();
       fs.rmSync(home, { recursive: true, force: true });
     }
   });
@@ -1377,8 +1647,11 @@ describe("ClaudeStreamBrokerHost", () => {
       host = await adopting;
       const stored = reread(home, sessionId);
       const ended = stored.filter(event => event.kind === "turn-ended") as Array<{ turnId: string; status: string; seq: number }>;
-      // The earlier generation's turn is abandoned by the restart either way.
-      expect(ended.filter(event => event.turnId === entry.id)).toEqual([expect.objectContaining({ status: "error" })]);
+      // The earlier generation's turn is abandoned by the restart unless the
+      // current child's own turn is still running: a terminal after that start
+      // would end the running turn in any replay, and the start supersedes it.
+      expect(ended.filter(event => event.turnId === entry.id))
+        .toEqual(finishes ? [expect.objectContaining({ status: "error" })] : []);
       const current = ended.filter(event => event.turnId !== entry.id);
       // The current child's completion comes after the hold in ledger order and
       // releases it; work still running in the current child does not.
