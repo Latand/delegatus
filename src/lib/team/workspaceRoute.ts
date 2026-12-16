@@ -214,8 +214,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (key === "operationId" && route === "/api/runtime/delivery-progress") {
       const { readDeliveryProgress } = await import("@/lib/runtime/deliveryProgress");
       const record = readDeliveryProgress([value]).get(value);
-      if (record) projects.push(await workspaceConversationProject(record.conversationId));
-      else projects.push(null);
+      const { operationConversation } = await import("@/lib/runtime/operatorMessageDelivery");
+      const owner = operationConversation(agentRegistry(), value);
+      if (owner && record && owner !== record.conversationId) throw new WorkspaceRefusal("delivery owner mismatch");
+      const recipient = owner ?? record?.conversationId;
+      projects.push(recipient ? await workspaceConversationProject(recipient) : null);
     }
     if ((key === "keys" && route === "/api/attention/done") || (key === "done" && route === "/api/image")) {
       const { readDoneRows } = await import("@/lib/done/store");
