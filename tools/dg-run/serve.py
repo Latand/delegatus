@@ -27,6 +27,8 @@ from wire import CHUNK, VERSION, Download, ProtocolError, encode, frame, pack, r
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 ROOT = HOME / ".local/share/dg-run"
 BASE_IMAGE = "localhost/dg-run:20261216"
+VM_MODE = "vm:docker"
+VM_IMAGE_ID = "00ea6e5b960939dacf8bc94a50d316525986fec47e4ab38ee0116b58559959f5"
 def _identity():
     """Expected short host name and service account, from root-owned runner.json beside this file."""
     try:
@@ -146,6 +148,19 @@ def validate_link(target, depth):
             named = True
 
 
+def guest_space(rows):
+    """Estimated unpacked source plus one aligned block per directory."""
+    dirs = set()
+    size = 0
+    for row in rows:
+        size += ((max(1, row.get("n", 0)) + 4095) // 4096) * 4096
+        parent = row["p"].rpartition("/")[0]
+        while parent and parent not in dirs:
+            dirs.add(parent)
+            parent = parent.rpartition("/")[0]
+    return size + len(dirs)*4096
+
+
 def validate(req):
     require(isinstance(req, dict) and req.get("v") == VERSION, "update the dg-run client")
     require(req.get("action") in ("run", "status", "clean", "prune"), "unsupported operation")
@@ -180,10 +195,13 @@ def validate(req):
         return sizes, total
     argv = req["argv"]
     require(isinstance(argv, list) and argv and argv[0] and all(isinstance(x, str) and "\0" not in x for x in argv), "invalid command")
-    require(IMAGE.fullmatch(req["image"]) and "//" not in req["image"] and ".." not in req["image"], "use a fully qualified image name")
+    require(req["image"] == VM_MODE or (IMAGE.fullmatch(req["image"]) and "//" not in req["image"] and ".." not in req["image"]), "use a fully qualified image name")
     require(type(req["timeout"]) is int and 1 <= req["timeout"] <= 86400, "invalid timeout")
     require(all(type(req[k]) is bool for k in ("net", "transient", "clean_after")), "invalid switch")
     require(not (req["transient"] and req["clean_after"]), "conflicting cache modes")
+    if req["image"] == VM_MODE:
+        require(guest_space(rows) < 24 * 1024**3,
+                "snapshot larger than the Docker guest disk, narrow the selection with --only")
     mounts = req["mounts"]
     require(isinstance(mounts, list) and len(mounts) <= 64, "invalid cache paths")
     for i, name in enumerate(mounts):
@@ -296,9 +314,10 @@ def populate(rows, repo, dst):
         target.chmod(0o755 if r["x"] else 0o644)
 
 
-def cache_args(cfg, cache, dst):
+def cache_args(cfg, cache, dst, guest_mounts=None):
     # Container-controlled paths below a bind mount are never followed by this process.
-    image_id = hashlib.sha256(cfg["image"].encode()).hexdigest()[:20]
+    image_ref = "kvm-" + VM_IMAGE_ID if guest_mounts is not None else cfg["image"]
+    image_id = hashlib.sha256(image_ref.encode()).hexdigest()[:20]
     packages = directory(cache / "packages" / image_id)
     os.utime(packages, None)
     for group in ("build", "packages"):
@@ -316,6 +335,9 @@ def cache_args(cfg, cache, dst):
              re.fullmatch(r"(requirements[^/]*\.txt|.+\.csproj)", Path(r["p"]).name)]
     for mount in cfg["mounts"]:
         key = tree_id([image_id, mount, locks])
+        if guest_mounts is not None:
+            guest_mounts.append([mount, key])
+            continue
         base = directory(cache / "build" / key)
         os.utime(base, None)
         directory(dst / mount)
@@ -381,10 +403,25 @@ def command(cfg, job, cache, dst):
             "--memory-swap=22g", "--pids-limit=1536", "--shm-size=1g", "--init",
             "--user=0:0", "--security-opt=no-new-privileges", "--cap-drop=all",
             "--http-proxy=false", "--network=" + ("slirp4netns:allow_host_loopback=false" if cfg["net"] else "none"),
-            "--pull=" + ("never" if image == BASE_IMAGE else "missing"),
+            "--pull=" + ("never" if image in (BASE_IMAGE, VM_MODE) else "missing"),
             "--timeout", str(cfg["timeout"] + 30), "--hostname", "dg-job",
             "--tmpfs", "/dg-home:rw,exec,nosuid,nodev,size=2g,mode=0700",
-            "-v", f"{dst}:/workspace:rw", "--workdir", "/workspace"]
+            "-v", f"{dst}:/workspace:" + ("ro" if image == VM_MODE else "rw"), "--workdir", "/workspace"]
+    if image == VM_MODE:
+        # Only the pinned hypervisor gets a device. Project code runs inside
+        # a new guest. Pass its argv as data instead of appending to QEMU.
+        require(HASH.fullmatch(VM_IMAGE_ID) and os.access("/dev/kvm", os.R_OK | os.W_OK),
+                "Docker VM is unavailable on this runner")
+        stage = directory(dst.parent / "vm")
+        mounts = []
+        args.extend(cache_args(cfg, cache, dst, mounts))
+        with (stage / "job.json").open("xb") as fp:
+            fp.write(encode(dict(id=job, tree=cfg["tree"], net=cfg["net"], mounts=mounts,
+                                 workspace_bytes=guest_space(cfg["files"]), argv=cfg["argv"])))
+        args.extend(["--read-only", "--device=/dev/kvm:rw", "--group-add=keep-groups",
+                     "-v", str(stage) + ":/stage:rw", "--entrypoint=/usr/bin/python3",
+                     "--", VM_IMAGE_ID, "-IB", "/opt/dgvm/launch.py"])
+        return args
     args.extend(cache_args(cfg, cache, dst))
     env = dict(HOME="/dg-home", CI="1", DG_RUN_ID=job, DG_TREE=cfg["tree"],
                XDG_CACHE_HOME="/cache/xdg", npm_config_cache="/cache/npm",
@@ -504,7 +541,13 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
             marked = True
         with acquire(["capture"], after_upload=True, waiting=lambda: announce("waiting for another upload")):
             signal.alarm(1800)
-            require(shutil.disk_usage(ROOT).free >= MIN_FREE + sent + total + len(cfg["files"]) * 8192,
+            reserve = MIN_FREE + sent + total + len(cfg["files"]) * 8192
+            if cfg["image"] == VM_MODE:
+                # Space for the source archive, writable root overlay, guest
+                # package disk and image metadata. Recheck actual free space
+                # inside the VM before extracting the source.
+                reserve += total + len(cfg["files"])*16384 + 41*1024**3
+            require(shutil.disk_usage(ROOT).free >= reserve,
                     "insufficient free space for this snapshot")
             announce(f"upload {len(wanted)}/{len(sizes)} objects ({sent} bytes), job {job}")
             frame(OUTPUT, b"N", pack(wanted))

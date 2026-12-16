@@ -40,7 +40,9 @@ def parse_args():
         epilog="Examples: dg-run -- bun test   |   dg-run --net -- sh -c 'npm ci && npm test'   |   dg-run status   |   dg-run clean")
     p.add_argument("-C", "--dir", type=Path, default=Path.cwd(), help="source directory (default: current directory)")
     p.add_argument("-p", "--project", metavar="NAME", help="stable cache identity shared by the PC and work for this project")
-    p.add_argument("--image", default="localhost/dg-run:20261216", help="optional fully qualified container image, e.g. docker.io/library/rust:1")
+    runtime = p.add_mutually_exclusive_group()
+    runtime.add_argument("--image", default="localhost/dg-run:20261216", help="optional fully qualified container image, e.g. docker.io/library/rust:1")
+    runtime.add_argument("--docker", action="store_true", help="run inside a disposable KVM guest with its own Docker daemon")
     p.add_argument("--net", action="store_true", help="allow outbound networking for installs or tests")
     p.add_argument("--cache", action="append", default=[], metavar="DIRECTORY", help="persist a build or dependency directory within this project")
     p.add_argument("--no-cache", action="store_true", help="use an isolated one-use source and dependency cache")
@@ -183,7 +185,7 @@ def main():
         return 0
     tree = tree_id(rows)
     req = dict(v=VERSION, action=cfg.action, project=proj, tree=tree, files=rows, argv=cfg.command,
-               image=cfg.image, net=cfg.net, mounts=cfg.cache, transient=cfg.no_cache,
+               image="vm:docker" if cfg.docker else cfg.image, net=cfg.net, mounts=cfg.cache, transient=cfg.no_cache,
                clean_after=cfg.clean_after, timeout=cfg.timeout)
     if cfg.action == "run" and not cfg.json:
         print(f"dg-run: {len(rows)} files, skipped {skipped}, tree {tree[:12]}", file=sys.stderr, flush=True)
