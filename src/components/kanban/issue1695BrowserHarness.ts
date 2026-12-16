@@ -6597,6 +6597,11 @@ const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEven
  * The task that joined finished in a group the operator had hidden. One Show
  * on its row stands its own card in Done beside the first, and the success
  * line follows that card.
+ *
+ * This tray holds only older tasks, so it opens with no row drawn. Opened
+ * from ⋯ with the keyboard, at 1440 and 1000 px, focus must land on the first
+ * Show once the list answers, on Retry when it is refused, and return to ⋯
+ * on Escape.
  */
 export async function captureOlderTrayFrames(browser: Browser, out: string) {
   fs.mkdirSync(out, { recursive: true });
@@ -6661,6 +6666,7 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       try {
         /* The catalog that names the project also carries the count the Hidden row is drawn from. */
         await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
         await openTray();
         const listed = await shot("tray");
         if (listed.rows.join() !== "kept,gone,left") fail("tray", `the section lists ${listed.rows.join()}`);
@@ -6764,9 +6770,85 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
         await context.close();
       }
     }
+    /* The same keyboard open where the bar folds its controls into ⋯. */
+    for (const [lang, theme] of [["en", "dark"], ["uk", "light"]] as const) {
+      board.reset();
+      const name = `${lang}-${theme}-1000`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1000, height: 700 }, theme, lang, "reduce");
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      try {
+        await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
   } finally { server.stop(); }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
+}
+
+/** The Hidden tray opened from ⋯ with the keyboard alone, twice: with its
+    list answered and with it refused. Where focus rests is read each time,
+    and after Escape. Leaves the tray closed and the list answering. */
+async function olderTrayByKeyboard(
+  page: Page,
+  board: ReturnType<typeof olderBoard>,
+  shot: (step: string, extra?: Record<string, unknown>) => Promise<unknown>,
+  fail: (step: string, what: string) => void,
+) {
+  const focus = () => page.evaluate(() => {
+    const active = document.activeElement;
+    const tray = document.querySelector(".hidden-tray");
+    const row = active?.closest("[data-older-task]");
+    return {
+      on: !active || active === document.body ? "page"
+        : row && active.matches("button") ? `show:${row.getAttribute("data-older-task")}`
+        : active.closest("[data-older-failed]") && active.matches("button") ? "retry"
+        : active === tray ? "tray"
+        : active.hasAttribute("data-bar-more") ? "more" : active.tagName.toLowerCase(),
+      ring: active ? getComputedStyle(active).outlineStyle !== "none" : false,
+    };
+  });
+  const open = async (settled: string) => {
+    await page.locator("[data-bar-more]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator("[data-bar-more-hidden]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator(settled).first().waitFor({ timeout: 10_000 });
+  };
+  const escape = async (step: string) => {
+    await page.keyboard.press("Escape");
+    await page.locator(".hidden-tray").waitFor({ state: "detached", timeout: 5_000 });
+    const after = await focus();
+    if (after.on !== "more") fail(step, `Escape leaves focus on ${after.on}`);
+  };
+  /* The list answers: the first Show holds focus with no Tab pressed, and Enter is not needed to get there. */
+  await open(".hidden-tray [data-older-task]");
+  const answered = await focus();
+  await shot("keys", { focus: answered });
+  if (answered.on !== "show:kept") fail("keys", `after a keyboard open focus rests on ${answered.on}`);
+  if (!answered.ring) fail("keys", "the focused Show draws no focus ring");
+  await escape("keys");
+  /* The list is refused: Retry holds focus. */
+  board.state.list = "refuse";
+  await open(".hidden-tray [data-older-failed]");
+  const refused = await focus();
+  await shot("keys-refused", { focus: refused });
+  if (refused.on !== "retry") fail("keys-refused", `beside a refused list focus rests on ${refused.on}`);
+  await escape("keys-refused");
+  board.state.list = "answer";
 }
 
 /**

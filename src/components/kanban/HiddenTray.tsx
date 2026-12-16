@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -49,7 +49,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
   const head = (label: string) => (sections > 1 ? <div className="sec-label" role="presentation">{label}</div> : null);
   const titleOf = (text: string) => text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
   return (
-    <KanbanPopover anchor={anchor} label={t("kanban.hiddenTitle")} onClose={onClose} className="hidden-tray">
+    <KanbanPopover anchor={anchor} label={t("kanban.hiddenTitle")} onClose={onClose} className="hidden-tray" holdsFocus={olderCount > 0 && sections === 1}>
       <div className="head">{t("kanban.hiddenTitle")} <span className="n">· {total}</span></div>
       {groups.length ? (
         <div className="tray-section" data-tray-section="groups">
@@ -129,8 +129,18 @@ function OlderSection({ older, known, head, onClose, onOpenTask }: {
   const pages = useOlderFinishedPages(older, knownIds);
   const end = useWhenVisible<HTMLDivElement>(pages.more, pages.state === "idle");
   const titleOf = (text: string) => text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+  /* A tray that opened with only this section had no row to focus and holds
+     focus itself. Its first row, or Retry on a refused list, takes focus when
+     it arrives, while focus still rests on the tray; later pages move nothing. */
+  const section = useRef<HTMLDivElement>(null);
+  const actionable = pages.rows.length > 0 || pages.state === "failed";
+  useLayoutEffect(() => {
+    if (!actionable) return;
+    const tray = section.current?.closest<HTMLElement>('[role="dialog"]');
+    if (tray && document.activeElement === tray) tray.querySelector<HTMLElement>("button")?.focus();
+  }, [actionable]);
   return (
-    <div className="tray-section" data-tray-section="older" data-older-count={older.count}>
+    <div ref={section} className="tray-section" data-tray-section="older" data-older-count={older.count}>
       {head(t("kanban.trayOlderHead"))}
       <div className="row line" data-older-summary="" role="presentation">
         <span className="t"><span className="meta">{t("kanban.trayOlderCount", { count: older.count })}</span></span>

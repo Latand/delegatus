@@ -466,6 +466,123 @@ test("a superseded catalog released after the replacement is never stored for th
   }
 });
 
+/* The order a slow network gives: the catalog read goes out before the
+   reader is known, the reader's answer ends that read, and the browser idles
+   before the replacement answers. The idle turns are scripted; no seam
+   writes for the document. */
+test("a first read superseded by its reader still stores the replacement catalog, and never the superseded body", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
+  const solo = { mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } } as TeamView;
+  const store = memoryFilesSnapshotStore();
+  setTeamViewForTests(null);
+  resetFilesClientCacheForTests(store);
+  const idle: Array<() => void> = [];
+  const runIdle = () => { for (const turn of idle.splice(0)) turn(); };
+  Object.assign(globalThis, { requestIdleCallback: (turn: () => void) => idle.push(turn) });
+  const stamp = filesAuthorityStamp("solo", "solo");
+  const stamped = (body: unknown, etag: string) => Response.json(body, { headers: { ETag: etag, [FILES_AUTHORITY_HEADER]: stamp } });
+  const current = { ...BODY, files: [{ ...BODY.files[0], path: "/sessions/current.jsonl" }] };
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === "HEAD") return Promise.resolve(new Response(null));
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  const settle = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+  };
+  try {
+    flushSync(() => root.render(<Probe />));
+    await settle();
+    expect(answers.length).toBe(1);
+    // The reader answers while the first read is out: that read ends, a replacement goes out.
+    setTeamViewForTests(solo);
+    await settle();
+    expect(answers.length).toBe(2);
+    // The browser idles before the replacement answers: nothing is certified, nothing is stored.
+    expect(idle.length).toBe(1);
+    runIdle();
+    await settle();
+    expect(store.current()).toBeNull();
+    // The superseded body arrives late and is never stored, on any idle turn.
+    answers[0]!(stamped({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, '"stale"'));
+    await settle();
+    runIdle();
+    await settle();
+    expect(store.current()).toBeNull();
+    expect(host.textContent).toBe("empty");
+    // The replacement answers: its catalog reaches the store on the next idle turn, under the reader's stamp.
+    answers[1]!(stamped(current, '"current"'));
+    await settle();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(idle.length).toBe(1);
+    runIdle();
+    await settle();
+    expect(store.current()?.etag).toBe('"current"');
+    expect(store.current()?.text).toBe(JSON.stringify(current));
+    expect(store.current()?.authority).toEqual({ owner: "solo", signature: "solo" });
+    // The first write is done: a later load asks for no further idle turn.
+    window.dispatchEvent(new Event(FILES_CHANGED_EVENT));
+    await settle();
+    expect(answers.length).toBe(3);
+    answers[2]!(new Response(null, { status: 304, headers: { ETag: '"current"', [FILES_AUTHORITY_HEADER]: stamp } }));
+    await settle();
+    expect(idle.length).toBe(0);
+  } finally {
+    flushSync(() => root.unmount());
+    delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback;
+  }
+});
+
+/* The other side of the same count: a certified catalog that cannot be
+   stored as it is settles the first write, so later loads serialize nothing. */
+test("a certified catalog that is not storable settles the first write, and an unstamped one is asked about again without being stored", async () => {
+  const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
+  const stamp = filesAuthorityStamp("solo", "solo");
+  for (const [name, body, headers, asksAgain] of [
+    ["a catalog carrying secret request notices", { ...BODY, secretRequestNotices: [{ id: "notice" }] }, { [FILES_AUTHORITY_HEADER]: stamp }, false],
+    ["an answer that names no reader", BODY, {}, true],
+  ] as const) {
+    const store = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(store);
+    const idle: Array<() => void> = [];
+    Object.assign(globalThis, { requestIdleCallback: (turn: () => void) => idle.push(turn) });
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => init?.method === "HEAD"
+      ? new Response(null) : Response.json(body, { headers: { ETag: ETAG, ...headers } })) as typeof fetch;
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    const settle = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync(() => undefined);
+    };
+    try {
+      flushSync(() => root.render(<Probe />));
+      await settle();
+      expect({ name, loaded: host.firstElementChild?.getAttribute("data-loaded"), turns: idle.length }).toEqual({ name, loaded: "true", turns: 1 });
+      for (const turn of idle.splice(0)) turn();
+      await settle();
+      expect({ name, stored: store.current() }).toEqual({ name, stored: null });
+      window.dispatchEvent(new Event(FILES_CHANGED_EVENT));
+      await settle();
+      expect({ name, turns: idle.length }).toEqual({ name, turns: asksAgain ? 1 : 0 });
+      for (const turn of idle.splice(0)) turn();
+      await settle();
+      expect({ name, stored: store.current() }).toEqual({ name, stored: null });
+    } finally {
+      flushSync(() => root.unmount());
+      document.body.replaceChildren();
+      delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback;
+    }
+  }
+});
+
 test("the board's rows paint from the stored answer before the request answers, then certify on a 304", async () => {
   const store = memoryFilesSnapshotStore(record());
   resetFilesClientCacheForTests(store);

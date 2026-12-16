@@ -137,6 +137,81 @@ test("a failed page says so and retries on demand, keeping the rows already read
   } finally { globalThis.fetch = realFetch; }
 });
 
+/* A tray that holds only older finished tasks opens with no row to focus:
+   they are read after it opens. The tray takes focus itself, so the keyboard
+   is inside the dialog, and hands it to the first row once that arrives. */
+test("a tray of only older tasks holds focus at open and gives it to the first row, leaving it alone on later pages", async () => {
+  const realFetch = globalThis.fetch;
+  const pages: Array<{ tasks: BoardTask[]; nextCursor: string | null }> = [
+    { tasks: [finished("one"), finished("two")], nextCursor: "cursor-1" },
+    { tasks: [finished("three")], nextCursor: null },
+  ];
+  globalThis.fetch = (() => Promise.resolve(Response.json(pages.shift()))) as unknown as typeof fetch;
+  try {
+    const view = mount([], []);
+    const tray = () => document.querySelector<HTMLElement>(".hidden-tray")!;
+    const show = (id: string) => tray().querySelector<HTMLElement>(`[data-older-task='${id}'] .show`);
+    expect(tray().querySelector("button")).toBeNull();
+    expect(document.activeElement === tray()).toBe(true);
+    expect(tray().getAttribute("tabindex")).toBe("-1");
+
+    scrollIntoView();
+    await committed("[data-older-task=one]");
+    view.render();
+    expect(document.activeElement === show("one")).toBe(true);
+
+    // The reader walks on; the next page moves nothing.
+    show("two")!.focus();
+    scrollIntoView();
+    await committed("[data-older-task=three]");
+    view.render();
+    expect(document.activeElement === show("two")).toBe(true);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("a refused first page gives focus to Retry, and focus that left the tray is not taken back", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (() => Promise.resolve(new Response("unavailable", { status: 503 }))) as unknown as typeof fetch;
+  try {
+    const refused = mount([], []);
+    const tray = () => document.querySelector<HTMLElement>(".hidden-tray")!;
+    expect(document.activeElement === tray()).toBe(true);
+    scrollIntoView();
+    await committed("[data-older-failed]");
+    refused.render();
+    expect(document.activeElement === tray().querySelector("[data-older-failed] .show")).toBe(true);
+    for (const root of roots.splice(0)) flushSync(() => root.unmount());
+    document.body.replaceChildren();
+
+    // Focus moved elsewhere on the page before the answer: it stays there.
+    const elsewhere = mount([], []);
+    const other = document.createElement("button");
+    document.body.appendChild(other);
+    other.focus();
+    scrollIntoView();
+    await committed("[data-older-failed]");
+    elsewhere.render();
+    expect(document.activeElement === other).toBe(true);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("a tray with an ordinary row focuses that row at open, as before, and older rows arriving move nothing", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (() => Promise.resolve(Response.json({ tasks: [finished("one")], nextCursor: null }))) as unknown as typeof fetch;
+  try {
+    const view = mount([finished("on-board")], []);
+    const tray = () => document.querySelector<HTMLElement>(".hidden-tray")!;
+    const ordinary = tray().querySelector<HTMLElement>("[data-hidden-task='on-board'] .show");
+    expect(document.activeElement === ordinary).toBe(true);
+    // The tray itself is no tab stop when a row could take focus at open.
+    expect(tray().hasAttribute("tabindex")).toBe(false);
+    scrollIntoView();
+    await committed("[data-older-task=one]");
+    view.render();
+    expect(document.activeElement === ordinary).toBe(true);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test("Overview pages only displayed projects and discards old rows and delayed pages on a scope change", async () => {
   const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
   const { useOlderFinished } = await import("./olderFinished");

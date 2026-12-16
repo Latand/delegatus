@@ -2167,36 +2167,45 @@ export function useMaterializedCreationIds(): readonly string[] {
   return useSyncExternalStore(subscribeCreationCards, readMaterializedCreationIds, () => EMPTY_CREATION_IDS);
 }
 
-/** Write what this document certified, when it differs from what is stored. */
-function persistFilesSnapshot(): void {
+/** Write what this document certified, when it differs from what is stored.
+    Answers whether the document's first write is settled: the certified
+    catalog reached the store, already stands there, or can never be stored
+    as it is. `false` is a catalog this reader has not certified yet. */
+function persistFilesSnapshot(): boolean {
   const store = snapshotStore;
+  if (!store) return true;
   const current = filesClientCache.certifiedGlobal();
-  if (!store || !current || current.etag === persistedEtag || current.raw.secretRequestNotices) return;
+  if (!current) return false;
+  if (current.etag === persistedEtag || current.raw.secretRequestNotices) return true;
   const authority = browserCreationAuthority();
-  if (!authority || !servedTo(current, authority)) return;
+  if (!authority || !servedTo(current, authority)) return false;
   let text: string;
   try {
     text = catalogText(current.raw);
   } catch {
-    return;
+    return true;
   }
-  if (text.length > FILES_SNAPSHOT_MAX_BYTES) return;
+  if (text.length > FILES_SNAPSHOT_MAX_BYTES) return true;
   const epoch = snapshotEpoch;
   persistedEtag = current.etag;
   void store.write({ authority, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
     () => epoch === snapshotEpoch && authority.signature === browserCreationAuthority()?.signature)
     .catch(() => { if (epoch === snapshotEpoch) persistedEtag = null; });
+  return true;
 }
 
 /** After the first certified load of a document, on idle time: once. Later
-    answers are written when the tab hides (below), not on every revision. */
+    answers are written when the tab hides (below), not on every revision.
+    A load can return before its reader's catalog is certified: a change of
+    reader ends the read in flight with what the cache held, and the idle
+    turn can come before the replacement answers. That turn settles nothing,
+    so the next load asks again; the check it repeats reads no catalog text. */
 function persistAfterFirstLoad(): void {
   if (firstPersistDone || persistScheduled || !snapshotStore) return;
   persistScheduled = true;
   const run = () => {
     persistScheduled = false;
-    firstPersistDone = true;
-    persistFilesSnapshot();
+    if (persistFilesSnapshot()) firstPersistDone = true;
   };
   if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 5_000 });
   else setTimeout(run, 1_000);

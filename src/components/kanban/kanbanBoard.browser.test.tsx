@@ -7160,16 +7160,17 @@ describe("self-update reload notice", () => {
     } finally { await browser.close(); }
   }, 300_000);
 
-  browserTest("the Hidden tray's older section lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
+  browserTest("the Hidden tray's older section takes keyboard focus on its first row or Retry, lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
     const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
     const browser = await chromium.launch(LAUNCH);
     try {
       const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
       expect(result.failures).toEqual([]);
-      /* en and uk, light and dark, each read at the tray, under the pointer, while the list is read again, at its
-         refusal, with the joined task, at the refused record, the opened card, the task that is gone and the card
-         that stands over its group's hide. */
-      expect(result.frames).toBe(36);
+      /* en and uk, light and dark, each read after a keyboard open with the list answered and refused, at the
+         tray, under the pointer, while the list is read again, at its refusal, with the joined task, at the
+         refused record, the opened card, the task that is gone and the card that stands over its group's hide;
+         then the two keyboard opens again at 1000 px, en dark and uk light. */
+      expect(result.frames).toBe(48);
     } finally { await browser.close(); }
   }, 300_000);
 });
