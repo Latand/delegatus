@@ -279,7 +279,7 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -726,7 +726,9 @@ function ViewerApp() {
      (docs/design/board-cold-load-summary.md). */
   const stackedTask = overviewStackScreens(liftKey).findLast(screen => screen.kind === "task");
   const linkId = isMobile ? (stackedTask?.kind === "task" && !liftedProject ? stackedTask.id : null) : pendingTaskLink;
-  const linkMissing = Boolean(linkId && loaded && !tasks.some(row => row.id === linkId));
+  // An older server may still return the complete catalog. In that case the
+  // phone can immediately return home for a deleted task, as for other lost screens.
+  const linkMissing = Boolean(linkId && loaded && (!isMobile || boardWindow) && !tasks.some(row => row.id === linkId));
   const linkedTask = useTaskRecord(linkId, linkMissing);
 
   const openLegatus = useCallback(() => {

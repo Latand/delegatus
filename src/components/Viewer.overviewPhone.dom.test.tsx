@@ -164,12 +164,17 @@ const boards = new Map<string, BoardProjectStateV1>();
 const taskPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
 const originalFetch = globalThis.fetch;
 
-function stubFetch(): void {
+function stubFetch(lookup?: (id: string) => Promise<Response>): void {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
+    if (lookup && method === "GET" && url.startsWith("/api/tasks?")) {
+      const id = new URL(url, "http://localhost").searchParams.get("id");
+      if (id) return lookup(id);
+    }
     if (url.startsWith("/api/files")) {
       return Response.json({
+        ...(lookup ? { boardWindow: { retainedAt: iso(259_200), textClip: 600, omitted: { [LEDGER]: { tasks: 1 } } } } : {}),
         files: FILES,
         projectCatalog: [LEDGER, ATLAS, MESH, NAMELESS].map((project) => ({ project, conversations: 2, smt: NOW - 30 })),
         projectDisplayNames: NAMES,
@@ -442,6 +447,26 @@ test("⋯ → Activity leads to the activity page, loaded only after the sheet's
     history.go = go;
     location.assign = assign;
   }
+});
+
+test("an older Overview task waits for its record and opens after retry", async () => {
+  const requests: string[] = [];
+  let answer!: (response: Response) => void;
+  stubFetch(async id => {
+    requests.push(id);
+    if (requests.length === 1) return new Promise<Response>(resolve => { answer = resolve; });
+    return Response.json({ tasks: [task("older", LEDGER, "done", "Older export", null, { doneAt: iso(500_000) })] });
+  });
+  const host = await mountOverview();
+  await act(async () => { getMobileNav().push({ kind: "task", id: "older" }); });
+  await until(() => requests.length > 0 && !!host.querySelector('[data-task-read="loading"]'));
+  expect(host.querySelector("[data-phone-task-gone]")).toBeNull();
+  await act(async () => { answer(new Response(null, { status: 503 })); });
+  await until(() => !!host.querySelector('[data-task-read="failed"] button'));
+  await tap(host.querySelector('[data-task-read="failed"] button'));
+  await until(() => !!host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="older"]'));
+  expect(requests).toEqual(["older", "older"]);
+  expect(host.querySelector("[data-task-read]")).toBeNull();
 });
 
 test("a screen the Overview cannot place sends the stack home, and the next card still opens its task", async () => {
