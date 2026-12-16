@@ -1501,6 +1501,8 @@ export type PipelineMerge = {
   /** A proactive write began without a terminal forge receipt. Only receipt
       reconciliation, never a repeated write, may advance it automatically. */
   effectUncertain?: boolean;
+  /** A definitive author refusal leaves one retry without the override. */
+  authorRetry?: { repository: string; prNumber: number; head: string; attempt: number };
   /** Enrolled when this release automatically lands the PR. */
   postMergeWatch?: boolean;
   /** Required main checks passed on this exact merge commit. */
