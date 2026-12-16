@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
 import { WORKSPACE_ROUTES } from "./team/workspaceRoutes";
-import type { LoopOpening } from "./loopOpening";
+import type { LoopOpening, OpeningScope } from "./loopOpening";
 import type { ViewerOperation } from "./viewerLoopMonitor";
 import type { McpToolName } from "./mcp/server";
 
@@ -46,7 +46,7 @@ function workloadConversation(value: unknown): string | null {
 }
 
 export function createRequestWorkload(uptime = process.uptime.bind(process)) {
-  const context = new AsyncLocalStorage<{ name: string; active: boolean }>();
+  const context = new AsyncLocalStorage<OpeningScope>();
   let opening: LoopOpening | undefined;
   const buckets = new Map<number, Bucket>();
   let current: Bucket | undefined;
@@ -66,18 +66,23 @@ export function createRequestWorkload(uptime = process.uptime.bind(process)) {
   // A job spawned by a request can outlive its response. Its later slices
   // must stop charging the finished caller even if it inherited this store.
   function during<T>(name: string, run: () => T, completed?: () => void): T {
-    const scope = { name, active: true };
     const observer = opening;
-    const id = observer?.beginRequest(name);
+    const scope: OpeningScope = { name, start: observer?.now() ?? 0, end: undefined };
+    observer?.requests.begin(scope);
     const close = () => {
-      scope.active = false;
-      if (id !== undefined) observer!.endRequest(id);
+      if (observer) observer.requests.finish(scope, observer.now());
+      else scope.end = 0;
       completed?.();
     };
     try {
       let result: T;
       try { result = context.run(scope, run); }
-      finally { if (id !== undefined) observer!.endDispatch(id); }
+      finally {
+        if (observer) {
+          const end = observer.now();
+          if (end > observer.deadline) observer.capture("dispatch", name, scope.start, end);
+        }
+      }
       if (result && typeof (result as unknown as PromiseLike<unknown>).then === "function") {
         void Promise.resolve(result).then(close, close);
       } else {
@@ -94,7 +99,7 @@ export function createRequestWorkload(uptime = process.uptime.bind(process)) {
     forgetOpening(observer: LoopOpening) { if (opening === observer) opening = undefined; },
     label() {
       const scope = context.getStore();
-      return scope?.active ? scope.name : undefined;
+      return scope && scope.end === undefined ? scope.name : undefined;
     },
     withRoute<T>(path: unknown, run: () => T): T {
       const route = workloadRoute(path);
@@ -113,7 +118,7 @@ export function createRequestWorkload(uptime = process.uptime.bind(process)) {
     registryRead(site: RegistryReadSite, operation: ViewerOperation | undefined) {
       const held = bucket();
       const scope = context.getStore();
-      const owner = scope?.active ? scope.name : operation ?? "unscoped";
+      const owner = scope && scope.end === undefined ? scope.name : operation ?? "unscoped";
       const key = site + "|" + owner;
       increment(held.registryReads, key);
       // Only fixed bundle coordinates enter diagnostics. Keep at most one

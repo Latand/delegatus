@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createPerformanceSpans } from "./performanceSpans";
 import { createReadAttribution } from "./readAttribution";
 import { requestWorkload } from "./requestWorkload";
@@ -72,7 +72,187 @@ test("resumed SQLite reads name the live tick and tool while unrelated promises 
   } finally { gate.resolve(); await peer; monitor.stop(); }
 });
 
-test("late settlement cannot close a recycled slot or label detached work", async () => {
+test.each([0, 2010])("an awaited scan contributes only its %i ms synchronous prefix while pending", async prefix => {
+  const { monitor, spans, advance, poll } = fixture();
+  const gate = Promise.withResolvers<void>();
+  const pending = requestWorkload.withRoute("/api/files", () => monitor.run("files.get", async () => {
+    await Promise.resolve();
+    await spans.wait("files.scan", async () => {
+      advance(prefix);
+      await gate.promise;
+    });
+  }));
+  try {
+    await Promise.resolve();
+    advance(2010 - prefix);
+    const gap = poll();
+    expect(gap.attribution.pending).toBe(1);
+    expect(gap.gapMs).toBe(2000);
+    const frame = { operation: "files.get", phase: "files.scan", request: "http:/api/files",
+      start: 0, durationMs: 2010, overlapMs: 2000 };
+    expect(gap.opening.synchronous).toEqual(prefix ? [frame] : []);
+    expect(gap.opening.longest).toEqual(prefix ? frame : null);
+    expect(gap.opening.operations).toMatchObject([{ operation: "files.get", durationMs: 2010, completed: false }]);
+    expect(gap.opening.requests).toMatchObject([{ operation: "http:/api/files", durationMs: 2010, completed: false }]);
+  } finally { gate.resolve(); await pending; monitor.stop(); }
+});
+
+test("a throwing wait callback retains the prefix and propagates the failure", async () => {
+  const { monitor, spans, advance, poll } = fixture();
+  try {
+    await expect(spans.wait("files.scan", () => { advance(2010); throw Error("scan failed"); })).rejects.toThrow("scan failed");
+    expect(poll().opening.synchronous).toMatchObject([{ phase: "files.scan", durationMs: 2010, overlapMs: 2000 }]);
+  } finally { monitor.stop(); }
+});
+
+test.each([false, true])("the timer starts after the sink returns (early profiler flush: %s)", flush => {
+  let at = 0;
+  const now = () => at;
+  const lines: string[] = [];
+  const spans = createPerformanceSpans(now, createReadAttribution(now, () => null));
+  const monitor = createViewerLoopMonitor(line => { lines.push(line); at += 6; }, now, spans, undefined, () => ({
+    ready: Promise.resolve(), heartbeat: () => BigInt(0), site() {}, latestRss: () => null,
+    snapshot: () => ({ available: false, samples: [], stall: null }), stop: async () => {},
+  }));
+  let fire!: () => void;
+  let due = 0;
+  const schedule = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay: number) => {
+    fire = run;
+    due = at + delay;
+    return { unref() {} };
+  }) as never);
+  const cancel = spyOn(globalThis, "clearTimeout").mockImplementation(() => {});
+  try {
+    monitor.start();
+    at = 1000;
+    fire();
+    expect(due).toBe(1016);
+    at = 1008;
+    monitor.run("history.read", () => { at = 1012; });
+    if (flush) monitor.tick();
+    expect(due).toBe(1016);
+    expect(cancel).not.toHaveBeenCalled();
+    monitor.run("files.get", () => { at = 3016; });
+    fire();
+    const gap = JSON.parse(lines[1]!.slice("[viewer loop-gap] ".length));
+    expect(gap.gapMs).toBe(2006); // historical poll-to-poll measure
+    expect(gap.opening.at).toBe(1016);
+    expect(gap.opening.synchronous).toEqual([
+      { operation: "files.get", phase: "operation", start: 1012, durationMs: 2004, overlapMs: 2000 },
+    ]);
+    expect(gap.opening.operations).toEqual([
+      { operation: "files.get", phase: "in-flight", durationMs: 2004, completed: true },
+    ]);
+    expect(due).toBe(3032);
+    at = 5032;
+    monitor.tick();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(lines[2]!.slice("[viewer loop-gap] ".length)).opening.at).toBe(3032);
+    expect(due).toBe(5048);
+  } finally { monitor.stop(); cancel.mockRestore(); schedule.mockRestore(); }
+});
+
+test("short requests across ordinary polls leave a pending route intact", async () => {
+  const { monitor, advance, poll } = fixture();
+  const gate = Promise.withResolvers<void>();
+  const pending = requestWorkload.withRoute("/api/files", () => gate.promise);
+  try {
+    for (let i = 0; i < 128; i++) {
+      requestWorkload.withRoute("/", () => {});
+      advance(10);
+      monitor.tick();
+    }
+    advance(10);
+    monitor.tick();
+    advance(2010);
+    const opening = poll().opening;
+    expect(opening.requests).toEqual([{ operation: "http:/api/files", phase: "in-flight", durationMs: 3300, completed: false }]);
+    expect(opening.requestsOmitted).toBe(0);
+  } finally { gate.resolve(); await pending; monitor.stop(); }
+});
+
+test("only overflow spanning the deadline counts and pending overflow survives ordinary polls", async () => {
+  const { monitor, advance, poll } = fixture();
+  const first = Promise.withResolvers<void>(), last = Promise.withResolvers<void>();
+  const run = (gate: Promise<void>) => requestWorkload.withRoute("/", () => monitor.run("history.read", () => gate));
+  const held = Array.from({ length: 128 }, () => run(first.promise));
+  const extra = run(last.promise);
+  try {
+    await run(Promise.resolve());
+    advance(11);
+    await run(Promise.resolve());
+    advance(1999);
+    expect(poll().opening).toMatchObject({ requestsOmitted: 113, operationsOmitted: 113 });
+    first.resolve();
+    await Promise.all(held);
+    advance(10);
+    monitor.tick();
+    advance(2010);
+    expect(poll().opening).toMatchObject({ requests: [], operations: [], requestsOmitted: 1, operationsOmitted: 1 });
+    last.resolve();
+    await extra;
+    advance(2010);
+    expect(poll().opening).toMatchObject({ requests: [], operations: [], requestsOmitted: 0, operationsOmitted: 0 });
+  } finally { first.resolve(); last.resolve(); await Promise.all([...held, extra]); monitor.stop(); }
+});
+
+test("overflow starting after one deadline can finish across the next deadline", async () => {
+  const { monitor, advance, poll } = fixture();
+  const first = Promise.withResolvers<void>(), last = Promise.withResolvers<void>();
+  const run = (gate: Promise<void>) => requestWorkload.withRoute("/api/files", () => monitor.run("files.get", () => gate));
+  const held = Array.from({ length: 128 }, () => run(first.promise));
+  advance(11);
+  const extra = run(last.promise);
+  try {
+    advance(1999);
+    expect(poll().opening).toMatchObject({ requestsOmitted: 112, operationsOmitted: 112 });
+    first.resolve();
+    await Promise.all(held);
+    advance(11);
+    last.resolve();
+    await extra;
+    advance(1999);
+    expect(poll().opening).toMatchObject({
+      requests: [{ operation: "http:/api/files", durationMs: 2010, completed: true }], requestsOmitted: 0,
+      operations: [{ operation: "files.get", durationMs: 2010, completed: true }], operationsOmitted: 0,
+    });
+  } finally { first.resolve(); last.resolve(); await Promise.all([...held, extra]); monitor.stop(); }
+});
+
+test("a short resumed tick survives eviction from the longest completed operations", async () => {
+  const { monitor, advance, poll } = fixture();
+  try {
+    await monitor.run("runtime.delivery-wake", async () => { await Promise.resolve(); advance(11); });
+    for (let i = 0; i < 128; i++) monitor.run("registry.read", () => advance(16));
+    const gap = poll();
+    expect(gap.tick).toBe(2059);
+    expect(gap.completedDropped).toBe(1);
+    expect(gap.opening.operations).toEqual([
+      { operation: "runtime.delivery-wake", phase: "in-flight", durationMs: 11, completed: true },
+    ]);
+    expect(gap.opening.operationsOmitted).toBe(0);
+  } finally { monitor.stop(); }
+});
+
+test("completed opening scopes have independent omission counts", async () => {
+  const { monitor, advance, poll } = fixture();
+  try {
+    const gate = Promise.withResolvers<void>();
+    const pending = Array.from({ length: 17 }, () => monitor.run("runtime.delivery-wake", () => gate.promise));
+    advance(11);
+    gate.resolve();
+    await Promise.all(pending);
+    advance(1999);
+    const gap = poll();
+    expect(gap.completedDropped).toBe(0);
+    expect(gap.opening.operations).toHaveLength(16);
+    expect(gap.opening.operationsOmitted).toBe(1);
+    advance(2010);
+    expect(poll().opening).toMatchObject({ operations: [], operationsOmitted: 0 });
+  } finally { monitor.stop(); }
+});
+
+test("settlement before the deadline leaves no omission or label on detached work", async () => {
   const { monitor, reads, advance, poll } = fixture();
   const first = Promise.withResolvers<void>(), last = Promise.withResolvers<void>();
   const old = requestWorkload.withRoute("/api/files", () => first.promise);
@@ -86,7 +266,7 @@ test("late settlement cannot close a recycled slot or label detached work", asyn
       detached = run.promise.then(() => reads.sync("state.all", () => advance(2010)));
     }));
     run.resolve(); await detached;
-    expect(poll().opening).toMatchObject({ requestsOmitted: 1,
+    expect(poll().opening).toMatchObject({ requestsOmitted: 0,
       requests: [{ operation: "http:other", completed: false }],
       synchronous: [{ operation: "state.all", phase: "state.all", durationMs: 2010 }] });
   } finally { last.resolve(); await replacement; monitor.stop(); }
@@ -113,7 +293,7 @@ test("a fresh process starts with no opening slots or overflow from its predeces
     const ring = createLoopOpening(() => undefined, () => undefined, () => 1);
     ring.reset(10);
     const before = ring.snapshot(2010);
-    for (let i = 0; i < 129; i++) ring.beginRequest("http:/");
+    for (let i = 0; i < 129; i++) ring.requests.begin({ name: "http:/", start: 1 });
     const { cacheCounter } = await import(${JSON.stringify(new URL("cacheTelemetry.ts", import.meta.url).href)});
     const { createViewerLoopMonitor } = await import(${JSON.stringify(new URL("viewerLoopMonitor.ts", import.meta.url).href)});
     const target = {};

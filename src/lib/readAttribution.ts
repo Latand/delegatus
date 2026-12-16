@@ -266,6 +266,9 @@ export function createReadAttribution(now = () => performance.now(), read = main
   };
   const attribution = {
     operation,
+    endInvocation(site: string, start: number, end: number) {
+      if (opening && end > opening.deadline) opening.capture(site, site, start, end);
+    },
     observeOpening(observer: LoopOpening) { opening = observer; },
     forgetOpening(observer: LoopOpening) { if (opening === observer) opening = undefined; },
     setEnabled(value: boolean) { enabled = value; },

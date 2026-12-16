@@ -1,4 +1,4 @@
-import { createLoopOpening } from "./loopOpening";
+import { createLoopOpening, createOpeningScopes } from "./loopOpening";
 import { requestWorkload } from "./requestWorkload";
 import { startReadAttributionSampler } from "./readAttribution";
 import { performanceSpans, performanceSites, performanceProcess } from "./performanceSpans";
@@ -109,10 +109,16 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const op = context.getStore();
     return op?.end === undefined ? op?.name : undefined;
   }, requestWorkload.label, now);
-  const active = new Set<Operation>();
+  const scopes = createOpeningScopes<Operation>();
+  const { active } = scopes;
+  const intervalMs = 10;
+  const resetOpening = (at: number) => {
+    opening.reset(at + intervalMs);
+    scopes.reset(opening.deadline);
+  };
   let completed: Operation[] = [];
   let last = now();
-  opening.reset(last + 10);
+  resetOpening(last);
   readAttribution.observeOpening(opening);
   requestWorkload.observeOpening(opening);
   let lastSummary = last;
@@ -159,7 +165,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const revision = performanceProcess.revision ?? [process.env.LLV_DIAGNOSTIC_REVISION, process.env.LLV_HOT_STATE_RELEASE_REVISION]
       .find(value => value && /^[a-f0-9]{7,40}$/.test(value)) ?? null;
     watchdog?.heartbeat();
-    const gapMs = Math.max(0, at - last - 10);
+    const gapMs = Math.max(0, at - last - intervalMs);
     const memory = heapSignals.sample(last, at, gapMs);
     // Snapshot bounded scalar counters once, shared by a gap and history sample.
     const sizes = gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)
@@ -200,20 +206,13 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       const first = window[0], final = window.at(-1);
       const rss = window.filter(row => row.rssBytes >= 0 && row.rssUtcMs >= 0);
       const rssFirst = rss[0], rssFinal = rss.at(-1);
-      const pendingPasses = [...new Set([...active].filter(op => op.name === "controller.pipelines").map(op => op.lease).filter(lease => lease !== undefined))]
+      const pendingPasses = [...new Set(active.filter(op => op.name === "controller.pipelines").map(op => op.lease).filter(lease => lease !== undefined))]
         .map(lease => lease.snapshot());
       // Open promises can be asleep for the entire stall. Keep their wall
       // ages separate from the synchronous stack at the missed deadline.
       const openingReport = () => {
-        const scopes = [...completed, ...active].filter(op => op.start <= opening.deadline && (op.end ?? at) > opening.deadline)
-          .sort((a, b) => b.start - a.start);
-        return {
-          ...opening.snapshot(at),
-          operations: scopes.slice(0, 16).map(op => ({
-            operation: op.name, phase: "in-flight", durationMs: (op.end ?? at) - op.start, completed: op.end !== undefined,
-          })),
-          operationsOmitted: Math.max(0, scopes.length - 16),
-        };
+        const operations = scopes.snapshot(at);
+        return { ...opening.snapshot(at), operations: operations.rows, operationsOmitted: operations.omitted };
       };
       const report = { gapMs: Math.round(gapMs),
         ...(Math.round(gapMs) >= 2000 ? { opening: openingReport() } : {}),
@@ -221,7 +220,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
         memoryUsage: heapSignals.memoryUsage(),
         role: process.env.LLV_STATE_OWNER === "runtime-host" ? "runtime-host" : "viewer",
         ...performanceProcess, revision, sequence: ++sequence, lastTick: last, tick: at, utc: new Date().toISOString(),
-        pendingOperations: active.size, activeDropped, completedDropped, logDropped: sink.dropped(),
+        pendingOperations: active.length, activeDropped, completedDropped, logDropped: sink.dropped(),
         requests: spans.requests(),
         cooperative,
         reads,
@@ -313,20 +312,28 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     readAttribution.clear();
     spans.clearSpans();
     activeDropped = completedDropped = 0;
-    opening.reset(at + 10);
     last = at;
+    // Keep the historical poll-to-poll gap metric. The next timeout
+    // starts only after this poll, including its sink, has finished.
+    if (timer) arm();
+    else resetOpening(now());
   };
+  function arm() {
+    resetOpening(now());
+    timer = setTimeout(tick, intervalMs);
+    timer.unref();
+  }
   return {
     pendingOperations() {
       const at = now();
       const byName = new Map<string, { name: string; count: number; oldestAgeMs: number }>();
-      const oldest = [...active].map(op => ({ name: op.name, ageMs: Math.max(0, at - op.start) }))
+      const oldest = active.map(op => ({ name: op.name, ageMs: Math.max(0, at - op.start) }))
         .sort((a, b) => b.ageMs - a.ageMs);
       for (const op of oldest) {
         const row = byName.get(op.name) ?? { name: op.name, count: 0, oldestAgeMs: op.ageMs };
         row.count++; byName.set(op.name, row);
       }
-      return { count: active.size, byName: [...byName.values()], oldest: oldest.slice(0, 32),
+      return { count: active.length, byName: [...byName.values()], oldest: oldest.slice(0, 32),
         dropped: pendingDropped, limit: 128 };
     },
     memorySamples() {
@@ -350,10 +357,9 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     },
     run<T>(name: ViewerOperation, work: () => T): T {
       const op: Operation = { name, start: now(), lease: currentOperationLease() };
-      if (active.size < 128) active.add(op); else { activeDropped++; pendingDropped++; }
+      if (!scopes.begin(op)) { activeDropped++; pendingDropped++; }
       const finish = () => {
-        active.delete(op);
-        op.end = now();
+        scopes.finish(op, now());
         // Detached callbacks can retain this context after the pass finishes.
         op.lease = undefined;
         completed.push(op);
@@ -377,11 +383,18 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
         } catch (error) { finish(); throw error; }
       }));
     },
-    tick,
+    tick() {
+      // An early profiler flush leaves the admitted timer intact. A late
+      // flush consumes that timer and schedules its replacement once.
+      if (timer) {
+        if (now() < opening.deadline) return;
+        clearTimeout(timer);
+      }
+      tick();
+    },
     start() {
       if (timer) return watchdog?.ready;
       last = now();
-      opening.reset(last + 10);
       readAttribution.observeOpening(opening);
       requestWorkload.observeOpening(opening);
       sampledAt = last;
@@ -389,8 +402,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       heapSignals.start();
       watchdog = watchdogFactory();
       spans.observeSite(watchdog.site);
-      const poll = () => { tick(); timer = setTimeout(poll, 10); timer.unref(); };
-      timer = setTimeout(poll, 10); timer.unref();
+      arm();
       return watchdog.ready;
     },
     stop() {

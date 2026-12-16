@@ -120,7 +120,15 @@ export function createPerformanceSpans(now = monotonicNow, reads = readAttributi
     async wait<T>(site: PerformanceSite, work: () => Promise<T>): Promise<T> {
       if (!enabled) return work();
       const record = begin(site, "await"); pending++;
-      try { return await awaitLeasedOperation(site, () => context.run(record.span, work)); }
+      try {
+        return await awaitLeasedOperation(site, () => {
+          // Only the invocation runs synchronously. The promise may stay
+          // pending across many polls, even when the callback yields at once.
+          const start = now();
+          try { return context.run(record.span, work); }
+          finally { reads.endInvocation(site, start, now()); }
+        });
+      }
       catch (error) { record.failed = true; throw error; }
       finally { pending--; finish(record); }
     },

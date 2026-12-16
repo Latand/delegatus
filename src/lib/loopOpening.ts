@@ -8,6 +8,60 @@ type Frame = {
   end: number;
 };
 
+export type OpeningScope = { name: string; start: number; end?: number };
+
+/** Reuse the caller's scope objects. A completion frees its live slot
+ * immediately, but crossings survive independently until the next poll. */
+export function createOpeningScopes<T extends OpeningScope>() {
+  const active: T[] = [];
+  const finished: T[] = [];
+  let deadline = Infinity, overflow = 0, omitted = 0;
+  return {
+    active,
+    reset(next: number) {
+      deadline = next;
+      finished.length = 0;
+      // Every still-pending overflow started before the new deadline.
+      omitted = overflow;
+    },
+    begin(scope: T) {
+      if (active.length < 128) {
+        active.push(scope);
+        return true;
+      }
+      overflow++;
+      if (scope.start <= deadline) omitted++;
+      return false;
+    },
+    finish(scope: T, end: number) {
+      scope.end = end;
+      const index = active.indexOf(scope);
+      if (index >= 0) {
+        const last = active.pop()!;
+        if (index < active.length) active[index] = last;
+      } else {
+        overflow--;
+        if (scope.start <= deadline) omitted--;
+      }
+      if (scope.start <= deadline && end > deadline) {
+        if (finished.length < 16) finished.push(scope);
+        else omitted++;
+      }
+    },
+    snapshot(at: number) {
+      const open = finished.concat(active.filter(scope => scope.start <= deadline))
+        .sort((a, b) => b.start - a.start);
+      return {
+        rows: open.slice(0, 16).map(scope => ({
+          operation: scope.name, phase: "in-flight", durationMs: (scope.end ?? at) - scope.start,
+          completed: scope.end !== undefined,
+        })),
+        omitted: omitted + Math.max(0, open.length - 16),
+      };
+    },
+  };
+}
+
 /** A timer can't interrupt JS. Pin the synchronous stack when it unwinds,
  * before small reads coalesce or the detail buffers rotate. Every frame
  * crossing the same deadline is nested, so the innermost returns first. */
@@ -18,38 +72,17 @@ export function createLoopOpening(current: () => ViewerOperation | undefined, re
   // Reserve one slot for the largest synchronous overlap, which can
   // start later than the missed deadline and have a different owner.
   const longest = frames.pop()!;
-  // An HTTP response or tool call can span many polls. A generation
-  // guards late promise settlements after a slot has been recycled.
-  const requests = Array.from({ length: 128 }, () => ({
-    id: 0, name: "", start: 0, end: 0,
-  }));
-  let count = 0, sequence = 0, overwritten = 0;
+  const requests = createOpeningScopes<OpeningScope>();
+  let count = 0;
   return {
+    now,
+    requests,
     deadline: Infinity,
     longestMs: 0,
     reset(deadline: number) {
       this.deadline = deadline;
-      count = overwritten = this.longestMs = 0;
-    },
-    beginRequest(name: string) {
-      const id = ++sequence;
-      const slot = requests[id % requests.length]!;
-      if (slot.start <= this.deadline && slot.end > this.deadline) overwritten++;
-      slot.id = id;
-      slot.name = name;
-      slot.start = now();
-      slot.end = Infinity;
-      return id;
-    },
-    endRequest(id: number) {
-      const slot = requests[id % requests.length]!;
-      if (slot.id === id) slot.end = now();
-    },
-    endDispatch(id: number) {
-      const slot = requests[id % requests.length]!;
-      if (slot.id !== id) return;
-      const end = now();
-      if (end > this.deadline) this.capture("dispatch", slot.name, slot.start, end);
+      count = this.longestMs = 0;
+      requests.reset(deadline);
     },
     capture(phase: string, owner: string, start: number, end: number) {
       const overlap = end - Math.max(start, this.deadline);
@@ -73,16 +106,12 @@ export function createLoopOpening(current: () => ViewerOperation | undefined, re
       }
     },
     snapshot(at: number) {
-      const open = requests.filter(slot => slot.start <= this.deadline && slot.end > this.deadline)
-        .sort((a, b) => b.start - a.start);
+      const open = requests.snapshot(at);
       return {
         at: this.deadline,
         status: count ? "synchronous" : "no-synchronous-frame",
-        requests: open.slice(0, 16).map(slot => ({
-          operation: slot.name, phase: "in-flight", durationMs: Math.min(slot.end, at) - slot.start,
-          completed: slot.end <= at,
-        })),
-        requestsOmitted: overwritten + Math.max(0, open.length - 16),
+        requests: open.rows,
+        requestsOmitted: open.omitted,
         longest: this.longestMs ? { operation: longest.operation, phase: longest.phase, request: longest.request,
           start: longest.start, durationMs: longest.end - longest.start, overlapMs: this.longestMs } : null,
         synchronous: frames.slice(0, count).map(row => ({
