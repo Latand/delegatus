@@ -111,6 +111,10 @@ interface CurrentReleaseControllerLoaders {
       mapping pass (docs/design/model-sizing-tiers.md §5). */
   loadRoleMappingRetirements?: () => Promise<{ applyRoleMappingRetirements: () => unknown }>;
   loadAccountMigrationController: () => Promise<{ startAccountMigrationController: () => Promise<void> }>;
+  /** The held-delivery drain alone, started when automatic account migration
+      is switched off. Optional so a test supplies only what it exercises;
+      production always passes it. */
+  loadHeldDeliveryDrain?: () => Promise<{ startHeldDeliveryDrain: () => Promise<unknown> }>;
   /** Optional so a test can supply the two controllers it exercises and get
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
@@ -482,6 +486,7 @@ export async function startCurrentReleaseControllers(
   loaders: CurrentReleaseControllerLoaders = {
     loadFlowPipelineController: () => import("@/lib/pipelines/controller"),
     loadAccountMigrationController: () => import("@/lib/accounts/migration/controller"),
+    loadHeldDeliveryDrain: () => import("@/lib/accounts/migration/heldDeliveryDrain"),
     loadTelegramReportScheduler: () => import("@/lib/telegram/reportRunner"),
     loadTelegramBotPoller: () => import("@/lib/telegram/bot/service"),
     loadExternalRelayPollers: () => import("@/lib/externalRelay/poller"),
@@ -735,7 +740,16 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[voice timers] start failed", error instanceof Error ? error.name : "unknown");
   }
-  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return;
+  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") {
+    /* The switch turns automatic account migration off. It must not take the
+       delivery of already accepted sends with it: the account controller's
+       pass was the only thing that claimed a send its own request left
+       assigned, and without it every later send to that conversation waited
+       behind it until each was fenced (2026-12-16). */
+    const drain = await loaded(loaders.loadHeldDeliveryDrain?.());
+    if (drain) scheduleAccountMigrationController(async () => { await drain.startHeldDeliveryDrain(); }, accountControllerDelayMs(env));
+    return;
+  }
   const { startAccountMigrationController } = await loaded(loaders.loadAccountMigrationController());
   scheduleAccountMigrationController(startAccountMigrationController, accountControllerDelayMs(env));
 }
