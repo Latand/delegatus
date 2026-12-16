@@ -9,6 +9,8 @@
 #     < scripts/gate-runner/provision.sh
 #   provision.sh --print-settings   print the derived slots and MemoryHigh; change nothing
 #   provision.sh --user-settings    as the runner account: write only the env file and the slice drop-in
+#   provision.sh --warm --repository <URL>
+#                                   as the runner account: step 4 only (mirror, warm checkout, refresh timer)
 #
 # LLV_PROVISION_CPUS and LLV_PROVISION_MEMTOTAL_KB replace the two readings.
 set -euo pipefail
@@ -23,6 +25,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --print-settings) mode=print ;;
     --user-settings) mode=user ;;
+    --warm) mode=warm ;;
     --key) key=$2; shift ;;
     --repository) repository=$2; shift ;;
     --bun) bun_version=$2; shift ;;
@@ -69,9 +72,56 @@ user_settings() {
   fi
 }
 
+# Writes a file only when its content differs, through a rename: a refresh
+# that is running the old script keeps reading the old file. Answers 0 when it
+# wrote.
+put_file() {
+  local file=$1 mode=$2 content=$3
+  if [[ -f $file && "$(cat "$file")" == "$content" ]]; then return 1; fi
+  printf '%s\n' "$content" > "$file.next"
+  chmod "$mode" "$file.next"
+  mv "$file.next" "$file"
+}
+
+# Step 4, as the runner account. refresh-mirror holds ~/.refresh-mirror.lock
+# for its whole run, and provisioning moves ~/warm only through it, so a
+# timer-started refresh and provisioning's own never write ~/warm/.git/index.lock
+# at once. The timer starts only after that first refresh has checked out main
+# and installed: on a host that booted more than OnBootSec ago, starting the
+# timer fires it at once, which is how the two first collided.
+warm_setup() {
+  local repository=$1
+  [[ -d ~/mirror/delegatus.git ]] || git clone --quiet --mirror "$repository" ~/mirror/delegatus.git
+  mkdir -p ~/bin ~/.config/systemd/user ~/runs
+  put_file ~/bin/refresh-mirror 755 "$(cat <<"EOF"
+#!/bin/bash
+# Written by scripts/gate-runner/provision.sh, which takes the same lock.
+set -eu
+exec 9>>"$HOME/.refresh-mirror.lock"
+flock -w 1800 9 || { echo "refresh-mirror: ~/.refresh-mirror.lock stayed held for 30 minutes" >&2; exit 75; }
+[[ -d ~/warm/.git ]] || git clone --quiet --shared ~/mirror/delegatus.git ~/warm
+git --git-dir ~/mirror/delegatus.git fetch --quiet --prune origin
+cd ~/warm
+before=$(git rev-parse HEAD:bun.lock 2>/dev/null || true)
+git fetch --quiet origin && git checkout --quiet --detach origin/main
+after=$(git rev-parse HEAD:bun.lock)
+if [[ $before != "$after" || ! -d node_modules ]]; then ~/.bun/bin/bun install --frozen-lockfile >/dev/null; fi
+EOF
+)" || true
+  put_file ~/.config/systemd/user/refresh-mirror.service 644 "$(printf '[Service]\nType=oneshot\nExecStart=%%h/bin/refresh-mirror')" || true
+  put_file ~/.config/systemd/user/refresh-mirror.timer 644 "$(printf '[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target')" || true
+  ~/bin/refresh-mirror
+  systemctl --user daemon-reload
+  systemctl --user enable --now refresh-mirror.timer >/dev/null
+}
+
 case $mode in
   print) settings; exit 0 ;;
   user) user_settings; exit 0 ;;
+  warm)
+    [[ -n $repository ]] || { echo "provision.sh: --warm needs --repository" >&2; exit 2; }
+    export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    warm_setup "$repository"; exit 0 ;;
 esac
 
 [[ $(id -u) == 0 ]] || { echo "provision.sh: run as root (or use --user-settings as $runner_user)" >&2; exit 2; }
@@ -113,37 +163,13 @@ as_runner "[[ \$(~/.bun/bin/bun --version 2>/dev/null) == $bun_version ]] || cur
 as_runner "[[ \$(~/.bun/bin/codex --version 2>/dev/null) == 'codex-cli $codex_version' ]] || ~/.bun/bin/bun add -g @openai/codex@$codex_version >/dev/null"
 
 # 4. The mirror, the warm checkout and their refresh timer.
-as_runner "[[ -d ~/mirror/delegatus.git ]] || git clone --quiet --mirror $repository ~/mirror/delegatus.git"
-as_runner "[[ -d ~/warm/.git ]] || git clone --quiet --shared ~/mirror/delegatus.git ~/warm"
-as_runner 'mkdir -p ~/bin ~/.config/systemd/user ~/runs'
-as_runner 'cat > ~/bin/refresh-mirror <<"EOF"
-#!/bin/bash
-set -eu
-git --git-dir ~/mirror/delegatus.git fetch --quiet --prune origin
-cd ~/warm
-before=$(git rev-parse HEAD:bun.lock 2>/dev/null || true)
-git fetch --quiet origin && git checkout --quiet --detach origin/main
-after=$(git rev-parse HEAD:bun.lock)
-if [[ $before != "$after" || ! -d node_modules ]]; then ~/.bun/bin/bun install --frozen-lockfile >/dev/null; fi
-EOF
-chmod 755 ~/bin/refresh-mirror'
-as_runner 'cat > ~/.config/systemd/user/refresh-mirror.service <<"EOF"
-[Service]
-Type=oneshot
-ExecStart=%h/bin/refresh-mirror
-EOF
-cat > ~/.config/systemd/user/refresh-mirror.timer <<"EOF"
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=5min
-[Install]
-WantedBy=timers.target
-EOF
-systemctl --user daemon-reload && systemctl --user enable --now refresh-mirror.timer >/dev/null && ~/bin/refresh-mirror'
+as_runner "set -euo pipefail; $(declare -f put_file warm_setup); warm_setup $(printf %q "$repository")"
 
 # 5. Chromium from the lockfile's playwright-core, with its system libraries.
-as_runner 'ls -d ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome >/dev/null 2>&1 || (cd ~/warm && ~/.bun/bin/bun node_modules/playwright-core/cli.js install chromium)'
-(cd "/home/$runner_user/warm" && PLAYWRIGHT_BROWSERS_PATH="/home/$runner_user/.cache/ms-playwright" node node_modules/playwright-core/cli.js install-deps chromium >/dev/null)
+# Both read ~/warm/node_modules, which a refresh may be reinstalling: they
+# hold the refresh's lock.
+as_runner 'ls -d ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome >/dev/null 2>&1 || (cd ~/warm && flock -w 1800 ~/.refresh-mirror.lock ~/.bun/bin/bun node_modules/playwright-core/cli.js install chromium)'
+(cd "/home/$runner_user/warm" && PLAYWRIGHT_BROWSERS_PATH="/home/$runner_user/.cache/ms-playwright" flock -w 1800 "/home/$runner_user/.refresh-mirror.lock" node node_modules/playwright-core/cli.js install-deps chromium >/dev/null)
 
 # 6. Concurrency from nproc and MemTotal.
 as_runner "$(declare -f settings user_settings); user_settings"
