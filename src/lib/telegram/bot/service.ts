@@ -47,7 +47,8 @@ import {
   type TelegramBotStatusPayload,
 } from "./contracts";
 import { assertSafeDocumentMetadataAt, checkPhotoBytes, defaultDocumentRoots, DocumentRefusal, loadDocument, normalizeDocumentRoots, readUnderRoots, type DocumentEnvironment } from "./documents";
-import { TelegramBotStore, type BotRow, type ChatRow, type TgChat, type TgUpdate, type TgUser } from "./store";
+import { ensureGroupIntake, ownerGroupMembership, productionGroupIntakePorts, wakeGroupIntake } from "./groupIntake";
+import { TelegramBotStore, type BotRow, type ChatRow, type GroupIntakeState, type TgChat, type TgUpdate, type TgUser } from "./store";
 import { admitReportReplies, drainReportReplies, productionReportReplyPorts, type ReportReplyPorts } from "./reportReplies";
 import { outboundPostingAllowed, recordOutbound, outboundState, type OutboundMessage, type PublicationTarget } from "./outbound";
 import { OutboundPublication } from "./outboundPublication";
@@ -159,6 +160,11 @@ export interface TelegramBotDependencies {
   publicationTarget?(botId: string): PublicationTarget | null;
   /** History publication follows the durable local receipt. */
   publishMessage?(receipt: TelegramPublishReceipt, authorize?: () => void): unknown;
+  /** False while no store file exists, so a background reader never creates one. */
+  storeExists?(): boolean;
+  /** Group intake: whether the pairing's owner is in the group, and the reader to wake. */
+  ownerGroupMembership?(chatId: string): Promise<"member" | "not_member" | "unavailable">;
+  wakeGroupIntake?(): void;
 }
 
 export type PollStep = { next: "continue"; delayMs: number } | { next: "stop" };
@@ -582,6 +588,13 @@ export class TelegramBotService {
     return this.storeCache;
   }
 
+  /** The store when it already exists; null otherwise, without creating it. */
+  existingStore(): TelegramBotStore | null {
+    if (this.storeCache) return this.storeCache;
+    if (this.deps.storeExists && !this.deps.storeExists()) return null;
+    return this.store();
+  }
+
   private connectedStore(): TelegramBotStore {
     if (this.storedBotId() === null) {
       throw new TelegramBotError("bot_not_connected", "no Telegram bot is connected; the operator connects one in the Telegram panel");
@@ -616,6 +629,7 @@ export class TelegramBotService {
     const bot = connected ? store.bot() : null;
     const bots = connected ? this.postingBots() : [];
     const receiving = connected ? this.receiving(bot) : "stopped";
+    const intakes = new Map(store.groupIntakes().map(({ chatId, state }) => [chatId, state]));
     return {
       connected,
       ...(connected ? { bots: bots.map(({ name, username, receiving, tokenState }) => ({ name, username, receiving, tokenState })) } : {}),
@@ -644,6 +658,7 @@ export class TelegramBotService {
           lastPostAt: chat.lastPostAt,
           lastPostBy: this.lastPostBy(chat),
           storedMessages: chat.storedMessages,
+          ...(chat.type === "group" || chat.type === "supergroup" ? { intake: groupIntakeView(intakes.get(chat.chatId)) } : {}),
         }];
       }),
       ...(connected ? { documents: this.documentRoots(store),
@@ -814,6 +829,30 @@ export class TelegramBotService {
     if (outcome === "chat_unknown") throw new TelegramBotError("chat_unknown", "no such chat");
     if (outcome === "alias_invalid") throw new TelegramBotError("alias_invalid", "an alias is 1–32 lowercase letters, digits, - or _, starting with a letter or digit, and not digits alone");
     if (outcome === "alias_taken") throw new TelegramBotError("alias_taken", "another chat already has that alias");
+    return this.status();
+  }
+
+  /**
+   * The operator's per-group switch for storing what a paired clone sees
+   * there. On only for a group Celestia lists among the pairing owner's own
+   * groups, asked at the moment of the switch; off always succeeds and keeps
+   * the stored messages and the cursor.
+   */
+  async setGroupIntake(chatId: unknown, enabled: unknown): Promise<TelegramBotStatusPayload> {
+    const store = this.store();
+    const id = validTelegramChatId(chatId);
+    const chat = id === null ? null : store.chat(id);
+    if (id === null || !chat) throw new TelegramBotError("chat_unknown", "no such chat");
+    if (enabled === true) {
+      if ((chat.type !== "group" && chat.type !== "supergroup") || !id.startsWith("-")) {
+        throw new TelegramBotError("intake_not_owner_group", "only a group the paired owner belongs to can store its messages");
+      }
+      const membership = await (this.deps.ownerGroupMembership?.(id) ?? Promise.resolve("unavailable" as const));
+      if (membership === "not_member") throw new TelegramBotError("intake_not_owner_group", "Celestia does not list this group among the paired owner's groups");
+      if (membership !== "member") throw new TelegramBotError("intake_unavailable", "owner group history is unavailable; check the Celestia pairing and owner tools");
+    }
+    store.setGroupIntakeEnabled(id, enabled === true);
+    this.deps.wakeGroupIntake?.();
     return this.status();
   }
 
@@ -1996,6 +2035,12 @@ export function productionTelegramBotDependencies(): TelegramBotDependencies {
       const directory = ensureTelegramStateDir(true)!;
       return new TelegramBotStore(path.join(directory, STORE_FILE));
     },
+    storeExists: () => {
+      const directory = ensureTelegramStateDir(false);
+      return directory !== null && fs.existsSync(path.join(directory, STORE_FILE));
+    },
+    ownerGroupMembership,
+    wakeGroupIntake,
     removeStoreFiles: () => {
       const directory = ensureTelegramStateDir(false);
       if (directory === null) return;
@@ -2049,4 +2094,15 @@ export function setTelegramBotServiceForTests(service: TelegramBotService | null
     nothing without a stored token. */
 export function ensureTelegramBotPoller(): void {
   telegramBotService().ensurePoller();
+}
+
+/** Started by the release that owns traffic only, beside the update poller;
+    it reads nothing until the operator switches a group on. */
+export function ensureTelegramGroupIntake(): void {
+  ensureGroupIntake(productionGroupIntakePorts(() => telegramBotService().existingStore()));
+}
+
+function groupIntakeView(state: GroupIntakeState | undefined): NonNullable<TelegramBotChatView["intake"]> {
+  const read = Math.max(state?.polledAt ?? 0, state?.sweptAt ?? 0);
+  return { enabled: state?.enabled === true, lastReadAt: read ? new Date(read).toISOString() : null, reason: state?.enabled ? state.reason : null };
 }
