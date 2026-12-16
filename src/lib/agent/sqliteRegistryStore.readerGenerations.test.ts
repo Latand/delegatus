@@ -280,10 +280,17 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
     return file.receipts[key];
   };
   const first = (await reader.prepareReadOnlySnapshot()).file;
+  /* Hot rows only: writing an archived row moves its archive version, which
+     the cooperative preparation handles by design. */
+  const archive = new Database(dataset.filename, { readonly: true });
+  const cold = new Set(archive.query<{ key: string }, []>(
+    "SELECT collection || ':' || row_key AS key FROM registry_cold WHERE collection IN ('receipts','conversations')").all().map(row => row.key));
+  archive.close();
   const key = Object.keys(first.receipts).find(candidate => {
     const receipt = first.receipts[candidate]!;
     const conversation = first.conversations[receipt.conversationId];
     return receipt.transport === "structured" && receipt.state === "completed"
+      && !cold.has(`receipts:${candidate}`) && !cold.has(`conversations:${receipt.conversationId}`)
       && conversation?.engine === receipt.engine && conversation.generations.length > 0;
   })!;
   expect(key).toBeDefined();

@@ -11,7 +11,7 @@ import { StateDiskFullError, noteStateDiskFull, noteStateCommit, setStateFreeByt
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
-import { agentRegistry, AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { agentRegistry, AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 import { recordBridgeDirectiveAnswer, recordManagerReport } from "@/lib/bridge/service";
 import { createManualProject, setProjectCrown } from "@/lib/projects/curation";
@@ -764,8 +764,16 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
     clock = 1_000_000;
     visible = false;
     setFilesProjectionCoalescingForTests({ now: () => clock, viewVisible: () => visible });
+    /* The installed registry is SQLite, whose journal names the collections a
+       write touched; the suite's JSON fixture has no journal and never
+       coalesces. */
+    setAgentRegistryForTests(withLegacySpawnFixtureTitles(new AgentRegistry(path.join(registryRoot, "coalescing-registry.json"),
+      undefined, undefined, { sqliteMode: "sqlite" })));
   });
-  afterEach(() => { setFilesProjectionCoalescingForTests(undefined); });
+  afterEach(() => {
+    setFilesProjectionCoalescingForTests(undefined);
+    closeAgentRegistryForTests();
+  });
 
   const entry = () => ({
     key: { engine: "codex" as const, sessionId: "coalescing-heartbeat" },

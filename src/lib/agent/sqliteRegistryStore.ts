@@ -3753,8 +3753,8 @@ export class SqliteAgentRegistryStore {
       conversation its alias chain reaches (`normalizeHotRowsSteps`), even when
       the receipt's stored JSON is unchanged. A replay re-derives, from stored
       rows, every hot receipt whose chain reaches a journalled conversation or
-      alias, and every journalled receipt with the conversations it reaches,
-      so the replayed view equals a whole load. Work is one walk over the held
+      alias, and every journalled receipt the rule can still materialize with
+      the conversations it reaches, so the replayed view equals a whole load. Work is one walk over the held
       receipts plus reads of the receipts and conversations involved. */
   private *rederiveReceiptArtifactsSteps(
     file: RegistryFile,
@@ -3778,7 +3778,13 @@ export class SqliteAgentRegistryStore {
       return visited;
     };
     const affected = new Set<string>();
-    for (const key of receipts) if (Object.hasOwn(file.receipts, key)) affected.add(key);
+    /* A journalled receipt was just replayed from its stored row; the rule
+       can change it only from a pending artifact to a materialized one. */
+    for (const key of receipts) {
+      const receipt = Object.hasOwn(file.receipts, key) ? file.receipts[key]! : undefined;
+      if (receipt?.transport === "structured" && receipt.state === "completed"
+        && receipt.artifactLifecycle === "pending" && receipt.artifactPath) affected.add(key);
+    }
     if (conversations.size) {
       for (const key in file.receipts) {
         yield;
