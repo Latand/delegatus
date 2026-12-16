@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { heapStats } from "bun:jsc";
-import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { normalizeRegistry, type RegistryFile } from "./registry";
