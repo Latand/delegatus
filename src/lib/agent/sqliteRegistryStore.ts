@@ -1228,9 +1228,16 @@ const conversationPathSql = (records: string) => `SELECT conversation_id FROM (
 const COLD_STABLE_ROW_BYTES = 48 * 1024 * 1024;
 const PROCESSLESS_ARCHIVE_ENTRY_LIMIT = 2048;
 
-/** Journalled changes a preparation replays on the published reader in one
-    synchronous step. A row change is a keyed read and one normalization. */
+/** Distinct journalled rows a preparation replays on the published reader in
+    one synchronous step. A row change is a keyed read and one normalization;
+    the replay folds repeated changes to one row into one. */
 const PREPARED_REPLAY_CHANGES = 256;
+/** Journal entries a replay may walk to find those rows. Agent state, its
+    metrics and the revision rewrite the same few rows about ten times a
+    second, so 30 s between preparations journal some 300 entries on a few
+    dozen rows; refusing on the entry count sent each such preparation
+    through a whole load of every hot row. */
+const PREPARED_REPLAY_JOURNAL_ENTRIES = 4_096;
 
 type StoredRow = { collection: string; row_key: string; value_json: string; row_order: number };
 export type SpawnMarkerBackup = {
@@ -2985,10 +2992,10 @@ export class SqliteAgentRegistryStore {
     return this.awaitReaderPreparation(shared, signal).finally(() => shared.progressListeners.delete(listener));
   }
 
-  /** The view brought up to date from the journal when it names a few row
-      changes since this view, none of them a moved archived version; null
-      otherwise. A longer or trimmed journal and an archive pass belong to the
-      cooperative preparation. A conversation change is replayed: the replay
+  /** The view brought up to date from the journal when it names a few rows
+      changed since this view, none of them a moved archived version; null
+      otherwise. More rows, a longer or trimmed journal and an archive pass
+      belong to the cooperative preparation. A conversation change is replayed: the replay
       re-derives the receipts that take their artifact state from it. */
   private replayBoundedJournal(): StampedSnapshot | null {
     if (!this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld) return null;
@@ -3016,10 +3023,12 @@ export class SqliteAgentRegistryStore {
              (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
     if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last < this.snapshotChangeId) return false;
     if (journal.last === this.snapshotChangeId) return true;
-    if (journal.last - this.snapshotChangeId > PREPARED_REPLAY_CHANGES) return false;
+    if (journal.last - this.snapshotChangeId > PREPARED_REPLAY_JOURNAL_ENTRIES) return false;
     const version = this.db.query<{ archive_id: number }, [string, string]>("SELECT archive_id FROM registry_cold WHERE collection=? AND row_key=?");
-    for (const change of this.db.query<{ collection: string; row_key: string }, [number]>(
-      "SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>?").all(this.snapshotChangeId)) {
+    const changes = this.db.query<{ collection: string; row_key: string }, [number, number]>(
+      "SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>? LIMIT ?").all(this.snapshotChangeId, PREPARED_REPLAY_CHANGES + 1);
+    if (changes.length > PREPARED_REPLAY_CHANGES) return false;
+    for (const change of changes) {
       if (!ROW_COLLECTION_KEYS.has(change.collection)) continue;
       const held = coldIds.get(change.collection as RowCollection)?.get(change.row_key);
       if (held !== version.get(change.collection, change.row_key)?.archive_id) return false;

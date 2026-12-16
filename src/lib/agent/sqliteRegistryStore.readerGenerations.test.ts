@@ -219,7 +219,11 @@ test("preparing a snapshot after a peer write seeks the journal bounds without s
   } finally { db.close(); }
 });
 
-test("a preparation after more commits than one step replays takes the cooperative path", async () => {
+/* Agents rewrite the same few rows (agent state, metrics, the revision) about
+   ten times a second, so the half minute between two preparations journals
+   some 300 entries on a few dozen rows. The replay folds them; only many
+   distinct rows take the cooperative path. */
+test("a preparation after many commits to a few rows replays them without a whole load", async () => {
   const { reader, writer, judge, receipt, completeLoads } = fixture();
   await reader.prepareReadOnlySnapshot();
   const loaded = completeLoads();
@@ -227,8 +231,23 @@ test("a preparation after more commits than one step replays takes the cooperati
     writer.mutate((file) => { file.receipts[receipt]!.clientAttemptId = `attempt-${round}`; }, false);
   }
   const prepared = await reader.prepareReadOnlySnapshot();
-  expect(completeLoads()).toBe(loaded + 1);
+  expect(completeLoads()).toBe(loaded);
   expect(prepared.file.receipts[receipt]!.clientAttemptId).toBe("attempt-300");
+  expect(prepared.revision).toBe(judge.snapshot().revision);
+  expect(prepared.file.receipts[receipt]).toEqual(judge.snapshot().file.receipts[receipt]!);
+}, 60_000);
+
+test("a preparation after changes to more rows than one step replays takes the cooperative path", async () => {
+  const { reader, writer, judge, receipt, completeLoads } = fixture();
+  await reader.prepareReadOnlySnapshot();
+  const loaded = completeLoads();
+  const template = writer.snapshot().file.receipts[receipt]!;
+  for (let round = 0; round < 300; round++) {
+    writer.mutate((file) => { file.receipts[`replay-bound-${round}`] = { ...template, launchId: `replay-bound-${round}` }; }, false);
+  }
+  const prepared = await reader.prepareReadOnlySnapshot();
+  expect(completeLoads()).toBe(loaded + 1);
+  expect(prepared.file.receipts["replay-bound-299"]?.launchId).toBe("replay-bound-299");
   expect(prepared.revision).toBe(judge.snapshot().revision);
 }, 60_000);
 
