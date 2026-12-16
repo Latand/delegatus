@@ -22,7 +22,7 @@ import { useOlderFinishedPages, useWhenVisible, type OlderFinished } from "./old
  * Section heads appear only when more than one kind is hidden, so the common
  * case reads exactly as the prototype's single list.
  */
-export function HiddenTray({ anchor, groups, offBoard, closed, older = null, nowMs, onClose, onShowGroup, onShowTask, onRestore }: {
+export function HiddenTray({ anchor, groups, offBoard, closed, older = null, nowMs, onClose, onShowGroup, onShowTask, onOpenOlder, onRestore }: {
   anchor: HTMLElement;
   groups: readonly KanbanCardModel[];
   offBoard: readonly BoardTask[];
@@ -33,6 +33,10 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
   onClose: (refocus: boolean) => void;
   onShowGroup: (card: KanbanCardModel) => void;
   onShowTask: (task: BoardTask) => void;
+  /** Stand an older finished task's card on the board with its full record.
+      It is a read: the stored `board` preference cannot bring back a task
+      past its retention, so the row never goes through `onShowTask`. */
+  onOpenOlder: (task: BoardTask) => void;
   onRestore: (file: FileEntry) => void;
 }) {
   const { t } = useLocale();
@@ -84,7 +88,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
         </div>
       ) : null}
       {older && olderCount ? (
-        <OlderSection key={older.key} older={older} known={offBoard} head={head} onClose={onClose} onShowTask={onShowTask} />
+        <OlderSection key={older.key} older={older} known={offBoard} head={head} onClose={onClose} onOpenTask={onOpenOlder} />
       ) : null}
       {closed.length ? (
         <div className="tray-section" data-tray-section="closed">
@@ -108,12 +112,12 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
 
 /** Finished tasks the board summary left out: the count, then the rows,
     paged in as the end of the section scrolls into view. */
-function OlderSection({ older, known, head, onClose, onShowTask }: {
+function OlderSection({ older, known, head, onClose, onOpenTask }: {
   older: OlderFinished;
   known: readonly BoardTask[];
   head: (label: string) => ReactNode;
   onClose: (refocus: boolean) => void;
-  onShowTask: (task: BoardTask) => void;
+  onOpenTask: (task: BoardTask) => void;
 }) {
   const { t } = useLocale();
   const knownIds = new Set(known.map((task) => task.id));
@@ -132,7 +136,7 @@ function OlderSection({ older, known, head, onClose, onShowTask }: {
           <span className="t">
             <span className="title">{titleOf(task.text)}</span>
           </span>
-          <button type="button" className="show" onClick={() => { if (pages.current(task)) { onClose(false); onShowTask(task); } }}>{t("kanban.showOnBoard")}</button>
+          <button type="button" className="show" onClick={() => { if (pages.current(task)) { onClose(false); onOpenTask(task); } }}>{t("kanban.showOnBoard")}</button>
         </div>
       ))}
       {pages.state === "failed" ? (

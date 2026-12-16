@@ -1608,6 +1608,37 @@ test("done expiry uses the board clock and preserves the seat, fresh decisions a
   expect(reopened.columns.assigned.cards.map((card) => card.task!.id)).toEqual(["expired"]);
 });
 
+test("an older finished task the operator opened stands in Done past its retention and through the board's narrowing, as stored", () => {
+  const doneAt = new Date((NOW - 30 * 24 * 60 * 60) * 1000).toISOString();
+  const rows = [
+    task("opened", "done", [], { doneAt, board: "shown", details: "Stored details" }),
+    task("quiet", "done", [], { doneAt, board: "shown" }),
+  ];
+  const projection = projectTaskWorkflows(rows, [], [], []);
+  const bands = buildTaskBands(layout([]), { tasks: rows, projection, untitled: "Task", deferDoneVisibility: true });
+  const input = { bands, tasks: rows, projection, files: [], pipelines: [], now: NOW };
+  // The stored preference alone brings neither back: both are past the window.
+  const closed = buildKanbanModel(input);
+  expect(closed.columns.done.cards).toEqual([]);
+  expect(closed.offBoard.map((entry) => entry.id).sort()).toEqual(["opened", "quiet"]);
+  const opened = buildKanbanModel({ ...input, opened: new Set(["opened"]) });
+  expect(opened.columns.done.shown.map((card) => card.task!.id)).toEqual(["opened"]);
+  expect(opened.offBoard.map((entry) => entry.id)).toEqual(["quiet"]);
+  // The card is the stored record: its completion date and details are untouched.
+  expect(opened.columns.done.shown[0]!.task).toMatchObject({ doneAt, details: "Stored details", status: "done" });
+  // The Overview's permanent filter and a reason filter keep the card the operator asked for; a search still decides.
+  const narrowed = buildKanbanModel({ ...input, opened: new Set(["opened"]), cardFilter: () => false, reasonFilter: "needs-you" });
+  expect(narrowed.columns.done.shown.map((card) => card.task!.id)).toEqual(["opened"]);
+  const searched = buildKanbanModel({ ...input, opened: new Set(["opened"]), query: "no such text" });
+  expect(searched.columns.done.shown).toEqual([]);
+  expect(searched.columns.done.cards.map((card) => card.task!.id)).toEqual(["opened"]);
+  // One builder follows the set as it changes.
+  const build = createKanbanModel();
+  expect(build(input).columns.done.cards).toEqual([]);
+  expect(build({ ...input, opened: new Set(["opened"]) }).columns.done.cards.map((card) => card.task!.id)).toEqual(["opened"]);
+  expect(build(input).columns.done.cards).toEqual([]);
+});
+
 // A finished conversation must not hide a task that has stopped.
 test("motion identifies stopped assigned work even with finished conversations", () => {
   const ended = file(990, { activity: "idle" });

@@ -17049,7 +17049,7 @@ describe("cold summary", () => {
       await page.locator("[data-phone-task-gone]").waitFor({ timeout: 10000 });
     } finally { await browser.close(); server.stop(); }
   }, 90000);
-  browserTest("an older task's link notice stays clear of the release notice on a phone, in one type and border, with 44 px targets", async () => {
+  browserTest("an older task's link notice stays clear of the release notice, the top bar and the column tabs on a phone, in one type and border, with 44 px targets", async () => {
     const { captureShellNoticeFrames } = await import("@/components/kanban/issue1695BrowserHarness");
     const browser = await launchChromium();
     try {
@@ -17057,6 +17057,8 @@ describe("cold summary", () => {
       expect(result.failures).toEqual([]);
       /* 390 and 320 px, en and uk, light and dark, each read failed, loading and gone. */
       expect(result.frames).toBe(24);
+      /* The same eight screens with the link notice alone, before the release notice. */
+      expect(result.alone).toBe(8);
     } finally { await browser.close(); }
   }, 300_000);
   const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;

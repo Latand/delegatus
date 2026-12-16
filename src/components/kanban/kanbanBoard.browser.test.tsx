@@ -7159,6 +7159,17 @@ describe("self-update reload notice", () => {
       expect(result.frames).toBe(36);
     } finally { await browser.close(); }
   }, 300_000);
+
+  browserTest("an older finished task opens from the Hidden tray as its card in Done, a refused read offers Retry and a task that is gone draws nothing", async () => {
+    const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
+      expect(result.failures).toEqual([]);
+      /* en and uk, light and dark, each read at the tray, the refused read, the opened card and the task that is gone. */
+      expect(result.frames).toBe(16);
+    } finally { await browser.close(); }
+  }, 300_000);
 });
 
 /* #2594: the Updates dialog answers with the installation first. The dialog's

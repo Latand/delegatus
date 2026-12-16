@@ -606,6 +606,83 @@ test("the Hidden tray lists hidden groups, empty tasks and closed conversations,
   expect(receiptTexts(view.host)).toContain("«Conversation 7» is back on the board");
 });
 
+test("an older finished task opens from the Hidden tray as its card, with nothing written and a receipt only once the card stands", async () => {
+  const { olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { useFiles } = await import("@/hooks/useFiles");
+  /* The summary carries no task of the project and leaves two older ones out. */
+  const board = scriptOlderTasks("fixture", 2);
+  const server = scripted(() => []);
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  function Page() {
+    const data = useFiles();
+    return (
+      <KanbanBoard project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]} allTasks={data.tasks}
+        drafts={[]} now={NOW} loaded catalogFailures={0} selection={new Set()} onOpenConversations={() => {}} seatRefs={null}
+        mutationPorts={server.ports} barTrail={testTrail} />
+    );
+  }
+  const openTray = async () => {
+    click(host.querySelector("[data-bar-more-hidden]"));
+    await until(() => board.waiting() > 0, "the older page");
+  };
+  const olderRows = () => [...host.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
+  const full = (id: string) => ({ ...olderTask(id, "fixture"), details: `Full details of ${id}`, revision: `task-v1:${id}` });
+  try {
+    flushSync(() => root.render(<Page />));
+    await until(() => hiddenCount(host) === "2", "the count of older tasks");
+    await openTray();
+    await board.answer(tasksAnswer(olderTask("kept", "fixture"), olderTask("gone", "fixture")));
+    expect(olderRows()).toEqual(["kept", "gone"]);
+
+    // Show reads the full record; until it answers nothing is claimed.
+    click(host.querySelector("[data-older-task=kept] .show"));
+    await until(() => board.waiting() > 0, "the full record read");
+    expect(new URL(board.asked.at(-1)!, "http://localhost").searchParams.getAll("id")).toEqual(["kept"]);
+    expect(host.querySelector(".hidden-tray")).toBeNull();
+    expect(cardEl(host, "kept")).toBeNull();
+    expect(receiptTexts(host)).toEqual([]);
+    await board.answer(Response.json({ tasks: [full("kept")] }));
+    await until(() => cardEl(host, "kept") !== null, "the opened card");
+    // The card stands in Done although the task finished long before the board's window.
+    expect(columnOf(host, "kept")).toBe("done");
+    expect(cardEl(host, "kept")?.querySelector(".title")?.textContent).toBe("Invoice kept");
+    await until(() => receiptTexts(host).length > 0, "the receipt");
+    expect(receiptTexts(host)).toEqual(["«Invoice kept» is back on the board"]);
+    // It was a read: no board preference, no completion date, nothing else was sent.
+    expect(server.patches).toEqual([]);
+    expect(board.asked.every((url) => url.startsWith("/api/tasks?"))).toBe(true);
+    expect(hiddenCount(host)).toBe("1");
+
+    // A read the server refuses says so, offers Retry, and draws no card.
+    await openTray();
+    await board.answer(tasksAnswer(olderTask("gone", "fixture")));
+    expect(olderRows()).toEqual(["gone"]);
+    click(host.querySelector("[data-older-task=gone] .show"));
+    await board.answer(new Response("busy", { status: 503 }));
+    const failed = "Couldn't show «Invoice gone»: The task could not be read.";
+    await until(() => receiptTexts(host).includes(failed), "the failure receipt");
+    expect(cardEl(host, "gone")).toBeNull();
+    expect(receiptTexts(host)).not.toContain("«Invoice gone» is back on the board");
+    // Retry asks again; a task the server no longer answers is said to be gone.
+    click(receiptAction(host, failed));
+    await board.answer(Response.json({ tasks: [] }));
+    const gone = "Couldn't show «Invoice gone»: This task is no longer available.";
+    await until(() => receiptTexts(host).includes(gone), "the gone receipt");
+    expect(receiptAction(host, gone)).toBeNull();
+    expect(cardEl(host, "gone")).toBeNull();
+    expect(columnOf(host, "kept")).toBe("done");
+    expect(server.patches).toEqual([]);
+    expect(board.waiting()).toBe(0);
+  } finally {
+    flushSync(() => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    board.restore();
+  }
+});
+
 test("a hidden group that admits a new conversation comes back with a receipt saying why, and Hide again hides it anew", async () => {
   const hidden = task("a", "assigned", "Repair old links", { assignments: [assignment(1)], groupHidden: { at: "2026-09-14T09:00:00.000Z", by: "operator", admitted: ["/fixture/conversation-1.jsonl", "conversation_fixture_1"] } });
   const view = mount([hidden]);

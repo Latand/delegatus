@@ -53,7 +53,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
   if (badStatus.length > 0) {
     return refuse(`unknown task status ${badStatus.join(", ")}; a status is one of ${[...TASK_STATUSES].join(", ")}`);
   }
-  const ids = new Set(params.getAll("id").map((value) => value.trim()));
+  /* Exactly as written: the store keeps ids older writers minted, surrounding
+     whitespace included, and a page hands them out, so a trimmed id would name
+     another task or none. Only the empty one names nothing. */
+  const ids = new Set(params.getAll("id"));
   if (ids.has("")) return refuse("an id is a task id; an empty id names no task");
   if (ids.size > TASK_ID_LIMIT) return refuse(`at most ${TASK_ID_LIMIT} ids in one read; this one named ${ids.size}`);
   for (const key of ["doneBefore", "limit", "cursor"]) {

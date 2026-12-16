@@ -349,6 +349,35 @@ test("every id the store holds can end a page, whatever characters it has", asyn
   }
   expect(seen).toHaveLength(ids.length + 1);
   expect([...seen].sort()).toEqual([...ids, "legacy|offset"].sort());
+  // Each row a page handed out opens through its own id, exactly as stored.
+  for (const id of seen) {
+    for (const query of [`?id=${encodeURIComponent(id)}`, `?${new URLSearchParams({ id }).toString()}`]) {
+      const { status, body } = await read(query);
+      expect({ id, status, tasks: body.tasks?.map(task => task.id) }).toEqual({ id, status: 200, tasks: [id] });
+      expect(body.tasks![0]!.details).toBe(`Details of ${id}`);
+    }
+  }
+});
+
+test("an id with surrounding whitespace and its trimmed sibling are two tasks, each read by its own id", async () => {
+  const at = "2026-11-21T00:00:00.000Z";
+  saveTasks([finished(" spaced id ", at), finished("spaced id", at), finished("\ttabbed", at)]);
+  savePipelines([]);
+  const ids = async (query: string) => (await read(query)).body.tasks?.map(task => task.id);
+  expect(await ids("?id=%20spaced%20id%20")).toEqual([" spaced id "]);
+  expect(await ids("?id=spaced%20id")).toEqual(["spaced id"]);
+  expect(await ids("?id=%20spaced%20id")).toEqual([]);
+  expect(await ids("?id=%09tabbed")).toEqual(["\ttabbed"]);
+  expect(await ids("?id=tabbed")).toEqual([]);
+  expect((await ids("?id=%20spaced%20id%20&id=spaced%20id"))!.sort()).toEqual([" spaced id ", "spaced id"]);
+  // A page names the exact id, and that id opens the same row.
+  const page = await read("?status=done&limit=1");
+  const first = page.body.tasks![0]!.id;
+  expect(await ids(`?id=${encodeURIComponent(first)}`)).toEqual([first]);
+  // Whitespace alone is an id like any other; only the empty one is refused.
+  expect((await read("?id=%20")).status).toBe(200);
+  expect((await read("?id=")).status).toBe(400);
+  expect((await read("?id=page-a&id=")).status).toBe(400);
 });
 
 test("a keyed or paged read carries the resolved links of exactly the tasks it answers", async () => {

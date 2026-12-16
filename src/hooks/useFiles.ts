@@ -61,7 +61,7 @@ export function browserCreationAuthority(): CreationAuthority | null {
   const workspaces = readConfirmedWorkspaces();
   if (!view.me || workspaces?.mode !== "team") return null;
   return { owner: view.me.id, signature: memberAuthoritySignature({ memberId: view.me.id, role: view.me.role,
-    canManage: workspaces.canManage, managedWorkspaceIds: workspaces.managedWorkspaceIds ?? [], workspaces: workspaces.workspaces }) };
+    canManage: workspaces.canManage, managedWorkspaceIds: workspaces.managedWorkspaceIds ?? [], workspaces: workspaces.workspaces, reach: workspaces.reach ?? "" }) };
 }
 /** Debounce after a `files.revision` event before the pure GET fires. */
 const FILES_DEBOUNCE_MS = 400;
@@ -770,7 +770,7 @@ export function createFilesClientCache(
      overlay is reused while its source rows and this version stand, so an
      opened card does not make every publish re-derive the board. */
   let hydratedVersion = 0;
-  let hydratedTaskMemo: { source: readonly BoardTask[]; version: number; rows: BoardTask[] } | null = null;
+  let hydratedTaskMemo: { source: readonly BoardTask[]; version: number; fence: string; rows: BoardTask[] } | null = null;
   let hydratedPipelineMemo: { source: readonly Pipeline[]; version: number; rows: Pipeline[] } | null = null;
   const clearHydrated = () => {
     catalogEpoch++;
@@ -844,8 +844,8 @@ export function createFilesClientCache(
     const present = new Set<string>();
     const rows = tasks.map((task) => { present.add(task.id); return hydratedTaskRow(task); });
     /* A task the summary left out that a link or a restored screen asked
-       for: this document treats it as carried. */
-    for (const [id, entry] of hydratedTasks) if (entry.insert && !present.has(id)) rows.push(entry.task);
+       for: this document treats it as carried, while its answer stands. */
+    for (const [id, entry] of hydratedTasks) if (entry.insert && !present.has(id) && insertedStands(entry)) rows.push(entry.task);
     return rows;
   };
 
@@ -902,9 +902,10 @@ export function createFilesClientCache(
 
   const tasksWithOverlays = (tasks: readonly BoardTask[]): BoardTask[] => {
     if (hydratedTasks.size && !taskOverlays.size) {
-      if (hydratedTaskMemo?.source === tasks && hydratedTaskMemo.version === hydratedVersion) return hydratedTaskMemo.rows;
+      const fence = insertedFence();
+      if (hydratedTaskMemo?.source === tasks && hydratedTaskMemo.version === hydratedVersion && hydratedTaskMemo.fence === fence) return hydratedTaskMemo.rows;
       const rows = [...withHydratedTasks(tasks)];
-      hydratedTaskMemo = { source: tasks, version: hydratedVersion, rows };
+      hydratedTaskMemo = { source: tasks, version: hydratedVersion, fence, rows };
       return rows;
     }
     tasks = withHydratedTasks(tasks);
@@ -939,17 +940,31 @@ export function createFilesClientCache(
     const ids = projects ?? Object.keys(at.window?.omitted ?? {}).sort();
     return JSON.stringify(at.window ? ids.map(project => [project, omittedMark(project, at)]) : at.epoch);
   };
+  /* An opened older task and its links are drawn only while its project's
+     omitted set is the one its last answer was read under. Once an accepted
+     catalog replaces that set, the record proves nothing about who may read
+     the task now: it stays out of every scope until a current read confirms
+     it, however long that read takes and however it ends. */
+  const insertedStands = (entry: HydratedTask): boolean => entry.mark === omittedMark(entry.task.project);
+  /** Which opened older tasks stand, in the map's order: a composition is
+      reused only while this and the map's version are what it was built from. */
+  const insertedFence = (): string => {
+    let fence = "";
+    for (const entry of hydratedTasks.values()) if (entry.insert) fence += insertedStands(entry) ? "1" : "0";
+    return fence;
+  };
 
   /* An older task opened by id has no row in the catalog's link map: the
      links its read answered stand in until the catalog carries the task. Every
      scope composes them, so the publish that shows the task shows its links. */
-  const workLinksMemo = new WeakMap<FilesWorkLinks, { version: number; value: FilesWorkLinks }>();
+  const workLinksMemo = new WeakMap<FilesWorkLinks, { version: number; fence: string; value: FilesWorkLinks }>();
   const withHydratedWorkLinks = (links: FilesWorkLinks): FilesWorkLinks => {
     const held = workLinksMemo.get(links);
-    if (held?.version === hydratedVersion) return held.value;
-    const extra = [...hydratedTasks].flatMap(([id, entry]) => entry.insert && entry.workLinks && !links.tasks[id] ? [[id, entry.workLinks] as const] : []);
+    const fence = insertedFence();
+    if (held?.version === hydratedVersion && held.fence === fence) return held.value;
+    const extra = [...hydratedTasks].flatMap(([id, entry]) => entry.insert && entry.workLinks && !links.tasks[id] && insertedStands(entry) ? [[id, entry.workLinks] as const] : []);
     const value = extra.length ? { ...links, tasks: { ...links.tasks, ...Object.fromEntries(extra) } } : links;
-    workLinksMemo.set(links, { version: hydratedVersion, value });
+    workLinksMemo.set(links, { version: hydratedVersion, fence, value });
     return value;
   };
 
@@ -1323,6 +1338,9 @@ export function createFilesClientCache(
       shownBuilt = built;
       rememberRepresentation(url, snapshot, representation.etag, representation.raw, built, served);
       settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
+      /* A confirmed body of another scope can name another omitted set: an
+         opened older task it fences is asked about again. */
+      for (const [id, entry] of hydratedTasks) if (entry.insert && !insertedStands(entry)) void revalidateInserted(id);
       // Generation-completion probes commonly return the same bodyless 304
       // for minutes while a large catalog scan is active. Keep React asleep
       // until the certified representation or a local pipeline overlay changes.
@@ -1406,8 +1424,9 @@ export function createFilesClientCache(
         }
       : incoming;
     /* ID-only rows have no revision in this catalog. A changed body asks the
-       server once more about each, without taking an open record away while
-       it waits. */
+       server once more about each. A record whose project's omitted set
+       stands stays open while it waits; one whose set this body replaced is
+       out of the publish below until its answer arrives (`insertedStands`). */
     catalogEpoch++;
     snapshot = patchFilesData(snapshot, scopedIncoming);
     appliedGeneration = generation;
@@ -1613,6 +1632,8 @@ export function createFilesClientCache(
     const project = canonicalClientProject(task.project, snapshot.projectAliases);
     hydratedTasks.set(task.id, { ...entry, task: project === task.project ? task : { ...task, project } });
     hydratedVersion += 1;
+    // The write moved it to a project whose set its answer was not read under.
+    if (project !== entry.task.project) void revalidateInserted(task.id);
     return true;
   };
   const acceptTaskEcho = (task: BoardTask) => {
@@ -1648,11 +1669,16 @@ export function createFilesClientCache(
     if (pending) return pending;
     const read = (async (): Promise<T | false> => {
       try {
-        const response = await fetcher(url, { cache: "no-store" });
-        if (!response.ok) { await response.body?.cancel(); return false; }
-        const body: unknown = await response.json();
-        if (disposed || generation !== authorityGeneration) return false;
-        return accept(body);
+        /* Headers and body under the shared deadline: a request the server
+           never answers ends as a failed read, which frees this key, so the
+           surface's Retry sends a new request. */
+        const answer = await boundedRead(async (signal): Promise<{ body: unknown } | null> => {
+          const response = await fetcher(url, { cache: "no-store", signal });
+          if (!response.ok) { await response.body?.cancel(); return null; }
+          return { body: await response.json() as unknown };
+        });
+        if (!answer || disposed || generation !== authorityGeneration) return false;
+        return accept(answer.body);
       } catch {
         return false;
       }
@@ -1726,7 +1752,10 @@ export function createFilesClientCache(
     const next = omittedRecord(task, project, answer);
     if (revisionOf(entry.task) === revisionOf(task) && entry.task.project === project
       && JSON.stringify(entry.workLinks ?? null) === JSON.stringify(next.workLinks ?? null)) {
+      const fenced = !insertedStands(entry);
       entry.mark = next.mark;
+      // The current answer confirms a record the catalog had fenced: it is drawn again.
+      if (fenced) { composeTasks(); publish(undefined, "urgent"); }
       return false;
     }
     remember(hydratedTasks, id, next, serverTasks);
@@ -2191,6 +2220,13 @@ export function subscribeFilesBoardWindow(notify: () => void): () => void {
     {@link FilesClientCache.omittedMarks}. */
 export function readOmittedMembership(projects?: readonly string[]): string {
   return `${snapshotEpoch}:${filesClientCache.omittedMarks(projects)}`;
+}
+
+/** Read one older finished task the catalog left out, for a surface that
+    opens it on request: true once this document carries its full record,
+    "missing" when the server no longer answers it, false when the read failed. */
+export function openOlderTaskRecord(id: string): Promise<boolean | "missing"> {
+  return filesClientCache.readTaskRecord(id, true);
 }
 
 /** Whether an opened surface holds the full record it shows. */

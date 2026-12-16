@@ -38,10 +38,14 @@ const { createRoot } = await import("react-dom/client");
 const { HiddenTray } = await import("./HiddenTray");
 
 const roots: Root[] = [];
+/* What went through the stored `board` preference. An older row never does:
+   that write cannot bring back a task past its retention. */
+const wrote: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) flushSync(() => root.unmount());
   document.body.replaceChildren();
   observed = null;
+  expect(wrote.splice(0)).toEqual([]);
 });
 async function committed(selector: string) {
   const deadline = performance.now() + 2000;
@@ -67,7 +71,7 @@ function mount(offBoard: BoardTask[], shown: BoardTask[]) {
     <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={offBoard} closed={[]}
       older={{ count: 3, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: id => id === "fixture" }}
       nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
-      onShowTask={(task) => shown.push(task)} onRestore={() => {}} />,
+      onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task)} onRestore={() => {}} />,
   ));
   render();
   return { render };
@@ -165,7 +169,7 @@ test("Overview pages only displayed projects and discards old rows and delayed p
     const older = useOlderFinished(OVERVIEW, projects);
     return <HiddenTray anchor={anchor} groups={[]} offBoard={[]} closed={[]} older={older}
       nowMs={1800000000000} onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}}
-      onShowTask={task => shown.push(task.project)} />;
+      onShowTask={(task) => wrote.push(task.id)} onOpenOlder={task => shown.push(task.project)} />;
   }
   try {
     flushSync(() => root.render(<Overview projects={["fixture"]} />));
@@ -217,7 +221,7 @@ test("loaded older rows are confirmed again when the catalog moves what is omitt
     const render = () => flushSync(() => root.render(
       <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older}
         nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
-        onShowTask={(task) => shown.push(task)} onRestore={() => {}} />,
+        onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task)} onRestore={() => {}} />,
     ));
     render();
     scrollIntoView();
@@ -271,7 +275,7 @@ test("a failed recheck leaves no loaded row offering its action, a catalog back 
     const render = () => flushSync(() => root.render(
       <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older}
         nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
-        onShowTask={(task) => shown.push(task)} onRestore={() => {}} />,
+        onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task)} onRestore={() => {}} />,
     ));
     const turn = () => new Promise(resolve => setTimeout(resolve, 0));
     const answer = async (response: Response) => {
@@ -354,7 +358,7 @@ test("the open tray draws an older task only while the server's answer for it st
   function Tray() {
     const older = useOlderFinished("fixture");
     return <><CatalogFeed /><HiddenTray anchor={anchor} groups={[]} offBoard={[]} closed={[]} older={older} nowMs={Date.parse("2026-12-01T12:00:00.000Z")}
-      onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}} onShowTask={(task) => shown.push(task.id)} /></>;
+      onClose={() => {}} onShowGroup={() => {}} onRestore={() => {}} onShowTask={(task) => wrote.push(task.id)} onOpenOlder={(task) => shown.push(task.id)} /></>;
   }
   try {
     flushSync(() => root.render(<Tray />));

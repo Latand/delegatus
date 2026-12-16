@@ -6185,6 +6185,7 @@ export const en = {
   "kanban.trayOlderHead": "Finished earlier",
   "kanban.trayOlderCount": { one: "{count} task finished more than 3 days ago, not on the board", other: "{count} tasks finished more than 3 days ago, not on the board" },
   "kanban.trayOlderFailed": "Older finished tasks could not be read.",
+  "kanban.olderTaskGone": "This task is no longer available.",
   "kanban.trayClosedHead": "Closed conversations",
   "kanban.trayRestore": "Restore",
   "kanban.trayClosedMeta": "closed on the board · its history stays",

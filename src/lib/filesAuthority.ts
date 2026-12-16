@@ -18,6 +18,10 @@ export interface MemberAuthority {
   canManage: boolean;
   managedWorkspaceIds: readonly string[];
   workspaces: readonly { id: string; projects: readonly string[] }[];
+  /** The server's mark of every project this member reads (`projectReach`).
+      A manager also reads each known project no workspace holds, and placing
+      one of those elsewhere changes no workspace this member sees. */
+  reach: string;
 }
 
 const byCodeUnits = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
@@ -28,6 +32,7 @@ export function memberAuthoritySignature(member: MemberAuthority): string {
     member.memberId, member.role, member.canManage, [...member.managedWorkspaceIds].sort(byCodeUnits),
     member.workspaces.map((workspace) => [workspace.id, [...workspace.projects].sort(byCodeUnits)] as const)
       .sort((left, right) => byCodeUnits(left[0], right[0])),
+    member.reach,
   ]);
 }
 

@@ -6119,6 +6119,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.trayOlderHead": "Завершені раніше",
   "kanban.trayOlderCount": { one: "{count} задача завершена понад 3 дні тому, її немає на дошці", few: "{count} задачі завершені понад 3 дні тому, їх немає на дошці", many: "{count} задач завершено понад 3 дні тому, їх немає на дошці", other: "{count} задачі завершено понад 3 дні тому, їх немає на дошці" },
   "kanban.trayOlderFailed": "Не вдалося прочитати старіші завершені задачі.",
+  "kanban.olderTaskGone": "Ця задача більше недоступна.",
   "kanban.trayClosedHead": "Закриті розмови",
   "kanban.trayRestore": "Повернути",
   "kanban.trayClosedMeta": "закрита на дошці · історія лишається",

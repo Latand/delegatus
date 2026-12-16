@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { createFilesClientCache, filesApiUrl, filesPollCadence, filesRequestHeaders, type FilesData } from "./useFiles";
+import { TASK_READ_TIMEOUT_MS } from "./boundedRead";
 import { memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import { FILES_AUTHORITY_HEADER, filesAuthorityStamp } from "@/lib/filesAuthority";
 import { buildPipeline } from "@/lib/pipelines/store";
@@ -1450,7 +1451,7 @@ test("a task the summary left out is carried for this document once read, and on
   const older = summaryTask("older", "task-v1:old", { details: "Old details" }) as Record<string, unknown>;
   delete older.omitted;
   let carried = false;
-  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120 }, "project-b": { tasks: 7 } } };
+  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120, set: "00000000000000a1" }, "project-b": { tasks: 7, set: "00000000000000b1" } } };
   const { cache } = summaryCache({
     summary: () => ({ files: [], boardWindow, tasks: [summaryTask("task-1", "task-v1:r1"), ...(carried ? [older] : [])], pipelines: [], flows: [], workflows: [] }),
     tasks: () => { reads++; return Response.json({ tasks: [older] }); },
@@ -1466,10 +1467,10 @@ test("a task the summary left out is carried for this document once read, and on
     expect(reads).toBe(1);
     expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
     const adjusted = cache.readBoardWindow();
-    expect(adjusted?.omitted).toEqual({ "project-a": { tasks: 119 }, "project-b": { tasks: 7 } });
+    expect(adjusted?.omitted).toEqual({ "project-a": { tasks: 119, set: "00000000000000a1" }, "project-b": { tasks: 7, set: "00000000000000b1" } });
     expect(cache.readBoardWindow()).toBe(adjusted);
     expect(cache.read().boardWindow).toEqual(boardWindow);
-    // A new catalog authorizes ID-only work again by one check; the open record stays meanwhile.
+    // A new catalog naming the same omitted set authorizes ID-only work again by one check; the open record stays meanwhile.
     await cache.revalidate();
     expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
     for (let turn = 0; turn < 8; turn++) await Promise.resolve();
@@ -1483,7 +1484,7 @@ test("a task the summary left out is carried for this document once read, and on
 });
 
 test("Show counts a paged task once through overlay rollback, confirmation and a direct read", async () => {
-  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120 } } };
+  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120, set: "00000000000000a1" } } };
   const older: import("@/lib/tasks/types").BoardTask = {
     ...summaryTask("paged", "task-v1:paged"), status: "done", placement: "unplaced", omitted: undefined,
   };
@@ -1668,6 +1669,62 @@ test("33 lane reads settle at capacity, retain routing and restore attempt conte
   } finally { cache.dispose(); }
 });
 
+test("a full read of a carried task or lane that is never answered fails at the shared deadline and Retry sends a new request", async () => {
+  /* The read deadline, fired by hand. */
+  const originalSetTimeout = globalThis.setTimeout;
+  const deadlines: Array<() => void> = [];
+  globalThis.setTimeout = ((run: () => void, ms?: number) => {
+    if (ms === TASK_READ_TIMEOUT_MS) { deadlines.push(run); return 0 as unknown as ReturnType<typeof setTimeout>; }
+    return originalSetTimeout(run, ms);
+  }) as typeof setTimeout;
+  const full = { ...summaryTask("task", "task-v1:r1", { details: "Body" }), omitted: undefined };
+  const signals: Record<string, AbortSignal[]> = { task: [], lane: [] };
+  let answers = false;
+  const cache = createFilesClientCache(async (url, init) => {
+    if (url.startsWith("/api/files")) return Response.json({ files: [], tasks: [summaryTask("task", "task-v1:r1")], pipelines: [summaryLane("lane", "lane-r1")] }, { headers: { ETag: '"board"' } });
+    const kind = url.startsWith("/api/tasks") ? "task" : "lane";
+    signals[kind]!.push(init!.signal!);
+    if (!answers) {
+      // Headers for the lane, then a body that never ends; nothing at all for the task.
+      if (kind === "lane") return new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } });
+      return new Promise<Response>(() => {});
+    }
+    return kind === "task" ? Response.json({ tasks: [full] }) : Response.json({ revision: "lane-r1", pipeline: creationPipeline("lane") });
+  });
+  try {
+    await cache.revalidate();
+    const settledReads = { task: null as unknown, lane: null as unknown };
+    const task = cache.readTaskRecord("task");
+    const lane = cache.readPipelineRecord("lane");
+    void task.then(ok => { settledReads.task = ok; });
+    void lane.then(ok => { settledReads.lane = ok; });
+    await settled();
+    // A second opening of the same record joins the read in flight.
+    expect(cache.readTaskRecord("task")).toBe(task);
+    expect(cache.readPipelineRecord("lane")).toBe(lane);
+    expect(settledReads).toEqual({ task: null, lane: null });
+    expect(deadlines).toHaveLength(2);
+    expect([signals.task!.length, signals.lane!.length]).toEqual([1, 1]);
+    expect([signals.task![0]!.aborted, signals.lane![0]!.aborted]).toEqual([false, false]);
+    for (const fire of deadlines.splice(0)) fire();
+    expect(await task).toBe(false);
+    expect(await lane).toBe(false);
+    expect([signals.task![0]!.aborted, signals.lane![0]!.aborted]).toEqual([true, true]);
+    expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+    expect(cache.read().pipelines[0]?.omitted).toEqual({ texts: true });
+    // Retry is a new request, and its answer is shown.
+    answers = true;
+    expect(await cache.readTaskRecord("task", true)).toBe(true);
+    expect(await cache.readPipelineRecord("lane", true)).toBe(true);
+    expect([signals.task!.length, signals.lane!.length]).toEqual([2, 2]);
+    expect(cache.read().tasks[0]?.details).toBe("Body");
+    expect(cache.read().pipelines[0]?.omitted).toBeUndefined();
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    cache.dispose();
+  }
+});
+
 /** Let every read already answered run its course. */
 const settled = async () => { for (let turn = 0; turn < 40; turn++) await Promise.resolve(); };
 
@@ -1826,6 +1883,122 @@ test("a check that fails after the open task's set moved closes the record, and 
     releases.shift()!(new Response("busy", { status: 503 }));
     await settled();
     expect(open()).toEqual([]);
+  } finally { cache.dispose(); }
+});
+
+/* The catalog replaced the project's omitted set and kept its count (one older
+   task left the reader's reach as another joined). What an opened record
+   showed before that is not shown again until a current read confirms it. */
+for (const scope of ["global", "pinned"] as const) {
+  for (const outcome of ["confirmed", "replaced", "gone", "refused", "unavailable", "stalled"] as const) {
+    test(`an open older task and its links leave the ${scope} scope when its set is replaced, and a check that ends ${outcome} decides`, async () => {
+      const { cache, requests, state, old } = olderBoard(() => "same");
+      const pin = scope === "pinned" ? "/sessions/synthetic.jsonl" : null;
+      const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
+      const shown = () => [null, "/sessions/synthetic.jsonl"].map(path => {
+        const data = cache.readScope(path);
+        return [data.tasks.map(task => [task.id, task.details]), Boolean(data.workLinks.tasks.old)];
+      });
+      const open = [[["old", "Body"]], true];
+      const closed = [[], false];
+      const published: Array<[string[], boolean]> = [];
+      const originalSetTimeout = globalThis.setTimeout;
+      try {
+        await cache.revalidate();
+        await cache.revalidate(pin);
+        expect(await cache.readTaskRecord("old")).toBe(true);
+        await settled();
+        expect(shown()).toEqual([open, open]);
+        const before = reads();
+        let release!: (answer: Response) => void;
+        state.answer = () => new Promise(resolve => { release = resolve; });
+        if (outcome === "stalled") {
+          /* The read deadline, fired by hand: the request never answers. */
+          const deadlines: Array<() => void> = [];
+          globalThis.setTimeout = ((run: () => void, ms?: number) => {
+            if (ms === TASK_READ_TIMEOUT_MS) { deadlines.push(run); return 0 as unknown as ReturnType<typeof setTimeout>; }
+            return originalSetTimeout(run, ms);
+          }) as typeof setTimeout;
+          state.answer = () => new Promise(() => {});
+          release = () => { expect(deadlines).toHaveLength(1); for (const fire of deadlines.splice(0)) fire(); };
+        }
+        const stop = cache.subscribe(data => published.push([data.tasks.map(task => task.id), Boolean(data.workLinks.tasks.old)]), pin);
+        state.set = "0000000000000002";
+        await cache.revalidate(pin);
+        // The publish of the accepted catalog already carries neither, in either scope.
+        expect(published.at(-1)).toEqual([[], false]);
+        expect(shown()).toEqual([closed, closed]);
+        expect(cache.read().tasks).toEqual([]);
+        expect(reads()).toBe(before + 1);
+        // However long the check takes, and through further unrelated publishes.
+        await settled();
+        cache.applyTask({ ...old, id: "other", project: "project-b" } as unknown as BoardTask, false);
+        cache.revertTask("other");
+        expect(shown()).toEqual([closed, closed]);
+        expect(published.every(([tasks, links]) => !tasks.includes("old") && !links)).toBe(true);
+        const next = { ...old, revision: "task-v1:next", details: "Next body" };
+        state.answer = () => Promise.resolve(Response.json({ tasks: [outcome === "replaced" ? next : old], workLinks: { old: OLD_LINKS } }));
+        release(outcome === "confirmed" ? Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } })
+          : outcome === "replaced" ? Response.json({ tasks: [next], workLinks: { old: OLD_LINKS } })
+          : outcome === "gone" ? Response.json({ tasks: [] })
+          : outcome === "refused" ? new Response("refused", { status: 403 })
+          : new Response("busy", { status: 503 }));
+        await settled();
+        const after = outcome === "confirmed" ? open : outcome === "replaced" ? [[["old", "Next body"]], true] : closed;
+        expect(shown()).toEqual([after, after]);
+        expect(published.at(-1)).toEqual(after === closed ? [[], false] : [["old"], true]);
+        // One check decided it: nothing is asked twice.
+        expect(reads()).toBe(before + 1);
+        stop();
+      } finally {
+        globalThis.setTimeout = originalSetTimeout;
+        cache.dispose();
+      }
+    });
+  }
+}
+
+test("a catalog that sends no fingerprint of its omitted set fences an open older task on every accepted body", async () => {
+  const old = { ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined };
+  let answer = (): Promise<Response> => Promise.resolve(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } }));
+  let title = "one";
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], projectDisplayNames: { unrelated: title },
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 1 } } } }),
+    tasks: () => answer(),
+  });
+  const shown = () => [cache.read().tasks.map(task => task.id), Boolean(cache.read().workLinks.tasks.old)];
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    expect(shown()).toEqual([["old"], true]);
+    let release!: (answer: Response) => void;
+    answer = () => new Promise(resolve => { release = resolve; });
+    title = "two";
+    await cache.revalidate();
+    // The same count proves nothing about which tasks it counts.
+    expect(shown()).toEqual([[], false]);
+    release(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    expect(shown()).toEqual([["old"], true]);
+  } finally { cache.dispose(); }
+});
+
+test("an older task its confirmed write moved to another project waits for a current answer there", async () => {
+  const { cache, state, old } = olderBoard(() => "same");
+  const moved = { ...old, project: "project-b", revision: "task-v1:moved", updatedAt: "2030-01-03T00:00:00Z" } as unknown as BoardTask;
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    cache.acceptTaskEcho(moved);
+    // Its answer was read under project-a's set; project-b's has not confirmed it.
+    expect(cache.read().tasks).toEqual([]);
+    release(Response.json({ tasks: [] }));
+    await settled();
+    expect(cache.read().tasks).toEqual([]);
+    expect(cache.read().workLinks.tasks.old).toBeUndefined();
   } finally { cache.dispose(); }
 });
 

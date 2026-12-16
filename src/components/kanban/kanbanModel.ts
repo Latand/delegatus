@@ -303,6 +303,11 @@ export interface KanbanModelInput {
       reader open on another card in Assigned, the launched card stands under
       that card, where the draft stood, and does not push it out of the window. */
   launched?: (file: FileEntry) => boolean;
+  /** Older finished tasks the operator opened from the hidden tray in this
+      document. Each stands in its column whatever its completion age and
+      whatever narrows the board, because the operator asked for that card;
+      nothing about the task is written, so its completion date stays. */
+  opened?: ReadonlySet<string>;
   /** Epoch seconds. */
   now: number;
 }
@@ -741,11 +746,12 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       // Optimistically completing a task starts its window at this tick.
       const expired = status === "done" && task.status === "done"
         && now * 1000 > Date.parse(task.doneAt ?? task.updatedAt) + DONE_TASK_BOARD_RETENTION_MS;
-      const dependencies = [band, task, status, input.seat, pipelines, holdsSeat, laneWorkedRecently, expired];
+      const opened = input.opened?.has(task.id) ?? false;
+      const dependencies = [band, task, status, input.seat, pipelines, holdsSeat, laneWorkedRecently, expired, opened];
       const previous = cache?.visibility.get(band.id);
       const visibility = previous && sameValues(previous.dependencies, dependencies) ? previous : {
         dependencies,
-        visible: taskShowsOnBoard(status === task.status ? task : { ...task, status, ...(status === "done" ? { doneAt: new Date(now * 1000).toISOString() } : {}) }, bandHoldsMembers(band) || (laneWorkedRecently && !task.boardChoice), {
+        visible: opened || taskShowsOnBoard(status === task.status ? task : { ...task, status, ...(status === "done" ? { doneAt: new Date(now * 1000).toISOString() } : {}) }, bandHoldsMembers(band) || (laneWorkedRecently && !task.boardChoice), {
           now: now * 1000, holdsSeat, seat: input.seat,
           members: memberNodes.map(member => member.file!), pipelines,
         }),
@@ -1063,7 +1069,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
   /* Search and the Overview's predicate narrow the same way and in the same
      place: what they reject leaves `shown`, and every count above is already
      taken over the whole inventory. */
-  const keeps = (card: KanbanCard) => cardMatches(card, query) && matchesReasonFilter(card, reasonFilter) && (!cardFilter || cardFilter(card));
+  const openedCard = (card: KanbanCard) => Boolean(card.task && input.opened?.has(card.task.id));
+  const keeps = (card: KanbanCard) => cardMatches(card, query)
+    && (openedCard(card) || (matchesReasonFilter(card, reasonFilter) && (!cardFilter || cardFilter(card))));
   const hiddenGroups = cards
     .filter((card) => card.task && card.hide.hidden)
     .sort((a, b) => (b.hide.hidden ? Date.parse(b.hide.since) || 0 : 0) - (a.hide.hidden ? Date.parse(a.hide.since) || 0 : 0));

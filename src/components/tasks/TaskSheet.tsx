@@ -126,6 +126,9 @@ function NewTaskView({
 function TaskSheetRow({ task, onOpen }: { task: BoardTask; onOpen: () => void }) {
   const { t } = useLocale();
   const tone = TASK_TONES[task.status];
+  /* A board summary row carries some of the task's assignments and says how
+     many it left out: the row counts them all, as the full record does. */
+  const assigned = task.assignments.length + (task.omitted?.assignments ?? 0);
   return (
     <button
       type="button"
@@ -147,7 +150,7 @@ function TaskSheetRow({ task, onOpen }: { task: BoardTask; onOpen: () => void })
         </span>
       </span>
       <span className="flex items-center gap-2 pl-0.5 text-[10.5px] text-muted">
-        {task.assignments.length ? <span>⤷ {task.assignments.length}</span> : null}
+        {assigned ? <span data-task-sheet-assigned={assigned}>⤷ {assigned}</span> : null}
         <span>{fmtAge(new Date(task.updatedAt).getTime() / 1000)}</span>
       </span>
     </button>

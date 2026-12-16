@@ -99,6 +99,29 @@ test("a task in the list opens the task screen, and the sheet draws no editor of
   flushSync(() => root.unmount());
 });
 
+test("a row counts every assignment of its task, whether it draws the full record or the board summary's row", async () => {
+  const { boardSummary } = await import("@/lib/boardSummary");
+  const at = (minute: number) => `2026-07-12T00:0${minute}:00Z`;
+  const full: BoardTask = {
+    ...listedTask("t1", "Ship the limiter"),
+    assignments: [1, 2, 3, 4].map((index) => ({ conversationId: `conversation_archived_${index}`, state: "linked" as const, path: null, panePid: null, error: null, at: at(index) })),
+  };
+  /* The production summary of the same record: its conversations are not in
+     the feed, so it keeps the first and the newest row and counts the rest. */
+  const summary = boardSummary({ now: Date.parse("2026-07-12T01:00:00Z"), files: [], tasks: [full], flows: [], pipelines: [] }).tasks[0]!;
+  expect([summary.assignments.length, summary.omitted?.assignments]).toEqual([2, 2]);
+  const label = (task: BoardTask) => {
+    const { host, root } = mount(<TaskSheet project="orbit-api" tasks={[task]} files={[]} initialView="list" onClose={() => {}} onOpenTask={() => {}} />);
+    const text = host.querySelector('[data-task-sheet-row="t1"] [data-task-sheet-assigned]')?.textContent ?? null;
+    flushSync(() => root.unmount());
+    return text;
+  };
+  expect(label(full)).toBe("⤷ 4");
+  expect(label(summary)).toBe("⤷ 4");
+  // No assignment at all draws no count, in either form.
+  expect(label(listedTask("t1", "Ship the limiter"))).toBeNull();
+});
+
 test("task create view: the deadline pill is a 44px target", () => {
   const { host, root } = mount(
     <TaskSheet project="orbit-api" tasks={[]} files={[]} initialView="new" onClose={() => {}} onOpenTask={() => {}} />,

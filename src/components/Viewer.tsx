@@ -1757,35 +1757,45 @@ function ViewerApp() {
     renderSheet: renderViewerSheet,
   } : null, [isMobile, waitingCount, phoneNotices.unseen, phoneNotices.notices.length, filterActive, mobileArrival, workspaceEyebrow]);
 
-  const shell = (
-    <div className="flex h-full">
-      {/* The shell's notices share one column under the top bar, so neither
-          draws over the other. The release notice comes first and keeps the
-          place and the width it always had (at most half the viewport); the
-          task-link notice sits under it in the same type, border and shape. */}
-      {reloadTo || linkMissing ? (
-        <div data-shell-notices="" className="pointer-events-none fixed inset-x-0 top-16 z-50 flex flex-col items-center gap-2 px-3">
-          {reloadTo ? <div data-release-reload="" role="status" className="pointer-events-auto flex max-w-[50vw] flex-wrap items-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2">
-            <span>{t("selfUpdate.reconnect.newVersion", { sha: reloadTo })}</span>
-            <button type="button" className="rounded-[8px] bg-brand px-3 py-1.5 font-semibold text-on-brand pointer-coarse:min-h-11" onClick={() => window.location.reload()}>{t("selfUpdate.reconnect.reload")}</button>
-          </div> : null}
-          {linkMissing ? (
-            <div data-task-link-notice="" className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2">
-              {linkedTask.read === "missing" ? <span role="status" data-phone-task-gone="" className="min-w-0">{t("mobile2.task.gone")}</span>
-                : <TaskReadNotice failed={linkedTask.read === "failed"} retry={linkedTask.retry} />}
-              <button
-                type="button"
-                data-task-link-close=""
-                className="shrink-0 rounded-[8px] border border-border bg-card px-3 py-1.5 font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
-                onClick={() => {
-                  if (isMobile) mobileNav.home();
-                  else setPendingTaskLink(null);
-                }}
-              >{t("common.close")}</button>
-            </div>
-          ) : null}
+  /* The shell's notices share one column, so neither draws over the other.
+     The release notice comes first; the task-link notice sits under it in the
+     same type, border and shape. On a desktop the column floats under the top
+     bar, where the release notice always was, at most half the viewport wide.
+     A phone has its column tabs right there, under a bar and a seat card of
+     varying height, so there the column is part of the page: it stands above
+     the top bar and pushes the screen down, and covers no control of it. */
+  const shellNotices = reloadTo || linkMissing ? (
+    <div
+      data-shell-notices=""
+      className={isMobile
+        ? "flex shrink-0 flex-col items-center gap-2 border-b border-border bg-canvas px-3 py-2"
+        : "pointer-events-none fixed inset-x-0 top-16 z-50 flex flex-col items-center gap-2 px-3"}
+    >
+      {reloadTo ? <div data-release-reload="" role="status" className={`pointer-events-auto flex flex-wrap items-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2 ${isMobile ? "w-full max-w-md justify-center" : "max-w-[50vw]"}`}>
+        <span>{t("selfUpdate.reconnect.newVersion", { sha: reloadTo })}</span>
+        <button type="button" className="rounded-[8px] bg-brand px-3 py-1.5 font-semibold text-on-brand pointer-coarse:min-h-11" onClick={() => window.location.reload()}>{t("selfUpdate.reconnect.reload")}</button>
+      </div> : null}
+      {linkMissing ? (
+        <div data-task-link-notice="" className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2">
+          {linkedTask.read === "missing" ? <span role="status" data-phone-task-gone="" className="min-w-0">{t("mobile2.task.gone")}</span>
+            : <TaskReadNotice failed={linkedTask.read === "failed"} retry={linkedTask.retry} />}
+          <button
+            type="button"
+            data-task-link-close=""
+            className="shrink-0 rounded-[8px] border border-border bg-card px-3 py-1.5 font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+            onClick={() => {
+              if (isMobile) mobileNav.home();
+              else setPendingTaskLink(null);
+            }}
+          >{t("common.close")}</button>
         </div>
       ) : null}
+    </div>
+  ) : null;
+
+  const shell = (
+    <div className="flex h-full">
+      {isMobile ? null : shellNotices}
       {isMobile || railHidden ? null : (
         <ProjectRail onHide={toggleRail} files={files} projectCatalog={railCatalog} projectDisplayNames={projectDisplayNames} pipelines={pipelines} workflows={workflows} archivedProjects={archivedProjects} crownedProjects={crownedProjects} selected={project} now={clock} needsYouCounts={needsYouByProject} loaded={loaded} catalogFailures={catalogFailures} onSelect={selectProject} onToggleCrown={toggleCrown} onCreateProject={createProject} workspace={workspaceState} actions={projectRowActions} projectCwds={projectCwds} system={railSystem} />
       )}
@@ -1831,6 +1841,7 @@ function ViewerApp() {
           empty band stayed under its composer. Clipping the slide here keeps the
           page the phone's width. */}
       <main ref={mainRef} data-needs-only={needsOnly && needsOnlyAvailable ? "" : undefined} className={`flex min-w-0 flex-1 flex-col${isMobile ? " overflow-x-clip" : ""}`}>
+        {isMobile ? shellNotices : null}
         {/* Desktop: the corner attention anchor — the badge pill sits where the
             toast appears, so a new toast visually docks into it (D7). On the
             phone the badge lives in the board header and the toast docks in flow

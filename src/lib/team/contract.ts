@@ -345,6 +345,10 @@ export type WorkspacesView =
     managedWorkspaceIds?: string[];
     /** Sorted by name in the installation's locale. */
     workspaces: Workspace[];
+    /** A mark of every project this person reads, known unassigned ones a
+        manager reaches included. The browser keeps a saved board only while
+        this and the lists above are what they were when it was saved. */
+    reach?: string;
     /** Only with `?catalog=1`: every project the installation knows. */
     catalog?: { ready: boolean; projects: WorkspaceCatalogProject[] };
   };

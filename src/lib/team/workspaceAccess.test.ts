@@ -1242,6 +1242,32 @@ describe("a cold pinned board scope the projection queue refuses", () => {
           await moved.arrayBuffer();
           expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
         }
+        /* A manager also reads a known project no workspace holds. Placing it
+           into a workspace they are not in changes none of their lists and
+           takes the project away, so both sides' stamps have to move. */
+        if (actor === manager) {
+          const scope = () => workspaceScope(store, manager.id);
+          const lists = () => JSON.stringify([scope().workspaces, scope().manager]);
+          const before = lists();
+          expect(scope().access("repo-new")).toBe("manager");
+          placeProject(store, owner, "repo-new", W2);
+          try {
+            expect(scope().access("repo-new")).toBe("none");
+            expect(lists()).toBe(before);
+            const moved = await filesGET(request("/api/files?view=summary", actor));
+            await moved.arrayBuffer();
+            expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
+            // The views this browser confirmed earlier no longer match the server.
+            expect(filesAuthorityStamp(authority.owner, authority.signature)).not.toBe(moved.headers.get(FILES_AUTHORITY_HEADER));
+            setWorkspacesForTests(await (await workspacesGET(request("/api/team/workspaces", actor))).json());
+            const next = browserCreationAuthority()!;
+            expect(next.signature).not.toBe(authority.signature);
+            expect(filesAuthorityStamp(next.owner, next.signature)).toBe(moved.headers.get(FILES_AUTHORITY_HEADER)!);
+          } finally {
+            placeProject(store, owner, "repo-new", null);
+          }
+          expect(scope().access("repo-new")).toBe("manager");
+        }
       }
       expect(stamps.size).toBe(3);
     } finally {

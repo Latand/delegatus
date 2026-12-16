@@ -1,5 +1,5 @@
 "use client";
-import { useMaterializedCreationIds } from "@/hooks/useFiles";
+import { openOlderTaskRecord, useMaterializedCreationIds } from "@/hooks/useFiles";
 
 import { History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
@@ -290,6 +290,7 @@ export interface BarTrailExtra {
 
 const VIEWER_OWNED = "[data-bar-group=\"where\"], [data-bar-group=\"trail\"], [data-bar-island-slot]";
 const NO_CREATED: ReadonlyArray<{ task: BoardTask; basis: readonly BoardTask[] }> = [];
+const NO_OPENED: ReadonlySet<string> = new Set();
 
 function browserStorage(): Pick<Storage, "getItem" | "setItem"> | null {
   try {
@@ -572,6 +573,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const modelNow = held ? dragHold.now : Math.floor(props.now / 15) * 15;
   // eslint-disable-next-line react-hooks/immutability -- The hold is a plain cell the drag writes between renders; this is the clock last drawn, which a drag that starts freezes.
   dragHold.latest = modelNow;
+  /* Older finished tasks opened from the hidden tray (`openOlder` below). */
+  const [openedOlder, setOpenedOlder] = useState<ReadonlySet<string>>(NO_OPENED);
   const buildKanbanModel = useMemo(() => createKanbanModel(), []);
   /* A catalog update rebuilds the model, and a card whose content did not change
      stays the object it was, so only the cards it touched render again (#2218). */
@@ -579,11 +582,11 @@ export function KanbanBoard(props: KanbanBoardProps) {
   // eslint-disable-next-line react-hooks/refs -- Identity cache: the ref only decides which equal object is kept, never what the model holds.
   const model: KanbanModel = useMemo(() => {
     if (held && previousModel.current) return previousModel.current;
-    const built = buildKanbanModel({ bands, tasks: effectiveTasks, pipelines, projection, files, flows: props.flows, statusOverrides: statuses, cardFilter: props.overview?.keep, reasonFilter, seat: seatRefs, query, openReaders: unfoldedReaders, launched: isLaunchedConversation, now: modelNow });
+    const built = buildKanbanModel({ bands, tasks: effectiveTasks, pipelines, projection, files, flows: props.flows, statusOverrides: statuses, cardFilter: props.overview?.keep, reasonFilter, seat: seatRefs, query, openReaders: unfoldedReaders, launched: isLaunchedConversation, opened: openedOlder, now: modelNow });
     const shared = reuseKanbanModel(previousModel.current, built);
     previousModel.current = shared;
     return shared;
-  }, [buildKanbanModel, bands, effectiveTasks, pipelines, projection, files, props.flows, statuses, props.overview?.keep, reasonFilter, seatRefs, query, unfoldedReaders, modelNow, held]);
+  }, [buildKanbanModel, bands, effectiveTasks, pipelines, projection, files, props.flows, statuses, props.overview?.keep, reasonFilter, seatRefs, query, unfoldedReaders, openedOlder, modelNow, held]);
   const cardsById = useMemo(() => {
     const map = new Map<string, KanbanCardModel>();
     for (const status of KANBAN_STATUSES) for (const card of model.columns[status].cards) map.set(card.id, card);
@@ -2862,6 +2865,54 @@ export function KanbanBoard(props: KanbanBoardProps) {
     run();
   }, [controller, dismiss, show, t]);
 
+  /* ── Open an older finished task from the tray ────────────────────────── */
+  /* The board summary left the task out, and the stored `board` preference
+     cannot bring back a task past its retention. Its full record is read for
+     this document and its card stands in its column: nothing is written, so
+     the completion date is as stored. The receipt waits for the card: a read
+     that failed, or a task that is gone, gets its own line. */
+  const awaitedOlder = useRef(new Map<string, { title: string; carried: boolean; revealed: boolean; retry: () => void }>());
+  const [olderTick, setOlderTick] = useState(0);
+  const openOlder = useCallback((task: BoardTask) => {
+    const title = task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+    const run = () => {
+      void openOlderTaskRecord(task.id).then((read) => {
+        if (read !== true) {
+          show(t("kanban.showFailed", { title, error: t(read === "missing" ? "kanban.olderTaskGone" : "kanban.taskReadFailed") }),
+            read === "missing" ? undefined : { label: t("kanban.retry"), run }, { error: true });
+          return;
+        }
+        awaitedOlder.current.set(task.id, { title, carried: false, revealed: false, retry: run });
+        setOpenedOlder((current) => (current.has(task.id) ? current : new Set(current).add(task.id)));
+        setOlderTick((tick) => tick + 1);
+      });
+    };
+    run();
+  }, [show, t]);
+  useEffect(() => {
+    for (const [id, awaited] of awaitedOlder.current) {
+      const card = [...cardsById.values()].find((entry) => entry.task?.id === id);
+      if (card && cardMatchesShown(model, card)) {
+        awaitedOlder.current.delete(id);
+        revealCard(card.id);
+        show(t("kanban.shownReceipt", { title: awaited.title }));
+      } else if (card && !awaited.revealed) {
+        // A search hides it: the reveal clears the search, and the next model draws it.
+        awaitedOlder.current.set(id, { ...awaited, revealed: true });
+        revealCard(card.id);
+      } else if (card) {
+        // Its group is hidden: the tray lists it there, and nothing is claimed here.
+        awaitedOlder.current.delete(id);
+      } else if (allTasks.some((task) => task.id === id)) {
+        if (!awaited.carried) awaitedOlder.current.set(id, { ...awaited, carried: true });
+      } else if (awaited.carried) {
+        // Its record left before a card could stand: the catalog no longer answers for it.
+        awaitedOlder.current.delete(id);
+        show(t("kanban.showFailed", { title: awaited.title, error: t("kanban.taskReadFailed") }), { label: t("kanban.retry"), run: awaited.retry }, { error: true });
+      }
+    }
+  }, [model, cardsById, allTasks, olderTick, revealCard, show, t]);
+
   /* The Overview narrows permanently, so its columns read «3 of 41» and an
      empty one says so, exactly as they do under a search. */
   const searching = query.trim().length > 0;
@@ -3511,6 +3562,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
           onClose={menu.close}
           onShowGroup={(card) => card.task && showGroup(card.task.id, shortTitle(card), { focus: true })}
           onShowTask={showOnBoard}
+          onOpenOlder={openOlder}
           onRestore={restoreConversation}
         />
       ) : null}

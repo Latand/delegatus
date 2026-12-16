@@ -4,7 +4,7 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
 
 import { existingTeamStore } from "./store";
-import { managedWorkspaceIds, type workspaceScope } from "./workspaceAccess";
+import { managedWorkspaceIds, projectReach, type workspaceScope } from "./workspaceAccess";
 import { workspaceFiles } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
 
@@ -25,7 +25,7 @@ export function filesAuthorityFor(scope: Scope | null): string {
   }
   return filesAuthorityStamp(scope.memberId, memberAuthoritySignature({
     memberId: scope.memberId, role: scope.owner ? "owner" : "member", canManage: scope.owner,
-    managedWorkspaceIds: managedWorkspaceIds(scope), workspaces: scope.workspaces,
+    managedWorkspaceIds: managedWorkspaceIds(scope), workspaces: scope.workspaces, reach: projectReach(scope),
   }));
 }
 

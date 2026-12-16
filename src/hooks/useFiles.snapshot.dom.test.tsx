@@ -569,11 +569,11 @@ test("a receipt-free catalog never paints after an owner switch while network an
 const memberView = (id: string): TeamView => ({ mode: "team", me: {
   id, name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
 }, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
-const memberWorkspaces = (project: string): WorkspacesView => ({ mode: "team", canManage: false, workspaces: [
+const memberWorkspaces = (project: string, reach?: string): WorkspacesView => ({ mode: "team", canManage: false, workspaces: [
   { id: `space-${project}`, name: "Space", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: [project] },
-] });
-const memberStamp = (id: string, project: string) => filesAuthorityStamp(id, memberAuthoritySignature({
-  memberId: id, role: "member", canManage: false, managedWorkspaceIds: [], workspaces: [{ id: `space-${project}`, projects: [project] }],
+], ...(reach === undefined ? {} : { reach }) });
+const memberStamp = (id: string, project: string, reach = "") => filesAuthorityStamp(id, memberAuthoritySignature({
+  memberId: id, role: "member", canManage: false, managedWorkspaceIds: [], workspaces: [{ id: `space-${project}`, projects: [project] }], reach,
 }));
 
 test("a catalog is stored only for the member it was served to, whoever the tab still shows", async () => {
@@ -614,6 +614,70 @@ test("a catalog is stored only for the member it was served to, whoever the tab 
       expect({ name, text: second.text() }).toEqual({ name, text: kept ? "/sessions/secret.jsonl" : "empty" });
       second.close();
     }
+  } finally {
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
+test("a saved board is not painted once the member's project reach moved under unchanged workspace lists", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  /* A manager read an unassigned project; it was then placed into a workspace
+     they are not in. Their workspaces and managed ids read the same. */
+  const body = { ...BODY, files: [{ path: "/sessions/unassigned.jsonl", title: "Earlier run", project: "unassigned" }] };
+  const open = async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    flushSync(() => root.render(<Probe />));
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+    return { text: () => host.textContent, close: () => flushSync(() => root.unmount()) };
+  };
+  try {
+    setTeamViewForTests(memberView("member-a"));
+    setWorkspacesForTests(memberWorkspaces("atlas", "reach-with-unassigned"));
+    const store = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(store);
+    globalThis.fetch = (async () => Response.json(body, { headers: { ETag: ETAG, [FILES_AUTHORITY_HEADER]: memberStamp("member-a", "atlas", "reach-with-unassigned") } })) as unknown as typeof fetch;
+    const first = await open();
+    expect(first.text()).toBe("/sessions/unassigned.jsonl");
+    persistFilesSnapshotForTests();
+    await Promise.resolve();
+    expect(store.current()?.text).toBe(JSON.stringify(body));
+    first.close();
+    // Control: the same reach in the next document paints the saved board with its network held.
+    resetFilesClientCacheForTests(store);
+    globalThis.fetch = (() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+    const same = await open();
+    expect(same.text()).toBe("/sessions/unassigned.jsonl");
+    same.close();
+    // The placement moved: the server's view names another reach, and nothing saved paints.
+    for (const reach of ["reach-without-unassigned", undefined]) {
+      setWorkspacesForTests(memberWorkspaces("atlas", reach));
+      resetFilesClientCacheForTests(store);
+      const headers: Headers[] = [];
+      globalThis.fetch = ((_url: string, init: RequestInit) => {
+        headers.push(new Headers(init.headers));
+        return new Promise<Response>(() => {});
+      }) as unknown as typeof fetch;
+      const moved = await open();
+      expect({ reach, text: moved.text() }).toEqual({ reach, text: "empty" });
+      expect(headers.length).toBeGreaterThan(0);
+      expect(headers.some(row => row.has("if-none-match"))).toBe(false);
+      moved.close();
+    }
+    // An answer stamped for the earlier reach is not stored under the current one.
+    setWorkspacesForTests(memberWorkspaces("atlas", "reach-without-unassigned"));
+    const fresh = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(fresh);
+    globalThis.fetch = (async () => Response.json(body, { headers: { ETag: ETAG, [FILES_AUTHORITY_HEADER]: memberStamp("member-a", "atlas", "reach-with-unassigned") } })) as unknown as typeof fetch;
+    const late = await open();
+    persistFilesSnapshotForTests();
+    await Promise.resolve();
+    expect(fresh.current()).toBeNull();
+    late.close();
   } finally {
     setTeamViewForTests(null);
     setWorkspacesForTests(null);
