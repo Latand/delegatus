@@ -78,8 +78,21 @@ def project_id(root, name, mode):
     if name:
         key = "shared:" + name
     else:
-        # Bind to the local source path unless sharing has been explicitly requested.
-        key = mode + ":" + str(root)
+        # Linked worktrees use the same Git directory. Subprojects retain
+        # separate caches. A remote URL is neither an identity nor a secret we need.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        key = mode + ":dir:" + str(root)
+        try:
+            p = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", "rev-parse",
+                                "--path-format=absolute", "--git-common-dir", "--show-prefix"],
+                               cwd=root, capture_output=True, stdin=subprocess.DEVNULL,
+                               text=True, env=env, timeout=8)
+            parts = p.stdout.splitlines()
+            if p.returncode == 0 and len(parts) == 2 and Path(parts[0]).is_absolute():
+                key = mode + ":git:" + str(Path(parts[0]).resolve()) + "\0" + parts[1]
+        except FileNotFoundError:
+            pass
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 

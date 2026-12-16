@@ -481,7 +481,10 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         signal.alarm(0)
         info.update(finished=int(time.time()), exit=code)
         if not cfg["transient"]:
-            (cache / "last.json").write_bytes(encode(info))
+            note = cache / (job + ".receipt")
+            with note.open("xb") as fp:
+                fp.write(encode(info))
+            os.replace(note, cache / "last.json")
         return code
     finally:
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
@@ -533,6 +536,15 @@ def serve():
                     cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
         message = (f"{HOST}, {len(all_jobs)}/{SLOTS} jobs, {len(active)} for this project, {info['free_gib']} GiB free, "
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
+        previous = path / "last.json"
+        if previous.is_file() and not previous.is_symlink() and previous.stat().st_size < 4096:
+            try:
+                last = json.loads(previous.read_bytes())
+                if last.get("project") == key and JOB.fullmatch(key + "-" + last["id"]):
+                    info["last"] = {k: last[k] for k in ("id", "start", "finished", "exit", "tree", "bytes", "files")}
+                    message += f", last job {last['id']}, exit {last['exit']}, uploaded {last['bytes']} bytes"
+            except (ValueError, TypeError, KeyError, OSError, AttributeError):
+                pass
     elif op == "prune":
         count = prune()
         message = f"removed {count} idle caches"
