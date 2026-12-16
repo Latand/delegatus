@@ -1196,6 +1196,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private activeUserUuid: string | null = null;
   /** A discovery-time stream that cannot yet be told from a replay; nothing of it is written until it can. */
   private heldStream: HeldStream | null = null;
+  /** True while a held stream's frames are written: they began during discovery and keep that origin after it. */
+  private flushingHeldStream = false;
   /** Identities decided to be replays, kept for the life of the host so a later frame of the same message agrees. */
   private readonly replayedIdentities = new Set<string>();
   /** The command still owns the stream after its evidence promise settles. */
@@ -1629,6 +1631,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     const existingPending = this.pendingDeliveries.get(entry.id);
     if (existingPending) return existingPending.promise;
+    if (this.streamHoldsTurn()) return { outcome: "rejected", reason: "stale-turn" };
     if (keepsLegacyIdleFence && this.activeTurnId !== null
       || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId) {
       return { outcome: "rejected", reason: "stale-turn" };
@@ -1650,7 +1653,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const blocks = this.prepareUserBlocks(normalized);
     markTiming("claude-prepare-end");
     authorizeDispatch?.();
-    if (keepsLegacyIdleFence && this.activeTurnId !== null
+    if (keepsLegacyIdleFence && this.activeTurnId !== null || this.streamHoldsTurn()
       || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
       || this.nativeWriter && (this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused)) {
       return { outcome: "rejected", reason: "stale-turn" };
@@ -1854,6 +1857,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       if (!this.nativeCurrent()) return { receipt: { outcome: "rejected", reason: "dead-host", refusal: "claude-native-broker/admission: writer-unavailable" } };
       if (this.nativeUncertain && !this.nativeIdleSafe(entry.id) || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction || this.backgroundTurn(this.activeTurnId)
+        || this.streamHoldsTurn()
         || !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null
         || this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2)
         || this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId)
@@ -1863,6 +1867,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           : this.attentions.size ? "attention-pending"
           : this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused ? "persistence-pending"
           : this.manualCompaction ? "compaction-pending"
+          : this.streamHoldsTurn() ? "stream-held"
           : this.backgroundTurn(this.activeTurnId) ? "background-turn"
           : this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2) ? "input-window-full"
           : !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null ? "protocol-window-contained"
@@ -1889,6 +1894,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       authorize?.();
       if (!this.nativeCurrent() || this.nativeUncertain && !this.nativeIdleSafe(entry.id) || attemptEpoch !== this.nativeDeadlineEpoch || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction
+        || this.streamHoldsTurn()
         || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
         || normalized.expectedTurnId !== undefined && normalized.expectedTurnId !== this.activeTurnId) return { receipt: this.nativeRefusal(entry, "dispatch-fence-changed") };
       const observedTurn = this.activeTurnId;
@@ -1924,7 +1930,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       try {
         authorize?.();
         fenceChanged = !this.nativeCurrent() || this.nativeUncertain && !this.nativeIdleSafe(entry.id) || attemptEpoch !== this.nativeDeadlineEpoch || this.attentions.size > 0
-          || this.nativeBoundaryPending > 0 || this.nativeControlPending > 0 || this.stdoutPaused || this.manualCompaction !== null || observedTurn !== this.activeTurnId;
+          || this.nativeBoundaryPending > 0 || this.nativeControlPending > 0 || this.stdoutPaused || this.manualCompaction !== null || this.streamHoldsTurn() || observedTurn !== this.activeTurnId;
         if (fenceChanged) throw new Error("Claude native dispatch fence changed before write");
       } catch (error) {
         try {
@@ -2819,8 +2825,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.eventWindowRevision += 1;
     // The next projected delta can carry text withheld from its predecessor,
     // even after eviction. Keep both live readers and replay on that stream.
-    if (this.startup && event.kind === "delta") this.durableWindowTurns.add(event.turnId);
-    const visible = this.startup || event.kind === "delta" && this.durableWindowTurns.has(event.turnId) ? persisted : event;
+    // A held stream keeps the origin it had in discovery when its timer writes it later.
+    const startupOrigin = this.startup !== null || this.flushingHeldStream;
+    if (startupOrigin && event.kind === "delta") this.durableWindowTurns.add(event.turnId);
+    const visible = startupOrigin || event.kind === "delta" && this.durableWindowTurns.has(event.turnId) ? persisted : event;
     this.eventWindow.append(visible);
     for (const subscriber of this.subscribers) {
       subscriber.queue.push(visible);
@@ -3253,7 +3261,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.discardHeldStream();
         return true;
       }
+      // A replay of another message already decided is dropped on its own; the held stream still waits for its own frame.
+      if (assistant?.role === "assistant" && messageId && messageId !== held.messageId && this.replaysMessage(messageId, userUuid)) return false;
     }
+    if (type === "user" && this.provenHistoricalEcho(message)) return false;
     // Answers to the host's own requests and status frames say nothing about the stream.
     if (type === "user" || type === "result" || type === "control_request" || type === "control_cancel_request"
       || type === "stream_event" || type === "assistant") this.flushHeldStream();
@@ -3265,10 +3276,31 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (!held) return;
     this.heldStream = null;
     if (held.timer) clearTimeout(held.timer);
-    for (const line of held.lines) {
-      if (this.dead || this.released) return;
-      this.acceptMessage(line, true);
-    }
+    const wasFlushing = this.flushingHeldStream;
+    this.flushingHeldStream = true;
+    try {
+      for (const line of held.lines) {
+        if (this.dead || this.released) return;
+        this.acceptMessage(line, true);
+      }
+    } finally { this.flushingHeldStream = wasFlushing; }
+  }
+
+  /**
+   * An unresolved held stream could still own the turn an idle dispatch would
+   * start, and a replay it turns out to be must not have been given that
+   * dispatch's turn. While a turn already runs, a dispatch queues behind it
+   * as it always did.
+   */
+  private streamHoldsTurn(): boolean {
+    return this.heldStream !== null && this.activeTurnId === null;
+  }
+
+  /** A replayed user frame of an input an earlier generation already proved says nothing about a held stream. */
+  private provenHistoricalEcho(message: JsonObject): boolean {
+    const uuid = stringField(message, "uuid");
+    return message.isReplay === true && uuid !== null && stringField(record(message.message), "role") === "user"
+      && (this.replayedIdentities.has(`input:${uuid}`) || this.replaysStoredInput(uuid));
   }
 
   private discardHeldStream(): void {
