@@ -959,6 +959,22 @@ function owesClaudeTurn(state: ClaudeDeliveryState): boolean {
 const CLAUDE_BACKGROUND_TURN_PREFIX = "claude-background:";
 const STALLED_TURN_HELD = "claude-stalled-turn-held";
 
+/** What survives Viewer discovery of the ledger read before it: never the events. */
+type PinnedLedger = { tailSeq: number; cursor: number; count: number; digest: string };
+
+/** Count and digest of the ledger's events up to `tailSeq`, in order. */
+function ledgerPrefixDigest(events: readonly RuntimeEvent[], tailSeq: number): { count: number; digest: string } {
+  const hash = crypto.createHash("sha256");
+  let count = 0;
+  for (const event of events) {
+    if (event.seq > tailSeq) break;
+    hash.update(JSON.stringify(event));
+    hash.update("\n");
+    count += 1;
+  }
+  return { count, digest: hash.digest("hex") };
+}
+
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
   readonly supportsSteer = false;
@@ -1099,6 +1115,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private dead = false;
   private reaped = false;
   private ledgerFailed = false;
+  /** The first refused ledger write, so startup can refuse with its cause. */
+  private ledgerFailure: Error | null = null;
   private writerFence: (() => boolean) | null = null;
   private releasePromise: Promise<void> | null = null;
   private releaseCleanup: (() => void) | null;
@@ -1404,15 +1422,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     try {
       // The CLI can report background work while discovery is pending. Pin the
       // earlier generations' ledger first so the cursor, and the turn name an
-      // ID-less turn takes from it, come from one validated read.
-      const prior = host.pinPriorLedger();
+      // ID-less turn takes from it, come from one validated read. Only the
+      // pin's identity crosses the wait; restore reads the ledger again.
+      const pin = host.pinPriorLedger();
       if (options.claudeConfigDir) await host.verifyViewerMcp();
+      host.assertLedgerWritable();
       if (stalledTurn) options.assertCurrent?.();
-      host.restore(initialDeliveries, prior, stalledTurn);
+      host.restore(initialDeliveries, pin, stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
         : defaultTranscriptUsers(options.cwd, sessionId, options.claudeProjectsDir));
       host.emit({ kind: "session-status", status: "idle" });
+      host.assertLedgerWritable();
       return host;
     } catch (error) {
       try {
@@ -1422,6 +1443,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       throw new Error(safeError(error));
     }
+  }
+
+  /** A write the ledger refused while startup was in flight refuses the startup. */
+  private assertLedgerWritable(): void {
+    if (this.ledgerFailed) throw this.ledgerFailure ?? new Error("runtime event ledger failed");
   }
 
   private async verifyViewerMcp(): Promise<void> {
@@ -2414,22 +2440,47 @@ export class ClaudeStreamBrokerHost implements EngineHost {
    * cursor to it. A resumed CLI can emit background events while Viewer tool
    * discovery is still pending, so this runs before the child is read. A failed
    * read propagates and refuses startup; no event is named or written first.
+   * The events themselves are released here: only the tail, the count and a
+   * digest of the prefix are kept across discovery.
    */
-  private pinPriorLedger(): readonly RuntimeEvent[] {
+  private pinPriorLedger(): PinnedLedger {
     const prior = this.eventStore.load(this.identity.sessionId);
+    const tailSeq = prior.at(-1)?.seq ?? 0;
     this.cursor = reconcileRuntimeEventCursor(
       this.identity.sessionId,
-      prior.at(-1)?.seq ?? 0,
+      tailSeq,
       this.cursor,
       this.onEventCursorRecovery,
     );
-    return prior;
+    return { tailSeq, cursor: this.cursor, ...ledgerPrefixDigest(prior, tailSeq) };
   }
 
-  /** `prior` is the ledger pinned before discovery; events appended since belong to the current child. */
-  private restore(initialDeliveries: ClaudeDeliveryState[], prior: readonly RuntimeEvent[], stalledTurn?: string): void {
-    // Without events from the current child the pinned ledger is the whole ledger.
-    const stored = this.events.length === 0 ? prior : this.eventStore.load(this.identity.sessionId);
+  /**
+   * Reads the ledger again after discovery and proves it still holds the pinned
+   * prefix unchanged, followed by exactly what the current child appended. A
+   * truncated, replaced or rewritten prefix refuses startup before any replay
+   * or success is published; a ledger that was empty at the pin has no prefix.
+   */
+  private reloadPinnedLedger(pin: PinnedLedger): RuntimeEvent[] {
+    const stored = this.eventStore.load(this.identity.sessionId);
+    const prefix = ledgerPrefixDigest(stored, pin.tailSeq);
+    if (prefix.count !== pin.count || prefix.digest !== pin.digest) {
+      throw new Error("runtime event ledger lost events recorded before Claude discovery");
+    }
+    const appended = stored[prefix.count];
+    const expectedTail = this.cursor > pin.cursor ? this.cursor : pin.tailSeq;
+    if ((appended && appended.seq !== pin.cursor + 1) || (stored.at(-1)?.seq ?? 0) !== expectedTail) {
+      throw new Error("runtime event ledger does not end at the host cursor after Claude discovery");
+    }
+    return stored;
+  }
+
+  /** `pin` names the ledger before discovery; events after its tail belong to the current child. */
+  private restore(initialDeliveries: ClaudeDeliveryState[], pin: PinnedLedger, stalledTurn?: string): void {
+    // One fresh read after discovery: the window stays a contiguous suffix of
+    // the validated ledger, and a failed read refuses startup.
+    const stored = this.reloadPinnedLedger(pin);
+    const priorTail = pin.tailSeq;
     this.eventWindow.restore(stored);
     for (const delivery of initialDeliveries) {
       const entry = normalizeQueueEntry(delivery.entry);
@@ -2442,20 +2493,29 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const heldTurns = new Set<string>();
     // Only a previous generation's unresolved work is abandoned by this restart.
     const priorAttentions = new Map<string, JsonObject>();
-    for (const event of prior) {
-      if (event.kind === "turn-started") restoredTurn = event.turnId;
-      if (event.kind === "turn-ended") {
-        priorResultUuid = event.claudeResultUuid ?? null;
-        // A later turn boundary proves the conversation advanced past the
-        // recovered request, so its temporary hold no longer applies.
-        if (!heldTurns.has(event.turnId)) heldTurns.clear();
-      }
-      if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
-      if (event.kind === "attention") priorAttentions.set(event.id, record(event.attention) ?? {});
-      if (event.kind === "attention-resolved") priorAttentions.delete(event.id);
+    // Requests the current child already resolved are not restart resolutions.
+    const resolvedByCurrent = new Set<string>();
+    // Turns the current child ended; its turns are never the abandoned one.
+    const endedByCurrent = new Set<string>();
+    for (const event of stored) {
       if (event.kind === "item" && event.turnId && event.phase === "completed" && record(event.item)?.reason === STALLED_TURN_HELD) {
         heldTurns.add(event.turnId);
       }
+      // A later turn boundary, from either generation and in ledger order,
+      // proves the conversation advanced past the recovered request, so its
+      // temporary hold no longer applies.
+      if (event.kind === "turn-ended" && !heldTurns.has(event.turnId)) heldTurns.clear();
+      if (event.seq > priorTail) {
+        if (event.kind === "attention-resolved") resolvedByCurrent.add(event.id);
+        if (event.kind === "turn-ended") endedByCurrent.add(event.turnId);
+        continue;
+      }
+      // Restart abandonment below considers the previous generations' work only.
+      if (event.kind === "turn-started") restoredTurn = event.turnId;
+      if (event.kind === "turn-ended") priorResultUuid = event.claudeResultUuid ?? null;
+      if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
+      if (event.kind === "attention") priorAttentions.set(event.id, record(event.attention) ?? {});
+      if (event.kind === "attention-resolved") priorAttentions.delete(event.id);
       if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) {
         // A host status is not a terminal outcome for its last started turn.
         priorAttentions.clear();
@@ -2491,11 +2551,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (restoredTurn === proof.turnId) restoredTurn = null;
     }
     // A turn the current child owns or already ended is not the abandoned one.
-    const currentTurn = restoredTurn !== null && (restoredTurn === this.activeTurnId
-      || stored.some(event => event.kind === "turn-ended" && event.turnId === restoredTurn && event.seq > (prior.at(-1)?.seq ?? 0)));
+    const currentTurn = restoredTurn !== null && (restoredTurn === this.activeTurnId || endedByCurrent.has(restoredTurn));
     if (restoredTurn && !currentTurn) this.emit({ kind: "turn-ended", turnId: restoredTurn, status: "error" });
     for (const attentionId of priorAttentions.keys()) {
-      if (this.attentions.has(attentionId)) continue;
+      if (this.attentions.has(attentionId) || resolvedByCurrent.has(attentionId)) continue;
       this.emit({ kind: "attention-resolved", id: attentionId, resolution: "host-restarted" });
     }
   }
@@ -2557,7 +2616,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       nextCursor = nextRuntimeEventSequence(this.cursor);
     } catch (error) {
       this.ledgerFailed = true;
-      this.failWithoutLedger(new Error(safeError(error)));
+      this.ledgerFailure = new Error(safeError(error));
+      this.failWithoutLedger(this.ledgerFailure);
       return;
     }
     this.cursor = nextCursor;
@@ -2566,7 +2626,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     catch (error) {
       this.cursor = this.events.at(-1)?.seq ?? Math.max(0, this.cursor - 1);
       this.ledgerFailed = true;
-      this.failWithoutLedger(new Error(`runtime event ledger failed: ${safeError(error)}`));
+      this.ledgerFailure = new Error(`runtime event ledger failed: ${safeError(error)}`);
+      this.failWithoutLedger(this.ledgerFailure);
       return;
     }
     if (event.kind === "turn-ended" && this.stalledTurnHeld && event.turnId !== this.stalledTurnId) {

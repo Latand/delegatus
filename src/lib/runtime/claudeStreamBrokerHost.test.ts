@@ -1060,6 +1060,7 @@ describe("ClaudeStreamBrokerHost", () => {
   async function adoptWithEarlyFrames(
     home: string, sessionId: string, events: RuntimeEventStore, initialEventCursor: number,
     duringDiscovery: (child: FakeClaude) => void,
+    extra: Partial<ClaudeStreamBrokerHostOptions> = {},
   ) {
     const ledger = new RecordingDeliveryLedger();
     const child = new FakeClaude(ledger);
@@ -1073,6 +1074,7 @@ describe("ClaudeStreamBrokerHost", () => {
       initialEventCursor, readTranscript: () => [], spawnProcess: fakeSpawn(child, {}),
       signalProcess: () => { throw new Error("fixture has no process group"); },
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      ...extra,
     });
     return { child, adopting };
   }
@@ -1161,7 +1163,7 @@ describe("ClaudeStreamBrokerHost", () => {
     }
   });
 
-  test("reads the ledger once and abandons previous work once when discovery brings no events", async () => {
+  test("reads the ledger before and once after discovery and abandons previous work once when discovery brings no events", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-quiet-"));
     const sessionId = crypto.randomUUID();
     const files = new FileRuntimeEventStore(path.join(home, "events"));
@@ -1174,7 +1176,9 @@ describe("ClaudeStreamBrokerHost", () => {
       files.append(sessionId, { kind: "attention", id: "previous-permission", method: "can_use_tool", attention: { subtype: "can_use_tool" }, seq: 2 });
       const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, () => {});
       host = await adopting;
-      expect(loads).toBe(1);
+      // The pin before discovery and the revalidating read after it; the events
+      // of the first read do not cross the wait.
+      expect(loads).toBe(2);
       expect(reread(home, sessionId).map(({ seq, kind }) => [seq, kind])).toEqual([
         [1, "turn-started"], [2, "attention"], [3, "turn-ended"], [4, "attention-resolved"], [5, "session-status"],
       ]);
@@ -1212,6 +1216,225 @@ describe("ClaudeStreamBrokerHost", () => {
       expect(killSpy).not.toHaveBeenCalled();
     } finally {
       killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("keeps a contiguous replay suffix when an early event exceeds the whole event window", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-evicted-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    const previousLimit = process.env.LLV_HOST_EVENT_WINDOW_BYTES;
+    process.env.LLV_HOST_EVENT_WINDOW_BYTES = "256";
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, 1, frames => {
+        // This request alone is larger than the window, which therefore empties.
+        frames.emitJson({ type: "control_request", request_id: "large-permission", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "x".repeat(512) } } });
+      });
+      host = await adopting;
+      const stored = reread(home, sessionId);
+      expect(stored.map(event => event.seq)).toEqual(stored.map((_, index) => index + 1));
+      expect(stored.some(event => event.kind === "attention" && event.id === "large-permission")).toBe(true);
+      const attached = host.attach(1)[Symbol.asyncIterator]();
+      const seen: number[] = [];
+      for (let index = 0; index < stored.length - 1; index++) seen.push((await attached.next()).value.seq);
+      await attached.return?.();
+      expect(seen).toEqual(stored.slice(1).map(event => event.seq));
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      if (previousLimit === undefined) delete process.env.LLV_HOST_EVENT_WINDOW_BYTES;
+      else process.env.LLV_HOST_EVENT_WINDOW_BYTES = previousLimit;
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses startup when the ledger turns malformed while discovery is pending", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-corrupt-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      // readFileSync returns a non-shared Buffer; the comparison stays byte for byte.
+      let corrupted: Buffer<ArrayBuffer> | undefined;
+      // Discovery is quiet: the host's own final write is the one that fails.
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, 1, () => {
+        fs.appendFileSync(events.ledgerPath(sessionId), "{\"kind\":\n");
+        corrupted = fs.readFileSync(events.ledgerPath(sessionId));
+      });
+      await expect(adopting).rejects.toThrow();
+      expect(fs.readFileSync(events.ledgerPath(sessionId))).toEqual(corrupted!);
+      expect(child.inputs.some(row => row.type === "user")).toBe(false);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    { name: "truncated to zero bytes during quiet discovery", seeded: 1, rewrite: (file: string) => fs.truncateSync(file, 0), early: false },
+    { name: "truncated to zero bytes before an early event", seeded: 1, rewrite: (file: string) => fs.truncateSync(file, 0), early: true },
+    { name: "truncated to a shorter prefix during quiet discovery", seeded: 3,
+      rewrite: (file: string) => fs.writeFileSync(file, fs.readFileSync(file, "utf8").split("\n")[0] + "\n"), early: false },
+    { name: "rewritten with the same sequences during quiet discovery", seeded: 1,
+      rewrite: (file: string) => fs.writeFileSync(file, JSON.stringify({ kind: "session-status", status: "dead", seq: 1 }) + "\n"), early: false },
+  ])("refuses startup when the pinned ledger is $name", async ({ seeded, rewrite, early }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-truncated-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      for (let seq = 1; seq <= seeded; seq++) events.append(sessionId, { kind: "session-status", status: "idle", seq });
+      const filename = events.ledgerPath(sessionId);
+      let rewritten: Buffer<ArrayBuffer> | undefined;
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, seeded, frames => {
+        rewrite(filename);
+        if (!early) rewritten = fs.readFileSync(filename);
+        else frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "late" }] } });
+      });
+      await expect(adopting).rejects.toThrow(early ? "lost events recorded before Claude discovery" : /runtime event ledger/);
+      // Startup published no idle status: after the rewrite the ledger holds only
+      // the current child's early events and at most the refused startup's own
+      // release marker, which the ledger accepts only where it is contiguous.
+      const after = fs.readFileSync(filename);
+      if (rewritten) expect(after.subarray(0, rewritten.length).equals(rewritten)).toBe(true);
+      const left = after.subarray(rewritten?.length ?? 0).toString("utf8").split("\n").filter(Boolean)
+        .map(line => JSON.parse(line) as RuntimeEvent);
+      const statuses = left.filter(event => event.kind === "session-status");
+      expect(statuses.every(event => event.status === "unhosted")).toBe(true);
+      expect(statuses.length).toBeLessThanOrEqual(1);
+      if (early) expect(left[0]?.seq).toBe(seeded + 1);
+      else expect(left).toEqual(statuses);
+      expect(child.inputs.some(row => row.type === "user")).toBe(false);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([false, true])("starts from the registry cursor when the ledger starts empty (early event: %p)", async early => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-empty-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const recovered: unknown[] = [];
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, 5, frames => {
+        if (!early) return;
+        frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "early" }] } });
+        frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, result: "done" });
+      }, { onEventCursorRecovery: value => recovered.push(value) });
+      host = await adopting;
+      expect(recovered).toEqual([expect.objectContaining({ durableTailSeq: 0, registryCursor: 5, chosenNextSeq: 6, action: "use-registry-cursor" })]);
+      const stored = reread(home, sessionId);
+      expect(stored[0]?.seq).toBe(6);
+      expect(stored.map(event => event.seq)).toEqual(stored.map((_, index) => index + 6));
+      expect(stored.at(-1)).toMatchObject({ kind: "session-status", status: "idle" });
+      if (early) expect(stored.filter(event => event.kind === "turn-ended")).toEqual([expect.objectContaining({ status: "completed" })]);
+      else expect(stored).toHaveLength(1);
+      expect(await host.health()).toMatchObject({ eventCursor: stored.at(-1)!.seq, status: "idle" });
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([false, true])("a turn the current child finishes during discovery releases an earlier stalled-turn hold (finishes: %p)", async finishes => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-held-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const entry = { id: "held-input", text: "fixture held input" };
+      const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
+        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+      await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
+      await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
+        contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "turn-started", turnId: entry.id, seq: 2 });
+      events.append(sessionId, { kind: "item", turnId: entry.id, phase: "completed", seq: 3,
+        item: { type: "system", reason: "claude-stalled-turn-held", text: "held" } });
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, 3, frames => {
+        frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "other work" }] } });
+        if (finishes) frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, result: "done" });
+      }, {
+        deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
+      });
+      host = await adopting;
+      const stored = reread(home, sessionId);
+      const ended = stored.filter(event => event.kind === "turn-ended") as Array<{ turnId: string; status: string; seq: number }>;
+      // The earlier generation's turn is abandoned by the restart either way.
+      expect(ended.filter(event => event.turnId === entry.id)).toEqual([expect.objectContaining({ status: "error" })]);
+      const current = ended.filter(event => event.turnId !== entry.id);
+      // The current child's completion comes after the hold in ledger order and
+      // releases it; work still running in the current child does not.
+      expect(current).toEqual(finishes ? [expect.objectContaining({ status: "completed" })] : []);
+      expect(host.resumeDeliveryUnresolved).toBe(!finishes);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses startup when an early event consumes the last safe sequence", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-limit-"));
+    const sessionId = crypto.randomUUID();
+    const stored: RuntimeEvent[] = [{ kind: "session-status", status: "idle", seq: Number.MAX_SAFE_INTEGER - 1 }];
+    const events: RuntimeEventStore = {
+      load: () => structuredClone(stored),
+      append: (_id, event) => { stored.push(structuredClone(event)); },
+    };
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, Number.MAX_SAFE_INTEGER - 1, frames => {
+        frames.emitJson({ type: "system", subtype: "task_started", task_id: "background", session_id: sessionId });
+      });
+      await expect(adopting).rejects.toThrow();
+      expect(stored.every(event => Number.isSafeInteger(event.seq))).toBe(true);
+      expect(stored.map(event => event.seq)).toEqual(stored.map((_, index) => Number.MAX_SAFE_INTEGER - 1 + index));
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("records one terminal for a permission the current child cancels during discovery", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-cancel-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "attention", id: "reannounced-permission", method: "can_use_tool", attention: { subtype: "can_use_tool" }, seq: 2 });
+      const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, 2, frames => {
+        frames.emitJson({ type: "control_request", request_id: "reannounced-permission", request: { subtype: "can_use_tool", tool_name: "Bash", input: {} } });
+        frames.emitJson({ type: "control_cancel_request", request_id: "reannounced-permission" });
+      });
+      host = await adopting;
+      const resolved = reread(home, sessionId).filter(event => event.kind === "attention-resolved");
+      expect(resolved).toEqual([expect.objectContaining({ id: "reannounced-permission", resolution: "server-resolved" })]);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await host?.release();
       fs.rmSync(home, { recursive: true, force: true });
     }
   });
