@@ -24,7 +24,7 @@ export interface CloneMethodPayload { input: CloneMethodInput; files: Array<{ na
 
 const fields: Record<string, string[]> = {
   sendMessage: ["text", "parse_mode"], sendPhoto: ["photo", "caption", "parse_mode"],
-  sendDocument: ["document", "caption", "parse_mode"], sendVideo: ["video", "caption", "parse_mode"],
+  sendDocument: ["document", "caption", "parse_mode"], sendVideo: ["video", "caption", "parse_mode", "supports_streaming"],
   sendAnimation: ["animation", "caption", "parse_mode"], sendAudio: ["audio", "caption", "parse_mode"],
   sendVoice: ["voice", "caption", "parse_mode"], sendVideoNote: ["video_note"], sendSticker: ["sticker", "emoji"],
   sendMediaGroup: ["media"], sendRichMessage: ["rich_message"],

@@ -57,6 +57,9 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   const input = cloneInput(route, caller, key, params, part);
   if (method === "sendMessage" && !route.send && route.verifiedNoFileMethods && clonePayloadSupported(input)) return null;
   if (!route.methodsFeature && method === "sendMessage" && clonePayloadSupported(input)) return null;
+  if (method === "sendVideo" && (!route.methodsFeature || !route.send?.limits.methods.includes(method))) {
+    return "does not advertise sendVideo for MP4 uploads";
+  }
   if (!route.methodsFeature || !route.send) return route.verifiedNoFileMethods
     ? "covers this chat but cannot send files yet" : "has no verified current relay file capabilities";
   const admission = cloneMethodAdmission(method, params, input, route.send.limits, route.send.rights, route.privateChat);
