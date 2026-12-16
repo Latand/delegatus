@@ -1769,7 +1769,9 @@ caller's `PATH`, else in `~/.local/bin` under the passwd home.
   time). On the machine, `bun install --frozen-lockfile` fills the cache, and
   the command then runs with a private HOME, XDG directories, TMPDIR and
   `LLV_STATE_DIR`, `LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1` and
-  `LLV_GATE_RUNNER=off`.
+  `LLV_GATE_RUNNER=off`, plus the step's own `NODE_OPTIONS`. Without that
+  heap limit the full compile aborts at Node's default heap (exit 134),
+  which would read as a refusal.
 - Until dg-run reports `running on …`, the wait is written to the CPU wait
   ledger (`reportCpuWait`). The step's own deadline and the publisher's
   budget credit it like CPU admission. A job that gets no slot within 20

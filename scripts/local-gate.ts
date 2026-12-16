@@ -496,8 +496,12 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
   const env: Record<string, string | undefined> = { ...callerEnv, TMPDIR: stepEnv.TMPDIR, LLV_CPU_WAIT_ROOTS: stepEnv.LLV_CPU_WAIT_ROOTS };
   delete env.NODE_ENV;
   delete env.LLV_GATE_PLAN_HANDOFF;
+  // The machine gives the command its own private directories; the heap
+  // limit the step would run with here goes with it (tsc needs more than
+  // Node's default).
+  const heap = stepEnv.NODE_OPTIONS ? ["env", `NODE_OPTIONS=${stepEnv.NODE_OPTIONS}`] : [];
   return { command: [execPath, wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting.prefix, route.branch, step),
-    "--report", route.report, "--", ...command], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };
+    "--report", route.report, "--", ...heap, ...command], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };
 }
 
 /** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
