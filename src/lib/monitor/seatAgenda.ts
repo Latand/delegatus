@@ -8,12 +8,14 @@ import { existsSync } from "node:fs";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
+import { saveSeatText, seatTextPath, seatTextLink } from "@/lib/orchestrator/seatText";
+import { orchestratorSeatFor, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { assertSeatTickWork, seatTickMutation, seatTickWorkRemainingMs } from "./seatTickWork";
 import { readOperatorSettings } from "@/lib/operator/settings";
+import { redactMonitorText } from "./redact";
 
 export interface SeatAgendaEntry {
   seq: number;
@@ -249,13 +251,36 @@ export interface LegatusSeatMessage {
 
 export function validateLegatusSeatMessage(input: LegatusSeatMessage) {
   if (isLegatusProject(input.project)) throw new SeatAgendaRefusal("choose a project seat to receive the message");
-  if (!input.text.trim() || input.text.length > 1_200 || JSON.stringify(input.text).length > 1_400 || /<!--\s*llv:|\[bridge\b/i.test(input.text)) {
-    throw new SeatAgendaRefusal("seat agenda messages require 1–1200 characters without Delegatus metadata");
+  if (!input.text.trim() || /<!--\s*llv:|\[bridge\b/i.test(input.text)) {
+    throw new SeatAgendaRefusal("seat agenda messages require nonempty text without Delegatus metadata");
   }
 }
 
 export function legatusMessageDigest(input: Pick<LegatusSeatMessage, "text" | "urgent">) {
   return createHash("sha256").update(JSON.stringify([input.text, input.urgent])).digest("hex");
+}
+
+// Keep the original digest for replay and recovery, including after the
+// bounded transport text has been cleared from the agenda or relay outbox.
+export async function legatusDeliveryText(project: string, text: string, digest: string, agenda: boolean): Promise<string> {
+  if (text.length <= 1_200) {
+    const quoted = JSON.stringify(text);
+    if (quoted.length <= 1_400 && (!agenda || redactMonitorText(quoted) === quoted)) return text;
+  }
+  // Redact before slicing so a preview cannot expose half a credential.
+  const visible = agenda ? redactMonitorText(text) : text;
+  const preview = Array.from(visible.slice(0, 512)).slice(0, 256).join("");
+  return preview + "…" + seatTextLink(await saveSeatText(project, text, digest));
+}
+
+// Only a link computed from the original message digest can leave the wake
+// redactor intact. Sender-supplied paths remain quoted message data.
+export function legatusAgendaItem(entry: SeatAgendaEntry) {
+  const file = /^[a-f0-9]{64}$/.test(entry.ref) ? seatTextPath(entry.target, entry.ref) : null;
+  const suffix = file && seatTextLink(file);
+  const linked = suffix && entry.text.endsWith(suffix);
+  const preview = linked ? entry.text.slice(0, -suffix.length) : entry.text;
+  return { label: `Legatus message: ${JSON.stringify(preview)}`, legatusMessage: { fullTextPath: linked ? file : null } };
 }
 
 export async function queueLegatusMessage(input: LegatusSeatMessage) {
@@ -264,6 +289,19 @@ export async function queueLegatusMessage(input: LegatusSeatMessage) {
   const digest = legatusMessageDigest(input);
   const dbPath = filename();
   if (!readableAgenda()?.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_relay'").get()) await initializeStateCollectionsAsync(dbPath, []);
+  const authorize = () => {
+    const sender = currentLegatusSeat(input.conversationId);
+    if (!sender) throw new SeatAgendaRefusal("the Legatus seat changed before message admission");
+    if (!legatusSeatProjectAccess(sender)(input.project))
+      throw new SeatAgendaRefusal("Legatus cannot reach the destination project");
+    const recipient = orchestratorSeatSlotFor(input.project).active;
+    if (!recipient?.conversationId || (input.recipient && input.recipient !== recipient.conversationId))
+      throw new SeatAgendaRefusal("the destination seat is unavailable or changed");
+    return { sender, recipient };
+  };
+  const existing = readableAgenda()?.query("SELECT 1 FROM seat_agenda WHERE id = ?").get(id);
+  const before = existing ? null : authorize();
+  const text = existing ? input.text : await legatusDeliveryText(input.project, input.text, digest, true);
   const state = await stateTransactionAsync(dbPath, "seat-agenda", db => {
     const existing = db.query<Pick<SeatAgendaEntry, "target" | "pending" | "ref">, [string]>("SELECT target, pending, ref FROM seat_agenda WHERE id = ?").get(id);
     if (existing) {
@@ -274,14 +312,11 @@ export async function queueLegatusMessage(input: LegatusSeatMessage) {
     if (db.query("SELECT 1 FROM legatus_relay WHERE operation = ?").get(operation)
       || agentRegistry().hasDeliveryOperation(operation))
       throw new SeatAgendaRefusal("the key already belongs to an original send through the seat relay");
-    const sender = currentLegatusSeat(input.conversationId);
-    if (!sender) throw new SeatAgendaRefusal("the Legatus seat changed before message admission");
-    if (!legatusSeatProjectAccess(sender)(input.project))
-      throw new SeatAgendaRefusal("Legatus cannot reach the destination project");
-    const recipient = orchestratorSeatFor(input.project).active?.conversationId;
-    if (!recipient || (input.recipient && input.recipient !== recipient)) throw new SeatAgendaRefusal("the destination seat is unavailable or changed");
+    const { sender, recipient } = authorize();
+    if (!before || sender.seatEpoch !== before.sender.seatEpoch || recipient.seatEpoch !== before.recipient.seatEpoch)
+      throw new SeatAgendaRefusal("seat changed before message admission");
     db.query("INSERT INTO seat_agenda(id, kind, target, source_project, ref, text, sender, urgent) VALUES (?, 'legatus-message', ?, ?, ?, ?, ?, ?)")
-      .run(id, input.project, sender.project, digest, input.text, input.conversationId, Number(input.urgent));
+      .run(id, input.project, sender.project, digest, text, input.conversationId, Number(input.urgent));
     return "queued" as const;
   });
   if (input.urgent && state === "queued") notifications.__delegatusSeatAgendaNotify?.(input.project);
