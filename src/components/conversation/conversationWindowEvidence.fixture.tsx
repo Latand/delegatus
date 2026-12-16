@@ -78,6 +78,7 @@ import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
 import { OWN_STEPS_TOTAL, ownStepsArrival, ownStepsTranscript, type OwnStepsArrival } from "./fixtures/ownMessageStepsTranscript";
 import { readStepState } from "./OwnMessageSteps";
 import { LiveTurnRows } from "./LiveTurnRows";
+import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
   enqueueOutbox,
@@ -122,6 +123,7 @@ const MANDATE = [
 const ECHO = `You are the Orchestrator. Drive work through the production Viewer MCP tools.\n\n${MANDATE}\n\n## Handoff\nSupersedes the predecessor seat.`;
 
 export type ConversationWindowCase =
+  | "operator-delivery"
   | "dictation-status"
   | "document-links"
   | "project-setup"
@@ -2509,6 +2511,37 @@ else if (root && requested === "lifecycle") mountLifecycle(root);
 else if (root && requested === "payload-notice") mountPayloadNotice(root);
 else if (root && (requested === "long-history" || requested === "codex-history")) mountLongHistory(root);
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
+else if (root && requested === "operator-delivery") {
+  const conversationId = "conversation_evidence";
+  const records = [
+    { state: "accepted", wait: "awaiting-turn" }, { state: "confirmed", proof: "claude-input" },
+    { state: "unknown" }, { state: "lost", proof: "journal-fence" },
+  ];
+  const transport = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    const keys = url.searchParams.getAll("submissionId");
+    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout" };
+    root.dataset.method = init?.method ?? "GET";
+    return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId, submissionId,
+      operationId: url.searchParams.getAll("operationId")[i],
+      ...records[Number(submissionId.slice(5))] })) });
+  }) as typeof fetch;
+  const texts = params.get("lang") === "uk"
+    ? ["Перевір чергу", "Покажи звіт", "Підсумуй зміни", "Перевір збірку"]
+    : ["Check the queue", "Show the report", "Summarize changes", "Check the build"];
+  createRoot(root).render(<main className="flex min-h-dvh flex-col gap-4 bg-canvas p-4 text-primary">
+    {texts.map((text, index) => {
+      const id = "item-" + index;
+      return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
+        entry={index === 1 ? null : { id, text, at: 1, images: 0, operationId: id, state: index === 3 ? "failed" : "delivered",
+          deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
+            revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
+        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {} }} />;
+    })}
+  </main>);
+}
 else if (root && requested === "delivery-stalled") {
   const startedAt = Date.now();
   installStalledProgress(startedAt);

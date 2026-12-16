@@ -27,7 +27,8 @@ import { FeedSkeleton } from "./skeletons";
 import { mergeAssistantRows, retainedAssistantItems, useAssistantHandoff } from "./conversation/assistantRows";
 import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 import { LiveTurnRows, liveTurnTail } from "./conversation/LiveTurnRows";
-import { FeedMessageRow, useOutboxRowActions, type CanonicalMessage } from "./conversation/OutboxBubbles";
+import { OperatorMessageRow } from "./conversation/OperatorMessageRow";
+import { useOutboxRowActions, type CanonicalMessage } from "./conversation/OutboxBubbles";
 import { useComposerStepsSlot } from "./conversation/composerStepsSlot";
 import { isOwnMessageStepKey, OwnMessageStepControl, OwnMessageStepRow, useOwnMessageSteps } from "./conversation/OwnMessageSteps";
 import { messageRowModel } from "./conversation/messageRow";
@@ -434,6 +435,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      projects the native generation. The client joins on both durable values and
      never infers ownership from a path, queue key, or alias. */
   const paneConversationId = file?.conversationId ?? null;
+  // Only Viewer conversations have primary receipt ledgers. A path-only
+  // pane and a native session without Viewer ownership keep local controls.
+  const receiptConversation = paneConversationId?.startsWith("conversation_") ? paneConversationId : undefined;
   const paneGeneration = file?.generation ?? null;
   const paneLaunchOwner = useMemo<OutboxOwner | null>(
     () => paneConversationId && paneGeneration
@@ -1570,7 +1574,15 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       const speechId = answer && item.kind === "prose" ? `${item.engine}:${item.ts}:${feed.items[answer.firstIndex]!.key}` : undefined;
       const speakOffset = answer && speechIndex !== undefined ? answerFragmentOffset(feed.items, speechIndex, answer) : undefined;
       const echoSourceId = anchorKey ?? `key:${key}`;
-      const rowKey = item.kind === "user" ? messageRowKey(echoSourceId, key) : key;
+      // After reload only an exact engine identity or dedup marker can
+      // name the original key. A textual provenance match cannot.
+      const native = item.kind === "sysmsg" ? item.deliveredMessage : undefined;
+      const message = native?.engineMessageId ? provenanceLookup.messageFor?.(native.engineMessageId) : undefined;
+      const part = native?.partIndex === undefined ? message : message?.parts?.[native.partIndex]?.provenance;
+      const submission = part?.origin === "operator" && !part.mandate ? part.submissionId
+        : item.kind === "user" && submissionDedup && provenanceLookup.forItem(item)?.origin !== "agent"
+          ? provenanceLookup.submissionFor(submissionDedup) : null;
+      const rowKey = item.kind === "user" ? messageRowKey(echoSourceId, submission ? `msg:${submission}` : key) : key;
       /* A record that carries no bubble of its own — a send that was nothing
          but an attachment — still belongs to a submission, and the delivery
          path says which (#1950 round 2). Its attachment card would otherwise
@@ -1620,11 +1632,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
            one anchor would give the viewport two answers to where it was. */
         return [
           ...waiting,
-          /* The record IS arrival, so the row reads as arrived from the
-             instant it lands — the same fact a bubble's own canonical text
-             carries for a send that had words. It has none, so the canonical
-             half is empty and the row keeps saying what the submission
-             carried, which is the only thing that can say it. */
+          /* The attachment identifies this submission. Its receipt still
+             decides delivery independently of the transcript join. */
           {
             kind: "message",
             key: boundSubmission,
@@ -1636,10 +1645,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             ...(responseDurationMs !== undefined ? { responseDurationMs } : {}) } as ConversationRow,
         ];
       }
-      /* Only a row the operator's own queue claimed becomes a message row: it
-         is provably their submission, so it can never be the relay or mandate
-         card that `FeedItem` resolves an unclaimed user row into. */
-      if (item.kind === "user" && rowKey !== key) {
+      /* Bind a local submission or a retained operator identity. Leave
+         agent relays and mandate cards with their existing renderer. */
+      if ((item.kind === "user" && rowKey !== key) || (item.kind === "sysmsg" && submission && !adopted.has(submission))) {
+        const messageKey = item.kind === "sysmsg" ? `msg:${submission}` : rowKey;
         /* What this turn pointed at, from whichever record still holds it: the
            transcript's own row, the delivery record the provenance lookup
            joins to it, or — for a message this browser submitted and the
@@ -1647,11 +1656,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
            badge is the operator's check on what they asked ABOUT, so losing it
            at the moment the record arrives would be the same defect as losing
            the node. */
-        const bound = outbox.find((candidate) => candidate.id === rowKey.slice("msg:".length));
-        adopted.add(rowKey.slice("msg:".length));
+        if (adopted.has(messageKey.slice("msg:".length))) return [];
+        const bound = outbox.find((candidate) => candidate.id === messageKey.slice("msg:".length));
+        adopted.add(messageKey.slice("msg:".length));
         return [...(bound ? earlierWaiting(bound) : []), {
           kind: "message",
-          key: rowKey,
+          key: messageKey,
           anchorKey,
           /* The submission itself travels with its canonical record. The
              canonical text and reference win wherever both can speak, and the
@@ -1662,7 +1672,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           entry: bound ?? null,
           canonical: {
             text: item.text,
-            selectedContext: item.selectedContext
+            selectedContext: (item.kind === "user" ? item.selectedContext : undefined)
               ?? provenanceLookup.forItem(item)?.selectedContext
               ?? bound?.selectedContext
               ?? null,
@@ -1783,7 +1793,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      explained a second time under the composer — which is what would happen
      to a lost acknowledgement the moment its record arrived. */
   const renderedRowKeys = conversationRows
-    .flatMap((row) => row.kind === "message" && row.entry ? [row.entry.id] : [])
+    .flatMap((row) => row.kind === "message" ? [row.entry?.id ?? row.key.slice("msg:".length)] : [])
     .join("\u0000");
   useEffect(() => {
     if (!memoryKey) return;
@@ -1792,11 +1802,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   }, [memoryKey, renderedRowKeys]);
   /* One sentence per unconfirmed message, for the live region below the rows. */
   const outboxAnnouncements = useMemo(
-    () => pendingOutbox.map((entry) => ({
+    () => pendingOutbox.filter(entry => !receiptConversation || entry.launchOwned || !(entry.operationId || entry.deliveryReceipt || entry.deliveryUncertain
+      || entry.acceptedHeld || entry.dispatchedAt !== undefined || entry.state === "delivered")).map((entry) => ({
       id: entry.id,
       status: messageRowModel(t, entry, { switchHold: outboxSwitchHold, nowMs: 0, session: outboxSession }).status,
     })),
-    [pendingOutbox, t, outboxSwitchHold, outboxSession],
+    [pendingOutbox, receiptConversation, t, outboxSwitchHold, outboxSession],
   );
 
   /* The desktop's live-tail pill is centered on every surface — the same axis
@@ -2153,7 +2164,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                     data-own-message={(row.entry ? row.entry.text.trim() : row.canonical?.text.trim()) ? "" : undefined}
                     className={rowsSkipOffscreen ? "feed-cv" : undefined}
                   >
-                    <FeedMessageRow
+                    <OperatorMessageRow
+                      conversationId={row.entry?.launchOwned ? undefined : receiptConversation}
+                      submissionId={row.key.slice("msg:".length)}
                       entry={row.entry}
                       canonical={row.canonical}
                       switchHold={outboxSwitchHold}

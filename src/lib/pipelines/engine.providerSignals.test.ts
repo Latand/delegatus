@@ -345,7 +345,9 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
           let stopNow = 0;
           return retirePipelineStageAgent(target, { ...options, budgetMs: 10, now: () => stopNow,
             client: { readSession: async () => {
-              if (changed === "late native output" && !injectedOutput) {
+              // The replacement session must fail ownership first. Inject
+              // new output only while admitting the original writer.
+              if (changed === "late native output" && !ownerChanged && !injectedOutput) {
                 injectedOutput = true;
                 fs.appendFileSync(target.agentPath, JSON.stringify({ type: "event_msg",
                   timestamp: new Date(Date.parse(at) + 10_000).toISOString(),
@@ -403,8 +405,10 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
         await tickThree();
         assert.equal(effects, 0);
         delivery = false;
+        assert.equal(injectedOutput, false);
         await tickThree();
         if (changed === "late native output") {
+          assert.equal(injectedOutput, true);
           assert.equal(effects, 0);
           assert.equal(freshOperation, undefined);
           const retryable = await readIdleStop(terminalIdleStopKey(target));

@@ -250,7 +250,12 @@ for (const [name, delivery, alter, outcome] of [
   ["swapped requester key", "ordinary", (r: Raw) => { r.input.requester.key = MEMBER.key; }, "refused"],
   ["normal guest", "guest", () => {}, "guest"],
   ["guest forged owner flag with a member-authored trigger", "guest", (r: Raw) => { r.input.conversation[0].author = MEMBER; }, "refused"],
-  ["guest owner flag false with the owner author", "guest", (r: Raw) => { r.input.requester.is_owner = false; }, "refused"],
+  // The key is opaque, so is_owner=false on the owner's own trigger is a non-owner
+  // guest. Since #4363 (docs/design/relay.md, `requester` row) that guest is admitted
+  // on the restricted path when it claims no admin capability, and still sees no owner tool.
+  ["guest owner flag false with the owner author", "guest", (r: Raw) => { r.input.requester.is_owner = false; }, "guest"],
+  ...(["is_admin", "can_restrict_members", "can_delete_messages", "is_anonymous_admin"] as const).map(flag =>
+    [`guest owner flag false with ${flag}`, "guest", (r: Raw) => { r.input.requester.is_owner = false; r.input.requester[flag] = true; }, "refused"] as const),
 ] as const) test(`requester validation precedes tool exposure: ${name}`, () => {
   const raw = structuredClone(fixture(delivery === "guest" ? "claimed_guest_owner" : "claimed_tools_owner").request) as Raw;
   // The guest claim offers no owner-audience tool; add one so the guest rows prove it stays hidden.
@@ -272,6 +277,8 @@ for (const [name, delivery, alter, outcome] of [
     expect(callableTools(request)).toEqual([]);
     // The guest prompt does list audience-free handoffs, so the empty owner probe is meaningful.
     expect(answerPrompt(request)).toContain(`"list_my_grids"`);
+    // The owner-only guest exception (project-seat handoff) stays with the owner flag.
+    expect(ownerTierFor({ ownerTier: true }, request, { guestHandoff: true }) !== null).toBe(request.input.requester!.is_owner);
   }
 });
 
