@@ -3486,24 +3486,41 @@ describe("ClaudeStreamBrokerHost", () => {
     });
 
     test("notifications cannot postpone the deadline of a held sequence and are each written once, in order, with the live text", async () => {
-      const heldStreamMs = 300;
-      const fixture = await proofFixture((frames, ids) => {
-        frames.emitJson(idlessStart(ids.sessionId));
-        frames.emitJson(streamText(ids.sessionId, "world"));
-      }, { heldStreamMs });
-      try {
-        const { child, host, home, sessionId, ids } = fixture;
-        const started = Date.now();
-        let appeared: number | null = null;
-        for (let index = 1; index <= 5; index++) {
-          await Bun.sleep(120);
-          child.emitJson(noteFrame(sessionId, `held-note-${index}`));
-          if (appeared === null && deltaText(home, sessionId).length > 0) appeared = Date.now() - started;
+      // The deadline is absolute and the clock is the test's: no scheduler delay can move an observation.
+      const heldStreamMs = 7_777;
+      const origin = new Date("2026-12-16T00:00:00.000Z").getTime();
+      const schedule = globalThis.setTimeout;
+      const armed: Array<{ fire: () => void; delay: number }> = [];
+      const clock = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0, ...rest: unknown[]) => {
+        // Only the held sequence's clock runs on a delay this distinct; every other timer is the real one.
+        if (delay > heldStreamMs - 1_000 && delay <= heldStreamMs) {
+          const handle = schedule(run, 600_000);
+          armed.push({ fire: () => { clearTimeout(handle); run(); }, delay });
+          return handle;
         }
+        return (schedule as unknown as (...args: unknown[]) => ReturnType<typeof setTimeout>)(run, delay, ...rest);
+      }) as typeof setTimeout);
+      setSystemTime(new Date(origin));
+      let fixture: Awaited<ReturnType<typeof proofFixture>> | undefined;
+      try {
+        fixture = await proofFixture((frames, ids) => {
+          frames.emitJson(idlessStart(ids.sessionId));
+          frames.emitJson(streamText(ids.sessionId, "world"));
+        }, { heldStreamMs });
+        const { child, host, home, sessionId, ids } = fixture;
+        expect(armed.map(timer => timer.delay)).toEqual([heldStreamMs]);
+        for (let index = 1; index <= 5; index++) {
+          setSystemTime(new Date(origin + index * 1_000));
+          child.emitJson(noteFrame(sessionId, `held-note-${index}`));
+          await until(() => fixture!.held()?.frames.length === 2 + index);
+          // Each note arrives inside the window the previous one would have restarted; nothing is written and nothing re-arms.
+          expect(deltaText(home, sessionId)).toBe("");
+          expect(armed).toHaveLength(1);
+        }
+        setSystemTime(new Date(origin + heldStreamMs));
+        armed[0]!.fire();
         await until(() => notesOf(home, sessionId).length === 5);
-        appeared ??= Date.now() - started;
-        // Each note arrived inside the window the previous one would have restarted; the text still came at the one deadline.
-        expect(appeared).toBeLessThan(heldStreamMs + 250);
+        expect(fixture.held()).toBeNull();
         child.emitJson(streamStop(sessionId));
         child.emitJson(successFrame(sessionId, ids.success));
         await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
@@ -3511,9 +3528,9 @@ describe("ClaudeStreamBrokerHost", () => {
         // The store may write the last character it withheld from the first delta after a later event.
         expect(fixture.trail().filter((entry, index) => entry !== "delta:live" || index === 1))
           .toEqual(["start", "delta:live", ...[1, 2, 3, 4, 5].map(index => `note:held-note-${index}`), "end:S"]);
-        expect(notesOf(home, sessionId).every(event => event.turnId === fixture.liveTurn())).toBe(true);
+        expect(notesOf(home, sessionId).every(event => event.turnId === fixture!.liveTurn())).toBe(true);
         expect(await host.health()).toMatchObject({ status: "idle" });
-      } finally { await fixture.done(); }
+      } finally { clock.mockRestore(); setSystemTime(); await fixture?.done(); }
     });
 
     /** A stream-event line whose UTF-8 size is exactly `bytes` long, filled with a three-byte character plus ASCII. */
@@ -3611,6 +3628,143 @@ describe("ClaudeStreamBrokerHost", () => {
         await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
         expect(deltaText(home, sessionId)).toBe(`old${(big.event.delta as { text: string }).text}`);
         expect(startsOf(home, sessionId)).toEqual(["confirmed-input", backgroundTurnFor(sessionId, ids.messageM)]);
+      } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    /* A decision about an input outlives the copy that made it: a later copy that
+       adds a message id to that input, or an input to that id, is the same copy. */
+    const idlessAssistantOf = (ids: ProofIds, text = "old") =>
+      ({ type: "assistant", session_id: ids.sessionId, user_message_uuid: ids.inputA, message: { role: "assistant", content: [{ type: "text", text }] } });
+    test.each([
+      { copy: "inside the handshake", after: false },
+      { copy: "after the handshake", after: true },
+    ])("a known replay that adds a message id to its input never consumes a stream held without one ($copy)", async ({ after }) => {
+      const fixture = await proofFixture((frames, ids) => {
+        frames.emitJson(idlessAssistantOf(ids));
+        frames.emitJson(idlessStart(ids.sessionId));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+        if (!after) frames.emitJson(assistantFrame(ids.sessionId, ids.messageM, ids.inputA, "old"));
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        if (after) child.emitJson(assistantFrame(sessionId, ids.messageM, ids.inputA, "old"));
+        child.emitJson(noteFrame(sessionId, "held-note-1"));
+        child.emitJson(streamText(sessionId, "!"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        expect(fixture.trail()).toEqual(["start", "delta:live", "note:held-note-1", "delta:live", "end:S"]);
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", fixture.liveTurn()]);
+        expect(notesOf(home, sessionId).map(event => event.turnId)).toEqual([fixture.liveTurn()]);
+        expect(assistantItems(home, sessionId)).toEqual([]);
+        expect(terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid])).toEqual([["confirmed-input", ids.resultA], [fixture.liveTurn(), ids.success]]);
+        expect(fixture.held()).toBeNull();
+        expect(await host.health()).toMatchObject({ status: "idle" });
+      } finally { await fixture.done(); }
+    });
+
+    test("the first replay frame that names a stored input without a message id still consumes the open stream", async () => {
+      const fixture = await proofFixture((frames, ids) => {
+        frames.emitJson(idlessStart(ids.sessionId));
+        frames.emitJson(streamText(ids.sessionId, "old"));
+        frames.emitJson(streamStop(ids.sessionId));
+        frames.emitJson(idlessAssistantOf(ids));
+      });
+      try {
+        const { child, host, home, sessionId, ids } = fixture;
+        child.emitJson(streamStart(sessionId, ids.messageB));
+        child.emitJson(streamText(sessionId, "world"));
+        child.emitJson(streamStop(sessionId));
+        child.emitJson(successFrame(sessionId, ids.success));
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        expect(deltaText(home, sessionId)).toBe("world");
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", backgroundTurnFor(sessionId, ids.messageB)]);
+        expect(assistantItems(home, sessionId)).toEqual([]);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+      } finally { await fixture.done(); }
+    });
+
+    const wireOf = (frames: unknown[]) => `${frames.map(frame => JSON.stringify(frame)).join("\n")}\n`;
+
+    test.each([
+      { decision: "committed" as const, chunked: false },
+      { decision: "committed" as const, chunked: true },
+      { decision: "refused" as const, chunked: false },
+      { decision: "refused" as const, chunked: true },
+    ])("a stop admitted right after frames were accepted drops them all, or writes them live in order ($decision, single chunk: $chunked)", async ({ decision, chunked }) => {
+      const pending = await pendingStop();
+      const { fixture } = pending;
+      try {
+        const { child, home, sessionId, ids, host } = fixture;
+        const frames = [
+          assistantFrame(sessionId, ids.messageM, ids.inputA, "old"), resultOfA(ids),
+          streamStart(sessionId, ids.messageB), streamText(sessionId, "worl"), noteFrame(sessionId, "held-note-2"), permissionFrame(ids),
+          streamText(sessionId, "d!"), streamStop(sessionId), successFrame(sessionId, ids.success),
+        ];
+        // The decision follows the last frame at once: the reducers of the native writer have not run yet.
+        if (chunked) child.stdout.write(wireOf(frames)); else for (const frame of frames) child.emitJson(frame);
+        pending.decide(decision === "committed");
+        await Promise.all(pending.attempts);
+        if (decision === "committed") {
+          expect(pending.settled).toEqual([null, null]);
+          expect(fixture.trail()).toEqual(["status:unhosted"]);
+          expect(deltaText(home, sessionId)).toBe("");
+          expect(reread(home, sessionId).some(event => event.kind === "attention")).toBe(false);
+        } else {
+          expect(pending.settled.every(reason => reason instanceof Error)).toBe(true);
+          await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+          const liveTurn = backgroundTurnFor(sessionId, ids.messageB);
+          expect(fixture.trail()).toEqual(["note:held-note-1", "start", "delta:live", "note:held-note-2", `attention:${ids.permission}`, "delta:live", "end:S"]);
+          expect(deltaText(home, sessionId)).toBe("world!");
+          expect(startsOf(home, sessionId)).toEqual(["confirmed-input", liveTurn]);
+          expect(terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid])).toEqual([["confirmed-input", ids.resultA], [liveTurn, ids.success]]);
+          expect(await host.health()).toMatchObject({ status: "idle" });
+        }
+        expect(fixture.held()).toBeNull();
+        const port = host as unknown as { unreducedFrames: number; unreducedBytes: number };
+        expect([port.unreducedFrames, port.unreducedBytes]).toEqual([0, 0]);
+      } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    test.each([
+      { shape: "after the earlier frames were reduced", drained: true },
+      { shape: "in one burst", drained: false },
+    ])("a held sequence never passes its byte bound while a stop is admitted, frames waiting for their reducers included ($shape)", async ({ drained }) => {
+      const pending = await pendingStop();
+      const { fixture } = pending;
+      try {
+        const { child, home, sessionId, ids, host } = fixture;
+        const port = host as unknown as { holdFrame: (held: { bytes: number }, line: string, owned: boolean) => void };
+        const holdFrame = port.holdFrame.bind(host);
+        let largest = 0;
+        const observe = spyOn(port, "holdFrame").mockImplementation((held, line, owned) => { holdFrame(held, line, owned); largest = Math.max(largest, held.bytes); });
+        const big = (letter: string, size: number) => streamText(sessionId, letter.repeat(size));
+        const first = ["a", "b", "c", "d"].map(letter => big(letter, 61_000));
+        child.emitJson(assistantFrame(sessionId, ids.messageM, ids.inputA, "old"));
+        child.emitJson(streamStart(sessionId, ids.messageB));
+        if (drained) {
+          for (const frame of first) child.emitJson(frame);
+          await until(() => fixture.held()?.frames.length === 4 + 1 + first.length);
+          expect(fixture.held()!.bytes).toBeLessThanOrEqual(HELD_BYTES);
+        }
+        const rest = drained ? [big("e", 12_000), big("f", 12_000)] : ["a", "b", "c", "d", "e", "f"].map(letter => big(letter, 61_000));
+        // Stop and result follow in the very chunk that overflows; they wait unread with the rest.
+        child.stdout.write(wireOf([...rest, streamStop(sessionId), successFrame(sessionId, ids.success)]));
+        await until(() => child.stdout.isPaused());
+        await until(() => (host as unknown as { unreducedFrames: number }).unreducedFrames === 0);
+        expect(largest).toBeLessThanOrEqual(HELD_BYTES);
+        expect(fixture.held()!.bytes).toBeLessThanOrEqual(HELD_BYTES);
+        expect(reread(home, sessionId).slice(pending.before)).toEqual([]);
+        pending.decide(false);
+        await Promise.all(pending.attempts);
+        await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
+        const sent = [...(drained ? first : []), ...rest].map(frame => (frame.event.delta as { text: string }).text).join("");
+        expect(deltaText(home, sessionId)).toBe(sent);
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", backgroundTurnFor(sessionId, ids.messageB)]);
+        expect(terminals(home, sessionId).map(event => event.claudeResultUuid)).toEqual([ids.resultA, ids.success]);
+        expect(largest).toBeLessThanOrEqual(HELD_BYTES);
+        observe.mockRestore();
       } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
     });
   });

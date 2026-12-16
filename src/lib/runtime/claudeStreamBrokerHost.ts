@@ -1109,6 +1109,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private nativeWork: Promise<unknown> = Promise.resolve();
   private nativeWorkCount = 0;
   private nativeQueuedBytes = 0;
+  /** Frames accepted from stdout whose reducer has not yet run, and their bytes: a held sequence will receive them. */
+  private unreducedFrames = 0;
+  private unreducedBytes = 0;
   private nativeBoundaryPending = 0;
   private nativeControlPending = 0;
   private stdoutPaused = false;
@@ -2894,7 +2897,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       /* While shutdown is being admitted the held sequence cannot be written, so
          it cannot grow past its bound either: unread frames wait in the pipe. */
       const line = this.stdoutBuffer.slice(0, newline);
-      if (this.releasing && this.heldStream && this.heldSequenceFull(this.heldStream, Buffer.byteLength(line))) {
+      if (this.heldStdoutBlocked(Buffer.byteLength(line))) {
         this.heldStdoutPaused = true;
         this.child.stdout.pause();
         return;
@@ -2923,6 +2926,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           const bytes = Buffer.byteLength(line);
           if (this.nativeQueuedBytes + bytes > MAX_LINE_BYTES + 4 * 1024 * 1024) return this.fail(new Error("Claude native evidence backlog exceeded its byte limit"));
           this.nativeQueuedBytes += bytes;
+          this.unreducedFrames++;
+          this.unreducedBytes += bytes;
           const main = !!envelope && (envelope.session_id == null || envelope.session_id === this.identity.sessionId)
             && envelope.parent_tool_use_id == null && envelope.agent_id == null;
           const terminal = main && envelope?.session_id === this.identity.sessionId && envelope.type === "result";
@@ -2931,8 +2936,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           const observation = main && envelope?.type === "user" && envelope.isReplay === true
             ? this.deliveries.find(state => state.native?.inputUuid === envelope.uuid) : undefined;
           void this.enqueueNative(async () => {
-            try { await this.acceptMessage(line); }
+            let reduced = false;
+            const reduce = () => { if (!reduced) { reduced = true; this.unreducedFrames--; this.unreducedBytes -= bytes; } };
+            try { const handled = this.acceptMessage(line); reduce(); await handled; }
             finally {
+              reduce();
               if (terminal) this.nativeBoundaryPending--;
               if (orderedControl) this.nativeControlPending--;
               this.nativeQueuedBytes -= bytes;
@@ -3291,6 +3299,20 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return held.frames.length >= HELD_STREAM_FRAMES || held.bytes + lineBytes > HELD_STREAM_BYTES;
   }
 
+  /**
+   * While a stop is admitted nothing held can be written, so the sequence cannot
+   * outgrow its bound: a frame stays unread when the sequence, together with
+   * every frame already accepted and still waiting for its reducer, has no room
+   * for it. During discovery a queued stream start may still begin the sequence.
+   */
+  private heldStdoutBlocked(lineBytes: number): boolean {
+    if (!this.releasing) return false;
+    const held = this.heldStream;
+    if (!held && this.startup === null) return false;
+    return (held?.frames.length ?? 0) + this.unreducedFrames >= HELD_STREAM_FRAMES
+      || (held?.bytes ?? 0) + this.unreducedBytes + lineBytes > HELD_STREAM_BYTES;
+  }
+
   private holdFrame(held: HeldStream, line: string, owned: boolean): void {
     held.frames.push({ line, owned });
     held.bytes += Buffer.byteLength(line);
@@ -3333,8 +3355,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const idsAgree = held.messageId !== null
           ? messageId === null || messageId === held.messageId
           : messageId === null || userUuid !== null && this.replaysStoredInput(userUuid);
-        const identity = messageId ? `message:${messageId}` : userUuid ? `input:${userUuid}` : null;
-        const decidedBefore = identity !== null && (this.replayedIdentities.get(identity) ?? Number.POSITIVE_INFINITY) <= held.replayMark;
+        // A copy that adds an id to an input already decided, or an input to a decided id, is still that copy.
+        const decidedBefore = [messageId && `message:${messageId}`, userUuid && `input:${userUuid}`]
+          .some(key => !!key && (this.replayedIdentities.get(key) ?? Number.POSITIVE_INFINITY) <= held.replayMark);
         if (idsAgree && !decidedBefore && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) return "replay";
         // A replay of another message, or a known copy, is dropped on its own.
         if (this.replaysMessage(messageId, userUuid)) return "pass";
@@ -3412,6 +3435,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   /** The host ended; frames no decision attributed are never written. */
   private discardHeldStream(): void { this.settleHeldStream("drop"); }
+
+  /**
+   * The same discard for a committed stop: the reducers of frames already accepted
+   * run first, still pinned, so each lands in the sequence that is then dropped.
+   * The release joins the queue before it finishes, so nothing outlives it.
+   */
+  private discardHeldStreamBehindQueue(): void {
+    if (!this.nativeWriter || (!this.heldStream && this.unreducedFrames === 0)) return this.discardHeldStream();
+    void this.enqueueNative(async () => this.discardHeldStream(), false).catch(error => this.noteNativeFailure("reducer", error));
+  }
 
   /** Shutdown is being admitted and may be refused: stop the clock, keep every frame. */
   private pinHeldStream(): void {
@@ -3570,8 +3603,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.unpinHeldStream();
       throw new Error(CLAUDE_TREE_UNCAPTURED);
     }
-    // The stop is committed: a released host writes none of the unattributed text.
-    this.discardHeldStream();
+    /* The stop is committed: a released host writes none of the unattributed text.
+       Frames already accepted from the pipe are still queued for their reducers and
+       belong to that text, so the discard waits its turn behind them. */
+    this.discardHeldStreamBehindQueue();
     if (!await this.waitForReap(this.shutdownGraceMs * 2)) {
       if (!this.signalReleaseGroup("SIGKILL") && this.releaseFence) {
         this.releasing = false;
