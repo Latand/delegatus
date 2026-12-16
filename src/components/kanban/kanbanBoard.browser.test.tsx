@@ -52718,14 +52718,38 @@ describe("board summary attempt provenance", () => {
     });
     let summary = false;
     let refuseNext = false;
+    let held: Promise<void> | null = null;
+    let releaseRead = () => {};
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
-      "/api/pipelines/summary-lane": () => {
+      "/api/pipelines/summary-lane": async () => {
         if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
+        if (held) await held;
         return Response.json({ pipeline: lane, revision: "revision-a" });
       },
+    });
+    /* The lane read notice in the stages window: how near its text comes to the
+       window's and the screen's edges, its colour beside the theme's own, and
+       the Retry target. */
+    const laneNotice = (page: Page) => page.locator("[data-stages-sheet] [data-lane-read]").evaluate((notice) => {
+      const sheet = notice.closest("[data-stages-sheet]")!.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(notice);
+      const drawn = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+      const token = (name: string) => {
+        const probe = document.createElement("span"); probe.style.color = `var(${name})`; notice.parentElement!.append(probe);
+        const value = getComputedStyle(probe).color; probe.remove(); return value;
+      };
+      const style = getComputedStyle(notice); const retry = notice.querySelector("button")?.getBoundingClientRect();
+      return {
+        state: notice.getAttribute("data-lane-read"), text: (notice as HTMLElement).innerText.replace(/\n/g, " | "),
+        edge: Math.min(...drawn.flatMap((rect) => [rect.left - sheet.left, sheet.right - rect.right, rect.left, innerWidth - rect.right])),
+        height: notice.getBoundingClientRect().height, fontSize: style.fontSize, color: style.color,
+        danger: token("--color-danger"), muted: token("--color-muted"),
+        retry: retry ? { width: retry.width, height: retry.height } : null,
+        kind: notice.closest("[data-stages-sheet]")!.querySelector<HTMLElement>("header .kind")?.textContent ?? null,
+      };
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
@@ -52752,7 +52776,27 @@ describe("board summary attempt provenance", () => {
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
             if (projected) {
-              await page.locator('[data-stages-sheet] [data-lane-read="failed"] button').click({ timeout: 10000 });
+              const name = `${width}-${lang}-${theme}`;
+              const retry = page.locator('[data-stages-sheet] [data-lane-read="failed"] button');
+              await retry.waitFor({ timeout: 10000 });
+              const failed = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-failed.png") });
+              held = new Promise<void>((resolve) => { releaseRead = () => { held = null; resolve(); }; });
+              await retry.click();
+              await page.locator('[data-stages-sheet] [data-lane-read="loading"]').waitFor({ timeout: 10000 });
+              const loading = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
+              releaseRead();
+              readings.push({ name, failed, loading });
+              /* Both states keep the window's inset; the failure reads as an error and the wait as a quiet line. */
+              expect({ name, edge: failed.edge >= 12, color: failed.color }).toEqual({ name, edge: true, color: failed.danger });
+              expect({ name, edge: loading.edge >= 12, color: loading.color, fontSize: loading.fontSize })
+                .toEqual({ name, edge: true, color: loading.muted, fontSize: failed.fontSize });
+              /* A finger gets a 44 px Retry; a mouse keeps the line compact. */
+              if (width === 390) expect({ name, retry: failed.retry!.width >= 44 && failed.retry!.height >= 44 }).toEqual({ name, retry: true });
+              else expect({ name, compact: failed.height < 44 }).toEqual({ name, compact: true });
+              /* The failure names the lane with the word of the badge above it. */
+              if (failed.kind) expect(failed.text.toLowerCase()).toContain(failed.kind.toLowerCase());
             }
             await page.locator('[data-stages-sheet] [data-tab-stage="build"]').click({ timeout: 10000 });
             await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();

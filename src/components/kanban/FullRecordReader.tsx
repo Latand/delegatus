@@ -3,29 +3,33 @@
 import { usePipelineFullRecord } from "@/hooks/useFiles";
 import { useLocale } from "@/lib/i18n";
 
-/** One read supplies both details and conversation references. */
-export function TaskReadNotice({ failed, retry }: { failed: boolean; retry: () => void }) {
+/**
+ * One rendering for a record that is being read or could not be read, shared
+ * by tasks and lanes on every surface (`.read-notice` in kanbanBoard.css). A
+ * card keeps its own notice density through the `notice` classes.
+ */
+function ReadNotice({ kind, failed, retry }: { kind: "task" | "lane"; failed: boolean; retry: () => void }) {
   const { t } = useLocale();
+  const state = failed ? "failed" : "loading";
+  const mark = kind === "task" ? { "data-task-read": state } : { "data-lane-read": state };
   return failed ? (
-    <div role="alert" data-task-read="failed" className="notice error flex flex-wrap items-center justify-center gap-2 px-2 py-1 text-ui text-danger">
-      <span className="msg">{t("kanban.taskReadFailed")}</span>
-      <button type="button" className="pointer-coarse:min-h-11 px-3 font-semibold underline" onClick={retry}>{t("kanban.retry")}</button>
+    <div role="alert" {...mark} className="read-notice notice error">
+      <span className="msg">{t(kind === "task" ? "kanban.taskReadFailed" : "kanban.laneReadFailed")}</span>
+      <button type="button" onClick={retry}>{t("kanban.retry")}</button>
     </div>
   ) : (
-    <p role="status" aria-busy="true" data-task-read="loading" className="m-0 px-1 py-2 text-center text-ui text-muted">{t("common.loadingCap")}</p>
+    <p role="status" aria-busy="true" {...mark} className="read-notice">{t("common.loadingCap")}</p>
   );
+}
+
+/** One read supplies both details and conversation references. */
+export function TaskReadNotice({ failed, retry }: { failed: boolean; retry: () => void }) {
+  return <ReadNotice kind="task" failed={failed} retry={retry} />;
 }
 
 /** Only opened stages, prompt previews and report bodies need a full lane. */
 export function LaneReadNotice({ id }: { id: string }) {
-  const { t } = useLocale();
   const { read, retry } = usePipelineFullRecord(id, true);
   if (read === "ready") return null;
-  if (read === "loading") return <p role="status" data-lane-read="loading" aria-busy="true">{t("common.loadingCap")}</p>;
-  return (
-    <div role="alert" data-lane-read="failed" className="notice error flex flex-wrap items-center justify-center gap-2">
-      <span className="msg">{t("kanban.laneReadFailed")}</span>
-      <button type="button" className="min-h-11 px-3 font-semibold underline" onClick={retry}>{t("kanban.retry")}</button>
-    </div>
-  );
+  return <ReadNotice kind="lane" failed={read !== "loading"} retry={retry} />;
 }

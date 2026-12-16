@@ -260,7 +260,7 @@ export function StagesSheet(props: {
     </>
   );
 
-  const body = pipeline.omitted ? <LaneReadNotice id={pipeline.id} /> : (
+  const body = pipeline.omitted ? <div className="gs-read"><LaneReadNotice id={pipeline.id} /></div> : (
     <>
       {model.showStrip ? (
         <div
