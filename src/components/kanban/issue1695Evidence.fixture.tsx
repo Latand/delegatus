@@ -519,6 +519,14 @@ const MERGE_STATES = SCENARIO === "merge-states" || AUTO_REFRESH;
    `passStage` turns the critic's attempt to `passed`, which the next files poll carries to the real planner and
    from there through the real cue player. */
 const SOUND_CAPTIONS = SCENARIO === "sound-captions";
+/* What a stage's model mark says after an engine override (`engine-next`): a
+   running lane whose Verify ran on Astra and whose Merge never ran, both still
+   configured for Astra until `engineNextFixture.override()` moves them to Opus
+   the way override-stage does and tells the board, which reads the change on
+   its next files poll with no reload; and a lane paused a day ago whose Build
+   attempt still says running over a transcript left on an open turn, with no
+   host behind it. */
+const ENGINE_NEXT = SCENARIO === "engine-next";
 /* #2187 §5.3, §6 (mockup D4): a lane marked as finishing its task, running;
    a task whose marked lane merged while a second lane still runs, so its move
    to Done waits; and a Done task its marked lane finished. */
@@ -721,6 +729,43 @@ if (SCENARIO === "true-activity") {
       agentActivity: { lastRecordAt: (now - age) * 1000, checking: state === "checking", check: state === "checking" ? "privacy-publication-gate-with-an-extremely-long-check-name".repeat(3) : null },
     })));
   }
+}
+
+
+const NEXT_ASTRA = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null });
+const NEXT_OPUS = (roleId: string) => ({ roleId, engine: "claude", model: "opus", effort: "high", access: "read-write", promptScaffold: null });
+const codexFile = (id: string, title: string, over: Record<string, unknown> = {}) =>
+  add(conversation(id, title, { engine: "codex", fmt: "codex", root: "codex-sessions", model: "gpt-6.3-astra", ...over }));
+const engineNextPipelines: Pipeline[] = [];
+if (ENGINE_NEXT) {
+  const build = codexFile("engine-build", L("Wait only for launches that are alive", "Чекати лише живих запусків"), { mtime: now - 50 * MIN });
+  const verify = codexFile("engine-verify", L("Rehearse the deploy with a dead launch", "Відрепетирувати деплой з мертвим запуском"), working({ mtime: now - 20 }));
+  /* The pause killed this host a day ago; the transcript still ends on an open turn. */
+  const paused = codexFile("engine-paused-build", L("Roll back through the queue", "Відкотити через чергу"), {
+    activity: "live", proc: null, pid: null, mtime: now - 20 * 60 * MIN,
+    lastTurn: { startedAt: (now - 21 * 60 * MIN) * 1_000, endedAt: null },
+  });
+  engineNextPipelines.push(
+    pipeline("p-engine", L("Deploy does not wait for a dead launch", "Деплой не чекає мертвого запуску"), "t-engine", "running",
+      [stage("build", "builder", "verify", { effectiveRole: NEXT_ASTRA("builder") }), stage("verify", "verifier", "merge", { effectiveRole: NEXT_ASTRA("verifier") }), stage("merge", "cleaner", null, { effectiveRole: NEXT_ASTRA("cleaner") })],
+      [
+        { stageId: "build", attempts: [attempt(1, "passed", build, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(40 * MIN) })] },
+        { stageId: "verify", attempts: [attempt(1, "running", verify, { effectiveRole: NEXT_ASTRA("verifier"), startedAt: iso(35 * MIN), activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
+      ],
+      { stageId: "verify", state: "running", input: null, activatedBy: null }),
+    pipeline("p-engine-paused", L("Ready publication fix does not roll back through the queue", "Готове виправлення публікації не відкочується через чергу"), "t-engine-paused", "paused",
+      [stage("build", "builder", "review", { effectiveRole: NEXT_OPUS("builder") }), stage("review", "verifier", null, { effectiveRole: NEXT_OPUS("verifier") })],
+      [{ stageId: "build", attempts: [attempt(1, "running", paused, { effectiveRole: NEXT_ASTRA("builder"), startedAt: iso(21 * 60 * MIN) })] }],
+      { stageId: "build", state: "running", input: null, activatedBy: null },
+      { pausedAt: iso(20 * 60 * MIN), pausedState: "running" }),
+  );
+  Object.assign(window, { engineNextFixture: {
+    /** Verify and Merge move to Opus, as an accepted override-stage writes them. */
+    override() {
+      for (const entry of engineNextPipelines[0]!.stages) if (entry.id !== "build") entry.effectiveRole = NEXT_OPUS(entry.role?.roleId ?? "builder") as never;
+      window.dispatchEvent(new Event("llv:pipelines-changed"));
+    },
+  } });
 }
 
 
@@ -1971,6 +2016,7 @@ const pipelines: Pipeline[] = [
   ...reviewStopPipelines,
   ...mergeStatePipelines,
   ...soundCaptionPipelines,
+  ...engineNextPipelines,
   ...taskFinishPipelines,
   ...balancePipelines,
   ...arcPipelines,
@@ -2247,6 +2293,10 @@ const tasks: BoardTask[] = [
   ] : []),
   ...(STAGE_SHAPES ? shapeTasks() : []),
   ...(SOUND_CAPTIONS ? [task("t-captions", "assigned", L("Sound captions: say what each sound means", "Підписи до звуків: що означає кожен"), "", 3 * MIN)] : []),
+  ...(ENGINE_NEXT ? [
+    task("t-engine", "assigned", L("Deploy does not wait for a dead launch", "Деплой не чекає мертвого запуску"), "", 1 * MIN),
+    task("t-engine-paused", "assigned", L("Ready publication fix does not roll back through the queue", "Готове виправлення публікації не відкочується через чергу"), "", 2 * MIN),
+  ] : []),
   ...(MANY ? [task("t-many", "assigned", "Kanban: say what each pipeline of a task does", "Five pipelines on one card: two running, three finished.", 5 * MIN)] : []),
   ...(MARKS ? [task("t-marks", "assigned", "Say who runs each stage, and how often an edge fired", "Two pipelines: one fail edge fired twice of three, one with its budget spent.", 4 * MIN)] : []),
   ...(GLYPHS ? [

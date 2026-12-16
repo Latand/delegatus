@@ -674,3 +674,34 @@ test("an open card whose lane finished and whose work is stopped with no reason 
   expect(card(host).querySelector(".pblock")).not.toBeNull();
   expect(card(host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Stopped, no reason given/);
 });
+
+test("after an engine override the card's pills draw the new engine on a stage that never ran, and a launched stage keeps its glyph with the next model beside it", async () => {
+  const astra = { roleId: "cleaner", engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null };
+  const opus = { ...astra, engine: "claude", model: "opus" };
+  /* `merge` never ran; `verify` runs attempt 2 on Opus (the fixture's launch). */
+  const lane = (mergeRole: object, verifyRole: object) => {
+    const record = searchPipeline();
+    record.stages = record.stages.map((item) => item.id === "merge" ? { ...item, effectiveRole: mergeRole } : item.id === "verify" ? { ...item, effectiveRole: verifyRole } : item) as never;
+    return record;
+  };
+  const pill = (host: HTMLElement, stageId: string) => card(host).querySelector<HTMLElement>(`.pb-pills [data-stage="${stageId}"]`)!;
+  const { host, render } = mount([lane(astra, opus)]);
+  await tick();
+  expect(pill(host, "merge").querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
+  expect(pill(host, "verify").querySelector("[data-next-differs]")).toBeNull();
+
+  /* The override reaches the client as a new record; no reload. */
+  render([lane(opus, astra)]);
+  await tick();
+  const merge = pill(host, "merge");
+  expect(merge.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("opus");
+  expect(merge.querySelector("[data-next-differs]")).toBeNull();
+  const verify = pill(host, "verify");
+  /* The pill's own glyph is what runs now; the dashed mark says what runs next. */
+  expect(verify.querySelector(":scope > .mglyph")?.getAttribute("data-glyph")).toBe("opus");
+  const next = verify.querySelector<HTMLElement>("[data-next-differs]")!;
+  expect([next.dataset.nextEngine, next.dataset.nextModel]).toEqual(["codex", "gpt-6.3-astra"]);
+  expect(next.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
+  expect(next.getAttribute("aria-label")).toContain("6.3-Astra");
+  expect(verify.getAttribute("title")).toContain("6.3-Astra");
+});

@@ -719,6 +719,8 @@
   font-size: var(--text-caption); font-weight: 700; line-height: 1; color: var(--color-warning);
 }
 .pnext.wide { height: 18px; color: var(--color-secondary); }
+/* The card pill's compact form carries the next model's glyph after the arrow. */
+.pnext > .mglyph { --glyph-size: 10px; }
 .pnext .nvals { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .pnext.wide .imodel, .pnext.wide .ieffort { color: var(--color-secondary); }
 /* The circled number: one meaning in the Viewer — how many times it fired.

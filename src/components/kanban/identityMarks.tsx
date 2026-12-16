@@ -9,6 +9,7 @@ import { engineBadgeFor } from "@/components/utils";
 import { useLocale, type TFunction } from "@/lib/i18n";
 
 import { modelGlyphKind } from "./modelGlyph";
+import { StageGlyph } from "./StageGlyph";
 import type { StageIdentityView, StagePlaceView, StageRunValues } from "./stageIdentity";
 
 /*
@@ -135,13 +136,22 @@ export function StagePlaceLine({ place }: { place: StagePlaceView }) {
 }
 
 /** The next attempt runs on other values than the one on the node (#1743). The
-    pill is dashed, like every other "configured, not yet run" mark here. */
-function NextPill({ next, expanded }: { next: StageRunValues; expanded: boolean }) {
+    pill is dashed, like every other "configured, not yet run" mark here.
+    `glyph` is the card's stage pill, which names the launched model by its
+    glyph alone: the arrow then carries the next model's glyph in its waiting
+    reading (or its engine mark, for a model with none), so "next: Opus" reads
+    without a hover. */
+export function NextPill({ next, expanded, glyph = false }: { next: StageRunValues; expanded: boolean; glyph?: boolean }) {
   const { t } = useLocale();
   const title = t("kanban.identity.next", { values: valuesTitle(t, next) });
   return (
-    <span className={`pnext${expanded ? " wide" : ""}`} data-next-differs="" role="img" aria-label={title} title={title}>
+    <span className={`pnext${expanded ? " wide" : ""}`} data-next-differs="" data-next-engine={next.engine} data-next-model={next.model} role="img" aria-label={title} title={title}>
       <span aria-hidden="true">→</span>
+      {glyph && !expanded ? (
+        modelGlyphKind(next.engine, next.model)
+          ? <StageGlyph state="pending" model={next} fallback="dot" badge={false} />
+          : <EngineMark engine={next.engine} size={10} />
+      ) : null}
       {expanded ? (
         <span className="nvals">
           <EngineMark engine={next.engine} size={12} />

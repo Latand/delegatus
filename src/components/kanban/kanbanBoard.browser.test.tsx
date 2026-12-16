@@ -55800,3 +55800,91 @@ describe("relay target project choice in the relay card", () => {
     }
   }, 300_000);
 });
+
+/*
+ * The model mark on a card says what a stage runs on next. After an engine
+ * override, with no reload: a stage that never ran draws the new engine; a
+ * launched stage keeps the glyph of what ran and carries a dashed «→ next»
+ * mark with the next model's glyph; and a lane paused a day ago whose attempt
+ * has no live host does not say «Working». Every surface that draws a lane's
+ * pills is read: the open card, the closed card and the phone card, in both
+ * languages and both themes. Frames and readings go to
+ * $LLV_EVIDENCE_DIR/engine-next.
+ */
+describe("the model mark says what a stage runs on next", () => {
+  browserTest("override without reload: unlaunched stage redrawn, launched stage marks the next model, a hostless paused lane is not working", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "engine-next");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    let browser: Browser | undefined;
+    const readings: unknown[] = [];
+    const failures: string[] = [];
+    const surfaces = [
+      { name: "open", viewport: { width: 1440, height: 900 }, touch: false, query: "", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
+      { name: "closed", viewport: { width: 1440, height: 900 }, touch: false, query: "&cards=closed", card: (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]` },
+      { name: "phone", viewport: { width: 390, height: 844 }, touch: true, query: "", card: (id: string) => `[data-phone-card="task:${id}"]` },
+    ] as const;
+    /* What a pill draws: its own glyph, and the next mark with its glyph, both inside the pill's box. */
+    const readPill = (page: Page, selector: string) => page.evaluate((target) => {
+      const pill = document.querySelector<HTMLElement>(target);
+      if (!pill) return null;
+      const box = pill.getBoundingClientRect();
+      const next = pill.querySelector<HTMLElement>("[data-next-differs]");
+      const nextBox = next?.getBoundingClientRect() ?? null;
+      const inside = (rect: DOMRect | null) => !!rect && rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+      return {
+        glyph: pill.querySelector(":scope > .mglyph")?.getAttribute("data-glyph") ?? null,
+        next: next ? { engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null, glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null, inside: inside(nextBox), width: nextBox?.width ?? 0, label: next.getAttribute("aria-label") } : null,
+      };
+    }, selector);
+    try {
+      browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      for (const surface of surfaces) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${surface.name} ${lang} ${scheme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, 2);
+        try {
+          const card = page.locator(surface.card("t-engine"));
+          await card.waitFor({ timeout: 60_000 });
+          await card.scrollIntoViewIfNeeded();
+          const pill = (stageId: string) => `${surface.card("t-engine")} .pb-pill[data-stage="${stageId}"]`;
+          await page.locator(pill("verify")).waitFor();
+          const before = { verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          if (before.verify?.glyph !== "astra" || before.verify.next) failures.push(`${tag}: before, Verify reads ${JSON.stringify(before.verify)}`);
+          if (before.merge && (before.merge.glyph !== "astra" || before.merge.next)) failures.push(`${tag}: before, Merge reads ${JSON.stringify(before.merge)}`);
+          await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-1-before.png`) });
+
+          await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
+          await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), pill("verify"), { timeout: 30_000 });
+          await page.waitForTimeout(200);
+          const after = { verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          if (after.verify?.glyph !== "astra") failures.push(`${tag}: after, Verify's own glyph is ${after.verify?.glyph}`);
+          if (after.verify?.next?.engine !== "claude" || after.verify.next.model !== "opus" || after.verify.next.glyph !== "opus" || !after.verify.next.inside || after.verify.next.width < 8) {
+            failures.push(`${tag}: after, Verify's next mark reads ${JSON.stringify(after.verify?.next)}`);
+          }
+          /* A closed card or the phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
+          if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
+          if (surface.name === "open" && !after.merge) failures.push(`${tag}: the open card does not draw Merge`);
+          await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
+
+          const paused = page.locator(surface.card("t-engine-paused"));
+          await paused.scrollIntoViewIfNeeded();
+          const motion = await paused.evaluate((element) => {
+            const line = element.querySelector<HTMLElement>("[data-motion]");
+            return { key: line?.dataset.motion ?? null, text: line?.textContent ?? "", foot: element.querySelector("[data-foot-working]")?.textContent ?? null, card: element.textContent ?? "" };
+          });
+          const workingWord = translate(lang, "kanban.motion.workingN", { count: 1 });
+          if (motion.key === "working" || motion.card.includes(workingWord) || motion.foot) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text, foot: motion.foot })}`);
+          await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
+          readings.push({ surface: surface.name, lang, scheme, before, after, paused: { key: motion.key, text: motion.text, foot: motion.foot } });
+        } catch (error) {
+          failures.push(`${tag}: ${String(error).split("\n")[0]}`);
+          await page.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2));
+      expect(failures).toEqual([]);
+    } finally { await browser?.close(); sockets.close(); server.stop(); }
+  }, 600_000);
+});
