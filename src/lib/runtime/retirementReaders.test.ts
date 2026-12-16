@@ -775,6 +775,7 @@ test("Viewer completes runtime evidence across session and operation deadlines a
   let candidateEvidence: boolean[] = [];
   let witnessReads = 0;
   let unrelatedWrites = 0;
+  const retryDelays: number[] = [];
   try {
     const fixtures = Array.from({ length: 257 }, (_, index) => addStructuredRestartConversation(registry, root, {
       sessionId: retirementSession(index), status: "idle", turn: "idle",
@@ -851,7 +852,7 @@ test("Viewer completes runtime evidence across session and operation deadlines a
       return adoptStructuredHostsAtStartup(startup);
     }, () => {}, {
       signal: abort.signal, waitUntilReady: true, jitterRatio: 0,
-      schedule: callback => { retry.resolve(callback); return {}; },
+      schedule: (callback, delayMs) => { retryDelays.push(delayMs); retry.resolve(callback); return {}; },
     });
     void completion.catch(() => {});
     const advance = async () => {
@@ -881,6 +882,10 @@ test("Viewer completes runtime evidence across session and operation deadlines a
     expect(visits.get(added!.conversation.id)).toBe(2);
     expect([...visits.values()].filter(count => count === 1)).toHaveLength(255);
     expect(effectCursors).toEqual([0, 100, 200, 0, 100, 200]);
+    // Every exhausted pass added to its checkpoint, so each retry resumed
+    // at the first delay instead of backing off.
+    expect(retryDelays.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(retryDelays)).toEqual(new Set([5_000]));
     expect(candidateEvidence).toEqual([false, true]);
     expect(unrelatedWrites).toBeGreaterThan(6);
     expect(visits.has("conversation_unselected")).toBe(false);

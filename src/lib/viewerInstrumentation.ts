@@ -941,7 +941,8 @@ export async function runStructuredHostStartup(
   const maxRetryMs = options.maxRetryMs ?? 300_000;
   const jitterRatio = Math.min(Math.max(options.jitterRatio ?? 0.2, 0), 1);
   const random = options.random ?? Math.random;
-  let retryMs = options.initialRetryMs ?? 5_000;
+  const initialRetryMs = options.initialRetryMs ?? 5_000;
+  let retryMs = initialRetryMs;
   let retryPending = false;
   let running = false;
   let finished = false;
@@ -994,9 +995,13 @@ export async function runStructuredHostStartup(
         throw error;
       }
       if (retryPending) return;
+      /* A pass that ran out of budget after adding to its checkpoint resumes
+         from it at the first retry delay; only an attempt that read nothing
+         new backs off further. */
+      const resumable = typeof error === "object" && error !== null && (error as { resumable?: unknown }).resumable === true;
       const jitter = 1 + ((Math.min(Math.max(random(), 0), 1) * 2) - 1) * jitterRatio;
-      const delayMs = Math.min(maxRetryMs, Math.max(0, Math.round(retryMs * jitter)));
-      retryMs = Math.min(retryMs * 2, maxRetryMs);
+      const delayMs = Math.min(maxRetryMs, Math.max(0, Math.round((resumable ? initialRetryMs : retryMs) * jitter)));
+      if (!resumable) retryMs = Math.min(retryMs * 2, maxRetryMs);
       retryPending = true;
       markStructuredHostStartupFailed(classification.category, {
         deadline, hostKey: diagnostic.hostKey, nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
@@ -1004,6 +1009,7 @@ export async function runStructuredHostStartup(
       log("[structured hosts] startup adoption failed; retry scheduled", {
         ...diagnostic,
         category: classification.category, attempt: attempts, retryInMs: delayMs,
+        ...(resumable ? { resumesFromCheckpoint: true } : {}),
       });
       schedule(() => {
         if (!retryPending || running || finished) return;

@@ -159,6 +159,38 @@ for (const revoked of [false, true]) test(`an addressed startup host retains its
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
+test("a conversation whose own host is adopted answers while global startup adoption is still pending", async () => {
+  const f = migrationDeliveryFixture();
+  const startup = await import("./startup");
+  const prepare = spyOn(startup, "prepareStructuredStartupRecipient");
+  let recoveries = 0;
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    // Startup binds the controller first and seats hosts one by one; the
+    // global pass has not completed when this host is adopted.
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0,
+      recover: async () => { recoveries++; return null; },
+    });
+    await publishStructuredDeliveryHost({ key: f.key, host: f.host });
+    f.journal.executeOperation({ kind: "send", operationId: "own-host-send", idempotencyKey: "own-host-send",
+      conversationId: f.conversation.id, text: "answered before startup finishes", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult("own-host-send")?.receipt.status).toBe("delivered");
+    expect(f.host.ledger.writes).toHaveLength(1);
+    // Its own adopted host answered: no startup recovery or recipient
+    // preparation stood between the message and the host.
+    expect(recoveries).toBe(0);
+    expect(prepare).not.toHaveBeenCalled();
+  } finally { prepare.mockRestore(); await f.cleanup(); }
+});
+
 for (const qualified of [false, true]) test(`${qualified ? "qualified" : "unqualified"} termination preserves a replacement host claimed during writer admission`, async () => {
   const f = migrationDeliveryFixture();
   const registeredHost = qualified ? Object.assign(f.host, { releaseIfOwned: async () => true }) : f.host;
