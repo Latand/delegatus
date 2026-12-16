@@ -345,8 +345,8 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
           let stopNow = 0;
           return retirePipelineStageAgent(target, { ...options, budgetMs: 10, now: () => stopNow,
             client: { readSession: async () => {
-              // The earlier replacement session fails the ownership check
-              // before a new stop can be claimed. Race the matching session.
+              // The replacement session must fail ownership first. Inject
+              // new output only while admitting the original writer.
               if (changed === "late native output" && !ownerChanged && !injectedOutput) {
                 injectedOutput = true;
                 fs.appendFileSync(target.agentPath, JSON.stringify({ type: "event_msg",
@@ -405,6 +405,7 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
         await tickThree();
         assert.equal(effects, 0);
         delivery = false;
+        assert.equal(injectedOutput, false);
         await tickThree();
         if (changed === "late native output") {
           assert.equal(injectedOutput, true);

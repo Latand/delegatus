@@ -1,3 +1,4 @@
+import type { LoopOpening } from "./loopOpening";
 import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import { Worker, isMainThread, parentPort, threadId } from "node:worker_threads";
@@ -131,7 +132,8 @@ let nextFrameId = 0;
  * no byte or duration delta spans an await. */
 export function createReadAttribution(now = () => performance.now(), read = mainThreadReadCounter) {
   const context = new AsyncLocalStorage<string>();
-    let frame: Frame | undefined;
+  let frame: Frame | undefined;
+  let opening: LoopOpening | undefined;
   let rows = new Map<string, Reader>();
   let sampleAt = -Infinity, samples = 0, dropped = 0, droppedMs = 0, droppedBytes = 0;
   const usesDefaultCounter = read === mainThreadReadCounter;
@@ -194,6 +196,9 @@ export function createReadAttribution(now = () => performance.now(), read = main
     const after = before ? read() : null;
     if (after) { observerMs += after.observerMs ?? 0; samplerDegraded ||= after.degraded ?? false; }
     const end = now(), sourceObserverMs = usesDefaultCounter && sampler ? Number(Atomics.load(sampler.cells, 3)) / 1000 : beforeSourceObserverMs;
+    if (opening && end > opening.deadline && (start <= opening.deadline || end - start > opening.longestMs)) {
+      opening.capture(reader, op, start, end);
+    }
     const observerDelta = Math.max(0, (after?.observerMs ?? 0) + (before?.observerMs ?? 0));
     const duration = Math.max(0, end - start - observerDelta - current.childrenObserverMs);
     const sampledInterval = before?.sampledAt !== undefined || after?.sampledAt !== undefined;
@@ -261,6 +266,11 @@ export function createReadAttribution(now = () => performance.now(), read = main
   };
   const attribution = {
     operation,
+    endInvocation(site: string, start: number, end: number) {
+      if (opening && end > opening.deadline) opening.capture(site, site, start, end);
+    },
+    observeOpening(observer: LoopOpening) { opening = observer; },
+    forgetOpening(observer: LoopOpening) { if (opening === observer) opening = undefined; },
     setEnabled(value: boolean) { enabled = value; },
     run<T>(name: string, work: () => T): T {
       return context.run(name, () => this.sync("operation", work));

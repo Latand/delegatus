@@ -1,5 +1,6 @@
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
+import { proveSetupExit, validSetupScope, type SetupExitProof, type SetupScope } from "./setupTreeProof";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
 import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateMetricsRow } from "@/lib/agentState/model";
@@ -421,8 +422,10 @@ export interface SpawnReceipt {
     cleanupSurvivors?: ProcessIdentity[];
     /** PIDs whose identity could not be captured; stay fenced while any PID exists. */
     cleanupUnresolvedPids?: number[];
-    /** Roots whose whole tree was positively proven gone: a pre-termination
-        snapshot taken while the root was alive, or its own verified stop. */
+    /** Actual native membership observed during setup, before cleanup. */
+    cleanupScope?: SetupScope;
+    /** Roots covered by a pre-termination snapshot, verified stop or
+        subsequent proof of whole-tree exit. */
     cleanupCovered?: ProcessIdentity[];
     execPermitGranted?: true;
     execProcessRecorded?: true;
@@ -507,6 +510,7 @@ interface StructuredSpawnFailureOptions {
 }
 
 export interface StructuredSetupCleanupEvidence {
+  cleanupScope?: SetupScope;
   refused?: { identity: ProcessIdentity; engine: boolean }[];
   startWithheld?: ProcessIdentity[];
   cleanupIncomplete?: true;
@@ -2455,6 +2459,7 @@ export function setupProcessMayOwn(identity: ProcessIdentity): boolean {
 function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): void {
   if (evidence.cleanupIncomplete) setup.cleanupIncomplete = true;
   if (evidence.cleanupTreeUnverified) setup.cleanupTreeUnverified = true;
+  if (evidence.cleanupScope && validSetupScope(evidence.cleanupScope)) setup.cleanupScope = clone(evidence.cleanupScope);
   if (evidence.cleanupSurvivors?.length) {
     const known = new Set((setup.cleanupSurvivors ?? []).map(identity => `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`));
     for (const identity of normalizeStructuredTerminationSurvivors(evidence.cleanupSurvivors)!) {
@@ -2502,26 +2507,26 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
     && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root)));
 }
 
-/** The one predicate for "this launch's setup tree is gone". The launch
-    owner's confirmation, failure settlement and reconciliation write
-    cleanupConfirmed only through it, and retiring a failed launch or releasing
-    its owner after a setup failure asks it again. A pending incomplete cleanup
-    can still settle once its captured survivors exit; an unverified tree never
-    can. */
-export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
-  setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
-  return !setup.cleanupTreeUnverified && !missingSetupProcess(setup)
+function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  return !missingSetupProcess(setup)
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
-    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid))
-    && unprovenSetupRoots(receipt, setup).length === 0;
+    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
+}
+
+/** Reconciliation supplies proof only for the unchanged setup it inspected.
+    Subsequent readers, including older Viewers, rely on persisted coverage. */
+export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>, proof?: SetupExitProof): boolean {
+  if (!setupProcessesGone(setup)) return false;
+  if (!setup.cleanupTreeUnverified) return unprovenSetupRoots(receipt, setup).length === 0;
+  return proof === "previous boot" || !!proof && !!setup.cleanupScope && setup.cleanupScope.uid === process.getuid?.();
 }
 
 /** The single write decision for setup cleanup confirmation. The launch owner
-    reports what it observed; a dead root it could not prove is persisted as an
-    unresolved, unverified tree, so no later reconciliation can confirm it. */
-function settleSetupCleanup(receipt: Pick<SpawnReceipt, "key">, setup: NonNullable<SpawnReceipt["hostSetup"]>,
-  evidence: StructuredSetupCleanupEvidence | undefined, owner: boolean): boolean {
+    records unverified roots until independent evidence covers them. */
+function settleSetupCleanup(receipt: SpawnReceipt, setup: NonNullable<SpawnReceipt["hostSetup"]>,
+  evidence: StructuredSetupCleanupEvidence | undefined, owner: boolean, proof?: SetupExitProof): boolean {
   if (evidence) recordSetupCleanupEvidence(setup, evidence);
   if (owner) {
     const unproven = unprovenSetupRoots(receipt, setup).filter(root => !setupProcessMayOwn(root));
@@ -2532,10 +2537,14 @@ function settleSetupCleanup(receipt: Pick<SpawnReceipt, "key">, setup: NonNullab
       setup.cleanupTreeUnverified = true;
     }
   }
-  if (evidence?.cleanupIncomplete || !setupTreeProvenGone(receipt, setup)) {
+  if (evidence?.cleanupIncomplete || !setupTreeProvenGone(receipt, setup, proof)) {
     if (evidence?.cleanupIncomplete) setup.cleanupIncomplete = true;
     delete setup.cleanupConfirmed;
     return false;
+  }
+  if (setup.cleanupTreeUnverified) {
+    recordSetupCleanupEvidence(setup, { cleanupCovered: unprovenSetupRoots(receipt, setup) });
+    delete setup.cleanupTreeUnverified;
   }
   delete setup.cleanupIncomplete;
   setup.cleanupConfirmed = true;
@@ -2595,15 +2604,23 @@ function settleOwnedSetupFailure(receipt: SpawnReceipt, owner: ProcessIdentity |
   if (receipt.hostSetup.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) receipt.admissionOwner = null;
 }
 
-function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
+function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt, proof?: SetupExitProof) {
   const setup = unconfirmedLaunchSetup(receipt);
   // A preparing receipt can predate recording its waiter. Recovery needs
   // recorded process evidence before it writes a cleanup confirmation.
   return failedUnstagedStructuredSetup(receipt) && setup && setup.processes.length > 0
-    && setupTreeProvenGone(receipt, setup);
+    && setupTreeProvenGone(receipt, setup, proof);
 }
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
+
+interface LaunchSetupVerdict {
+  launchId: string;
+  roots: { pid: number; status: ReturnType<typeof processIdentityStatus> }[];
+  proof?: SetupExitProof;
+  verdict: "would-confirm" | "leave-alone" | "confirmed";
+  reason?: string;
+}
 
 /** The same provisioning states in keyed reads and held startup views. */
 export function registryOpenSpawnReceipts(file: RegistryFile): SpawnReceipt[] {
@@ -3228,6 +3245,7 @@ function parseDeferredSetupFailure(text: string): DeferredStructuredSpawnFailure
     || !evidence || typeof evidence !== "object" || Array.isArray(evidence)
     || !hasSetupCleanupEvidence(evidence)) throw new Error("invalid deferred setup failure");
   normalizeStructuredTerminationSurvivors([record.owner], 1);
+  if (evidence.cleanupScope !== undefined && !validSetupScope(evidence.cleanupScope)) throw new Error("invalid setup scope");
   for (const field of ["startWithheld", "cleanupSurvivors", "cleanupCovered"] as const) {
     normalizeStructuredTerminationSurvivors(evidence[field]);
   }
@@ -5328,6 +5346,8 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     ...value,
     hostSetup: value.hostSetup ? { phase: value.hostSetup.phase,
       processes: normalizeStructuredTerminationSurvivors(value.hostSetup.processes)!,
+      ...(value.hostSetup.cleanupScope && validSetupScope(value.hostSetup.cleanupScope)
+        ? { cleanupScope: value.hostSetup.cleanupScope } : {}),
       ...(value.hostSetup.adoptionClaimEpoch === undefined ? {} : { adoptionClaimEpoch: value.hostSetup.adoptionClaimEpoch }),
       ...(value.hostSetup.execPermitGranted === true ? { execPermitGranted: true } : {}),
       ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
@@ -8625,9 +8645,9 @@ export class AgentRegistry {
         if (!receipt) continue;
         const setup = unconfirmedLaunchSetup(receipt);
         const admission = launchSetupAdmissionOwner(receipt);
-        if ((setup && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)
-          || setup.cleanupSurvivors?.some(setupProcessMayOwn)
-          || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)) || setup.cleanupTreeUnverified))
+        // Keep the fence through writer contention. Only a committed proof
+        // removes the unverified flag and retires this row from the index.
+        if ((setup && (setup.cleanupTreeUnverified || !setupProcessesGone(setup)))
           || (admission && processIdentityMayOwn(admission))) {
           return receipt.launchId;
         }
@@ -8644,40 +8664,89 @@ export class AgentRegistry {
       gets a turn. The cursor only schedules work; the receipt grants custody. */
   async reconcileFailedLaunchSetup(waitDeadlineAt: number): Promise<void> {
     if (Date.now() >= waitDeadlineAt) return;
-    const after = this.launchSetupCleanupAfter;
-    const candidates = this.readKeyed(file => {
-      if (Date.now() >= waitDeadlineAt) return [];
+    await this.reconcileSetupPage(this.launchSetupCleanupAfter, waitDeadlineAt, "deploy");
+  }
+
+  /** One-shot repair has its own cursor and never writes unrelated setups. */
+  async repairUnverifiedLaunchSetups(apply: boolean, report: (result: LaunchSetupVerdict) => void): Promise<void> {
+    let after = "";
+    do {
+      const page = await this.reconcileSetupPage(after, Date.now() + 10_000, apply ? "apply" : "dry-run");
+      for (const verdict of page.verdicts.values()) report(verdict);
+      after = page.next;
+    } while (after);
+  }
+
+  private async reconcileSetupPage(after: string, waitDeadlineAt: number, mode: "deploy" | "apply" | "dry-run") {
+    const verdicts = new Map<string, LaunchSetupVerdict>();
+    const { rows, next } = this.readKeyed(file => {
+      if (Date.now() >= waitDeadlineAt) return { rows: [], next: after };
       const keys = (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
         ? this.sqliteStore!.launchSetupKeys({ after, limit: LAUNCH_SETUP_CLEANUP_BATCH })
         : Object.keys(file.receipts).filter(key => key > after && file.receipts[key]!.state === "failed"
           && (unconfirmedLaunchSetup(file.receipts[key]!) || file.receipts[key]!.hostSetup?.cleanupConfirmed
             && file.receipts[key]!.admissionOwner)).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
-      this.launchSetupCleanupAfter = keys.length === LAUNCH_SETUP_CLEANUP_BATCH ? keys.at(-1)! : "";
-      return keys.flatMap(key => {
+      const next = keys.length === LAUNCH_SETUP_CLEANUP_BATCH ? keys.at(-1)! : "";
+      const rows = keys.flatMap(key => {
         const receipt = file.receipts[key];
-        return receipt && (failedLaunchSetupCanBeConfirmed(receipt)
-          || receipt.state === "failed" && receipt.hostSetup?.cleanupConfirmed
+        if (!receipt || receipt.state !== "failed" || !receipt.hostSetup) return [];
+        const unverified = unconfirmedLaunchSetup(receipt)?.cleanupTreeUnverified;
+        const rootsGone = unverified && setupProcessesGone(receipt.hostSetup);
+        if (unverified) {
+          if (mode === "deploy" && (!failedUnstagedStructuredSetup(receipt) || !receipt.hostSetup.processes.length
+            || !rootsGone)) return [];
+        } else if (mode !== "deploy" || !(failedLaunchSetupCanBeConfirmed(receipt)
+          || receipt.hostSetup.cleanupConfirmed
             && !receipt.hostSetup.cleanupIncomplete && receipt.admissionOwner
-            && setupTreeProvenGone(receipt, receipt.hostSetup)) ? [{
-          launchId: receipt.launchId, conversationId: receipt.conversationId,
+            && setupTreeProvenGone(receipt, receipt.hostSetup))) return [];
+        return [{
+          launchId: receipt.launchId, conversationId: receipt.conversationId, key: detachedRow(receipt.key),
+          unstaged: failedUnstagedStructuredSetup(receipt), rootsGone,
+          spawnCapabilityDigest: receipt.spawnCapabilityDigest, hostSetupStartedAt: receipt.hostSetupStartedAt,
           owner: detachedRow(receipt.admissionOwner), setup: detachedRow(receipt.hostSetup),
-        }] : [];
+        }];
       });
+      return { next, rows };
     }, { skipColdKeyInitialization: true });
-    if (!candidates.length || Date.now() >= waitDeadlineAt) return;
+    if (mode === "deploy") this.launchSetupCleanupAfter = next;
+    // Inspect at most one bounded page outside the writer. Once a scope is
+    // empty and both roots are dead, no member remains that can fork.
+    const inspected = await Promise.all(rows.map(async row => {
+      const proof = row.rootsGone && row.unstaged && Date.now() < waitDeadlineAt
+        ? await proveSetupExit(row.setup.processes, row.setup.cleanupScope) : undefined;
+      return { ...row, proof };
+    }));
+    const candidates = inspected.filter(row => {
+      if (!row.setup.cleanupTreeUnverified) return true;
+      const reason = !row.unstaged ? "setup already staged or adopted"
+        : !row.setup.processes.length || missingSetupProcess(row.setup) ? "missing process evidence"
+        : !row.rootsGone ? "live or unresolved process"
+        : Date.now() >= waitDeadlineAt ? "deadline expired"
+        : !row.proof || !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
+      if (mode !== "deploy") verdicts.set(row.launchId, {
+        launchId: row.launchId, proof: row.proof,
+        roots: row.setup.processes.map(root => ({ pid: root.pid, status: processIdentityStatus(root) })),
+        verdict: reason ? "leave-alone" : "would-confirm", reason,
+      });
+      return !reason;
+    });
+    if (!candidates.length || mode === "dry-run" || mode === "deploy" && Date.now() >= waitDeadlineAt) return { next, verdicts };
     const correlation = { label: "spawn.reconcile-setup-cleanup", operationId: candidates[0]!.launchId, waitDeadlineAt };
     const confirm = () => this.mutate(file => {
+      const confirmed: string[] = [];
       for (const observed of candidates) {
         if (Date.now() >= waitDeadlineAt) break;
         const current = file.receipts[observed.launchId];
         if (!current || current.conversationId !== observed.conversationId
+          || current.spawnCapabilityDigest !== observed.spawnCapabilityDigest
+          || current.hostSetupStartedAt !== observed.hostSetupStartedAt
           || !isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)
           || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)
-          || !(failedLaunchSetupCanBeConfirmed(current)
+          || !(failedLaunchSetupCanBeConfirmed(current, observed.proof)
             || current.state === "failed" && current.hostSetup?.cleanupConfirmed
               && !current.hostSetup.cleanupIncomplete && current.admissionOwner)) continue;
-        // Reconciliation observes; it never turns a dead root into proof.
-        if (current.hostSetup && !settleSetupCleanup(current, current.hostSetup, undefined, false)) continue;
+        if (current.hostSetup && !settleSetupCleanup(current, current.hostSetup, undefined, false, observed.proof)) continue;
+        confirmed.push(observed.launchId);
         if (current.hostSetup) {
           current.hostSetup.cleanupUnresolvedPids = current.hostSetup.cleanupUnresolvedPids?.filter(pid => procBackend.pidAlive(pid));
         }
@@ -8687,9 +8756,19 @@ export class AgentRegistry {
           current.admissionOwner = null;
         }
       }
+      return confirmed;
     }, { deliveryOnly: true, skipColdKeyInitialization: true });
-    if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") await this.whenWriterHeld(correlation, confirm);
-    else this.deliveryWriteNow(correlation, confirm);
+    const written = this.sqliteMode === "read" || this.sqliteMode === "sqlite"
+      ? await this.whenWriterHeld(correlation, confirm) : this.deliveryWriteNow(correlation, confirm);
+    for (const result of verdicts.values()) {
+      if (result.verdict !== "would-confirm") continue;
+      if (written.acquired && written.value.includes(result.launchId)) result.verdict = "confirmed";
+      else {
+        result.verdict = "leave-alone";
+        result.reason = written.acquired ? "custody changed or proof expired" : "writer unavailable";
+      }
+    }
+    return { next, verdicts };
   }
 
   /** Includes terminal setup that still owns cleanup; the liveness index

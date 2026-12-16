@@ -25,7 +25,7 @@ import { spyOn } from "bun:test";
 
 import type { PipelineStageInput } from "./types";
 
-import { taskId, taskUrl, stage, pass, lane, attempt, privacyDigest, fixture, step, submitted } from "./engine.cloud.fixture";
+import { taskId, taskUrl, stage, pass, lane, attempt, privacyDigest, fixture, provisionBeforeDispatch, step, submitted } from "./engine.cloud.fixture";
 
 const privacyRule = "Preserve amber orchard receipts until the owning operation completes";
 
@@ -171,13 +171,10 @@ const setupRecipe = { command: ["sh", "setup.sh"], cwd: "." };
 async function setupBuilder(name: string, roleId: "builder" | "reviewer" = "builder") {
   const result = await fixture({ repoDir: path.join(setupRoot, name, "repo"), stages: [{ ...stage, id: "build",
     role: { roleId }, access: roleId === "builder" ? "read-write" : "read-only", sandbox: "restricted" }] });
-  // Review in the source checkout before the first tick. Creating the
-  // worktree here would make provisioning reject an unowned checkout.
-  expect(result.submits).toHaveLength(0);
-  const { repoDir } = lane();
-  fs.mkdirSync(repoDir, { recursive: true });
-  fs.writeFileSync(path.join(repoDir, "setup.sh"), "echo ready\n");
-  const reviewed = await reviewSetupRecipe(repoDir, setupRecipe);
+  await provisionBeforeDispatch(result.h);
+  fs.mkdirSync(lane().worktreeDir, { recursive: true });
+  fs.writeFileSync(path.join(lane().worktreeDir, "setup.sh"), "echo ready\n");
+  const reviewed = await reviewSetupRecipe(lane().worktreeDir, setupRecipe);
   setupProject = lane().project;
   await setProjectSetupRecipe(lane().project, { ...setupRecipe, hash: reviewed.hash, approvedAt: result.h.ports.now() });
   return result;
@@ -187,7 +184,7 @@ test("a Cloud builder requiring local setup refuses before running the recipe or
   const { h, submits } = await setupBuilder("required-cloud");
   let calls = 0;
   h.ports.executeProjectSetup = async () => { calls++; return { code: 0, stdout: "", stderr: "" }; };
-  for (let i = 0; i < 6 && ["provisioning", "running"].includes(lane().state); i++) await step(h);
+  for (let i = 0; i < 6 && lane().state === "running"; i++) await step(h);
   expect(calls).toBe(0);
   expect(submits).toHaveLength(0);
   expect(h.spawnInputs).toHaveLength(0);
@@ -216,7 +213,7 @@ test("Cloud builder setup does not redirect a reviewer", async () => {
 
 test("Cloud builder setup enabled after submission retains remote task custody", async () => {
   const { h, submits } = await setupBuilder("custody");
-  const reviewed = await reviewSetupRecipe(lane().repoDir, setupRecipe);
+  const reviewed = await reviewSetupRecipe(lane().worktreeDir, setupRecipe);
   await setProjectSetupRecipe(lane().project, null);
   await submitted(h);
   await setProjectSetupRecipe(lane().project, { ...setupRecipe, hash: reviewed.hash, approvedAt: h.ports.now() });
@@ -229,7 +226,7 @@ test("Cloud builder setup enabled after submission retains remote task custody",
 
 test("Cloud builder setup enabled during catalog admission prevents submission", async () => {
   const { h, submits } = await setupBuilder("late");
-  const reviewed = await reviewSetupRecipe(lane().repoDir, setupRecipe);
+  const reviewed = await reviewSetupRecipe(lane().worktreeDir, setupRecipe);
   await setProjectSetupRecipe(lane().project, null);
   h.ports.cloudClient!.hasEnvironment = async () => {
     await setProjectSetupRecipe(lane().project, { ...setupRecipe, hash: reviewed.hash, approvedAt: h.ports.now() });
@@ -237,7 +234,7 @@ test("Cloud builder setup enabled during catalog admission prevents submission",
   };
   let calls = 0;
   h.ports.executeProjectSetup = async () => { calls++; return { code: 9, stdout: "", stderr: "failed setup" }; };
-  for (let i = 0; i < 6 && ["provisioning", "running"].includes(lane().state); i++) await step(h);
+  for (let i = 0; i < 6 && lane().state === "running"; i++) await step(h);
   expect(submits).toHaveLength(0); expect(h.spawnInputs).toHaveLength(0);
   expect(calls).toBe(0); expect(attempt().setup).toBeUndefined();
   expect(attempt().error).toContain("project setup requires a local builder");
@@ -290,7 +287,7 @@ test("Cloud keeps an activated empty relay instead of recovering an older output
 test.each(["default", "priority", "ultrafast"])("cloud admission refuses an explicit %s tier before any submission", async serviceTier => {
   const { h, submits } = await fixture();
   // Stored stages from an older release must hit the execution guard too.
-  const record = lane();
+  const record = await provisionBeforeDispatch(h);
   Object.assign(record.stages[0]!.effectiveRole, { serviceTier, serviceTierSource: "explicit" });
   savePipelines([record]);
   await step(h);
