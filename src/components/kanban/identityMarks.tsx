@@ -153,7 +153,7 @@ export function NextPill({ next, expanded, glyph = false }: { next: StageRunValu
       {glyph && !expanded ? (
         modelGlyphKind(next.engine, next.model)
           ? <StageGlyph state="pending" model={next} fallback="dot" badge={false} />
-          : <EngineMark engine={next.engine} size={10} />
+          : <EngineMark engine={next.engine} size={12} />
       ) : null}
       {expanded ? (
         <span className="nvals">
