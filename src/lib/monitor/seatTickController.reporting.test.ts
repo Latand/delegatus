@@ -50,10 +50,10 @@ describe("seat auto-rotation through production seams", () => {
     const conversation = registry.ensureConversation("claude", transcript, null);
     let clock = TS;
     let busy = false;
-    const profile = emptyLaunchProfile({ cwd: dir, model: "opus" });
-    function turn(value: boolean | "unknown") {
+    const profile = emptyLaunchProfile({ cwd: dir, model: "opus", title: "Context rotation fixture" });
+    function turn(value: boolean | "unknown", target = transcript) {
       busy = value === true;
-      registry.reconcileConversations([{ engine: "claude", path: transcript, accountId: account.id, launchProfile: profile,
+      registry.reconcileConversations([{ engine: "claude", path: target, accountId: account.id, launchProfile: profile,
         turn: { state: value === "unknown" ? "unknown" : value ? "busy" : "idle", source: value ? "tool" : "assistant", terminalAt: value ? null : new Date(clock).toISOString() }, observedAt: new Date(clock).toISOString() }]);
     }
     turn(false); setAgentRegistryForTests(registry);
@@ -109,7 +109,7 @@ describe("seat auto-rotation through production seams", () => {
     expect(successor.seatEpoch).toBe(f.original.seatEpoch + 1);
     expect(successor.predecessorConversationId).toBe(f.original.conversationId);
     expect(successor.intent.clientRequestId).toStartWith("seat-autorotate-");
-    expect(successor.mandate).toContain("Own the board and report results.");
+    expect(successor.promptVersion).toBeGreaterThan(0);
     expect(successor.mandate).toContain(f.original.conversationId!);
     expect(JSON.stringify(f.settings())).toBe(f.settingsBefore);
     expect(f.cards()).toHaveLength(1); expect(f.cards()[0]!.status).toBe("done");
@@ -405,10 +405,15 @@ describe("seat auto-rotation through production seams", () => {
         conversationId: receipt.conversationId, launchId } };
     };
     await f.check();
-    const { orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
+    const { completeOrchestratorSeatIntent, orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
     const key = orchestratorSeatFor(PROJECT).pending!.intent.clientRequestId;
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
     expect(f.reports()).toHaveLength(0); expect(f.cards()).toHaveLength(0);
+    // A deferred receipt alone leaves the incumbent active. Recreate a
+    // provisional seat from a release that activated before materialization.
+    const conversationId = f.registry.spawnReceipt(launchId)!.conversationId;
+    completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: key, conversationId, launchId, path: null, now: AT });
+    expect(f.active().conversationId).toBe(conversationId);
     const privatePath = path.join(process.env.HOME!, "private", "launch-fixture.txt");
     expect(abandonStillbornOrchestratorSeat({ project: PROJECT, clientRequestId: key,
       error: `fixture asynchronous launch failure ${privatePath}` })?.restored?.conversationId).toBe(f.original.conversationId);
@@ -487,7 +492,7 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     expect(f.active().conversationId).toBe(f.original.conversationId);
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("failed");
-    expect(f.state().autoRotation?.lastAttempt?.error).toContain("busy or unknown");
+    expect(f.state().autoRotation?.lastAttempt?.error).toContain("waiting for the incumbent turn");
     expect(f.reports()).toHaveLength(1);
     await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1);
   }));
@@ -512,8 +517,8 @@ describe("seat auto-rotation through production seams", () => {
       writeSeatTickState(project, row);
     };
     const checking = f.check();
-    await launched;
     try {
+      await Promise.race([launched, checking.then(() => { throw new Error("rotation ended before launch"); })]);
       f.turn(state === "unknown" ? "unknown" : state === "busy");
       const child = spawn(process.execPath, ["-e", `
         const { AgentRegistry, setAgentRegistryForTests } = await import("./src/lib/agent/registry");
@@ -522,7 +527,7 @@ describe("seat auto-rotation through production seams", () => {
         const result = JSON.parse(process.env.FIXTURE_SETTLEMENT);
         await reconcileOrchestratorSeatLaunch("viewer", { ...productionSeatCommandDependencies,
           now: () => process.env.FIXTURE_AT,
-          launchSettlement: () => ({ kind: "settled", conversationId: result.conversationId, path: result.path, launchId: null }) });
+          launchSettlement: () => ({ kind: "settled", conversationId: result.conversationId, path: result.path, launchId: result.launchId }) });
       `], { cwd: process.cwd(), env: { ...process.env, FIXTURE_REGISTRY: f.registryPath, FIXTURE_SETTLEMENT: JSON.stringify(settled), FIXTURE_AT: AT }, stdio: ["ignore", "pipe", "pipe"] });
       const errors: Buffer[] = [];
       child.stdout!.resume(); child.stderr!.on("data", data => errors.push(data));
@@ -532,7 +537,18 @@ describe("seat auto-rotation through production seams", () => {
     } finally { resume(); await checking; }
     await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
     expect(f.spawns).toHaveLength(1);
-    expect(f.state().autoRotation?.lastAttempt?.state).toBe(state === "idle" ? "rotated" : "failed");
+    if (state !== "idle") {
+      expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
+      expect(f.active().conversationId).toBe(f.original.conversationId);
+      expect(f.reports()).toHaveLength(0);
+      f.turn(false);
+      const { reconcileOrchestratorSeatLaunch } = await import("@/lib/orchestrator/seatCommand");
+      await reconcileOrchestratorSeatLaunch(PROJECT, f.command);
+      await f.check();
+    }
+    expect(f.active().conversationId).toBe(String(settled.conversationId));
+    expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
+    expect(f.spawns).toHaveLength(1);
     expect(f.reports()).toHaveLength(1);
     await f.check(); expect(f.reports()).toHaveLength(1);
   }));
@@ -553,7 +569,10 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     expect(f.spawns).toHaveLength(1);
     expect(f.state().autoRotation?.lastAttempt).toMatchObject({ id: attemptId, state: outcome, startedAt: new Date(TS + 65 * MINUTE).toISOString() });
-    if (outcome === "rotated") f.appendUsage(720_000, f.active().path!);
+    if (outcome === "rotated") {
+      f.appendUsage(720_000, f.active().path!);
+      f.turn(false, f.active().path!);
+    }
     f.advance(5);
     await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
     expect(f.spawns).toHaveLength(1);
@@ -711,19 +730,23 @@ test("a deploy admitted before a lost reply still wakes its idle seat exactly on
   const status = { deploymentId: `deploy-${crypto.randomUUID()}`, idempotencyKey: key,
     requestedRevision: revision, revision, phase: "building", terminal: false,
     error: null, updatedAt: new Date(clock).toISOString() };
-  const binding = viewerMcpBindings(undefined, { post: async () => {
+  const reconciliations: unknown[] = [];
+  const binding = viewerMcpBindings(undefined, { post: async (route, body) => {
+    if (route === "/api/runtime/deployments/reconcile") {
+      reconciliations.push(body);
+      return { state: "accepted", deploymentId: status.deploymentId, revision, replayed: true };
+    }
     admissions++;
     throw new Error("Viewer control did not reconnect after 2 attempts");
   } }, {
     callerAttribution: () => ({ kind: "manager", conversationId: f.seat.conversationId, role: null }),
     callerProject: () => f.project, viewerProjects: () => [f.project],
     authorizedSeats: () => [{ ...f.seat, project: f.project }],
-    findDeploymentByIdempotencyKey: async (originalKey: string) => {
-      expect(originalKey).toBe(key);
-      return status;
-    },
   } as never);
-  await expect(binding.deploy_exact_sha({ revision, clientRequestId: key })).rejects.toThrow("Viewer control did not reconnect");
+  expect(await binding.deploy_exact_sha({ revision, clientRequestId: key })).toMatchObject({
+    state: "accepted", deploymentId: status.deploymentId, wakeOnSettle: true,
+  });
+  expect(reconciliations).toEqual([{ revision, idempotencyKey: key, reconcileOnly: true }]);
   status.phase = "succeeded";
   status.terminal = true;
   clock += MINUTE;
@@ -783,7 +806,12 @@ test("a fresh controller recovers pending original-key deployments without borro
       requestedRevision: revision, revision, phase: "succeeded", terminal: true,
       error: null, updatedAt: new Date(clock).toISOString() };
     let admissions = 0;
-    const binding = viewerMcpBindings(undefined, { post: async () => {
+    const reconciliations: unknown[] = [];
+    const binding = viewerMcpBindings(undefined, { post: async (route, body) => {
+      if (route === "/api/runtime/deployments/reconcile") {
+        reconciliations.push(body);
+        throw new Error("Viewer control did not reconnect");
+      }
       admissions++;
       if (reply === "lost") throw new Error("Viewer control did not reconnect");
       return { state: reply, deploymentId: status.deploymentId, revision: reply === "busy" ? "c".repeat(40) : revision };
@@ -826,6 +854,7 @@ test("a fresh controller recovers pending original-key deployments without borro
     expect((await runSeatTickCheck(f.project, restarted.deps))!.reasons).not.toContain("deploy-settled");
     expect(f.row().announcedDeploys ?? []).toEqual(reply === "lost" ? [status.deploymentId] : []);
     expect(fresh.sent).toHaveLength(reply === "lost" ? 1 : 0);
+    expect(reconciliations).toEqual(reply === "lost" ? [{ revision, idempotencyKey: key, reconcileOnly: true }] : []);
     expect(admissions).toBe(1);
   }
 });
@@ -935,7 +964,12 @@ test.each(["closed-idle", "newer-turn", "newer-provider", "newer-prompt", "unown
     const startIdentity = livenessProbe().processIdentity(process.pid);
     expect(startIdentity).not.toBeNull();
     const sessionId = f.registry.conversation(f.seat.conversationId as never)!.generations.at(-1)!.id;
-    const at = ago(f, 5);
+    // Keep the entire linked continuation before this writer's birth even
+    // when the rest of the file took minutes under load.
+    const { processLaunchedAt } = await import("@/lib/runtime/liveness");
+    const startedAt = processLaunchedAt(startIdentity);
+    expect(startedAt).not.toBeNull();
+    const at = new Date(startedAt! - 2 * MINUTE).toISOString();
     fs.writeFileSync(f.seat.path!, [
       { type: "assistant", uuid: "deploy-call", timestamp: at, message: { role: "assistant", content: [{ type: "tool_use", id: "deploy-tool", name: "create_pipeline", input: {} }] } },
       { type: "user", uuid: "deploy-result", timestamp: at, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "deploy-tool", content: "x".repeat(150 * 1024) }] } },

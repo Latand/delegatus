@@ -804,6 +804,15 @@ test.each(["engine", "worktree", "role"] as const)("reconciliation refuses a for
   } finally { f.close(); }
 });
 
+function recoveryClient(journal: import("@/runtime-host/journal").RuntimeJournal) {
+  return {
+    operationStatus: async (id: string) => journal.operationResult(id),
+    launchDispatchEvidence: async (conversationId: string, launchId: string, messageId: string) =>
+      journal.launchDispatchEvidence(conversationId, launchId, messageId),
+    snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
+  } as import("@/lib/runtime/client").RuntimeHostClient;
+}
+
 test.each(["prepublication", "first-message", "first-message-fence"] as const)
 ("receipt lookup failure preserves original %s custody before the reservation callback", async mode => {
   const h = await reserveActivationOnly([
@@ -828,9 +837,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
     if (unavailable) throw new RegistryReadError("agent registry read unavailable");
     return read(key);
   });
-  const client = { operationStatus: async (id: string) => journal.operationResult(id),
-    snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
-  } as import("@/lib/runtime/client").RuntimeHostClient;
+  const client = recoveryClient(journal);
   const durable = defaultPipelinePorts({ spawnRecoveryClient: () => client,
     termination: { terminateOwnedHost: async () => false } });
   h.ports.spawnReceipt = durable.spawnReceipt;
@@ -890,6 +897,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
       const journal = new RuntimeJournal(process.env.LLV_TEST_RETRY_JOURNAL, { structuredHosts: true });
       setAgentRegistryForTests(registry); registerPipelineTick(async () => {});
       const client = { operationStatus: async id => journal.operationResult(id),
+        launchDispatchEvidence: async (...ids) => journal.launchDispatchEvidence(...ids),
         snapshot: async () => journal.snapshot(), events: async after => journal.replay(after) };
       const result = await patchPipeline(loadPipelines()[0].id, { action: "retry-stage" }, {
         ...defaultPipelinePorts({ spawnRecoveryClient: () => client }),
@@ -967,10 +975,7 @@ test.each(["pre-host", "fenced-first-message"].flatMap(mode => [false, true].map
   const { SEND_LOST_REASON } = await import("@/lib/runtime/sendSettlement");
   const reason = mode === "pre-host" ? "structured spawn interrupted before identity staging: capability writer refused"
     : DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR;
-  const client = {
-    operationStatus: async (id: string) => journal.operationResult(id),
-    snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
-  } as import("@/lib/runtime/client").RuntimeHostClient;
+  const client = recoveryClient(journal);
   try {
     journal.executeOperation({ kind: "spawn", operationId: receipt.launchId, idempotencyKey: receipt.launchId,
       conversationId: receipt.conversationId, engine: receipt.engine, cwd: f.lane.worktreeDir!, prompt: "Review" });
@@ -1063,9 +1068,7 @@ async function retainedClaimedPark(mode: "prepublication" | "first-message", cou
       receipts.push(f.registry.spawnReceipt(receipt.launchId)!);
     }
     savePipelines([f.lane]);
-    const client = { operationStatus: async (id: string) => journal.operationResult(id),
-      snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
-    } as import("@/lib/runtime/client").RuntimeHostClient;
+    const client = recoveryClient(journal);
     const ports = defaultPipelinePorts({ spawnRecoveryClient: () => client });
     f.h.ports.spawnReceipt = ports.spawnReceipt;
     f.h.ports.claimSpawnRetry = ports.claimSpawnRetry;

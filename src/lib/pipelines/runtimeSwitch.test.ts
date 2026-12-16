@@ -369,7 +369,7 @@ for (const operatorKill of [false, true]) test(`automatic terminal reap preserve
   const client = { effectBatch: async (kinds, cursor) => journal.effectBatch(100, kinds, cursor), operationStatus: async id => journal.operationResult(id) } as import("@/lib/runtime/client").RuntimeHostClient;
   let resident = true;
   let cleanupPending = true;
-  let reaps = 0;
+  const stops: string[] = [];
   h.ports.runtimeSwitchKilled = (id, since, ignored) => hasRuntimeSwitchKill(client, id, since, ignored);
   h.ports.conversationOperatorStopped = (id, since, ignored) => hasRuntimeSwitchKill(client, id, since, ignored, true);
   h.ports.stageHostResident = async target => resident && target.conversationId === STAGE_CONVERSATION;
@@ -380,15 +380,10 @@ for (const operatorKill of [false, true]) test(`automatic terminal reap preserve
   const readSource = h.ports.durableTurnEvidence;
   h.ports.durableTurnEvidence = async (...args) => h.spawnCount() === 1 ? readSource(...args) : { turn: "busy", message: null, lastRecordAt: h.wallClock() };
   h.ports.retireRuntimeSwitch = async () => cleanupPending ? "continuation retirement pending" : null;
-  h.ports.stopStageAgent = async (target, options) => {
+  h.ports.stopStageAgent = async target => {
     if (!resident) return { outcome: "not-running" };
-    expect(options?.onlyIfIdle).toBe(true);
-    const operationId = `terminal-reap-${++reaps}`;
-    journal.executeOperation({ kind: "kill", operationId, idempotencyKey: operationId, conversationId: target.conversationId!, sessionKey,
-      origin: { kind: "agent", role: "pipeline" } });
-    journal.transitionOperation(operationId, "delivered");
-    resident = false;
-    return { outcome: "stopped" };
+    stops.push(target.stageId);
+    return { outcome: "failed", error: "the pending switch still owns the host" };
   };
   try {
     const rows = loadPipelines();
@@ -404,7 +399,13 @@ for (const operatorKill of [false, true]) test(`automatic terminal reap preserve
     expect(intent.pendingReason).toContain("retirement pending");
     h.advance(1000);
     await tickPipelines([], h.ports);
-    expect(reaps).toBe(1);
+    // The pending switch fences new terminal reaps. A previously dispatched
+    // automatic stop can still settle while its retry is waiting.
+    expect(stops).toEqual([]);
+    journal.executeOperation({ kind: "kill", operationId: "terminal-reap", idempotencyKey: "terminal-reap",
+      conversationId: STAGE_CONVERSATION, sessionKey, origin: { kind: "agent", role: "pipeline" } });
+    journal.transitionOperation("terminal-reap", "delivered");
+    resident = false;
     expect(await h.ports.runtimeSwitchKilled(STAGE_CONVERSATION, intent.requestedAt)).toBe(true);
     expect(await h.ports.conversationOperatorStopped(STAGE_CONVERSATION, intent.requestedAt)).toBe(false);
     const pending = loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches![0]!.retry!;
@@ -688,6 +689,8 @@ for (const edit of ["model", "effort", "account", "standard", "priority"] as con
     }
     const h = switchHarness();
     h.ports.roleLookup = () => ({ engine: "codex", model: "gpt-6-astra", effort: "high", serviceTier: "ultrafast", access: "read-only", promptScaffold: "Stage guidance" });
+    h.setSeat({ engine: "codex", model: "gpt-6-astra", effort: "high", serviceTier: "ultrafast",
+      accountId: "default", sessionId: "session-1", agentPath: STAGE_TRANSCRIPT });
     const lane = await runningStage(h);
     const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `tier-${edit}.json`));
     const source = switchAccount("codex", "default");
@@ -2360,6 +2363,7 @@ for (const engine of ["codex", "claude"] as const) for (const scenario of ["succ
     const h = switchHarness();
     const model = engine === "codex" ? "gpt-6-astra" : "opus";
     h.ports.roleLookup = () => ({ engine, model, effort: "high", access: "read-only", promptScaffold: "Stage guidance" });
+    h.setSeat({ engine, model, effort: "high", serviceTier: null, accountId: "default", sessionId: "session-1", agentPath: STAGE_TRANSCRIPT });
     const lane = await runningStage(h);
     const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `${engine}-${scenario}-registry.json`));
     const account = (id: string) => {
