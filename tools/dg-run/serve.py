@@ -260,28 +260,150 @@ def memory_available():
     raise ProtocolError("cannot verify available memory")
 
 
-def acquire(names, timeout=3600, after_upload=False, waiting=None, memory_notice=None):
+def acquire(names, timeout=3600, after_upload=False, waiting=None):
     end = time.monotonic() + timeout
-    announced = False
     while time.monotonic() < end:
-        if memory_notice is not None and memory_available() < 8*1024**3:
-            if not announced:
-                memory_notice()
-                announced = True
-        else:
-            for name in names:
-                f = lock(name)
-                if f:
-                    return f
-            if waiting is not None:
-                waiting()
-                waiting = None
+        for name in names:
+            f = lock(name)
+            if f:
+                return f
+        if waiting is not None:
+            waiting()
+            waiting = None
         if after_upload:
             if select.select([SOURCE], [], [], .5)[0]:
                 raise Cancelled()
         else:
             time.sleep(.5)
     raise ProtocolError("timed out waiting for a runner slot")
+
+
+# One request owns its ticket by flock. Waiters do not reserve a slot
+# while waiting for their cache, or a cache while waiting for a slot.
+TICKET = re.compile(r"([0-9]{20})-(regular|light)-([0-9a-f]{32})-([0-9a-f]{24})")
+
+
+def dispatch_lock():
+    # Only tiny queue operations are performed while holding this lock.
+    return acquire(["dispatch-v1"], timeout=20)
+
+
+def waiting():
+    """Under dispatch_lock. A crashed SSH receiver leaves an unlocked file."""
+    rows = []
+    for path in sorted((ROOT / "waiting").iterdir()):
+        match = TICKET.fullmatch(path.name)
+        if not match:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                ts, kind, key, job = match.groups()
+                rows.append((int(ts), kind, key, job))
+            else:
+                path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+    return rows
+
+
+def waiting_summary(rows, key):
+    counts = {"regular": 0, "light": 0}
+    own = []
+    for since, kind, project, job in rows:
+        counts[kind] += 1
+        if project == key:
+            own.append(dict(id=job, pool=kind, position=counts[kind],
+                            seconds=max(0, (time.monotonic_ns()-since)//10**9)))
+    return counts, own
+
+
+def try_admit(rows, key, job, pool):
+    """Select the oldest eligible request per pool, preserving cache order."""
+    seen = set()
+    older_ready = False
+    for _, kind, project, other in rows:
+        if other == job:
+            break
+        if project in seen:
+            continue
+        seen.add(project)
+        if kind == pool and not older_ready:
+            held = lock("p-" + project)
+            if held:
+                held.close()
+                older_ready = True
+    else:
+        raise ProtocolError("job registration lost")
+    if key in seen:
+        return None, "cache"
+    if older_ready:
+        return None, "queue"
+    lease = lock("p-" + key)
+    if not lease:
+        return None, "cache"
+    try:
+        if pool == "light" and memory_available() < 8*1024**3:
+            return None, "memory"
+        prefix, count = ("small-", LIGHT_SLOTS) if pool == "light" else ("slot-", SLOTS)
+        for n in range(count):
+            slot = lock(prefix + str(n))
+            if slot:
+                result = lease, slot
+                lease = None
+                return result, None
+        return None, "capacity"
+    finally:
+        if lease:
+            lease.close()
+
+
+@contextlib.contextmanager
+def admission(key, job, pool, announce):
+    with dispatch_lock():
+        ticket = ROOT/"waiting"/f"{time.monotonic_ns():020d}-{pool}-{key}-{job}"
+        record = ticket.open("xb")
+        fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    end = time.monotonic()+3600
+    claims = None
+    shown, last_notice = None, 0
+    try:
+        while time.monotonic() < end:
+            if select.select([SOURCE], [], [], 0)[0]:
+                raise Cancelled()
+            with dispatch_lock():
+                rows = waiting()
+                claims, reason = try_admit(rows, key, job, pool)
+                if claims:
+                    ticket.unlink()
+                    break
+                _, mine = waiting_summary(rows, key)
+                q = next(r for r in mine if r["id"] == job)
+            if shown is None or time.monotonic()-last_notice >= 90 or (
+                    shown != reason and time.monotonic()-last_notice >= 15):
+                limit = LIGHT_SLOTS if pool == "light" else SLOTS
+                text = {"cache": "waiting for this project's cache, use a distinct -p NAME for a separate cache",
+                        "queue": "waiting for an earlier eligible request",
+                        "memory": "light check waiting for at least 8 GiB available",
+                        "capacity": f"waiting for a free {pool} slot, all {limit} busy"}[reason]
+                announce(f"{text}, {pool} queue #{q['position']}, waited {q['seconds']}s, job {job}")
+                shown, last_notice = reason, time.monotonic()
+            if select.select([SOURCE], [], [], .5)[0]:
+                raise Cancelled()
+        if not claims:
+            raise ProtocolError("timed out after one hour in the runner queue")
+        yield claims
+    finally:
+        if claims:
+            for fd in claims:
+                fd.close()
+        record.close()
+        ticket.unlink(missing_ok=True)
 
 
 def prune():
@@ -651,7 +773,7 @@ def serve():
     req = unpack(buf)
     del buf
     sizes, total = validate(req)
-    for p in [ROOT, ROOT / "jobs", ROOT / "locks", ROOT / "cache"]:
+    for p in [ROOT, ROOT / "jobs", ROOT / "locks", ROOT / "cache", ROOT / "waiting"]:
         directory(p)
     reap_orphans()
     info = dict(host=HOST, id=secrets.token_hex(12), project=req["project"], tree=req["tree"])
@@ -663,7 +785,10 @@ def serve():
     path = ROOT / "cache" / key
     code = 0
     if op == "status":
-        all_jobs = [i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name)]
+        with dispatch_lock():
+            counts, queued = waiting_summary(waiting(), key)
+            all_jobs = [i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name)]
+        info.update(queue=counts, waiting=queued)
         active = sorted(name[len(key)+1:] for name in all_jobs if name.startswith(key + "-"))
         small = sum((ROOT/"jobs"/name/"light").is_file() for name in all_jobs)
         ordinary = len(all_jobs)-small
@@ -674,13 +799,18 @@ def serve():
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
         if active:
             message += ", active " + ", ".join(active)
+        message += f", queued regular {counts['regular']}, light {counts['light']}"
+        for r in queued[:5]:
+            message += f", waiting {r['id']} ({r['pool']} #{r['position']}, {r['seconds']}s)"
         message += describe_last(path, key, active, info)
     elif op == "prune":
         count = prune()
         message = f"removed {count} idle caches"
     elif op == "clean":
-        lease = lock("p-" + key)
-        require(lease is not None, "project in use; no files removed")
+        with dispatch_lock():
+            require(not any(row[2] == key for row in waiting()), "project in use; no files removed")
+            lease = lock("p-" + key)
+            require(lease is not None, "project in use; no files removed")
         with lease:
             settle_jobs(key)
             safe_remove(path)
@@ -688,18 +818,13 @@ def serve():
     else:
         prune()
         signal.alarm(0)
-        lockname = "p-" + key
         light = req.get("light", False)
-        label, count, prefix = ("light", LIGHT_SLOTS, "small-") if light else ("regular", SLOTS, "slot-")
+        label = "light" if light else "regular"
         info["profile"] = "docker" if req["image"] == VM_MODE else label
-        announce("requesting project lease " + key[:12])
-        wait_project = lambda: announce("waiting for this project's cache, use a distinct -p NAME for a separate cache")
-        with acquire([lockname], after_upload=True, waiting=wait_project) as project_lease:
+        announce(f"requesting {label} slot for project {key[:12]}, job {info['id']}")
+        with admission(key, info["id"], label, announce) as (project_lease, slot):
             settle_jobs(key)
-            with acquire([prefix + str(i) for i in range(count)], after_upload=True,
-                         waiting=lambda: announce(f"waiting for a free {label} slot, all {count} busy"),
-                         memory_notice=(lambda: announce("light check waiting for at least 8 GiB available")) if light else None) as slot:
-                code = run(req, sizes, total, info, announce, project_lease, slot)
+            code = run(req, sizes, total, info, announce, project_lease, slot)
         message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
         if code == 124:
             message += " (timeout or command exit 124)"
