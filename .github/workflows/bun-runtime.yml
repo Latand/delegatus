@@ -302,8 +302,6 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
           bun scripts/ci-test.ts src/runtime-host/candidateLiveHandoff.test.ts -- --timeout=60000
 
-      # Cache compiler work only; every run still builds and verifies its own
-      # output. Dependency, interpreter and build-config changes fence reuse.
       - name: Verify cleaner filesystem isolation on the current Codex pin
         shell: bash
         run: |
@@ -321,13 +319,13 @@ jobs:
           export LLV_CLEANER_SANDBOX_BINARY="$RUNNER_TEMP/cleaner-codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
           bun test src/lib/agent/spawnCommand.cleaner.test.ts
 
+      # Reuse compiler work only for matching source and build inputs. A
+      # prefix fallback can restore the previous PR revision on every retry.
       - name: Cache Next compiler work
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .next/cache
           key: next-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock', 'next.config.*', 'tsconfig*.json') }}-${{ hashFiles('src/**', 'package.json', 'scripts/build-mcp.ts') }}
-          restore-keys: |
-            next-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock', 'next.config.*', 'tsconfig*.json') }}-
 
       # The same environment the image's build stage sets. NODE_ENV belongs to
       # the build and not to the install above, which needs the dev

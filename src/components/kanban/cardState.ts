@@ -2,8 +2,9 @@ import { attentionReason } from "@/components/attention";
 import { roleNameById } from "@/components/builderCopy";
 import { clearedByText, laneStageLabel, needLabel } from "@/components/attention/decision";
 import { laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
-import { laneMergeWord, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
+import { laneMergeWord, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
 import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeTypes";
+import { draftDetail, timedOutChecks } from "@/lib/forge/mergeReasons";
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
@@ -205,6 +206,16 @@ function memberRole(t: TFunction, file: FileEntry): string {
   return role ? roleNameById(t, role) : "";
 }
 
+/** Only this lane can omit a check detail already visible in the card header. */
+export function cardCheckLane(state: CardState | null): string | null {
+  if (state?.subject.kind !== "lane") return null;
+  const { pipeline, retryAtMs, cleared, stop } = state.subject.lane;
+  if (retryAtMs !== null || cleared) return null;
+  const reason = pipeline.merge?.reason ?? null;
+  if (stop?.kind === "merge" && (draftDetail(reason) || timedOutChecks(reason))) return pipeline.id;
+  return state.owner === "waiting" && !stop && pendingCheckNames(pipeline.merge) ? pipeline.id : null;
+}
+
 /**
  * The state line's sentence, or null when the card's motion line says it
  * (the component draws `TaskMotionLine` then). `clock` writes an epoch-ms
@@ -231,7 +242,11 @@ export function cardStateText(t: TFunction, state: CardState, clock: (ms: number
   if (state.owner === "waiting" && lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
   if (state.owner === "waiting" && lane.stop) return t("cardState.waiting.stop", { why: laneStopWhy(t, lane.pipeline, lane.stop) });
   const pr = lane.pipeline.merge?.prNumber ?? null;
-  if (state.owner === "waiting" && laneMergeWord(lane.pipeline) === "waiting") return pr ? t("cardState.waiting.checks", { pr }) : t("cardState.waiting.checksNoPr");
+  if (state.owner === "waiting" && laneMergeWord(lane.pipeline) === "waiting") {
+    const status = pr ? t("cardState.waiting.checks", { pr }) : t("cardState.waiting.checksNoPr");
+    const reason = pendingCheckNames(lane.pipeline.merge);
+    return reason ? `${status} · ${reason}` : status;
+  }
   if (state.owner === "working" && (laneMergeWord(lane.pipeline) === "updating" || laneMergeWord(lane.pipeline) === "merging")) return t(`pipelineBlock.merge.${laneMergeWord(lane.pipeline) as "updating" | "merging"}`);
   if (state.owner === "done") {
     const word = laneMergeWord(lane.pipeline);
