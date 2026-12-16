@@ -94,20 +94,18 @@ contract is in [docs/pipelines.md](pipelines.md) and the review rounds in
 [docs/review-loop.md](review-loop.md). The seat keeps no more workers running
 than the worker limit.
 
-**The merge bar.** A pull request is ready when the reviews passed its final
-head, the required checks are green and its body is read. When a terminal
-reviewer (`next: null`) spends its budget, a passing last fix is not enough:
-the resulting head needs a passing re-check of that reviewer before it is
-ready. Only a nonterminal review gate may advance on its budget's last passing
-fix, because a later stage still reviews that head. The project's **Merge when the review passes** setting, on the
+**The merge bar.** Read the PR body and verify green required checks on
+its current head. A completed lane can qualify through a passed review,
+a passed producer when the graph has no review stage, or a passed final
+fix after the review budget is spent. The project's **Merge when the review passes** setting, on the
 **Merging and syncing** page of the board's ⋯ menu, decides who merges it. Off
 (the default), the seat reports "PR ready" and merges only when you ask. On,
 Delegatus merges completed lanes itself once their checks are settled green;
 the seat leaves those alone and acts on a merge that stopped. A red check holds
 the merge either way. For authorized batch work launch one `merger` to discover compatible
-PRs with current-head review evidence. Supply pairs only to restrict scope.
-Exclude live merge and refresh work. The queue's final-fix allowance alone
-cannot qualify a batch member. Verify one heavy validation per membership
+PRs, including drafts. Current-head human approval is an alternative to
+lane evidence. Supply pairs only to restrict scope. Exclude live merge and
+refresh work. Verify one heavy validation per membership
 and the required checks on the batch PR. Route main conflicts to the owner
 or a successor for integration on the same branch and independent review.
 Send isolated failures back for lane fixes or create board tasks for unowned
