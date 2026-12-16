@@ -11,6 +11,7 @@ import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { BUILD_ONLY, createPipelineFromRequest, defaultPipelinePorts, expect, fs, loadPipelines,
   path, pipelineIdentity, realWorktreeLane, registerPipelineTick, savePipelines, test } from "./engine.fixture";
 import { latch, ownedStageControl, until, withControllerAuditState } from "./fixtures/ownedStageControl";
+import { settleProvisioningJobsForTests } from "./provisioningJob";
 import { findControllerPipeline, withPipelineMutation } from "./store";
 
 test.each([
@@ -73,7 +74,7 @@ test.each(["stop", "withdrawal"] as const)(
         expect(fixture.dispatches).toEqual(["append-session-fenced"]);
         return;
       }
-      expect(result.value).toEqual({ outcome: "deferred" });
+      expect(result.value).toEqual({ outcome: "deferred", operationId: fixture.stops[0]!.operationId });
       expect(fixture.stops[0]?.receipt).toMatchObject({ status: "rejected", reason: "idle-retirement-deferred" });
       expect(await stop()).toEqual({ outcome: "deferred" });
       expect(fixture.dispatches).toHaveLength(1);
@@ -108,7 +109,7 @@ test.each(["cancel", "settle"] as const)("an earlier stop receipt read shares th
       await until(fixture.mutationEntered);
       fixture.publish("running", "fixture-writer-two");
       fixture.release();
-      expect(await first).toEqual({ outcome: "deferred" });
+      expect(await first).toEqual({ outcome: "deferred", operationId: fixture.stops[0]!.operationId });
       expect(fixture.stops[0]?.receipt.reason).toBe("idle-retirement-deferred");
       fixture.publish("idle", "fixture-writer-two");
       const real = runtimeHostClient()!;
@@ -253,7 +254,7 @@ async function auditColdProvisioning(admission: "direct" | "queued", base: "pinn
   const observerReady = latch(), observationComplete = latch();
   let observation: { children: number; callbacks: number; deadlineReached: boolean;
     callbackMs: number | null; childMs: number | null; tickExitMs: number | null } | undefined;
-  const observer = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "coldLaunchDeadline.ts")], {
+  const startObserver = () => Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "coldLaunchDeadline.ts")], {
     stdin: "ignore", stdout: "ignore", stderr: "inherit",
     ipc(message) {
       if (message === "ready") observerReady.resolve();
@@ -326,6 +327,11 @@ async function auditColdProvisioning(admission: "direct" | "queued", base: "pinn
   };
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">> | undefined;
   let tick: Promise<void> | undefined;
+  const failures: unknown[] = [];
+  const cleanup = async (dispose: () => unknown) => {
+    try { await dispose(); } catch (error) { failures.push(error); }
+  };
+  const observer = startObserver();
   try {
     await until(observerReady.promise);
     if (rpc) stopServer = await delayedScopedStopServer(attempt.conversationId!, requestedAt, rpc, async () => {
@@ -398,11 +404,11 @@ async function auditColdProvisioning(admission: "direct" | "queued", base: "pinn
       // The reservation must already be durable before the child can execute.
       expect((await findControllerPipeline(cold.id))?.runs[0]?.attempts).toMatchObject([{ n: 1, launchId: result.launchId }]);
       child = Bun.spawn([process.execPath, "-e", "console.log('fixture first launch')"],
-        { cwd: input.cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+        { cwd: input.cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 3_000 });
       observer.send("child");
       childLaunched = true;
-      const [exit, output] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-      expect({ exit, output: output.trim() }).toEqual({ exit: 0, output: "fixture first launch" });
+      const [exit, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      expect({ exit, output: output.trim(), error }).toEqual({ exit: 0, output: "fixture first launch", error: "" });
       launched.resolve();
       return result;
     };
@@ -490,25 +496,33 @@ async function auditColdProvisioning(admission: "direct" | "queued", base: "pinn
     }
     expect(observation).toMatchObject({ callbacks: 1, children: 1 });
     expect(observation?.deadlineReached, "independent acceptance-to-child deadline of 15000 ms").toBe(false);
+  } catch (error) {
+    failures.push(error);
   } finally {
     stalled = false;
     release.resolve();
     heldControl?.release();
     unregister();
-    if (child?.exitCode === null) child.kill();
-    await child?.exited;
+    // Let late callbacks relinquish their children before closing the observer
+    // and removing the private worktree, even when a stop RPC failed.
     await Promise.allSettled([tick, wake]);
-    await settlePipelineStopReadLanes();
-    await stopServer?.close();
-    await heldControl?.dispose();
-    if (observer.exitCode === null) observer.kill();
-    await observer.exited;
+    await cleanup(settleProvisioningJobsForTests);
+    await cleanup(settlePipelineControllerJobs);
+    await cleanup(settlePipelineStopReadLanes);
     for (const timer of timers) clearTimeout(timer);
-    await settlePipelineControllerJobs();
-    await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
-    queue.close();
-    fs.rmSync(f.root, { recursive: true, force: true });
+    await cleanup(() => stopServer?.close());
+    await cleanup(() => heldControl?.dispose());
+    for (const owned of [child, observer]) {
+      if (!owned) continue;
+      if (owned.exitCode === null && owned.signalCode === null) await cleanup(() => owned.kill());
+      await cleanup(() => owned.exited);
+    }
+    await cleanup(async () => (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker());
+    await cleanup(() => queue.close());
+    await cleanup(() => fs.rmSync(f.root, { recursive: true, force: true }));
   }
+  if (failures.length > 1) throw new AggregateError(failures, "Cold provisioning audit and cleanup failed");
+  if (failures.length) throw failures[0];
 }
 
 test.skipIf(process.env.LLV_WARM_PROVISION_CAMPAIGN !== "1")("seven-stage warm provisioning under state contention", () =>

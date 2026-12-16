@@ -1,6 +1,10 @@
-import { expect, spyOn, test, crypto, spawn, fs, os, path, ProjectAccountRefusedError, worktreeDiskWait, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, durableStageTurnEvidence, pipelineCompletedUnreviewed, loadTasks, saveTasks, interruptionObligationDirectory, interruptionObligationStore, RUN_STAGES, entry, harness, create, withRuntimeSnapshot, boardTask, provisionRetryClock, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, BUDGET_STAGES, REVIEW_HEADS, movingHeadHarness, driveWithController, driveLegacyTerminalRecheck, restartCutStage, cutByRestart, providerRecoveryHarness, parkedAccountCases, parkedAccountHarness, publicationInterruptedReview } from "./engine.fixture";
+import { expect, spyOn, test, crypto, fs, os, path, ProjectAccountRefusedError, worktreeDiskWait, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, durableStageTurnEvidence, pipelineCompletedUnreviewed, loadTasks, saveTasks, interruptionObligationDirectory, interruptionObligationStore, RUN_STAGES, entry, harness, create, withRuntimeSnapshot, boardTask, provisionRetryClock, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, BUDGET_STAGES, REVIEW_HEADS, movingHeadHarness, driveWithController, driveLegacyTerminalRecheck, restartCutStage, cutByRestart, providerRecoveryHarness, parkedAccountCases, parkedAccountHarness, publicationInterruptedReview } from "./engine.fixture";
 import type { PipelinePorts } from "./engine.fixture";
+import { afterEach } from "bun:test";
+import { settleProvisioningJobsForTests } from "./provisioningJob";
 
+// A deferred job can still own a wake or a helper when the next case replaces the store.
+afterEach(settleProvisioningJobsForTests);
 
 test("Codex quota pressure relaunches the stage on the next permitted account", async () => {
   const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
@@ -35,19 +39,40 @@ test("critical disk pressure defers new provisioning without parking and automat
   const h = harness();
   savePipelines([]);
   const { scheduled, advance } = provisionRetryClock(h);
+  const timers = new Map<() => void, number>();
+  const wallMs = () => Date.parse(h.ports.now());
+  h.ports.provisionClock = {
+    wallMs, monotonicMs: h.ports.monotonicNow,
+    arm(delay, run) {
+      timers.set(run, wallMs() + delay);
+      return () => { timers.delete(run); };
+    },
+  };
+  const elapse = (ms: number) => {
+    advance(ms);
+    for (const [run, due] of timers) if (due <= wallMs()) {
+      timers.delete(run);
+      run();
+    }
+  };
   let low = true;
   h.ports.worktreeDiskWait = () => low ? "waiting for disk space: worktrees has 0.50 GiB free; retries automatically" : null;
   await createPipelineFromRequest({ task: "Disk admission", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", stateDetail: expect.stringContaining("waiting for disk space:") });
   expect(h.calls.some(call => call.includes("worktree add"))).toBe(false);
-  expect(scheduled).toContain(60_000);
+  expect([...timers.values()]).toEqual([wallMs() + 60_000]);
+  elapse(59_999);
+  expect(scheduled).toEqual([]);
+  elapse(1);
+  expect(scheduled).toEqual([0]);
   // The wait has no exhausted retry budget, even after days of pressure.
-  advance(7 * 24 * 60 * 60_000);
+  elapse(7 * 24 * 60 * 60_000);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]!.state).toBe("provisioning");
   low = false;
-  advance(60_000);
+  elapse(60_000);
+  expect(scheduled).toEqual([0, 0]);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "running", stateDetail: null });
   expect(h.calls.some(call => call.includes("worktree add"))).toBe(true);
@@ -452,9 +477,14 @@ test("the production pre-publication retry gate requires original launch and mes
   registry.failStructuredSpawn(launchId, reason);
   let unavailable = false;
   const reads: string[] = [];
+  let incomplete = false;
+  const evidenceReads: string[][] = [];
   const client = {
-    snapshot: async () => journal.snapshot(),
-    events: async (after: number) => journal.replay(after),
+    launchDispatchEvidence: async (conversation: string, launch: string, message: string) => {
+      evidenceReads.push([conversation, launch, message]);
+      const evidence = journal.launchDispatchEvidence(conversation, launch, message);
+      return incomplete ? { ...evidence, complete: false } : evidence;
+    },
     operationStatus: async (id: string) => {
       reads.push(id);
       if (unavailable) throw new Error("runtime host request timed out");
@@ -467,16 +497,18 @@ test("the production pre-publication retry gate requires original launch and mes
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(false); // queued original spawn
     journal.transitionOperation(launchId, "failed", { reason }, { awaitProjection: true });
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(true);
+    const target = [conversationId, launchId, `spawn_message_${launchId}`];
+    expect(evidenceReads).toEqual([target, target]);
     const cancelled = new AbortController();
     cancelled.abort();
     const readCount = reads.length;
     expect(await ports.unpublishedLaunchRetrySafe!(launchId, cancelled.signal)).toBe(false);
     expect(reads.length).toBe(readCount);
-    const replay = client.events;
-    client.events = async () => ({ reset: true, floorSeq: 1, events: [] });
+    incomplete = true;
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(false);
-    client.events = replay;
-    expect(reads).toEqual(Array.from({ length: 3 }, () => [launchId, `spawn_message_${launchId}`]).flat());
+    incomplete = false;
+    expect(evidenceReads).toEqual([target, target, target]);
+    expect(reads).toEqual(Array.from({ length: 4 }, () => [launchId, `spawn_message_${launchId}`]).flat());
     unavailable = true;
     await expect(ports.unpublishedLaunchRetrySafe!(launchId)).rejects.toThrow("timed out");
     unavailable = false;
@@ -492,6 +524,7 @@ test("the production pre-publication retry gate requires original launch and mes
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(false); // compacted absence stays unknown
   } finally {
     setAgentRegistryForTests(null);
+    registry.close();
     journal.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
