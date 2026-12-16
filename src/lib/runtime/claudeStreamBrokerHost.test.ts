@@ -953,6 +953,58 @@ describe("ClaudeStreamBrokerHost", () => {
     await host.release();
   });
 
+  test.each([
+    { cursor: 0, gap: false },
+    { cursor: 3, gap: false },
+    { cursor: 3, gap: true },
+  ])("validates the ledger before background events during Viewer discovery %j", async ({ cursor, gap }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-events-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    const recovered: unknown[] = [];
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const filename = events.ledgerPath(sessionId);
+      if (gap) fs.appendFileSync(filename, JSON.stringify({ kind: "session-status", status: "idle", seq: 3 }) + "\n");
+      const before = fs.readFileSync(filename);
+      // The CLI can report a completed background command before it answers
+      // the tool discovery requests on a resumed session.
+      child.stdin.prependListener("data", chunk => {
+        const { request } = JSON.parse(String(chunk));
+        if (request?.subtype !== "initialize") return;
+        for (const subtype of ["task_started", "task_notification"]) {
+          child.emitJson({ type: "system", subtype, task_id: "background", session_id: sessionId });
+        }
+      });
+      const adopting = ClaudeStreamBrokerHost.adopt(sessionId, {
+        cwd: home, claudeConfigDir: home, eventStore: events, deliveryLedger: ledger,
+        initialEventCursor: cursor, onEventCursorRecovery: value => recovered.push(value),
+        readTranscript: () => [], spawnProcess: fakeSpawn(child, {}),
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      });
+      if (gap) {
+        await expect(adopting).rejects.toThrow("sequence gap after 1");
+        expect(fs.readFileSync(filename)).toEqual(before);
+        expect(recovered).toEqual([]);
+        return;
+      }
+      host = await adopting;
+      expect(recovered).toEqual([expect.objectContaining({ registryCursor: cursor, durableTailSeq: 1, chosenNextSeq: 2 })]);
+      const stored = new FileRuntimeEventStore(path.join(home, "events")).load(sessionId);
+      expect(stored.map(({ seq, kind }) => [seq, kind])).toEqual([
+        [1, "session-status"], [2, "item"], [3, "item"], [4, "session-status"],
+      ]);
+      expect(await host.health()).toMatchObject({ eventCursor: 4, status: "idle" });
+      expect(child.inputs.some(row => row.type === "user")).toBe(false);
+    } finally {
+      await host?.release();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("fails closed before Claude emission advances beyond the safe-integer cursor range", async () => {
     const sessionId = "claude-cursor-near-safe-limit";
     const eventStore = new MemoryEventStore();

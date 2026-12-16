@@ -1085,6 +1085,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private stderrTail = "";
   private terminalExit: string | null = null;
   private cursor: number;
+  private cursorReconciled = false;
   private activeTurnId: string | null = null;
   private assistantCandidate: { id: string | null; userUuid: string | null } | null = null;
   private activeUserUuid: string | null = null;
@@ -2405,16 +2406,20 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return requests;
   }
 
-  private restore(initialDeliveries: ClaudeDeliveryState[], stalledTurn?: string): void {
-    const stored = this.eventStore.load(this.identity.sessionId);
-    /* The restore below reads the whole ledger once; only the window stays. */
-    this.eventWindow.restore(stored);
+  private reconcileCursor(stored: readonly RuntimeEvent[]): void {
     this.cursor = reconcileRuntimeEventCursor(
       this.identity.sessionId,
       stored.at(-1)?.seq ?? 0,
       this.cursor,
       this.onEventCursorRecovery,
     );
+    this.cursorReconciled = true;
+  }
+
+  private restore(initialDeliveries: ClaudeDeliveryState[], stalledTurn?: string): void {
+    const stored = this.eventStore.load(this.identity.sessionId);
+    this.eventWindow.restore(stored);
+    this.reconcileCursor(stored);
     for (const delivery of initialDeliveries) {
       const entry = normalizeQueueEntry(delivery.entry);
       this.deliveries.push({ ...delivery, ...(delivery.native ? { nativeReplayShape: nativeReplayShape(entry) } : {}),
@@ -2530,6 +2535,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     let nextCursor: number;
     try {
+      // A resumed CLI can send a task notification during MCP discovery,
+      // before restore runs. Anchor the first such write to the validated
+      // ledger. Restore will then see the events appended during discovery.
+      if (!this.cursorReconciled) this.reconcileCursor(this.eventStore.load(this.identity.sessionId));
       nextCursor = nextRuntimeEventSequence(this.cursor);
     } catch (error) {
       this.ledgerFailed = true;
