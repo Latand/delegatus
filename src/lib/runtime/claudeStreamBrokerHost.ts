@@ -1057,11 +1057,10 @@ const REPLAYED_IDENTITY_LIMIT = 256;
 
 /**
  * One frame of the held sequence in wire order. An `owned` frame is the held
- * stream's own text; the others (task notifications, anything that arrived
- * while shutdown was being admitted) belong to no stream and are written
- * exactly once, in place, whatever the stream turns out to be.
+ * stream's own text. Other frames keep their place under either verdict.
+ * A proven historical echo retains the time and classification of its arrival.
  */
-type HeldFrame = { line: string; owned: boolean };
+type HeldFrame = { line: string; owned: boolean; historicalEchoAt?: string };
 /**
  * Where a held sequence stands. `open`: nothing has attributed it. `live` and
  * `replay`: a frame decided it while the stop was being admitted; the decision
@@ -1216,7 +1215,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private activeTurnId: string | null = null;
   /** The turn that owns `lastResultUuid`. */
   private lastResultTurnId: string | null = null;
-  private assistantCandidate: { id: string | null; userUuid: string | null } | "replay" | null = null;
+  /** A replay can interrupt a stream before its first text. Its unlabelled frames
+   * belong to the replay through message_stop, even if the interrupted start is
+   * written in the meantime. Only incoming stream events change this flag. */
+  private replayOnWire = false;
+  /** The underlying stream resumes after an interrupting replay. A discarded
+   * start still owns its unwritten tail during a replay verdict or shutdown. */
+  private assistantCandidate: { id: string | null; userUuid: string | null } | "discard" | null = null;
   private activeUserUuid: string | null = null;
   /** A discovery-time stream that cannot yet be told from a replay; nothing of it is written until it can. */
   private heldStream: HeldStream | null = null;
@@ -2966,7 +2971,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
   }
 
-  private acceptMessage(line: string, fromHold = false): void | Promise<void> {
+  private acceptMessage(line: string, fromHold?: HeldFrame): void | Promise<void> {
     if (this.released || this.dead) return;
     const receivedAt = new Date().toISOString();
     let message: JsonObject | null = null;
@@ -2978,7 +2983,19 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (this.nativeWriter) { this.nativeUncertain = this.nativeProtocolUncertain = true; return; }
       return this.fail(new Error("Claude emitted a different session id"));
     }
-    if (this.heldStream && this.resolveHeldStream(message, line, type)) return;
+    // Owned frames already passed wire attribution when they arrived. A pinned
+    // verdict queues all later frames for attribution in order on refusal.
+    if (type === "stream_event" && !fromHold?.owned && (!this.heldStream || this.heldStream.verdict === "open")
+      && this.consumeWireReplay(message)) return;
+    const echoAt = fromHold?.historicalEchoAt ?? (this.heldStream && type === "user" && this.provenHistoricalEcho(message) ? receivedAt : undefined);
+    if (this.heldStream && this.resolveHeldStream(message, line, type, echoAt)) return;
+    if (echoAt) {
+      // The earlier proof already settled this input. Its ordered item cannot
+      // confirm a delivery, join the current turn or replace its prompt id.
+      this.emit({ kind: "item", turnId: this.activeTurnId, item: sanitizedUserReplay(message, claudeMessageContent(message)),
+        phase: "completed", accountingAt: echoAt });
+      return;
+    }
     if (type === "system" && message.subtype === "init") {
       if (message.apiKeySource !== "none") return this.fail(new Error("Claude stream process did not use subscription OAuth"));
       return;
@@ -3082,22 +3099,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const assistant = record(event.message);
         const userUuid = stringField(message, "user_message_uuid");
         const messageId = stringField(assistant, "id");
-        if (main && assistant?.role === "assistant" && this.replaysMessage(messageId, userUuid, this.flushingHeldStream)) {
-          this.rememberReplay(messageId, userUuid);
-          this.assistantCandidate = "replay";
-          return;
-        }
         // Stored work could still be replayed here, and only the assistant frame
         // that ends this stream may name its input. Write none of it before then.
         if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()
           && this.beginHeldStream(messageId, line)) return;
-        this.assistantCandidate = main && assistant?.role === "assistant" && !this.manualCompaction
-          ? { id: stringField(assistant, "id"), userUuid }
-          : null;
-        if (main && this.activeTurnId) this.partialTurns.delete(this.activeTurnId);
+        if (main) {
+          this.assistantCandidate = assistant?.role === "assistant" && !this.manualCompaction ? { id: messageId, userUuid } : null;
+          if (this.activeTurnId) this.partialTurns.delete(this.activeTurnId);
+        }
       }
       const candidate = main ? this.assistantCandidate : null;
-      if (candidate === "replay") {
+      if (candidate === "discard") {
         if (event?.type === "message_stop") this.assistantCandidate = null;
         return;
       }
@@ -3197,11 +3209,37 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.emit({ kind: "item", turnId: this.activeTurnId, phase: "completed", item: { type, subtype: message.subtype, task_id: message.task_id } });
     }
     if (type === "result") {
-      if (this.assistantCandidate === "replay" && this.mainAssistantEnvelope(message)) this.assistantCandidate = null;
+      if (this.assistantCandidate === "discard" && this.mainAssistantEnvelope(message)) this.assistantCandidate = null;
       if (this.nativeWriter && this.deliveries.some(state => state.native && this.turnQueue.includes(state.entry.id)
         || claudeNativeUuid(message.uuid) && (state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary)?.resultUuid === message.uuid)) return this.acceptNativeResult(message);
       this.acceptResult(message);
     }
+  }
+
+  /** A separate start identifies its own stream even when the interrupted
+   * stream has no id. A second start with the same explicit id can instead
+   * supply the proof for the held stream itself. */
+  private consumeWireReplay(message: JsonObject): boolean {
+    if (!this.mainAssistantEnvelope(message)) return false;
+    const event = record(message.event);
+    if (event?.type !== "message_start") {
+      const suppress = this.replayOnWire;
+      if (event?.type === "message_stop") this.replayOnWire = false;
+      return suppress;
+    }
+    const assistant = record(event.message);
+    const id = stringField(assistant, "id");
+    const input = stringField(message, "user_message_uuid");
+    const held = this.heldStream;
+    this.replayOnWire = assistant?.role === "assistant" && this.replaysMessage(id, input, !!held || this.flushingHeldStream);
+    if (!this.replayOnWire) return false;
+    this.rememberReplay(id, input);
+    if (held && id && held.messageId === id) {
+      held.stopped = true;
+      if (this.releasing) held.verdict = "replay";
+      else this.settleHeldStream("replay");
+    }
+    return true;
   }
 
   private mainAssistantEnvelope(message: JsonObject): boolean {
@@ -3276,7 +3314,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const held: HeldStream = { messageId, frames: [{ line, owned: true }], bytes, stopped: false, verdict: "open",
       deadline: Date.now() + this.heldStreamMs, replayMark: this.replayDecisions, tail: { messageId }, timer: null };
     this.heldStream = held;
-    // A new stream start ends whatever replay was still being dropped.
     this.assistantCandidate = null;
     this.armHeldStreamTimer(held);
     return true;
@@ -3328,8 +3365,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       || (held?.bytes ?? 0) + this.unreducedBytes + lineBytes > HELD_STREAM_BYTES;
   }
 
-  private holdFrame(held: HeldStream, line: string, owned: boolean): void {
-    held.frames.push({ line, owned });
+  private holdFrame(held: HeldStream, line: string, owned: boolean, historicalEchoAt?: string): void {
+    held.frames.push({ line, owned, historicalEchoAt });
     held.bytes += Buffer.byteLength(line);
   }
 
@@ -3358,7 +3395,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
    * a replay that was decided before the stream began: that copy is dropped on
    * its own and the stream waits for its own attribution or bound.
    */
-  private heldFrameAct(held: HeldStream, message: JsonObject, line: string, type: string | null): "own" | "keep" | "pass" | "replay" | "live" {
+  private heldFrameAct(held: HeldStream, message: JsonObject, line: string, type: string | null, echoAt?: string): "own" | "keep" | "pass" | "replay" | "live" {
     const notification = type === "system" && (message.subtype === "task_started" || message.subtype === "task_notification");
     // Answers to the host's own requests and status frames say nothing about the stream.
     if (!notification && type !== "user" && type !== "result" && type !== "control_request" && type !== "control_cancel_request"
@@ -3369,19 +3406,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const main = this.mainAssistantEnvelope(message);
     const roomFor = !this.heldSequenceFull(held, Buffer.byteLength(line));
     const eventType = type === "stream_event" ? stringField(record(message.event), "type") : null;
-    // The rest of another message's replayed stream is that replay's, not the held stream's.
-    if (eventType !== null && eventType !== "message_start" && main && this.assistantCandidate === "replay") return "pass";
     if (eventType !== null && eventType !== "message_start" && main && !held.stopped && (roomFor || pinned)) return "own";
-    // A stream start naming an input a stored proof settled is history under its own message id.
-    if (eventType === "message_start" && main) {
-      const started = record(record(message.event)?.message);
-      const startedId = stringField(started, "id");
-      const startedInput = stringField(message, "user_message_uuid");
-      if (started?.role === "assistant" && held.messageId !== null && startedId !== null && startedId !== held.messageId
-        && this.replaysMessage(startedId, startedInput, true)) { this.rememberReplay(startedId, startedInput); return "pass"; }
-    }
-    // Wire order: a notification that followed held text stays behind it.
-    if (notification) return roomFor || pinned ? "keep" : "live";
+    // Both produce durable items without deciding who owns the held text.
+    if (notification || echoAt) return roomFor || pinned ? "keep" : "live";
     if (type === "assistant" && main) {
       const assistant = record(message.message);
       if (assistant?.role === "assistant") {
@@ -3391,24 +3418,25 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           ? messageId === null || messageId === held.messageId
           : messageId === null || userUuid !== null && this.replaysStoredInput(userUuid);
         // A copy that adds an id to an input already decided, or an input to a decided id, is still that copy.
+        // An idless stream also cannot claim an intervening replay's closing frame.
+        const cutoff = held.messageId === null ? this.replayDecisions : held.replayMark;
         const decidedBefore = [messageId && `message:${messageId}`, userUuid && `input:${userUuid}`]
-          .some(key => !!key && (this.replayedIdentities.get(key) ?? Number.POSITIVE_INFINITY) <= held.replayMark);
+          .some(key => !!key && (this.replayedIdentities.get(key) ?? Number.POSITIVE_INFINITY) <= cutoff);
         if (idsAgree && !decidedBefore && this.replaysMessage(messageId ?? held.messageId, userUuid, true)) return "replay";
         // A replay of another message, or a known copy, is dropped on its own, and remembered: the
         // handshake ending changes nothing about whose history it is, and it never names this stream's turn.
         if (this.replaysMessage(messageId, userUuid, true)) { this.rememberReplay(messageId, userUuid); return "pass"; }
       }
     }
-    if (type === "user" && this.provenHistoricalEcho(message)) return pinned ? "keep" : "pass";
     return "live";
   }
 
-  private resolveHeldStream(message: JsonObject, line: string, type: string | null): boolean {
+  private resolveHeldStream(message: JsonObject, line: string, type: string | null, echoAt?: string): boolean {
     const held = this.heldStream!;
-    const act = this.heldFrameAct(held, message, line, type);
+    const act = this.heldFrameAct(held, message, line, type, echoAt);
     if (act === "pass") return false;
     if (act === "own" || act === "keep") {
-      this.holdFrame(held, line, act === "own");
+      this.holdFrame(held, line, act === "own", echoAt);
       this.trackStreamTail(held, message);
       if (act === "own" && stringField(record(message.event), "type") === "message_stop") held.stopped = true;
       return true;
@@ -3435,7 +3463,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private forgetStreamTail(held: HeldStream): void {
     if (!held.tail) return;
     if (held.tail.messageId) this.rememberReplay(held.tail.messageId, null);
-    this.assistantCandidate = "replay";
+    this.assistantCandidate = "discard";
   }
 
   /**
@@ -3451,14 +3479,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     held.timer = null;
     if (decision === "drop") return this.forgetStreamTail(held);
     // What is left of a replayed message's stream is the replay's too.
-    if (decision === "replay" && !held.stopped) this.assistantCandidate = "replay";
+    if (decision === "replay" && !held.stopped) this.assistantCandidate = "discard";
     const wasFlushing = this.flushingHeldStream;
     this.flushingHeldStream = true;
     try {
       for (const frame of held.frames) {
         if (this.dead || this.released) return;
         if (decision === "replay" && frame.owned) continue;
-        this.acceptMessage(frame.line, true);
+        this.acceptMessage(frame.line, frame);
       }
     } finally { this.flushingHeldStream = wasFlushing; }
   }
