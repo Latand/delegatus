@@ -28,7 +28,10 @@ HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 ROOT = HOME / ".local/share/dg-run"
 BASE_IMAGE = "localhost/dg-run:20261216"
 VM_MODE = "vm:docker"
-VM_IMAGE_ID = "a0c4eb4d59f1cb021de72f2913b4a87a1c578af90105717122295c66abdabd3a"
+VM_IMAGE_ID = "f3a6b5711f72d446915fc35a9755f2153cb9b57d6958d2452f327a2697f18b51"
+# Only the QEMU memory size changed. The guest kernel, base disk and
+# dependency toolchain are identical to this original cache generation.
+VM_CACHE_GENERATION = "a0c4eb4d59f1cb021de72f2913b4a87a1c578af90105717122295c66abdabd3a"
 def _identity():
     """Expected short host name and service account, from root-owned runner.json beside this file."""
     try:
@@ -505,7 +508,7 @@ def populate(rows, repo, dst):
 
 def cache_args(cfg, cache, dst, guest_mounts=None):
     # Container-controlled paths below a bind mount are never followed by this process.
-    image_ref = "kvm-" + VM_IMAGE_ID if guest_mounts is not None else cfg["image"]
+    image_ref = "kvm-" + VM_CACHE_GENERATION if guest_mounts is not None else cfg["image"]
     image_id = hashlib.sha256(image_ref.encode()).hexdigest()[:20]
     packages = directory(cache / "packages" / image_id)
     os.utime(packages, None)
@@ -672,10 +675,27 @@ def execute(cmd, timeout, locks):
         child.stderr.close()
 
 
+def guest_oom_events(path):
+    """Return a count, never the contents of a guest's private console."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            f.seek(max(st.st_size - 1024*1024, 0))
+            return len(re.findall(rb"(?im)^\[[ 0-9.]+\] (?:memory cgroup )?out of memory: killed process [0-9]+", f.read(1024*1024)))
+    except OSError:
+        return None
+
+
 def receipt(cache, info, state):
     """Replace the latest cached attempt atomically under the project lease."""
     note = cache / (info["id"] + ".receipt")
     row = {k: info.get(k) for k in ("project", "id", "start", "finished", "exit", "tree", "files")}
+    for name in ("profile", "guest_oom"):
+        if name in info:
+            row[name] = info[name]
     row.update(state=state, bytes=info.get("bytes") if "start" in info else None)
     with note.open("xb") as fp:
         fp.write(encode(row))
@@ -706,6 +726,12 @@ def describe_last(path, key, active, info):
         else:
             return ""
         row["state"] = state
+        if last.get("profile") in ("regular", "light", "docker"):
+            row["profile"] = last["profile"]
+        if type(last.get("guest_oom")) is int:
+            row["guest_oom"] = last["guest_oom"]
+            if row["guest_oom"] > 0:
+                result += f", guest OOM events {row['guest_oom']}"
         info["last"] = row
         return f", last cached job {row['id']}, {result}"
     except (ValueError, TypeError, KeyError, OSError, AttributeError):
@@ -766,6 +792,8 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
             signal.signal(sig, signal.SIG_IGN)
         if phase == "container":
             ensure_stopped(job)
+            if cfg["image"] == VM_MODE:
+                info["guest_oom"] = guest_oom_events(run_dir / "vm" / "boot.log")
         safe_remove(run_dir)
         if not cfg["transient"] and cache.is_dir():
             os.utime(cache, None)
@@ -851,6 +879,8 @@ def serve():
         message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
         if code == 124:
             message += " (timeout or command exit 124)"
+        if info.get("guest_oom"):
+            message += f", guest OOM events {info['guest_oom']}, verify affected tests"
     event(b"R", {**info, "message": message, "exit": code, "action": op})
 
 
