@@ -94,10 +94,12 @@ const boardEncoder = new BoardEncoder();
 /** Base representations kept for deltas: one per board scope in use. */
 const DELTA_BASES_KEPT = 4;
 
-/* The last body this worker built for each delta scope, by its ETag. The
+/* The last v1 body this worker built for each delta scope, by its ETag. The
    parent used to write its copy of that body to a file before every build
    (84 MB on the installed board) only for this process to read it back. The
-   parent now names the base by ETag when it knows this worker built it. */
+   parent now names the base by ETag when it knows this worker built it. A v2
+   scope keeps no body here: the board encoder already holds its base as
+   structured data, and a second copy as text only grew this process. */
 const deltaBases = new Map<string, { etag: string; body: string }>();
 
 function rememberDeltaBase(scope: string, etag: string, body: string): void {
@@ -145,7 +147,7 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
      worker does not hold sends the parent back with the file. */
   if (certified && certified.bodyFile === undefined && request.deltaScope) {
     const held = request.boardEpoch
-      ? boardEncoder.holds(request.deltaScope, request.boardEpoch, certified.etag) || deltaBases.get(request.deltaScope)?.etag === certified.etag
+      ? boardEncoder.holds(request.deltaScope, request.boardEpoch, certified.etag)
       : deltaBases.get(request.deltaScope)?.etag === certified.etag;
     if (!held) throw new DeltaBaseMissingError("files response worker no longer holds the named delta base");
   }
@@ -199,7 +201,7 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   const delta = request.boardEpoch ? boardDelta
     : request.deltaScope ? deltaFromBase(resultDirectory, request.deltaScope, body, etag, persistBase, request.deltaFrom) : {};
   if (persistBase) persisted.set(baseCopy, { at: Date.now(), etag });
-  if (request.deltaScope && /^"[0-9a-f]{40}"$/.test(etag)) rememberDeltaBase(request.deltaScope, etag, body);
+  if (!request.boardEpoch && request.deltaScope && /^"[0-9a-f]{40}"$/.test(etag)) rememberDeltaBase(request.deltaScope, etag, body);
   return {
     bodyFile,
     stateWritesJson: JSON.stringify(stateWrites),

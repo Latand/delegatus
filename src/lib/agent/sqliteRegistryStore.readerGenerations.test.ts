@@ -299,7 +299,7 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
   reads = 0;
   writer.mutate((file) => {
     const conversation = file.conversations[conversationId]!;
-    conversation.generations.push({ ...structuredClone(conversation.generations[0]!), id: "replayed-generation", path: artifactPath });
+    conversation.generations.push({ ...JSON.parse(JSON.stringify(conversation.generations[0]!)), id: "replayed-generation", path: artifactPath });
   }, false);
   /* The stored receipt still says pending: what the view shows is derived. */
   const stored = new Database(dataset.filename, { readonly: true });
