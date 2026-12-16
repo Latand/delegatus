@@ -28,7 +28,7 @@ HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 ROOT = HOME / ".local/share/dg-run"
 BASE_IMAGE = "localhost/dg-run:20261216"
 VM_MODE = "vm:docker"
-VM_IMAGE_ID = "00ea6e5b960939dacf8bc94a50d316525986fec47e4ab38ee0116b58559959f5"
+VM_IMAGE_ID = "a0c4eb4d59f1cb021de72f2913b4a87a1c578af90105717122295c66abdabd3a"
 def _identity():
     """Expected short host name and service account, from root-owned runner.json beside this file."""
     try:
@@ -159,6 +159,34 @@ def guest_space(rows):
             dirs.add(parent)
             parent = parent.rpartition("/")[0]
     return size + len(dirs)*4096
+
+
+def admit_space(job_dir, image, total, sent, count):
+    """Called under capture lock. Retain reservations until job deletion."""
+    other = 0
+    for folder in (ROOT / "jobs").iterdir():
+        if folder == job_dir or not JOB.fullmatch(folder.name):
+            continue
+        marker = folder / "reserved-bytes"
+        try:
+            require(not folder.is_symlink(), "invalid reservation folder")
+            s = marker.lstat()
+            require(stat.S_ISREG(s.st_mode) and 0 < s.st_size < 32 and s.st_uid == os.getuid(),
+                    "invalid reservation marker")
+            value = int(marker.read_text(encoding="ascii"))
+            require(value > 0, "nonpositive reservation")
+            other += value
+        except FileNotFoundError:
+            # A finished job may be reclaimed concurrently.
+            continue
+    # The archive and maximum writable guest disks can grow while the
+    # other slot uploads another project. Never admit both on one reserve.
+    future = total + count*16384 + 41*1024**3 if image == VM_MODE else 0
+    needed = MIN_FREE + sent + total + count*8192 + future + other
+    require(shutil.disk_usage(ROOT).free >= needed, "insufficient free space for this snapshot")
+    if future:
+        with (job_dir / "reserved-bytes").open("x", encoding="ascii") as f:
+            f.write(str(future))
 
 
 def validate(req):
@@ -541,14 +569,7 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
             marked = True
         with acquire(["capture"], after_upload=True, waiting=lambda: announce("waiting for another upload")):
             signal.alarm(1800)
-            reserve = MIN_FREE + sent + total + len(cfg["files"]) * 8192
-            if cfg["image"] == VM_MODE:
-                # Space for the source archive, writable root overlay, guest
-                # package disk and image metadata. Recheck actual free space
-                # inside the VM before extracting the source.
-                reserve += total + len(cfg["files"])*16384 + 41*1024**3
-            require(shutil.disk_usage(ROOT).free >= reserve,
-                    "insufficient free space for this snapshot")
+            admit_space(run_dir, cfg["image"], total, sent, len(cfg["files"]))
             announce(f"upload {len(wanted)}/{len(sizes)} objects ({sent} bytes), job {job}")
             frame(OUTPUT, b"N", pack(wanted))
             receive_archive(wanted, sizes, incoming)
