@@ -232,10 +232,15 @@ export class TaskPageWorker {
       void this.closing.then(() => { clearTimeout(timer); resolve(); });
     });
   }
+  /** Resolves only after the retired guardian has closed. The guardian ends
+      the worker's process group (TERM, then KILL) before it exits, so this
+      wait is bounded by that guardian. A caller that stopped waiting earlier
+      would leave both running, and escalating to SIGKILL on the guardian
+      would orphan the worker's group (see endLeasedHelper). */
   async shutdown() {
     for (const job of this.jobs) job.finish(unavailable("worker-shutdown"));
     if (this.resident) this.retire(this.resident);
-    await this.waitForRetirement(); await this.tail;
+    await this.closing; await this.tail;
   }
 }
 const pool = sharedLinkState("taskPages.worker", () => ({ directory: "", worker: null as TaskPageWorker | null }));
