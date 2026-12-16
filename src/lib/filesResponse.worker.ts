@@ -57,7 +57,7 @@ function workerRequest(value: unknown): FilesResponseWorkerRequest | SeatSourceW
     || (value.deltaScope !== undefined && (typeof value.deltaScope !== "string" || !/^[0-9a-f]{40}$/.test(value.deltaScope)))
     || (value.boardEpoch !== undefined && (typeof value.boardEpoch !== "string" || !value.boardEpoch || !value.deltaScope))
     || (value.deltaFrom !== undefined && (!record(value.deltaFrom)
-      || typeof value.deltaFrom.bodyFile !== "string" || typeof value.deltaFrom.etag !== "string"
+      || (value.deltaFrom.bodyFile !== undefined && typeof value.deltaFrom.bodyFile !== "string") || typeof value.deltaFrom.etag !== "string"
       || !/^"[0-9a-f]{40}"$/.test(value.deltaFrom.etag)))
     || (value.snapshot === undefined && value.snapshotFile === undefined)
     || (value.snapshot !== undefined && (
@@ -91,33 +91,87 @@ function snapshotFor(request: FilesResponseWorkerRequest): {
 
 const boardEncoder = new BoardEncoder();
 
+/** Base representations kept for deltas: one per board scope in use. */
+const DELTA_BASES_KEPT = 4;
+
+/* The last body this worker built for each delta scope, by its ETag. The
+   parent used to write its copy of that body to a file before every build
+   (84 MB on the installed board) only for this process to read it back. The
+   parent now names the base by ETag when it knows this worker built it. */
+const deltaBases = new Map<string, { etag: string; body: string }>();
+
+function rememberDeltaBase(scope: string, etag: string, body: string): void {
+  deltaBases.delete(scope);
+  deltaBases.set(scope, { etag, body });
+  while (deltaBases.size > DELTA_BASES_KEPT) deltaBases.delete(deltaBases.keys().next().value!);
+}
+
+/** A base the parent names by ETag alone that this worker no longer holds. */
+class DeltaBaseMissingError extends Error {}
+
+/* The startup copy of the board and the on-disk delta base each cost a full
+   write of the body (and the bootstrap a parse and a gzip of it). They serve a
+   restarted Viewer or worker, so writing them at most this often per scope is
+   enough; the first of each in this worker always writes. */
+const FILES_RESPONSE_PERSIST_INTERVAL_MS = 5 * 60_000;
+const persisted = new Map<string, { at: number; etag: string }>();
+
+function persistIntervalMs(): number {
+  const configured = process.env.LLV_FILES_RESPONSE_PERSIST_INTERVAL_MS;
+  return configured !== undefined && /^\d+$/.test(configured) ? Number(configured) : FILES_RESPONSE_PERSIST_INTERVAL_MS;
+}
+
+function persistDue(copy: string, etag: string, now: number): boolean {
+  const last = persisted.get(copy);
+  return !last || (last.etag !== etag && now - last.at >= persistIntervalMs());
+}
+
+function certifiedBody(resultDirectory: string, scope: string, certified: NonNullable<FilesResponseWorkerRequest["deltaFrom"]>): string {
+  if (certified.bodyFile === undefined) {
+    const held = deltaBases.get(scope);
+    if (held?.etag !== certified.etag) throw new DeltaBaseMissingError("files response worker no longer holds the named delta base");
+    return held.body;
+  }
+  if (path.dirname(path.resolve(certified.bodyFile)) !== path.resolve(resultDirectory)) {
+    throw new Error("files response worker received an invalid delta base path");
+  }
+  return fs.readFileSync(certified.bodyFile, "utf8");
+}
+
 async function build(request: FilesResponseWorkerRequest): Promise<Record<string, string>> {
-  const { snapshot, read } = snapshotFor(request);
+  const resultDirectory = statePath("files-response-results");
   const certified = request.deltaFrom;
+  /* Refuse before the build, not after it: a base named by ETag that this
+     worker does not hold sends the parent back with the file. */
+  if (certified && certified.bodyFile === undefined && request.deltaScope) {
+    const held = request.boardEpoch
+      ? boardEncoder.holds(request.deltaScope, request.boardEpoch, certified.etag) || deltaBases.get(request.deltaScope)?.etag === certified.etag
+      : deltaBases.get(request.deltaScope)?.etag === certified.etag;
+    if (!held) throw new DeltaBaseMissingError("files response worker no longer holds the named delta base");
+  }
+  const { snapshot, read } = snapshotFor(request);
   let encoded: ReturnType<BoardEncoder["encode"]> | undefined;
+  /* The body and its write health come from the data as it is serialised;
+     parsing the serialised body back for them was a second full pass. */
+  let plain: { body: string; etag: string; stateWrites: unknown } | undefined;
   const response = await buildFilesResponse(new Request(request.url, {
     headers: new Headers(request.headers),
   }), {
     listFilesWithProjectCatalog: async () => snapshot,
     secretRequestNotices: request.secretRequestNotices,
-    ...(request.boardEpoch && request.deltaScope ? { encode: (data: import("@/lib/types").FilesResponse) => {
+    encode: request.boardEpoch && request.deltaScope ? (data: import("@/lib/types").FilesResponse) => {
       encoded = boardEncoder.encode(request.deltaScope!, request.boardEpoch!, data as unknown as Record<string, unknown>, Date.now(),
-        certified ? {
-          etag: certified.etag,
-          readBody: () => {
-            if (path.dirname(path.resolve(certified.bodyFile)) !== path.resolve(statePath("files-response-results"))) {
-              throw new Error("files response worker received an invalid delta base path");
-            }
-            return fs.readFileSync(certified.bodyFile, "utf8");
-          },
-        } : undefined);
+        certified ? { etag: certified.etag, readBody: () => certifiedBody(resultDirectory, request.deltaScope!, certified) } : undefined);
       return encoded;
-    } } : {}),
+    } : (data: import("@/lib/types").FilesResponse) => {
+      const body = JSON.stringify(data);
+      plain = { body, etag: `"${crypto.createHash("sha1").update(body).digest("hex")}"`, stateWrites: data.systemHealth?.storage?.writes };
+      return plain;
+    },
   });
-  const resultDirectory = statePath("files-response-results");
   fs.mkdirSync(resultDirectory, { recursive: true, mode: 0o700 });
   const bodyFile = path.join(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`);
-  const body = await response.text();
+  const body = encoded?.body ?? plain?.body ?? await response.text();
   const etag = response.headers.get("etag") ?? "";
   fs.writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
   let boardDelta: Record<string, string> = {};
@@ -127,15 +181,25 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
     boardDelta = { deltaFile, deltaBase: encoded.delta.base };
   }
   const url = new URL(request.url);
-  const stateWrites = ((encoded ? encoded.stateWrites : JSON.parse(body).systemHealth?.storage?.writes) as StateWriteHealth | undefined)
+  const stateWrites = ((encoded ? encoded.stateWrites : plain ? plain.stateWrites : JSON.parse(body).systemHealth?.storage?.writes) as StateWriteHealth | undefined)
     ?? { state: "ok", since: null, freeBytes: null };
+  const bootstrapCopy = `bootstrap:${request.deltaScope ?? ""}`;
   if (url.searchParams.get("view") === "summary" && !url.searchParams.get("path")?.trim()
     && !new Headers(request.headers).has(VIEWER_SPAWN_CAPABILITY_HEADER)
     && !request.secretRequestNotices?.length
-    && stateWrites.state === "ok") {
-    try { await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined); }
-    catch { console.warn("[board bootstrap] cache write failed; live response remains available"); }
+    && stateWrites.state === "ok"
+    && persistDue(bootstrapCopy, etag, Date.now())) {
+    try {
+      await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined);
+      persisted.set(bootstrapCopy, { at: Date.now(), etag });
+    } catch { console.warn("[board bootstrap] cache write failed; live response remains available"); }
   }
+  const baseCopy = `delta-base:${request.deltaScope ?? ""}`;
+  const persistBase = !request.boardEpoch && !!request.deltaScope && persistDue(baseCopy, etag, Date.now());
+  const delta = request.boardEpoch ? boardDelta
+    : request.deltaScope ? deltaFromBase(resultDirectory, request.deltaScope, body, etag, persistBase, request.deltaFrom) : {};
+  if (persistBase) persisted.set(baseCopy, { at: Date.now(), etag });
+  if (request.deltaScope && /^"[0-9a-f]{40}"$/.test(etag)) rememberDeltaBase(request.deltaScope, etag, body);
   return {
     bodyFile,
     stateWritesJson: JSON.stringify(stateWrites),
@@ -143,7 +207,7 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
     etag,
     timing: response.headers.get("server-timing") ?? "",
     ...read,
-    ...(request.boardEpoch ? boardDelta : request.deltaScope ? deltaFromBase(resultDirectory, request.deltaScope, body, etag, request.deltaFrom) : {}),
+    ...delta,
   };
 }
 
@@ -217,24 +281,24 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
   return { bodyFile, contentType: "application/json", etag: "", timing: "" };
 }
 
-/** Base representations kept for deltas: one per board scope in use. */
-const DELTA_BASES_KEPT = 4;
-
 /**
  * The delta from the representation this scope last built to `body` (#1994).
- * The base lives on disk beside the result files rather than in this process,
- * so a worker retired for idleness or size still answers the next revision
- * with a delta instead of making every client download the board again.
+ * The base this worker built last is held in memory. A copy also lives on
+ * disk beside the result files, written when `persist` says so, so a worker
+ * retired for idleness or size still answers the next revision with a delta
+ * instead of making every client download the board again.
  */
-function deltaFromBase(resultDirectory: string, scope: string, body: string, etag: string, certified?: FilesResponseWorkerRequest["deltaFrom"]): Record<string, string> {
+function deltaFromBase(resultDirectory: string, scope: string, body: string, etag: string, persist: boolean, certified?: FilesResponseWorkerRequest["deltaFrom"]): Record<string, string> {
   if (!/^"[0-9a-f]{40}"$/.test(etag)) return {};
   const basePath = path.join(resultDirectory, `delta-base-${scope}.json`);
   let result: Record<string, string> = {};
-  if (certified && path.dirname(path.resolve(certified.bodyFile)) !== path.resolve(resultDirectory)) {
+  if (certified?.bodyFile !== undefined && path.dirname(path.resolve(certified.bodyFile)) !== path.resolve(resultDirectory)) {
     throw new Error("files response worker received an invalid delta base path");
   }
   try {
-    const stored = certified ? `${certified.etag}\n${fs.readFileSync(certified.bodyFile, "utf8")}` : fs.readFileSync(basePath, "utf8");
+    const held = deltaBases.get(scope);
+    const stored = certified ? `${certified.etag}\n${certifiedBody(resultDirectory, scope, certified)}`
+      : held ? `${held.etag}\n${held.body}` : fs.readFileSync(basePath, "utf8");
     const newline = stored.indexOf("\n");
     const baseEtag = stored.slice(0, newline);
     if (newline > 0 && baseEtag === etag) return {};
@@ -247,6 +311,7 @@ function deltaFromBase(resultDirectory: string, scope: string, body: string, eta
     if (certified) throw error;
     // No base yet, or an unreadable one: this build becomes the base.
   }
+  if (!persist) return result;
   const temporary = `${basePath}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${etag}\n${body}`, { encoding: "utf8", mode: 0o600 });
   fs.renameSync(temporary, basePath);
@@ -288,7 +353,8 @@ async function handle(frame: string): Promise<void> {
       ok: false,
       error: error instanceof Error ? error.message : String(error),
       ...(stateLockDeferral(error) || error instanceof FileTransactionBusyError ? { errorCode: "STATE_ADMISSION_BUSY" }
-        : error instanceof DeadlineExceededError ? { errorCode: "DEADLINE_EXCEEDED" } : {}),
+        : error instanceof DeadlineExceededError ? { errorCode: "DEADLINE_EXCEEDED" }
+          : error instanceof DeltaBaseMissingError ? { errorCode: "DELTA_BASE_MISSING" } : {}),
       rssBytes: residentBytes(),
     });
   }

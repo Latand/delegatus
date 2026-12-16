@@ -202,7 +202,9 @@ const { controllerFileScan } = await import("@/lib/pipelines/controller");
 const { buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readResourceFileSnapshot } = await import("@/lib/resources");
 // The HTTP adapter supplies Next after(); these direct handler tests own its
 // completion scheduler. Compiled HTTP and browser replays exercise the adapter.
-const { GET, prepareBoardSummary } = await import("./operatorProjection");
+const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
+  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS } = await import("./operatorProjection");
+const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
 
 test.each([
@@ -750,6 +752,115 @@ test("registry heartbeat writes do not invalidate the completed files projection
   expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
   expect(second.status).toBe(304);
   expect(second.headers.get("x-llv-files-projection-cache")).toBe("stale");
+});
+
+describe("registry-only advances coalesce under a rebuild floor", () => {
+  let clock = 0;
+  let visible = false;
+  beforeEach(() => {
+    clock = 1_000_000;
+    visible = false;
+    setFilesProjectionCoalescingForTests({ now: () => clock, viewVisible: () => visible });
+  });
+  afterEach(() => { setFilesProjectionCoalescingForTests(undefined); });
+
+  const entry = () => ({
+    key: { engine: "codex" as const, sessionId: "coalescing-heartbeat" },
+    artifactPath: path.join(registryRoot, "coalescing-heartbeat.jsonl"),
+    cwd: registryRoot,
+    accountId: null,
+    launchProfile: emptyLaunchProfile({ cwd: registryRoot }),
+    status: "live" as const,
+    host: null,
+    claimEpoch: 0,
+    claimOwner: null,
+    pendingAction: null,
+  });
+  const heartbeat = () => { agentRegistry().upsert(entry()); };
+  const settled = async () => {
+    const store = globalThis as typeof globalThis & { __llvFilesProjectionInflight?: Map<string, Promise<unknown>> };
+    for (let attempt = 0; attempt < 200 && store.__llvFilesProjectionInflight?.size; attempt += 1) {
+      await Promise.allSettled([...store.__llvFilesProjectionInflight.values()]);
+    }
+  };
+  const read = async (url = "http://127.0.0.1/api/files") => {
+    const response = await GET(new Request(url));
+    const body = await response.json() as { systemHealth: { registry: { transactionCount: number } } };
+    return {
+      status: response.headers.get("x-llv-files-projection-cache"),
+      sequence: parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER))!.sequence,
+      transactions: body.systemHealth.registry.transactionCount,
+    };
+  };
+
+  test("registry writes inside the idle floor cause no build, and one build follows the floor", async () => {
+    heartbeat();
+    const first = await read();
+    expect(first.status).toBe("miss");
+    const start = clock;
+    for (let write = 1; write <= 10; write++) {
+      heartbeat();
+      clock = start + write * 2_500;
+      const coalesced = await read();
+      expect(coalesced).toEqual({ status: "coalesced", sequence: first.sequence, transactions: first.transactions });
+    }
+    const latest = agentRegistry().storageDiagnostics().transactionCount;
+    expect(latest).toBeGreaterThan(first.transactions);
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+    await read();
+    await settled();
+    const rebuilt = await read();
+    expect(rebuilt).toEqual({ status: "hit", sequence: first.sequence + 1, transactions: latest });
+  });
+
+  test("a visible board view takes the short floor", async () => {
+    visible = true;
+    const first = await read();
+    const start = clock;
+    heartbeat();
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS - 1;
+    expect((await read()).status).toBe("coalesced");
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS;
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    const rebuilt = await read();
+    expect(rebuilt.sequence).toBe(first.sequence + 1);
+    expect(rebuilt.transactions).toBe(agentRegistry().storageDiagnostics().transactionCount);
+  });
+
+  test("internal readers keep the idle floor while a board view is visible", async () => {
+    visible = true;
+    const first = await operatorBoardRepresentation() as unknown as { systemHealth: { registry: { transactionCount: number } } };
+    const start = clock;
+    heartbeat();
+    clock = start + 5_000;
+    const internal = await operatorBoardRepresentation() as unknown as typeof first;
+    expect(internal.systemHealth.registry.transactionCount).toBe(first.systemHealth.registry.transactionCount);
+    /* The same scope read by a request past the short floor rebuilds it. */
+    await read("http://127.0.0.1/api/files?view=summary");
+    await settled();
+    const refreshed = await operatorBoardRepresentation() as unknown as typeof first;
+    expect(refreshed.systemHealth.registry.transactionCount).toBe(agentRegistry().storageDiagnostics().transactionCount);
+  });
+
+  test("a store change inside the floor rebuilds at once", async () => {
+    const first = await read();
+    heartbeat();
+    clock += 1_000;
+    fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    expect((await read()).sequence).toBe(first.sequence + 1);
+  });
+
+  test("without a coalescing clock every registry write rebuilds, as before", async () => {
+    setFilesProjectionCoalescingForTests(null);
+    const first = await read();
+    heartbeat();
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    expect((await read()).sequence).toBe(first.sequence + 1);
+  });
 });
 
 test("a stable scope serves its prior conditional representation while projection inputs advance", async () => {

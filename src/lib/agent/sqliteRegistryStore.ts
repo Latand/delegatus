@@ -2986,10 +2986,10 @@ export class SqliteAgentRegistryStore {
   }
 
   /** The view brought up to date from the journal when it names a few row
-      changes since this view, none of them a conversation and none a moved
-      archived version; null otherwise. A longer or trimmed journal,
-      a conversation change and an archive pass
-      belong to the cooperative preparation. */
+      changes since this view, none of them a moved archived version; null
+      otherwise. A longer or trimmed journal and an archive pass belong to the
+      cooperative preparation. A conversation change is replayed: the replay
+      re-derives the receipts that take their artifact state from it. */
   private replayBoundedJournal(): StampedSnapshot | null {
     if (!this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld) return null;
     /* One read transaction decides and replays: a commit landing between the
@@ -3021,9 +3021,6 @@ export class SqliteAgentRegistryStore {
     for (const change of this.db.query<{ collection: string; row_key: string }, [number]>(
       "SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>?").all(this.snapshotChangeId)) {
       if (!ROW_COLLECTION_KEYS.has(change.collection)) continue;
-      /* A receipt takes its artifact materialization from its conversation
-         when the whole registry is normalized; a row replay does not derive it. */
-      if (change.collection === "conversations") return false;
       const held = coldIds.get(change.collection as RowCollection)?.get(change.row_key);
       if (held !== version.get(change.collection, change.row_key)?.archive_id) return false;
     }
@@ -3733,6 +3730,79 @@ export class SqliteAgentRegistryStore {
     }
   }
 
+  /** A structured receipt's artifact materialization is derived from the
+      conversation its alias chain reaches (`normalizeHotRowsSteps`), even when
+      the receipt's stored JSON is unchanged. A replay re-derives, from stored
+      rows, every hot receipt whose chain reaches a journalled conversation or
+      alias, and every journalled receipt with the conversations it reaches,
+      so the replayed view equals a whole load. Work is one walk over the held
+      receipts plus reads of the receipts and conversations involved. */
+  private *rederiveReceiptArtifactsSteps(
+    file: RegistryFile,
+    conversations: ReadonlySet<string>,
+    receipts: ReadonlySet<string>,
+    changedCollections: Set<RowCollection>,
+    redecide: Set<string>,
+  ): Generator<void> {
+    if (!conversations.size && !receipts.size) return;
+    const aliases = file.conversationAliases as Record<string, string>;
+    const chain = (start: unknown): string[] => {
+      const visited: string[] = [];
+      const seen = new Set<string>();
+      let current = start;
+      while (typeof current === "string" && !seen.has(current)) {
+        seen.add(current);
+        visited.push(current);
+        if (!Object.hasOwn(aliases, current)) break;
+        current = aliases[current];
+      }
+      return visited;
+    };
+    const affected = new Set<string>();
+    for (const key of receipts) if (Object.hasOwn(file.receipts, key)) affected.add(key);
+    if (conversations.size) {
+      for (const key in file.receipts) {
+        yield;
+        const receipt = file.receipts[key]!;
+        /* Only these receipts take anything from a conversation. */
+        if (receipt.transport !== "structured" || receipt.state !== "completed" || !receipt.artifactPath) continue;
+        if (chain(receipt.conversationId).some(id => conversations.has(id))) affected.add(key);
+      }
+    }
+    if (!affected.size) return;
+    const hotRow = this.db.query<{ value_json: string }, [string, string]>(
+      "SELECT value_json FROM registry_hot_rows WHERE collection=? AND row_key=?");
+    for (const key of affected) {
+      yield;
+      if (this.coldKeys.has(grantDecisionKey("receipts", key))) continue;
+      const stored = hotRow.get("receipts", key);
+      if (!stored) continue;
+      this.onRowPayloadRead?.("receipts", 1);
+      const parsed = this.parseRow("receipts", key, stored.value_json, true);
+      const reachedAliases: Record<string, unknown> = {};
+      const reachedConversations: Record<string, unknown> = {};
+      for (const id of chain((parsed as { conversationId?: unknown } | null)?.conversationId)) {
+        if (Object.hasOwn(aliases, id)) reachedAliases[id] = aliases[id];
+        if (!Object.hasOwn(file.conversations, id) || this.coldKeys.has(grantDecisionKey("conversations", id))) continue;
+        const conversation = hotRow.get("conversations", id);
+        if (!conversation) continue;
+        this.onRowPayloadRead?.("conversations", 1);
+        reachedConversations[id] = this.parseRow("conversations", id, conversation.value_json, true);
+      }
+      const derived = this.normalizePartial({ version: 2, entries: {}, receipts: { [key]: parsed },
+        conversationAliases: reachedAliases, conversations: reachedConversations }).receipts[key];
+      if (!derived) continue;
+      if (!changedCollections.has("receipts")) {
+        const copy: Record<string, unknown> = {};
+        for (const oldKey in file.receipts) { copy[oldKey] = file.receipts[oldKey]; yield; }
+        file.receipts = copy as RegistryFile["receipts"];
+        changedCollections.add("receipts");
+      }
+      file.receipts[key] = derived;
+      redecide.add(grantDecisionKey("receipts", key));
+    }
+  }
+
   /** `admitted` says the caller already holds the read transaction the replay runs in. */
   private *refreshSnapshotSteps(admitted = false): Generator<void, StampedSnapshot | null> {
     if (!this.readOnlyCache || !this.changesReady) return null;
@@ -3819,8 +3889,14 @@ export class SqliteAgentRegistryStore {
         for (const target of this.hotGrantTargets.get(dependency) ?? []) redecide.add(target);
       };
       let attestorsChanged = false;
+      /* Conversations and aliases the journal names, and the receipts it
+         names, for the receipt artifact rule below. */
+      const reachedConversationChanges = new Set<string>();
+      const journalledReceipts = new Set<string>();
       for (const { collection, row_key: key } of changes) {
         yield;
+        if (collection === "conversations" || collection === "conversationAliases") reachedConversationChanges.add(key);
+        else if (collection === "receipts") journalledReceipts.add(key);
         if (collection === "meta") {
           if (!META_FIELDS.includes(key as typeof META_FIELDS[number])) continue;
           const raw = this.meta(key);
@@ -3897,6 +3973,7 @@ export class SqliteAgentRegistryStore {
           else this.forgetHotGrant(rowIdentity);
         }
       }
+      yield* this.rederiveReceiptArtifactsSteps(file, reachedConversationChanges, journalledReceipts, changedCollections, redecide);
       const decide = function* (store: SqliteAgentRegistryStore, kind: RowCollection, key: string, changed: boolean): Generator<void> {
         const identity = grantDecisionKey(kind,key);
         const held = (file[kind] as Record<string, unknown>)[key];

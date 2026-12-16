@@ -230,3 +230,70 @@ test("a preparation after more commits than one step replays takes the cooperati
   expect(prepared.file.receipts[receipt]!.clientAttemptId).toBe("attempt-300");
   expect(prepared.revision).toBe(judge.snapshot().revision);
 }, 60_000);
+
+/* About three conversation rows change a minute on an installed registry, and
+   each one used to send the next preparation through a whole load of every
+   hot row (305 MB there). A receipt's artifact state is derived from its
+   conversation, so the replay re-derives exactly the receipts that reach it. */
+test("a conversation change is replayed, re-deriving the receipts it materializes as a whole load does", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-conversation-replay-"));
+  directories.push(directory);
+  const dataset = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.05));
+  let loads = 0;
+  let reads = 0;
+  const open = (observed: boolean) => {
+    const store = new SqliteAgentRegistryStore(dataset.filename, {
+      normalize: normalizeRegistry,
+      initialSnapshot: () => { throw new Error("the dataset must already exist"); },
+      ...(observed ? { onSnapshotLoad: () => { loads += 1; }, onRowPayloadRead: (_collection: string, count: number) => { reads += count; } } : {}),
+    });
+    stores.push(store);
+    return store;
+  };
+  const reader = open(true);
+  const writer = open(false);
+  const wholeLoad = async (key: string) => {
+    const judge = open(false);
+    const file = (await judge.prepareReadOnlySnapshot()).file;
+    judge.close();
+    stores.splice(stores.indexOf(judge), 1);
+    return file.receipts[key];
+  };
+  const first = (await reader.prepareReadOnlySnapshot()).file;
+  const key = Object.keys(first.receipts).find(candidate => {
+    const receipt = first.receipts[candidate]!;
+    const conversation = first.conversations[receipt.conversationId];
+    return receipt.transport === "structured" && receipt.state === "completed"
+      && conversation?.engine === receipt.engine && conversation.generations.length > 0;
+  })!;
+  expect(key).toBeDefined();
+  const conversationId = first.receipts[key]!.conversationId;
+  const artifactPath = path.join(directory, "replayed-generation.jsonl");
+  writer.mutate((file) => {
+    Object.assign(file.receipts[key]!, { artifactLifecycle: "pending", completionMode: "observed-completed", artifactPath });
+  }, false);
+  const pending = await reader.prepareReadOnlySnapshot();
+  expect(pending.file.receipts[key]!.artifactLifecycle).toBe("pending");
+  const loaded = loads;
+
+  reads = 0;
+  writer.mutate((file) => {
+    const conversation = file.conversations[conversationId]!;
+    conversation.generations.push({ ...structuredClone(conversation.generations[0]!), id: "replayed-generation", path: artifactPath });
+  }, false);
+  const materialized = await reader.prepareReadOnlySnapshot();
+  expect(loads).toBe(loaded);
+  expect(reads).toBeLessThan(20);
+  expect(materialized.file.receipts[key]!.artifactLifecycle).toBe("materialized");
+  expect(materialized.file.receipts[key]).toEqual((await wholeLoad(key))!);
+  expect(materialized.file.conversations[conversationId]).toEqual(open(false).snapshot().file.conversations[conversationId]!);
+
+  writer.mutate((file) => {
+    const conversation = file.conversations[conversationId]!;
+    conversation.generations = conversation.generations.filter(generation => generation.path !== artifactPath);
+  }, false);
+  const withdrawn = await reader.prepareReadOnlySnapshot();
+  expect(loads).toBe(loaded);
+  expect(withdrawn.file.receipts[key]).toEqual((await wholeLoad(key))!);
+  expect(withdrawn.revision).toBe(open(false).snapshot().revision);
+}, 60_000);
