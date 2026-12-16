@@ -13,9 +13,17 @@ export const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 /** When a task finished, for the newest-first page order. */
 export const finishedAt = (task: Pick<BoardTask, "doneAt" | "updatedAt">) => task.doneAt ?? task.updatedAt;
 
-/** `doneAt|id`, base64url: opaque to the caller, validated on the way back. */
+/** The finish instant in the one format the decoder accepts. A stored stamp
+    may carry an offset or no fraction; the sort and the cursor compare instants,
+    so the canonical UTC form names the same boundary. */
+function canonicalInstant(stamp: string): string {
+  const ms = Date.parse(stamp);
+  return new Date(Number.isFinite(ms) ? ms : 0).toISOString();
+}
+
+/** `instant|id`, base64url: opaque to the caller, validated on the way back. */
 export function encodeTaskCursor(task: Pick<BoardTask, "id" | "doneAt" | "updatedAt">): string {
-  return Buffer.from(`${finishedAt(task)}|${task.id}`, "utf8").toString("base64url");
+  return Buffer.from(`${canonicalInstant(finishedAt(task))}|${task.id}`, "utf8").toString("base64url");
 }
 
 export function decodeTaskCursor(value: string): { at: string; id: string } | null {

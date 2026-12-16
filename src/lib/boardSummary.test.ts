@@ -374,3 +374,13 @@ test("expired owners, restored lanes and blocked merges keep their task relation
   expect(ids(summary.pipelines)).toEqual(ids(lanes));
   expect(board(summary.tasks, [], NOW).unlinked.map(card => card.id)).toEqual(board([linked], [], NOW).unlinked.map(card => card.id));
 });
+
+test("the projected lane keeps each stage's newest report in journal order", () => {
+  const entry = (seq: number, stageId: string, attemptN: number) => ({
+    seq, at: iso(NOW_MS - DAY), actor: { kind: "operator" }, stageId, attempt: attemptN, status: "fail", findings: 0, replaces: null, summary: seq === 2 ? null : "text",
+  });
+  const source = lane("retry", "running", ["open"], { stageReports: [entry(1, "check", 1), entry(2, "repair", 1), entry(3, "check", 2)] as never });
+  const projected = boardSummary(input({ pipelines: [source] })).pipelines[0]!;
+  expect(projected.stageReports!.map(report => `${report.stageId}#${report.seq}`)).toEqual(["repair#2", "check#3"]);
+  expect(projected.stageReports!.at(-1)).toMatchObject({ stageId: "check", seq: 3 });
+});

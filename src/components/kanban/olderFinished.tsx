@@ -17,6 +17,8 @@ import type { BoardTask } from "@/lib/tasks/types";
  */
 
 export const OLDER_FINISHED_PAGE = 50;
+/** The tasks route reads at most this many ids at once. */
+const ID_CHUNK = 50;
 
 export interface OlderFinished {
   /** Tasks the summary left out for this board. */
@@ -27,6 +29,10 @@ export interface OlderFinished {
   aliases: Record<string, string>;
   key: string;
   current: (project: string) => boolean;
+  /** What the loaded rows were authorized against: the authority, the project
+      list and every project's omitted count, read live. A loaded row stays
+      offered only while it was confirmed against the current value. */
+  signature?: () => string;
 }
 
 /** The same project set as the visible board, including its effective aliases. */
@@ -41,7 +47,11 @@ export function useOlderFinished(project: string, displayed?: readonly string[])
     const key = JSON.stringify([authority, projects, aliases]);
     const current = (id: string) => authority === readBoardAuthority() && aliases === readBoardAliases()
       && projects.includes(id) && Boolean(readFilesBoardWindow()?.omitted[id]?.tasks);
-    return count ? { count, doneBefore: window.retainedAt, projects, aliases, key, current } : null;
+    const signature = () => {
+      const live = readFilesBoardWindow();
+      return JSON.stringify([readBoardAuthority(), projects.map(id => [id, live?.omitted[id]?.tasks ?? 0]), live?.retainedAt ?? null]);
+    };
+    return count ? { count, doneBefore: window.retainedAt, projects, aliases, key, current, signature } : null;
   }, [aliases, authority, displayed, project, window]);
 }
 
@@ -67,6 +77,14 @@ export function olderFinishedUrl(older: Pick<OlderFinished, "projects" | "aliase
   return `/api/tasks?${params.toString()}`;
 }
 
+/** The same read narrowed to ids already shown: the rows the server still
+    answers under the same filters are the ones that stay. */
+export function olderFinishedIdsUrl(older: Pick<OlderFinished, "projects" | "aliases" | "doneBefore">, ids: readonly string[]): string {
+  const url = new URL(olderFinishedUrl(older, null, ids.length), "http://local");
+  for (const id of ids) url.searchParams.append("id", id);
+  return `${url.pathname}${url.search}`;
+}
+
 /**
  * Pages of older finished tasks, newest finished first. Rows the summary
  * already carries (`known`) are dropped by id. The bound and project are
@@ -77,37 +95,79 @@ export function olderFinishedUrl(older: Pick<OlderFinished, "projects" | "aliase
 export function useOlderFinishedPages(older: OlderFinished | null, known: ReadonlySet<string>, fetcher: Fetcher = defaultFetcher): OlderPages {
   const [anchor] = useState(older);
   const carried = useSyncExternalStore(subscribeFilesBoardWindow, readBoardTasks, readBoardTasks);
+  /* The catalog's own change of what is omitted: a loaded row was authorized
+     against an earlier one when this moves. */
+  const signature = useSyncExternalStore(subscribeFilesBoardWindow, () => anchor?.signature?.() ?? "", () => "");
   const excluded = new Set(known);
   for (const task of carried) excluded.add(task.id);
-  const [rows, setRows] = useState<BoardTask[]>([]);
+  /* Each row remembers the signature it was read or confirmed under. */
+  const [loaded, setLoaded] = useState<{ task: BoardTask; at: string }[]>([]);
   const [state, setState] = useState<OlderPages["state"]>(anchor ? "idle" : "end");
   const cursor = useRef<string | null>(null);
   const busy = useRef(false);
   const live = useRef(true);
+  /* The ref is the truth the handlers read; the state only draws it. */
+  const rowsRef = useRef(loaded);
+  const commit = (update: (rows: typeof loaded) => typeof loaded) => {
+    rowsRef.current = update(rowsRef.current);
+    setLoaded(rowsRef.current);
+  };
+  const [settled, setSettled] = useState(0);
   useEffect(() => {
     live.current = true;
     return () => { live.current = false; };
   }, []);
+  const liveSignature = () => anchor?.signature?.() ?? "";
+  const confirmed = (task: BoardTask) => rowsRef.current.some(row => row.task.id === task.id && row.at === liveSignature());
   const current = (task: BoardTask) => live.current && Boolean(anchor?.current(task.project))
-    && !excluded.has(task.id) && !readBoardTasks().some(row => row.id === task.id);
+    && !excluded.has(task.id) && !readBoardTasks().some(row => row.id === task.id) && confirmed(task);
+
+  const accept = (tasks: readonly BoardTask[] | undefined): BoardTask[] => (tasks ?? []).flatMap(task => {
+    if (!task || typeof task.id !== "string" || task.status !== "done") return [];
+    const project = canonicalClientProject(task.project, anchor!.aliases);
+    return anchor!.current(project) ? [{ ...task, project }] : [];
+  });
+
+  /* Confirm the loaded rows under the current signature: a row the server no
+     longer answers under the page's filters (moved to a project this reader
+     cannot see, deleted, reopened) is dropped; the rest take its fresh copy. */
+  const reauthorize = useCallback(async (): Promise<boolean> => {
+    if (!anchor) return true;
+    const at = liveSignature();
+    const stale = rowsRef.current.filter(row => row.at !== at).map(row => row.task.id);
+    for (let from = 0; from < stale.length; from += ID_CHUNK) {
+      const ids = stale.slice(from, from + ID_CHUNK);
+      const response = await fetcher(olderFinishedIdsUrl(anchor, ids));
+      if (!response.ok) throw new Error(`tasks check ${response.status}`);
+      const body = await response.json() as { tasks?: BoardTask[] };
+      if (!live.current) return false;
+      const fresh = new Map(accept(body.tasks).map(task => [task.id, task]));
+      commit(rows => rows.flatMap(row => {
+        if (!ids.includes(row.task.id)) return [row];
+        const task = fresh.get(row.task.id);
+        return task ? [{ task, at }] : [];
+      }));
+    }
+    return true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anchor, fetcher]);
+
   const more = useCallback(() => {
     if (!anchor || busy.current || state === "end") return;
     busy.current = true;
     setState("loading");
     void (async () => {
       try {
+        if (rowsRef.current.some(row => row.at !== liveSignature()) && !(await reauthorize())) return;
+        const at = liveSignature();
         const response = await fetcher(olderFinishedUrl(anchor, cursor.current));
         if (!response.ok) throw new Error(`tasks page ${response.status}`);
         const body = await response.json() as { tasks?: BoardTask[]; nextCursor?: string | null };
         if (!live.current) return;
-        const page = (body.tasks ?? []).flatMap(task => {
-          if (!task || typeof task.id !== "string" || task.status !== "done") return [];
-          const project = canonicalClientProject(task.project, anchor.aliases);
-          return anchor.current(project) ? [{ ...task, project }] : [];
-        });
-        setRows((current) => {
-          const seen = new Set(current.map((task) => task.id));
-          return [...current, ...page.filter((task) => !seen.has(task.id))];
+        const page = accept(body.tasks);
+        commit((current) => {
+          const seen = new Set(current.map((row) => row.task.id));
+          return [...current, ...page.filter((task) => !seen.has(task.id)).map(task => ({ task, at }))];
         });
         cursor.current = typeof body.nextCursor === "string" ? body.nextCursor : null;
         setState(cursor.current ? "idle" : "end");
@@ -115,10 +175,22 @@ export function useOlderFinishedPages(older: OlderFinished | null, known: Readon
         if (live.current) setState("failed");
       } finally {
         busy.current = false;
+        if (live.current) setSettled(value => value + 1);
       }
     })();
-  }, [anchor, fetcher, state]);
-  return { rows: rows.filter(task => !excluded.has(task.id)), state, more, current };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anchor, fetcher, state, reauthorize]);
+
+  /* The catalog moved what is omitted: confirm every loaded row again. */
+  useEffect(() => {
+    if (!anchor || busy.current || !rowsRef.current.some(row => row.at !== signature)) return;
+    busy.current = true;
+    void reauthorize().catch(() => { if (live.current) setState("failed"); }).finally(() => { busy.current = false; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anchor, signature, reauthorize, settled, loaded]);
+
+  const rows = loaded.map(row => row.task).filter(task => !excluded.has(task.id));
+  return { rows, state, more, current };
 }
 
 /** Calls `onVisible` when the element scrolls into view; without an

@@ -337,6 +337,38 @@ test("the ⋯ holds the rows the screen's body used to list: Attach, the linked 
   expect(openedFiles).toEqual([PRIOR.path]);
 });
 
+test("a lane's linked task the board summary left out is read by id, listed, and opens on the task screen", async () => {
+  const older = { id: "week-old", project: "atlas", text: "Finished last week\nmore", status: "done", assignments: [], updatedAt: new Date((NOW - 7 * 86_400) * 1_000).toISOString() } as unknown as BoardTask;
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  let failing = true;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    asked.push(String(input));
+    return failing ? new Response("busy", { status: 503 }) : Response.json({ tasks: [older] });
+  }) as typeof fetch;
+  try {
+    const pipeline = parkedPipeline({ taskIds: ["week-old"] } as unknown as Partial<Pipeline>);
+    const openedTasks: string[] = [];
+    const host = mount(<MobilePipelineScreen pipeline={pipeline} files={[IMPLEMENT]} tasks={[]} now={NOW} onOpenConversation={() => {}} onOpenTask={(picked) => openedTasks.push(picked.id)} />);
+    await opened(host);
+    await settle();
+    const row = () => dom.document.querySelector('[data-mobile2-pipeline-menu] [data-mobile2-menu-row="tasks"]') as unknown as HTMLElement;
+    // The lane names a task the board lacks: its row stays, and a refused read offers a retry.
+    expect(row()).not.toBeNull();
+    click(row());
+    await settle();
+    expect(asked).toContain("/api/tasks?id=week-old");
+    expect(dom.document.querySelector("[data-mobile2-linked-failed]")).not.toBeNull();
+    failing = false;
+    click(dom.document.querySelector("[data-mobile2-linked-failed] button"));
+    await settle();
+    expect(dom.document.querySelector("[data-mobile2-linked-failed]")).toBeNull();
+    click(dom.document.querySelector('[data-mobile2-linked-task="week-old"]'));
+    await settle();
+    expect(openedTasks).toEqual(["week-old"]);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test("a lane with no linked task and no past attempt offers neither row", async () => {
   const host = mount(<MobilePipelineScreen pipeline={runningPipeline()} files={[BUILDING]} now={NOW} onOpenConversation={() => {}} />);
   await opened(host);

@@ -110,3 +110,40 @@ test("task create view: the deadline pill is a 44px target", () => {
   expect(meets44(pill!)).toBe(true);
   flushSync(() => root.unmount());
 });
+
+test("the Tasks list reaches finished tasks the board summary left out, leaving the seat's own task out, and opens them on the task screen", async () => {
+  const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  const old = (id: string): BoardTask => ({ ...listedTask(id, `Finished ${id}`), status: "done", doneAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" });
+  globalThis.fetch = (async (url: string) => {
+    if (url.startsWith("/api/files")) return Response.json({ files: [], tasks: [], boardWindow: { retainedAt: "2026-12-14T00:00:00.000Z", textClip: 600, omitted: { "orbit-api": { tasks: 2 } } } });
+    asked.push(url);
+    return Response.json({ tasks: [old("week-old"), old("seat-own")], nextCursor: null });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const opened: Array<[string, string]> = [];
+  function Sheet() {
+    useFiles();
+    return <TaskSheet project="orbit-api" tasks={[]} olderHidden={(task) => task.id === "seat-own"} files={[]} initialView="list" onClose={() => {}} onOpenTask={(task, from) => opened.push([task.id, from])} />;
+  }
+  const { host, root } = mount(<Sheet />);
+  try {
+    const deadline = performance.now() + 2000;
+    while (!host.querySelector('[data-task-sheet-row="week-old"]')) {
+      if (performance.now() > deadline) throw new Error("the older task was never listed");
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(asked).toHaveLength(1);
+    expect(new URL(asked[0]!, "http://localhost").searchParams.get("status")).toBe("done");
+    expect(host.querySelector('[data-task-sheet-row="seat-own"]')).toBeNull();
+    // With older tasks to list, the list is not the empty one.
+    expect(host.textContent).not.toContain("no tasks yet");
+    flushSync(() => (host.querySelector('[data-task-sheet-row="week-old"]') as HTMLButtonElement).click());
+    expect(opened).toEqual([["week-old", "list"]]);
+  } finally {
+    flushSync(() => root.unmount());
+    resetFilesClientCacheForTests();
+    globalThis.fetch = realFetch;
+  }
+});

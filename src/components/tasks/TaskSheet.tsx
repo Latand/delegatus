@@ -4,6 +4,7 @@ import { ChevronLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { X } from "@/components/icons";
+import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFinished } from "@/components/kanban/olderFinished";
 import { fmtAge } from "@/components/utils";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTaskDraft } from "@/hooks/useTaskDraft";
@@ -122,6 +123,68 @@ function NewTaskView({
   );
 }
 
+function TaskSheetRow({ task, onOpen }: { task: BoardTask; onOpen: () => void }) {
+  const { t } = useLocale();
+  const tone = TASK_TONES[task.status];
+  return (
+    <button
+      type="button"
+      className={`flex w-full min-w-0 flex-col gap-0.5 rounded-[10px] border border-border bg-card px-2.5 py-2 text-left shadow-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+        task.status === "done" ? "opacity-60" : ""
+      }`}
+      data-task-sheet-row={task.id}
+      onClick={onOpen}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span
+          className="shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold"
+          style={{ backgroundColor: tone.soft, color: tone.color }}
+        >
+          {t(`tasks.status.${task.status}`)}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
+          {taskTitle(task.text) || t("tasks.untitled")}
+        </span>
+      </span>
+      <span className="flex items-center gap-2 pl-0.5 text-[10.5px] text-muted">
+        {task.assignments.length ? <span>⤷ {task.assignments.length}</span> : null}
+        <span>{fmtAge(new Date(task.updatedAt).getTime() / 1000)}</span>
+      </span>
+    </button>
+  );
+}
+
+/** Finished tasks the board summary left out, paged in newest first as the
+    end of the list scrolls into view. A task opens on the same task screen as
+    any row above. */
+function OlderTasks({ older, known, hidden, onOpen }: {
+  older: OlderFinished;
+  known: readonly BoardTask[];
+  hidden?: (task: BoardTask) => boolean;
+  onOpen: (task: BoardTask) => void;
+}) {
+  const { t } = useLocale();
+  const pages = useOlderFinishedPages(older, new Set(known.map((task) => task.id)));
+  const end = useWhenVisible<HTMLDivElement>(pages.more, pages.state === "idle");
+  const rows = hidden ? pages.rows.filter((task) => !hidden(task)) : pages.rows;
+  return (
+    <section data-task-sheet-older={older.count} className="flex flex-col gap-1">
+      <p className="m-0 px-1 pt-2 text-[11px] font-bold text-muted">{t("kanban.trayOlderHead")} · {t("kanban.trayOlderCount", { count: older.count })}</p>
+      {rows.map((task) => (
+        <TaskSheetRow key={task.id} task={task} onOpen={() => { if (pages.current(task)) onOpen(task); }} />
+      ))}
+      {pages.state === "failed" ? (
+        <div role="alert" data-task-sheet-older-failed="" className="flex min-h-11 items-center gap-2 px-1 text-[11.5px] text-danger">
+          <span className="min-w-0 flex-1">{t("kanban.trayOlderFailed")}</span>
+          <button type="button" className="min-h-11 rounded-[8px] border border-border bg-card px-3 font-semibold text-accent" onClick={pages.more}>{t("kanban.retry")}</button>
+        </div>
+      ) : pages.state !== "end" ? (
+        <div ref={end} data-task-sheet-older-more={pages.state} aria-busy={pages.state === "loading" || undefined} className="px-1 py-2 text-[11px] text-muted">{t("common.loadingCap")}</div>
+      ) : null}
+    </section>
+  );
+}
+
 /**
  * The phone's task list and its create view, full-screen over the screen it
  * was opened on. A task in the list, and a task just created, open on the
@@ -136,18 +199,23 @@ export function TaskSheet({
   initialView,
   onClose,
   onOpenTask,
+  olderHidden,
 }: {
   project: string;
   projectName?: string;
   tasks: BoardTask[];
   files: FileEntry[];
   initialView: TaskSheetView;
+  /** Tasks the board hides from a task list (a seat's own task): the older
+      finished pages leave them out the same way. */
+  olderHidden?: (task: BoardTask) => boolean;
   onClose: () => void;
   /** The task screen's opener: a row of the list, or the task just created. */
   onOpenTask: (task: BoardTask, from: "list" | "new") => void;
 }) {
   const { t } = useLocale();
   const [view, setView] = useState<TaskSheetView>(initialView);
+  const older = useOlderFinished(project);
   const rows = useMemo(
     () =>
       [...tasks].sort((a, b) => {
@@ -193,37 +261,10 @@ export function TaskSheet({
           >
             + {t("tasks.sheetNew")}
           </button>
-          {rows.map((task) => {
-            const tone = TASK_TONES[task.status];
-            return (
-              <button
-                key={task.id}
-                type="button"
-                className={`flex w-full min-w-0 flex-col gap-0.5 rounded-[10px] border border-border bg-card px-2.5 py-2 text-left shadow-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-                  task.status === "done" ? "opacity-60" : ""
-                }`}
-                data-task-sheet-row={task.id}
-                onClick={() => onOpenTask(task, "list")}
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    className="shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold"
-                    style={{ backgroundColor: tone.soft, color: tone.color }}
-                  >
-                    {t(`tasks.status.${task.status}`)}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
-                    {taskTitle(task.text) || t("tasks.untitled")}
-                  </span>
-                </span>
-                <span className="flex items-center gap-2 pl-0.5 text-[10.5px] text-muted">
-                  {task.assignments.length ? <span>⤷ {task.assignments.length}</span> : null}
-                  <span>{fmtAge(new Date(task.updatedAt).getTime() / 1000)}</span>
-                </span>
-              </button>
-            );
-          })}
-          {!rows.length ? <div className="px-2 py-4 text-center text-[11.5px] text-muted">{t("tasks.sheetEmpty")}</div> : null}
+          {rows.map((task) => <TaskSheetRow key={task.id} task={task} onOpen={() => onOpenTask(task, "list")} />)}
+          {older ? (
+            <OlderTasks key={older.key} older={older} known={rows} hidden={olderHidden} onOpen={(task) => onOpenTask(task, "list")} />
+          ) : !rows.length ? <div className="px-2 py-4 text-center text-[11.5px] text-muted">{t("tasks.sheetEmpty")}</div> : null}
         </div>
       ) : (
         <NewTaskView project={project} files={files} onCreated={(task) => onOpenTask(task, "new")} />

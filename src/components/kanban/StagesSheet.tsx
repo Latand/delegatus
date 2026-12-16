@@ -1,6 +1,5 @@
 "use client";
 
-import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 import { StageSetupResult } from "@/components/pipelines/StageSetupResult";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -260,7 +259,12 @@ export function StagesSheet(props: {
     </>
   );
 
-  const body = pipeline.omitted ? <div className="gs-read"><LaneReadNotice id={pipeline.id} /></div> : (
+  /* The summary carries the stages, their attempts and every conversation
+     reference, so a stage opens and its conversation answers whether the full
+     lane loads, is slow or fails. The fields that need the whole lane (a
+     prompt preview, a stage draft, a report body) read it and carry the
+     loader and the retry at their own place. */
+  const body = (
     <>
       {model.showStrip ? (
         <div

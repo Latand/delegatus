@@ -52779,11 +52779,16 @@ describe("board summary attempt provenance", () => {
               const name = `${width}-${lang}-${theme}`;
               const retry = page.locator('[data-stages-sheet] [data-lane-read="failed"] button');
               await retry.waitFor({ timeout: 10000 });
+              /* A refused or held lane read leaves the stage tabs and the open stage's pane mounted. */
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
               const failed = await laneNotice(page);
               await page.screenshot({ path: path.join(out, name + "-lane-failed.png") });
               held = new Promise<void>((resolve) => { releaseRead = () => { held = null; resolve(); }; });
               await retry.click();
               await page.locator('[data-stages-sheet] [data-lane-read="loading"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
               const loading = await laneNotice(page);
               await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
               releaseRead();

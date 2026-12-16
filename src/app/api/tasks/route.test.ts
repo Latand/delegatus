@@ -308,3 +308,40 @@ test("GET refuses bad paging input and a cursor it did not issue", async () => {
   }
   expect((await read(`?cursor=${issued}`)).status).toBe(200);
 });
+
+test("a page ending at a legacy offset timestamp issues a cursor the route accepts", async () => {
+  /* A persisted record with an offset stamp and no doneAt sorts by instant. */
+  saveTasks([
+    finished("page-new", "2026-11-23T00:00:00.000Z"),
+    { ...finished("page-legacy", "2026-11-21T22:00:00.000Z"), doneAt: undefined, updatedAt: "2026-11-22T00:00:00+02:00" },
+    finished("page-old", "2026-11-20T00:00:00.000Z"),
+  ]);
+  savePipelines([]);
+  const seen: string[] = [];
+  let cursor: string | null | undefined;
+  for (let pages = 0; pages < 5; pages += 1) {
+    const { status, body } = await read(`?status=done&limit=2${cursor ? `&cursor=${cursor}` : ""}`);
+    expect(status).toBe(200);
+    seen.push(...body.tasks!.map(task => task.id));
+    cursor = body.nextCursor;
+    if (!cursor) break;
+  }
+  expect(seen).toEqual(["page-new", "page-legacy", "page-old"]);
+});
+
+test("a keyed or paged read carries the resolved links of exactly the tasks it answers", async () => {
+  saveTasks([
+    { ...finished("linked-old", "2026-11-20T00:00:00.000Z"), workLinks: [{ repository: "owner/repo", number: 7, kind: "issue", addedAt: "2026-11-20T00:00:00.000Z", addedBy: "operator" }] },
+    { ...finished("linked-private", "2026-11-21T00:00:00.000Z", "elsewhere"), workLinks: [{ repository: "owner/repo", number: 8, kind: "issue", addedAt: "2026-11-20T00:00:00.000Z", addedBy: "operator" }] },
+    finished("plain", "2026-11-22T00:00:00.000Z"),
+  ]);
+  savePipelines([]);
+  const keyed = (await read("?id=linked-old&id=plain")).body as { tasks: BoardTask[]; workLinks?: Record<string, { links: Array<{ number: number }> }> };
+  expect(Object.keys(keyed.workLinks ?? {})).toEqual(["linked-old"]);
+  expect(keyed.workLinks!["linked-old"]!.links.map(link => link.number)).toEqual([7]);
+  const paged = (await read("?project=viewer&status=done&doneBefore=2026-11-28T00:00:00.000Z")).body as { workLinks?: Record<string, unknown> };
+  expect(Object.keys(paged.workLinks ?? {})).toEqual(["linked-old"]);
+  // The unfiltered list stays as it was.
+  expect(await read("")).toMatchObject({ body: { tasks: expect.any(Array) } });
+  expect((await read("")).body).not.toHaveProperty("workLinks");
+});

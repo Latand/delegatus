@@ -241,7 +241,12 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string): Pipelin
      render (`StagePlaceholderPane`, `StageDraft`). */
   const terminal = pipeline.state === "completed";
   const latestReports = new Map<string, NonNullable<Pipeline["stageReports"]>[number]>();
-  for (const entry of stageReports ?? []) latestReports.set(entry.stageId, entry);
+  /* Each stage's newest entry, placed where that entry sits in the journal:
+     a retry's later report must stay behind an interleaved stage's report. */
+  for (const entry of stageReports ?? []) {
+    latestReports.delete(entry.stageId);
+    latestReports.set(entry.stageId, entry);
+  }
   const projectedDelivery = delivery ? (() => {
     const { journal: _journal, operation, ...rest } = delivery;
     return {

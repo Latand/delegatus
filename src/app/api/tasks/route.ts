@@ -9,6 +9,8 @@ import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { attachmentPath, attachmentWithinReach, sweepAttachments } from "@/lib/tasks/attachments";
+import { workLinksForBoard } from "@/lib/forge/resolve";
+import type { ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { projectTaskPipelineIds, type TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
@@ -28,7 +30,7 @@ export const dynamic = "force-dynamic";
 /** The query parameters GET reads. */
 const LIST_PARAMETERS = new Set(["project", "status", "id", "doneBefore", "limit", "cursor"]);
 const TASK_STATUSES = new Set<string>(["inbox", "assigned", "blocked", "done"]);
-type ListAnswer = { tasks: TaskPipelineReadModel[]; nextCursor?: string | null };
+type ListAnswer = { tasks: TaskPipelineReadModel[]; nextCursor?: string | null; workLinks?: Record<string, ResolvedWorkLinks> };
 
 const refuse = (error: string) => NextResponse.json({ error }, { status: 400 });
 
@@ -94,10 +96,15 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
       nextCursor = tasks.length > page.length ? encodeTaskCursor(page.at(-1)!) : null;
       tasks = page;
     }
-    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
+    const pipelines = loadPipelinesForList();
+    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines));
+    /* A keyed or paged read opens tasks the board summary left out: their
+       resolved PR and issue links travel with them, for exactly the tasks this
+       caller's scope let through. */
+    const workLinks = ids.size || paged ? workLinksForBoard(pipelines, tasks).tasks : undefined;
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
-    return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}) });
+    return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}), ...(workLinks && Object.keys(workLinks).length ? { workLinks } : {}) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "task read model unavailable" }, { status: 500 });
   }

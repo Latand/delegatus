@@ -1468,10 +1468,11 @@ test("a task the summary left out is carried for this document once read, and on
     expect(adjusted?.omitted).toEqual({ "project-a": { tasks: 119 }, "project-b": { tasks: 7 } });
     expect(cache.readBoardWindow()).toBe(adjusted);
     expect(cache.read().boardWindow).toEqual(boardWindow);
-    // A new catalog must authorize ID-only work again.
+    // A new catalog authorizes ID-only work again by one check; the open record stays meanwhile.
     await cache.revalidate();
-    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1"]);
-    expect(await cache.readTaskRecord("older")).toBe(true);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+    expect(reads).toBe(2);
     expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
     expect(cache.readBoardWindow()?.omitted["project-a"]?.tasks).toBe(119);
     carried = true;
@@ -1607,7 +1608,8 @@ test("an omitted task follows the catalog project and expires on replacement, de
     allowed = false;
     await cache.revalidate();
     release(Response.json({ tasks: [full("v1")] }));
-    expect(await pending).toBe(false);
+    // Its project left the catalog while the read was out: nothing to show.
+    expect(await pending).toBe("missing");
     response = async () => Response.json({ tasks: [full("v2")] });
     expect(await cache.readTaskRecord("old")).toBe("missing");
     expect(cache.read().tasks).toEqual([]);
@@ -1656,5 +1658,86 @@ test("33 lane reads settle at capacity, retain routing and restore attempt conte
       restored: true, attentionRoute: { owner: "seat" },
       runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "current", output: "Body" }] }],
     });
+  } finally { cache.dispose(); }
+});
+
+/* An older task opened by id has no catalog row (docs/design/board-cold-load-summary.md). */
+const OLD_LINKS = { links: [{ key: "owner/repo#7", kind: "issue", repository: "owner/repo", number: 7, url: "https://example.test/7", source: "manual", via: ["manual"], state: null, checkedAt: null }], noPr: false };
+function olderBoard(unrelated: () => string) {
+  const old = { ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined };
+  const state = { answer: (): Promise<Response> => Promise.resolve(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } })) };
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], projectDisplayNames: { unrelated: unrelated() },
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 1 } } } }),
+    tasks: () => state.answer(),
+  });
+  return { cache, requests, state, old };
+}
+
+test("an in-flight older-task read survives unrelated catalog updates and issues no second request", async () => {
+  let title = "one";
+  const { cache, requests, state } = olderBoard(() => title);
+  try {
+    await cache.revalidate();
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    const first = cache.readTaskRecord("old");
+    title = "two";
+    await cache.revalidate();
+    const second = cache.readTaskRecord("old");
+    title = "three";
+    await cache.revalidate();
+    expect(requests.filter(url => url.startsWith("/api/tasks"))).toHaveLength(1);
+    state.answer = () => Promise.resolve(Response.json({ tasks: [{ ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined }] }));
+    release(Response.json({ tasks: [{ ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined }], workLinks: { old: OLD_LINKS } }));
+    expect(await first).toBe(true);
+    expect(await second).toBe(true);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+    expect(cache.read().workLinks.tasks.old).toEqual(OLD_LINKS as never);
+    // The catalog moved while it was out: one follow-up check, never an overlapping one.
+    await Promise.resolve(); await Promise.resolve();
+    expect(requests.filter(url => url.startsWith("/api/tasks")).length).toBeLessThanOrEqual(2);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+  } finally { cache.dispose(); }
+});
+
+test("an open older task stays through unrelated updates, follows a replacement and leaves on a deletion or revocation", async () => {
+  let title = "one";
+  const { cache, requests, state, old } = olderBoard(() => title);
+  const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
+  const settle = async () => { for (let turn = 0; turn < 8; turn++) await Promise.resolve(); };
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    // An unrelated change: the open record stays while one check runs.
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    title = "two";
+    await cache.revalidate();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+    expect(cache.read().workLinks.tasks.old).toBeDefined();
+    title = "three";
+    await cache.revalidate();
+    expect(reads()).toBe(2);
+    const replaced = { tasks: [{ ...old, revision: "task-v1:replaced", details: "New body" }], workLinks: {} };
+    state.answer = () => Promise.resolve(Response.json(replaced));
+    release(Response.json(replaced));
+    await settle();
+    expect(reads()).toBe(3);
+    // A replacement revision replaces the record, one more check follows for the update that arrived meanwhile.
+    expect(cache.read().tasks[0]?.details).toBe("New body");
+    expect(cache.read().workLinks.tasks.old).toBeUndefined();
+    // A failed check proves nothing.
+    state.answer = () => Promise.resolve(new Response("busy", { status: 503 }));
+    title = "four";
+    await cache.revalidate();
+    await settle();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+    // An authoritative answer without the task removes it.
+    state.answer = () => Promise.resolve(Response.json({ tasks: [] }));
+    title = "five";
+    await cache.revalidate();
+    await settle();
+    expect(cache.read().tasks).toEqual([]);
   } finally { cache.dispose(); }
 });

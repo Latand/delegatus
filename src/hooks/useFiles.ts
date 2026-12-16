@@ -19,7 +19,7 @@ import { FILES_CHANGED_EVENT } from "@/lib/filesEvents";
 import { CREATION_RECEIPT_LIMIT, usableSnapshot, usableCreationLocators, FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, indexedDbFilesSnapshotStore, type CreationLocator, type CreationLocators, type FilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import type { PipelineCreationReceipt } from "@/lib/pipelines/creationQueue";
 import type { Flow } from "@/lib/flows/types";
-import { EMPTY_FILES_WORK_LINKS, type FilesWorkLinks } from "@/lib/forge/workLinks";
+import { EMPTY_FILES_WORK_LINKS, type FilesWorkLinks, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
@@ -499,6 +499,7 @@ export function createFilesClientCache(
       spawnedOverlays.clear();
       serverPipelines = [];
       serverTasks = [];
+      serverWorkLinks = EMPTY.workLinks;
       snapshot = { ...EMPTY };
       representations.clear();
       shownBuilt = undefined;
@@ -691,6 +692,8 @@ export function createFilesClientCache(
      requested after the apply is authoritative and retires the row. */
   const taskOverlays = new Map<string, { task: BoardTask; minGeneration: number }>();
   let serverTasks: readonly BoardTask[] = EMPTY.tasks;
+  /* The catalog's own resolved links, before an opened older task adds its. */
+  let serverWorkLinks: FilesWorkLinks = EMPTY.workLinks;
   /* Freshly admitted launch conversations (issue #919), keyed by their
      `spawn:<launchId>` path. Composed under the server rows: any row the server
      carries for the same path or the same conversation wins, so the transcript
@@ -725,7 +728,7 @@ export function createFilesClientCache(
      first out. A summary row is shown as its full record exactly while both
      carry the same revision; a newer summary row displaces it. Cleared with
      the rest of the cache on a principal change. */
-  const hydratedTasks = new Map<string, { task: BoardTask; insert: boolean }>();
+  const hydratedTasks = new Map<string, { task: BoardTask; insert: boolean; workLinks?: ResolvedWorkLinks }>();
   // A mounted detail reader may outlive the LRU entry it requested.
   // Re-arm only on explicit retry or a replacement projection.
   const evicted = new WeakSet<Pipeline | BoardTask>();
@@ -1039,8 +1042,21 @@ export function createFilesClientCache(
     snapshot = { ...snapshot, pipelines: pipelinesWithOverlays(serverPipelines) };
   };
 
+  /* An older task opened by id has no row in the catalog's link map: the
+     links its read answered stand in until the catalog carries the task. */
+  let workLinksMemo: { source: FilesWorkLinks; version: number; value: FilesWorkLinks } | null = null;
+  const withHydratedWorkLinks = (links: FilesWorkLinks): FilesWorkLinks => {
+    const extra = [...hydratedTasks].flatMap(([id, entry]) => entry.insert && entry.workLinks && !links.tasks[id] ? [[id, entry.workLinks] as const] : []);
+    if (!extra.length) return links;
+    if (workLinksMemo?.source === links && workLinksMemo.version === hydratedVersion) return workLinksMemo.value;
+    const value = { ...links, tasks: { ...links.tasks, ...Object.fromEntries(extra) } };
+    workLinksMemo = { source: links, version: hydratedVersion, value };
+    return value;
+  };
+
   const composeTasks = () => {
-    snapshot = { ...snapshot, tasks: tasksWithOverlays(serverTasks) };
+    const workLinks = withHydratedWorkLinks(serverWorkLinks);
+    snapshot = { ...snapshot, tasks: tasksWithOverlays(serverTasks), ...(workLinks === snapshot.workLinks ? {} : { workLinks }) };
   };
 
   /** A completed server snapshot from `generation` reflects every overlay whose
@@ -1048,6 +1064,7 @@ export function createFilesClientCache(
   const settleServerPipelines = (generation: number, complete: boolean) => {
     serverPipelines = snapshot.pipelines;
     serverTasks = snapshot.tasks;
+    serverWorkLinks = snapshot.workLinks;
     if (complete) {
       const materialized = [...creations.keys()].filter(id => !creations.get(id)?.locator.link && serverPipelines.some(pipeline => pipeline.id === id));
       if (materialized.length) {
@@ -1280,6 +1297,7 @@ export function createFilesClientCache(
       spawnedOverlays.clear();
       serverPipelines = [];
       serverTasks = [];
+      serverWorkLinks = EMPTY.workLinks;
       snapshot = { ...EMPTY };
       shownBuilt = undefined;
       representations.clear();
@@ -1336,12 +1354,10 @@ export function createFilesClientCache(
           pinOverlayPaths: [...incoming.pinOverlayPaths, ...keptPinRows.map((file) => file.path)],
         }
       : incoming;
-    // ID-only rows have no revision in this catalog. A changed body must
-    // reauthorize them even when the workspace metadata still lags it.
+    /* ID-only rows have no revision in this catalog. A changed body asks the
+       server once more about each, without taking an open record away while
+       it waits. */
     catalogEpoch++;
-    for (const [id, entry] of hydratedTasks) {
-      if (entry.insert) { hydratedTasks.delete(id); hydratedVersion++; }
-    }
     snapshot = patchFilesData(snapshot, scopedIncoming);
     appliedGeneration = generation;
     shownBuilt = built;
@@ -1353,6 +1369,7 @@ export function createFilesClientCache(
     rememberRepresentation(url, snapshot, etag ?? undefined, etag ? raw : undefined, built);
     settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
     publish(url);
+    for (const [id, entry] of hydratedTasks) if (entry.insert) void revalidateInserted(id);
     scheduleOrCancelCompletionRetry(generationIncomplete, completionTargetGeneration, url, pinnedPath, revision, logicalGeneration ?? generation, completionRetryAttempt, completionRetry);
     return snapshot;
   };
@@ -1579,13 +1596,77 @@ export function createFilesClientCache(
     return read;
   };
 
+  const taskUrl = (id: string) => `/api/tasks?id=${encodeURIComponent(id)}`;
+  /** Whether a read answer leaves a task row the catalog does not carry shown:
+      its project is still one this caller's catalog has. */
+  const projectStands = (project: string) => !snapshot.loaded || Boolean(snapshot.boardWindow?.omitted[project]?.tasks)
+    || snapshot.projectCatalog.some(row => row.project === project) || serverTasks.some(row => row.project === project);
+
+  /* One check at a time per open older task, however many catalog updates
+     arrive meanwhile: an update during a check asks for one more after it. */
+  const revalidating = new Map<string, { again: boolean; done: Promise<void> }>();
+  const evictInserted = (id: string) => {
+    if (!hydratedTasks.delete(id)) return;
+    hydratedVersion++;
+    composeTasks();
+    publish(undefined, "urgent");
+  };
+  const checkInserted = async (id: string) => {
+    const generation = authorityGeneration;
+    if (!hydratedTasks.get(id)?.insert) return;
+    let body: unknown;
+    try {
+      const response = await fetcher(taskUrl(id), { cache: "no-store" });
+      if (disposed || generation !== authorityGeneration) { await response.body?.cancel(); return; }
+      // The server's own refusal or denial of this record ends it.
+      if (response.status === 401 || response.status === 403 || response.status === 404) { await response.body?.cancel(); evictInserted(id); return; }
+      if (!response.ok) { await response.body?.cancel(); return; }
+      body = await response.json();
+    } catch {
+      return; // A failed check proves nothing: the open record stays.
+    }
+    if (disposed || generation !== authorityGeneration) return;
+    const entry = hydratedTasks.get(id);
+    if (!entry?.insert) return;
+    const answer = body as { tasks?: BoardTask[]; workLinks?: Record<string, ResolvedWorkLinks> } | null;
+    if (!Array.isArray(answer?.tasks)) return;
+    const task = answer.tasks.find(row => row?.id === id);
+    const project = task ? canonicalClientProject(task.project, snapshot.projectAliases) : "";
+    // Deleted, moved out of reach or carried by the catalog now: the catalog decides.
+    if (!task || task.omitted || typeof revisionOf(task) !== "string" || serverTasks.some(row => row.id === id) || !projectStands(project)) { evictInserted(id); return; }
+    const workLinks = answer.workLinks?.[id];
+    if (revisionOf(entry.task) === revisionOf(task) && entry.task.project === project
+      && JSON.stringify(entry.workLinks ?? null) === JSON.stringify(workLinks ?? null)) return;
+    remember(hydratedTasks, id, { task: project === task.project ? task : { ...task, project }, insert: true, ...(workLinks ? { workLinks } : {}) }, serverTasks);
+    composeTasks();
+    publish(undefined, "urgent");
+  };
+  const revalidateInserted = (id: string): Promise<void> => {
+    const running = revalidating.get(id);
+    if (running) { running.again = true; return running.done; }
+    const state: { again: boolean; done: Promise<void> } = { again: false, done: Promise.resolve() };
+    revalidating.set(id, state);
+    state.done = (async () => {
+      try {
+        do {
+          state.again = false;
+          await checkInserted(id);
+        } while (state.again && !disposed);
+      } finally { revalidating.delete(id); }
+    })();
+    return state.done;
+  };
+
   const readTaskRecord = (id: string, retry = false): Promise<RecordResult> => {
     const original = serverTasks.find(row => row.id === id);
     if (original && !retry && evicted.has(original)) return Promise.resolve(false);
     const epoch = catalogEpoch;
-    return fullRead<RecordResult>(taskReads, `task:${id}`, original ? revisionOf(original) : String(epoch), `/api/tasks?id=${encodeURIComponent(id)}`, (body) => {
-      if (!original && (epoch !== catalogEpoch || taskOverlays.has(id))) return false;
-      const tasks = (body as { tasks?: BoardTask[] } | null)?.tasks;
+    /* A row the catalog lacks has no revision to key on: one read serves every
+       caller until it settles, across catalog updates. */
+    return fullRead<RecordResult>(taskReads, `task:${id}`, original ? revisionOf(original) : "id-only", taskUrl(id), (body) => {
+      if (!original && taskOverlays.has(id)) return false;
+      const answer = body as { tasks?: BoardTask[]; workLinks?: Record<string, ResolvedWorkLinks> } | null;
+      const tasks = answer?.tasks;
       if (!Array.isArray(tasks)) return false;
       if (!tasks.length && !original && !serverTasks.some(row => row.id === id)) return "missing";
       const task = tasks.find(row => row?.id === id);
@@ -1594,14 +1675,15 @@ export function createFilesClientCache(
       if (original && !current) return false;
       if (current && revisionOf(task) !== revisionOf(current)) return false;
       const project = canonicalClientProject(task.project, snapshot.projectAliases);
-      if (!current && snapshot.loaded && !snapshot.boardWindow?.omitted[project]?.tasks
-        && !snapshot.projectCatalog.some(row => row.project === project)
-        && !serverTasks.some(row => row.project === project)) return "missing";
+      if (!current && !projectStands(project)) return "missing";
       if (current?.omitted?.assignments && current.omitted.positions?.length !== current.assignments.length) return false;
       if (current) evicted.delete(current);
-      remember(hydratedTasks, id, { task: project === task.project ? task : { ...task, project }, insert: !current }, serverTasks);
+      const workLinks = !current ? answer?.workLinks?.[id] : undefined;
+      remember(hydratedTasks, id, { task: project === task.project ? task : { ...task, project }, insert: !current, ...(workLinks ? { workLinks } : {}) }, serverTasks);
       composeTasks();
       publish(undefined, "urgent");
+      // A catalog update landed while the read was out: ask once more.
+      if (!current && epoch !== catalogEpoch) void revalidateInserted(id);
       return true;
     });
   };
@@ -1650,6 +1732,7 @@ export function createFilesClientCache(
     snapshot = data;
     serverPipelines = data.pipelines;
     serverTasks = data.tasks;
+    serverWorkLinks = data.workLinks;
     const raw = rawSharingRows(parsed as RawFilesResponse, data);
     fullCatalogText.set(raw, record.text);
     rememberRepresentation(url, data, record.etag, raw);

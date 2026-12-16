@@ -194,3 +194,54 @@ test("Overview pages only displayed projects and discards old rows and delayed p
     globalThis.fetch = realFetch;
   }
 });
+
+test("loaded older rows are confirmed again when the catalog moves what is omitted, and a moved row leaves", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  let signature = "two omitted";
+  let answer!: (response: Response) => void;
+  globalThis.fetch = ((input: string) => {
+    asked.push(String(input));
+    if (asked.length === 1) return Promise.resolve(Response.json({ tasks: [finished("kept"), finished("moved")], nextCursor: null }));
+    return new Promise<Response>(resolve => { answer = resolve; });
+  }) as typeof fetch;
+  const shown: BoardTask[] = [];
+  try {
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    const older = { count: 2, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: (id: string) => id === "fixture", signature: () => signature };
+    const render = () => flushSync(() => root.render(
+      <HiddenTray anchor={anchor as unknown as HTMLElement} groups={[]} offBoard={[]} closed={[]} older={older}
+        nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
+        onShowTask={(task) => shown.push(task)} onRestore={() => {}} />,
+    ));
+    render();
+    scrollIntoView();
+    await committed("[data-older-task=moved]");
+    render();
+    const rows = () => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task"));
+    expect(rows()).toEqual(["kept", "moved"]);
+    // A new catalog with one fewer omitted task: the loaded ids are asked about under the page's filters.
+    signature = "one omitted";
+    render();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(asked).toHaveLength(2);
+    const check = new URL(asked[1]!, "http://localhost").searchParams;
+    expect(check.getAll("id")).toEqual(["kept", "moved"]);
+    expect(check.get("status")).toBe("done");
+    expect(check.getAll("project")).toEqual(["fixture"]);
+    // Until it answers, no row offers an action.
+    flushSync(() => document.querySelector<HTMLElement>("[data-older-task='moved'] .show")!.click());
+    expect(shown).toEqual([]);
+    answer(Response.json({ tasks: [finished("kept")] }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    render();
+    expect(rows()).toEqual(["kept"]);
+    flushSync(() => document.querySelector<HTMLElement>("[data-older-task='kept'] .show")!.click());
+    expect(shown.map(task => task.id)).toEqual(["kept"]);
+  } finally { globalThis.fetch = realFetch; }
+});
