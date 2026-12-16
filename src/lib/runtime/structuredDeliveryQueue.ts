@@ -2614,7 +2614,16 @@ export class StructuredDeliveryQueue {
         const interrupted = replacementIsActive && this.interruptAcknowledged.has(effect.operationId);
         const reconciled = interrupted ? await this.reconcileStalledInterrupt(effect) : "wait";
         if (reconciled === "delivered") continue;
-        if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", { lane: interrupted ? lane : undefined });
+        /* A send this host would read at its next tool boundary, had it the
+           capability, says why it waits for the turn's end instead: a stage
+           can stay in one turn for hours, and its sender reads this reason on
+           the receipt rather than an unexplained wait. */
+        const midTurnUnavailable = !interrupted && effect.kind === "send" && host.sendWaitsForRunningTurn === true
+          && typeof host.midTurnInputUnavailable === "string" && host.midTurnInputUnavailable
+          && !legatusRelay && effect.origin?.role !== "owner-relay" && effect.policy !== "context-or-queue" && !effect.onlyIfIdle
+          ? `waiting for the recipient's running turn to end: ${host.midTurnInputUnavailable}` : undefined;
+        if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn",
+          { lane: interrupted ? lane : undefined, ...(midTurnUnavailable ? { detail: midTurnUnavailable } : {}) });
         blockRest("awaiting-turn");
         return true;
       }

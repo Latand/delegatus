@@ -5370,6 +5370,58 @@ test.each(["memory", "file"])("a settled host releases idle events, replays to s
   } finally { idle.cleanup(); await host.release(); }
 });
 
+/** A journal whose streaming refill misses its read deadline on demand, the
+    error a long seat journal produced on a loaded machine on 16.12. */
+class DeadlineScanEventStore extends MemoryEventStore {
+  failScans = 0;
+  scans = 0;
+  async scan(threadId: string, visit: (event: RuntimeEvent) => void): Promise<number> {
+    this.scans += 1;
+    if (this.failScans > 0) {
+      this.failScans -= 1;
+      throw new Error("runtime event window refill exceeded its read deadline");
+    }
+    const events = this.load(threadId);
+    for (const event of events) visit(event);
+    return events.at(-1)?.seq ?? 0;
+  }
+}
+
+test("a send is written and delivered when the released window's refill misses its read deadline", async () => {
+  const eventStore = new DeadlineScanEventStore();
+  const ledger = new RecordingDeliveryLedger();
+  const child = new FakeClaude(ledger);
+  const host = await ClaudeStreamBrokerHost.start({ cwd: "/repo", sessionId: "refill-deadline-session", env: { NODE_ENV: "test" },
+    eventStore, deliveryLedger: ledger, readTranscript: () => [],
+    readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+    spawnProcess: fakeSpawn(child, {}) });
+  const idle = idleWindowFixture(host);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const history = host.heapAttribution().events;
+    expect(history).toBeGreaterThan(0);
+    expect(await host.releaseIdleEventWindow(() => true)).toBeTrue();
+    eventStore.failScans = 1;
+    const sent = host.send({ id: "after-refill-deadline", text: "continue" });
+    const frame = await child.userFrameWritten;
+    expect(eventStore.scans).toBe(1);
+    expect(ledger.order).toContain("ledger:after-refill-deadline");
+    child.emitJson({ type: "user", session_id: host.identity.sessionId, uuid: "after-refill-deadline-echo", message: frame.message });
+    expect(await sent).toMatchObject({ outcome: "turn-started", turnId: "after-refill-deadline" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    // The window stayed released; the next reader retries the merge and
+    // replays the history ahead of the events the send produced.
+    const stream = host.attach(0)[Symbol.asyncIterator]();
+    try {
+      const first = await stream.next();
+      expect(first.done).toBeFalse();
+      expect((first.value as RuntimeEvent).seq).toBe(1);
+      expect(eventStore.scans).toBe(2);
+    } finally { await stream.return?.(); }
+    expect(host.heapAttribution().events).toBeGreaterThan(history);
+  } finally { warn.mockRestore(); idle.cleanup(); await host.release(); }
+});
+
 test("large Write inputs retain previews while the durable event keeps complete file content", async () => {
   const ledger = new RecordingDeliveryLedger();
   const child = new FakeClaude(ledger);
