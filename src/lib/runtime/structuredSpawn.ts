@@ -1,6 +1,7 @@
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
+import { captureSetupScope } from "@/lib/agent/setupTreeProof";
 import { withStructuredSetupCustody } from "./structuredSetupCustody";
 import { assertMemberLaunchAllowed } from "@/lib/team/memberLaunchAuthority";
 import { recordHostStop, withHostStopOrigin } from "./hostExit";
@@ -3898,13 +3899,23 @@ export async function spawnStructuredConversation(
         throw error;
       }
     };
+    let setupWaiter: ProcessIdentity | undefined;
     const setupCustody = foregroundAdmissionOwner
       ? { enabled: () => setupCustodyActive,
         beforeExec: () => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner),
         beforeExecOffLoop: () => writeSetupCustodyOffLoop(),
         record: (native: ProcessIdentity) => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner, native),
-        recordOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native),
-        recordWaiterOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native, true),
+        recordOffLoop: async (native: ProcessIdentity, unit?: string | null) => {
+          if (unit && setupWaiter) {
+            const scope = await captureSetupScope(setupWaiter, native, unit);
+            if (scope) setupCleanupEvidence.cleanupScope = scope;
+          }
+          await writeSetupCustodyOffLoop(native);
+        },
+        recordWaiterOffLoop: async (native: ProcessIdentity) => {
+          await writeSetupCustodyOffLoop(native, true);
+          setupWaiter = native;
+        },
         startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
