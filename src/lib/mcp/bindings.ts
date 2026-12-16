@@ -177,7 +177,7 @@ import { bridgeReportComplete, findBridgeReport, recordBridgeReportTelegram, sco
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import { EMPTY_DENY_LIST, type PublicDenyList } from "@/lib/bridge/publicSafe";
 import { delegatedIssueRepository, legatusReportApproval, sameReportApproval } from "@/lib/issueReports/policy";
-import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
+import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalReplies, issueReportChosenLabel, issueReportDecisionApproves, issueReportFixRequested, issueReportFormLanguage, issueReportOptions } from "@/lib/issueReports/approvalForm";
 import { delegatusIssueRepository, reportIssueUrl, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
 import { reportHintLocation, ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
@@ -2332,6 +2332,12 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     hints: preview.hints ?? [], hintWarnings: preview.hintWarnings ?? [],
     previewText: issueReportPreviewText(preview, previewLanguage), previewLanguage,
     ...(preview.publication?.issueUrl ? { issueUrl: preview.publication.issueUrl } : {}),
+    /* The approving choice may also ask for the fix. The seat owns it: a lane
+       that changes Delegatus and opens a pull request naming this issue. */
+    ...(issueReportFixRequested(preview.publication?.approval) ? {
+      fixRequested: true,
+      fixNext: `The approving choice also asks for the fix: start a lane that implements it in Delegatus and opens a pull request to ${preview.publication!.repository ?? "the Delegatus repository"} that links this issue, in the project whose checkout is that repository or in a fresh clone of it. Report the pull request link.`,
+    } : {}),
   });
   if (action === "hints" || action === "preview") {
     if (caller.kind === "unidentified" || !caller.conversationId) throw refuse("a report needs an identified calling session", "issue_report_caller_unidentified", { status: 403 });
@@ -2389,7 +2395,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     return {
       ...view(presented),
       approvalForm: { issueReport: resolvedDigest.reference ?? shortId(stored.digest) },
-      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs its first option, the one naming this report, chosen by a person or by the designated Legatus under the issue-report policy. A privacy hint requires a person to decide. ${ISSUE_REPORT_RESPONSE_RULE}`,
+      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport and issueReportRecommend, your one recommended choice: publish; publish-and-fix (publish, then a lane fixes Delegatus and opens a pull request upstream) when the fix is clear and contained; fix-locally (no publication) only where the report must stay private and this installation may change its own Delegatus checkout; decline when Delegatus is not at fault. On fix-locally, start that lane and publish nothing. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs an option naming this report (publish, or publish and fix), chosen by a person or by the designated Legatus under the issue-report policy. A privacy hint requires a person to decide. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
   if (action !== "publish") throw refuse("action is hints, preview, show or publish", "issue_report_invalid", { field: "action" });
@@ -2446,8 +2452,9 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   const decision = form?.decision;
   const author = decision?.decidedBy;
   const delegated = author?.kind === "legatus" && decision?.issueReportApproval;
-  const approved = decision && (issueReportDecisionApproves(decision) || (delegated && !decision.skipped && !decision.rejected
-    && !decision.recommendedWithReservation && explicitIssueReportApproval(decision.answers))) ? decision : null;
+  const formOptions = issueReportOptions(form);
+  const approved = decision && (issueReportDecisionApproves(decision, ISSUE_REPORT_QUESTION_ID, formOptions) || (delegated && !decision.skipped && !decision.rejected
+    && !decision.recommendedWithReservation && explicitIssueReportApproval(decision.answers, ISSUE_REPORT_QUESTION_ID, formOptions))) ? decision : null;
   if (!form || !approved) {
     const reason = !form ? "no_form" : !form.decision ? "not_answered" : "not_an_approval";
     const label = issueReportApprovalReplies(digest)[previewLanguage];
@@ -2471,7 +2478,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     approvedBy: author?.kind === "agent" ? undefined : author, textHash: digest, repository,
     approvalPolicy: delegated ? "legatus-issue-report" : "operator-form",
     ...(delegated ? { policyRevision: delegated.policyRevision } : {}),
-    by: seat, approval: form.questions![0]!.options[0]!.label, reviewId: form.id, approvedAt: approved.at, startedAt: new Date().toISOString(),
+    by: seat, approval: issueReportChosenLabel(form) ?? form.questions![0]!.options[0]!.label, reviewId: form.id, approvedAt: approved.at, startedAt: new Date().toISOString(),
   };
   /* The claim is the one moment a preview turns into a publication. Of any
      number of seats and processes publishing one digest, one creates it. */
@@ -9776,7 +9783,7 @@ async function recoverSpawn(
   }
   let receipts = registryRowsMatching(snapshot, "receipts", "clientAttemptId", key);
   if (receipts.length === 0) {
-    if (legacy || !args || typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
+    if (legacy || !args) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -9803,6 +9810,8 @@ async function recoverSpawn(
       if (existingFence.requestDigest === requestDigest || existingFence.requestDigest === unstampedDigest) return fencedEvidence(existingFence);
       return unknown("the downstream admission fence contradicts the bound request");
     }
+    // A durable fence settles any request; only the probe needs a named role.
+    if (typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
     if (launcherRefused) return unknown("the deployer launcher could not be verified for the spawn admission probe");
     let probe: Record<string, unknown>;
     try {
