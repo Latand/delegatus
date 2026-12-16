@@ -43,6 +43,7 @@ def parse_args():
     runtime = p.add_mutually_exclusive_group()
     runtime.add_argument("--image", default="localhost/dg-run:20261216", help="optional fully qualified container image, e.g. docker.io/library/rust:1")
     runtime.add_argument("--docker", action="store_true", help="run inside a disposable KVM guest with its own Docker daemon")
+    p.add_argument("--light", action="store_true", help="use a slot for smaller tests (2 CPUs, 4 GiB, no Docker VM)")
     p.add_argument("--net", action="store_true", help="allow outbound networking for installs or tests")
     p.add_argument("--cache", action="append", default=[], metavar="DIRECTORY", help="persist a build or dependency directory within this project")
     p.add_argument("--no-cache", action="store_true", help="use an isolated one-use source and dependency cache")
@@ -55,6 +56,8 @@ def parse_args():
     p.add_argument("--json", action="store_true", help="use JSON for receipt lines on stderr")
     p.add_argument("command", nargs=argparse.REMAINDER)
     opts = p.parse_args()
+    if opts.light and (opts.docker or opts.image == "vm:docker"):
+        p.error("--docker needs a regular slot and cannot use --light")
     opts.action = "run"
     if opts.command and opts.command[0] == "--":
         opts.command.pop(0)
@@ -66,7 +69,7 @@ def parse_args():
             opts.command.pop(0)
     if opts.action == "run" and not opts.command and not opts.list:
         p.error("supply a command after --")
-    if opts.action != "run" and (opts.list or opts.no_cache or opts.clean_after or opts.cache or opts.only):
+    if opts.action != "run" and (opts.list or opts.no_cache or opts.clean_after or opts.cache or opts.only or opts.light):
         p.error("run options cannot be combined with maintenance commands")
     if opts.no_cache and opts.clean_after:
         p.error('choose --no-cache or --clean-after, not both')
@@ -186,7 +189,7 @@ def main():
     tree = tree_id(rows)
     req = dict(v=VERSION, action=cfg.action, project=proj, tree=tree, files=rows, argv=cfg.command,
                image="vm:docker" if cfg.docker else cfg.image, net=cfg.net, mounts=cfg.cache, transient=cfg.no_cache,
-               clean_after=cfg.clean_after, timeout=cfg.timeout)
+               clean_after=cfg.clean_after, timeout=cfg.timeout, light=cfg.light)
     if cfg.action == "run" and not cfg.json:
         print(f"dg-run: {len(rows)} files, skipped {skipped}, tree {tree[:12]}", file=sys.stderr, flush=True)
     # No command, filename, key material or project content is sent as SSH arguments.

@@ -45,6 +45,7 @@ HOST, ACCOUNT = _identity()
 MIN_FREE = 32 * 1024**3
 IDLE_DAYS = 7
 SLOTS = 2
+LIGHT_SLOTS = 2
 PODMAN = "/usr/bin/podman"
 SOURCE = sys.stdin.buffer
 class TimedOutput:
@@ -226,6 +227,8 @@ def validate(req):
     require(req["image"] == VM_MODE or (IMAGE.fullmatch(req["image"]) and "//" not in req["image"] and ".." not in req["image"]), "use a fully qualified image name")
     require(type(req["timeout"]) is int and 1 <= req["timeout"] <= 86400, "invalid timeout")
     require(all(type(req[k]) is bool for k in ("net", "transient", "clean_after")), "invalid switch")
+    require(type(req.get("light", False)) is bool, "invalid runner size")
+    require(not (req.get("light") and req["image"] == VM_MODE), "VM requires a regular slot")
     require(not (req["transient"] and req["clean_after"]), "conflicting cache modes")
     if req["image"] == VM_MODE:
         require(guest_space(rows) < 24 * 1024**3,
@@ -250,16 +253,29 @@ def lock(name):
     return f
 
 
-def acquire(names, timeout=3600, after_upload=False, waiting=None):
+def memory_available():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1])*1024
+    raise ProtocolError("cannot verify available memory")
+
+
+def acquire(names, timeout=3600, after_upload=False, waiting=None, memory_notice=None):
     end = time.monotonic() + timeout
+    announced = False
     while time.monotonic() < end:
-        for name in names:
-            f = lock(name)
-            if f:
-                return f
-        if waiting is not None:
-            waiting()
-            waiting = None
+        if memory_notice is not None and memory_available() < 8*1024**3:
+            if not announced:
+                memory_notice()
+                announced = True
+        else:
+            for name in names:
+                f = lock(name)
+                if f:
+                    return f
+            if waiting is not None:
+                waiting()
+                waiting = None
         if after_upload:
             if select.select([SOURCE], [], [], .5)[0]:
                 raise Cancelled()
@@ -426,9 +442,13 @@ def reap_orphans():
 
 def command(cfg, job, cache, dst):
     image = cfg["image"]
+    light = cfg.get("light", False)
+    require(not (image == VM_MODE and light), "VM requires a regular slot")
+    memory = "4g" if light else "22g"
     args = [PODMAN, "run", "--rm", "--name", identity(job), "--label", "io.dg-run.job=" + job,
-            "--cgroup-parent=delegatus-agents-work.slice", "--cpus=6", "--memory=22g",
-            "--memory-swap=22g", "--pids-limit=1536", "--shm-size=1g", "--init",
+            "--cgroup-parent=delegatus-agents-work.slice", "--cpus=2" if light else "--cpus=6",
+            "--memory="+memory, "--memory-swap="+memory, "--pids-limit=512" if light else "--pids-limit=1536",
+            "--shm-size=512m" if light else "--shm-size=1g", "--init",
             "--user=0:0", "--security-opt=no-new-privileges", "--cap-drop=all",
             "--http-proxy=false", "--network=" + ("slirp4netns:allow_host_loopback=false" if cfg["net"] else "none"),
             "--pull=" + ("never" if image in (BASE_IMAGE, VM_MODE) else "missing"),
@@ -557,6 +577,8 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
     try:
         # A single mkdir registers the cleanup identity before exposing any data.
         run_dir.mkdir(mode=0o700)
+        if cfg.get("light"):
+            (run_dir / "light").touch(exist_ok=False)
         directory(cache)
         objects = directory(cache / "source")
         incoming = directory(run_dir / "incoming")
@@ -643,9 +665,12 @@ def serve():
     if op == "status":
         all_jobs = [i.name for i in (ROOT / "jobs").iterdir() if JOB.fullmatch(i.name)]
         active = sorted(name[len(key)+1:] for name in all_jobs if name.startswith(key + "-"))
-        info.update(active=active, running_jobs=len(all_jobs), slots=SLOTS,
+        small = sum((ROOT/"jobs"/name/"light").is_file() for name in all_jobs)
+        ordinary = len(all_jobs)-small
+        info.update(active=active, running_jobs=len(all_jobs), slots=SLOTS+LIGHT_SLOTS,
+                    regular_jobs=ordinary, regular_slots=SLOTS, light_jobs=small, light_slots=LIGHT_SLOTS,
                     cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
-        message = (f"{HOST}, {len(all_jobs)}/{SLOTS} jobs, {len(active)} for this project, {info['free_gib']} GiB free, "
+        message = (f"{HOST}, regular {ordinary}/{SLOTS}, light {small}/{LIGHT_SLOTS}, {len(active)} for this project, {info['free_gib']} GiB free, "
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
         if active:
             message += ", active " + ", ".join(active)
@@ -664,12 +689,16 @@ def serve():
         prune()
         signal.alarm(0)
         lockname = "p-" + key
+        light = req.get("light", False)
+        label, count, prefix = ("light", LIGHT_SLOTS, "small-") if light else ("regular", SLOTS, "slot-")
+        info["profile"] = "docker" if req["image"] == VM_MODE else label
         announce("requesting project lease " + key[:12])
         wait_project = lambda: announce("waiting for this project's cache, use a distinct -p NAME for a separate cache")
         with acquire([lockname], after_upload=True, waiting=wait_project) as project_lease:
             settle_jobs(key)
-            with acquire(["slot-" + str(i) for i in range(SLOTS)], after_upload=True,
-                         waiting=lambda: announce(f"waiting for a free slot, all {SLOTS} busy")) as slot:
+            with acquire([prefix + str(i) for i in range(count)], after_upload=True,
+                         waiting=lambda: announce(f"waiting for a free {label} slot, all {count} busy"),
+                         memory_notice=(lambda: announce("light check waiting for at least 8 GiB available")) if light else None) as slot:
                 code = run(req, sizes, total, info, announce, project_lease, slot)
         message = f"{HOST}, job {info['id']}, exit {code}, worktree removed"
         if code == 124:
