@@ -422,8 +422,10 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  */
 export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
   if (allowedAccountIdsForProject(input.project, input.engine, input.bindings) === null) return false;
+  /* Placement is continuity for work already running there, so the operator's
+     reserve (which fences new launches only) does not move it. */
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
-    requestedId: input.accountId, requireCapacity: true }).kind === "available";
+    requestedId: input.accountId, requireCapacity: true, reserveExempt: true }).kind === "available";
 }
 
 /** One account over its weekly ceiling, as the views show it. */

@@ -4,6 +4,7 @@ import type { DurableQuotaObservation } from "./migration/contracts";
 import type { AccountProjectBinding } from "./projectBindings";
 import { admitAutomaticAccountTarget, placedAccountHolds, selectProjectAccount } from "./projectSelection";
 import { accountQuotaVerdict, selectHeadlessAccount } from "./headlessSelection";
+import { accountReserveStatuses, type ReserveStatus } from "./accountReserve";
 
 const NOW = Date.parse("2026-08-30T10:00:00.000Z");
 const ATLAS = "project-atlas";
@@ -606,4 +607,99 @@ test("the credit guard still holds when ceilings are ignored", () => {
   expect(selectProjectAccount(codexInput([guarded, codexWeekly(SPARE, 97)], rows)))
     .toEqual({ kind: "available", accountId: SPARE, ceilingsIgnored: true });
   expect(selectProjectAccount(codexInput([guarded], [codexRow(RESERVED)]))).toMatchObject({ kind: "exhausted" });
+});
+
+/* ── The operator's account reserve: a fence on every automatic path ────── */
+
+function reserveStatus(accountId: string, blocks: boolean, until: number | null = CEILING_RESET - 3_600): ReserveStatus {
+  return {
+    engine: "codex", accountId, shape: "ceiling", percent: 85, daytime: null, active: true, usedPercent: blocks ? 88 : 40,
+    resetsAt: CEILING_RESET, pacePerDay: null, todaySpend: null, blocks, until: blocks ? until : null,
+    reason: blocks ? `codex account ${accountId} is at 88% of its weekly window, past the operator's reserve that stops new work at 85%` : null,
+  };
+}
+const held = (...statuses: ReserveStatus[]) => new Map(statuses.map(status => [status.accountId, status] as const));
+
+test("unpinned work skips an account past its reserve and takes another allowed account", () => {
+  const observations = [codexWeekly(RESERVED, 40), codexWeekly(SPARE, 60)];
+  const reserves = held(reserveStatus(RESERVED, true));
+  expect(selectProjectAccount(codexInput(observations, [], { reserves }))).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput(observations, [codexRow(RESERVED), codexRow(SPARE)], { reserves }))).toEqual({ kind: "available", accountId: SPARE });
+  // A reserve that does not block changes nothing.
+  expect(selectProjectAccount(codexInput(observations, [], { reserves: held(reserveStatus(RESERVED, false)) }))).toEqual({ kind: "available", accountId: RESERVED });
+});
+
+test("when every allowed account is past its reserve, the work parks with the reserve's reason and the earliest lift", () => {
+  const observations = [codexWeekly(RESERVED, 40), codexWeekly(SPARE, 60)];
+  const reserves = held(reserveStatus(RESERVED, true, CEILING_RESET - 7_200), reserveStatus(SPARE, true, CEILING_RESET - 3_600));
+  const refused = selectProjectAccount(codexInput(observations, [codexRow(RESERVED), codexRow(SPARE)], { reserves }));
+  expect(refused).toMatchObject({ kind: "exhausted", resetsAt: CEILING_RESET - 7_200, allowedAccountIds: [RESERVED, SPARE] });
+  expect(refused.kind === "exhausted" && refused.reserve?.accountIds).toEqual([RESERVED, SPARE]);
+  expect(refused.kind === "exhausted" && refused.reserve?.reason).toContain("operator's reserve");
+  // The reserve is never bypassed by the least-used step that soft ceilings fall back to.
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 96)], [], { reserves: held(reserveStatus(SPARE, true)) })))
+    .toEqual({ kind: "available", accountId: RESERVED, ceilingsIgnored: true });
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 100), codexWeekly(SPARE, 96)], [], { reserves: held(reserveStatus(SPARE, true)) })))
+    .toMatchObject({ kind: "exhausted", reserve: { accountIds: [SPARE] } });
+});
+
+test("a primary past its reserve hands unpinned work to the fallback binding", () => {
+  const rows = [codexRow(RESERVED), codexRow(SPARE, { fallback: true })];
+  const observations = [codexWeekly(RESERVED, 50), codexWeekly(SPARE, 10)];
+  expect(selectProjectAccount(codexInput(observations, rows))).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount(codexInput(observations, rows, { reserves: held(reserveStatus(RESERVED, true)) }))).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput(observations, rows, { reserves: held(reserveStatus(SPARE, true), reserveStatus(RESERVED, true)) })))
+    .toMatchObject({ kind: "exhausted", reserve: { accountIds: [RESERVED, SPARE] } });
+});
+
+test("seat rotation never ranks an account past its reserve", () => {
+  const fresh = (accountId: string, used: number) => {
+    const sample = codexWeekly(accountId, used);
+    sample.limits!.session = { usedPercent: 10, resetsAt: CEILING_RESET };
+    return sample;
+  };
+  const observations = [fresh(RESERVED, 20), fresh(SPARE, 50)];
+  expect(selectProjectAccount(codexInput(observations, [], { ranking: "seat" }))).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount(codexInput(observations, [], { ranking: "seat", reserves: held(reserveStatus(RESERVED, true)) })))
+    .toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput(observations, [], { ranking: "seat", reserves: held(reserveStatus(RESERVED, true), reserveStatus(SPARE, true)) })))
+    .toMatchObject({ kind: "exhausted", reserve: { accountIds: [RESERVED, SPARE] } });
+});
+
+test("a pinned account past its reserve is refused with the reason unless the operator pinned it", () => {
+  const observations = [codexWeekly(RESERVED, 40), codexWeekly(SPARE, 60)];
+  const reserves = held(reserveStatus(RESERVED, true));
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  // A pipeline stage's recorded account (forwarded) and an agent's explicit choice are refused.
+  for (const choice of [{}, { requestedChoice: "explicit" }, { requireCapacity: true }]) {
+    const refused = selectProjectAccount(codexInput(observations, rows, { reserves, requestedId: RESERVED, ...choice }));
+    expect(refused).toMatchObject({ kind: "exhausted", allowedAccountIds: [RESERVED], resetsAt: CEILING_RESET - 3_600 });
+    expect(refused.kind === "exhausted" && refused.reserve?.reason).toContain(RESERVED);
+  }
+  // The operator's own named choice goes ahead.
+  expect(selectProjectAccount(codexInput(observations, rows, { reserves, requestedId: RESERVED, requestedChoice: "explicit", reserveExempt: true })))
+    .toEqual({ kind: "available", accountId: RESERVED });
+  // An agent's explicit pick outside the pool is still refused past the reserve.
+  expect(selectProjectAccount(codexInput(observations, [codexRow(SPARE)], { reserves, requestedId: RESERVED, requestedChoice: "explicit" })))
+    .toMatchObject({ kind: "exhausted", reserve: { accountIds: [RESERVED] } });
+});
+
+test("an automatic move under rate-limit pressure parks on a target past its reserve, bound project or not", () => {
+  const observations = [codexWeekly(RESERVED, 40), codexWeekly(SPARE, 60)];
+  const admit = (bindings: AccountProjectBinding[], reserves: ReadonlyMap<string, ReserveStatus>, project: string | null = ATLAS) =>
+    admitAutomaticAccountTarget({ project, engine: "codex", targetId: RESERVED, observations, bindings, now: NOW, reserves });
+  expect(admit([codexRow(RESERVED), codexRow(SPARE)], held())).toEqual({ kind: "available", accountId: RESERVED });
+  expect(admit([codexRow(RESERVED), codexRow(SPARE)], held(reserveStatus(RESERVED, true))))
+    .toMatchObject({ kind: "exhausted", allowedAccountIds: [RESERVED, SPARE], reserve: { accountIds: [RESERVED] } });
+  expect(admit([], held(reserveStatus(RESERVED, true)), "project-unbound"))
+    .toMatchObject({ kind: "exhausted", allowedAccountIds: [RESERVED], reserve: { accountIds: [RESERVED] } });
+  // Placement of running work is continuity: a send never moves it, reserve or not.
+  expect(placedAccountHolds({ ...codexInput(observations, [codexRow(RESERVED), codexRow(SPARE)]), accountId: RESERVED, reserves: held(reserveStatus(RESERVED, true)) })).toBe(true);
+});
+
+test("the installed reserve record is read when no verdicts are passed", () => {
+  const observations = [codexWeekly(RESERVED, 90), codexWeekly(SPARE, 60)];
+  const reserves = [{ engine: "codex" as const, accountId: RESERVED, shape: "ceiling" as const, percent: 85, daytime: null, updatedAt: "2026-08-30T00:00:00.000Z" }];
+  const statuses = accountReserveStatuses("codex", [RESERVED, SPARE], observations, NOW, null, reserves);
+  expect(selectProjectAccount(codexInput(observations, [], { reserves: statuses }))).toEqual({ kind: "available", accountId: SPARE });
 });

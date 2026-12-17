@@ -323,7 +323,8 @@ export function recordedDayStartUsed(engine: BindingEngine, accountId: string, r
   const windowStart = resetsAt === null ? -Infinity : resetsAt - WEEK_S;
   const startSeconds = Math.floor(dayStart / 1_000);
   let samples;
-  try { samples = historySamples(engine, accountId, "weekly").filter(sample => sample.t >= windowStart); }
+  /* Retention is measured from the day in question, so the read never depends on the wall clock. */
+  try { samples = historySamples(engine, accountId, "weekly", startSeconds + 86_400).filter(sample => sample.t >= windowStart); }
   catch { return null; }
   const before = samples.filter(sample => sample.t <= startSeconds).at(-1);
   const after = samples.find(sample => sample.t > startSeconds);
