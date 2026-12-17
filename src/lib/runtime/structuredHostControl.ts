@@ -2,6 +2,7 @@ import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
+import { agentScopeProcesses, type BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { recordHostStop, withHostStopOrigin, type HostStopOrigin } from "./hostExit";
 import fs from "node:fs";
@@ -400,6 +401,13 @@ export interface StructuredHostTerminationDependencies {
   scopeMembers?: "all" | "verified";
   /** systemd LoadState of the recorded scope, read by `verified`. */
   scopeLoadState?(scope: AgentScopeIdentity): Promise<string>;
+  /** `verified` only: the agent's own running background commands, which this
+      termination leaves running. They are never captured or signalled, and
+      a scope that still holds nothing but them is released to them: the row
+      retires and a successor starts in its own scope. */
+  spareBackgroundCommands?: BackgroundCommandSpare | null;
+  /** Every pid the recorded scope holds, read when spared commands remain. */
+  scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
   /** Previously captured descendants whose root may have exited between retries. */
   retainedSurvivors?: readonly ProcessIdentity[];
   protectedPids?(): Set<number>;
@@ -599,6 +607,14 @@ async function terminateStructuredHostTreeFenced(
     || !sameRecordedProcessIdentity(registryCustody.process, expected))) {
     return { ok: false, status: 409, error: "structured scope belongs to a different host", remaining: [], survivors: [], stale: true };
   }
+  const spare = dependencies.scopeMembers === "verified" ? dependencies.spareBackgroundCommands ?? null : null;
+  /* The scope stays loaded while spared commands run in it. It is released
+     to them only when every process it still holds is one of them. */
+  const onlySparedRemain = async (target: AgentScopeIdentity): Promise<boolean> => {
+    if (!spare) return false;
+    const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(target);
+    return spare.covers(members, ppids());
+  };
   let scopeEnded = false;
   const endScope = async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
     if (!scope || scopeEnded) return null;
@@ -618,7 +634,7 @@ async function terminateStructuredHostTreeFenced(
           if (scope.bootEpoch !== current) throw new Error("agent scope boot identity changed");
           const state = await (dependencies.scopeLoadState
             ?? ((target: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", target.unit])))(scope);
-          if (state !== "not-found") throw new Error(VERIFIED_SCOPE_STILL_LOADED);
+          if (state !== "not-found" && !await onlySparedRemain(scope)) throw new Error(VERIFIED_SCOPE_STILL_LOADED);
         }
         const deniedAfter = await dependencies.authorizeAsync?.() ?? dependencies.authorize?.();
         if (deniedAfter) throw new Error(deniedAfter.error);
@@ -720,6 +736,19 @@ async function terminateStructuredHostTreeFenced(
         tree.push(candidate);
       }
     }
+  }
+  /* The agent's own running background commands leave the capture: they
+     are never signalled, and the group signal is given up when one of them
+     shares the engine's process group. */
+  const spared = spare ? spare.spared(tree, processParents) : new Set<number>();
+  spared.delete(pid);
+  let groupSignalAllowed = true;
+  if (spared.size > 0) {
+    if (groupLeader !== null && [...spared].some(candidate => groupOf(candidate) === groupLeader)) {
+      groupLeader = null;
+      groupSignalAllowed = false;
+    }
+    for (let index = tree.length - 1; index >= 0; index--) if (spared.has(tree[index]!)) tree.splice(index, 1);
   }
   const identities = new Map<number, ProcessIdentity>([[pid, expected]]);
   for (const retained of dependencies.retainedSurvivors ?? []) {
@@ -902,11 +931,17 @@ async function terminateStructuredHostTreeFenced(
         // setsid during the first census. Receipt I/O and writer admission let
         // it finish that transition. Ask again before choosing the signal's
         // scope, while the recorded root still proves ownership of its group.
-        if (groupLeader === null && processIdentityStatus(expected, identityProbe) === "alive" && groupOf(pid) === pid) {
+        if (groupLeader === null && groupSignalAllowed && processIdentityStatus(expected, identityProbe) === "alive" && groupOf(pid) === pid) {
           groupLeader = pid;
           let added = false;
           for (const candidate of ppids().keys()) {
             if (identities.has(candidate) || groupOf(candidate) !== groupLeader) continue;
+            if (spared.has(candidate)) {
+              // A spared command in the group: signal each captured process alone.
+              groupLeader = null;
+              groupSignalAllowed = false;
+              break;
+            }
             const identity = identityOf(candidate);
             if (identity === null) {
               if (alive(candidate)) return { ok: false, status: 409, error: `process ${candidate} identity is unknown before signalling`, remaining: survivors(), ...partialEvidence() };

@@ -1,6 +1,7 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
+import { backgroundCommandSpareFor } from "./backgroundCommandSpare";
 import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
@@ -1087,6 +1088,13 @@ async function endRecordedStructuredTree(
   const recordedDomain = startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost?.signalDomain;
   const domainProcesses = recordedDomain ? verifiedSignalDomainProcesses(recordedDomain) : [];
   if (!domainProcesses || (recordedDomain && !sameRecordedProcessIdentity(recordedDomain.native, root))) return false;
+  /* Background commands the agent's transcript still holds running (a
+     remote test-runner client an hour into its job) outlive this stop, and the
+     resumed agent reads their result. */
+  const spareBackgroundCommands = dependencies.spareBackgroundCommands !== undefined
+    ? dependencies.spareBackgroundCommands
+    : await backgroundCommandSpareFor(engine, key.sessionId,
+      startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.artifactPath, Date.now());
   let capture: StructuredTerminationCapture | null = null;
   const authorize = (): { status: 409; error: string } | null => {
     const current = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
@@ -1133,8 +1141,14 @@ async function endRecordedStructuredTree(
        during a startup retry. The row keeps the scope until systemd collects
        it, which refuses a successor beside those processes meanwhile. */
     scopeMembers: "verified",
+    spareBackgroundCommands,
   });
-  if (outcome.ok) return true;
+  if (outcome.ok) {
+    if (spareBackgroundCommands) console.error("[structured hosts] recovery left the agent's running background commands in place", {
+      key: sessionKeyId(key), pid: root.pid, source, tasks: spareBackgroundCommands.taskIds,
+    });
+    return true;
+  }
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
     (await registry.deliveryWriteOrBusy({ label: "registry.recordStructuredTerminationSurvivors" }, registry.recordStructuredTerminationSurvivors.bind(registry, key, root, outcome.survivors)));
   }
@@ -1143,7 +1157,8 @@ async function endRecordedStructuredTree(
 
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
-  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState">;
+  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState"
+  | "spareBackgroundCommands" | "scopeProcesses">;
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over
