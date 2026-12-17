@@ -1,5 +1,6 @@
 import { workspaceRoute, requestWorkspaceScope, workspaceDenied } from "@/lib/team/workspaceRoute";
 import { projectForCwd } from "@/lib/scanner/describe";
+import { taskFileProject } from "@/lib/taskAlbum/fileGrant";
 import type { promises as fsp } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -135,8 +136,13 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   const workspace = requestWorkspaceScope(req);
   /* A kept copy belongs to the project its picture lay in. */
   const kept = keptPictureProject(requested, abs);
-  const workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
-  if (workspace && !workspace.canReadFile(workspaceProject)) return workspaceDenied();
+  let workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
+  if (workspace && !workspace.canReadFile(workspaceProject)) {
+    /* A member also reads a file the named task's album names (stage scratch,
+       temp, evidence): that task's project is then the file's project. */
+    workspaceProject = await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested);
+    if (!workspaceProject) return workspaceDenied();
+  }
   /* realpath resolved every link above; a link appearing at the final
      component or at any directory above it between then and now is a race,
      refused. A FIFO does not wedge the open — its fstat below rejects it. */
