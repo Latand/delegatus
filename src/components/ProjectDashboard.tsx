@@ -41,6 +41,7 @@ import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
 import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
+import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
 import { useOrchestratorIncumbent } from "./orchestrator/useOrchestratorIncumbent";
 import { planBoardConvergence, planClose } from "./projectBoardMutations";
@@ -428,11 +429,14 @@ function ProjectDashboardView({
     ? { ...cachedSeatRead, status: null }
     : cachedSeatRead;
   const seatId = seatRead.status?.seat?.conversationId ?? null;
-  // The card and footer share the sheet's existing status read. Keep its slower
-  // poll sheet-gated, and retain the resolved identity when the sheet closes.
+  // The card and footer share the sheet's existing status read. Its slower poll
+  // runs while the seat or rotate sheet is open, and while the runtime snapshot
+  // claims a host: after a Viewer restart that claim can outlive the engine, and
+  // only this read lets the closed card show the confirmed exit.
+  const seatHostClaimed = useSeatHostClaimed({ files, conversationId: seatId, seatPath: seatRead.status?.seat?.path ?? null });
   const seatIncumbentRead = useOrchestratorIncumbent(isMobile ? project : null,
     boardIsMobileLeaf && Boolean(seatRead.status?.exists && seatId)
-      && (mobileNavState.sheet === "seat" || mobileNavState.sheet === "rotate"));
+      && (mobileNavState.sheet === "seat" || mobileNavState.sheet === "rotate" || seatHostClaimed));
   const seatIncumbent = seatIncumbentRead.incumbent?.project === project
     && seatIncumbentRead.incumbent.conversationId === seatId ? seatIncumbentRead.incumbent : null;
   const seatFile = resolveSeatFile({ files, conversationId: seatId,
