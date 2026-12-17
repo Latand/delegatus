@@ -509,7 +509,7 @@ test("a lost seat's queued deliveries reach the seat tick's replacement once eac
   // The tick's admission, bound to the lost incumbent, without the headroom
   // recheck the quota rotation tests cover; carry-over does not depend on it.
   }, null, { autonomous: true, seatRecovery: true, replacementHold: () => null,
-    automaticReplacement: { conversationId: incumbent.conversationId, seatEpoch: incumbent.seatEpoch } });
+    automaticReplacement: { conversationId: runtime.conversationId, seatEpoch: incumbent.seatEpoch } });
   let result = await rotate();
   if (result.body.code === "rotation_launch_pending") result = await rotate();
   expect(result).toMatchObject({ status: 200 });
@@ -528,7 +528,7 @@ test("a lost seat's queued deliveries reach the seat tick's replacement once eac
     expect(runtime.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
     const snapshot = runtime.registry.deliverySnapshotForOperation(record!.toOperationId!);
     const owner = snapshot.deliveryOperationOwners[record!.toOperationId!]!;
-    expect(owner.conversationId).toBe(successor.conversationId);
+    expect(owner.conversationId as string).toBe(successor.conversationId);
     return { owner, held: snapshot.heldDeliveries[owner.deliveryId]?.text };
   });
   // The successor is idle, so it may already have taken the first of them
