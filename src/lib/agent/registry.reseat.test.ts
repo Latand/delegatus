@@ -321,10 +321,9 @@ test("a launch settled during a conversation reseat or an engine drain is never 
     expectedRevision: store.engineRouting("codex").revision,
   });
   const second = beginLegacySpawnReceiptFixture(store, "codex", "/repo/checkout");
-  expect(store.settleSpawn(second.launchId, spawnEntry("019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327", "/sessions/settled-during-drain.jsonl")).kind).toBe("settled");
-  const settledDuringDrain = store.conversationForPath("/sessions/settled-during-drain.jsonl")!;
-  expect(settledDuringDrain.migration).toBeNull();
-  expect(settledDuringDrain.generations.at(-1)?.accountId).toBe("limited");
+  const duringDrain = store.settleSpawn(second.launchId, spawnEntry("019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327", "/sessions/settled-during-drain.jsonl"));
+  expect(duringDrain).toMatchObject({ kind: "settled", entry: { accountId: "limited" } });
+  expect(store.conversationForPath("/sessions/settled-during-drain.jsonl")!.migration).toBeNull();
   expect(store.snapshot().migrationIntents[drainIntent.id]).toMatchObject({ targetId: "engine-target" });
 });
 
