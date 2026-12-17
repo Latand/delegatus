@@ -1776,6 +1776,7 @@ export const uk: Record<keyof typeof en, Message> = {
   // Human receipt reasons (issue #247 §7)
   "receipt.human.deadHost": "хост агента помер",
   "receipt.human.staleKey": "ключ доставки застарів",
+  "receipt.human.noRunningTurn": "не було ходу, який можна перервати",
   "receipt.human.duplicate": "вже доставлено",
   "receipt.human.turnActive": "агент посеред ходу",
   "receipt.human.switchingAccounts": "Перемикається акаунт — повідомлення піде одразу після цього",

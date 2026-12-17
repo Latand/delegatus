@@ -5900,13 +5900,15 @@ describe("ClaudeStreamBrokerHost", () => {
     expect(confirmed).toEqual({ outcome: "turn-started", turnId: "utf8-replay" });
   });
 
+  /* A `steer-or-queue` follow-up to a running turn joins it at the next tool
+     boundary (structuredDeliveryQueue.longToolTurn.test.ts), so it stays
+     deferred here only behind a permission wait. */
   test.each([
     { policy: "queue", pathway: "completed", predecessorOrigin: "agent" },
-    { policy: "steer-or-queue", pathway: "completed", predecessorOrigin: "agent" },
     { policy: "queue", pathway: "permission-answered", predecessorOrigin: "agent" },
     { policy: "steer-or-queue", pathway: "permission-expired", predecessorOrigin: "agent" },
     ...(["agent", "operator", "absent"] as const).flatMap(predecessorOrigin =>
-      (["queue", "steer-or-queue"] as const).flatMap(policy =>
+      (["queue"] as const).flatMap(policy =>
         (["operator-during-turn", "operator-during-permission"] as const).map(pathway => ({ policy, pathway, predecessorOrigin })))),
   ] as const)("review: an operator send reaches past deferred follow-ups without interrupting: $policy / $pathway / $predecessorOrigin", async ({ policy, pathway, predecessorOrigin }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-contained-"));
@@ -6009,6 +6011,32 @@ describe("ClaudeStreamBrokerHost", () => {
           expect(journal.operationResult(`answer-${batch}`)?.receipt.status).toBe("answered");
         }
         result(); await idle();
+        if (policy === "steer-or-queue") {
+          /* Released, the first follow-up starts a turn and the rest join it
+             one at a time, in order, without interrupting it. */
+          const echoed = new Set<string>();
+          const status = (command: (typeof commands)[number]) => journal.operationResult(command.operationId)?.receipt.status;
+          for (let round = 0; round < 20 && queued.some(command => status(command) !== "delivered"); round++) {
+            let drained = false;
+            const draining = queue.drain().finally(() => { drained = true; });
+            for (let attempt = 0; attempt < 400 && !drained; attempt++) {
+              for (const command of queued) {
+                if (!echoed.has(command.operationId) && users().some(frame => JSON.stringify(frame.message).includes(command.text))) {
+                  echoed.add(command.operationId); echo(command);
+                }
+              }
+              await Bun.sleep(5);
+            }
+            await draining;
+          }
+          expect(queued.map(command => journal.operationResult(command.operationId)?.receipt))
+            .toEqual(queued.map(() => expect.objectContaining({ status: "delivered", turnId: queued[0]!.operationId })));
+          expect(users().slice(written).map(frame => queued.findIndex(command => JSON.stringify(frame.message).includes(command.text))))
+            .toEqual([0, 1, 2]);
+          expect(child.inputs.filter(frame => frame.type === "control_request")).toHaveLength(0);
+          result(); await idle();
+          continue;
+        }
         for (const command of queued) {
           await deliver(command);
           const count = users().length;
