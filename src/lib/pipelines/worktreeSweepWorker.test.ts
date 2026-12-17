@@ -1049,7 +1049,8 @@ test("an error thrown by another bundled copy of the sweep errors is classified 
   // The production server bundles sweepWalkAdmission once per Next layer and
   // keeps one worker on globalThis, so the class that threw is often not the
   // class a catch compares against. A query specifier loads a second copy.
-  const copy = await import("./sweepWalkAdmission.ts?bundled-copy") as typeof import("./sweepWalkAdmission");
+  const specifier: string = "./sweepWalkAdmission.ts?bundled-copy";
+  const copy = await import(specifier) as typeof import("./sweepWalkAdmission");
   expect(copy.SweepWalkDeferred).not.toBe(SweepWalkDeferred);
   expect(new copy.SweepWalkDeferred("memory")).toBeInstanceOf(SweepWalkDeferred);
   expect(new SweepWalkDeferred("memory")).toBeInstanceOf(copy.SweepWalkDeferred);

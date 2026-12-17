@@ -2404,7 +2404,7 @@ test("retained-link seeding walks each physical checkout once with its own visit
     peakSeen = Math.max(peakSeen, seen.size);
     return 0;
   };
-  const roots = [{ via: "", anchor: "/", path: "/" }];
+  const roots = [{ via: "", anchor: { pid: process.pid, namespace: "fixture" }, path: "/" }];
   const linked = new Set<string>();
   expect(await seedRetainedLinks(roots, [first, alias, second, path.join(root, "absent")], measure, linked)).toBe(2);
   expect(walks.map(walk => walk.directory)).toEqual([first, second]);
