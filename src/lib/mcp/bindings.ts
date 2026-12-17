@@ -154,7 +154,7 @@ import {
 import type { AttentionRequestV1, FocusIntent, FocusTarget, ZoomIntent } from "@/lib/attention/types";
 import { applyBoardCommand } from "@/lib/board/command";
 import { boardFor } from "@/lib/board/store";
-import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
+import { conversationDeliverabilityWithQueue } from "@/lib/conversation/deliverability";
 import { backoffDelayMs, DeadlineExceededError, deadlineSignal, systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { getFlowsWithPresets } from "@/lib/flows/store";
 import { pollLifecycleDigest, type LifecycleDigestRequest } from "@/lib/lifecycle/digest";
@@ -4060,7 +4060,7 @@ async function conversationDeliverability(
   if (!conversationId && !transcriptPath) {
     throw new Error("conversationId or transcriptPath is required");
   }
-  const result = await conversationDeliverabilityFromRecord(dependencies.registrySnapshot(), {
+  const result = await conversationDeliverabilityWithQueue(dependencies.registrySnapshot(), {
     conversationId,
     transcriptPath,
   });
@@ -9783,7 +9783,7 @@ async function recoverSpawn(
   }
   let receipts = registryRowsMatching(snapshot, "receipts", "clientAttemptId", key);
   if (receipts.length === 0) {
-    if (legacy || !args || typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
+    if (legacy || !args) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -9810,6 +9810,8 @@ async function recoverSpawn(
       if (existingFence.requestDigest === requestDigest || existingFence.requestDigest === unstampedDigest) return fencedEvidence(existingFence);
       return unknown("the downstream admission fence contradicts the bound request");
     }
+    // A durable fence settles any request; only the probe needs a named role.
+    if (typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
     if (launcherRefused) return unknown("the deployer launcher could not be verified for the spawn admission probe");
     let probe: Record<string, unknown>;
     try {

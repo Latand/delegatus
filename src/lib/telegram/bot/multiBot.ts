@@ -20,7 +20,44 @@ export interface PostingAuthority {
   publicationPlan?: Record<number, boolean>;
   beforeBot?: (bot: PostingBot) => Promise<void>;
   senderId?: string;
+  /** Re-send a pending send to the clone that started it (`senderId`) under
+      its recorded key, which Celestia deduplicates. A receipt settles the
+      claim. A refusal of this retry cannot settle the earlier attempt, which
+      may have been lost after Celestia admitted it, so no other sender runs;
+      the one exception is a front end's 413 (`resumeProvesUnsent`). */
+  resumeClone?: boolean;
 }
+
+/** The Bot API's upload limit for a file sent by a direct bot. */
+export const BOT_API_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
+
+/** A file a direct bot cannot upload is refused before anything is sent. */
+export function directUploadRefusal(params: Record<string, unknown>): TelegramBotError | null {
+  for (const field of ["video", "document", "photo"] as const) {
+    const file = params[field];
+    if (file instanceof Blob && file.size > BOT_API_UPLOAD_MAX_BYTES)
+      return new TelegramBotError("document_too_large", `The file is ${(file.size / 1048576).toFixed(1)} MB and a direct bot can upload at most 50 MB, so nothing was sent`);
+  }
+  return null;
+}
+
+/** A front end's 413 refuses an upload by its declared length before Relay
+    reads the key. The earlier attempt under this key carried the same file,
+    so it could have reached Relay only under a larger limit that has since
+    been lowered; the retry therefore settles as unsent and may fall back
+    under the usual refusal rules. */
+const resumeProvesUnsent = (result: Extract<BotCallResult, { ok: false }>) =>
+  result.classified?.reason === "front_end_too_large" && result.classified.fallback;
+
+/** Why a refused retry leaves the earlier attempt unsettled. */
+function resumeRefusal(result: Extract<BotCallResult, { ok: false }>): string {
+  return result.classified?.reason === "front_end_too_large"
+    ? "The clone relay's front end refused this retry's upload as too large (HTTP 413) before Celestia could look up the earlier attempt"
+    : `Celestia refused this retry (${sendFailure(result).code}), which does not show whether the earlier attempt posted`;
+}
+
+/** The advice for a resumed clone send that cannot be settled now. */
+const RESUME_UNSETTLED = "The earlier send under this clientRequestId may already be posted. Check the chat; if the post is not there, send it again under a new clientRequestId";
 
 export type PostingBot = TelegramPostingBot & { id: string; transport: BotTransport; clone?: CloneRoute };
 export type BotAttempt = TelegramBotRefusal & { botId: string };
@@ -274,6 +311,10 @@ export class BotSelector {
     let pinned = false;
     let publicationTarget: PublicationTarget | null = null;
     let clonePreflightRefusal: { route: CloneRoute; reason: string } | null = null;
+    const resume = authority?.resumeClone === true && !!authority.senderId?.startsWith("clone:");
+    // Cleared once the resumed clone proves its key unused; then the normal
+    // refusal rules (including fallback) apply.
+    let resumeOpen = resume;
     const attempts: BotAttempt[] = [];
     const available = (bot: PostingBot) => bot.clone ? this.clones?.valid(bot.clone, chat.chatId) === true : this.bots().some(b => b.id === bot.id);
     const assignedBot = () => this.assignedBot(chat.chatId);
@@ -288,6 +329,14 @@ export class BotSelector {
       }); } catch {
         throw new TelegramBotError("send_uncertain", "the delivery outcome could not be recorded; keep the same send key to avoid a duplicate");
       }
+    };
+    const resumeUnsettled = async (why: string, result?: Extract<BotCallResult, { ok: false }>) => {
+      await delivery("uncertain");
+      const seconds = result?.classified?.code === "rate_limited" ? result.retryAfterSeconds ?? 1 : null;
+      // A rate limit passes; the same key can settle the send after the wait.
+      return new TelegramBotError("send_uncertain", seconds !== null
+        ? `Celestia is rate-limiting sends, so the earlier send under this clientRequestId was not re-checked; retry with the same clientRequestId after ${seconds} s`
+        : `${why}. ${RESUME_UNSETTLED}`, { refusals: publicRefusals(attempts), ...(seconds !== null ? { retryAfterSeconds: seconds } : {}) });
     };
     const record = async (bot: Pick<PostingBot, "id" | "name" | "username">, error: TelegramBotError, source: "send" | "check") => {
       const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
@@ -340,6 +389,7 @@ export class BotSelector {
       if (pinned && selected) {
         authorize(selected, params.chat_id);
         const result = await dispatch<T>(selected, method, params, options);
+        if (!result.ok && resumeOpen && selected.clone && result.kind === "http") throw await resumeUnsettled(resumeRefusal(result), result);
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
@@ -352,7 +402,8 @@ export class BotSelector {
         return result;
       }
       const assigned = await assignedBot();
-      const bots = this.orderedBots(chat, connected, assigned, retryBot).filter(bot => !authority?.senderId || authority.senderId === bot.id);
+      // A resumed clone send keeps direct bots in reserve for a proven unsent key.
+      const bots = this.orderedBots(chat, connected, assigned, retryBot).filter(bot => !authority?.senderId || authority.senderId === bot.id || resume);
       const candidates: Array<{ bot: PostingBot; checked?: boolean; membership?: Membership | null }> = bots.map(bot => ({ bot }));
       if (this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
         const publicationKind = chat.type === "private" ? authority?.publicationKind : undefined;
@@ -415,8 +466,14 @@ export class BotSelector {
           candidates.length = 0;
         }
       }
+      if (resume && !candidates.some(candidate => candidate.bot.clone)) {
+        throw await resumeUnsettled(clonePreflightRefusal
+          ? `The paired clone that started this send ${clonePreflightRefusal.reason}, so Celestia cannot be asked about it now`
+          : "The paired clone that started this send is no longer this chat's verified route, so Celestia cannot be asked about it");
+      }
       for (const candidate of candidates) {
         const bot = candidate.bot;
+        if (resumeOpen && !bot.clone) continue;
         // A Relay round trip can outlive a private chat's membership change.
         // Refresh Bot API eligibility after that await, immediately before dispatch.
         const membership = candidate.checked ? candidate.membership ?? null : bot.tokenState === "rejected" ? null
@@ -438,6 +495,11 @@ export class BotSelector {
         }
         authorize(bot, chat.chatId);
         if (!available(bot)) continue;
+        const tooLarge = bot.clone ? null : directUploadRefusal(params);
+        if (tooLarge) {
+          await record(bot, tooLarge, "check");
+          continue;
+        }
         if (!bot.clone && authority?.beforeBot) {
           try { await authority.beforeBot(bot); }
           catch (error) {
@@ -484,6 +546,10 @@ export class BotSelector {
           await delivery("uncertain");
           return result;
         }
+        // A refusal speaks for this request only. Celestia marks pre-ledger
+        // refusals unused too, so it cannot settle an earlier lost attempt.
+        if (resumeOpen && !resumeProvesUnsent(result)) throw await resumeUnsettled(resumeRefusal(result), result);
+        resumeOpen = false;
         if (result.migrateToChatId) { retryBot = bot.id; return result; }
         const error = sendFailure(result);
         if (!mayFallback(result, error.code)) {
@@ -498,6 +564,7 @@ export class BotSelector {
         if (bot.clone) await delivery("refused");
         if (!bot.clone) await refreshRefusal(bot, result, error);
       }
+      if (resumeOpen) throw await resumeUnsettled("The paired clone that started this send could not be reached for this retry");
       if (clonePreflightRefusal && !attempts.some(attempt => attempt.botId === clonePreflightRefusal!.route.id)) {
         const { route, reason } = clonePreflightRefusal;
         await record({ id: route.id, name: route.name, username: null },
@@ -547,6 +614,10 @@ export class BotSelector {
       });
       throw new TelegramBotError(first?.code ?? "bot_not_in_chat", first?.reason ?? "no connected bot can post here", { refusals: publicRefusals(attempts) });
       } catch (error) {
+        if (resumeOpen && error instanceof TelegramBotError && error.code !== "send_uncertain") {
+          // A local refusal says nothing about the earlier attempt: keep the claim pending.
+          throw await resumeUnsettled(`This retry stopped before Celestia could check its key: ${error.message}`);
+        }
         if (!pinned && error instanceof TelegramBotError && error.code === "chat_not_allowed") {
           await outboundState(this.store.filename, true, db => {
             db.query("UPDATE sends SET state='failed', error_code=? WHERE caller_key=? AND client_request_id=? AND state='pending'")
