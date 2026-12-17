@@ -3521,7 +3521,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         if (this.replaysMessage(messageId, userUuid, true)) { this.rememberReplay(messageId, userUuid); return "pass"; }
         // No stored proof says whose message this is. Only the result that answers its input can: the message
         // waits for it, under the sequence's one deadline, and a result that is not history releases it live.
-        if (idsAgree && userUuid !== null && held.awaiting === null && (roomFor || pinned)) return "await";
+        // Another frame of that same message and input (a further content block) waits with it.
+        if (idsAgree && userUuid !== null && (held.awaiting === null || held.awaiting.userUuid === userUuid) && (roomFor || pinned)) return "await";
       }
     }
     return "live";
@@ -3539,7 +3540,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     if (act === "await") {
       this.holdFrame(held, line, true);
-      held.stopped = true;
+      // The assistant frame does not end the stream it belongs to: its deltas and its stop still follow in the
+      // current wire order and stay the sequence's own until the result decides it. A stream that was only ever
+      // a whole message began stopped.
       held.awaiting = { userUuid: stringField(message, "user_message_uuid")! };
       return true;
     }

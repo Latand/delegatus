@@ -2509,14 +2509,25 @@ describe("ClaudeStreamBrokerHost", () => {
       events.append(sessionId, { kind: "turn-ended", turnId: "legacy-input", status: "completed", claudeResultUuid: result, seq: 3 });
       events.append(sessionId, { kind: "session-status", status: "idle", seq: 4 });
     };
-    const answer = (frames: FakeClaude, { sessionId, message, input }: Ids, form: "assistant" | "stream") => {
-      if (form === "stream") {
+    /** `stream`: the stop ahead of the full message; `current`: the CLI's own order, the full message ahead of the stop; `blocks`: two full messages of one stream, then the stop. */
+    type Form = "assistant" | "stream" | "current" | "blocks";
+    const answer = (frames: FakeClaude, { sessionId, message, input }: Ids, form: Form) => {
+      if (form !== "assistant") {
         frames.emitJson(streamStart(sessionId, message));
         frames.emitJson(streamText(sessionId, "replayed"));
+      }
+      if (form === "stream") frames.emitJson(streamStop(sessionId));
+      frames.emitJson(assistantFrame(sessionId, message, input, "replayed"));
+      if (form === "blocks") {
+        frames.emitJson(streamText(sessionId, "again"));
+        frames.emitJson(assistantFrame(sessionId, message, input, "again"));
+      }
+      if (form === "current" || form === "blocks") {
+        frames.emitJson({ type: "stream_event", session_id: sessionId, event: { type: "message_delta", delta: { stop_reason: "end_turn" } } });
         frames.emitJson(streamStop(sessionId));
       }
-      frames.emitJson(assistantFrame(sessionId, message, input, "replayed"));
     };
+    const forms: Form[] = ["assistant", "stream", "current", "blocks"];
     const closing = (frames: FakeClaude, { sessionId, result, input }: Ids) =>
       frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: result, user_message_uuid: input, result: "done" });
     const ends = (home: string, sessionId: string) => terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid ?? null]);
@@ -2562,14 +2573,14 @@ describe("ClaudeStreamBrokerHost", () => {
       expect(deltaText(home, known.sessionId)).toBe("");
     };
 
-    test.each(["assistant", "stream"] as const)("a %s replay answered by that result during discovery opens no turn and writes no text", async form => {
+    test.each(forms)("a %s replay answered by that result during discovery opens no turn and writes no text", async form => {
       await replayCase(({ frames, ids: known }) => { answer(frames, known, form); closing(frames, known); }, "discovery", async context => {
         await idleAndOnlyThePriorTurn(context);
         await liveTurnCloses(context);
       });
     });
 
-    test.each(["assistant", "stream"] as const)("the result ahead of its %s replay during discovery names the replay's input", async form => {
+    test.each(forms)("the result ahead of its %s replay during discovery names the replay's input", async form => {
       await replayCase(({ frames, ids: known }) => { closing(frames, known); answer(frames, known, form); }, "discovery", async context => {
         await idleAndOnlyThePriorTurn(context);
       });
@@ -2592,6 +2603,35 @@ describe("ClaudeStreamBrokerHost", () => {
         expect(await host.health()).toMatchObject({ status: "idle" });
         await liveTurnCloses({ home, ids: known, child, host });
       });
+    });
+
+    test.each(["stream", "current", "blocks"] as const)("a %s replay released by a fresh result writes every frame live, in order, and closes once", async form => {
+      await replayCase(({ frames, ids: known }) => {
+        answer(frames, known, form);
+        frames.emitJson({ type: "result", subtype: "success", session_id: known.sessionId, uuid: crypto.randomUUID(), user_message_uuid: known.input, result: "done" });
+      }, "discovery", async ({ home, ids: known, host }) => {
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        expect(startsOf(home, known.sessionId)).toEqual(["legacy-input", backgroundTurnFor(known.sessionId, known.message)]);
+        expect(deltaText(home, known.sessionId)).toContain(form === "blocks" ? "replayedagai" : "replayed");
+        expect(terminals(home, known.sessionId)).toHaveLength(2);
+        expect(terminals(home, known.sessionId).at(-1)).toMatchObject({ status: "completed" });
+      });
+    });
+
+    test("the stream's own frames behind a held full message stay held until the deadline releases them live", async () => {
+      const clock = deadlineClock(40);
+      try {
+        await replayCase(({ frames, ids: known }) => answer(frames, known, "current"), "discovery", async ({ home, ids: known, child, host }) => {
+          expect(deltaText(home, known.sessionId)).toBe("");
+          expect(startsOf(home, known.sessionId)).toEqual(["legacy-input"]);
+          setSystemTime(new Date(clock.origin + 40));
+          clock.armed[0]!.fire();
+          await handledThroughMarker(child, home, known.sessionId);
+          expect(deltaText(home, known.sessionId)).toContain("replaye");
+          expect(startsOf(home, known.sessionId)).toEqual(["legacy-input", backgroundTurnFor(known.sessionId, known.message)]);
+          await freshResultClosesTurn(child, home, known.sessionId, host);
+        }, { heldStreamMs: 40 }, false);
+      } finally { clock.restore(); }
     });
 
     test("a replayed result does not end a live turn that answers a different input", async () => {
