@@ -290,7 +290,7 @@ test("a conversation reseat never reuses or retargets the single engine drain in
   expect(store.upsertMigrationIntent("codex", "engine-target", "manual", "engine-drain-repeat").id).toBe(engineIntent.id);
 });
 
-test("a new spawn during a conversation reseat is never adopted into the drain", () => {
+test("a launch settled during a conversation reseat or an engine drain is never adopted into it", () => {
   const { store, id } = seededRegistry("off", registryFile());
   store.requestConversationReseat(id, "healthy");
 
@@ -310,9 +310,10 @@ test("a new spawn during a conversation reseat is never adopted into the drain",
   expect(settled.kind).toBe("settled");
   expect(store.conversationForPath("/sessions/unrelated-spawn.jsonl")!.migration).toBeNull();
 
-  /* The engine-wide contract is untouched: once a real engine drain is
-     active, a spawn born on the departed account is still adopted. */
-  store.commitMigrationIntent({
+  /* An engine-wide drain does not adopt it either: settling a launch never
+     moves its conversation to another account, because nothing moves a
+     conversation unless someone names it. */
+  const drainIntent = store.commitMigrationIntent({
     engine: "codex",
     targetId: "engine-target",
     origin: "manual",
@@ -320,8 +321,11 @@ test("a new spawn during a conversation reseat is never adopted into the drain",
     expectedRevision: store.engineRouting("codex").revision,
   });
   const second = beginLegacySpawnReceiptFixture(store, "codex", "/repo/checkout");
-  expect(store.settleSpawn(second.launchId, spawnEntry("019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327", "/sessions/adopted-spawn.jsonl")).kind).toBe("settled");
-  expect(store.conversationForPath("/sessions/adopted-spawn.jsonl")!.migration).toMatchObject({ targetId: "engine-target" });
+  expect(store.settleSpawn(second.launchId, spawnEntry("019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327", "/sessions/settled-during-drain.jsonl")).kind).toBe("settled");
+  const settledDuringDrain = store.conversationForPath("/sessions/settled-during-drain.jsonl")!;
+  expect(settledDuringDrain.migration).toBeNull();
+  expect(settledDuringDrain.generations.at(-1)?.accountId).toBe("limited");
+  expect(store.snapshot().migrationIntents[drainIntent.id]).toMatchObject({ targetId: "engine-target" });
 });
 
 test("a stale engine intent cannot adopt a future spawn", () => {

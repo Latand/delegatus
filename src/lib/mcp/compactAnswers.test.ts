@@ -849,10 +849,13 @@ test("account_limits answers each account's windows and tiers, narrowed by engin
       now,
     }),
   } as never);
+  /* Unpinned work in the project stays on the configured account even though
+     the other bound account has more headroom on the model's tier: a limit
+     notifies, it never moves work between accounts. */
   const selected = await selectedBindings.account_limits({ clientRequestId: "limits-next-choice", engine: "claude" }) as { accounts: Array<{ accountId: string; active: boolean; nextChosen?: boolean }> };
   expect(selected.accounts).toEqual([
-    expect.objectContaining({ accountId: "a", active: true, nextChosen: false }),
-    expect.objectContaining({ accountId: "b", active: false, nextChosen: true }),
+    expect.objectContaining({ accountId: "a", active: true, nextChosen: true }),
+    expect.objectContaining({ accountId: "b", active: false, nextChosen: false }),
   ]);
 });
 

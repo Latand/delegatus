@@ -3288,7 +3288,7 @@ describe("agent registry", () => {
     expect(restarted.receipts.legacy?.conversationId.startsWith("conversation_")).toBe(true);
   });
 
-  test("keeps birth-account provenance while attaching an active migration intent", () => {
+  test("keeps birth-account provenance and attaches no migration when a launch settles during an engine switch", () => {
     const store = registry();
     const receipt = store.beginSpawnRequest({ engine: "codex", cwd: "/repo", accountId: "birth" });
     if (receipt.kind !== "created") throw new Error("expected create");
@@ -3298,7 +3298,10 @@ describe("agent registry", () => {
 
     const settled = store.settleSpawn(receipt.receipt.launchId, spawnEntry(path, "target"));
 
-    expect(settled).toMatchObject({ kind: "settled", entry: { accountId: "birth" }, conversation: { migration: { intentId: intent.id, targetId: "target" } } });
+    expect(settled).toMatchObject({ kind: "settled", entry: { accountId: "birth" }, conversation: { migration: null } });
+    if (settled.kind !== "settled") throw new Error("expected settled");
+    expect(settled.conversation.generations.at(-1)?.accountId).toBe("birth");
+    expect(store.snapshot().migrationIntents[intent.id]).toMatchObject({ targetId: "target" });
   });
 });
 

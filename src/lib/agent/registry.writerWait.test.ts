@@ -487,10 +487,30 @@ for (const engine of ["claude", "codex"] as const) {
   test(engine + " rejects the retired automatic switching policy without opening the writer", async () => {
     const { NextRequest } = await import("next/server");
     const { PATCH } = engine === "claude" ? await import("@/app/api/accounts/claude/policy/route") : await import("@/app/api/accounts/codex/policy/route");
-    const response = await PATCH(new NextRequest("http://localhost/api/accounts/" + engine + "/policy", {
-      method: "PATCH", body: JSON.stringify({ automaticSwitching: true }),
+    const directory = fs.mkdtempSync(path.join(root, `retired-policy-${engine}-`));
+    const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    const holder = registryLockHolder(path.join(directory, "registry.sqlite"));
+    const policyWrite = (headers: Record<string, string>) => PATCH(new NextRequest(`http://localhost/api/accounts/${engine}/policy`, {
+      method: "PATCH", headers: { host: "localhost", "content-type": "application/json", ...headers },
+      body: JSON.stringify({ automaticSwitching: true, expectedRevision: 0 }),
     }));
-    expect(response.status).toBe(410);
+    setAgentRegistryForTests(registry);
+    try {
+      // A child holds the registry writer: a route that still wrote the
+      // policy would wait for it, and the answer below would not arrive.
+      await holder.hold();
+      const response = await policyWrite({});
+      expect(response.status).toBe(410);
+      expect(await response.json()).toEqual({ error: "Automatic account switching has retired" });
+
+      // A cross-site page still gets the same-origin refusal first.
+      const crossSite = await policyWrite({ origin: "https://attacker.example", "sec-fetch-site": "cross-site" });
+      expect(crossSite.status).toBe(403);
+    } finally {
+      await holder.close();
+      setAgentRegistryForTests(null);
+      registry.close();
+    }
   });
 }
 

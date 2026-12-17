@@ -1161,7 +1161,7 @@ export async function bindStructuredDeliveryQueue(
         /* Asked at the first lost wake, so its record can name the cause when
            nothing in this process claims a send left assigned. The pass runs
            on a later microtask, after every note below is written. */
-        let drainAvailable: boolean | null = null;
+        let recoveryAvailable: boolean | null = null;
         for (const record of records) {
           let reservation: HeldDelivery | null = null;
           try {
@@ -1178,15 +1178,15 @@ export async function bindStructuredDeliveryQueue(
             recordWait(progressStore, registry, reservation, { reason: "switching-accounts" });
             continue;
           }
-          drainAvailable ??= requestDeliveryRecoveryTick();
+          recoveryAvailable ??= requestDeliveryRecoveryTick();
           progressStore.note(record.operationId, record.conversationId, {
             waitReason: "wake-lost",
-            detail: drainAvailable ? "no delivery pass reached it when due" : DELIVERY_RECOVERY_ABSENT,
+            detail: recoveryAvailable ? "no delivery pass reached it when due" : DELIVERY_RECOVERY_ABSENT,
             nextWakeMs: DELIVERY_RECOVERY_INTERVAL_MS,
           });
           lost = true;
         }
-        if (lost && drainAvailable === false) {
+        if (lost && recoveryAvailable === false) {
           controllerDiagnosticError("[structured delivery] accepted sends wait for a delivery recovery this process does not run", {
             operations: records.length,
           });
