@@ -17,12 +17,29 @@ const REPO = path.resolve(import.meta.dir, "../..");
 const LEASE_ENTRY = path.join(REPO, "bin", "helper-lease.mjs");
 const owned: Array<{ pid: number; startIdentity: string }> = [];
 
-afterAll(() => {
+/** Still the process recorded at launch, and not yet exited (a zombie has). */
+const running = (entry: { pid: number; startIdentity: string }) =>
+  procBackend.processIdentity(entry.pid) === entry.startIdentity && !procBackend.processExited(entry.pid);
+
+/* Every recorded process is signalled, then awaited: the preload's ownership
+   teardown runs right after this hook, and a child still exiting from a
+   SIGKILL it has not yet acted on counts there as a survivor. */
+afterAll(async () => {
   for (const entry of owned) {
     if (procBackend.processIdentity(entry.pid) === entry.startIdentity) { try { process.kill(entry.pid, "SIGKILL"); } catch { /* already gone */ } }
   }
+  const deadline = Date.now() + 8_000;
+  while (owned.some(running) && Date.now() < deadline) await Bun.sleep(25);
   fs.rmSync(SANDBOX, { recursive: true, force: true });
-});
+  const survivors = owned.filter(running).map(entry => entry.pid);
+  if (survivors.length) throw new Error(`recorded test processes outlived SIGKILL: ${survivors.join(", ")}`);
+}, 15_000);
+
+/** Records a process this file started, by the identity it had when first seen. */
+function own(pid: number): void {
+  const identity = pid > 1 ? procBackend.processIdentity(pid) : null;
+  if (identity) owned.push({ pid, startIdentity: identity });
+}
 
 /** A helper program that starts a child, reports both pids, and waits. */
 function waitingHelper(file: string, report: string): string {
@@ -43,10 +60,7 @@ async function readReport(report: string, ms = 8_000): Promise<{ helper: number;
   while (Date.now() < deadline) {
     try {
       const parsed = JSON.parse(fs.readFileSync(report, "utf8")) as { helper: number; child: number };
-      for (const pid of [parsed.helper, parsed.child]) {
-        const identity = procBackend.processIdentity(pid);
-        if (identity) owned.push({ pid, startIdentity: identity });
-      }
+      for (const pid of [parsed.helper, parsed.child]) own(pid);
       return parsed;
     } catch { await Bun.sleep(25); }
   }
@@ -71,7 +85,7 @@ async function startViewer(name: string, body: string[], options: { cwd?: string
     stdio: ["ignore", "pipe", "inherit"],
     env: { ...process.env, ...options.env },
   });
-  owned.push({ pid: viewer.pid!, startIdentity: procBackend.processIdentity(viewer.pid!)! });
+  own(viewer.pid!);
   const line = await Promise.race([
     new Promise<Record<string, number>>((resolve) => {
       let buffered = "";
@@ -82,10 +96,7 @@ async function startViewer(name: string, body: string[], options: { cwd?: string
     }),
     Bun.sleep(8_000).then(() => { throw new Error(`${name} never reported`); }),
   ]);
-  for (const pid of Object.values(line)) {
-    const identity = pid > 1 ? procBackend.processIdentity(pid) : null;
-    if (identity) owned.push({ pid, startIdentity: identity });
-  }
+  for (const pid of Object.values(line)) own(pid);
   return { viewer, line };
 }
 
@@ -125,15 +136,17 @@ test.if(process.platform === "linux")("a transcript search index worker ends whe
   const report = path.join(SANDBOX, "index.json");
   waitingHelper(path.join(cwd, "src", "lib", "transcriptSearchIndex.worker.ts"), report);
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
-  /* A v4 index without its search index: a search schedules the worker. */
+  /* A v4 index without its search index: a search schedules the worker. Its
+     messages table carries body_hash, as every index from v2 on does; one
+     without it is upgraded inline by the Viewer and starts no worker. */
   const { Database } = await import("bun:sqlite");
   const db = new Database(path.join(state, "transcript-search.sqlite"));
-  db.exec("PRAGMA user_version = 4;");
+  db.exec("CREATE TABLE transcript_messages (id INTEGER PRIMARY KEY, body TEXT NOT NULL, body_hash TEXT NOT NULL); PRAGMA user_version = 4;");
   db.close();
   const { viewer, line } = await startViewer("indexing-viewer", [
     "import { spawn } from 'node:child_process';",
     `const { searchTranscripts } = await import(${JSON.stringify(path.join(REPO, "src/lib/search/transcriptSearch.ts"))});`,
-    "try { searchTranscripts({ query: 'cobalt', order: 'relevance' }); } catch { /* the stand-in index has no tables */ }",
+    "try { searchTranscripts({ query: 'cobalt', order: 'relevance' }); } catch { /* the stand-in index has no search tables */ }",
     ...AGENT,
     "process.stdout.write(JSON.stringify({ agent: agent.pid }) + '\\n');",
   ], { cwd, env: { LLV_STATE_DIR: state, LLV_HELPER_LEASE_ENTRY: LEASE_ENTRY } });
@@ -156,6 +169,7 @@ test.if(process.platform === "linux")("a helper ends when its Viewer hands relea
   let guardian;
   try {
     guardian = spawnLeasedHelper("release-helper", { command: process.execPath, args: [program], cwd: SANDBOX, env: process.env }, state);
+    own(guardian.pid!);
   } finally {
     if (oldPort === undefined) delete process.env.PORT; else process.env.PORT = oldPort;
   }
@@ -173,6 +187,7 @@ test("a helper that finishes passes its status through and leaves no record", as
   const state = path.join(SANDBOX, "status-state");
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
   const guardian = spawnLeasedHelper("status-helper", { command: process.execPath, args: ["-e", "setTimeout(() => process.exit(7), 200)"], cwd: SANDBOX, env: process.env }, state);
+  own(guardian.pid!);
   const code = await new Promise<number | null>((resolve) => guardian.once("exit", (status) => resolve(status)));
   expect(code).toBe(7);
   expect(fs.existsSync(path.join(state, "helpers")) ? fs.readdirSync(path.join(state, "helpers")) : []).toEqual([]);
@@ -185,6 +200,7 @@ test.if(process.platform === "linux")("a signal to the guardian ends the helper'
   const report = path.join(SANDBOX, "signal.json");
   const program = waitingHelper(path.join(SANDBOX, "signal", "helper.mjs"), report);
   const guardian = spawnLeasedHelper("signal-helper", { command: process.execPath, args: [program], cwd: SANDBOX, env: process.env }, state);
+  own(guardian.pid!);
   const exited = new Promise((resolve) => guardian.once("exit", resolve));
   const helper = await readReport(report);
   guardian.kill("SIGINT");
@@ -297,7 +313,7 @@ test.if(process.platform === "linux")("a self-update step's group ends with the 
   const viewer = spawn(process.execPath, [script], viewerGenerationSpawnOptions({
     cwd: REPO, stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, LLV_STATE_DIR: state },
   }));
-  owned.push({ pid: viewer.pid!, startIdentity: procBackend.processIdentity(viewer.pid!)! });
+  own(viewer.pid!);
   const generation = viewerGeneration(viewer.pid)!;
   const line = await Promise.race([
     new Promise<{ step: number; child: number; agent: number }>((resolve) => {
@@ -309,7 +325,7 @@ test.if(process.platform === "linux")("a self-update step's group ends with the 
     }),
     Bun.sleep(8_000).then(() => { throw new Error("the step never started"); }),
   ]);
-  for (const pid of [line.step, line.child, line.agent]) owned.push({ pid, startIdentity: procBackend.processIdentity(pid)! });
+  for (const pid of [line.step, line.child, line.agent]) own(pid);
   expect(fs.readdirSync(path.join(state, "helpers"))).toEqual([`${line.step}.json`]);
   viewer.kill("SIGKILL");
   await new Promise((resolve) => viewer.once("exit", resolve));
@@ -400,7 +416,7 @@ test.if(NODE !== null && process.platform === "linux")("without /proc a guardian
     stdio: ["pipe", "ignore", "inherit"],
     env: { ...process.env, LLV_HELPER_LEASE_STATE: path.join(SANDBOX, "no-proc-state") },
   });
-  owned.push({ pid: guardian.pid!, startIdentity: procBackend.processIdentity(guardian.pid!)! });
+  own(guardian.pid!);
   const exited = new Promise<number | null>((resolve) => guardian.once("exit", (code) => resolve(code)));
   const helper = await readReport(report);
   /* Three owner polls. */
@@ -423,7 +439,7 @@ test.if(NODE !== null && process.platform === "linux")("without /proc a guardian
     "process.stdout.write(JSON.stringify({ guardian: guardian.pid }) + '\\n');",
     "setInterval(() => {}, 1000);",
   ].join("\n")], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, LLV_HELPER_LEASE_STATE: path.join(SANDBOX, "no-proc-owner-state") } });
-  owned.push({ pid: owner.pid!, startIdentity: procBackend.processIdentity(owner.pid!)! });
+  own(owner.pid!);
   const { guardian } = await new Promise<{ guardian: number }>((resolve) => {
     let buffered = "";
     owner.stdout!.on("data", (chunk: Buffer) => {
@@ -431,7 +447,7 @@ test.if(NODE !== null && process.platform === "linux")("without /proc a guardian
       if (buffered.includes("\n")) resolve(JSON.parse(buffered.split("\n")[0]!));
     });
   });
-  owned.push({ pid: guardian, startIdentity: procBackend.processIdentity(guardian)! });
+  own(guardian);
   const helper = await readReport(report);
   await Bun.sleep(1_500);
   expect(procBackend.processExited(helper.helper)).toBe(false);

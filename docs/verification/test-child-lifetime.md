@@ -666,7 +666,7 @@ repeated for this inventory correction.
 | `src/lib/forge/issueDelivery.app.test.ts` | 213 | owned |
 | `src/lib/forge/issueDeliveryStore.test.ts` | 98 | owned |
 | `src/lib/forge/sweep.test.ts` | 153 | owned |
-| `src/lib/helperLease.test.ts` | 69, 297, 399, 420 | owned |
+| `src/lib/helperLease.test.ts` | 83, 313, 415, 436 | owned |
 | `src/lib/lifecycle/digest.persistence.test.ts` | 43 | owned |
 | `src/lib/lifecycle/liveness.projects.test.ts` | 401 | owned |
 | `src/lib/limits/antigravity.slice4.e2e.test.ts` | 106 | owned |
