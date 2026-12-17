@@ -1163,7 +1163,7 @@ test("a formerly behind head gets a full checks deadline and still blocks when i
   expect(h.merge("queued-1")?.state).toBe("waiting-checks");
   h.advance(1);
   await h.sweep();
-  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.writes).toEqual([]);
 });
 
@@ -1178,7 +1178,7 @@ test("refresh waiting and the published head deadline survive a process restart"
       expect(h.merge("refresh-1")?.state).toBe("waiting-checks");
       h.advance(1);
       await h.sweep();
-      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
       expect(h.writes).toEqual([]);
       return;
     }
@@ -1532,7 +1532,7 @@ test("unknown queue: unfinished required checks keep their own timeout", async (
   await h.sweep();
   h.advance(MERGE_WAIT_LIMIT_MS);
   await h.sweep();
-  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.merges()).toEqual([]);
 });
 

@@ -1,4 +1,5 @@
 import { relayBinding } from "@/lib/monitor/legatusRelay";
+import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
@@ -153,7 +154,7 @@ import {
 import type { AttentionRequestV1, FocusIntent, FocusTarget, ZoomIntent } from "@/lib/attention/types";
 import { applyBoardCommand } from "@/lib/board/command";
 import { boardFor } from "@/lib/board/store";
-import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
+import { conversationDeliverabilityWithQueue } from "@/lib/conversation/deliverability";
 import { backoffDelayMs, DeadlineExceededError, deadlineSignal, systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { getFlowsWithPresets } from "@/lib/flows/store";
 import { pollLifecycleDigest, type LifecycleDigestRequest } from "@/lib/lifecycle/digest";
@@ -176,7 +177,7 @@ import { bridgeReportComplete, findBridgeReport, recordBridgeReportTelegram, sco
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import { EMPTY_DENY_LIST, type PublicDenyList } from "@/lib/bridge/publicSafe";
 import { delegatedIssueRepository, legatusReportApproval, sameReportApproval } from "@/lib/issueReports/policy";
-import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
+import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalReplies, issueReportChosenLabel, issueReportDecisionApproves, issueReportFixRequested, issueReportFormLanguage, issueReportOptions } from "@/lib/issueReports/approvalForm";
 import { delegatusIssueRepository, reportIssueUrl, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
 import { reportHintLocation, ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
@@ -225,7 +226,7 @@ import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
@@ -255,6 +256,7 @@ import { validExplicitProject } from "@/lib/accounts/migration/contracts";
 import { describe, projectForCwd, reprojectFileDescription } from "@/lib/scanner/describe";
 import { pathAllowed, scanRootEntries } from "@/lib/scanner/roots";
 import { completedFileScan, lastScannedFiles, lastScannedProjectCatalog, type FileScanSnapshot } from "@/lib/scanner/scanCache";
+import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
@@ -2330,6 +2332,12 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     hints: preview.hints ?? [], hintWarnings: preview.hintWarnings ?? [],
     previewText: issueReportPreviewText(preview, previewLanguage), previewLanguage,
     ...(preview.publication?.issueUrl ? { issueUrl: preview.publication.issueUrl } : {}),
+    /* The approving choice may also ask for the fix. The seat owns it: a lane
+       that changes Delegatus and opens a pull request naming this issue. */
+    ...(issueReportFixRequested(preview.publication?.approval) ? {
+      fixRequested: true,
+      fixNext: `The approving choice also asks for the fix: start a lane that implements it in Delegatus and opens a pull request to ${preview.publication!.repository ?? "the Delegatus repository"} that links this issue, in the project whose checkout is that repository or in a fresh clone of it. Report the pull request link.`,
+    } : {}),
   });
   if (action === "hints" || action === "preview") {
     if (caller.kind === "unidentified" || !caller.conversationId) throw refuse("a report needs an identified calling session", "issue_report_caller_unidentified", { status: 403 });
@@ -2387,7 +2395,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     return {
       ...view(presented),
       approvalForm: { issueReport: resolvedDigest.reference ?? shortId(stored.digest) },
-      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs its first option, the one naming this report, chosen by a person or by the designated Legatus under the issue-report policy. A privacy hint requires a person to decide. ${ISSUE_REPORT_RESPONSE_RULE}`,
+      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport and issueReportRecommend, your one recommended choice: publish; publish-and-fix (publish, then a lane fixes Delegatus and opens a pull request upstream) when the fix is clear and contained; fix-locally (no publication) only where the report must stay private and this installation may change its own Delegatus checkout; decline when Delegatus is not at fault. On fix-locally, start that lane and publish nothing. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs an option naming this report (publish, or publish and fix), chosen by a person or by the designated Legatus under the issue-report policy. A privacy hint requires a person to decide. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
   if (action !== "publish") throw refuse("action is hints, preview, show or publish", "issue_report_invalid", { field: "action" });
@@ -2444,8 +2452,9 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   const decision = form?.decision;
   const author = decision?.decidedBy;
   const delegated = author?.kind === "legatus" && decision?.issueReportApproval;
-  const approved = decision && (issueReportDecisionApproves(decision) || (delegated && !decision.skipped && !decision.rejected
-    && !decision.recommendedWithReservation && explicitIssueReportApproval(decision.answers))) ? decision : null;
+  const formOptions = issueReportOptions(form);
+  const approved = decision && (issueReportDecisionApproves(decision, ISSUE_REPORT_QUESTION_ID, formOptions) || (delegated && !decision.skipped && !decision.rejected
+    && !decision.recommendedWithReservation && explicitIssueReportApproval(decision.answers, ISSUE_REPORT_QUESTION_ID, formOptions))) ? decision : null;
   if (!form || !approved) {
     const reason = !form ? "no_form" : !form.decision ? "not_answered" : "not_an_approval";
     const label = issueReportApprovalReplies(digest)[previewLanguage];
@@ -2469,7 +2478,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     approvedBy: author?.kind === "agent" ? undefined : author, textHash: digest, repository,
     approvalPolicy: delegated ? "legatus-issue-report" : "operator-form",
     ...(delegated ? { policyRevision: delegated.policyRevision } : {}),
-    by: seat, approval: form.questions![0]!.options[0]!.label, reviewId: form.id, approvedAt: approved.at, startedAt: new Date().toISOString(),
+    by: seat, approval: issueReportChosenLabel(form) ?? form.questions![0]!.options[0]!.label, reviewId: form.id, approvedAt: approved.at, startedAt: new Date().toISOString(),
   };
   /* The claim is the one moment a preview turns into a publication. Of any
      number of seats and processes publishing one digest, one creates it. */
@@ -3676,9 +3685,9 @@ async function entryForPath(
           const reason = overall.signal.reason;
           throw reason instanceof Error ? reason : error;
         }
-        if (!catalog.signal.aborted) throw error;
+        if (!catalog.signal.aborted && fileScanWarning() === undefined) throw error;
         /* The completed catalog did not arrive within its small share of the
-           budget. Continue through the path-pinned reader while useful time
+           budget, or the scanner reported a cap with no catalog to retain. Continue through the path-pinned reader while useful time
            remains; that read is bounded independently of corpus size. */
       }
     }
@@ -4052,7 +4061,7 @@ async function conversationDeliverability(
   if (!conversationId && !transcriptPath) {
     throw new Error("conversationId or transcriptPath is required");
   }
-  const result = await conversationDeliverabilityFromRecord(dependencies.registrySnapshot(), {
+  const result = await conversationDeliverabilityWithQueue(dependencies.registrySnapshot(), {
     conversationId,
     transcriptPath,
   });
@@ -6977,7 +6986,8 @@ async function boardSnapshot(
     for (const generation of conversation.generations) conversationsByPath.set(generation.path, conversation);
     for (const pathname of conversation.continuityPaths ?? []) conversationsByPath.set(pathname, conversation);
   }
-  const files = (await dependencies.completedFileScan()).snapshot.files;
+  const scan = await dependencies.completedFileScan();
+  const files = scan.snapshot.files;
   const conversations = files
     .filter((entry) => entry.engine === "claude" || entry.engine === "codex" || entry.engine === "copilot" || entry.engine === "antigravity")
     .filter((entry) => !project || entry.project === project)
@@ -7012,6 +7022,7 @@ async function boardSnapshot(
   return redactPayload({
     count: conversations.length,
     conversations,
+    ...(scan.warning ? { warnings: [`Showing the last completed file scan (${scan.warning}).`] } : {}),
     ...(project ? { remoteAgents: remote.rows, ...(remote.unavailable ? { remoteAgentsUnavailable: true } : {}) } : {}),
     hiddenCount: board?.prefs.hidden.length ?? null,
     board,
@@ -7974,7 +7985,7 @@ async function archiveConversationAction(
   if (unresolvedIndexes.length > 0) {
     let files: readonly FileEntry[] | null = null;
     try {
-      files = (await dependencies.completedFileScan()).snapshot.files;
+      files = (await dependencies.completedFileScan({ allowStaleOnCap: false })).snapshot.files;
     } catch (error) {
       // Resolve the whole batch before any write so a pending scan can safely
       // release admission and let the caller retry under the same key.
@@ -9773,7 +9784,7 @@ async function recoverSpawn(
   }
   let receipts = registryRowsMatching(snapshot, "receipts", "clientAttemptId", key);
   if (receipts.length === 0) {
-    if (legacy || !args || typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
+    if (legacy || !args) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -9800,6 +9811,8 @@ async function recoverSpawn(
       if (existingFence.requestDigest === requestDigest || existingFence.requestDigest === unstampedDigest) return fencedEvidence(existingFence);
       return unknown("the downstream admission fence contradicts the bound request");
     }
+    // A durable fence settles any request; only the probe needs a named role.
+    if (typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
     if (launcherRefused) return unknown("the deployer launcher could not be verified for the spawn admission probe");
     let probe: Record<string, unknown>;
     try {
@@ -10348,6 +10361,24 @@ export function viewerMcpBindings(
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
+      if (args.seatTextPath !== undefined) {
+        const project = required(args, "project");
+        const refused = () => new McpToolRefusal("Seat text is unavailable for this caller, project, path or offset.",
+          { code: "seat_text_unavailable", retryable: false });
+        const authorize = () => {
+          assertWorkspaceMcpCall(project);
+          context?.assertCaller?.();
+          const caller = attributionOf(domainDependencies);
+          if (caller.kind !== "agent" || !caller.conversationId || caller.via) throw refused();
+          const seat = orchestratorSeatSlotFor(project).active;
+          if (seat?.conversationId !== caller.conversationId) throw refused();
+          return seat.seatEpoch;
+        };
+        const epoch = authorize();
+        const page = await readSeatText(project, args.seatTextPath, args.byteOffset ?? 0).catch(() => null);
+        if (authorize() !== epoch || !page) throw refused();
+        return { project, ...page };
+      }
       const [seat, startup] = await Promise.all([getOrchestrator(args, domainDependencies), readViewerStartupStatus(controlDependencies, context)]);
       return startup ? { ...seat, structuredHostStartup: redactPayload(startup) } : seat;
     }),
