@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { Window } from "happy-dom";
@@ -8,15 +8,18 @@ import { createRoot } from "react-dom/client";
 
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { FileEntry } from "@/lib/types";
+import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
+import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 
 const dom = new Window();
-Object.assign(globalThis, {
+const globals = {
   window: dom,
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
+  Element: dom.Element,
   HTMLElement: dom.HTMLElement,
   HTMLButtonElement: dom.HTMLButtonElement,
   Event: dom.Event,
@@ -28,7 +31,8 @@ Object.assign(globalThis, {
   cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
   localStorage: dom.localStorage,
   sessionStorage: dom.sessionStorage,
-});
+  fetch: async () => Response.json({}, { status: 404 }),
+};
 (dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({
   matches: query.includes("max-width"),
   media: query,
@@ -49,13 +53,24 @@ function publishReceipts(next: RuntimeReceipt[]): void {
 import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
 import { readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { MOBILE_STAGED_STRIP_PX, mobileComposerCeiling } from "@/lib/composerScroll";
-import { translate } from "@/lib/i18n";
+import { getLocale, setLocale, translate } from "@/lib/i18n";
 
 /* Attachment submissions are kept in IndexedDB before they reach the wire. */
-const composerStorage = installComposerStorageForTests();
-afterAll(() => composerStorage.uninstall());
+let composerStorage: ReturnType<typeof installComposerStorageForTests>;
+const previousGlobals = new Map<string, PropertyDescriptor | undefined>();
+let previousLocale: ReturnType<typeof getLocale>;
 
 beforeEach(() => {
+  // Other DOM files install their own globals, including a queued FileReader.
+  previousLocale = getLocale();
+  for (const key of Object.keys(globals)) previousGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  Object.assign(globalThis, globals);
+  dom.localStorage.clear();
+  dom.sessionStorage.clear();
+  setLocale("en");
+  resetOutboxForTests();
+  resetRetainedQueueAdmissionsForTests();
+  composerStorage = installComposerStorageForTests();
   setRuntimeUiEnabledForTests(false);
   setConversationComposerRuntimeDependenciesForTests({
     useRuntimeReceiptsForArtifact: () => useSyncExternalStore(
@@ -69,10 +84,21 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  composerStorage.reset();
-  setConversationComposerRuntimeDependenciesForTests(null);
-  setRuntimeUiEnabledForTests(null);
+afterEach(async () => {
+  try {
+    await dom.happyDOM.abort();
+  } finally {
+    composerStorage.uninstall();
+    resetOutboxForTests();
+    resetRetainedQueueAdmissionsForTests();
+    setConversationComposerRuntimeDependenciesForTests(null);
+    setRuntimeUiEnabledForTests(null);
+    setLocale(previousLocale);
+    for (const [key, descriptor] of previousGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
 
 test("queue-first: a lost image send keeps its own immutable snapshot while retry is blocked until the late delivery settles it", async () => {
@@ -145,6 +171,15 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
+  const untilPayloadSettled = async (key: string) => {
+    let remaining = 200;
+    let retained = await composerSubmissionPayloads.restore({ conversationId: "conv-pending-images", key });
+    while (retained && remaining-- > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      retained = await composerSubmissionPayloads.restore({ conversationId: "conv-pending-images", key });
+    }
+    expect(retained).toBeNull();
+  };
   const lateReceipt = (revision: number): RuntimeReceipt => ({
     operationId: "op-late-delivery",
     idempotencyKey: sentKeys[0]!,
@@ -206,11 +241,15 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     expect(sentKeys).toHaveLength(2);
     expect(sentKeys[1]).not.toBe(sentKeys[0]);
     expect(sentImageCounts[1]).toBe(1);
+    /* Legacy success starts payload settlement without awaiting it. Wait until
+       its durable tombstone and payload release finish before afterEach restores
+       IndexedDB globals for the next fixture. */
+    await untilPayloadSettled(sentKeys[0]!);
+    await untilPayloadSettled(sentKeys[1]!);
   } finally {
     flushSync(() => root.unmount());
+    host.remove();
     publishReceipts([]);
-    sessionStorage.clear();
-    resetOutboxForTests();
   }
 });
 
@@ -271,7 +310,7 @@ test("staged pictures on the phone grow the composer box by their row and leave 
     expect(height()).toBe(alone);
   } finally {
     flushSync(() => root.unmount());
-    sessionStorage.clear();
+    host.remove();
     if (original) Object.defineProperty(proto, "scrollHeight", original);
     else Reflect.deleteProperty(proto, "scrollHeight");
   }

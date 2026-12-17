@@ -32,10 +32,16 @@ export function messageWords(text: string): string[] {
   return (plain.match(/[\p{L}\p{N}]+/gu) ?? []).map(spokenForm).filter(Boolean);
 }
 
+/** Spoken forms of every word of a name, split by separators and camel case.
+ * A word with no supported letters keeps an empty form. */
+function nameForms(name: string): string[] {
+  const split = name.replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2");
+  return (split.match(/[\p{L}\p{N}]+/gu) ?? []).map(spokenForm);
+}
+
 /** Words of a project name: separators and camel case split it. */
 export function nameWords(name: string): string[] {
-  const split = name.replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2");
-  return (split.match(/[\p{L}\p{N}]+/gu) ?? []).map(spokenForm).filter(Boolean);
+  return nameForms(name).filter(Boolean);
 }
 
 /** The same word, allowing a short case ending after its stem: «Мерідії»,
@@ -79,8 +85,10 @@ export function wordsNameSpelling(words: readonly string[], spelling: string): "
  * word fit drops out when a full fit used that same word. */
 export function spokenProjectMatches(text: string, directory: Pick<NamedProjectDirectory, "names" | "labels" | "canonical">,
   allowed: ReadonlySet<string>, { wholeName = false } = {}): string[] {
-  const words = wholeName ? nameWords(text) : messageWords(text);
-  if (!words.length) return [];
+  // Whole-name mode accounts for every written word: a word with no supported
+  // letters (another script, say) cannot drop out and leave a bare project name.
+  const words = wholeName ? nameForms(text) : messageWords(text);
+  if (!words.length || words.some(word => !word)) return [];
   const full = new Set<string>(), used = new Set<string>(), head = new Map<string, Set<string>>();
   const consider = (spelling: string, projects: Iterable<string>) => {
     const fitting = [...projects].map(project => directory.canonical(project)).filter(project => allowed.has(project));

@@ -50,7 +50,7 @@ export interface MessagesPageQuery {
   limit: number;
   maxChars: number;
   /** Trusted in-process projection, applied to complete text before clipping. */
-  redactText?: (text: string) => string;
+  redactText?: (text: string, record: Pick<SessionRecord, "role" | "kind">) => string;
   cursor?: MessagesPageCursor | null;
   /** Total descriptor bytes this call may read, including timestamp/probe reads. */
   maxScanBytes?: number;
@@ -224,10 +224,10 @@ function boundedRecord(
   normalized: NormalizedSessionLine,
   seq: number,
   maxChars: number,
-  redactText?: (text: string) => string,
+  redactText?: (text: string, record: Pick<SessionRecord, "role" | "kind">) => string,
   part?: number,
 ): ConversationMessage {
-  const redacted = hardenedRedact(redactText ? redactText(normalized.record.text) : normalized.record.text);
+  const redacted = hardenedRedact(redactText ? redactText(normalized.record.text, normalized.record) : normalized.record.text);
   const truncated = redacted.length > maxChars;
   const record: ConversationMessage = {
     seq,

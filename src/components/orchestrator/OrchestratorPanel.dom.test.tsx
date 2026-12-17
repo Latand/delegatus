@@ -127,6 +127,7 @@ interface SeatFile {
   deputies?: unknown[];
   lastFailure?: Record<string, unknown> | null;
   recoveryAlarm?: Record<string, unknown> | null;
+  pendingBlocker?: Record<string, unknown> | null;
 }
 
 let seatStatus: SeatFile;
@@ -154,6 +155,7 @@ const realFetch = globalThis.fetch;
 /** `GET /api/orchestrator/seat/unconfirmed`: the alarm's review, and who asked for it. */
 let unconfirmedAnswer: Record<string, unknown> | null = null;
 let unconfirmedReads: string[] = [];
+let acknowledgeUnconfirmed: ((body: unknown) => Response) | null = null;
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
   const next = queue.length > 1 ? queue.shift()! : queue[0]!;
@@ -182,6 +184,7 @@ function installFetch(): void {
     }
     if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
     if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) {
+      if (init?.method === "POST") return acknowledgeUnconfirmed?.(JSON.parse(String(init.body))) ?? Response.json({}, { status: 405 });
       unconfirmedReads.push(new URL(url, "http://localhost").searchParams.get("project") ?? "");
       return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
     }
@@ -1778,6 +1781,104 @@ test("a rotation the server refused surfaces in the panel with retry, and the re
   expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
 });
 
+test("a rotation refused by another request's pending intent names what holds the seat and what clears it, ids in the tooltip", async () => {
+  /* The operator pressed Replace about ten times behind a stuck automatic
+     replacement and saw nothing: the 409 was dropped as «the poll reports it». */
+  const holder = {
+    ...pendingSeat(null),
+    designatedAt: "2026-12-10T13:21:00.000Z",
+    intent: { clientRequestId: "seat-autorotate-held", mode: "spawn", launchId: "launch-held", error: null,
+      automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } },
+  };
+  const heldAt = new Date(Date.now() - 10_000).toISOString();
+  holder.designatedAt = heldAt;
+  const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 2, launchId: "launch-held", designatedAt: heldAt,
+    automatic: true, state: "stranded", clearsAt: new Date(Date.parse(heldAt) + 2 * 60_000).toISOString(), closable: true };
+  seatStatus = { seat: activeSeat(), pending: holder, exists: true };
+  incumbentStatus = incumbent();
+  rotateResponses = [{ status: 409, body: { error: "an orchestrator seat transition is already in progress for this project (stranded)",
+    code: "seat_intent_in_progress", admission: "refused", seat: holder, blockedBy } }];
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  flushSync(() => rotateButton(host).click());
+  await settle();
+  flushSync(() => confirmButton(host).click());
+  await settle();
+
+  expect(rotatePosts).toHaveLength(1);
+  const notice = host.querySelector('[data-orchestrator-blocked="stranded"]');
+  expect(notice?.getAttribute("role")).toBe("alert");
+  // Status first, then the reason, then what clears it.
+  expect(notice!.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.blockedTitle"));
+  const reason = notice!.querySelector("[data-orchestrator-blocked-reason]")!;
+  expect(reason.textContent).toContain(translate("en", "orchPanel.blocked.stranded"));
+  expect(reason.textContent).toStartWith("An automatic replacement started at ");
+  const clears = notice!.querySelector("[data-orchestrator-blocked-clears]")!.textContent ?? "";
+  expect(clears).toStartWith("It is retired automatically at ");
+  expect(clears).toContain("Press again after that");
+  // The ids stay out of the text and in the tooltip.
+  expect(notice!.textContent).not.toContain("seat-autorotate-held");
+  expect(notice!.textContent).not.toContain("already in progress");
+  expect(reason.getAttribute("title")).toBe(translate("en", "orchPanel.blockedIds", { request: "seat-autorotate-held", launch: "launch-held" }));
+  // A change only ten seconds old is not offered for closing yet.
+  expect(notice!.querySelector("[data-orchestrator-close-stuck]")).toBeNull();
+  // The incumbent keeps the seat and its conversation stays on screen.
+  expect(panelState(host)).toBe("live");
+  expect(incumbentRow(host)).not.toBeNull();
+
+  /* Nothing was recorded for the refused key, so the next press is a new request. */
+  rotateResponses = [{ status: 202, body: { ok: true, conversationId: "conversation_successor", launchId: "launch-b", seat: activeSeat({ conversationId: "conversation_successor" }) } }];
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(rotatePosts).toHaveLength(2);
+  expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
+});
+
+test("a stuck pending intent is named in the live panel and closes only after a confirm, with the reason", async () => {
+  /* The read the seat route really returns: it reconciles first, so a stranded
+     launch is still shown one minute in and is retired by the read at two. */
+  const heldAt = new Date(Date.now() - 60_000).toISOString();
+  const holder = { ...pendingSeat(null), seatEpoch: 3, designatedAt: heldAt,
+    intent: { clientRequestId: "seat-autorotate-stuck", mode: "spawn", launchId: "launch-stuck", error: null,
+      automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } } };
+  const pendingBlocker = { clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, launchId: "launch-stuck", designatedAt: heldAt,
+    automatic: true, state: "stranded", clearsAt: new Date(Date.parse(heldAt) + 2 * 60_000).toISOString(), closable: true };
+  seatStatus = { seat: activeSeat(), pending: holder, exists: true, pendingBlocker };
+  incumbentStatus = incumbent();
+  rotateResponses = [{ status: 200, body: { ok: true, closed: true, project: "atlas" } }];
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+
+  const notice = host.querySelector('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
+  expect(notice?.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.stuckTitle"));
+  expect(notice!.querySelector("[data-orchestrator-blocked-reason]")?.textContent).toContain(translate("en", "orchPanel.blocked.stranded"));
+  const open = notice!.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement;
+  expect(open.textContent).toBe(translate("en", "orchPanel.stuckClose"));
+  flushSync(() => open.click());
+  await settle();
+  // Opening the confirm sends nothing.
+  expect(rotatePosts).toEqual([]);
+  const reason = host.querySelector("[data-orchestrator-close-stuck-reason]") as HTMLTextAreaElement;
+  expect(reason.value).toBe(translate("en", "orchPanel.stuckReasonDefault"));
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck-cancel]") as HTMLButtonElement).click());
+  expect(host.querySelector("[data-orchestrator-close-stuck-confirm]")).toBeNull();
+  expect(rotatePosts).toEqual([]);
+
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement).click());
+  await settle();
+  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck-submit]") as HTMLButtonElement).click());
+  await settle();
+  expect(rotatePosts).toEqual([{ project: "atlas", closeStuckIntent: {
+    clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, reason: translate("en", "orchPanel.stuckReasonDefault"),
+  } }]);
+  // The re-read shows no pending intent, so the notice is gone and the seat stays.
+  expect(host.querySelector("[data-orchestrator-stuck-intent]")).toBeNull();
+  expect(panelState(host)).toBe("live");
+});
+
 test("a durable terminal error on a pending rotation is never hidden — it renders over the incumbent, with retry", async () => {
   seatStatus = {
     seat: activeSeat(),
@@ -2763,6 +2864,88 @@ test("a recovered session with unconfirmed messages shows the count, and Review 
   expect(seatPosts).toEqual([]);
   expect(dom.location.hash).not.toBe("#c=conversation_orch");
   unconfirmedAnswer = null;
+});
+
+test.each([
+  ["en", "Reviewed messages · Unconfirmed in this list (2)", {
+    accepted: "Accepted · Waiting for the current turn to finish", agent: "from: Reviewer · the attempt ended without confirmation",
+    unknown: "Delivery unconfirmed", confirmed: "Delivered · Codex recorded this queued input", lost: "Not delivered · Rejected before dispatch",
+  }],
+  ["uk", "Перегляд повідомлень · Без підтвердження в списку (2)", {
+    accepted: "Прийнято · Очікує завершення поточного ходу", agent: "від: Рев'юер · спроба завершилась без підтвердження",
+    unknown: "Доставку не підтверджено", confirmed: "Доставлено · Codex отримав це повідомлення з черги", lost: "Не доставлено · Відхилено до відправлення",
+  }],
+] as const)("the %s seat review counts only unconfirmed rows and names each operator row's delivery and evidence", async (locale, title, labels) => {
+  setLocale(locale);
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
+  }) } as SeatFile;
+  const admitted = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const operator = (operationId: string, minutes: number, delivery: object) =>
+    ({ operationId, admittedAt: admitted(minutes), sender: { kind: "operator" }, text: operationId, images: 0, settled: true, delivery });
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, notListed: 0, notKept: 0, unconfirmedListed: 2, rows: [
+    operator("op_accepted", 40, { state: "accepted", wait: "awaiting-turn" }),
+    { operationId: "op_agent", admittedAt: admitted(35), sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "op_agent", images: 0, settled: true },
+    operator("op_unknown", 30, { state: "unknown" }),
+    operator("op_confirmed", 25, { state: "confirmed", proof: "codex-queue" }),
+    operator("op_lost", 20, { state: "lost", proof: "rejected" }),
+  ] };
+  incumbentStatus = incumbent();
+  try {
+    const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+    await settle();
+    flushSync(() => undefined);
+    const alarm = host.querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]')!;
+    flushSync(() => alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
+    await settle();
+    flushSync(() => undefined);
+    const review = alarm.querySelector("[data-seat-unconfirmed-review]")!;
+    expect(review.querySelector("strong")!.textContent).toBe(title);
+    const rows = Object.fromEntries([...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")].map(row =>
+      [row.getAttribute("data-seat-unconfirmed-row"), row.querySelector(".text-label")!.textContent!]));
+    expect(Object.keys(rows)).toEqual(["op_accepted", "op_agent", "op_unknown", "op_confirmed", "op_lost"]);
+    const you = locale === "en" ? "from you" : "від вас";
+    for (const [id, label] of Object.entries(labels))
+      expect(rows["op_" + id]).toEndWith(" · " + (id === "agent" ? label : you + " · " + label));
+    expect(rows.op_unknown).not.toContain(" · Delivery unconfirmed · ");
+    expect(rotatePosts).toEqual([]);
+    expect(seatPosts).toEqual([]);
+  } finally { unconfirmedAnswer = null; }
+});
+
+test("the review keeps a refused acknowledgement and removes the alarm after a successful retry", async () => {
+  setLocale("en");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", unconfirmed: 1 }) } as SeatFile;
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
+    { operationId: "op_reviewed", admittedAt: "2026-12-05T09:00:00.000Z", sender: { kind: "operator" }, text: "Review the release.", images: 0, settled: true },
+  ] };
+  incumbentStatus = incumbent();
+  const posts: unknown[] = [];
+  acknowledgeUnconfirmed = body => {
+    posts.push(body);
+    if (posts.length === 1) return Response.json({}, { status: 503 });
+    seatStatus = { seat: activeSeat(), pending: null, exists: true } as SeatFile;
+    unconfirmedAnswer = null;
+    return Response.json({ changed: true });
+  };
+  try {
+    const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+    await settle();
+    flushSync(() => host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
+    await settle();
+    const action = () => host.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]")!;
+    flushSync(() => action().click());
+    await settle();
+    flushSync(() => undefined);
+    expect(host.querySelector("[data-seat-unconfirmed-row]")?.textContent).toContain("The acknowledgement could not be saved.");
+    expect(action().disabled).toBe(false);
+    flushSync(() => action().click());
+    await settle();
+    flushSync(() => undefined);
+    expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
+    const reviewed = { conversationId: "conversation_orch", seatEpoch: 2, operationId: "op_reviewed" };
+    expect(posts).toEqual([reviewed, reviewed]);
+  } finally { acknowledgeUnconfirmed = null; unconfirmedAnswer = null; }
 });
 
 test("a review answered for another seat is not shown under this alarm", async () => {

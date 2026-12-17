@@ -5,6 +5,9 @@ const INDENTED_CODE_BLOCK = /(?:^|\n)(?:(?: {4}|\t)[^\n]*(?:\n|$))+/g;
 /** Per-request ceiling: one synthesis chunk never exceeds this. */
 export const MAX_TTS_TEXT_LENGTH = 4000;
 
+/** Marks a terminal provider response, including statuses the client usually retries. */
+export const TTS_PROVIDER_REFUSAL_HEADER = "x-tts-provider-refusal";
+
 /**
  * Ceiling for a whole read-aloud (issue #1022). Chunking replaced the old
  * "speak the first 4000 characters" slice, so a long message is now read in

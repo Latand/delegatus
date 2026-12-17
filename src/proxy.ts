@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
-import { isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
+import { isNativeFormMediaRead, isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
@@ -130,7 +130,7 @@ function perimeterCheck(request: NextRequest): PerimeterResult {
   // subresource requests are cross-site and never carry the SameSite cookie.
   // The route authorizes each request by the signed directory scope in its
   // path, which only an authenticated meta read can mint (frameScope.ts).
-  if (request.nextUrl.pathname.startsWith(FRAME_PREFIX)) {
+  if (request.nextUrl.pathname.startsWith(FRAME_PREFIX) || isNativeFormMediaRead(request)) {
     return PASS;
   }
 

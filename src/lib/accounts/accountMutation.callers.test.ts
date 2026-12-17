@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "delegatus-sync-callers-"));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -155,7 +156,15 @@ for (const [index, fixture] of cases.entries()) {
     clearTimeout(timer);
     if (!finished) child.kill();
     const code = await child.exited;
-    const stderr = await new Response(child.stderr).text();
+    let stderr = await new Response(child.stderr).text();
+    if (finished && code === 0 && stderr !== "") {
+      try {
+        assertStateChildSuccess(code, stderr);
+        stderr = "";
+      } catch {
+        // Keep the original child diagnostics for failures and refusals.
+      }
+    }
     expect({ finished, code, stderr }).toEqual({ finished: true, code: 0, stderr: "" });
   }, 15_000);
 }

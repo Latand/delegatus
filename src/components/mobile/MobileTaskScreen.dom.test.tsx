@@ -200,7 +200,8 @@ test("seven pipelines: the parked one first, then running, provisioning and paus
   const { host } = mount(taskPorts([]), noPipelinePorts);
   const lanes = () => qa(host, "[data-phone-task-lane]").map((element) => element.getAttribute("data-phone-task-lane"));
   expect(lanes()).toEqual(["parked", "running-a", "provisioning-a", "paused-a"]);
-  expect(q(host, '[data-phone-task-lane="parked"]')!.getAttribute("data-needs")).toBe("1");
+  /* The parked lane leads, without the amber edge: its stop is its seat's. */
+  expect(q(host, '[data-phone-task-lane="parked"]')!.getAttribute("data-needs")).toBeNull();
   const fold = q(host, "[data-phone-task-ended]")!;
   expect(fold.getAttribute("data-phone-task-ended")).toBe("3");
   expect(fold.textContent).toContain(en("mobile2.pipelines.completed", { count: 3 }));

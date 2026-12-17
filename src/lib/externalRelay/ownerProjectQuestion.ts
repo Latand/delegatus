@@ -324,11 +324,14 @@ export function projectQuestionText(question: OwnerProjectQuestion, language: Re
   return question.replaced ? `${ask} ${copy.replaced(question.replaced.excerpt)}` : ask;
 }
 
-/** A project selection can be addressed to the bot and punctuated. The
- * remaining text must be the name itself or an explicit project field. */
+/** A project selection can be addressed to the bot and punctuated. The text
+ * before any comma must be the name itself or an explicit project field; a
+ * qualifier after the comma belongs to the pending request. */
 function selectionName(text: string): string | null {
-  const name = text.trim().replace(/^(?:@[\w]+[ \t]+)+/u, "")
+  const selection = text.trim().replace(/^(?:@[\w]+[ \t]+)+/u, "")
     .replace(/^(?:project|проєкт|проект)[ \t]*:[ \t]*/iu, "").replace(/[.!]+$/u, "").trimEnd();
+  // The handover payload keeps the full reply, qualifier included.
+  const name = selection.split(",", 1)[0]!.trimEnd();
   return name.length <= 256 && /^[\p{L}\p{N}][\p{L}\p{M}\p{N}._ \t-]*$/u.test(name)
     && !/^(?:repo|dir)[._-]+[a-f0-9]{7,}$/iu.test(name) ? name : null;
 }

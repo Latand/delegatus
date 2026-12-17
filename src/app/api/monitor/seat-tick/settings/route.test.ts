@@ -36,16 +36,20 @@ const RESTORE = {
   LLV_SEAT_TICK_STATE_FILE: process.env.LLV_SEAT_TICK_STATE_FILE,
   LLV_SEAT_TICK_AUDIT_FILE: process.env.LLV_SEAT_TICK_AUDIT_FILE,
   LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET,
+  DELEGATUS_RUNTIME_HOST_SOCKET: process.env.DELEGATUS_RUNTIME_HOST_SOCKET,
   LLV_CODEX_HOME: process.env.LLV_CODEX_HOME,
+  DELEGATUS_CODEX_HOME: process.env.DELEGATUS_CODEX_HOME,
+  CODEX_HOME: process.env.CODEX_HOME,
 };
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 process.env.HOME = SANDBOX;
 process.env.XDG_CONFIG_HOME = path.join(SANDBOX, "config");
 process.env.TMPDIR = path.join(SANDBOX, "tmp");
-process.env.LLV_CODEX_HOME = path.join(SANDBOX, "codex");
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = path.join(SANDBOX, "codex");
 /* A Viewer-spawned session inherits the live runtime host's socket; nothing
    here may reach outside this process. */
 delete process.env.LLV_RUNTIME_HOST_SOCKET;
+delete process.env.DELEGATUS_RUNTIME_HOST_SOCKET;
 fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
 
@@ -55,7 +59,7 @@ const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { appendSeatTickRecord } = await import("@/lib/monitor/journalStore");
 const { readSeatTickSettings, readSeatTickSettingsFile, writeSeatTickSettings, SEAT_TICK_PROMPT_LIMIT, SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES } = await import("@/lib/monitor/seatTickSettings");
-const { readStateCollectionRevision } = await import("@/lib/state/sqliteStateStore");
+const { readStateCollectionRevision, readStateCollectionRows } = await import("@/lib/state/sqliteStateStore");
 const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
 const { emptySeatTickState } = await import("@/lib/monitor/types");
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
@@ -129,6 +133,101 @@ test("Turbo cannot be enabled by an anonymous script even without paid credits",
   expectNothingStored();
 });
 
+test("episode-linked Turbo follows the authorized settings route through extension and exact expiry", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  const script = { host: browser.host, "content-type": "application/json" };
+  setSystemTime(new Date(start));
+  const initial = { project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } };
+  expect((await put(initial, script)).status).toBe(403);
+  expectNothingStored();
+
+  const enabled = await put(initial);
+  expect(enabled.status).toBe(200);
+  expect((await enabled.json()).turbo).toMatchObject({
+    active: true, episode: { startedAt: start, until: "2026-10-23T18:00:00.000Z",
+      autonomyEpisode: { project: PROJECT, startedAt: start }, credits: { approved: false } },
+  });
+
+  const summary = async () => (await get(`?project=${PROJECT}&view=summary`)).json();
+  const extension = { project: PROJECT, autonomy: { hours: 8 } };
+  setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+  expect((await put(extension, script)).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({
+    autonomy: { until: "2026-10-23T19:00:00.000Z" }, turbo: { until: "2026-10-23T18:00:00.000Z" },
+  });
+  setSystemTime(new Date("2026-10-23T12:00:00.000Z"));
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: true }, turbo: { active: true } });
+  expect((await put(extension)).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({
+    autonomy: { startedAt: start, until: "2026-10-23T20:00:00.000Z" },
+    turbo: { startedAt: start, until: "2026-10-23T20:00:00.000Z", autonomyEpisode: { startedAt: start } },
+  });
+  setSystemTime(new Date("2026-10-23T19:59:59.999Z"));
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: true }, turbo: { active: true } });
+  setSystemTime(new Date("2026-10-23T20:00:00.000Z"));
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: false }, turbo: { active: false, paid: false } });
+  expect((await put({ project: PROJECT, autonomy: { enabled: true } })).status).toBe(200);
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: true }, turbo: { active: false } });
+});
+
+test("episode-linked Turbo requires explicit selection to replace a running fixed choice", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, turbo: { enabled: true, hours: "episode" } })).status).toBe(400);
+  expectNothingStored();
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true, hours: 2 } })).status).toBe(200);
+  expect((await put({ project: PROJECT, turbo: { enabled: true } })).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT).turbo?.until).toBe("2026-10-23T12:00:00.000Z");
+  expect(readSeatTickSettings(PROJECT).turbo?.autonomyEpisode).toBeUndefined();
+  expect((await put({ project: PROJECT, turbo: { hours: "episode" } })).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT).turbo).toMatchObject({
+    startedAt: start, until: "2026-10-23T18:00:00.000Z", autonomyEpisode: { project: PROJECT, startedAt: start },
+  });
+
+  expect((await put({ project: PROJECT, turbo: { enabled: false } })).status).toBe(200);
+  expect((await put({ project: PROJECT, turbo: { hours: "episode" } })).status).toBe(400);
+  expect((await put({ project: PROJECT, autonomy: { hours: 10 } })).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({ autonomy: { enabled: true }, turbo: { enabled: false, endReason: "turned-off" } });
+});
+
+test("a combined autonomy stop and fixed Turbo edit keeps the running Turbo episode", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } })).status).toBe(200);
+  setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+  const edit = { project: PROJECT, autonomy: { enabled: false }, turbo: { hours: 1 } };
+  expect((await put(edit, { host: browser.host, "content-type": "application/json" })).status).toBe(403);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({ autonomy: { enabled: true }, turbo: { until: "2026-10-23T18:00:00.000Z" } });
+  expect((await put(edit)).status).toBe(200);
+  const saved = readSeatTickSettings(PROJECT);
+  expect(saved).toMatchObject({ autonomy: { enabled: false }, turbo: { enabled: true, startedAt: start, until: "2026-10-23T12:00:00.000Z" } });
+  expect(saved.turbo?.autonomyEpisode).toBeUndefined();
+  expect(saved.turboHistory).toBeUndefined();
+});
+
+test.each(["expired", "turned-off"])("standalone Turbo starts fresh after linked Turbo %s", async reason => {
+  const start = "2026-10-23T10:00:00.000Z";
+  const restart = "2026-10-23T18:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } })).status).toBe(200);
+  if (reason === "turned-off") {
+    setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+    expect((await put({ project: PROJECT, autonomy: { enabled: false } })).status).toBe(200);
+  }
+  setSystemTime(new Date(restart));
+  expect((await put({ project: PROJECT, turbo: { enabled: true } })).status).toBe(200);
+  expect((await put({ project: PROJECT, reason: "Update the wake instructions" })).status).toBe(200);
+  const saved = readSeatTickSettings(PROJECT);
+  expect(saved.turboHistory).toMatchObject([{ startedAt: start, endReason: reason }]);
+  expect(saved.turbo).toMatchObject({ enabled: true, startedAt: restart, until: "2026-10-23T20:00:00.000Z" });
+  expect(saved.turbo?.autonomyEpisode).toBeUndefined();
+  const summary = async () => (await get(`?project=${PROJECT}&view=summary`)).json();
+  setSystemTime(new Date("2026-10-23T19:59:59.999Z"));
+  expect((await summary()).switchState.turbo.active).toBe(true);
+  setSystemTime(new Date("2026-10-23T20:00:00.000Z"));
+  expect((await summary()).switchState.turbo.active).toBe(false);
+});
+
 test.each([{ change: { enabled: false }, active: false }, { change: { credits: false }, active: true }])("Turbo revocation ignores unreadable account bindings: %j", async ({ change, active }) => {
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "turbo-revocation-"));
@@ -157,9 +256,12 @@ test.each([{ change: { enabled: false }, active: false }, { change: { credits: f
 
 test("Turbo operator confirmation stores a separate finite paid approval and off withdraws it", async () => {
   const home = fs.mkdtempSync(path.join(SANDBOX, "turbo-catalog-"));
-  const previous = process.env.LLV_CODEX_HOME;
-  process.env.LLV_CODEX_HOME = home;
+  const previous = process.env.CODEX_HOME!;
+  process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = home;
+  setSystemTime(new Date("2026-10-23T10:00:00.000Z"));
   try {
+    const { listCodexAccounts } = await import("@/lib/accounts/codex");
+    expect(listCodexAccounts(new Set(["default"])).map(account => account.home)).toEqual([home]);
     fs.writeFileSync(path.join(home, "auth.json"), "{}");
     fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.1-sol", service_tiers: [{ id: "priority" }] }] }));
     const response = await put({ project: PROJECT, turbo: { enabled: true, hours: 2, credits: true, creditAccounts: ["default"] } });
@@ -170,8 +272,32 @@ test("Turbo operator confirmation stores a separate finite paid approval and off
     const off = await put({ project: PROJECT, turbo: { enabled: false } });
     expect(off.status).toBe(200);
     expect((await off.json()).turbo).toMatchObject({ active: false, episode: { credits: { approved: false } } });
+
+    const bound = await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true, credits: true, creditAccounts: ["default"] } });
+    expect(bound.status).toBe(200);
+    expect((await bound.json()).turbo).toMatchObject({ active: true, episode: {
+      until: "2026-10-23T18:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
+    } });
+    setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+    const extended = await put({ project: PROJECT, autonomy: { hours: 8 } });
+    expect(extended.status).toBe(200);
+    expect((await extended.json()).turbo).toMatchObject({ active: true, episode: {
+      until: "2026-10-23T19:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
+    } });
+    // Both rollback readers use the stored enable and approval flags.
+    expect(readStateCollectionRows(path.join(path.dirname(settingsFile), "state.sqlite"), "seat_tick_settings"))
+      .toMatchObject([{ value: { turbo: { enabled: false, until: "2026-10-23T19:00:00.000Z", credits: { approved: false } } } }]);
+    const { turboCreditExempt } = await import("@/lib/monitor/turbo");
+    const { readTurboSettings } = await import("@/lib/monitor/seatTickSettings");
+    const capped = readTurboSettings(PROJECT).turbo;
+    expect(turboCreditExempt(capped, "default", Date.parse("2026-10-23T11:59:59.999Z"))).toBe(true);
+    expect(turboCreditExempt(capped, "other", Date.parse("2026-10-23T11:59:59.999Z"))).toBe(false);
+    expect(turboCreditExempt(capped, "default", Date.parse("2026-10-23T12:00:00.000Z"))).toBe(false);
+    setSystemTime(new Date("2026-10-23T12:00:00.000Z"));
+    const summary = await (await get(`?project=${PROJECT}&view=summary`)).json();
+    expect(summary.switchState.turbo).toMatchObject({ active: true, paid: false });
   } finally {
-    if (previous === undefined) delete process.env.LLV_CODEX_HOME; else process.env.LLV_CODEX_HOME = previous;
+    process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = previous;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
