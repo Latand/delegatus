@@ -1243,7 +1243,7 @@ async function midBodyFront() {
     socket.on("error", () => {});
     socket.on("data", chunk => {
       if (done) return;
-      buffered = Buffer.concat([buffered, chunk]);
+      buffered = Buffer.concat([buffered, typeof chunk === "string" ? Buffer.from(chunk, "latin1") : chunk]);
       const head = buffered.indexOf("\r\n\r\n");
       if (head < 0 || buffered.length - head - 4 < 65536) return;
       done = true;

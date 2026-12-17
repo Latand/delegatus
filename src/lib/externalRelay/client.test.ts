@@ -447,7 +447,7 @@ test("an upload answered mid-body keeps the status and marks the answer as given
     socket.on("error", () => {});
     socket.on("data", chunk => {
       if (done) return;
-      seen = Buffer.concat([seen, chunk]);
+      seen = Buffer.concat([seen, typeof chunk === "string" ? Buffer.from(chunk, "latin1") : chunk]);
       const head = seen.indexOf("\r\n\r\n");
       if (head < 0 || seen.length - head - 4 < 1024) return;
       done = true;
