@@ -212,6 +212,59 @@ test("a tray with an ordinary row focuses that row at open, as before, and older
   } finally { globalThis.fetch = realFetch; }
 });
 
+/* A link to a task the board draws no card of opens the tray for that task:
+   its row's Show takes the keyboard, wherever the row stands in the list. */
+test("a tray opened for a task focuses that task's Show, among off-board rows and hidden groups; a task with no row here leaves focus on the first button, and later rows move nothing", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (() => Promise.resolve(Response.json({ tasks: [finished("one")], nextCursor: null }))) as unknown as typeof fetch;
+  try {
+    const group = (id: string) => ({ id: `task:${id}`, task: { ...finished(id), groupHidden: { at: "2026-11-20T00:00:00.000Z", by: "operator", admitted: [] } },
+      status: "done", title: `Group ${id}`, titlePending: false, working: 0, conversations: 1 }) as unknown as import("./kanbanModel").KanbanCard;
+    const open = (focusTask: string | null) => {
+      for (const root of roots.splice(0)) flushSync(() => root.unmount());
+      document.body.replaceChildren();
+      const anchor = document.createElement("button");
+      document.body.appendChild(anchor);
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      roots.push(root);
+      const render = (offBoard: BoardTask[]) => flushSync(() => root.render(
+        <HiddenTray anchor={anchor as unknown as HTMLElement} focusTask={focusTask} groups={[group("g1"), group("g2")]} offBoard={offBoard} closed={[]}
+          older={{ count: 3, doneBefore: "2026-11-28T12:00:00.000Z", projects: ["fixture"], aliases: {}, key: "fixture", current: id => id === "fixture" }}
+          nowMs={Date.parse("2026-12-01T12:00:00.000Z")} onClose={() => {}} onShowGroup={() => {}}
+          onShowTask={() => {}} onOpenOlder={() => {}} onRestore={() => {}} />,
+      ));
+      render([finished("first"), finished(" o2 "), finished("last")]);
+      return render;
+    };
+    const focused = () => {
+      const row = (document.activeElement as HTMLElement | null)?.closest(".row") ?? null;
+      return { task: row?.getAttribute("data-hidden-task") ?? null, group: row?.getAttribute("data-hidden-group") ?? null, target: row?.hasAttribute("data-tray-target") ?? false };
+    };
+    const targets = () => document.querySelectorAll(".hidden-tray [data-tray-target]").length;
+
+    /* An off-board row that is neither the first row nor the first button; its id keeps its spaces. */
+    const render = open(" o2 ");
+    expect({ focused: focused(), targets: targets() }).toEqual({ focused: { task: " o2 ", group: null, target: true }, targets: 1 });
+    /* Older rows arrive and the ordinary rows change: the keyboard stays where the open put it. */
+    scrollIntoView();
+    await committed("[data-older-task=one]");
+    render([finished("earlier"), finished("first"), finished(" o2 "), finished("last")]);
+    expect(focused()).toEqual({ task: " o2 ", group: null, target: true });
+
+    /* A hidden group's row, below another group. */
+    open("g2");
+    expect({ focused: focused(), targets: targets() }).toEqual({ focused: { task: null, group: "g2", target: true }, targets: 1 });
+
+    /* No row of this tray is that task: the first button, as a tray opened from the bar focuses it. */
+    open("elsewhere");
+    expect({ focused: focused(), targets: targets() }).toEqual({ focused: { task: null, group: "g1", target: false }, targets: 0 });
+    open(null);
+    expect({ focused: focused(), targets: targets() }).toEqual({ focused: { task: null, group: "g1", target: false }, targets: 0 });
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test("Overview pages only displayed projects and discards old rows and delayed pages on a scope change", async () => {
   const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
   const { useOlderFinished } = await import("./olderFinished");

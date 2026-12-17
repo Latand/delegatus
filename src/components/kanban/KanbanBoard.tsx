@@ -459,7 +459,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
   }, [remoteAgents]);
   const remoteCards = useMemo(() => remoteCardsFor(allTasks, remoteFeed), [allTasks, remoteFeed]);
   const menu = useOverlay<
-    { kind: "status" | "card" | "colour" | "icon"; cardId: string } | { kind: "column"; status: TaskStatus } | { kind: "tray" } | { kind: "create" } | { kind: "reader"; key: string; stop: ReaderStop } | { kind: "link"; key: string } | { kind: "stop"; key: string }
+    { kind: "status" | "card" | "colour" | "icon"; cardId: string } | { kind: "column"; status: TaskStatus } | { kind: "tray"; focus?: string } | { kind: "create" } | { kind: "reader"; key: string; stop: ReaderStop } | { kind: "link"; key: string } | { kind: "stop"; key: string }
     | { kind: "pipeline"; cardId: string; pipelineId: string } | { kind: "stage"; cardId: string; pipelineId: string; stageId: string; from: "sheet" | "panel" }
     | { kind: "account"; target: AccountTarget }
     | { kind: "links"; target: WorkLinkTarget }
@@ -2534,14 +2534,47 @@ export function KanbanBoard(props: KanbanBoardProps) {
   }, [readerClosed, memory, disown, setWindow, placement, focusAfterWindow]);
   const openReaderMenu = useCallback((key: string, anchor: HTMLElement, stop: ReaderStop) => menu.setOpen({ anchor, value: { kind: "reader", key, stop } }), [menu]);
 
+  /* A task the Viewer was asked to go to (a task link, a jump from another
+     project) lands on its card. A task the board draws no card of still has a
+     place here: a finished task past its retention, a task taken off the
+     board and a task whose group is hidden are rows of the Hidden tray, each
+     with its Show. The tray opens under the control that leads to it with the
+     keyboard on that row's Show, so the operator sees the task the link named
+     and decides whether it returns to the board. Nothing is written and no
+     card is added: the link is a way to the task, and its place on the board
+     is the operator's to change.
+     A task that is in neither place yet is waited for only while this request
+     stands: the request ends when the Viewer withdraws it or names another
+     target, so a task that turns up later moves nothing. */
+  const pendingTaskFocus = useRef<string | null>(null);
+  const landOnTask = useCallback((taskId: string): boolean => {
+    const cardId = `task:${taskId}`;
+    if (cardsByIdRef.current.has(cardId)) {
+      revealCard(cardId);
+      return true;
+    }
+    const current = modelRef.current;
+    if (!current.offBoard.some((task) => task.id === taskId) && !current.hiddenGroups.some((card) => card.task?.id === taskId)) return false;
+    const anchor = rootRef.current?.querySelector<HTMLElement>("[data-hidden-pill], [data-bar-more]");
+    if (!anchor) return false;
+    /* As on the way to a card, the agent window never stays over the place the operator went to. */
+    if (windowAgentRef.current) setWindow(null, null);
+    menu.setOpen({ anchor, value: { kind: "tray", focus: taskId } });
+    return true;
+  }, [revealCard, setWindow, menu]);
+  useEffect(() => {
+    const taskId = pendingTaskFocus.current;
+    if (taskId !== null && landOnTask(taskId)) pendingTaskFocus.current = null;
+  }, [model, landOnTask]);
   /* A conversation the Viewer was asked to open lands in its reader. */
   const focusTarget = props.focus ?? null;
   const focusNonce = props.focusNonce;
   useEffect(() => {
+    pendingTaskFocus.current = null;
     if (!focusTarget) return;
     if (focusTarget.startsWith("task::")) {
-      const cardId = `task:${focusTarget.slice("task::".length)}`;
-      if (cardsByIdRef.current.has(cardId)) revealCard(cardId);
+      const taskId = focusTarget.slice("task::".length);
+      if (!landOnTask(taskId)) pendingTaskFocus.current = taskId;
       return;
     }
     /* A pipeline link: the card that holds the pipeline, revealed and focused. */
@@ -3560,9 +3593,12 @@ export function KanbanBoard(props: KanbanBoardProps) {
           <p className="note">{t("kanban.linkPickerNote")}</p>
         </KanbanPopover>
       ) : null}
+      {/* Keyed by the task a link opened it for: a link to another task while the tray is open opens it anew, on that task's row. */}
       {trayOpen ? (
         <HiddenTray
+          key={trayOpen.value.kind === "tray" ? trayOpen.value.focus ?? "" : ""}
           anchor={trayOpen.anchor}
+          focusTask={trayOpen.value.kind === "tray" ? trayOpen.value.focus ?? null : null}
           groups={model.hiddenGroups}
           offBoard={model.offBoard}
           closed={closedFiles}

@@ -1639,10 +1639,15 @@ test("an omitted task follows the catalog project and expires on replacement, de
     await cache.revalidate();
     release(Response.json({ tasks: [full("v1")] }));
     // Its project left the catalog while the read was out: nothing to show.
-    expect(await pending).toBe("missing");
+    // The server still answers the task, so this is told apart from its answer
+    // that the id is no task: a caller that would try another id next must not.
+    expect(await pending).toBe("withheld");
     response = async () => Response.json({ tasks: [full("v2")] });
-    expect(await cache.readTaskRecord("old")).toBe("missing");
+    expect(await cache.readTaskRecord("old")).toBe("withheld");
     expect(cache.read().tasks).toEqual([]);
+    // No task by that id any more: the server's own answer.
+    response = async () => Response.json({ tasks: [] });
+    expect(await cache.readTaskRecord("old")).toBe("missing");
   } finally { cache.dispose(); }
 });
 

@@ -569,6 +569,74 @@ test("a conversation's link to an older task reads its record and opens the task
   }
 });
 
+/* Ids are compared exactly as the store holds them, so an id with a space on
+   each side and its trimmed form are two tasks. A link names one of them: the
+   summary may have left that one out while it carries the other. */
+test("on the phone a padded link opens the exact task its id names while the trimmed sibling is carried, and tries the trimmed id only after the server answers the exact id is no task", async () => {
+  const requests: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  stubFetch(async id => {
+    requests.push(id);
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  });
+  const older = (id: string, text: string) => task(id, LEDGER, "done", text, null, { doneAt: iso(500_000) });
+  const host = await mountOverview();
+  const link = (id: string) => act(async () => {
+    window.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } }) as unknown as Event);
+  });
+  const stack = () => getMobileNav().getState().stack;
+  const notice = () => host.querySelector("[data-task-link-notice]");
+  const taskScreen = () => host.querySelector('[data-mobile2-screen="task"]')?.getAttribute("data-mobile2-task") ?? null;
+  await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
+  await tap(cardTitled(host, "Sweep the stale mesh caches"));
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  const reading = [{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }] as const;
+
+  /* `t-ledger` is carried and the padded task is not: the link asks for the padded one and opens nothing meanwhile. */
+  await link(" t-ledger ");
+  await until(() => requests.length === 1 && !!notice()?.querySelector('[data-task-read="loading"]'));
+  expect({ requests, stack: stack(), screen: taskScreen() }).toEqual({ requests: [" t-ledger "], stack: [...reading], screen: null });
+  /* A refused read says nothing about the task: Retry stays, and the carried sibling is not opened in its place. */
+  await act(async () => { answers[0]!(new Response(null, { status: 503 })); });
+  await until(() => !!notice()?.querySelector('[data-task-read="failed"] button'));
+  expect({ requests, stack: stack(), screen: taskScreen() }).toEqual({ requests: [" t-ledger "], stack: [...reading], screen: null });
+  await tap(notice()!.querySelector('[data-task-read="failed"] button'));
+  await until(() => requests.length === 2);
+  await act(async () => { answers[1]!(Response.json({ tasks: [older(" t-ledger ", "The padded ledger export")] })); });
+  await until(() => taskScreen() !== null);
+  expect({ requests, stack: stack(), screen: taskScreen(), notice: notice() })
+    .toEqual({ requests: [" t-ledger ", " t-ledger "], stack: [...reading, { kind: "task", id: " t-ledger " }], screen: " t-ledger ", notice: null });
+  expect(host.textContent).toContain("The padded ledger export");
+  await back(host);
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+
+  /* The server answers that the padded id is no task, and the trimmed one is carried: it opens, as such a link always did, with no second read. */
+  await link(" t-mesh ");
+  await until(() => requests.length === 3);
+  expect(stack()).toEqual([...reading]);
+  await act(async () => { answers[2]!(Response.json({ tasks: [] })); });
+  await until(() => taskScreen() !== null);
+  expect({ requests: requests.slice(2), stack: stack(), screen: taskScreen(), notice: notice() })
+    .toEqual({ requests: [" t-mesh "], stack: [...reading, { kind: "task", id: "t-mesh" }], screen: "t-mesh", notice: null });
+  expect(host.textContent).toContain("Unblock the mesh migration");
+  await back(host);
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+
+  /* Neither is carried: the trimmed id is read next, the notice never says gone meanwhile, and its task opens. */
+  await link(" t-plain ");
+  await until(() => requests.length === 4);
+  await act(async () => { answers[3]!(Response.json({ tasks: [] })); });
+  await until(() => requests.length === 5);
+  expect(requests.slice(3)).toEqual([" t-plain ", "t-plain"]);
+  expect(notice()?.querySelector("[data-phone-task-gone]") ?? null).toBeNull();
+  expect(notice()?.querySelector('[data-task-read="loading"]')).not.toBeNull();
+  await act(async () => { answers[4]!(Response.json({ tasks: [older("t-plain", "The plain older export")] })); });
+  await until(() => taskScreen() !== null);
+  expect({ requests: requests.slice(3), stack: stack(), screen: taskScreen(), notice: notice() })
+    .toEqual({ requests: [" t-plain ", "t-plain"], stack: [...reading, { kind: "task", id: "t-plain" }], screen: "t-plain", notice: null });
+  expect(host.textContent).toContain("The plain older export");
+});
+
 test("a screen the Overview cannot place sends the stack home, and the next card still opens its task", async () => {
   const host = await mountOverview();
   /* A task that is gone, reached again through the history. */

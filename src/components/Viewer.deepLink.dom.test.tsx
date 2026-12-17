@@ -201,6 +201,7 @@ beforeEach(() => {
 
 afterEach(() => {
   unmountViewer();
+  scrollOwner.scrollIntoView = pageScrollIntoView;
   globalThis.fetch = originalFetch;
   document.body.replaceChildren();
   dom.location.hash = "";
@@ -338,6 +339,10 @@ test("a conversation's link to an older task reads its record under the notice a
   expect(await waitFor(() => dom.location.hash === `#p=${TARGET_PROJECT}` && notice() === null && hiddenCount() === "2")).toBe(true);
   expect(await waitFor(() => dom.sessionStorage.getItem("llvTaskFocus") === null)).toBe(true);
   expect(requests).toEqual([older.id, older.id]);
+  /* The task finished past the board's retention, so no card of it is drawn:
+     the link lands on its row of the Hidden tray, with the keyboard on Show. */
+  expect(await waitFor(() => trayTarget() !== null)).toBe(true);
+  expect(trayTarget()).toEqual({ id: older.id, title: "Close the June ledger", focused: en["kanban.showOnBoard"] });
 
   await link("gone-task");
   expect(await waitFor(() => requests.length === 3)).toBe(true);
@@ -347,6 +352,295 @@ test("a conversation's link to an older task reads its record under the notice a
   expect(await waitFor(() => notice() === null)).toBe(true);
   expect(dom.location.hash).toBe(`#p=${TARGET_PROJECT}`);
   expect(requests).toEqual([older.id, older.id, "gone-task"]);
+});
+
+/** The row the Hidden tray was opened for, and what holds the keyboard when it is that row's action. */
+function trayTarget(): { id: string | null; title: string | null; focused: string | null } | null {
+  const row = document.querySelector(".hidden-tray [data-tray-target]");
+  if (!row) return null;
+  const action = row.querySelector(".show");
+  return { id: row.getAttribute("data-hidden-task") ?? row.getAttribute("data-hidden-group"), title: row.querySelector(".title")?.textContent ?? null,
+    focused: action !== null && document.activeElement === (action as unknown) ? action.textContent : null };
+}
+
+/** The cards the board scrolled to from here on, by card id (null for anything that is no card): going to a
+    card scrolls it into view. The page's own method is back after the test (`afterEach`). */
+const scrollOwner = dom.HTMLElement.prototype as unknown as { scrollIntoView: (this: HTMLElement) => void };
+const pageScrollIntoView = scrollOwner.scrollIntoView;
+function recordScrolls(): Array<string | null> {
+  const scrolled: Array<string | null> = [];
+  scrollOwner.scrollIntoView = function () { scrolled.push(this.getAttribute("data-kanban-card")); };
+  return scrolled;
+}
+
+const EPOCH = new Date(0).toISOString();
+/** A task finished long past the board's retention, as its full record answers it. */
+const finishedTask = (id: string, project: string, text: string): BoardTask => ({ id, project, status: "done", placement: "unplaced", text, assignments: [],
+  revision: `task-v1:${id}`, createdAt: EPOCH, updatedAt: EPOCH, doneAt: EPOCH }) as unknown as BoardTask;
+const openTask = (id: string, project: string, text: string, status: BoardTask["status"] = "assigned"): BoardTask => ({ id, project, status, placement: "unplaced", text, assignments: [],
+  revision: `task-v1:${id}`, createdAt: EPOCH, updatedAt: EPOCH, ...(status === "done" ? { doneAt: new Date().toISOString() } : {}) }) as unknown as BoardTask;
+
+/**
+ * A board summary over the stubbed catalog: `boardTasks` are the tasks it
+ * carries and `omitted` counts, per project, the older finished ones it left
+ * out. Every read of one task's record is logged by the id it asks for, exactly
+ * as the request carries it, and held until the test answers it; a page of the
+ * tray's own list answers empty at once; every write to a task is logged and
+ * refused, so a link that wrote a preference shows in `writes`.
+ */
+function summaryBoard(omitted: Record<string, number>) {
+  stubFetch(() => [otherRow, targetRow]);
+  const catalog = globalThis.fetch;
+  const requests: string[] = [];
+  const writes: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/tasks")) {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method !== "GET") {
+        writes.push(`${method} ${url}`);
+        return new Response(null, { status: 500 });
+      }
+      const params = new URL(url, "http://localhost").searchParams;
+      if (params.has("status")) return Response.json({ tasks: [], nextCursor: null });
+      requests.push(params.getAll("id").join("|"));
+      return new Promise<Response>(resolve => { answers.push(resolve); });
+    }
+    const response = await catalog(input, init);
+    if (!url.startsWith("/api/files") || !response.ok) return response;
+    return Response.json({ ...(await response.json() as object), readProjection: "board-summary",
+      boardWindow: { retainedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(), textClip: 600,
+        omitted: Object.fromEntries(Object.entries(omitted).map(([project, tasks]) => [project, { tasks }])) } });
+  }) as unknown as typeof fetch;
+  return {
+    requests, writes,
+    /** Answer the read at `index` of `requests`. */
+    answer: (index: number, response: Response) => act(async () => { answers[index]!(response); }),
+    link: (id: string) => act(async () => { window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); }),
+  };
+}
+
+/** What a link may not change: the stored board of every project, and every
+    stored value of this browser except the project the page stands on. */
+const storedPreferences = () => JSON.stringify({
+  boards,
+  local: Object.fromEntries(Array.from({ length: dom.localStorage.length }, (_, index) => dom.localStorage.key(index)!)
+    .filter(key => key !== "llvProject").sort().map(key => [key, dom.localStorage.getItem(key)])),
+});
+const doneCards = (host: HTMLElement) => [...host.querySelectorAll('.column[data-status="done"] [data-kanban-card]')].map(card => card.getAttribute("data-kanban-card"));
+const linkNotice = (host: HTMLElement) => host.querySelector("[data-task-link-notice]");
+const noticeState = (host: HTMLElement) => linkNotice(host)?.querySelector("[data-task-read]")?.getAttribute("data-task-read")
+  ?? (linkNotice(host)?.querySelector("[data-phone-task-gone]") ? "gone" : null);
+async function summaryViewer(project: string): Promise<HTMLElement> {
+  dom.location.hash = `p=${project}`;
+  dom.localStorage.setItem("llvProject", project);
+  const host = await mountViewer();
+  expect(await waitFor(() => readFilesBoardWindow() !== undefined && host.querySelector("[data-kanban-board]") !== null)).toBe(true);
+  return host;
+}
+
+/* Ids are compared exactly as the store holds them: an id with spaces around
+   it and its trimmed form are two tasks. A link names one of them, and a
+   summary may have left that one out while it carries the other. */
+test("a link carrying a padded id reads that exact task while the catalog carries its trimmed sibling: a refused read keeps Retry and never opens the sibling", async () => {
+  const plain = openTask("t-legacy", TARGET_PROJECT, "The task with the plain id", "inbox");
+  const padded = finishedTask(" t-legacy ", TARGET_PROJECT, "The task with the padded id");
+  boardTasks = [plain, openTask("t-done", TARGET_PROJECT, "Shipped this week", "done")];
+  const board = summaryBoard({ [TARGET_PROJECT]: 1 });
+  const host = await summaryViewer(TARGET_PROJECT);
+  const before = storedPreferences();
+  const scrolled = recordScrolls();
+
+  await board.link(padded.id);
+  expect(await waitFor(() => board.requests.length === 1 && noticeState(host) === "loading")).toBe(true);
+  expect(board.requests).toEqual([" t-legacy "]);
+  /* The read is refused: that says nothing about the task, so the trimmed id is not tried. */
+  await board.answer(0, new Response(null, { status: 503 }));
+  expect(await waitFor(() => noticeState(host) === "failed")).toBe(true);
+  expect(linkNotice(host)!.querySelector('[data-task-read="failed"] button')).not.toBeNull();
+  expect({ requests: board.requests, tray: trayTarget(), scrolled: scrolled.filter(Boolean) }).toEqual({ requests: [" t-legacy "], tray: null, scrolled: [] });
+
+  await act(async () => { (linkNotice(host)!.querySelector('[data-task-read="failed"] button') as HTMLElement).click(); });
+  expect(await waitFor(() => board.requests.length === 2 && noticeState(host) === "loading")).toBe(true);
+  await board.answer(1, Response.json({ tasks: [padded] }));
+  expect(await waitFor(() => linkNotice(host) === null && trayTarget() !== null)).toBe(true);
+  expect(trayTarget()).toEqual({ id: " t-legacy ", title: "The task with the padded id", focused: en["kanban.showOnBoard"] });
+  expect(board.requests).toEqual([" t-legacy ", " t-legacy "]);
+  /* The sibling's card was never gone to, the one finished card stands alone, and nothing was stored. */
+  expect(scrolled.filter(Boolean)).toEqual([]);
+  expect(doneCards(host)).toEqual(["task:t-done"]);
+  expect({ writes: board.writes, stored: storedPreferences() }).toEqual({ writes: [], stored: before });
+  expect(dom.location.hash).toBe(`#p=${TARGET_PROJECT}`);
+});
+
+test("a link carrying a padded id falls back to the trimmed id only after the server answers the exact id is no task", async () => {
+  const plain = finishedTask("t-legacy", TARGET_PROJECT, "The task with the plain id");
+  boardTasks = [openTask("t-done", TARGET_PROJECT, "Shipped this week", "done")];
+  const board = summaryBoard({ [TARGET_PROJECT]: 1 });
+  const host = await summaryViewer(TARGET_PROJECT);
+
+  await board.link(" t-legacy ");
+  expect(await waitFor(() => board.requests.length === 1)).toBe(true);
+  /* No task by the exact id: the notice keeps reading, now by the trimmed one, and never says gone meanwhile. */
+  await board.answer(0, Response.json({ tasks: [] }));
+  expect(await waitFor(() => board.requests.length === 2)).toBe(true);
+  expect(board.requests).toEqual([" t-legacy ", "t-legacy"]);
+  expect(noticeState(host)).toBe("loading");
+  /* The trimmed read is refused: Retry asks for the trimmed id again. */
+  await board.answer(1, new Response(null, { status: 503 }));
+  expect(await waitFor(() => noticeState(host) === "failed")).toBe(true);
+  await act(async () => { (linkNotice(host)!.querySelector('[data-task-read="failed"] button') as HTMLElement).click(); });
+  expect(await waitFor(() => board.requests.length === 3)).toBe(true);
+  await board.answer(2, Response.json({ tasks: [plain] }));
+  expect(await waitFor(() => linkNotice(host) === null && trayTarget() !== null)).toBe(true);
+  expect(trayTarget()).toEqual({ id: "t-legacy", title: "The task with the plain id", focused: en["kanban.showOnBoard"] });
+  expect(board.requests).toEqual([" t-legacy ", "t-legacy", "t-legacy"]);
+  expect(doneCards(host)).toEqual(["task:t-done"]);
+  expect(board.writes).toEqual([]);
+});
+
+test("with both the padded task and its trimmed sibling left out, each link reads and lands on the task it names; an id neither form answers is gone", async () => {
+  const plain = finishedTask("t-legacy", TARGET_PROJECT, "The task with the plain id");
+  const padded = finishedTask(" t-legacy ", TARGET_PROJECT, "The task with the padded id");
+  boardTasks = [openTask("t-done", TARGET_PROJECT, "Shipped this week", "done")];
+  const board = summaryBoard({ [TARGET_PROJECT]: 2 });
+  const host = await summaryViewer(TARGET_PROJECT);
+
+  await board.link(padded.id);
+  expect(await waitFor(() => board.requests.length === 1)).toBe(true);
+  await board.answer(0, Response.json({ tasks: [padded] }));
+  expect(await waitFor(() => trayTarget()?.id === " t-legacy ")).toBe(true);
+  expect(trayTarget()).toEqual({ id: " t-legacy ", title: "The task with the padded id", focused: en["kanban.showOnBoard"] });
+  expect(board.requests).toEqual([" t-legacy "]);
+
+  await board.link(plain.id);
+  expect(await waitFor(() => board.requests.length === 2)).toBe(true);
+  await board.answer(1, Response.json({ tasks: [plain] }));
+  expect(await waitFor(() => trayTarget()?.id === "t-legacy")).toBe(true);
+  expect(trayTarget()).toEqual({ id: "t-legacy", title: "The task with the plain id", focused: en["kanban.showOnBoard"] });
+  expect(board.requests).toEqual([" t-legacy ", "t-legacy"]);
+
+  /* Neither the exact id nor its trimmed form is a task: two answers, then the gone line. */
+  await board.link(" t-absent ");
+  expect(await waitFor(() => board.requests.length === 3)).toBe(true);
+  await board.answer(2, Response.json({ tasks: [] }));
+  expect(await waitFor(() => board.requests.length === 4)).toBe(true);
+  expect(noticeState(host)).toBe("loading");
+  await board.answer(3, Response.json({ tasks: [] }));
+  expect(await waitFor(() => noticeState(host) === "gone")).toBe(true);
+  expect(board.requests).toEqual([" t-legacy ", "t-legacy", " t-absent ", "t-absent"]);
+  expect(doneCards(host)).toEqual(["task:t-done"]);
+  expect(board.writes).toEqual([]);
+});
+
+test("a padded id the server answers with a task this reader's catalog cannot place is not read as absent: the trimmed sibling is neither asked for nor opened", async () => {
+  const plain = openTask("t-legacy", TARGET_PROJECT, "The task with the plain id", "inbox");
+  /* The task exists, in a project this reader's catalog does not show. */
+  const elsewhere = finishedTask(" t-legacy ", "a-project-outside-this-catalog", "The task with the padded id");
+  boardTasks = [plain, openTask("t-done", TARGET_PROJECT, "Shipped this week", "done")];
+  const board = summaryBoard({ [TARGET_PROJECT]: 1 });
+  const host = await summaryViewer(TARGET_PROJECT);
+  const scrolled = recordScrolls();
+
+  await board.link(elsewhere.id);
+  expect(await waitFor(() => board.requests.length === 1)).toBe(true);
+  await board.answer(0, Response.json({ tasks: [elsewhere] }));
+  /* It cannot be shown here, and the notice says so. Nothing else was asked or opened. */
+  expect(await waitFor(() => noticeState(host) === "gone")).toBe(true);
+  await act(async () => { await Bun.sleep(150); });
+  expect({ requests: board.requests, notice: noticeState(host), tray: trayTarget(), scrolled: scrolled.filter(Boolean), hash: dom.location.hash })
+    .toEqual({ requests: [" t-legacy "], notice: "gone", tray: null, scrolled: [], hash: `#p=${TARGET_PROJECT}` });
+  expect(board.writes).toEqual([]);
+});
+
+/* One link is being looked up at a time, and the newest place the operator
+   asked to go is the one that stands. */
+test("a held link to another project's older task is retired by opening a carried task on this board: its late answer moves nothing", async () => {
+  const carried = openTask("t-here", TARGET_PROJECT, "Review the export on this board");
+  const elsewhere = finishedTask("t-elsewhere", "other-project", "Close the June ledger");
+  boardTasks = [carried];
+  const board = summaryBoard({ "other-project": 1 });
+  const host = await summaryViewer(TARGET_PROJECT);
+  const scrolled = recordScrolls();
+
+  await board.link(elsewhere.id);
+  expect(await waitFor(() => board.requests.length === 1 && noticeState(host) === "loading")).toBe(true);
+  /* The operator goes to a task of this board meanwhile: the notice leaves with the link it stood for, before any answer. */
+  await board.link(carried.id);
+  expect(await waitFor(() => scrolled.includes("task:t-here"))).toBe(true);
+  expect(linkNotice(host)).toBeNull();
+  const went = scrolled.length;
+  /* The held read answers now, with the task: nothing follows it. */
+  await board.answer(0, Response.json({ tasks: [elsewhere] }));
+  await act(async () => { await Bun.sleep(200); });
+  expect({ hash: dom.location.hash, project: dom.localStorage.getItem("llvProject"), focus: dom.sessionStorage.getItem("llvTaskFocus"), notice: linkNotice(host), tray: trayTarget(), scrolled: scrolled.length })
+    .toEqual({ hash: `#p=${TARGET_PROJECT}`, project: TARGET_PROJECT, focus: null, notice: null, tray: null, scrolled: went });
+  expect(host.querySelector('[data-kanban-card="task:t-here"]')).not.toBeNull();
+  expect(board.requests).toEqual(["t-elsewhere"]);
+});
+
+test("a `#task` link opened after a conversation's link is read on its own: the earlier link's Retry and gone lines do not stand in its way", async () => {
+  const later = finishedTask("t-later", TARGET_PROJECT, "File the July returns");
+  boardTasks = [openTask("t-done", TARGET_PROJECT, "Shipped this week", "done")];
+  const board = summaryBoard({ [TARGET_PROJECT]: 2 });
+  const host = await summaryViewer(TARGET_PROJECT);
+
+  await board.link("t-first");
+  expect(await waitFor(() => board.requests.length === 1)).toBe(true);
+  await board.answer(0, new Response(null, { status: 503 }));
+  expect(await waitFor(() => noticeState(host) === "failed")).toBe(true);
+  /* The address names another older task while the first link still offers Retry. */
+  await act(async () => { dom.location.hash = `#task=${later.id}`; });
+  expect(await waitFor(() => board.requests.length === 2 && noticeState(host) === "loading")).toBe(true);
+  expect(board.requests).toEqual(["t-first", "t-later"]);
+  await board.answer(1, Response.json({ tasks: [later] }));
+  expect(await waitFor(() => linkNotice(host) === null && trayTarget() !== null)).toBe(true);
+  expect(trayTarget()).toEqual({ id: "t-later", title: "File the July returns", focused: en["kanban.showOnBoard"] });
+
+  /* And the other way round: a conversation's link replaces a `#task` link that ended on its gone line. */
+  await act(async () => { dom.location.hash = "#task=t-nowhere"; });
+  expect(await waitFor(() => board.requests.length === 3)).toBe(true);
+  await board.answer(2, Response.json({ tasks: [] }));
+  expect(await waitFor(() => noticeState(host) === "gone")).toBe(true);
+  await board.link("t-second");
+  expect(await waitFor(() => board.requests.length === 4 && noticeState(host) === "loading")).toBe(true);
+  await board.answer(3, Response.json({ tasks: [] }));
+  expect(await waitFor(() => noticeState(host) === "gone")).toBe(true);
+  /* Close dismisses the conversation's link, and the `#task` link it replaced does not come back. */
+  await act(async () => { (linkNotice(host)!.querySelector("[data-task-link-close]") as HTMLElement).click(); });
+  expect(await waitFor(() => linkNotice(host) === null)).toBe(true);
+  expect(board.requests).toEqual(["t-first", "t-later", "t-nowhere", "t-second"]);
+  expect(doneCards(host)).toEqual(["task:t-done"]);
+  expect(board.writes).toEqual([]);
+});
+
+/* A finished task past the board's retention has no card. A link to it lands
+   on its row of the Hidden tray with the keyboard on that row's Show, on this
+   board and on another project's, and stores nothing. */
+test("a link to an expired finished task lands on its Hidden tray row with Show focused, from this project and from another, with one finished card and nothing stored", async () => {
+  const expired = finishedTask(" o2 ", TARGET_PROJECT, "Archive the May exports\nmore");
+  boardTasks = [openTask("t-done", TARGET_PROJECT, "Shipped this week", "done"), openTask("t-work", TARGET_PROJECT, "Prepare the quarterly export")];
+  for (const from of [TARGET_PROJECT, "other-project"]) {
+    const board = summaryBoard({ [TARGET_PROJECT]: 2 });
+    const host = await summaryViewer(from);
+    const before = storedPreferences();
+    await board.link(expired.id);
+    expect(await waitFor(() => board.requests.length === 1)).toBe(true);
+    await board.answer(0, Response.json({ tasks: [expired] }));
+    expect(await waitFor(() => linkNotice(host) === null && trayTarget() !== null)).toBe(true);
+    expect({ from, hash: dom.location.hash, tray: trayTarget(), done: doneCards(host), requests: board.requests, writes: board.writes, stored: storedPreferences() === before })
+      .toEqual({ from, hash: `#p=${TARGET_PROJECT}`, tray: { id: " o2 ", title: "Archive the May exports", focused: en["kanban.showOnBoard"] }, done: ["task:t-done"], requests: [" o2 "], writes: [], stored: true });
+    /* Escape closes the tray and the keyboard returns to the control that leads to it. */
+    await act(async () => { dispatch(document as unknown as EventTarget, new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(await waitFor(() => document.querySelector(".hidden-tray") === null)).toBe(true);
+    unmountViewer();
+    document.body.replaceChildren();
+    resetFilesClientCacheForTests();
+    dom.localStorage.clear();
+    dom.sessionStorage.clear();
+    boards = {};
+  }
 });
 
 async function mountViewer(): Promise<HTMLElement> {

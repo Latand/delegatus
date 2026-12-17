@@ -199,7 +199,12 @@ type CompletionRetry = {
   controller?: AbortController;
 };
 
-type RecordResult = boolean | "missing";
+/** How one record read ended. `"missing"`: the server answered that the id is
+    no task this reader can be told about. `"withheld"`: it answered a task,
+    in a project this reader's catalog does not show, so the record cannot be
+    drawn here and the id is still a task. `false`: the read failed, went
+    unanswered or was overtaken, and says nothing either way. */
+type RecordResult = boolean | "missing" | "withheld";
 
 export interface FilesClientCache {
   /** The server window minus older tasks carried locally after a direct read. */
@@ -251,7 +256,8 @@ export interface FilesClientCache {
   /** Read one task's full record (`/api/tasks?id=`) into the bounded hydrated
       map. The board summary row is shown as that record while both carry the
       same revision (docs/design/board-cold-load-summary.md, "Card open").
-      Resolves "missing" for an absent task and false for a failed or stale read. */
+      Resolves "missing" for an absent task, "withheld" for a task this
+      reader's catalog cannot place, and false for a failed or stale read. */
   catalogEpoch(): number;
   readTaskRecord(id: string, retry?: boolean): Promise<RecordResult>;
   /** The same for one lane (`GET /api/pipelines/:id`), matched on `boardRevision`. */
@@ -1880,7 +1886,7 @@ export function createFilesClientCache(
           // The catalog carries it now, so the ordinary fenced record applies.
           if (current) return acceptCarried(current, task);
           const project = canonicalClientProject(task.project, snapshot.projectAliases);
-          if (!projectStands(project)) return "missing";
+          if (!projectStands(project)) return "withheld";
           if (omittedMark(project, before) !== omittedMark(project)) continue;
           remember(hydratedTasks, id, omittedRecord(task, project, answer), serverTasks);
           composeTasks();
@@ -2311,7 +2317,7 @@ export function readOmittedMembership(projects?: readonly string[]): string {
     opens it on request: true once this document carries its full record,
     "missing" when the server no longer answers it, false when the read failed. */
 export function openOlderTaskRecord(id: string): Promise<boolean | "missing"> {
-  return filesClientCache.readTaskRecord(id, true);
+  return filesClientCache.readTaskRecord(id, true).then((read) => (read === "withheld" ? "missing" : read));
 }
 
 /** Whether an opened surface holds the full record it shows. */
@@ -2331,7 +2337,7 @@ function useFullRecord<T extends { id: string }>(
   partial: (row: T | null) => boolean,
   revision: (row: T | null) => string,
   read: (id: string, retry: boolean) => Promise<RecordResult>,
-): { record: T | null; read: FullRecordRead; retry: () => void } {
+): { record: T | null; read: FullRecordRead; retry: () => void; absent: boolean } {
   /* A closed card subscribes to nothing: a board of many cards must not scan
      the task list once per card on every update. */
   const subscribe = useCallback((notify: () => void) => (wanted ? filesClientCache.watch(notify) : () => {}), [wanted]);
@@ -2353,8 +2359,11 @@ function useFullRecord<T extends { id: string }>(
     void read(id, manual).then((ok) => { if (live) setOutcome({ key, ok }); });
     return () => { live = false; };
   }, [id, wanted, incomplete, key, read, attempt]);
-  const state = !incomplete ? "ready" : settled?.ok === "missing" ? "missing" : settled?.ok === false ? "failed" : "loading";
-  return { record, read: state, retry };
+  /* A record that cannot be drawn here reads as missing on every surface.
+     `absent` is narrower: the server's own answer that the id is no task. */
+  const unavailable = settled?.ok === "missing" || settled?.ok === "withheld";
+  const state = !incomplete ? "ready" : unavailable ? "missing" : settled?.ok === false ? "failed" : "loading";
+  return { record, read: state, retry, absent: incomplete && settled?.ok === "missing" };
 }
 
 const pickTask = (data: FilesData, id: string) => data.tasks.find((task) => task.id === id) ?? null;
@@ -2367,10 +2376,13 @@ const readTask = (id: string, retry: boolean) => filesClientCache.readTaskRecord
 const readPipeline = (id: string, retry: boolean) => filesClientCache.readPipelineRecord(id, retry);
 
 /** One task's full record for an opened card, editor or link. While not
-    `wanted` it reads and subscribes to nothing and answers no record. */
-export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead; retry: () => void } {
-  const { record, read, retry } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
-  return { task: record, read, retry };
+    `wanted` it reads and subscribes to nothing and answers no record.
+    `absent` is true only once the server answered that the id is no task: a
+    refused, unanswered or overtaken read, and a task answered in a project
+    this reader's catalog does not show, leave it false. */
+export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead; retry: () => void; absent: boolean } {
+  const { record, read, retry, absent } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
+  return { task: record, read, retry, absent };
 }
 
 /** One lane's full record while the card holding it, its stage popover or its prompt editor is open. */

@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -22,8 +22,13 @@ import { useOlderFinishedPages, useWhenVisible, type OlderFinished } from "./old
  * Section heads appear only when more than one kind is hidden, so the common
  * case reads exactly as the prototype's single list.
  */
-export function HiddenTray({ anchor, groups, offBoard, closed, older = null, nowMs, onClose, onShowGroup, onShowTask, onOpenOlder, onRestore }: {
+export function HiddenTray({ anchor, groups, offBoard, closed, older = null, focusTask = null, nowMs, onClose, onShowGroup, onShowTask, onOpenOlder, onRestore }: {
   anchor: HTMLElement;
+  /** The task the tray was opened for (a link to a task the board draws no
+      card of): its row's Show takes the keyboard and is scrolled into view.
+      Read at open; without it, or when no row is that task's, the first
+      button takes focus as always. */
+  focusTask?: string | null;
   groups: readonly KanbanCardModel[];
   offBoard: readonly BoardTask[];
   closed: readonly FileEntry[];
@@ -48,8 +53,10 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
   const sections = [groups.length, offBoard.length, closed.length, olderCount].filter(Boolean).length;
   const head = (label: string) => (sections > 1 ? <div className="sec-label" role="presentation">{label}</div> : null);
   const titleOf = (text: string) => text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+  const [target] = useState(() => (focusTask !== null && (groups.some((card) => card.task?.id === focusTask) || offBoard.some((task) => task.id === focusTask)) ? focusTask : null));
+  const targeted = (id: string | undefined) => (target !== null && id === target ? { "data-tray-target": "" } : {});
   return (
-    <KanbanPopover anchor={anchor} label={t("kanban.hiddenTitle")} onClose={onClose} className="hidden-tray" holdsFocus={olderCount > 0 && sections === 1}>
+    <KanbanPopover anchor={anchor} label={t("kanban.hiddenTitle")} onClose={onClose} className="hidden-tray" holdsFocus={olderCount > 0 && sections === 1} initialFocus={target !== null ? "[data-tray-target] .show" : undefined}>
       <div className="head">{t("kanban.hiddenTitle")} <span className="n">· {total}</span></div>
       {groups.length ? (
         <div className="tray-section" data-tray-section="groups">
@@ -59,7 +66,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
             const since = hide ? Date.parse(hide.at) : Number.NaN;
             const age = Number.isFinite(since) ? (nowMs - since < 60_000 ? t("kanban.justNow") : fmtAge(since / 1000)) : "";
             return (
-              <div key={card.id} className="row" data-hidden-group={card.task?.id}>
+              <div key={card.id} className="row" data-hidden-group={card.task?.id} {...targeted(card.task?.id)}>
                 <span className="pill" data-status={card.status} style={{ pointerEvents: "none" }}>{statusLabel(t, card.status)}</span>
                 <span className="t">
                   <span className="title">{card.titlePending ? t("kanban.untitled") : card.title}</span>
@@ -79,7 +86,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
         <div className="tray-section" data-tray-section="empty">
           {head(t("kanban.trayEmptyHead"))}
           {offBoard.map((task) => (
-            <div key={task.id} className="row" data-hidden-task={task.id}>
+            <div key={task.id} className="row" data-hidden-task={task.id} {...targeted(task.id)}>
               <span className="pill" data-status={task.status} style={{ pointerEvents: "none" }}>{statusLabel(t, task.status)}</span>
               <span className="t">
                 <span className="title">{titleOf(task.text)}</span>
