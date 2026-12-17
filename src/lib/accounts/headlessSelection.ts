@@ -315,6 +315,10 @@ export function selectLeastUsedAccount(
       const verdict = capacity(sample, now, model, paidCredits?.(account.id));
       if (verdict.kind === "exhausted" || verdict.kind === "unavailable") return [];
       const windows = sample ? gatingWindows(sample.engine, sample.limits, model) : [];
+      /* Usage only rises until a window's reset, so a reading at 100 % with its
+         reset ahead is spent however old it is: never the least used. */
+      const nowSeconds = Math.floor(now / 1_000);
+      if (windows.some(({ value }) => value && value.usedPercent >= 100 && Number.isSafeInteger(value.resetsAt) && value.resetsAt! > nowSeconds)) return [];
       const weekly = windows.flatMap(({ window, value }) => window !== "session" && value && Number.isFinite(value.usedPercent) ? [value.usedPercent] : []);
       const session = windows.find(({ window }) => window === "session")?.value;
       return [{

@@ -282,10 +282,13 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     .filter(account => !unavailable.has(account.id)
       && ceilingBreach(observationOf(account.id), ceilingOf(account.id), now, input.model))
     .map(account => account.id));
-  if (requestedId && over.has(requestedId) && permitted.some(account => account.id !== requestedId
+  /* A recovery target over its ceiling gives way while another is under; one
+     the capacity rules already refuse keeps that answer, reset included. */
+  if (requestedId && over.has(requestedId)
+    && accountQuotaVerdict([...input.observations], requestedId, now, input.model).capacity !== "exhausted"
+    && permitted.some(account => account.id !== requestedId
     && !unavailable.has(account.id) && !over.has(account.id)
     && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], account.id, now, input.model).capacity))) {
-    /* A recovery target over its ceiling gives way while another is under. */
     return { kind: "unavailable", allowedAccountIds: allowed ?? permitted.map(account => account.id) };
   }
   const selected = selectHeadlessAccount(

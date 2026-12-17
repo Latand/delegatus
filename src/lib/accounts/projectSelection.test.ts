@@ -35,9 +35,11 @@ test.each(["session", "weekly", "tier"] as const)("Claude selection and stage gu
       expect(guarded.kind === "exhausted").toBe(usedPercent === 100);
       expect(quota).toEqual({ capacity: usedPercent === 100 ? "exhausted" : age === 1000 ? "available" : "unknown",
         resetsAt: usedPercent === 100 ? reset : null, observedAt: sample.observedAt });
+      // A weekly or tier reading at 99 is over the default 95 % ceiling; the
+      // lone account is still taken, as the least used, and says so.
       expect(selectProjectAccount({ ...input, accounts: [ACCOUNTS[0]!] })).toEqual(usedPercent === 100
         ? { kind: "exhausted", resetsAt: reset, allowedAccountIds: [RESERVED] }
-        : { kind: "available", accountId: RESERVED });
+        : { kind: "available", accountId: RESERVED, ...(window === "session" ? {} : { ceilingsIgnored: true }) });
       expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
       expect(accountQuotaVerdict(observations, SPARE, NOW, input.model).capacity).toBe("available");
     }
@@ -48,8 +50,10 @@ test("a Claude stage selected at 99 percent is guarded only after a newer readin
   const reset = Math.floor(NOW / 1000) + 3600;
   const launchSample = observation(RESERVED, 0, reset);
   launchSample.limits!.weekly = { usedPercent: 99, resetsAt: reset };
+  // «Без стелі» on both accounts, so the 99 percent launch is the capacity rule alone.
+  const noCeiling = ACCOUNTS.map(account => ({ engine: "claude" as const, accountId: account.id, project: ATLAS, createdAt: new Date(NOW - 60_000).toISOString(), ceiling: 100 }));
   const launch = { project: ATLAS, engine: "claude" as const, model: "fable", accounts: ACCOUNTS,
-    observations: [launchSample], bindings: [], preferredId: RESERVED, now: NOW };
+    observations: [launchSample], bindings: noCeiling, preferredId: RESERVED, now: NOW };
   expect(selectProjectAccount(launch)).toEqual({ kind: "available", accountId: RESERVED });
   expect(selectHeadlessAccount([ACCOUNTS[0]!], launch.observations, RESERVED, [], NOW, launch.model).kind).toBe("available");
 
