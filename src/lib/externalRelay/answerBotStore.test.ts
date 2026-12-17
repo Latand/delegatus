@@ -149,11 +149,11 @@ test("fresh state names the tasks and lanes a turn cites, reports an unreadable 
   const state = await readOwnerFreshState([`Is ${taskId} done?`, null, "Lane 14f0eed7 and 0badc0de?"], {
     now: () => epoch,
     recentSends: async since => { expect(since).toBe(Math.floor(epoch / 1000) - 48 * 3600); throw new Error("store busy"); },
-    task: async id => { asked.push(id); return { kind: "task", id, status: "assigned", title: "Relay answer state", updated_at: null, lanes: ["14f0eed7"] }; },
+    task: async id => { asked.push(id); return { kind: "task", id, status: "assigned", title: "Relay answer state", updated_at: null }; },
     lane: async id => { asked.push(id); return id === "14f0eed7" ? { kind: "lane", id, state: "running", stage: "build", detail: null, closed_at: null, tasks: [taskId] } : null; },
   });
   expect(state).toEqual({ read_at: new Date(epoch).toISOString(), window_hours: 48, recent_sends: [], store_unavailable: true, linked: [
-    { kind: "task", id: taskId, status: "assigned", title: "Relay answer state", updated_at: null, lanes: ["14f0eed7"] },
+    { kind: "task", id: taskId, status: "assigned", title: "Relay answer state", updated_at: null },
     { kind: "lane", id: "14f0eed7", state: "running", stage: "build", detail: null, closed_at: null, tasks: [taskId] }] });
   expect(asked).toEqual([taskId, "14f0eed7", "0badc0de"]);
 });
@@ -164,7 +164,7 @@ test("an answer outside the owner's destination resolves its chat only through a
     request: { input: { ...contextRequest.input, respond_to: "g2", conversation: [
       { id: "g1", author: { key: "bot", name: "Assistant", self: true }, sent_at: new Date(epoch - 60_000).toISOString(), text: "Earlier", reply_to: null },
       { id: "g2", author: { key: "u2", name: "Member", self: false }, sent_at: new Date(epoch - 30_000).toISOString(), text: "Thanks", reply_to: "g1" },
-    ] } } as RelayAnswerStoreContext["request"] };
+    ] } } as unknown as RelayAnswerStoreContext["request"] };
   const reference = (chatId: string, key: string, messageId: number, apiBase = base.apiBase): PublishedRelayReference =>
     ({ key, apiBase, targetId: "target_1", messageKey: key, chatId, messageId, topicId: null });
   const none = { file: () => filename, reference: () => null };

@@ -40,7 +40,7 @@ const ports = (): GroupIntakePorts => ({
 });
 const rows = () => store.messagesPage(CHAT, { limit: 100, maxChars: 4096 }).messages
   .map(({ messageId, direction, text, editedAt, replyToMessageId }) => ({ messageId, direction, text, editedAt, replyToMessageId }))
-  .sort((a, b) => a.messageId - b.messageId);
+  .sort((a, b) => (a.messageId ?? 0) - (b.messageId ?? 0));
 /** Runs steps, moving the frozen clock by each step's own wait. */
 async function run(intake: GroupIntake, steps: number): Promise<GroupIntakeStep[]> {
   const taken: GroupIntakeStep[] = [];

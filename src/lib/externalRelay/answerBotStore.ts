@@ -119,7 +119,7 @@ export type FreshSend = {
   relay_request_id?: string;
 };
 export type LinkedStatus =
-  | { kind: "task"; id: string; status: string; title: string; updated_at: string | null; lanes: string[] }
+  | { kind: "task"; id: string; status: string; title: string; updated_at: string | null }
   | { kind: "lane"; id: string; state: string; stage: string | null; detail: string | null; closed_at: string | null; tasks: string[] };
 export type OwnerFreshState = {
   read_at: string;
@@ -148,7 +148,7 @@ const productionFreshPorts: OwnerFreshStatePorts = {
     const { loadTasksByIds } = await import("@/lib/tasks/store");
     const task = loadTasksByIds(new Set([id]))[0];
     return task ? { kind: "task", id: task.id, status: task.status, title: firstLine(task.text, 120),
-      updated_at: task.updatedAt ?? null, lanes: (task.pipelineIds ?? []).slice(0, 4) } : null;
+      updated_at: task.updatedAt ?? null } : null;
   },
   lane: async id => {
     const { getPipeline } = await import("@/lib/pipelines/engine");
