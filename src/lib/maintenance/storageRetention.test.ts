@@ -2,7 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { backupKind, retainStorage, STORAGE_RETENTION, type StorageRoots } from "./storageRetention";
+import { backupKind, loginSessionSshd, removeStorageTree, retainStorage, STORAGE_RETENTION, type StorageRoots } from "./storageRetention";
+import { SWEEP_RSS_CAP_BYTES } from "./limits";
 import type { ProcessScan } from "@/lib/tempSweep";
 
 const DAY = 86_400_000;
@@ -105,12 +106,140 @@ test("an inventory that cannot read every process removes nothing and restores e
     expect(fs.readdirSync(evidence!).sort()).toEqual(["one", "two"]);
     expect(report.items.map(row => row.reason)).toEqual(["owners-unreadable", "owners-unreadable"]);
     expect(report.classes["legacy-evidence"].remove).toBe(0);
+    // A pass that put everything back did not happen: it is counted and comes back within the hour.
+    expect(report).toMatchObject({ state: "deferred", errors: 1, notBefore: NOW + STORAGE_RETENTION.continueAfterMs });
+    expect(JSON.parse(fs.readFileSync(h.file, "utf8"))).toMatchObject({ state: "deferred", errors: 1 });
   }
   // The same unreadable process, once recognised as a user service, holds nothing it does not name.
   fs.rmSync(h.file);
   const report = await retainStorage({ mode: "on", file: h.file, now: () => NOW, roots: h.storage, scan: () => unknown, scanComplete: () => true });
   expect(report.classes["legacy-evidence"].remove).toBe(2);
   expect(fs.readdirSync(evidence!)).toEqual([]);
+});
+
+/** A procfs of the given processes, as the kernel writes their files. */
+function procfs(root: string, rows: { pid: number; comm: string; cmdline: string; cgroup: string; uid: number; ppid: number; session: number; start: number }[]) {
+  const proc = path.join(root, "proc");
+  for (const row of rows) {
+    const dir = path.join(proc, String(row.pid));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "stat"), `${row.pid} (${row.comm}) S ${row.ppid} ${row.session} ${row.session} 0 -1 4194624 312 0 0 0 3 7 0 0 20 0 1 0 ${row.start} 15396864 1580\n`);
+    fs.writeFileSync(path.join(dir, "comm"), row.comm + "\n");
+    fs.writeFileSync(path.join(dir, "cmdline"), row.cmdline);
+    fs.writeFileSync(path.join(dir, "cgroup"), row.cgroup + "\n");
+    fs.writeFileSync(path.join(dir, "status"), `Name:\t${row.comm}\nUid:\t${row.uid}\t${row.uid}\t${row.uid}\t${row.uid}\n`);
+  }
+  return proc;
+}
+
+/** A login session as OpenSSH leaves it: the root `[priv]` monitor leads the
+ * session and its child runs as the user, unreadable. */
+function sshSession(root: string, overrides: { leader?: Partial<Parameters<typeof procfs>[1][number]>; child?: Partial<Parameters<typeof procfs>[1][number]> } = {}) {
+  const uid = process.getuid!(), user = os.userInfo().username, scope = `0::/user.slice/user-${uid}.slice/session-8.scope`;
+  return procfs(root, [
+    { pid: 52777, comm: "sshd", cmdline: `sshd: ${user} [priv]\0\0`, cgroup: scope, uid: 0, ppid: 2415, session: 52777, start: 1872, ...overrides.leader },
+    { pid: 52823, comm: "sshd", cmdline: `sshd: ${user}\0\0\0\0`, cgroup: scope, uid, ppid: 52777, session: 52777, start: 1942, ...overrides.child },
+  ]);
+}
+const SSHD_ROW = { pid: 52823, namespace: null, stamped: false, paths: [], uninspectable: "sshd" } satisfies ProcessScan["processes"][number];
+
+test("a login session's own SSH server is recognised by its root-led lineage, and nothing that only resembles it", () => {
+  const h = fixture(), uid = process.getuid!(), user = os.userInfo().username;
+  const at = (name: string) => path.join(h.root, name);
+  expect(loginSessionSshd(SSHD_ROW, sshSession(at("plain")))).toBeTrue();
+  // OpenSSH 9.8 and later name the per-session process sshd-session.
+  expect(loginSessionSshd({ ...SSHD_ROW, uninspectable: "sshd-session" }, sshSession(at("split"), {
+    leader: { comm: "sshd-session", cmdline: `sshd-session: ${user} [priv]\0` },
+    child: { comm: "sshd-session", cmdline: `sshd-session: ${user}@notty\0` } }))).toBeTrue();
+  for (const [name, variant] of [
+    // The same user, or any user other than root when the suite itself runs as root.
+    ["leader-not-root", { leader: { uid: uid === 0 ? 1000 : uid } }],
+    ["leader-not-priv", { leader: { cmdline: `sshd: ${user}\0` } }],
+    ["other-user", { child: { cmdline: "sshd: someone-else\0" } }],
+    ["other-session", { child: { cgroup: `0::/user.slice/user-${uid}.slice/session-9.scope` } }],
+    ["outside-session", { leader: { cgroup: "0::/system.slice/ssh.service" }, child: { cgroup: "0::/system.slice/ssh.service" } }],
+    ["not-leader", { leader: { session: 2415 } }],
+    ["child-older", { child: { start: 1000 } }],
+    ["renamed", { child: { comm: "bash" } }],
+  ] as const) expect(loginSessionSshd(SSHD_ROW, sshSession(at(name), variant as Parameters<typeof sshSession>[1])), name).toBeFalse();
+  // Only a refused row named sshd is considered at all.
+  expect(loginSessionSshd({ ...SSHD_ROW, uninspectable: "custom-daemon" }, sshSession(at("named")))).toBeFalse();
+  expect(loginSessionSshd({ ...SSHD_ROW, pid: 52999 }, sshSession(at("absent")))).toBeFalse();
+});
+
+test("a login session's SSH server lets expired entries go; any other unreadable process still restores all of them", async () => {
+  const h = fixture(), [evidence] = h.storage.legacyEvidence, procRoot = sshSession(h.root);
+  for (const name of ["one", "two"]) { h.write(path.join(evidence!, name, "a.txt"), 30 * DAY); h.age(path.join(evidence!, name), 30 * DAY); }
+  const unknown = { pid: 2 ** 30, namespace: null, stamped: false, paths: [], uninspectable: "custom-daemon" };
+  const held = await retainStorage({ mode: "on", file: h.file, now: () => NOW, roots: h.storage, procRoot,
+    scan: () => ({ ownNamespace: null, processes: [SSHD_ROW, unknown] }) });
+  expect(held).toMatchObject({ state: "deferred", errors: 1, notBefore: NOW + STORAGE_RETENTION.continueAfterMs });
+  expect(fs.readdirSync(evidence!).sort()).toEqual(["one", "two"]);
+  const next = NOW + STORAGE_RETENTION.continueAfterMs;
+  const report = await retainStorage({ mode: "on", file: h.file, now: () => next, roots: h.storage, procRoot,
+    scan: () => ({ ownNamespace: null, processes: [SSHD_ROW] }) });
+  expect(report).toMatchObject({ state: "complete", errors: 0 });
+  expect(report.classes["legacy-evidence"].remove).toBe(2);
+  expect(fs.readdirSync(evidence!)).toEqual([]);
+});
+
+test("removal stops at the pass deadline, writes a partial report, and the next pass finishes", async () => {
+  const h = fixture(), [evidence] = h.storage.legacyEvidence;
+  for (let i = 0; i < 5; i++) { h.write(path.join(evidence!, `run-${i}`, "a.txt"), 30 * DAY); h.age(path.join(evidence!, `run-${i}`), 30 * DAY); }
+  let clock = NOW;
+  // Each removal takes three seconds of a ten-second pass.
+  const slow = async (target: string) => { clock += 3000; fs.rmSync(target, { recursive: true, force: true }); };
+  const first = await retainStorage({ mode: "on", file: h.file, now: () => clock, deadline: NOW + 10_000, roots: h.storage, scan: () => EMPTY, remove: slow });
+  expect(first).toMatchObject({ state: "partial", errors: 0, notBefore: clock + STORAGE_RETENTION.continueAfterMs });
+  expect(first.classes["legacy-evidence"]).toMatchObject({ remove: 4, kept: 1 });
+  expect(first.items).toContainEqual(expect.objectContaining({ path: path.join(evidence!, "run-4"), action: "keep", reason: "deadline" }));
+  // The entry the pass did not reach went back under its own name.
+  expect(fs.readdirSync(evidence!)).toEqual(["run-4"]);
+  expect(JSON.parse(fs.readFileSync(h.file, "utf8"))).toMatchObject({ state: "partial", notBefore: first.notBefore });
+  clock = first.notBefore!;
+  const second = await retainStorage({ mode: "on", file: h.file, now: () => clock, deadline: clock + 10_000, roots: h.storage, scan: () => EMPTY, remove: slow });
+  expect(second).toMatchObject({ state: "complete", errors: 0 });
+  expect(fs.readdirSync(evidence!)).toEqual([]);
+});
+
+test("a tree too large for one pass is removed entry by entry up to the deadline and its rest goes on the next pass", async () => {
+  const h = fixture(), [evidence] = h.storage.legacyEvidence, tree = path.join(evidence!, "frames");
+  for (let i = 0; i < 400; i++) h.write(path.join(tree, `batch-${i % 8}`, `frame-${i}.png`), 30 * DAY, "png");
+  for (let i = 0; i < 8; i++) h.age(path.join(tree, `batch-${i}`), 30 * DAY);
+  h.age(tree, 30 * DAY);
+  let clock = NOW, checks = 0;
+  // The real removal, under a clock that moves ten milliseconds per entry.
+  const remove = (target: string, expired: () => boolean) => removeStorageTree(target, () => { checks++; clock += 10; return expired(); });
+  const first = await retainStorage({ mode: "on", file: h.file, now: () => clock, deadline: NOW + 2000, roots: h.storage, scan: () => EMPTY, remove });
+  expect(first).toMatchObject({ state: "partial", errors: 0 });
+  expect(first.items).toContainEqual(expect.objectContaining({ path: tree, action: "keep", reason: "deadline" }));
+  expect(checks).toBeLessThan(200);
+  const [trash] = fs.readdirSync(evidence!);
+  expect(trash).toStartWith(".delegatus-storage-trash-frames-");
+  const left = fs.readdirSync(path.join(evidence!, trash!), { recursive: true }).length;
+  expect(left).toBeGreaterThan(0);
+  expect(left).toBeLessThan(408);
+  clock = first.notBefore!;
+  const second = await retainStorage({ mode: "on", file: h.file, now: () => clock, roots: h.storage, scan: () => EMPTY });
+  expect(second).toMatchObject({ state: "complete", errors: 0 });
+  expect(second.items).toContainEqual(expect.objectContaining({ reason: "leftover-trash", action: "remove" }));
+  expect(fs.readdirSync(evidence!)).toEqual([]);
+});
+
+test("removing a tree yields between entries, so a timer can end it", async () => {
+  const h = fixture(), tree = path.join(h.root, "tree");
+  for (let i = 0; i < 300; i++) h.write(path.join(tree, `d-${i % 10}`, `f-${i}`), 0, "x");
+  let fired = false;
+  setTimeout(() => { fired = true; }, 0);
+  expect(await removeStorageTree(tree, () => fired)).toBeFalse();
+  expect(fs.existsSync(tree)).toBeTrue();
+  expect(await removeStorageTree(tree, () => false)).toBeTrue();
+  expect(fs.existsSync(tree)).toBeFalse();
+  // A link is removed, never followed.
+  const target = h.write(path.join(h.root, "outside/keep.txt"), 0, "keep");
+  fs.mkdirSync(tree); fs.symlinkSync(path.dirname(target), path.join(tree, "link"));
+  expect(await removeStorageTree(tree, () => false)).toBeTrue();
+  expect(fs.readFileSync(target, "utf8")).toBe("keep");
 });
 
 test("bun cache entries go after fourteen days without a read; a dry run lists them and keeps their access time", async () => {
@@ -191,41 +320,55 @@ test("a backlog past one pass continues within the hour; a finished pass waits a
   expect(await run(last + DAY - 1)).toMatchObject({ removed: 0 });
 });
 
-test("an installation-sized tree finishes within a bounded working set", async () => {
+test("an installation-sized tree finishes over successive passes in a child process under the sweep helper's memory cap", async () => {
   const h = fixture(), cache = h.storage.bunCache!, [evidence] = h.storage.legacyEvidence;
-  // 2,000 cache entries and a 20,000-file evidence tree, all expired.
+  // 2,000 cache entries, 20 evidence runs of 1,000 files and one 30,000-file run, all expired.
   for (let i = 0; i < 2000; i++) {
     const entry = path.join(cache, `package-${i}-1.0.0`);
     fs.mkdirSync(path.join(entry, "lib"), { recursive: true });
     for (const name of ["package.json", "lib/index.js"]) fs.writeFileSync(path.join(entry, name), "{}");
     h.age(entry, 30 * DAY);
   }
-  for (let run = 0; run < 20; run++) {
-    const directory = path.join(evidence!, `run-${run}`);
-    for (let frame = 0; frame < 1000; frame++) {
+  for (let run = 0; run < 21; run++) {
+    const directory = path.join(evidence!, `run-${run}`), frames = run === 20 ? 30_000 : 1000;
+    for (let frame = 0; frame < frames; frame++) {
       if (frame % 100 === 0) fs.mkdirSync(path.join(directory, `batch-${frame / 100}`), { recursive: true });
       fs.writeFileSync(path.join(directory, `batch-${Math.floor(frame / 100)}`, `frame-${frame}.txt`), "frame");
     }
-    for (const entry of fs.readdirSync(directory)) h.age(path.join(directory, entry), 30 * DAY);
-    for (const entry of fs.readdirSync(directory)) for (const file of fs.readdirSync(path.join(directory, entry))) h.age(path.join(directory, entry, file), 30 * DAY);
+    for (const entry of fs.readdirSync(directory)) {
+      for (const file of fs.readdirSync(path.join(directory, entry))) h.age(path.join(directory, entry, file), 30 * DAY);
+      h.age(path.join(directory, entry), 30 * DAY);
+    }
     h.age(directory, 30 * DAY);
   }
-  Bun.gc(true);
-  const before = process.memoryUsage().heapUsed;
-  let peak = before, passes = 0, clock = NOW;
-  for (; passes < 60; passes++) {
-    const report = await retainStorage({ mode: "on", file: h.file, now: () => clock, deadline: clock + 15_000, roots: h.storage, scan: () => EMPTY });
-    peak = Math.max(peak, process.memoryUsage().heapUsed);
-    expect(report.errors).toBe(0);
-    if (report.state === "complete") break;
-    clock = report.notBefore!;
-  }
+  // The pass runs as the sweep helper runs it: its own process, the real
+  // removal, and a clock that moves in real time from the fixture's day. Each
+  // next pass starts when the last one said it may.
+  const script = path.join(h.root, "passes.ts");
+  fs.writeFileSync(script, `import { retainStorage } from ${JSON.stringify(path.join(import.meta.dir, "storageRetention.ts"))};
+    const [file, roots, base] = process.argv.slice(2);
+    const started = Date.now();
+    let skipped = 0, passes = 0, removed = 0, last = null;
+    const now = () => Number(base) + (Date.now() - started) + skipped;
+    for (; passes < 80; passes++) {
+      last = await retainStorage({ mode: "on", file, now, roots: JSON.parse(roots), scan: () => ({ ownNamespace: null, processes: [] }) });
+      removed += Object.values(last.classes).reduce((sum, row) => sum + row.remove, 0);
+      if (last.errors) break;
+      if (last.state === "complete") break;
+      skipped += Math.max(0, last.notBefore - now());
+    }
+    console.log(JSON.stringify({ passes: passes + 1, removed, state: last.state, errors: last.errors, peakRss: process.resourceUsage().maxRSS * 1024 }));`);
+  const child = Bun.spawn([process.execPath, script, h.file, JSON.stringify(h.storage), String(NOW)], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+  const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  expect(await child.exited, error).toBe(0);
+  const result = JSON.parse(out.trim().split("\n").at(-1)!);
+  console.log(`storage retention, installation-sized: ${JSON.stringify(result)}`);
+  expect(result).toMatchObject({ state: "complete", errors: 0, removed: 2021 });
+  expect(result.passes).toBeGreaterThanOrEqual(Math.ceil(2021 / STORAGE_RETENTION.removalLimit));
   expect(fs.readdirSync(cache)).toEqual([]);
   expect(fs.readdirSync(evidence!)).toEqual([]);
-  // 2,020 entries at 64 a pass.
-  expect(passes).toBe(Math.ceil(2020 / STORAGE_RETENTION.removalLimit) - 1);
-  expect(peak - before).toBeLessThan(64 * 1024 ** 2);
-}, 120_000);
+  expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+}, 240_000);
 
 test("a test run refuses roots outside its private temp tree before any read", async () => {
   const h = fixture();

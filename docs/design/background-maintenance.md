@@ -173,6 +173,17 @@ no process proof are still handled.
   and only link identities outlive the walk. One visited set shared across 247
   checkouts held 2.4 million identities and peaked at 764 MiB, against the
   768 MiB cap; the per-walk sets peak at 170 MiB with the same 95,335 links.
+- Those two figures are one live measurement. The repeatable record is three
+  installation-sized cases. Each runs every pass in its own process, as the
+  helpers do, and asserts that process's peak RSS stays below the 768 MiB cap:
+  - `src/lib/tempSweep.test.ts` sweeps 300 retained checkouts hard-linked to
+    one package store and 40 expired exports, eight removals a slice.
+  - `src/lib/pipelines/worktreeSweep.test.ts` sweeps 120 merged lanes beside
+    60 open ones and replaces the helper above 320 MiB, as production does.
+  - `src/lib/maintenance/storageRetention.test.ts` covers 2,000 Bun cache
+    entries and 51,000 evidence files on a clock that runs in real time.
+  On the remote test runner they peaked at 152 MB, 122 MB and 134 MB, in 5
+  slices, 13 slices and 32 passes.
 - Release retention ignores a release's own `node_modules` and `.next` when
   they hold only rebuildable contents, package images included, or are links.
   Git metadata inside them still keeps the release. Package images had kept
@@ -196,15 +207,36 @@ classes, each with one bound:
 | npm cache | `_cacache` under the npm cache directory | cleared once it holds more than 2 GiB |
 
 A backup's kind is its name up to the first part that carries a digit, so
-`agent-registry-before-<sha>-<time>.sqlite` copies form one kind. An entry an
-open board task names by path or by its own name stays. The pass moves at most
-64 expired entries aside, takes one process inventory after the move, restores
-every entry a process still uses, and removes the rest. An inventory that cannot
-read a process other than the user manager and its key agents restores them all,
-by the rule the attempt sweeps use. Each walk is bounded by entries and time
-and keeps only a directory stack. Measuring a Bun cache entry puts back its access
-time, so a dry run does not refresh it. Every pass writes what it freed, or would
-free in dry-run mode, to `state/storage-retention.json`.
+`agent-registry-before-<sha>-<time>.sqlite` copies form one kind.
+
+Open work holds an entry (`src/lib/maintenance/storageReferences.ts`). An open
+board task holds it when a path the task writes lies at or under the entry,
+whether written absolute, as `~/…`, `$HOME/…` or `${HOME}/…`, or through a
+link. It also holds it when the task names the entry's own name of eight or
+more characters as a whole word. A lane that is not both closed and settled
+holds an entry named after its id, an entry at, under or around its worktree,
+and an entry its task, specification, input context or stage briefs name the
+same way. A board or lane read that fails holds everything.
+
+The pass moves at most 64 expired entries aside, takes one process inventory
+after the move, restores every entry a process still uses, and removes the
+rest. The inventory must read every process of this user, except the user
+manager, its key agents, and a login session's own SSH server. That server is
+recognised by its lineage: `sshd: <user>` (or `sshd-session: <user>@<tty>`)
+in this user's session scope, whose parent is the root-owned
+`sshd: <user> [priv]` that leads the same session. Any other unreadable process
+restores every moved entry. Such a pass records the state `deferred`, counts an
+error, adds the restored entries to the temporary-data pass's deferrals and
+comes back within the hour.
+
+Removal yields between entries and checks the pass deadline before each entry
+and inside its tree. An entry the pass did not reach goes back under its own
+name. A tree the deadline cut keeps its remainder under the trash prefix, and
+the next pass removes it after a fresh inventory. Either way the pass is
+`partial` and continues within the hour. Each walk is bounded by entries and
+time and keeps only a directory stack. Measuring a Bun cache entry puts back
+its access time, so a dry run does not refresh it. Every pass writes what it
+freed, or would free in dry-run mode, to `state/storage-retention.json`.
 
 An archived pipeline owns its checkout under the same settlement rule as a live
 one. A compact archive row records whether its close, teardown and delivery had

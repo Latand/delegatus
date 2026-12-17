@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { statePath } from "@/lib/configDir";
@@ -12,7 +13,7 @@ import { attemptProcessScanComplete } from "@/lib/runtime/attemptTempFilesystem"
 /* Storage that no other pass owned: copies agents left beside the managed
    backup rotation, evidence written before `LLV_EVIDENCE_DIR` existed, and the
    bun and npm package caches. Each class has one age or size bound. Nothing is
-   removed while a process uses it or an open task names it. */
+   removed while a process uses it or an open task or lane names it. */
 
 const DAY_MS = 86_400_000;
 export const STORAGE_RETENTION = {
@@ -106,6 +107,75 @@ function walk(target: string, context: Context): Walk {
     catch { result.stopped ??= "unreadable"; }
   }
   return result;
+}
+
+type Observed = { pid: number; name: string; args: string; group: string; parent: number; session: number; start: number; uid: number };
+/** One process's identity from procfs, read twice so a reused PID shows. */
+function observeProcess(procRoot: string, pid: number): Observed | null {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  const dir = path.join(procRoot, String(pid));
+  const read = (file: string) => fs.readFileSync(path.join(dir, file), "utf8");
+  const stat = () => {
+    const line = read("stat");
+    const fields = line.slice(line.lastIndexOf(")") + 1).trim().split(/\s+/);
+    if (!line.startsWith(pid + " (") || !/^[RSDI]$/.test(fields[0]!) || !/^[1-9]\d*$/.test(fields[19]!)) return "";
+    return [fields[1], fields[3], fields[19]].join(" ");
+  };
+  const before = stat();
+  if (!before) return null;
+  const group = read("cgroup").trim(), name = read("comm").trim(), args = read("cmdline");
+  const uid = Number(/^Uid:\s+(\d+)/m.exec(read("status"))?.[1]);
+  if (stat() !== before || read("cgroup").trim() !== group || !Number.isSafeInteger(uid)) return null;
+  const [parent, session, start] = before.split(" ").map(Number);
+  if (!parent || !session || !start) return null;
+  return { pid, name, args, group, parent, session, start, uid };
+}
+
+/**
+ * A login session's own SSH server process: it runs as this user, refuses
+ * inspection, and works in no directory of ours, while the shell it starts is
+ * an ordinary readable process. Recognised by its whole lineage: the process
+ * `sshd: <user>` (or `sshd-session: <user>@<tty>`) of this user, in this
+ * user's session scope, whose parent is the root-owned `sshd: <user> [priv]`
+ * that leads the same session and started first.
+ */
+export function loginSessionSshd(proc: ProcessScan["processes"][number], procRoot = "/proc"): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined || proc.stamped || (proc.uninspectable !== "sshd" && proc.uninspectable !== "sshd-session")) return false;
+  try {
+    const user = os.userInfo().username;
+    const row = observeProcess(procRoot, proc.pid);
+    if (!row || row.name !== proc.uninspectable || row.uid !== uid || fs.statSync(path.join(procRoot, String(proc.pid))).uid !== uid) return false;
+    const title = new RegExp(`^${row.name}: (\\S+?)(@\\S+)?[ \\0]*$`).exec(row.args);
+    if (!title || title[1] !== user) return false;
+    if (!new RegExp(`^0::/user\\.slice/user-${uid}\\.slice/session-[^/]+\\.scope$`).test(row.group)) return false;
+    const leader = observeProcess(procRoot, row.parent);
+    return !!leader && leader.uid === 0 && leader.name === row.name && leader.group === row.group
+      && leader.session === leader.pid && row.session === leader.pid && leader.start <= row.start
+      && leader.args.replace(/[ \0]+$/, "") === `${row.name}: ${user} [priv]`;
+  } catch { return false; }
+}
+
+/** Whether a process inventory read everything that could hold a storage
+ * entry: the attempt sweeps' rule, plus a login session's SSH server. */
+export function storageScanComplete(scan: ProcessScan, procRoot = "/proc"): boolean {
+  return attemptProcessScanComplete({ ...scan, processes: scan.processes.filter(proc => !proc.uninspectable || !loginSessionSshd(proc, procRoot)) }, procRoot);
+}
+
+/** Removes a tree one entry at a time, yielding between entries, until it is
+ * gone (true) or the pass's time is up (false); what is left stays under its
+ * trash name for the next pass. Links are removed, never followed. */
+export async function removeStorageTree(target: string, expired: () => boolean): Promise<boolean> {
+  const stat = await fs.promises.lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
+  if (!stat) return true;
+  if (!stat.isDirectory()) { await fs.promises.unlink(target); return true; }
+  for await (const child of await fs.promises.opendir(target)) {
+    if (expired()) return false;
+    if (!await removeStorageTree(path.join(target, child.name), expired)) return false;
+  }
+  if (expired()) return false;
+  await fs.promises.rmdir(target);
+  return true;
 }
 
 /** A process whose working directory, open files, mappings, command line or
@@ -209,9 +279,12 @@ function leftoverTrash(roots: StorageRoots): Candidate[] {
 export async function retainStorage(options: {
   mode: "on" | "dry-run"; file?: string; now?: () => number; deadline?: number; roots?: StorageRoots;
   scan: (directories: string[]) => ProcessScan; references?: (target: string) => boolean;
-  remove?: (target: string) => Promise<void>; limits?: Partial<StorageLimits>;
+  /** Removes one moved entry; false when the pass's time ran out first. */
+  remove?: (target: string, expired: () => boolean) => Promise<boolean | void>; limits?: Partial<StorageLimits>;
   /** Whether the inventory read every process that could hold an entry. */
   scanComplete?: (scan: ProcessScan) => boolean;
+  /** The procfs the default completeness rule reads. */
+  procRoot?: string;
 }): Promise<StorageRetentionReport> {
   const limits: StorageLimits = { ...STORAGE_RETENTION, ...options.limits };
   const file = options.file ?? statePath("storage-retention.json"), now = options.now ?? Date.now;
@@ -244,6 +317,8 @@ export async function retainStorage(options: {
     const batch = selected.slice(0, limits.removalLimit);
     const report: StorageRetentionReport = { at, mode: options.mode, state: options.mode === "dry-run" ? "dry-run" : "complete", classes: classes(), items: [], errors: 0 };
     const removed = new Set<Candidate>();
+    let unreadable = 0;
+    const expired = () => now() >= context.deadline;
     if (options.mode === "on" && batch.length) {
       // Moving aside makes the entry unreachable by its name; the inventory
       // taken after the move sees every process that still holds it.
@@ -256,26 +331,33 @@ export async function retainStorage(options: {
         try { fs.renameSync(row.path, trash); moved.push({ row, trash }); }
         catch { row.action = "keep"; row.reason = "move-failed"; report.errors++; }
       }
-      // An unreadable process other than the user manager and its key agents
-      // could be inside any of them: then every entry goes back.
+      // An unreadable process other than the user manager, its key agents and
+      // a login session's SSH server could be inside any of them: then every
+      // entry goes back.
       let scan: ProcessScan, complete: boolean;
       try {
         scan = options.scan([...new Set(moved.map(({ trash }) => path.dirname(trash)))]);
-        complete = (options.scanComplete ?? attemptProcessScanComplete)(scan);
+        complete = (options.scanComplete ?? (value => storageScanComplete(value, options.procRoot)))(scan);
       } catch { scan = { ownNamespace: null, processes: [], unverified: true }; complete = false; }
+      const restore = (row: Candidate, trash: string) => {
+        if (trash === row.path) return;
+        try { if (!fs.lstatSync(row.path, { throwIfNoEntry: false })) fs.renameSync(trash, row.path); }
+        catch { report.errors++; }
+      };
       for (const { row, trash } of moved) {
         if (!complete || heldByProcess(trash, scan) || heldByProcess(row.path, scan) || context.references(row.path)) {
           row.action = "keep"; row.reason = complete ? "in-use" : "owners-unreadable";
-          if (trash !== row.path) {
-            try { if (!fs.lstatSync(row.path, { throwIfNoEntry: false })) fs.renameSync(trash, row.path); }
-            catch { report.errors++; }
-          }
+          if (!complete) unreadable++;
+          restore(row, trash);
           continue;
         }
+        // Out of time before this entry: it goes back and waits for the next pass.
+        if (expired()) { partial = true; row.action = "keep"; row.reason = "deadline"; restore(row, trash); continue; }
         try {
-          if (options.remove) await options.remove(trash);
-          else fs.rmSync(trash, { recursive: true, force: true });
-          removed.add(row);
+          if (await (options.remove ?? removeStorageTree)(trash, expired) === false) {
+            // Out of time inside it: the rest stays under its trash name.
+            partial = true; row.action = "keep"; row.reason = "deadline";
+          } else removed.add(row);
         } catch { row.action = "keep"; row.reason = "remove-failed"; report.errors++; }
       }
     }
@@ -287,6 +369,9 @@ export async function retainStorage(options: {
     report.items = listed.filter(row => row.action === "remove" || row.reason !== "young" && row.reason !== "newest" && row.reason !== "within-bound")
       .slice(0, 200).map(row => ({ class: row.class, path: row.path, bytes: row.bytes, action: row.action, reason: row.reason }));
     if (partial && report.state === "complete") report.state = "partial";
+    // Entries put back because a process could not be read are a pass that
+    // did not happen: it counts as an error and comes back within the hour.
+    if (unreadable) { report.state = "deferred"; report.errors++; partial = true; }
     report.notBefore = now() + (partial ? limits.continueAfterMs : DAY_MS);
     writeJsonDurably(file, report);
     return report;

@@ -22,6 +22,7 @@ import { readForgeCache, resetForgeCacheForTests, type ForgeCacheFile } from "@/
 import { sweepForgeLinks } from "@/lib/forge/sweep";
 import type { GithubRunner } from "@/lib/monitor/githubEvidence";
 import { withSweepWalk } from "./sweepWalkAdmission";
+import { SWEEP_RECYCLE_RSS_BYTES, SWEEP_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { RunState as MergeBatchState } from "../../../scripts/merge-batch";
 
@@ -4316,3 +4317,64 @@ test("an unmerged index retains its checkout and conflict stages", async () => {
   expect(git(["ls-files", "--stage"], f.dir)).toBe(before);
   expect(git(["rev-parse", `refs/heads/${f.branch}`], f.root)).toBe(f.checkout.tip);
 });
+
+test("an installation-sized backlog of merged lanes drains over successive slices in a child process under the helper's memory cap", async () => {
+  // 120 merged lanes and 60 open ones, each with dependency bulk, swept the
+  // way the helper sweeps them: its own process, sixteen candidates a slice,
+  // each slice resuming from the cursor the last one recorded.
+  const root = repository(), removable: SweptPipeline[] = [], open: SweptPipeline[] = [], prs: MergedPullRequest[] = [];
+  for (let index = 0; index < 180; index++) {
+    const branch = `installation/lane-${index}`, { dir, tip } = lane(root, path.join(caseDir, `widgets-lane-${index}`), branch);
+    for (let file = 0; file < 100; file++) fs.writeFileSync(path.join(dir, "node_modules/dep", `part-${file}.js`), `module.exports = ${file};\n`);
+    if (index < 120) {
+      removable.push(pipeline({ repoDir: root, worktreeDir: dir, branch }));
+      prs.push(merged(1000 + index, branch, tip));
+    } else open.push(pipeline({ repoDir: root, worktreeDir: dir, branch, state: "running", closedAt: null }));
+  }
+  // The helper replaces itself after a reply once its RSS passes the recycle
+  // mark, and the next process resumes from the recorded report; this does
+  // the same, so the peak is what one helper process reaches.
+  const script = path.join(caseDir, "slices.ts"), input = path.join(caseDir, "input.json"), saved = path.join(caseDir, "previous.json");
+  fs.writeFileSync(input, JSON.stringify({ pipelines: [...removable, ...open], prs, repository: REPOSITORY }));
+  fs.writeFileSync(script, `import fs from "node:fs";
+    import { inspectTree } from ${JSON.stringify(path.join(import.meta.dir, "../tempSweep.ts"))};
+    import { realGit, sweepMergedWorktrees } from ${JSON.stringify(path.join(import.meta.dir, "worktreeSweep.ts"))};
+    const [input, saved, recycleAt] = process.argv.slice(2);
+    const { pipelines, prs, repository } = JSON.parse(fs.readFileSync(input, "utf8"));
+    const remote = "https://github.com/" + repository + ".git";
+    let previous = fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, "utf8")) : undefined, slices = 0, removed = 0, done = false;
+    const rss = [];
+    while (!done) {
+      const report = await sweepMergedWorktrees({ mode: "on", timeBudgetMs: 60_000, pipelines, previous, mergedPullRequests: () => prs,
+        conversationCwds: () => [], scan: () => ({ ownNamespace: null, processes: [] }), recordResolution: () => true,
+        inspect: (dir, settings) => inspectTree(dir, { ...settings, stat: file => { const stat = fs.lstatSync(file); stat.mtimeMs = 1; stat.ctimeMs = 1; return stat; } }),
+        git: async (args, cwd) => {
+          if (args[0] === "ls-remote" && (args.at(-1) === remote || (await realGit(["remote", "get-url", args.at(-1)], cwd)).stdout.trim() === remote))
+            return { code: 1, stdout: "", stderr: "fixture remote unavailable" };
+          return realGit(args, cwd);
+        } });
+      slices++; removed += report.removed.length;
+      previous = JSON.parse(JSON.stringify(report));
+      fs.writeFileSync(saved, JSON.stringify(previous));
+      done = report.progress?.complete !== false && report.removed.length === 0;
+      rss.push(Math.round(process.memoryUsage.rss() / 1048576));
+      if (process.memoryUsage.rss() >= Number(recycleAt)) break;
+    }
+    console.log(JSON.stringify({ slices, removed, done, rss, peakRss: process.resourceUsage().maxRSS * 1024 }));`);
+  const helpers: { slices: number; removed: number; done: boolean; rss: number[]; peakRss: number }[] = [];
+  for (let helper = 0; helper < 30 && !helpers.at(-1)?.done; helper++) {
+    const child = Bun.spawn([process.execPath, script, input, saved, String(SWEEP_RECYCLE_RSS_BYTES)], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited, error).toBe(0);
+    helpers.push(JSON.parse(out.trim().split("\n").at(-1)!));
+  }
+  const result = { helpers: helpers.length, slices: helpers.reduce((sum, row) => sum + row.slices, 0),
+    removed: helpers.reduce((sum, row) => sum + row.removed, 0), peakRss: Math.max(...helpers.map(row => row.peakRss)) };
+  console.log(`worktree sweep, installation-sized: ${JSON.stringify(result)} ${JSON.stringify(helpers.map(row => row.rss))}`);
+  expect(helpers.at(-1)!.done).toBeTrue();
+  expect(result.removed).toBe(120);
+  expect(result.slices).toBeGreaterThanOrEqual(Math.ceil(120 / 16));
+  expect(removable.every(owner => !fs.existsSync(owner.worktreeDir))).toBeTrue();
+  expect(open.every(owner => fs.existsSync(owner.worktreeDir))).toBeTrue();
+  expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+}, 300_000);

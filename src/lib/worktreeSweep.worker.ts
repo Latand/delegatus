@@ -5,8 +5,11 @@ import { runApprovedAttemptTempSweep } from "./runtime/attemptTempApproved";
 import { runTemporaryDataSweep } from "./runtime/temporaryDataProduction";
 import { pruneDockerCache } from "./dockerCacheRetention";
 import { pruneToolCaches } from "./toolCacheRetention";
-import { retainStorage } from "./maintenance/storageRetention";
+import { retainStorage, type StorageRetentionReport } from "./maintenance/storageRetention";
+import { storageReferences } from "./maintenance/storageReferences";
 import { loadTasksForList } from "./tasks/store";
+import { loadPipelinesForList } from "./pipelines/store";
+import { homeDirectory } from "./platformHome";
 import { tempSweepMode } from "./tempSweep";
 import { readDiskPressureInHelper, refreshDiskPressureInHelper, type DiskPressure } from "./state/diskPressure";
 import { createInterface } from "node:readline";
@@ -100,19 +103,6 @@ for await (const line of lines) {
 }
 cache?.close();
 
-/** Whether an open board task names the entry, by its path or its own name.
- * Read once per pass; a task that cannot be read holds everything. */
-function openTaskNames(): (target: string) => boolean {
-  let bodies: string[] | null;
-  try { bodies = loadTasksForList(statePath("tasks.json")).filter(task => task.status !== "done").map(task => JSON.stringify(task)); }
-  catch { bodies = null; }
-  return target => {
-    if (!bodies) return true;
-    const name = target.split("/").at(-1) ?? target;
-    return bodies.some(body => body.includes(target) || name.length >= 8 && body.includes(name));
-  };
-}
-
 async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" | "memory" }> & { deadline: number }, pause: () => boolean) {
   if (request.kind === "disk-cleaner") {
     const { runCleanerSweep } = await import("./cleaner/diskSweep");
@@ -136,11 +126,21 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
       console.error("[tool cache retention] skipped", error instanceof Error ? error.message : String(error)));
     // Backup copies, legacy evidence and the bun and npm caches, once a day
     // while nothing is left over. Test workers never reach the real home.
-    if (process.env.NODE_ENV !== "test") await retainStorage({ mode,
+    let storage: StorageRetentionReport | null = null;
+    if (process.env.NODE_ENV !== "test") storage = await retainStorage({ mode,
       deadline: Math.min(request.deadline - 25000, Date.now() + 15000),
-      scan: directories => scanProcesses("/proc", directories), references: openTaskNames() }).catch(error =>
-      console.error("[storage retention] skipped", error instanceof Error ? error.message : String(error)));
-    return runTemporaryDataSweep({ scan: directories => scanProcesses("/proc", directories) }, process.env, request.deadline - 1000);
+      scan: directories => scanProcesses("/proc", directories),
+      references: storageReferences({ tasks: () => loadTasksForList(statePath("tasks.json")), lanes: loadPipelinesForList, home: homeDirectory() }) })
+      .catch(error => { console.error("[storage retention] skipped", error instanceof Error ? error.message : String(error)); return null; });
+    const report = await runTemporaryDataSweep({ scan: directories => scanProcesses("/proc", directories) }, process.env, request.deadline - 1000);
+    // Entries put back for an unreadable process show in this pass's
+    // deferrals, which keep the next pass within its interval.
+    if (storage?.state === "deferred" && report) {
+      const restored = storage.items.filter(row => row.reason === "owners-unreadable").length;
+      console.error(`[storage retention] deferred: ${restored} entries kept, process owners unreadable`);
+      report.deferred += restored;
+    }
+    return report;
   }
   if (request.kind === "attempt-temp-approved") {
     return runApprovedAttemptTempSweep(request.approval, { scan: directories => scanProcesses("/proc", directories) });
