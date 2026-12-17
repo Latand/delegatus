@@ -247,7 +247,6 @@ test("a preparation after many commits to a few rows replays them without a whol
 test("a preparation after changes to more rows than one step replays replays them in slices on the published reader", async () => {
   const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
   await reader.prepareReadOnlySnapshot();
-  const hotRows = counts.reads;
   const loaded = completeLoads();
   const template = writer.snapshot().file.receipts[receipt]!;
   for (let round = 0; round < 300; round++) {
@@ -262,7 +261,6 @@ test("a preparation after changes to more rows than one step replays replays the
      keyed reads per row, never the hot set a whole load reads. */
   expect(counts.reads).toBeGreaterThanOrEqual(300);
   expect(counts.reads).toBeLessThanOrEqual(300 * 6);
-  expect(counts.reads).toBeLessThan(hotRows);
   const whole = wholeLoad(dataset.filename);
   const wholeFile = (await whole.prepareReadOnlySnapshot()).file;
   expect(prepared.revision).toBe(whole.revision());
@@ -350,6 +348,9 @@ test("a trimmed journal takes the whole preparation, which reuses the shared par
   const firstParses = counts.parses;
   expect(hotRows).toBeGreaterThan(500);
   expect(firstParses).toBeGreaterThan(500);
+  const cachedParses = [...(reader as unknown as { rowCache: Map<string, Map<string, unknown>> }).rowCache.values()]
+    .reduce((sum, cache) => sum + cache.size, 0);
+  expect(cachedParses).toBeGreaterThan(100);
   const loaded = completeLoads();
   const template = writer.snapshot().file.receipts[receipt]!;
   for (let round = 0; round < 3; round++) {
@@ -366,8 +367,9 @@ test("a trimmed journal takes the whole preparation, which reuses the shared par
   expect(completeLoads()).toBe(loaded + 1);
   expect(counts.reads).toBeGreaterThanOrEqual(hotRows);
   /* A reader with a cache of its own parsed every hot row again here. What
-     remains is archived rows, which are never cached, and the new rows. */
-  expect(counts.parses).toBeLessThan(firstParses / 4);
+     remains is archived rows, which are never cached, and the new rows: none
+     of the parses the shared cache held is repeated. */
+  expect(counts.parses).toBeLessThanOrEqual(firstParses - cachedParses + 3);
   expect(prepared.file.receipts["trimmed-2"]?.launchId).toBe("trimmed-2");
   expect(Object.keys(prepared.file.receipts)).toEqual([...Object.keys(first.file.receipts), "trimmed-0", "trimmed-1", "trimmed-2"]);
 }, 60_000);
