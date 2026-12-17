@@ -22,7 +22,7 @@ import type { AccountContext } from "@/lib/accounts/contracts";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import { advertisedSlots, completeRelayRequest, HANDOFF_DETAIL, memberLimitDetail, runClaimedRequest as runClaimedRequestWithLeaseWorker, runningCount } from "./runner";
 import { relayActivity, relayOutcomeLabel } from "./activity";
-import { changeRun, dropRun, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, type PairedRelay } from "./store";
+import { changeRun, dropRun, dropRunAsync, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, withFileLockAsync, type PairedRelay } from "./store";
 import { confirmRelayPairing } from "./pairing";
 import { relayReply, contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 import { countMemberAnswers, listAnswerRecords, readAnswerRecord, settleInterruptedAnswer } from "./answers";
@@ -374,7 +374,7 @@ for (const scenario of ["references", "lease-lost", "revoked", "revoked-with-two
   } finally { await server.close(); }
 });
 
-for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} text follows the ordinary relay path`, async () => {
+for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} leaves decisions intact and only members use ordinary routing`, async () => {
   const round = telegramRound();
   const held = telegramTask([round]);
   if (scenario === "decided") round.decision = { chosen: [1], comment: "Earlier", at: round.createdAt,
@@ -395,8 +395,11 @@ for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "su
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_ordinary" } }; },
         observe: async () => ({ state: "ended", finalText: relayReply("Normal") }), stop: async () => {}, pollMs: 5 },
     });
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Normal" } });
-    expect(launches).toBe(scenario === "member" || scenario === "owner-off-unknown" ? 0 : 1);
+    const expected = scenario === "member" ? "Normal"
+      : scenario === "decided" ? `Рішення для форми «${round.title}» уже записано`
+      : scenario === "superseded" ? `Термін дії форми «${round.title}» минув` : "Ця форма недоступна";
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining(expected) } });
+    expect(launches).toBe(0);
     expect(JSON.stringify(loadTasks())).toBe(before);
   } finally { await server.close(); }
 });
@@ -3400,6 +3403,12 @@ test("owner tier run keeps an enrolment code in chat history out of its run ledg
 });
 
 
+// A row becomes visible before its async writer releases the lock. Let that
+// writer finish before exercising a synchronous ledger operation.
+function waitForRunWriter() {
+  return withFileLockAsync(externalRelayFile("runs"), () => {}, Date.now() + 2000);
+}
+
 for (const phase of ["running", "pending"] as const) test(`owner cutoff through PATCH stops ${phase} host work and withholds late reply`, async () => {
   const { NextRequest } = await import("next/server");
   const { PATCH } = await import("@/app/api/external-relay/relays/[id]/route");
@@ -3416,8 +3425,9 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
   const paired = relay(`${service.origin}/v1`); paired.targets[0]!.ownerTier = true;
   updateRelayStore(s => ({ ...s, relays: [paired] }));
   const requestId = `cutoff_${phase}`;
+  let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
-    const done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId,
+    done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId,
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       timeoutMs: 2000, ownerPorts: {
         launch: async () => {
@@ -3430,6 +3440,7 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
       },
     });
     await reached;
+    if (phase === "pending") await waitForRunWriter();
     const origin = "http://127.0.0.1:8899";
     const response = await PATCH(new NextRequest(`${origin}/api/external-relay/relays/${paired.id}`, {
       method: "PATCH", headers: { cookie: `llv_operator=${soloBrowserSession()}`, origin, host: "127.0.0.1:8899", "content-type": "application/json" },
@@ -3449,7 +3460,11 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
     const { sweepExternalRelayOrphans } = await import("./poller");
     await sweepExternalRelayOrphans();
     expect(readRunLedger().runs).toEqual([]);
-  } finally { release(); await service.close(); }
+  } finally {
+    release();
+    try { await done; await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
+  }
 });
 
 test("owner admission rechecks current store even when the claimed target object is stale", async () => {
@@ -3727,12 +3742,14 @@ for (const worker of [false, true]) test(`owner runner exception with a refused 
     // Later recovery confirms the stop and sends nothing more.
     recover = true;
     while (!readRunLedger().runs.find(r => r.requestId === requestId)?.ownerTurn?.confirmed) await Bun.sleep(5);
+    await waitForRunWriter();
     await sweepExternalRelayOrphans(ports);
     expect(readRunLedger().runs.find(r => r.requestId === requestId)).toBeUndefined();
     expect(completions).toHaveLength(1);
   } finally {
     recover = true; await done; writer.mockRestore(); logging.mockRestore();
-    dropRun(requestId); await service.close();
+    try { await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
   }
 }, 15000);
 
@@ -3772,7 +3789,8 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
       if (row?.ownerTurn?.cancel && row.ownerTurn.failureReply) process.exit(0);
       await Bun.sleep(5);
     }`], { cwd: process.cwd(), env: { ...process.env, FIXTURE_HOME: home, FIXTURE_REQUEST: JSON.stringify(request),
-    FIXTURE_CONVERSATION: conversationId, FIXTURE_REASON: `${reason} ${paired.credential}` }, stdout: "pipe", stderr: "pipe" });
+    FIXTURE_CONVERSATION: conversationId, FIXTURE_REASON: `${reason} ${paired.credential}` },
+    stdout: "ignore", stderr: "inherit", timeout: 20_000 });
   const logging = spyOn(console, "error").mockImplementation(() => {});
   try {
     expect(await child.exited).toBe(0);
@@ -3813,7 +3831,7 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
     expect(completions.length).toBe(recovery === "completed" ? 0 : 1);
     expect(JSON.stringify(completions)).not.toContain(paired.credential);
   } finally {
-    child.kill(); await child.exited; logging.mockRestore(); dropRun(requestId); await service.close();
+    logging.mockRestore(); dropRun(requestId); await service.close();
   }
 }, 30000);
 
@@ -4358,7 +4376,9 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
       : { status: 503, body: { conversationId } },
     observe: async () => ({ state: "failed" as const, conversationId,
       failure: { kind: "launch-failed" as const, detail: "receipt failed before cleanup was confirmed" } }),
-    stop: async () => { if (++stops === 3) reached(); if (!recover) throw Error("control receipt pending"); }, stopRetryMs: 1,
+    // The recovered conversation is bound after the first three refusals,
+    // before the next control attempt starts.
+    stop: async () => { if (++stops === 4) reached(); if (!recover) throw Error("control receipt pending"); }, stopRetryMs: 1,
   };
   let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
@@ -4366,7 +4386,6 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { ownerPorts: ports });
     void done.then(() => { finished = true; });
     await refused;
-    await new Promise<void>(r => setImmediate(r));
     expect(finished).toBe(false);
     expect(readRunLedger().runs[0]).toMatchObject({ conversationId, ownerTurn: { cancel: "kill", admissionComplete: true } });
     expect(readAnswerRecord(paired.id, "target_1", admission)?.conversationId).toBe(conversationId);
