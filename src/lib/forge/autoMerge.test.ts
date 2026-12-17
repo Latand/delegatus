@@ -2028,6 +2028,123 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("draft-no-auto-merge")).toBeUndefined();
   });
 
+  /** Completed lanes with their own PR, one per number, on one repository and base. */
+  const draftLanes = (numbers: number[]) => numbers.map(number => {
+    const record = lane(`draft-${number}`);
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.delivery.target.pr = number;
+    record.publishedCommit = HEAD_A;
+    return record;
+  });
+  const tipRead = (args: string[]) => args[1] === `repos/${REPO}/branches/main` && args.at(-1) === ".commit.sha";
+  const declaredRead = (args: string[]) => args[1]?.startsWith(`repos/${REPO}/contents/`) ?? false;
+  const readinessRead = (args: string[]) => args[1] === "graphql";
+
+  test("draft readiness reads the required-check policy once per repository and base in a pass", async () => {
+    const h = harness({ setting: { enabled: false }, rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: draftLanes([11, 12, 13]), prs: [11, 12, 13].map(number => openPr(number, { isDraft: true }))});
+    for (let pass = 1; pass <= 2; pass++) {
+      await h.sweep();
+      expect(h.calls.filter(tipRead)).toHaveLength(pass);
+      expect(h.calls.filter(declaredRead)).toHaveLength(pass);
+      h.advance(MERGE_POLL_MS);
+    }
+    expect([11, 12, 13].map(number => h.prs.get(number)!.isDraft)).toEqual([false, false, false]);
+  });
+
+  test("one failed policy read keeps only its own lane draft in that pass", async () => {
+    const h = harness({ setting: { enabled: false }, rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: draftLanes([11, 12, 13]), prs: [11, 12, 13].map(number => openPr(number, { isDraft: false }))});
+    let tipFailures = 1;
+    const run = async (args: string[]) => {
+      if (tipRead(args) && tipFailures-- > 0) throw Object.assign(new Error("Command failed: gh"), { stderr: "dial tcp: ENETUNREACH" });
+      return h.ports.run(args);
+    };
+    await sweepAutoMerge({ ...h.ports, run });
+    expect(h.calls.filter(tipRead)).toHaveLength(1);
+    expect([11, 12, 13].map(number => h.prs.get(number)!.isDraft)).toEqual([true, false, false]);
+  });
+
+  test("a base that moves during a pass is read again before a later lane is judged", async () => {
+    const h = harness({ setting: { enabled: false }, rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: draftLanes([11, 12, 13]), prs: [11, 12, 13].map(number => openPr(number, { isDraft: true }))});
+    let tip = MAIN_1;
+    const run = async (args: string[]) => {
+      if (tipRead(args)) { h.calls.push(args); return tip; }
+      if (readinessRead(args)) {
+        const number = Number(args.find(arg => arg.startsWith("number="))?.slice(7));
+        if (number === 12) tip = MAIN_2;
+        h.calls.push(args);
+        return dispatchView(h.prs.get(number)!, tip);
+      }
+      return h.ports.run(args);
+    };
+    await sweepAutoMerge({ ...h.ports, run });
+    expect(h.calls.filter(tipRead)).toHaveLength(2);
+    expect([11, 12, 13].map(number => h.prs.get(number)!.isDraft)).toEqual([false, false, false]);
+  });
+
+  test("a lane whose draft-readiness read failed is not read again inside its backoff", async () => {
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: draftLanes([11]),
+      prs: [openPr(11, { isDraft: true })] });
+    let failing = true, attempts = 0;
+    const run = async (args: string[]) => {
+      if (readinessRead(args)) {
+        attempts++;
+        if (failing) throw Object.assign(new Error("Command failed: gh"), { stderr: "dial tcp: ENETUNREACH" });
+      }
+      return h.ports.run(args);
+    };
+    const ports = { ...h.ports, run };
+    const observed: number[] = [];
+    // Backoff: 60 s after the first failure (T0), 120 s after the second (T0+60 s).
+    for (const step of [0, 30_000, 30_000, 60_000]) {
+      h.advance(step);
+      await sweepAutoMerge(ports);
+      observed.push(attempts);
+    }
+    expect(observed).toEqual([1, 1, 2, 2]);
+    expect(h.prs.get(11)!.isDraft).toBe(true);
+    failing = false;
+    h.advance(60_000);
+    await sweepAutoMerge(ports);
+    // The read, then the confirmation read after marking the PR ready.
+    expect(attempts).toBe(4);
+    expect(h.prs.get(11)!.isDraft).toBe(false);
+    // A successful read ends the backoff: the next pass reads again.
+    await sweepAutoMerge(ports);
+    expect(attempts).toBe(5);
+  });
+
+  test("a new published head is read at once, even inside the previous head's backoff", async () => {
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: draftLanes([11]),
+      prs: [openPr(11, { isDraft: true })] });
+    let failing = true, attempts = 0;
+    const ports = { ...h.ports, run: async (args: string[]) => {
+      if (readinessRead(args) && (attempts++, failing)) throw Object.assign(new Error("Command failed: gh"), { stderr: "dial tcp: ENETUNREACH" });
+      return h.ports.run(args);
+    } };
+    await sweepAutoMerge(ports);
+    expect(attempts).toBe(1);
+    failing = false;
+    h.pipeline("draft-11").publishedCommit = HEAD_X;
+    h.prs.get(11)!.head = HEAD_X;
+    await sweepAutoMerge(ports);
+    // The read, then the confirmation read after marking the PR ready.
+    expect(attempts).toBe(3);
+    expect(h.prs.get(11)!.isDraft).toBe(false);
+  });
+
+  test("a merged lane PR is not read for draft readiness", async () => {
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: draftLanes([11, 12]),
+      prs: [openPr(11, { isDraft: true }), openPr(12, { isDraft: true })] });
+    h.pipeline("draft-12").merge = { state: "merged", repository: REPO, prNumber: 12 } as PipelineMerge;
+    await sweepAutoMerge({ ...h.ports, cachedState: (_repository, number) => number === 11 ? "merged" : null });
+    expect(h.calls.filter(readinessRead)).toEqual([]);
+    expect(h.writes).toEqual([]);
+  });
+
   test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {
     const record = lane("stale-ready-head");
     record.baseBranch = "main";
