@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { projectCeilingView, selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { accountReserves, accountReserveStatuses, type AccountReserve } from "@/lib/accounts/accountReserve";
 import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
@@ -376,6 +377,8 @@ export type AccountLimitsInput = {
   /** Model explicitly named by the current surface; absent uses launch defaults. */
   model?: string | null;
   now: number;
+  /** The operator's account reserves; omitted reads the installed record. */
+  reserves?: readonly AccountReserve[];
 };
 
 function windowRow(window: LimitWindow | null | undefined) {
@@ -395,6 +398,7 @@ function windowRow(window: LimitWindow | null | undefined) {
 export function accountLimitRows(input: AccountLimitsInput) {
   const engines: AccountLimitEngine[] = input.engine ? [input.engine] : ["claude", "codex", "copilot", "antigravity"];
   const nowSec = Math.floor(input.now / 1000);
+  const reserveRecord = input.reserves ?? accountReserves();
   return engines.flatMap((engine) => {
     const engineAccounts = input.accounts[engine] ?? [];
     const observationMap = input.observations[engine] ?? {};
@@ -419,6 +423,7 @@ export function accountLimitRows(input: AccountLimitsInput) {
         ceilingsIgnored: nextChosen?.kind === "available" && nextChosen.ceilingsIgnored === true,
       })
       : null;
+    const reserves = accountReserveStatuses(engine, engineAccounts.map((account) => account.accountId), Object.values(observationMap), input.now, input.model, reserveRecord);
     return engineAccounts
       .filter((account) => !input.accountId || account.accountId === input.accountId)
       .map((account) => {
@@ -440,6 +445,11 @@ export function accountLimitRows(input: AccountLimitsInput) {
           ...(ceilingView?.ceilings[account.accountId] !== undefined ? { ceiling: ceilingView.ceilings[account.accountId] } : {}),
           ...(breach ? { overCeiling: { window: breach.window, usedPercent: breach.usedPercent, ceiling: breach.ceiling, resetsAt: breach.resetsAt } } : {}),
           ...(ceilingView?.ceilingsIgnored && nextChosenId === account.accountId ? { ceilingsIgnored: true } : {}),
+          /* The operator's reserve: its shape, the pace and today's spend, and
+             whether it refuses new automatic work now. */
+          ...(reserves.has(account.accountId) ? { reserve: (({ shape, percent, daytime, active, blocks, pacePerDay, todaySpend, until }) => ({
+            shape, percent, daytime, active, blocks, pacePerDay, todaySpend, until: until === null ? null : new Date(until * 1000).toISOString(),
+          }))(reserves.get(account.accountId)!) } : {}),
           /* Whether the observation is recent enough for the automatic switch to
              act on — the same test the accounts panel draws "stale" from. */
           fresh: liveFreshObservation(observation, input.now),

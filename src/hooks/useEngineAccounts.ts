@@ -145,6 +145,23 @@ export interface AccountOverCeiling {
   resetsAt: number | null;
 }
 
+/** The operator's reserve on an account, as the account route reports it
+    (`src/lib/accounts/accountReserve.ts`). Times are Unix seconds. */
+export interface AccountReserveView {
+  shape: "ceiling" | "pace";
+  percent: number;
+  daytime: { start: number; end: number } | null;
+  /** False inside the daytime window: the reserve does not apply now. */
+  active: boolean;
+  usedPercent: number | null;
+  resetsAt: number | null;
+  pacePerDay: number | null;
+  todaySpend: number | null;
+  /** New automatic work is refused on this account now. */
+  blocks: boolean;
+  until: number | null;
+}
+
 export type AccountOption = {
   spendCredits?: boolean;
   spendCreditsError?: boolean;
@@ -164,6 +181,8 @@ export type AccountOption = {
   /** Every allowed account is over its ceiling, so this one, the least used,
       is the next pick anyway. */
   ceilingsIgnored?: boolean;
+  /** The operator's reserve on this account, when one is set. */
+  reserve?: AccountReserveView;
   authHealth?: AccountAuthHealth;
   /** Public subscription tier reported by the account read. */
   plan?: string | null;

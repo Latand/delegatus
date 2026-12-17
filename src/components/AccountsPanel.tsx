@@ -27,6 +27,7 @@ import { AccountRowOpening, revealRow } from "./AccountRowOpening";
 import { AccountSparkline, useWeeklySeries } from "./AccountSparkline";
 import { BurndownPanel } from "./BurndownPanel";
 import { AccountSpendCredits, paidSpendingActive, showsCreditsBlock } from "./AccountSpendCredits";
+import { AccountReserveControls, AccountReserveLine, reserveDotNote } from "./AccountReserve";
 import { AccountRemovalRefusal, liveWorkHref, refusalText } from "./AccountRemovalRefusal";
 import { AccountCleanupFailed, AccountCleanupResult, AccountRemovalSummary, ArchivePath, HiddenAccountOffer } from "./AccountRemovalSummary";
 import { AccountStatusDot, type AccountDotTone } from "./AccountStatusDot";
@@ -767,8 +768,10 @@ function AccountRow({ account, engine, quota, surface }: {
       ceiling: over.ceiling, used: Math.round(over.usedPercent), time: over.resetsAt === null ? "" : formatResetClock(over.resetsAt, now),
     })
     : null;
+  const reserveNote = reserveDotNote(account.reserve, now, t);
   const dotNote = [nextChosen ? t("accounts.nextForUnpinned") : null,
-    nextChosen && account.ceilingsIgnored ? t("projectAccounts.allOver") : null, ceilingNote].filter(Boolean).join(" · ") || null;
+    nextChosen && account.ceilingsIgnored ? t("projectAccounts.allOver") : null, ceilingNote,
+    reserveNote ? `${t("accounts.reserve.label")}: ${reserveNote}` : null].filter(Boolean).join(" · ") || null;
   return (
     <SizesContext.Provider value={s}>
       <div
@@ -808,6 +811,7 @@ function AccountRow({ account, engine, quota, surface }: {
         <div data-account-below className={`flex flex-col gap-0.5 ${s.indent} ${s.below} empty:hidden`}>
           <WindowLines account={account} facts={facts} now={now} engine={engine} wide={wide} chart={surface.chart} />
           <RowNotes account={account} facts={facts} now={now} open={open} ceilingNote={ceilingNote} />
+          <AccountReserveLine account={account} now={now} className={s.line} />
           {engine === "codex" ? <AccountSpendCredits account={account} state={state} quota={quota} phone={phone} column={s.column(wide)} className={`${s.line} ${s.credits}`} /> : null}
           <ResetLine account={account} state={state} facts={facts} now={now} receipts={receipts} />
           {challenge ? (
@@ -818,6 +822,7 @@ function AccountRow({ account, engine, quota, surface }: {
             : null}
           <AccountRowOpening open={open} phone={phone} onOpened={() => { if (rowRef.current) revealRow(rowRef.current); }}>
             {surface.project ? <ProjectAccountLines account={account} engine={engine} context={surface.project} accountCount={state.accounts.length} phone={phone} /> : null}
+            {!account.provider ? <AccountReserveControls account={account} engine={engine} state={state} phone={phone} className={s.line} /> : null}
             {/* The separate way to make an account the default, only where it can become one. */}
             {!isActive && facts.usable ? (
               <button
