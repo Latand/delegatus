@@ -42685,6 +42685,122 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   }, 900_000);
 });
 
+describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
+  /*
+   * «How far Legatus decides alone» says what the installation switch says
+   * (`LegatusAutonomy` in src/components/legatus/LegatusSeatLines.tsx). Three
+   * states over `src/components/attention/needsYouPanel.fixture.tsx`, whose
+   * forms are synthetic:
+   *
+   *  - off:          `legatus=normal&autonomy=off`
+   *  - on, a seat:   `legatus=normal&autonomy=on&issuePolicy=on` (the #4739 exception named)
+   *  - on, no seat:  `legatus=not-started&autonomy=on` (open on arrival, beside «Start Legatus»)
+   *
+   * At 390, 820 and 1440 px, en and uk, light and dark. Each frame is read
+   * before it is shot: the mode in the summary, the lines the state allows and
+   * no others, the answer count and five latest answers, every text range
+   * inside the block and the window, and no sideways scroll.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
+   *
+   * Frames and `readings.json` go to `$LLV_EVIDENCE_DIR/legatus-autonomy/`
+   * (else `.artifacts/legatus-autonomy/`).
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-autonomy");
+  const STATES = [
+    { name: "off", query: "legatus=normal&autonomy=off", mode: "off", lines: ["off"], seat: "running" },
+    { name: "on-seat", query: "legatus=normal&autonomy=on&issuePolicy=on", mode: "on", lines: ["on", "stays", "reports-on"], seat: "running" },
+    { name: "on-no-seat", query: "legatus=not-started&autonomy=on", mode: "on", lines: ["on-no-seat", "stays"], seat: "none" },
+  ] as const;
+  const WIDTHS = [{ width: 390, height: 844 }, { width: 820, height: 900 }, { width: 1440, height: 900 }] as const;
+
+  browserTest("each state says its mode, its lines, its count and its latest answers, whole, at three widths, both languages and themes", async () => {
+    const work = path.resolve(".artifacts/legatus-autonomy-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const state of STATES) for (const size of WIDTHS) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const tag = `${state.name}-${size.width}-${lang}-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&${state.query}&scenario=forms&forms=2&answers=7`, size, theme, lang, "reduce", size.width < 500);
+        const { page } = opened;
+        const fail = (what: string) => failures.push(`${tag}: ${what}`);
+        try {
+          /* Phone layout opens Legatus from the project list; a desktop layout from the attention count. */
+          await page.waitForSelector('[data-mobile2-open="projects"], [data-attention-count]', { timeout: 20_000 });
+          if (await page.locator('[data-mobile2-open="projects"]').count()) {
+            await page.locator('[data-mobile2-open="projects"]').click();
+            await page.locator("[data-mobile2-legatus]").click();
+          } else {
+            await page.waitForTimeout(500);
+            const toast = page.locator("[data-attention-toast-dismiss]");
+            if (await toast.count()) await toast.first().click();
+            await page.click("[data-attention-count]");
+          }
+          const block = page.locator("[data-legatus-autonomy]");
+          await block.waitFor({ timeout: 20_000 });
+          await page.waitForFunction(() => document.querySelector("[data-legatus-autonomy]")?.getAttribute("data-legatus-autonomy") !== "reading", undefined, { timeout: 10_000 });
+          if (!(await block.evaluate((node) => (node as HTMLDetailsElement).open))) await page.locator("[data-legatus-autonomy] summary").click();
+          await page.waitForSelector("[data-legatus-answers-count]", { timeout: 10_000 });
+          await page.waitForFunction((count) => document.querySelectorAll("[data-legatus-autonomy-line]").length === count, state.lines.length, { timeout: 10_000 });
+          await block.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate(() => {
+            const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const rootBox = root.getBoundingClientRect();
+            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
+            const cut: Array<{ text: string; left: number; right: number }> = [];
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (!node.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const box = range.getBoundingClientRect();
+              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            }
+            const start = document.querySelector<HTMLButtonElement>("[data-legatus-start]");
+            return {
+              mode: root.getAttribute("data-legatus-autonomy"),
+              seat: root.getAttribute("data-legatus-autonomy-seat"),
+              open: (root as HTMLDetailsElement).open,
+              summary: root.querySelector("summary")?.textContent?.trim() ?? "",
+              lines: [...root.querySelectorAll("[data-legatus-autonomy-line]")].map((line) => line.getAttribute("data-legatus-autonomy-line")),
+              count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
+              answers: root.querySelectorAll("[data-legatus-answer]").length,
+              cut,
+              box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
+              sideways: document.documentElement.scrollWidth - innerWidth,
+              start: start ? { visible: start.getBoundingClientRect().height > 0, enabled: !start.disabled } : null,
+            };
+          });
+          readings[tag] = { ...reading, pageErrors: opened.pageErrors };
+          if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+          if (reading.mode !== state.mode) fail(`mode ${reading.mode}`);
+          if (reading.seat !== state.seat) fail(`seat ${reading.seat}`);
+          if (reading.summary !== translate(lang, "legatus.autonomy.summaryMode", { mode: translate(lang, state.mode === "on" ? "legatus.autonomy.mode.on" : "legatus.autonomy.mode.off") })) fail(`summary «${reading.summary}»`);
+          if (JSON.stringify(reading.lines) !== JSON.stringify(state.lines)) fail(`lines ${JSON.stringify(reading.lines)}`);
+          if (reading.count !== "7" || reading.answers !== 5) fail(`count ${reading.count}, answers ${reading.answers}`);
+          if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
+          if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
+          if (state.seat === "none" && !(reading.start?.visible && reading.start.enabled)) fail(`the start action ${JSON.stringify(reading.start)}`);
+          if (state.seat === "running" && reading.start) fail("a running seat still offers the start action");
+          await page.screenshot({ path: path.join(OUT, `${tag}.png`) });
+          await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
+        } catch (error) {
+          await page.screenshot({ path: path.join(OUT, `${tag}-failed.png`) }).catch(() => {});
+          fail(error instanceof Error ? error.message : String(error));
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
+});
+
 describe("Legatus identity: the crested helmet, its name and its marks (slice 14a)", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 14a: Legatus wears a Roman

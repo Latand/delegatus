@@ -3,6 +3,7 @@
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useEffect, useState, type ReactNode } from "react";
 
+import { useDecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { ChevronRight } from "@/components/icons";
 import { seatTickReading } from "@/components/orchestrator/seatTickView";
 import { useSeatTickSettings } from "@/components/orchestrator/useSeatTickSettings";
@@ -10,12 +11,16 @@ import { createResourcesLoader } from "@/components/ResourcesFooter";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { ResourcesSystem } from "@/lib/types";
 
+import { ANSWER_WINDOW_DAYS, LEGATUS_LOG_LIMIT, useLegatusAutonomy, type AnswerLog, type SwitchReading } from "./legatusAutonomyRead";
+
 /*
  * The lines under the Legatus seat's header (docs/design/legatus/build-plan.md,
  * slice 4, with the operator's changes of 2026-12-01): the next wake and its
  * interval in one line, CPU and RAM meters against the 75–85 % band Legatus keeps the
- * machines in, and «How far Legatus decides alone», closed. The question
- * count is not repeated here: the column's «Needs you N» says it once.
+ * machines in, and «How far Legatus decides alone», closed, which names the
+ * installation switch's mode (`LegatusAutonomy`; its readers are in
+ * `legatusAutonomyRead.ts`). The question count is not repeated here: the
+ * column's «Needs you N» says it once.
  */
 
 /** The machines' target load: the operator's band of 2026-12-01, 75–85 %. */
@@ -121,24 +126,106 @@ export function LegatusLoad({ system, lead = null }: { system: ResourcesSystem |
   );
 }
 
-/** «How far Legatus decides alone», closed. */
-export function LegatusAutonomy() {
-  const { t } = useLocale();
+const SWITCH_WORD: Record<SwitchReading, MessageKey> = {
+  on: "legatus.autonomy.mode.on",
+  off: "legatus.autonomy.mode.off",
+  unread: "legatus.autonomy.mode.unread",
+};
+
+/** An answer's time: day, month and clock in the operator's language and zone. */
+function answerTime(iso: string, locale: string): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return iso;
+  return at.toLocaleString(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+/** The count of answers and how far it reaches, then the latest few. */
+function LegatusAnswers({ answers }: { answers: AnswerLog | null }) {
+  const { t, locale } = useLocale();
+  const origin = useDecisionOrigin();
+  if (answers === null) return <p data-legatus-answers-state="reading" className="m-0">{t("legatus.autonomy.answers.reading")}</p>;
+  /* The log is the owner's: a caller it refuses sees nothing of it. */
+  if (answers.state === "hidden") return null;
+  if (answers.state === "unread") return <p data-legatus-answers-state="unread" className="m-0">{t("legatus.autonomy.answers.unread")}</p>;
+  const count = answers.atLeast
+    ? t("legatus.autonomy.answers.atLeast", { count: answers.count, limit: LEGATUS_LOG_LIMIT, days: ANSWER_WINDOW_DAYS })
+    : answers.count === 0
+      ? t("legatus.autonomy.answers.none", { days: ANSWER_WINDOW_DAYS })
+      : t("legatus.autonomy.answers.count", { count: answers.count, days: ANSWER_WINDOW_DAYS });
   return (
-    <details data-legatus-autonomy="" className="group min-w-0">
+    <>
+      <p data-legatus-answers-count={answers.count} className="m-0 font-semibold text-secondary">{count}</p>
+      <p className="m-0">{t("legatus.autonomy.answers.basis")}</p>
+      {answers.latest.length ? (
+        <ol data-legatus-answers="" aria-label={t("legatus.autonomy.answers.latest")} className="m-0 flex list-none flex-col gap-2 p-0">
+          {answers.latest.map((row) => (
+            <li key={row.id} data-legatus-answer={row.id} className="flex min-w-0 flex-col">
+              <span className="break-words text-label tabular-nums">{answerTime(row.at, locale)} · {origin?.projectName(row.project) ?? row.project}</span>
+              <span className="break-words text-secondary">{row.question}</span>
+              {row.choice ? (
+                <span className="break-words font-semibold text-primary">
+                  {t("legatus.autonomy.answers.chose", { choice: row.choice })}
+                  {row.more > 0 ? ` ${t("legatus.autonomy.answers.more", { count: row.more })}` : ""}
+                </span>
+              ) : null}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * «How far Legatus decides alone». The summary names the mode the installation
+ * switch is in; the body says what that means now (switch off, on with a seat,
+ * on with no seat running), what stays with the operator, how many answers
+ * Legatus has given and the latest of them. With no seat the block opens by
+ * itself, beside «Start Legatus», so both facts are on the first screen.
+ */
+export function LegatusAutonomy({ seat }: { seat: boolean }) {
+  const { t } = useLocale();
+  const [open, setOpen] = useState(!seat);
+  const { mode, policy, answers } = useLegatusAutonomy(open);
+  const path = `${t("headerMenu.settings")} → ${t("settings.section.roles")}`;
+  const switchName = t("settings.legatus.label");
+  return (
+    <details
+      data-legatus-autonomy={mode ?? "reading"}
+      data-legatus-autonomy-seat={seat ? "running" : "none"}
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="group min-w-0"
+    >
       <summary className="flex min-h-6 cursor-pointer list-none items-center gap-1 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11 [&::-webkit-details-marker]:hidden">
         <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90" aria-hidden />
-        {t("legatus.autonomy.summary")}
+        {mode === null ? t("legatus.autonomy.summary") : t("legatus.autonomy.summaryMode", { mode: t(SWITCH_WORD[mode]) })}
       </summary>
-      <p className="m-0 pb-1 pl-5 text-ui text-muted">{t("legatus.autonomy.body")}</p>
+      <div className="m-0 flex flex-col gap-1.5 pb-1 pl-5 text-ui text-muted">
+        {mode === "on" ? (
+          <>
+            <p data-legatus-autonomy-line={seat ? "on" : "on-no-seat"} className="m-0">{t(seat ? "legatus.autonomy.on" : "legatus.autonomy.onNoSeat")}</p>
+            <p data-legatus-autonomy-line="stays" className="m-0">{t("legatus.autonomy.stays")}</p>
+            {policy === "on" ? <p data-legatus-autonomy-line="reports-on" className="m-0">{t("legatus.autonomy.reports.on")}</p> : null}
+            {policy === "unread" ? <p data-legatus-autonomy-line="reports-unread" className="m-0">{t("legatus.autonomy.reports.unread")}</p> : null}
+          </>
+        ) : mode === "off" ? (
+          <p data-legatus-autonomy-line="off" className="m-0">{t("legatus.autonomy.off", { switch: switchName, path })}</p>
+        ) : mode === "unread" ? (
+          <p data-legatus-autonomy-line="unread" className="m-0">{t("legatus.autonomy.unread", { switch: switchName, path })}</p>
+        ) : (
+          <p data-legatus-autonomy-line="reading" className="m-0">{t("legatus.autonomy.reading")}</p>
+        )}
+        <LegatusAnswers answers={answers} />
+      </div>
     </details>
   );
 }
 
 /**
  * The section under the Legatus seat's head, one inset and one gap: on the
- * desktop it opens with the next wake; then the machine's load and the closed
- * autonomy disclosure. An open incident takes its own section above it
+ * desktop it opens with the next wake; then the machine's load and the autonomy
+ * disclosure, closed while a seat runs. An open incident takes its own section above it
  * (`LegatusIncident`).
  */
 export function LegatusSeatLines({ project, now, initialSystem, tick = true, framed = true }: {
@@ -156,7 +243,7 @@ export function LegatusSeatLines({ project, now, initialSystem, tick = true, fra
   return (
     <div data-legatus-lines="" className={`flex shrink-0 flex-col gap-1.5 border-border ${framed ? "border-b px-3 py-1.5" : "border-t pt-2"}`}>
       <LegatusLoad system={initialSystem === undefined ? measured : initialSystem} lead={tick ? <LegatusTickLine project={project} now={now} /> : null} />
-      <LegatusAutonomy />
+      <LegatusAutonomy seat />
     </div>
   );
 }

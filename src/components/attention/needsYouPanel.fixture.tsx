@@ -46,6 +46,15 @@
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
+ *   &autonomy=            with `legatus=`: the installation switch the «How far Legatus
+ *                         decides alone» block reads (`GET /api/operator/settings`):
+ *                         `on`, `off` or `unread` (the read fails). Absent, the route
+ *                         is not answered, as before
+ *   &issuePolicy=         with `autonomy=on`: the issue-report policy (#4739), `on`,
+ *                         `off` (default) or `unread`
+ *   &answers=N            with `autonomy=`: N synthetic answers in Legatus's own log
+ *                         (`GET /api/legatus/decisions`, 100 to a page; default 7;
+ *                         `denied` answers 403, `unread` fails the read)
  *   &legatusSurface=      one surface of Legatus alone, beside the project's own:
  *                         `dock` the orchestrator dock, `feed` two messages another
  *                         conversation received, from Legatus and from an orchestrator
@@ -936,6 +945,44 @@ function unconfirmedFor(project: string) {
   const notListed = Math.min(ALARM_BEYOND, total - rows.length);
   return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
 }
+/* ── ?autonomy=on|off|unread (the «How far Legatus decides alone» block) ──
+   Synthetic forms only: the log's rows are generated from a fixed list, newest
+   first, one every 37 minutes, with a cursor in the log's own `at/reviewId`
+   shape, so a count walks the same pages it walks against the server. */
+const AUTONOMY = params.get("autonomy");
+const ISSUE_POLICY = params.get("issuePolicy") ?? "off";
+const ANSWERS_PARAM = params.get("answers") ?? "7";
+const ANSWER_COUNT = /^\d+$/.test(ANSWERS_PARAM) ? Number(ANSWERS_PARAM) : 0;
+const ANSWER_FORMS = [
+  { project: KEYS.shop, uk: "Який кеш обрати для каталогу?", en: "Which cache should the catalog use?", options: [["Redis", "Redis"], ["У пам’яті", "In memory"]] },
+  { project: D, uk: "Злити лейни підряд чи по одному?", en: "Merge the lanes in a row or one at a time?", options: [["По одному", "One at a time"], ["Підряд", "In a row"]] },
+  { project: KEYS.bot, uk: "Повторити невдалу розсилку зараз чи вранці?", en: "Retry the failed broadcast now or in the morning?", options: [["Зараз", "Now"], ["Вранці", "In the morning"]] },
+] as const;
+const answerRow = (index: number) => {
+  const form = ANSWER_FORMS[index % ANSWER_FORMS.length]!;
+  const reviewId = `pr_${(index + 1).toString(16).padStart(32, "0")}`;
+  const pick = (index % 2) as 0 | 1;
+  const [ukLabel, enLabel] = form.options[pick];
+  const chosen = [{ questionId: "q1", question: say(form.uk, form.en), labels: [say(ukLabel, enLabel)] }];
+  /* Every fourth form held a second question. */
+  if (index % 4 === 3) chosen.push({ questionId: "q2", question: say("Чи потрібне ревʼю?", "Is a review needed?"), labels: [say("Так", "Yes")] });
+  return { id: reviewId, reviewId, at: iso((index + 1) * 37 * MIN), project: form.project, taskId: null, subject: say(form.uk, form.en),
+    decidedBy: { kind: "legatus", conversationId: legatusSeat ? idOf(legatusSeat) : "conversation_legatus-fixture" }, chosen };
+};
+function answersPage(limit: number, before: string | null) {
+  const start = before ? Number.parseInt(before.split("/pr_")[1] ?? "", 16) : 0;
+  const end = Math.min(ANSWER_COUNT, start + limit);
+  const rows = Array.from({ length: Math.max(0, end - start) }, (_, offset) => answerRow(start + offset));
+  const last = rows[rows.length - 1];
+  return { decisions: rows, nextBefore: end < ANSWER_COUNT && last ? `${last.at}/${last.reviewId}` : null };
+}
+function settingsRead() {
+  return {
+    ok: true, locale: { value: LANG, source: "chosen", changedAt: iso(86_400) }, timeZone: { value: Intl.DateTimeFormat().resolvedOptions().timeZone, changedAt: iso(86_400) },
+    commitAttribution: null, diskCleaner: null,
+    legatus: AUTONOMY === "on" ? { enabled: true, changedAt: iso(3_600), changedBy: { kind: "operator" } } : null,
+  };
+}
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
   const method = (init?.method ?? "GET").toUpperCase();
@@ -1005,6 +1052,18 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {
     return json({ project: LEGATUS_KEY, designated: true, conversationId: idOf(legatusSeat), predecessorConversationId: null, engine: "codex", model: "gpt-6.2-sol", effort: "low", accountId: "main", cwd: null,
       context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
+  }
+  if (LEGATUS_STATE && AUTONOMY && method === "GET") {
+    if (url.pathname === "/api/operator/settings") return AUTONOMY === "unread" ? json({ error: "unavailable" }, 500) : json(settingsRead());
+    if (url.pathname === "/api/operator/settings/issue-report-policy") {
+      return ISSUE_POLICY === "unread" ? json({ error: "unavailable" }, 500)
+        : json({ policy: ISSUE_POLICY === "on" ? { operatorProof: true, enabled: true, changedAt: iso(7_200), changedBy: { kind: "operator" }, revision: "fixture-policy" } : null });
+    }
+    if (url.pathname === "/api/legatus/decisions") {
+      if (ANSWERS_PARAM === "denied") return json({ error: "operator_only" }, 403);
+      if (ANSWERS_PARAM === "unread") return json({ error: "unavailable" }, 500);
+      return json(answersPage(Number(url.searchParams.get("limit") ?? 50), url.searchParams.get("before")));
+    }
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   /* An answer, as the server takes it: the form leaves the waiting list, and the answer is the project's next read. */
