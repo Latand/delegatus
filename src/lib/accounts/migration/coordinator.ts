@@ -1,3 +1,4 @@
+import { assertWorkerCurrent, recoverWorker, releaseUnclaimedWorker, WorkerRecoveryHeld } from "@/lib/runtime/workerCustody";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { AgentEngine } from "@/lib/agent/cli";
 import crypto from "node:crypto";
@@ -1128,6 +1129,8 @@ export async function advanceConversationMigration(
   const successorProvider = isCopyOnly(provider) ? copyAdapter(provider) : provider;
   let receipt: ProviderReceipt | null = migration.providerReceipt;
   try {
+    let worker: string | null = null;
+    if (receipt) worker = await recoverWorker(registry, conversation, null, migration.operationId);
     if (migration.providerReceipt) {
       receipt = migration.providerReceipt;
       const source = conversation.generations.find(generation => generation.id === migration.sourceGenerationId);
@@ -1200,8 +1203,9 @@ export async function advanceConversationMigration(
         launchProfile: migration.successorLaunchProfile!,
       };
       if (engine === "codex") assertSourceAuthority = captureCodexSourceAuthority(registry, conversationId, source);
+      worker = await recoverWorker(registry, conversation, null, creationOwner.operationId, false, "reserve");
       const assertCreation = () => {
-        if (engine !== "codex") return;
+        assertWorkerCurrent(worker);
         options.assertCurrent?.();
         assertSourceAuthority();
         const current = registry.conversation(conversationId)?.migration;
@@ -1210,7 +1214,14 @@ export async function advanceConversationMigration(
           throw new SourceOwnershipChangedError();
         }
       };
-      await authorizeMigrationTarget(options);
+      try {
+        await authorizeMigrationTarget(options);
+        assertCreation();
+        if (worker) await recoverWorker(registry, conversation, null, creationOwner.operationId, false, { expected: worker });
+      } catch (error) {
+        await releaseUnclaimedWorker(worker);
+        throw error;
+      }
       assertCreation();
       receipt = await successorProvider.create({
         engine,
@@ -1245,7 +1256,7 @@ export async function advanceConversationMigration(
     const publicationRevision = migration.revision;
     const publicationOperationId = migration.operationId;
     const assertPublication = () => {
-      if (engine !== "codex") return;
+      assertWorkerCurrent(worker);
       options.assertCurrent?.();
       assertSourceAuthority();
       const current = registry.conversation(publicationConversationId)?.migration;
@@ -1353,7 +1364,7 @@ export async function advanceConversationMigration(
       await cleanupDiscardedSuccessor(successorProvider, receipt, latest, registry);
       return registry.conversation(latest.id) ?? latest;
     }
-    if (error instanceof SuccessorPendingError) return latest ?? conversation;
+    if (error instanceof WorkerRecoveryHeld || error instanceof SuccessorPendingError) return latest ?? conversation;
     if (error instanceof RegistryWriterBusyError) return latest ?? conversation;
     if (isStructuredDeliveryControllerUnavailable(error)) return latest ?? conversation;
     const durableReceipt = latest?.migration?.providerReceipt;

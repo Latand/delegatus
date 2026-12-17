@@ -1,3 +1,4 @@
+import { assertWorkerCurrent, recoverWorker, releaseUnclaimedWorker, WorkerRecoveryHeld } from "./workerCustody";
 import fs from "node:fs";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
@@ -701,6 +702,7 @@ async function recoverCandidate(
             assertPipelineTurnAllowed(current!.conversationId, registry);
           };
           authorize();
+          const reconnectWorker = await recoverWorker(registry, registry.conversation(current.conversationId), entry, undefined, true);
           const claim = await withPipelineStartupAdmission(async available => {
             if (!available) throw new StructuredRecoveryHeldForUpdateError("pipeline authority is unavailable for native reconnect");
             const owners = await loadPipelineOwnershipForStartupAsync(recipient.ids,new Set(recipient.conversationIds),recipient);
@@ -714,6 +716,7 @@ async function recoverCandidate(
                 || registry.conversation(current!.conversationId)?.generations.at(-1)?.id !== current!.key.sessionId) {
                 throw new StructuredRecoverySupersededError();
               }
+              assertWorkerCurrent(reconnectWorker);
               return registry.claimStructuredHost(current!.key, owner, { allowUnhosted: true, reconnectCodex: socketOwner });
             });
           }, "reconnecting requested startup host", undefined, true, { recipient });
@@ -891,8 +894,21 @@ async function recoverCandidate(
       current.accountId,
       current.project,
     );
+    let worker: string | null;
+    const admitReplacement = (reservation: "reserve" | { expected: string }) => {
+      const entry = registry.structuredRecoveryFacts(current.key).entries[sessionKeyId(current.key)];
+      return recoverWorker(registry, registry.conversation(current.conversationId), entry ?? null,
+        sessionKeyId(current.key), false, reservation);
+    };
+    try {
+      worker = await admitReplacement("reserve");
+    } catch (error) {
+      if (error instanceof WorkerRecoveryHeld) throw new StructuredRecoveryHeldForUpdateError(error.message);
+      throw error;
+    }
     let admissionGuard = request.admissionGuard;
     const assertAuthority = () => {
+      assertWorkerCurrent(worker);
       assertRecoveryAdmission(request, registry);
       const retired = runtimeSwitchRetirementReason(current.conversationId, registry);
       if (retired) throw new Error(retired);
@@ -933,6 +949,7 @@ async function recoverCandidate(
           admissionGuard?.();
         });
     } catch (error) {
+      await releaseUnclaimedWorker(worker);
       /* #1716: the lock throws its typed busy refusal from the acquire, before
          the reservation's transaction is admitted, so this recovery reserved
          nothing and started nothing and may be tried again. Only this call can
@@ -941,7 +958,10 @@ async function recoverCandidate(
       if (error instanceof AccountMutationBusyError) throw new StructuredRecoveryContendedError(error);
       throw error;
     }
-    if (begun.kind !== "created") throw new Error("structured recovery reservation is unavailable");
+    if (begun.kind !== "created") {
+      await releaseUnclaimedWorker(worker);
+      throw new Error("structured recovery reservation is unavailable");
+    }
     const launchId = begun.receipt.launchId;
     const surface = request.origin?.kind === "agent"
       ? request.origin.role === "seat-tick" ? "seat-tick" : "agent"
@@ -956,14 +976,20 @@ async function recoverCandidate(
       await assertOwnership();
     } catch (error) {
       await registry.failSpawnOffLoop(begun.receipt.launchId, "structured recovery operation was superseded");
+      await releaseUnclaimedWorker(worker);
       throw error;
     }
     try {
       await assertAccountAuthorized();
+      if (worker) await admitReplacement({ expected: worker });
+      assertAuthority();
+      admissionGuard?.();
     } catch (error) {
       /* Off the loop (rule c). Refused for the lock, the launch is left to the
          stale-launch convergence (C5) and the held send to the next pass. */
-      await registry.failSpawnOffLoop(begun.receipt.launchId, "structured recovery account is no longer allowed");
+      await registry.failSpawnOffLoop(begun.receipt.launchId, error instanceof WorkerRecoveryHeld
+        ? error.message : "structured recovery account is no longer allowed");
+      await releaseUnclaimedWorker(worker);
       throw error;
     }
     let response: Awaited<ReturnType<typeof spawnStructuredConversation>>;

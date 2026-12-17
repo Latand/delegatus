@@ -1,3 +1,4 @@
+import { adoptCloudWorkers, recoverWorker, WorkerRecoveryHeld } from "./workerCustody";
 import { registryOpenSpawnReceipts } from "@/lib/agent/registry";
 import path from "node:path";
 import { restoreStageGitGuard } from "@/lib/git/stageAttemptGuard";
@@ -3862,7 +3863,23 @@ async function adoptStructuredHostsPass(
         && (!evidenceMoved(entry) || (admitHeldPendingWork && eligible.pendingWork(entry)))
         && eligible(entry);
     };
-    const adoptionCandidates = (await startupStructuredHostEntries(adoptionSnapshot, assertActive)).filter((entry) =>
+    const workerHeld = (entry: AgentRegistryEntry) => {
+      const key = sessionKeyId(entry.key);
+      skippedHostKeys.add(key);
+      deferredHostKeys.add(key);
+    };
+    const hostEntries = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
+    if (!resumeDeferred) await adoptCloudWorkers(assertActive);
+    if (!resumeDeferred) for (const entry of hostEntries) {
+      if (!entry.structuredHost?.process || processIdentityStatus(entry.structuredHost.process) !== "alive") continue;
+      assertActive();
+      try { await recoverWorker(registry, registry.conversationForPath(entry.artifactPath), entry, undefined, true); }
+      catch (error) {
+        if (!(error instanceof WorkerRecoveryHeld)) throw error;
+        workerHeld(entry);
+      }
+    }
+    const adoptionCandidates = hostEntries.filter((entry) =>
       entry.structuredHost && shouldAdopt(entry));
     if (signals.evidenceIsCurrent && !await signals.evidenceIsCurrent()) {
       throw new Error("structured startup runtime evidence changed before adoption");
@@ -4071,7 +4088,7 @@ async function adoptStructuredHostsPass(
         totalHosts = Math.max(totalHosts, completedHosts);
         if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "adopting Codex hosts", completedHosts, totalHosts });
       },
-      { onAdopted, onFailure, claimHost, assertActive, preparedSnapshot: adoptionSnapshot, ...(dependencies.adoptCodexHost ? { adoptHost: dependencies.adoptCodexHost } : {}) },
+      { onAdopted, onFailure, workerHeld, claimHost, assertActive, preparedSnapshot: adoptionSnapshot, ...(dependencies.adoptCodexHost ? { adoptHost: dependencies.adoptCodexHost } : {}) },
     );
     completedHosts = Math.max(completedHosts, codexCandidateCount);
     for (const item of codex) rememberStartupHostCustody(registry, item);
@@ -4136,7 +4153,7 @@ async function adoptStructuredHostsPass(
         totalHosts = Math.max(totalHosts, completedHosts);
         if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "adopting Claude hosts", completedHosts, totalHosts });
       },
-      { onAdopted, onFailure, claimHost, assertActive, preparedSnapshot: adoptionSnapshot },
+      { onAdopted, onFailure, workerHeld, claimHost, assertActive, preparedSnapshot: adoptionSnapshot },
     );
     completedHosts = Math.max(completedHosts, codexCandidateCount + claudeCandidateCount);
     for (const item of claude) rememberStartupHostCustody(registry, item);

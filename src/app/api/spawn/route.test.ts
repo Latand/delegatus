@@ -527,6 +527,172 @@ test("spawn admission rejects an explicit model outside the selected engine cata
   });
 });
 
+for (const transport of ["mcp", "capability", "rotated deputy"] as const) {
+  test(`same-origin ${transport} helper revalidates the queued launch without src after restart`, () => withSandboxRuntimeSocket(async () => {
+    const { acquireWorker, releaseWorker, workerOccupancy } = await import("@/lib/state/workerSlots");
+    const { internalServiceHeaders } = await import("@/lib/agent/operatorAuthority");
+    const { projectForCwd } = await import("@/lib/scanner/describe");
+    const cwd = fs.mkdtempSync(path.join(routeSandbox, "delegated-"));
+    const filename = path.join(cwd, "registry.json");
+    const store = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
+    const project = projectForCwd(fs.realpathSync.native(cwd))!;
+    setProjectWorkerLimit(project, 1, { kind: "operator", via: "test" }, null);
+    const { grant } = await acquireWorker({ project, owner: "lane:" + project, kind: "local", generation: "first", dispatch: true });
+    const parent = agentCaller(store, "opus");
+    const launcher = store.conversationForPath(parent.callerPath)!;
+    let rotate: (() => void) | undefined;
+    if (transport === "rotated deputy") {
+      const { activateDeputy, endDeputy } = await import("@/lib/orchestrator/deputies");
+      const seat = agentCaller(store, "opus");
+      const seatConversationId = store.conversationForPath(seat.callerPath)!.id;
+      const scope = { project, clientRequestId: "coordinate" };
+      beginOrchestratorSeatIntent({ ...scope, mandate: "Coordinate work", mode: "spawn" });
+      completeOrchestratorSeatIntent({ ...scope, conversationId: seatConversationId, path: seat.callerPath });
+      const deputy = beginDeputy({ project, seatConversationId, seatEpoch: 1, seatPath: seat.callerPath,
+        clientRequestId: "delegate", ask: { text: "Inspect the queue", images: 0, sender: null } });
+      if (deputy.kind !== "begun") throw new Error("expected a deputy");
+      const ask = deputy.deputy.askId;
+      recordDeputyFork(ask, { deputyConversationId: launcher.id, artifactPath: parent.callerPath, forkRecordCount: 1 });
+      activateDeputy(ask);
+      rotate = () => { endDeputy(ask, { outcome: "seat-rotated" }); };
+    }
+    const base = structuredRouteDependencies(cwd);
+    let launches = 0;
+    const post = () => POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+      method: "POST",
+      headers: { cookie: `llv_operator=${soloBrowserSession()}`, host: "127.0.0.1", origin: "http://127.0.0.1",
+        "sec-fetch-site": "same-origin", "content-type": "application/json",
+        ...(transport !== "capability" ? internalServiceHeaders("mcp") : { "x-llv-spawn-capability": parent.capability }) },
+      body: JSON.stringify({ title: "Inspect the queue", engine: "claude", model: "opus", cwd, ["prompt"]: "inspect the queue",
+        role: "builder", notifyLauncher: false, clientAttemptId: "delegated-" + transport.replace(" ", "-"),
+        ...(transport !== "capability" ? { launcherConversationId: launcher.id } : {}) }),
+    }), { ...base, registry: () => store, defer: () => { launches++; } });
+    const response = await post();
+    const held = await response.json();
+    expect(held).toMatchObject({ state: "starting", initialMessage: "pending", launched: false, workerHold: { limit: 1 } });
+    expect(response.status).toBe(202);
+    expect(await (await post()).json()).toMatchObject({ launchId: held.launchId, workerHold: { running: 1 } });
+    const restarted = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
+    const queued = restarted.spawnReceipt(held.launchId)!;
+    expect(queued.queuedPinnedSpawn).toBeDefined();
+    const { observeSpawnedTurn } = await import("@/lib/agent/autonomousConversation");
+    const observe = (elapsed: number) => observeSpawnedTurn({
+      clientAttemptId: queued.clientAttemptId!, claimedAt: queued.createdAt,
+    }, { registry: () => restarted, now: () => Date.parse(queued.createdAt) + elapsed,
+      liveness: async () => [] }, undefined, 60_000);
+    expect((await observe(120_001)).state).toBe("running");
+    let delivered: string | undefined;
+    expect(queued.workerGrant).toBeUndefined();
+    let runtimeCalls = 0;
+    let lowerDuringSetup = false;
+    const client = { effectBatch: async () => [], operationStatus: async () => null,
+      command: async () => { runtimeCalls++; throw new Error("unexpected runtime dispatch"); },
+      snapshot: async () => ({ revision: 0, sessions: [] }) } as unknown as RuntimeHostClient;
+    const wake = (elapsed: number) => terminalizeStaleStructuredSpawns(restarted, client, {
+      now: () => Date.parse(queued.createdAt) + elapsed, resolveSpawnAccount: base.resolveSpawnAccount,
+      spawnStructuredConversation: async input => {
+        if (lowerDuringSetup) {
+          setProjectWorkerLimit(project, 1, { kind: "operator", via: "test" }, null);
+          const { spawnStructuredConversation } = await import("@/lib/runtime/structuredSpawn");
+          return spawnStructuredConversation(input, { now: () => Date.parse(queued.createdAt) + elapsed });
+        }
+        launches++;
+        delivered = input.prompt;
+        return base.spawnStructuredConversation!(input);
+      },
+    });
+    for (const ms of [119999, 120000, 126000]) await wake(ms);
+    expect(launches).toBe(0);
+    expect(restarted.spawnReceipt(held.launchId)?.workerHold?.since).toBe(queued.workerHold?.since);
+    if (transport === "mcp") {
+      setProjectWorkerLimit(project, 2, { kind: "operator", via: "test" }, null);
+      lowerDuringSetup = true;
+      await wake(132000);
+      lowerDuringSetup = false;
+      expect(runtimeCalls).toBe(0);
+      expect(restarted.spawnReceipt(held.launchId)).toMatchObject({
+        state: "starting", admissionOwner: null, workerHold: { limit: 1, running: 1 },
+      });
+      expect(workerOccupancy().byProject.get(project)).toBe(1);
+    }
+    rotate?.();
+    await releaseWorker(grant!.id, "verified-exit");
+    await wake(140000);
+    await wake(150000);
+    const resumed = restarted.spawnReceipt(held.launchId)!;
+    if (rotate) {
+      expect(queued.workerAuthority).toBeDefined();
+      expect(launches).toBe(0);
+      expect(resumed.state).toBe("failed");
+      expect(workerOccupancy().byProject.get(project)).toBeUndefined();
+      return;
+    }
+    expect(launches).toBe(1);
+    expect(delivered).toBe(queued.queuedPinnedSpawn!.prompt);
+    expect(resumed.workerHold).toBeUndefined();
+    expect(resumed.workerGrant).toMatchObject({ project, before: 0, after: 1, helpers: 1 });
+    expect((await observe(150_000)).state).toBe("running");
+    expect((await observe(201_000)).state).toBe("failed");
+    expect(workerOccupancy().byProject.get(project)).toBe(1);
+    await releaseWorker(resumed.workerGrant!.id, "verified-exit");
+  }));
+}
+
+test.each(["off", "sqlite"] as const)("a blocked helper leaves another project a turn with one actuation per pass (%s)", mode => withSandboxRuntimeSocket(async () => {
+  const { acquireWorker, releaseWorker, workerOccupancy } = await import("@/lib/state/workerSlots");
+  const { internalServiceHeaders } = await import("@/lib/agent/operatorAuthority");
+  const { projectForCwd } = await import("@/lib/scanner/describe");
+  const root = fs.mkdtempSync(path.join(routeSandbox, "waiting-"));
+  const store = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: mode });
+  const launcher = store.conversationForPath(agentCaller(store, "opus").callerPath)!;
+  const deps = structuredRouteDependencies(root);
+  const calls: string[] = [];
+  const blockers = new Map<string, string>();
+  const client = { effectBatch: async () => [], operationStatus: async () => null,
+    snapshot: async () => ({ revision: 0, sessions: [] }) } as unknown as RuntimeHostClient;
+  const wake = (time: number) => terminalizeStaleStructuredSpawns(store, client, {
+    now: () => time, actuationCap: 1, pageRegistry: store.usesPagedInventory(), resolveSpawnAccount: deps.resolveSpawnAccount,
+    spawnStructuredConversation: async input => {
+      calls.push(input.receipt.launchId);
+      return deps.spawnStructuredConversation!(input);
+    },
+  });
+  try {
+    for (const name of ["first", "second"]) {
+      const cwd = path.join(root, name);
+      fs.mkdirSync(cwd);
+      const project = projectForCwd(fs.realpathSync.native(cwd))!;
+      setProjectWorkerLimit(project, 1, { kind: "operator", via: "test" }, null);
+      const { grant } = await acquireWorker({ project, owner: "lane:" + project, generation: name, kind: "local", dispatch: true });
+      blockers.set(project, grant!.id);
+      const response = await POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+        method: "POST",
+        headers: { cookie: `llv_operator=${soloBrowserSession()}`, host: "127.0.0.1", origin: "http://127.0.0.1",
+          "sec-fetch-site": "same-origin", "content-type": "application/json", ...internalServiceHeaders("mcp") },
+        body: JSON.stringify({ engine: "claude", model: "opus", cwd, role: "builder", title: "Check " + name,
+          ["prompt"]: "Check " + name, clientAttemptId: "waiting-" + name, launcherConversationId: launcher.id }),
+      }), { ...deps, registry: () => store, defer: () => { calls.push(name); } });
+      expect(await response.json()).toMatchObject({ workerHold: { limit: 1, running: 1 } });
+    }
+    const receipts = store.usesPagedInventory() ? [...store.reaperOpenSpawnReceipts()] : store.openSpawnReceipts();
+    const [head, next] = receipts.filter(item => item.workerHold);
+    const start = Math.max(Date.parse(head!.createdAt), Date.parse(next!.createdAt));
+    await wake(start + 60_000);
+    expect(calls).toEqual([]);
+    await releaseWorker(blockers.get(next!.workerProject!)!, "verified-exit");
+    await wake(start + 120_000);
+    expect(calls).toEqual([next!.launchId]);
+    expect(store.spawnReceipt(head!.launchId)?.workerHold?.running).toBe(1);
+    expect(workerOccupancy().byProject.get(next!.workerProject!)).toBe(1);
+  } finally {
+    for (const id of blockers.values()) await releaseWorker(id, "verified-exit");
+    for (const receipt of store.openSpawnReceipts()) {
+      if (receipt.workerGrant) await releaseWorker(receipt.workerGrant.id, "verified-exit");
+    }
+    store.close();
+  }
+}));
+
 test("direct spawn records one durable operator gesture while MCP service spawn records none", async () => {
   const { internalServiceHeaders } = await import("@/lib/agent/operatorAuthority");
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "operator-spawn-activity-"));

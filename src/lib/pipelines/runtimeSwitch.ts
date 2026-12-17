@@ -182,7 +182,7 @@ export async function driveRuntimeSwitch(
   const record = openRuntimeSwitch(attempt);
   if (!record) return;
   const now = ports.now();
-  const expired = Date.parse(now) - Date.parse(record.requestedAt) >= BUDGET;
+  const expired = Date.parse(now) - Date.parse(record.requestedAt) - (record.workerDelayMs ?? 0) >= BUDGET;
   const settle = async (phase: PipelineRuntimeSwitch["phase"], reason: string) => {
     record.phase = phase; record.settledAt = now; record.outcome = reason;
     if (record.continuedAt) attempt.runtimeEvidenceSince = attemptEvidenceFloor(attempt) ?? record.continuedAt;
@@ -459,6 +459,7 @@ export async function driveRuntimeSwitch(
           await persist();
         });
       } catch (error) {
+        if (error instanceof RuntimeSwitchSuperseded) throw error;
         // A reserved launch may already be running. Reconcile it before rollback.
         if (record.launch?.launchId) { ports.scheduleTick?.(1000); return; }
         await rollback(String(error)); return;

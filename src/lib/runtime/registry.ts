@@ -1,3 +1,4 @@
+import { assertWorkerCurrent, recoverWorker, releaseUnclaimedWorker, WorkerRecoveryHeld } from "./workerCustody";
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
@@ -830,6 +831,25 @@ export interface AdoptedClaudeHost {
 
 export type StructuredHostAdoptionFilter = (entry: AgentRegistryEntry) => boolean;
 export type StructuredHostAdoptionProgress = (entry: AgentRegistryEntry) => void;
+/** Setup can outlast the reservation's authority. A worker hold here has
+ * not reached native startup and must not mark the host dead. */
+async function admitClaimedWorker(registry: AgentRegistry, claimed: AgentRegistryEntry, worker: string | null,
+  reconnect: boolean, assertActive?: () => void): Promise<boolean> {
+  try {
+    if (worker) await recoverWorker(registry, registry.conversationForPath(claimed.artifactPath), claimed,
+      undefined, reconnect, { expected: worker });
+    assertActive?.();
+    if (!registry.ownsStructuredHostClaim(claimed.key, claimed.claimOwner!, claimed.claimEpoch)) throw new WorkerRecoveryHeld();
+    assertWorkerCurrent(worker);
+    return true;
+  } catch (error) {
+    if (!(error instanceof WorkerRecoveryHeld)) throw error;
+    await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" },
+      registry.releaseStructuredHostClaim.bind(registry, claimed.key, claimed.claimOwner!, claimed.claimEpoch));
+    return false;
+  }
+}
+
 type AdoptionOptions<T> = T & { memoryDelivery?: MemoryDeliveryReceipt };
 const STRUCTURED_CLAIM_PREFIX = "structured-host:";
 const ORPHAN_TERM_GRACE_MS = 250;
@@ -1469,6 +1489,7 @@ export async function adoptCodexRegistryHosts(
     adoptHost?: (sessionId: string, options: CodexAppServerHostOptions) => Promise<CodexAppServerHost>;
     onAdopted?: (item: AdoptedCodexHost) => void;
     onFailure?: (entry: AgentRegistryEntry, error: unknown) => void;
+    workerHeld?: (entry: AgentRegistryEntry) => void;
     claimHost?: (entry: AgentRegistryEntry, owner: ProcessIdentity) => Promise<AgentRegistryEntry | null>;
     /** The ownership check before `adopt`; production resolves the tasks. */
     admit?: (entry: AgentRegistryEntry, snapshot: RegistryFile) => { error: string } | null;
@@ -1490,6 +1511,7 @@ export async function adoptCodexRegistryHosts(
   for (const [index, entry] of rows.entries()) {
     if (index > 0 && index % 16 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const owner = captureProcessIdentity(process.pid);
+    let worker: string | null = null;
     try {
       await registry.withOperationLock(entry.key, owner, async () => {
         const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
@@ -1507,6 +1529,14 @@ export async function adoptCodexRegistryHosts(
         }
         const recordedConversation = registryConversationsForEntryKey(startupHostSnapshot(registry, entry.key), sessionKeyId(entry.key))[0];
         if (recordedConversation && recordedHostHeld(recordedConversation.id) && !socketOwner) return;
+        try {
+          worker = await recoverWorker(registry, registry.conversationForPath(current.artifactPath), current, undefined, Boolean(socketOwner), "reserve");
+        } catch (error) {
+          if (!(error instanceof WorkerRecoveryHeld)) throw error;
+          dependencies.workerHeld?.(entry);
+          return;
+        }
+        dependencies.assertActive?.();
         let claimed = (dependencies.claimHost ? await dependencies.claimHost(entry, owner) : (await registry.deliveryWriteOrBusy({ label: "registry.claimStructuredHost" }, registry.claimStructuredHost.bind(registry, entry.key, owner, { allowUnhosted: true, reconnectCodex: socketOwner, decision: claimDecision }))));
         if (!claimed?.structuredHost && !socketOwner) {
           const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
@@ -1573,6 +1603,11 @@ export async function adoptCodexRegistryHosts(
           /* The production static method calls `this.open`; keep its class
              receiver instead of extracting it into an unbound function. */
           custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
+          if (!await admitClaimedWorker(registry, claimed, worker, Boolean(socketOwner), dependencies.assertActive)) {
+            dependencies.workerHeld?.(entry);
+            try { await custody?.cleanup(); } finally { options.releaseCleanup?.(); }
+            return;
+          }
           const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : CodexAppServerHost.adopt(entry.key.sessionId, options));
@@ -1636,6 +1671,7 @@ export async function adoptCodexRegistryHosts(
         throw error;
       }
     } finally {
+      await releaseUnclaimedWorker(worker);
       processed?.(entry);
     }
   }
@@ -1654,6 +1690,7 @@ export async function adoptClaudeRegistryHosts(
     adoptHost?: (sessionId: string, options: ClaudeStreamBrokerHostOptions) => Promise<ClaudeStreamBrokerHost>;
     onAdopted?: (item: AdoptedClaudeHost) => void;
     onFailure?: (entry: AgentRegistryEntry, error: unknown) => void;
+    workerHeld?: (entry: AgentRegistryEntry) => void;
     claimHost?: (entry: AgentRegistryEntry, owner: ProcessIdentity) => Promise<AgentRegistryEntry | null>;
     /** The ownership check before `adopt`; production resolves the tasks. */
     admit?: (entry: AgentRegistryEntry, snapshot: RegistryFile) => { error: string } | null;
@@ -1674,6 +1711,7 @@ export async function adoptClaudeRegistryHosts(
   for (const [index, entry] of rows.entries()) {
     if (index > 0 && index % 16 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const owner = captureProcessIdentity(process.pid);
+    let worker: string | null = null;
     try {
       await registry.withOperationLock(entry.key, owner, async () => {
         let eligible = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
@@ -1689,6 +1727,14 @@ export async function adoptClaudeRegistryHosts(
           eligible = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
           if (!eligible?.structuredHost || !shouldAdopt(eligible)) return;
         }
+        try {
+          worker = await recoverWorker(registry, registry.conversationForPath(eligible.artifactPath), eligible, undefined, false, "reserve");
+        } catch (error) {
+          if (!(error instanceof WorkerRecoveryHeld)) throw error;
+          dependencies.workerHeld?.(entry);
+          return;
+        }
+        dependencies.assertActive?.();
         let claimed = (dependencies.claimHost ? await dependencies.claimHost(eligible, owner) : (await registry.deliveryWriteOrBusy({ label: "registry.claimStructuredHost" }, registry.claimStructuredHost.bind(registry, entry.key, owner, { allowUnhosted: true, decision: claimDecision }))));
         if (!claimed?.structuredHost) {
           const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
@@ -1748,6 +1794,11 @@ export async function adoptClaudeRegistryHosts(
           }
           /* Claude adoption has the same receiver-bound static open seam. */
           custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
+          if (!await admitClaimedWorker(registry, claimed, worker, false, dependencies.assertActive)) {
+            dependencies.workerHeld?.(entry);
+            try { await custody?.cleanup(); } finally { options.releaseCleanup?.(); }
+            return;
+          }
           const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : ClaudeStreamBrokerHost.adopt(entry.key.sessionId, options));
@@ -1796,6 +1847,7 @@ export async function adoptClaudeRegistryHosts(
         throw error;
       }
     } finally {
+      await releaseUnclaimedWorker(worker);
       processed?.(entry);
     }
   }

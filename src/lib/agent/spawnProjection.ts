@@ -174,7 +174,8 @@ function cardState(
     conversationId: identity.conversationId,
     ...(identity.generation !== undefined ? { generation: identity.generation } : {}),
     state,
-    initialMessage,
+    ...(state === "starting" && receipt.workerHold ? { workerHold: receipt.workerHold } : {}),
+    initialMessage: state === "starting" && receipt.workerHold ? "pending" : initialMessage,
     retrySafe: receipt.state === "failed",
     ...projectedError(receipt),
     ...(Number.isFinite(admittedAt) ? { admittedAt } : {}),
@@ -393,6 +394,7 @@ function newestLaunchReceipts(snapshot: RegistryFile, nowMs: number): SpawnRecei
 
 function projectedActivity(spawn: StructuredSpawnCardState, createdAt: string, nowMs: number, live: boolean): FileEntry["activity"] {
   if (live) return "live";
+  if (spawn.workerHold) return "idle";
   const terminal = spawn.state === "failed" || spawn.state === "recovered";
   const createdMs = Date.parse(createdAt);
   if (terminal && Number.isFinite(createdMs) && nowMs - createdMs >= TERMINAL_SPAWN_RECENT_MS) return "idle";

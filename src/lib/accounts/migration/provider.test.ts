@@ -586,6 +586,7 @@ test("Claude publication waits for controller startup before replacing its verif
        replays the row's grant, so the connector survives the migration the
        same way it survives a boot re-host (#1732). */
     expect(adoptOptions).toHaveLength(2);
+    expect(adoptOptions[1]?.mcpServers).toEqual(adoptOptions[0]?.mcpServers);
     for (const options of adoptOptions) {
       expect(options).toMatchObject({
         claudeConfigDir: target.home,

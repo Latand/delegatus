@@ -93,6 +93,8 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           // A CPU-held start needs another durable selection when its sample is ready.
           let due = now + (fresh?.state === "running" && fresh.cursor?.state === "pending"
             && isCpuPressureDetail(fresh.stateDetail, "stage start") ? CPU_STAGE_POLL_MS : 30_000);
+          const workerRetry = Date.parse(fresh?.workerRetry?.hold.retryAfter ?? "");
+          if (workerRetry > now) due = Math.min(due, workerRetry);
           const provisionRetry = Date.parse(fresh?.provisioningWait?.retryAfter ?? "");
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
           const jobDue = fresh ? provisioningDueAt(fresh) : undefined;
@@ -100,7 +102,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           for (const ref of refs) {
             const run = fresh?.runs[ref.run], attempt = run?.attempts[ref.attempt];
             if (run?.stageId !== ref.stageId || !attempt || attempt.n !== ref.n) continue;
-            for (const time of [attempt.controllerWait?.retryAfter, attempt.providerWait?.resumeAt, attempt.memoryWait?.retryAfter,
+            for (const time of [attempt.workerHold?.retryAfter, attempt.controllerWait?.retryAfter, attempt.providerWait?.resumeAt, attempt.memoryWait?.retryAfter,
               attempt.remoteHeadWait?.retryAfter, attempt.settlementPreparationWait?.retryAfter, attempt.cloud?.nextPollAt, attempt.cloud?.deadlineAt]) {
               const at = Date.parse(time ?? "");
               if (at > now) due = Math.min(due, at);

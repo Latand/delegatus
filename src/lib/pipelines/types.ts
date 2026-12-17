@@ -1,3 +1,4 @@
+import type { WorkerGrant, WorkerHold } from "@/lib/state/workerPolicy";
 import type { RuntimeEngine as FlowEngine, RuntimeRoleConfig as RoleConfig } from "@/lib/agent/runtimeConfig";
 import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import type { TaskSummaryContent } from "@/lib/tasks/types";
@@ -393,6 +394,7 @@ export type PipelineRuntimeSeat = {
   serviceTier: string | null; accountId: string | null;
 };
 export type PipelineRuntimeSwitch = {
+  workerDelayMs?: number;
   id: string; seq: number; requestedAt: string; actor: PauseResumeActor;
   mode: "fork" | "handoff";
   /** A same-account, tier-only fork the live thread takes with
@@ -431,6 +433,8 @@ export type PipelineRuntimeSwitch = {
 export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null };
 
 export type PipelineStageAttempt = {
+  workerGrant?: WorkerGrant;
+  workerHold?: WorkerHold;
   /** An explicit operator waiver admitted while this stage was a visual critic. */
   operatorCriticSkip?: true;
   accounting?: import("./accounting").AttemptAccounting;
@@ -563,6 +567,7 @@ export type PipelineStageAttempt = {
   /** Bounded PR summary corrections preserve the accepted verdict and SHA.
       Persisted before delivery so a restart reuses the same request. */
   publicationTextRepair?: {
+    workerDelayMs?: number;
     sha: string;
     /** Legacy terminal outputs stay local; its PR still names the published head. */
     pullRequestHead?: string;
@@ -739,6 +744,7 @@ export type PipelineStageAttempt = {
       replays as parked with its reason. `refusedAt` bounds the whole wait. A
       refusal that finds this record already written parks. */
   commitRepair?: {
+    workerDelayMs?: number;
     refusedAt: string;
     detail: string;
     paths: string[];
@@ -1302,6 +1308,7 @@ export type Pipeline = {
   /** Viewer publication ownership. Agent tools remain unrestricted. */
   delivery?: PipelineDelivery;
   remoteAction?: PipelineRemoteAction;
+  workerRetry?: { fence: string; request: PatchPipelineRequest; actor: PauseResumeActor | null; hold: WorkerHold; member?: string };
   /** Legacy lanes observe their repository identity before claiming delivery. */
   publicationAdmission?: { id: string; sha: string; fence: string; state: "pending" | "settled"; error?: string };
   /** Per-head publication recovery survives a takeover and a new stage attempt. */

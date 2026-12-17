@@ -17005,3 +17005,16 @@ describe("a closed conversation does not come back through Forward or a reload o
     } finally { await browser.close(); stop(); }
   }, 240_000);
 });
+
+browserTest("worker slot wait is readable in a helper conversation and clears on admission", async () => {
+  const { captureWorkerLaunchWait } = await import("@/components/kanban/issue1695BrowserHarness");
+  const sockets = ownedBrowserSocketEnvironment();
+  try {
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN,
+      env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      expect(await captureWorkerLaunchWait(browser, path.join(process.env.LLV_EVIDENCE_DIR!, "launch-4"),
+        [390])).toBe(4);
+    } finally { await browser.close(); }
+  } finally { sockets.close(); }
+}, 120_000);

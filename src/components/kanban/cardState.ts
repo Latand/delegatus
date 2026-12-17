@@ -1,3 +1,4 @@
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { attentionReason } from "@/components/attention";
 import { roleNameById } from "@/components/builderCopy";
 import { clearedByText, laneStageLabel, needLabel } from "@/components/attention/decision";
@@ -63,6 +64,7 @@ export function laneState(pipeline: Pipeline): LaneState {
   const stoppedAt = stop?.kind === "merge" ? parseMs(merge?.blockedAt ?? merge?.updatedAt) : moved;
   const base = { pipeline, stop, route, cleared: null, retryAtMs: null };
   if (route?.owner === "form") return { ...base, owner: "you", sinceMs: stoppedAt };
+  if (waitingForWorker(pipeline)) return { ...base, owner: "waiting", sinceMs: moved };
   if (route?.owner === "seat") return { ...base, owner: "seat", sinceMs: stoppedAt };
   if (route?.owner === "system") return { ...base, owner: "waiting", retryAtMs: automaticRetryAt(pipeline), sinceMs: stoppedAt };
   /* A stop no form and no seat answers (a project without a seat) waits on

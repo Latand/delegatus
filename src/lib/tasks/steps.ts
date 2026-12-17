@@ -1,3 +1,4 @@
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { textLengthError } from "@/lib/textLimits";
 import { validateTaskHoldInput, readTaskHold, storedTaskHold } from "./hold";
 import type { TaskHold, TaskStep } from "./types";
@@ -42,7 +43,8 @@ export function deriveTaskSteps(steps: readonly TaskStep[] | undefined, pipeline
         motion = "done";
       } else if (step.hold?.kind !== "operator") {
         /* A stopped lane goes to its project's seat; only a form needs the operator. */
-        if (pipeline?.state === "needs_decision") motion = "stopped";
+        if (pipeline && waitingForWorker(pipeline)) motion = "waiting";
+        else if (pipeline?.state === "needs_decision") motion = "stopped";
         else if (pipeline && ["running", "provisioning"].includes(pipeline.state)) motion = "working";
         else if (pipeline?.state === "paused") motion = "waiting";
       }

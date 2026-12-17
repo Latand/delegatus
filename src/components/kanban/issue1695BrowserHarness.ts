@@ -6257,3 +6257,31 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
 }
+
+export async function captureWorkerLaunchWait(browser: Browser, out: string, widths: number[]) {
+  fs.mkdirSync(out, { recursive: true });
+  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx");
+  let frames = 0;
+  try {
+    for (const width of widths) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=worker-slot&lang=${lang}`,
+        { width, height: 844 }, theme, lang, "reduce", width === 390);
+      try {
+        const status = page.locator("[data-launch-chips]");
+        const label = status.locator('[data-launch-chip="state"] .truncate');
+        await label.waitFor({ timeout: 5000 });
+        expect(await label.textContent()).toBe(translate(lang, "kanban.progress.worker"));
+        expect(await label.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+        expect(await status.getAttribute("aria-live")).toBe("polite");
+        await status.screenshot({ path: path.join(out, `launch-${width}-${lang}-${theme}.png`) });
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Enter");
+        await page.locator('[data-launch-state="binding"]').waitFor({ timeout: 5000 });
+        expect(await label.textContent()).toBe(translate(lang, "spawnChip.binding"));
+        expect(pageErrors).toEqual([]);
+        frames++;
+      } finally { await context.close(); }
+    }
+    return frames;
+  } finally { served.stop(); }
+}
