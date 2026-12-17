@@ -24,7 +24,7 @@ export interface CloneMethodPayload { input: CloneMethodInput; files: Array<{ na
 
 const fields: Record<string, string[]> = {
   sendMessage: ["text", "parse_mode"], sendPhoto: ["photo", "caption", "parse_mode"],
-  sendDocument: ["document", "caption", "parse_mode"], sendVideo: ["video", "caption", "parse_mode", "supports_streaming"],
+  sendDocument: ["document", "caption", "parse_mode"], sendVideo: ["video", "caption", "parse_mode"],
   sendAnimation: ["animation", "caption", "parse_mode"], sendAudio: ["audio", "caption", "parse_mode"],
   sendVoice: ["voice", "caption", "parse_mode"], sendVideoNote: ["video_note"], sendSticker: ["sticker", "emoji"],
   sendMediaGroup: ["media"], sendRichMessage: ["rich_message"],
@@ -33,6 +33,10 @@ const fields: Record<string, string[]> = {
   sendPoll: ["question", "options", "is_anonymous", "type", "allows_multiple_answers", "correct_option_ids", "explanation"],
   sendDice: ["emoji"],
 };
+/** Bot API hints the relay's wire schema does not carry. Relay refuses an
+ * unknown field with 400 malformed, so they are accepted and left off the
+ * wire; the direct Bot API route still sends them. */
+const botApiOnly: Record<string, string[]> = { sendVideo: ["supports_streaming"] };
 const singleFiles: Record<string, string> = { sendPhoto: "photo", sendDocument: "document", sendVideo: "video",
   sendAnimation: "animation", sendAudio: "audio", sendVoice: "voice", sendVideoNote: "video_note", sendSticker: "sticker" };
 const permission: Record<string, keyof CloneSendRights> = { photo: "can_send_photos", document: "can_send_documents",
@@ -103,7 +107,8 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
     if (method === "sendMessage" && (typeof input.text !== "string" || !input.text.trim()
       || [...input.text].length > 16384 || input.parse_mode !== "HTML" && input.text.length > 4096)) return { reason: "does not support this message length" };
     const commonFields = ["chat_id", "reply_parameters", "message_thread_id", "disable_notification"];
-    for (const key of Object.keys(params)) if (!commonFields.includes(key) && !fields[method].includes(key) && !kinds.has(key)) return { reason: "does not support all of the requested Telegram options" };
+    for (const key of Object.keys(params)) if (!commonFields.includes(key) && !fields[method].includes(key) && !botApiOnly[method]?.includes(key)
+      && !kinds.has(key)) return { reason: "does not support all of the requested Telegram options" };
     const files: CloneMethodPayload["files"] = [];
     for (const [name, kind] of kinds) {
       const blob = params[name];
