@@ -4,6 +4,7 @@ import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
 import { runApprovedAttemptTempSweep } from "./runtime/attemptTempApproved";
 import { runTemporaryDataSweep } from "./runtime/temporaryDataProduction";
 import { pruneDockerCache } from "./dockerCacheRetention";
+import { pruneToolCaches } from "./toolCacheRetention";
 import { tempSweepMode } from "./tempSweep";
 import { readDiskPressureInHelper, refreshDiskPressureInHelper, type DiskPressure } from "./state/diskPressure";
 import { createInterface } from "node:readline";
@@ -113,6 +114,11 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     // Test workers always use Docker dry-run mode.
     await pruneDockerCache({ mode: process.env.NODE_ENV === "test" ? "dry-run" : mode,
       deadline: Math.min(request.deadline - 1000, Date.now() + 22000) });
+    // Package-manager caches, once a day, with each tool's own prune. The
+    // temporary-data sweep below keeps at least 24 s of the request.
+    await pruneToolCaches({ mode: process.env.NODE_ENV === "test" ? "dry-run" : mode,
+      deadline: Math.min(request.deadline - 25000, Date.now() + 20000) }).catch(error =>
+      console.error("[tool cache retention] skipped", error instanceof Error ? error.message : String(error)));
     return runTemporaryDataSweep({ scan: directories => scanProcesses("/proc", directories) }, process.env, request.deadline - 1000);
   }
   if (request.kind === "attempt-temp-approved") {

@@ -285,17 +285,36 @@ test("memory pressure after registration Git yields discovery and the retry buil
   expect(fs.existsSync(dir)).toBe(false);
 });
 
-test("memory pressure inside the recursive candidate audit interrupts it and retries with fresh proofs", async () => {
+test("memory pressure inside a candidate audit keeps the slice and its cursor; the next slice resumes with fresh proofs", async () => {
   const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "widgets-pressure-inspect"), "pressure/inspect");
+  const lanes = [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/inspect" })];
   let pressured = false;
-  await expect(sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/inspect" })],
-    prs: [merged(72, "pressure/inspect", tip)], pause: () => pressured,
-    phase: phase => { if (phase === "candidate") pressured = true; } }))).rejects.toMatchObject({ reason: "memory" });
+  // Discarding the slice restarted it from the same cursor into the same
+  // pause; the paused slice is recorded instead, with the candidate queued.
+  const paused = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [merged(72, "pressure/inspect", tip)], pause: () => pressured,
+    phase: phase => { if (phase === "candidate") pressured = true; } }));
   expect(fs.existsSync(dir)).toBe(true);
-  const resumed = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/inspect" })],
-    prs: [merged(72, "pressure/inspect", tip)] }));
+  expect(paused.removed).toEqual([]);
+  expect(paused.progress).toMatchObject({ paused: true, complete: false, visited: 0 });
+  expect(paused.progress!.pending).toContain(path.resolve(dir));
+  expect(paused.progress!.processed?.[path.resolve(dir)]).toBeUndefined();
+  const resumed = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [merged(72, "pressure/inspect", tip)], previous: paused }));
   expect(resumed.removed).toEqual([expect.objectContaining({ path: dir, pr: expect.objectContaining({ number: 72 }) })]);
   expect(fs.existsSync(dir)).toBe(false);
+});
+
+test("memory pressure during retained accounting keeps the slice's report and earlier figures", async () => {
+  const root = repository(), { dir } = lane(root, path.join(caseDir, "widgets-pressure-accounting"), "pressure/accounting");
+  for (let index = 0; index < 2048; index++) fs.writeFileSync(path.join(dir, `kept-${index}.txt`), "retained bytes");
+  const lanes = [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/accounting", state: "running", closedAt: null })];
+  // The slice's own budget poll passes; pressure arrives inside the walk.
+  let accounting = false, polls = 0;
+  const report = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [], accountingEntryLimit: 4096,
+    pause: () => accounting && polls++ > 0, phase: phase => { if (phase === "accounting") accounting = true; } }));
+  expect(polls).toBeGreaterThan(1);
+  expect(report.kept).toContainEqual(expect.objectContaining({ path: dir, bytes: 0 }));
+  expect(report.progress).toMatchObject({ paused: true });
+  expect(fs.existsSync(dir)).toBe(true);
 });
 
 test("retained-worktree accounting yields at its traversal checkpoint and can restart cleanly", async () => {

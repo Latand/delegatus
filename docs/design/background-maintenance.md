@@ -129,10 +129,17 @@ callers share the wait, including requests queued before the failure. Polls
 can still read the last validated snapshot. Reader cancellation and a changed
 file that withholds publication leave the failure count alone.
 
-A cleanup pass that removed nothing and produced errors, or was ended by a crash, a
-memory cap, a time cap or unreadable process owners, waits 1 h, then 4 h, 16 h,
-and once a day from then on. A pass that removed something or ended cleanly
-resets the wait. Deferrals and a release handover leave it unchanged. The wait
+A cleanup pass that removed nothing and produced errors, or was ended by a crash,
+waits 1 h, then 4 h, 16 h, and once a day from then on. A pass ended by its
+memory cap, its time cap or a kill signal waits one fixed hour however often it
+repeats, because the next pass resumes from the capped pass's cursor and a
+longer wait only leaves the disk filling. A pass that removed something or
+ended cleanly resets the wait. Deferrals and a release handover leave it
+unchanged: a worktree walk deferred for memory records waiting, keeps its slice report
+and cursor, and continues 30 seconds later. The sweep errors carry a brand that
+`instanceof` checks, because the Viewer bundles the module once per layer; on
+2026-12-16 a deferral thrown by one copy was recorded by another as a failed
+pass and held the worktree sweep for a day. The wait
 is stored per job in `state/maintenance/<job>.json`, with the volumes as the
 failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
 covers its project and mode, and switching the cleaner back on in Settings clears
@@ -154,8 +161,27 @@ or worsening pressure keeps cleanup eligible.
 ## Process owners
 
 The disk cleaner reads the process inventory before each slice. When it cannot
-read every process that may hold a candidate, the pass stops there: no further
-candidate is walked, and the back-off applies.
+read every process that may hold a candidate, every item that needs a complete
+inventory is kept with the reason `process owners unreadable; items they may
+hold are kept` and the pass goes on to the next root. Items whose removal needs
+no process proof are still handled.
+
+## Bounded working sets
+
+- The temp sweep seeds the hard links of retained checkouts before it measures
+  candidates. Each physical checkout is walked once with its own visited set,
+  and only link identities outlive the walk. One visited set shared across 247
+  checkouts held 2.4 million identities and peaked at 764 MiB, against the
+  768 MiB cap; the per-walk sets peak at 170 MiB with the same 95,335 links.
+- Release retention ignores a release's own `node_modules` and `.next` when
+  they hold only rebuildable contents, package images included, or are links.
+  Git metadata inside them still keeps the release. Package images had kept
+  every release as uncommitted, so retention removed nothing in 915 passes.
+- The dependency store removes a `preserved-*` directory a day after it was
+  set aside, when it holds only a real `node_modules` directory or nothing.
+- The daily tool-cache request runs `uv cache prune`, which removes only
+  entries nothing uses, under the same checkpoint rules as the Docker request.
+  The Bun cache has no such primitive and stays.
 
 An archived pipeline owns its checkout under the same settlement rule as a live
 one. A compact archive row records whether its close, teardown and delivery had

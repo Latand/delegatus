@@ -1045,6 +1045,34 @@ test("caps and crashes back off, deferrals and a lost release do not", () => bac
   expect(passState("temporary-data").last).toMatchObject({ outcome: "failed" });
 }));
 
+test("an error thrown by another bundled copy of the sweep errors is classified the same", () => backoffState(async () => {
+  // The production server bundles sweepWalkAdmission once per Next layer and
+  // keeps one worker on globalThis, so the class that threw is often not the
+  // class a catch compares against. A query specifier loads a second copy.
+  const copy = await import("./sweepWalkAdmission.ts?bundled-copy") as typeof import("./sweepWalkAdmission");
+  expect(copy.SweepWalkDeferred).not.toBe(SweepWalkDeferred);
+  expect(new copy.SweepWalkDeferred("memory")).toBeInstanceOf(SweepWalkDeferred);
+  expect(new SweepWalkDeferred("memory")).toBeInstanceOf(copy.SweepWalkDeferred);
+  expect(new copy.SweepMemoryCapExceeded("temp sweep", 1, 1)).toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(new copy.SweepTimeCapExceeded("late")).toBeInstanceOf(SweepTimeCapExceeded);
+  expect(new copy.SweepWalkDeferred("memory")).not.toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(new Error("cleanup walk deferred (memory)")).not.toBeInstanceOf(SweepWalkDeferred);
+  const at = Date.UTC(2026, 11, 16, 16);
+  const run = (error: unknown, kind: "temp" | "worktrees", now = at) => scheduledSweep(kind,
+    () => Promise.reject(error), { tally: () => null, waiting: () => null, now: () => now, ownsRelease: () => true }).catch(() => null);
+  // A memory deferral from the other copy is a deferral, not a failed pass.
+  await run(new copy.SweepWalkDeferred("memory"), "worktrees");
+  expect(passState("worktrees")).toMatchObject({ last: null, failures: 0, notBefore: null, waiting: { reason: "memory" } });
+  // An RSS cap from the other copy is a memory cap, and repeated caps wait one interval, never a day.
+  await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp");
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + HOUR, last: { outcome: "memory-cap" } });
+  for (let failure = 2; failure <= 5; failure++) {
+    const now = at + (failure - 1) * HOUR;
+    await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp", now);
+    expect(passState("temp")).toMatchObject({ failures: failure, notBefore: now + HOUR });
+  }
+}));
+
 test("a long-running Viewer's deadline reaches a young helper as the same window", async () => {
   const { root, env } = productionFixture();
   const preload = path.join(root, "window-preload.ts"), seen = path.join(root, "window");

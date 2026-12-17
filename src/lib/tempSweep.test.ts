@@ -40,6 +40,7 @@ import {
   provenanceIdentity,
   strayTempPolicy,
   type TempProvenanceRow,
+  seedRetainedLinks,
 } from "./tempSweep";
 import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
 import { attemptProcessReferencesClear, attemptReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
@@ -2380,4 +2381,37 @@ test("a temp sweep asked to pause inside its walk removes nothing on partial evi
     expect(reads).toBe(1);
   } finally { opendir.mockRestore(); }
   expect(fs.existsSync(path.join(candidate, "node_modules/pkg/index.js"))).toBeTrue();
+});
+
+test("retained-link seeding walks each physical checkout once with its own visited set and keeps only hard links", async () => {
+  // One shared visited set across every retained checkout held millions of
+  // identities and crossed the helper's memory cap; only link identities may
+  // outlive a walk.
+  const root = tempRoot(), first = path.join(root, "first"), second = path.join(root, "second"), alias = path.join(root, "alias");
+  fs.mkdirSync(first); fs.mkdirSync(second); fs.symlinkSync(first, alias);
+  for (let index = 0; index < 64; index++) fs.writeFileSync(path.join(first, `plain-${index}`), "plain");
+  fs.writeFileSync(path.join(first, "shared"), "shared"); fs.linkSync(path.join(first, "shared"), path.join(second, "shared"));
+  const sharedStat = fs.statSync(path.join(first, "shared"));
+  const walks: { directory: string; seenAtStart: number }[] = [];
+  let peakSeen = 0;
+  const measure = async (directory: string, seen: Set<string>, _includeRoot: boolean, _excluded: readonly string[], links: Set<string>) => {
+    walks.push({ directory, seenAtStart: seen.size });
+    for (const name of fs.readdirSync(directory)) {
+      const stat = fs.lstatSync(path.join(directory, name)), identity = `${stat.dev}:${stat.ino}`;
+      seen.add(identity);
+      if (stat.isFile() && stat.nlink > 1) links.add(identity);
+    }
+    peakSeen = Math.max(peakSeen, seen.size);
+    return 0;
+  };
+  const roots = [{ via: "", anchor: "/", path: "/" }];
+  const linked = new Set<string>();
+  expect(await seedRetainedLinks(roots, [first, alias, second, path.join(root, "absent")], measure, linked)).toBe(2);
+  expect(walks.map(walk => walk.directory)).toEqual([first, second]);
+  expect(walks.every(walk => walk.seenAtStart === 0)).toBe(true);
+  expect(peakSeen).toBe(65);
+  expect([...linked]).toEqual([`${sharedStat.dev}:${sharedStat.ino}`]);
+  const hidden = new Set<string>();
+  await seedRetainedLinks(roots, [first], measure, hidden, () => false);
+  expect(hidden.size).toBe(0);
 });
