@@ -177,8 +177,13 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
     }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {
+      const project = canonicalProject(target.seat!);
       await refreshSeatDeliveries(target.seat!,delivery);
-      return NextResponse.json(readSeatRounds(target.seat!),{ headers: { "cache-control": "private, no-store" } });
+      const current = readTarget(request,body?.taskId,world);
+      if (!current.seat || canonicalProject(current.seat) !== project || current.caller.conversationId !== target.caller.conversationId) {
+        throw new PrototypeSeatAuthorityError();
+      }
+      return NextResponse.json(readSeatRounds(project),{ headers: { "cache-control": "private, no-store" } });
     }
     return reviewGET(request,target.taskId,world);
   } catch (error) { return prototypeFailure(error, "POST /api/prototype-reviews/read"); }
@@ -270,7 +275,7 @@ export async function decisionsGET(request: NextRequest,project: string,world: P
       }
     }
     const secretRequests = owner ? await operatorSecretRequests(project) : undefined;
-    const decisions = operatorDecisions(project, undefined, review);
+    const decisions = operatorDecisions(project, undefined, review, !!caller.conversationId);
     return NextResponse.json({ ...decisions, ...(secretRequests && keysOwnerRequest(request) ? { secretRequests } : {}) },
       { headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "GET /api/projects/decisions"); }

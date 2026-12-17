@@ -20,6 +20,8 @@ import { criticLane } from "./criticGate.fixture";
 import { matchPrototypeAnswer, prototypeCopyLine } from "./telegramAnswer";
 import { runPrototypeAnswer } from "@/lib/externalRelay/prototypeAnswer";
 import type { ExternalRelayAnswer } from "@/lib/externalRelay/protocol";
+import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
+import { issueReportsDir, markIssueReportShown, recordIssueReportPreview } from "@/lib/issueReports/store";
 
 /* docs/design/operator-decision-forms.md §2.1–§2.2: the project's seat asks
    without a task, through the same store, route and message. */
@@ -185,6 +187,37 @@ test("the seat reads its own questions and the receipt scope names them", async 
   expect(read).toMatchObject({ taskId: null, waitingReviewId: seatId });
   expect(read.rounds.map(r => r.id)).toEqual([seatId]);
   expect(await (await reviewScopePOST(request("/api/prototype-reviews/scope", { mode: "publish" }), seat)).json()).toEqual({ conversationId: "conversation_seat", taskId: null, project: "project-a" });
+});
+
+test("the seat list omits report copies without a proved source in the seat's project", async () => {
+  const ordinary = await publishAs(seat, { clientRequestId: "ordinary-seat-form", title: "Deploy now?", questions: one });
+  const { reviewId } = await ordinary.json();
+  const stored = loadSeatRounds().find(round => round.id === reviewId)!;
+  const save = (suffix: string, title: string, project: string) => {
+    const report = recordIssueReportPreview({ title, body: "A synthetic report." }, "conversation_seat", { project });
+    markIssueReportShown(report.digest, "conversation_seat");
+    const id = `pr_${suffix.repeat(32)}`;
+    insertSeatRound({ ...stored, ...issueReportApprovalForm(report, "en"), id, publicationKey: id });
+    return { id, digest: report.digest, title };
+  };
+  const own = save("1", "An approved source project", "project-a");
+  const foreign = save("2", "A foreign source project", "project-b");
+  const missing = save("3", "An absent source project", "project-a");
+  const source = path.join(issueReportsDir(), `${missing.digest}.json`);
+  try {
+    await fs.rename(source, `${source}.removed`);
+    const response = await reviewReadPOST(request("/api/prototype-reviews/read", {}), seat);
+    expect(response.status).toBe(200);
+    const read = await response.json() as PrototypeReviewRead;
+    expect(read.rounds.map(round => round.id).sort()).toEqual([own.id, reviewId].sort());
+    expect(JSON.stringify(read)).toContain(own.title);
+    expect(JSON.stringify(read)).not.toContain(foreign.title);
+    expect(JSON.stringify(read)).not.toContain(missing.title);
+    const selected = await decisionsGET(request("/api/projects/decisions"), "project-a", seat, foreign.id);
+    expect(await selected.json()).toMatchObject({ round: null });
+  } finally {
+    await fs.rename(`${source}.removed`, source);
+  }
 });
 
 test("a taskless publication key cannot replay the same conversation's former project", async () => {

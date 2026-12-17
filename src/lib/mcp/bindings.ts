@@ -2395,7 +2395,8 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       "issue_report_digest_mismatch", { status: 409 },
     );
   }
-  const callerProject = dependencies.callerProject?.() ?? dependencies.workspaceProject?.(caller.via?.deputy ?? caller.conversationId);
+  const callerConversation = caller.via?.deputy ?? caller.conversationId;
+  const callerProject = dependencies.callerProject?.() ?? (callerConversation ? dependencies.workspaceProject?.(callerConversation) : undefined);
   if (stored.project && callerProject && canonicalProject(stored.project) !== canonicalProject(callerProject)) {
     throw refuse("this report preview belongs to another project", "issue_report_project_forbidden", { status: 403 });
   }
@@ -2510,11 +2511,12 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     context?.signal?.throwIfAborted();
     const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
     const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
+    const requiresProof = !delegated && (legatusPublisher || current.priorDelegatedReport || permitsPublication("operator-proof-required"));
     const consentMode = delegated ? "legatus-decision"
-      : legatusPublisher || current.priorDelegatedReport ? "legatus-publication" : "operator-form";
+      : requiresProof ? "legatus-publication" : "operator-form";
     if (latestForm()?.id !== current.id || !current.decision || current.decision.revision !== approved.revision
       || !permitsPublication(consentMode)) throw operatorRequired();
-    if (delegated || legatusPublisher || current.priorDelegatedReport) {
+    if (delegated || requiresProof) {
       if (existingPrototypeDismissal(current.id)?.taskId === current.taskId) throw operatorRequired();
       const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
       const active = project && orchestratorSeatFor(project).active;

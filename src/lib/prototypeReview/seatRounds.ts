@@ -227,17 +227,32 @@ export function findSeatRound(reviewId: string): PrototypeReviewRound | undefine
   return collection("read")?.get(reviewId) ?? undefined;
 }
 
-interface ReportConsent { digest: string; approved: boolean; operatorProof?: true }
+interface ReportConsent {
+  digest: string;
+  approved?: boolean;
+  operatorProof?: true;
+  requiresOperatorProof?: true;
+}
 
 /** A report round's human answer approves publication on either option that names the report. */
 const reportApproved = (round: PrototypeReviewRound) => issueReportDecisionApproves(round.decision, ISSUE_REPORT_QUESTION_ID, issueReportOptions(round));
 
-export function reportPreviewForRound(round: PrototypeReviewRound | undefined, directory?: string) {
+function reportDigestForRound(round: PrototypeReviewRound | null | undefined) {
   const question = round?.questions?.[0];
-  if (!round || round.taskId !== null || round.nativeAssociation || question?.id !== ISSUE_REPORT_QUESTION_ID) return null;
-  const digest = issueReportOptionDigest(question.options[0]?.label);
+  if (!round || round.taskId !== null || round.nativeAssociation || question?.id !== ISSUE_REPORT_QUESTION_ID) return;
+  return issueReportOptionDigest(question.options[0]?.label);
+}
+
+function delegatedReportDigest(round: PrototypeReviewRound) {
+  const digest = reportDigestForRound(round);
+  if (digest && (round.priorDelegatedReport
+    || round.decision?.decidedBy?.kind === "legatus" && round.decision.issueReportApproval?.digest === digest)) return digest;
+}
+
+export function reportPreviewForRound(round: PrototypeReviewRound | undefined, directory?: string) {
+  const digest = reportDigestForRound(round);
   const preview = digest ? readIssueReportText(digest, directory) : null;
-  return preview && issueReportFormLanguage(round, preview) ? preview : null;
+  return preview && round && issueReportFormLanguage(round, preview) ? preview : null;
 }
 
 function supersedePendingReports(
@@ -302,12 +317,17 @@ const consentSeed: StateCollectionSeed<unknown> = {
   key: raw => (raw as ReportConsent).digest,
   loadRecords: () => {
     const rows = new Map<string, ReportConsent>();
-    const human = loadSeatRounds().filter(humanDecision).sort((a, b) =>
+    const rounds = loadSeatRounds();
+    const human = rounds.filter(humanDecision).sort((a, b) =>
       a.decision!.at.localeCompare(b.decision!.at)
         || Number(reportApproved(b)) - Number(reportApproved(a)));
     for (const round of human) {
       const digest = reportPreviewForRound(round)?.digest;
       if (digest) rows.set(digest, { digest, approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof });
+    }
+    for (const round of rounds) {
+      const digest = delegatedReportDigest(round);
+      if (digest) rows.set(digest, { ...rows.get(digest), digest, requiresOperatorProof: true });
     }
     return [...rows.values()];
   },
@@ -327,7 +347,10 @@ function consentStore() {
     key: row => row.digest, clone: structuredClone,
     decode: raw => {
       const row = raw as Partial<ReportConsent> | null;
-      return typeof row?.digest === "string" && typeof row.approved === "boolean" ? { digest: row.digest, approved: row.approved, operatorProof: row.operatorProof === true ? true : undefined } : null;
+      if (typeof row?.digest !== "string" || (row.approved === undefined
+        ? row.requiresOperatorProof !== true : typeof row.approved !== "boolean")) return null;
+      return { digest: row.digest, approved: row.approved, operatorProof: row.operatorProof === true ? true : undefined,
+        requiresOperatorProof: row.requiresOperatorProof === true ? true : undefined };
     },
   });
   cachedConsent = { identity: identity(filename), store };
@@ -337,10 +360,12 @@ function consentStore() {
 /** Open before decision admission so the migration never nests a write. */
 export function issueReportConsent(digest: string, directory?: string) {
   const store = consentStore();
-  return (mode: "operator-form" | "legatus-decision" | "legatus-publication"): boolean => {
+  return (mode: "operator-form" | "legatus-decision" | "legatus-publication" | "operator-proof-required"): boolean => {
     if (cachedConsent?.store !== store || cachedConsent.identity !== identity(store.filename)) return false;
     const consent = store.get(digest);
-    if (!consent) return mode === "operator-form"
+    if (mode === "operator-proof-required") return consent?.requiresOperatorProof === true
+      || loadSeatRounds().some(round => delegatedReportDigest(round) === digest);
+    if (consent?.approved === undefined) return mode === "operator-form"
       || (mode === "legatus-decision" && readIssueReportText(digest, directory)?.consentTracked === true);
     // Consent follows the digest across forms and projects, so its independent
     // proof must travel with it even when the receiving form is a human form.
@@ -354,7 +379,7 @@ export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeRe
   reportHandoff?: { digest: string; title: string }): T {
   const store = collection("write")!;
   const digest = recordConsent ? reportPreviewForRound(store.get(reviewId) ?? undefined)?.digest : undefined;
-  const consent = digest ? consentStore() : undefined;
+  const consent = digest || reportHandoff ? consentStore() : undefined;
   const records: ReportConsent[] = [];
   return store.boundedPatch((consent ? 3 : 2) + (reportHandoff ? SEAT_ROUNDS_LIMIT : 0), tx => {
     const round = tx.get(reviewId);
@@ -362,10 +387,20 @@ export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeRe
     const before = JSON.stringify(round);
     const previousDecision = round.decision;
     const previousRevision = previousDecision?.revision;
+    const priorDelegation = consent && delegatedReportDigest(round);
     const result = change(round);
     if (reportHandoff && previousDecision?.issueReportApproval && !round.decision) supersedePendingReports(store, round, reportHandoff, tx.put);
-    if (digest && humanDecision(round) && round.decision?.revision !== previousRevision) {
-      records.push({ digest, approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof });
+    const reportDigest = digest ?? reportHandoff?.digest;
+    if (consent && reportDigest) {
+      const humanChoice = humanDecision(round) && round.decision?.revision !== previousRevision;
+      const delegated = priorDelegation === reportDigest || delegatedReportDigest(round) === reportDigest;
+      if (humanChoice || delegated) {
+        const prior = consent.get(reportDigest);
+        const choice = humanChoice
+          ? { approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof }
+          : prior;
+        records.push({ ...choice, digest: reportDigest, requiresOperatorProof: delegated ? true : prior?.requiresOperatorProof });
+      }
     }
     if (JSON.stringify(round) !== before) tx.put(round);
     return result;
@@ -387,7 +422,9 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
     removed.push(old.id); count--;
   }
   if (count > SEAT_ROUNDS_LIMIT) throw new PrototypeError(`the orchestrator already has ${SEAT_ROUNDS_LIMIT} questions waiting; nothing was published`, 409);
-  if (held.some(old => removed.includes(old.id) && humanDecision(old) && reportPreviewForRound(old))) consentStore();
+  // Preserve proof from older writers even if their last evidence is an
+  // evicted round. The ledger write and the deletion share one transaction.
+  const consent = held.some(old => removed.includes(old.id) && reportDigestForRound(old)) ? consentStore() : undefined;
   if (removed.length) historyStore().boundedPatch(removed.length * 2, tx => {
     for (const id of removed) {
       const old = held.find(item => item.id === id)!;
@@ -396,11 +433,19 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
     }
   });
   const report = reportPreviewForRound(round);
-  store.boundedPatch(removed.length + 2 + (report ? SEAT_ROUNDS_LIMIT : 0), tx => {
+  const retainedProof = new Map<string, ReportConsent>();
+  store.boundedPatch(removed.length * (consent ? 3 : 1) + 2 + (report ? SEAT_ROUNDS_LIMIT : 0), tx => {
     if (report) supersedePendingReports(store, round, report, tx.put);
-    for (const id of removed) tx.delete(id);
+    for (const id of removed) {
+      if (consent) {
+        const old = tx.get(id);
+        const digest = old && delegatedReportDigest(old);
+        if (digest) retainedProof.set(digest, { ...consent.get(digest), digest, requiresOperatorProof: true });
+      }
+      tx.delete(id);
+    }
     if (tx.get(round.id)) throw new PrototypeError("publication key already belongs to another payload", 409);
     tx.put(round);
-  });
+  }, undefined, consent ? { collection: consent, prepare: () => ({ records: [...retainedProof.values()] }) } : undefined);
   return removed;
 }

@@ -96,6 +96,7 @@ export function issueReportDigest(report: { title: string; body: string }): stri
 export const issueReportsDir = () => statePath("issue-reports");
 
 const textFile = (digest: string, directory: string) => path.join(directory, `${digest}.json`);
+type ReportSourceCheck = (source: Pick<IssueReportPreview, "createdBy" | "project">) => boolean;
 const publicationFile = (digest: string, directory: string) => path.join(directory, `${digest}.publication.json`);
 const shownFile = (digest: string, seat: string, directory: string) =>
   path.join(directory, `${digest}.shown.${crypto.createHash("sha256").update(seat).digest("hex").slice(0, 16)}.json`);
@@ -193,24 +194,41 @@ export function retainIssueReportHints(digest: string, review: ReportHints, dire
   withIssueReportReview(digest, directory, () => writeObservedHints(digest, review, directory));
 }
 
+function readIssueReportRecord(digest: string, directory: string, allowsSource?: ReportSourceCheck) {
+  if (!ISSUE_REPORT_DIGEST.test(digest)) return null;
+  const parsed = readJson(textFile(digest, directory));
+  if (!parsed || parsed.schemaVersion !== 1 || parsed.digest !== digest) return null;
+  const createdBy = typeof parsed.createdBy === "string" ? parsed.createdBy : null;
+  const project = typeof parsed.project === "string" && parsed.project ? parsed.project : undefined;
+  if (allowsSource && !allowsSource({ createdBy, project })) return null;
+  const { title, body } = parsed;
+  if (typeof title !== "string" || typeof body !== "string" || issueReportDigest({ title, body }) !== digest) return null;
+  return { parsed, title, body, createdBy, project };
+}
+
+/** Authenticate the source and verify the exact text before exposing its title. */
+export function readIssueReportFormSource(digest: string, allowsSource: ReportSourceCheck,
+  directory = issueReportsDir()): { digest: string; title: string } | null {
+  const record = readIssueReportRecord(digest, directory, allowsSource);
+  return record && { digest, title: record.title };
+}
+
 /** The stored preview, or null when there is none or its text no longer
     matches the digest it is filed under. */
 export function readIssueReportText(digest: string, directory = issueReportsDir()): Omit<IssueReportPreview, "shown" | "state" | "publication"> | null {
-  if (!ISSUE_REPORT_DIGEST.test(digest)) return null;
-  const parsed = readJson(textFile(digest, directory));
-  if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.title !== "string" || typeof parsed.body !== "string") return null;
-  if (parsed.digest !== digest || issueReportDigest({ title: parsed.title, body: parsed.body }) !== digest) return null;
+  const record = readIssueReportRecord(digest, directory);
+  if (!record) return null;
+  const { parsed, title, body, createdBy, project } = record;
   const review = storedHints(digest, directory);
   const merged = mergeHints({
     hints: Array.isArray(parsed.hints) ? parsed.hints.map(reportHintLocation) : [],
     hintWarnings: Array.isArray(parsed.hintWarnings) ? parsed.hintWarnings : [],
   }, review);
-  const report = { title: parsed.title, body: parsed.body };
+  const report = { title, body };
   return {
-    schemaVersion: 1, ...(parsed.consentTracked === true ? { consentTracked: true as const } : {}), digest, title: parsed.title, body: parsed.body,
+    schemaVersion: 1, ...(parsed.consentTracked === true ? { consentTracked: true as const } : {}), digest, title, body,
     createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
-    createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
-    ...(typeof parsed.project === "string" && parsed.project ? { project: parsed.project } : {}),
+    createdBy, ...(project ? { project } : {}),
     ...(parsed.privacyJudgment ? { privacyJudgment: { ...parsed.privacyJudgment as IssueReportPrivacyJudgment,
       ...(review.reporterDisposition ? { disposition: review.reporterDisposition } : {}) } } : {}),
     ...(Array.isArray(parsed.hints) || merged.hints.length ? { hints: restoreReportHints(report, merged.hints) } : {}),

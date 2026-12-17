@@ -416,7 +416,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
-  }, !inProcess(request) || request.kind === "operator-in-process");
+  }, !inProcess(request) || request.kind === "operator-in-process" || request.kind === "legatus");
 }
 
 /** A delivery attempt's word on a decision that changed meanwhile is about a

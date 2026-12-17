@@ -6,13 +6,12 @@ import { existingTeamStore } from "@/lib/team/store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { loadPrototypeTask } from "@/lib/tasks/store";
-import { issueReportWasShown } from "@/lib/issueReports/store";
-import { issueReportOptionDigest } from "@/lib/issueReports/approvalForm";
 import { PrototypeError } from "./input";
 import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
-import { findSeatRound, reportPreviewForRound } from "./seatRounds";
+import { findSeatRound } from "./seatRounds";
+import { authorizedReportFormDigest, isIssueReportSeatForm } from "./reportRead";
 
 /** A known task (including null for a seat form) is a keyed read for media,
  * wake pages and disclosure checks. Only the initial by-id read needs discovery. */
@@ -34,17 +33,13 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
     || (principal && !workspacePrincipalAllows(principal, project, team))
     || round.supersededBy || round.nativeAssociation || !round.questions?.length
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
-  const reportDigest = issueReportOptionDigest(round.questions?.[0]?.options[0]?.label);
-  if (reportDigest && (!round.source.conversationId
-    || !issueReportWasShown(reportDigest, round.source.conversationId, directory))) {
+  const reportForm = taskId === null && isIssueReportSeatForm(round);
+  const reportDigest = reportForm ? authorizedReportFormDigest(round, directory) : undefined;
+  if (reportForm && !reportDigest) {
     throw new PrototypeError("the report has no proved preview in this project", 403);
   }
-  const report = reportDigest ? reportPreviewForRound(seatRound, directory) : null;
   if ((!reportDigest && isLegatusProject(project)) || operatorOnlySeatQuestions(round, !!reportDigest))
     throw new PrototypeError("Legatus cannot read this form", 403);
-  if (report && (!report.project || canonicalProject(report.project) !== project)) {
-    throw new PrototypeError("the report has no proved preview in this project", 403);
-  }
   if (!round.decision || reportDigest) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);
     if (existingPrototypeDismissal(reviewId)?.taskId === taskId

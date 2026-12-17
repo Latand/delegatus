@@ -39,6 +39,8 @@ import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
 import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
+import { seatFormSourceVisible } from "@/lib/prototypeReview/reportRead";
+import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
@@ -450,6 +452,25 @@ export function retainResponseAuthority(context: McpToolCallContext, check: () =
   if (!context.responseAuthority) return;
   const withinCall = AsyncLocalStorage.snapshot();
   context.responseAuthority.checks.push(() => withinCall(check));
+}
+
+/** A keyed read can contain an older projection. Recheck the report source
+ * while the receipt still carries full digests, before returning any text. */
+function disclosePrototypeRead(args: McpToolArgs, result: McpToolResult, context?: McpToolCallContext): McpToolResult {
+  if (!result.ok || result.taskId !== null || !Array.isArray(result.rounds)) return result;
+  const rounds = result.rounds as PrototypeRoundRead[];
+  const visible = rounds.filter(round => seatFormSourceVisible(round));
+  const refusal = () => new McpToolRefusal("the report has no proved preview in this project", { code: "workspace_forbidden", retryable: false });
+  if (visible.length !== rounds.length && args.reviewId !== undefined) {
+    const error = refusal();
+    return failure("read_prototype_review", clientRequestId(args), "workspace_forbidden", error.message, false, false, error.details);
+  }
+  if (context) retainResponseAuthority(context, () => {
+    if (visible.some(round => !seatFormSourceVisible(round))) throw refusal();
+  });
+  if (visible.length === rounds.length) return result;
+  return { ...result, rounds: visible,
+    waitingReviewId: visible.filter(round => !round.decision && !round.hidden && !round.supersededBy).at(-1)?.id ?? null };
 }
 
 export interface McpBoardRead {
@@ -3052,6 +3073,7 @@ export function createMcpToolService(
         }
       });
       let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
+      if (tool === "read_prototype_review") result = disclosePrototypeRead(effective, result, context);
       if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
@@ -3121,6 +3143,7 @@ export function createMcpToolService(
         }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
+        if (typedTool === "read_prototype_review") result = disclosePrototypeRead(effectiveArgs, result, context);
         // A hints receipt carries locations. Only the original request can
         // supply the draft bytes to render those locations, including on replay.
         if (typedTool === "issue_report" && effectiveArgs.action === "hints" && result.ok && Array.isArray(result.hintLocations)

@@ -25,7 +25,7 @@ import type { PublicDenyList } from "@/lib/bridge/publicSafe";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, forgeAppWriter } from "@/lib/forge/appWrite";
 import manifest from "../../../package.json";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { setIssueReportPolicy } from "@/lib/issueReports/policy";
+import { readIssueReportPolicy, setIssueReportPolicy } from "@/lib/issueReports/policy";
 import { delegatusIssueRepository, issueReportPublisher } from "@/lib/issueReports/publish";
 import { fakeAppConnection, CONNECT_SOURCE } from "@/lib/forge/appConnect.fixture";
 import { FORGE_APP_ISSUE_PERMISSIONS, mintInstallationToken } from "../../../bin/forge-app-token.mjs";
@@ -45,6 +45,7 @@ import { claimInstall } from "@/lib/team/members";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { createWorkspace, placeProject } from "@/lib/team/workspaces";
+import { MEMBER_WORKSPACE_SET } from "@/lib/team/workspacePrincipal";
 
 import { viewerMcpBindings, viewerMcpToolPolicy, type CallerAttribution, type ViewerMcpDomainDependencies } from "./bindings";
 import { createMcpToolService, MemoryMcpReceiptStore, SqliteMcpReceiptStore, type McpReceiptStore, MCP_TOOL_NAMES, MUTATING_MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS, type McpToolResult } from "./server";
@@ -141,7 +142,7 @@ const FIX_LOCALLY = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options:
 const EDIT_FIRST = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [3] }] };
 const NO = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [4] }] };
 
-function harness(options: { legatusProject?: () => string; readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string>; memberCookie?: string; workspaceFence?: boolean } = {}) {
+function harness(options: { legatusProject?: () => string; readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string>; memberCookie?: string; workspaceFence?: boolean; liveSeats?: readonly string[] } = {}) {
   updateOperatorSettings({ locale: options.locale ?? "en", source: "chosen" });
   const published: { title: string; body: string; repository: string }[] = [];
   /* Every caller gets its own service and receipt store, as every agent has
@@ -158,8 +159,11 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
         const sources = productionManagerAuthoritySources();
         return authorizedManagerSeats({ ...sources, conversationFacts: id => id === legatusCaller.conversationId
           ? { hasGeneration: true, superseded: false, project: options.legatusProject?.() ?? null }
-          : sources.conversationFacts(id) });
+          : options.liveSeats?.includes(id) ? { hasGeneration: true, superseded: false, project: null }
+            : sources.conversationFacts(id) });
       },
+      /* A live seat's replay resolves its stage; these fixtures run no pipelines. */
+      ...(options.liveSeats ? { listPipelineRecords: () => [] } : {}),
       publicDenyList: options.privacyRead || options.controlRead ? undefined : options.readDenyList ?? (() => options.deny ?? DENY),
       viewerProjects: () => [PROJECT],
       issueReportsDir: () => sandbox,
@@ -237,6 +241,15 @@ async function previewed(h: ReturnType<typeof harness>, report = REPORT, reporte
   expect(preview.ok).toBe(true);
   expect(preview.digest).toBe(shortId(issueReportDigest(report)));
   return issueReportDigest(report);
+}
+
+/** A preview written before previews carried a project. A seat reads it back
+    in any project, which keeps cross-project form rules reachable. Its
+    creator's seat lineage is what proves its source to a Legatus reader. */
+function unscopedPreview(report = REPORT, createdBy = SEAT): string {
+  const preview = recordIssueReportPreview({ ...report, privacyJudgment: JUDGMENT, hints: [], hintWarnings: [] }, createdBy, { directory: sandbox });
+  expect(preview.project).toBeUndefined();
+  return preview.digest;
 }
 
 /** Advance the frozen clock so form ordering never depends on random ids. */
@@ -668,7 +681,7 @@ test.each(["foreign project", "different digest", "changed text", "agent answer"
   const foreign = "conversation_foreign_seat";
   designate("repo-foreign", foreign);
   const h = harness({ projects: { [foreign]: "repo-foreign" } });
-  const digest = await previewed(h);
+  const digest = kind === "foreign project" ? unscopedPreview() : await previewed(h);
   const approver = kind === "foreign project" ? { ...SEAT_CALLER, conversationId: foreign } : SEAT_CALLER;
   const form = kind === "different digest" ? issueReportApprovalForm({ digest: "e".repeat(64), title: REPORT.title }, "en") : undefined;
   const reviewId = await h.asks(digest, approver, form);
@@ -731,7 +744,7 @@ test("a predecessor's approval form in another project stays with that project",
   designate(PROJECT, SEAT);
   designate("repo-foreign", SEAT);
   const h = harness({ projects: { [SEAT]: "repo-foreign" } });
-  const digest = await previewed(h);
+  const digest = unscopedPreview();
   await h.approves(digest);
   tick();
   designate(PROJECT, OTHER_SEAT);
@@ -1035,7 +1048,7 @@ test("Legatus needs independent operator proof to publish from a saved human ans
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
   const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
-  const digest = await previewed(h);
+  const digest = await previewed(h, REPORT, legatusCaller);
   const reviewId = await h.asks(digest, legatusCaller);
   await h.decides(reviewId);
   expect(await h.call(legatusCaller, { action: "publish", digest })).toMatchObject({ ok: false, code: "issue_report_approval_required" });
@@ -1050,7 +1063,7 @@ test("a Legatus publisher honors the effective operator choice across projects f
   designate(project, legatusCaller.conversationId!);
   designate(PROJECT, SEAT);
   const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
-  const digest = await previewed(h);
+  const digest = unscopedPreview();
   const proof = process.env.DELEGATUS_OPERATOR_TOKEN;
   await h.decides(await h.asks(digest, legatusCaller), YES, proof);
   const otherForm = await h.asks(digest);
@@ -1066,15 +1079,120 @@ test("a Legatus publisher honors the effective operator choice across projects f
 });
 
 test("ordinary operator-form approval works without Legatus handover proof", async () => {
+  expect(settings.legatusDecisionsEnabled()).toBe(false);
+  expect(readIssueReportPolicy()).toBeNull();
   const h = harness({ repository: () => ownRepository });
   const digest = await previewed(h);
   const reviewId = await h.asks(digest);
   await h.decides(reviewId, YES);
+  expect(seatRounds.findSeatRound(reviewId)?.decision?.reportOperatorProof).toBeUndefined();
   const permits = seatRounds.issueReportConsent(digest, sandbox);
   expect(permits("operator-form")).toBe(true);
   expect(permits("legatus-decision")).toBe(false);
-  expect(h.published).toEqual([]);
+  expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true });
+  expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
+  expect(readIssueReportPreview(digest, sandbox)?.publication?.approvalPolicy).toBe("operator-form");
 });
+
+test.each(["current ledger", "retained handover"])("replacement approval still needs independent proof after eviction (%s)", async evidence => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  designate(PROJECT, SEAT);
+  updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+  setIssueReportPolicy(true, operator);
+  const people: string[] = [];
+  const h = harness({ repository: () => ownRepository, legatusProject: () => project,
+    readDenyList: () => ({ ...DENY, people }) });
+  const digest = await previewed(h);
+  const first = await h.asks(digest);
+  expect(await h.reads(first)).toMatchObject({ ok: true });
+  expect(await h.as(legatusCaller).callTool("legatus_decide", { clientRequestId: "approve-before-handover", reviewId: first, ...YES }))
+    .toMatchObject({ ok: true });
+  await settlePrototypeDeliveriesForTests();
+  expect(seatRounds.findSeatRound(first)?.decision).toMatchObject({ issueReportApproval: { digest } });
+  people.push("recipient");
+  const publish = () => h.call(SEAT_CALLER, { action: "publish", digest });
+  expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+  const handedBack = seatRounds.findSeatRound(first)!;
+  expect(handedBack.priorDelegatedReport).toBeDefined();
+  expect(handedBack.decision).toBeUndefined();
+  if (evidence === "retained handover") {
+    const db = new Database(path.join(privacyState, "state.sqlite"));
+    try { db.query("DELETE FROM state_rows WHERE collection='issue-report-consent' AND row_key=?").run(digest); }
+    finally { db.close(); }
+  }
+  const replacement = await h.asks(digest);
+  expect(seatRounds.findSeatRound(first)?.supersededBy).toBe(replacement);
+  expect(seatRounds.findSeatRound(replacement)?.priorDelegatedReport).toBeUndefined();
+  await h.decides(replacement);
+  expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+  for (let i = 0; i < SEAT_ROUNDS_LIMIT - 1; i++) {
+    tick();
+    const id = "pr_" + i.toString(16).padStart(32, "0");
+    insertSeatRound({ ...handedBack, id, publicationKey: id, questions: [], title: "Ordinary form",
+      priorDelegatedReport: undefined, createdAt: new Date().toISOString() });
+  }
+  expect(seatRounds.findSeatRound(first)).toBeUndefined();
+  expect(loadEvictedSeatRoundIdentities(PROJECT)).toContainEqual(expect.objectContaining({ id: first }));
+  expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+  expect(readIssueReportPreview(digest, sandbox)?.state).toBe("preview");
+  expect(h.published).toEqual([]);
+  await h.decides(replacement, YES, process.env.DELEGATUS_OPERATOR_TOKEN);
+  expect(await publish()).toMatchObject({ ok: true, published: true });
+  expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
+}, 30_000);
+
+test("report form reads and receipt replay require the original source", async () => {
+  const project = ensureLegatusProject();
+  const foreign = "repo-report-foreign";
+  designate(project, legatusCaller.conversationId!);
+  designate(PROJECT, SEAT);
+  designate(foreign, OTHER_SEAT);
+  const h = harness({ legatusProject: () => project, projects: { [OTHER_SEAT]: foreign } });
+  const legacy = recordIssueReportPreview(REPORT, SEAT, { directory: sandbox });
+  expect(legacy.project).toBeUndefined();
+  const legacyId = await h.asks(legacy.digest);
+  const foreignReport = { title: "Synthetic draft from the other project", body: "A distinct retained draft." };
+  const foreignDigest = await previewed(h, foreignReport, OTHER_SEAT_CALLER);
+  const foreignId = await h.asks(foreignDigest, OTHER_SEAT_CALLER);
+  const copyId = `pr_${"c".repeat(32)}`;
+  reportStore.markIssueReportShown(foreignDigest, SEAT, { directory: sandbox });
+  insertSeatRound({ ...seatRounds.findSeatRound(foreignId)!, id: copyId, publicationKey: copyId, project: PROJECT,
+    source: { conversationId: SEAT } });
+
+  const receiptFile = path.join(privacyState, "form-read-receipts.sqlite");
+  const read = async (caller: CallerAttribution, args: Record<string, unknown>) => {
+    const receipts = new SqliteMcpReceiptStore(receiptFile);
+    try { return await h.as(caller, receipts).callTool("read_prototype_review", args); }
+    finally { receipts.close(); }
+  };
+  const readList = (key?: string) => read(SEAT_CALLER, key ? { clientRequestId: key } : {});
+  const readOne = (reviewId: string, key?: string) => read(legatusCaller, { reviewId,
+    ...(key ? { clientRequestId: key } : {}) });
+  const listed = await readList("list-report-forms");
+  expect(listed).toMatchObject({ ok: true, rounds: [{ id: shortId(legacyId) }] });
+  expect(JSON.stringify(listed)).toContain(REPORT.title);
+  expect(JSON.stringify(listed)).not.toContain(foreignReport.title);
+  expect(await readOne(legacyId, "read-report-form")).toMatchObject({ ok: true, issueReportPreview: { ...REPORT, digest: legacy.digest } });
+  const refused = await readOne(copyId);
+  expect(refused).toMatchObject({ ok: false, code: "workspace_forbidden" });
+  expect(JSON.stringify(refused)).not.toContain(foreignReport.title);
+  const foreignSource = path.join(sandbox, `${foreignDigest}.json`);
+  fs.renameSync(foreignSource, `${foreignSource}.removed`);
+  expect(await readOne(copyId)).toMatchObject({ ok: false, code: "workspace_forbidden" });
+
+  const source = path.join(sandbox, `${legacy.digest}.json`);
+  fs.renameSync(source, `${source}.removed`);
+  expect(reportStore.issueReportWasShown(legacy.digest, SEAT, sandbox)).toBe(true);
+  expect(await readList()).toMatchObject({ ok: true, rounds: [], waitingReviewId: null });
+  const replay = await readList("list-report-forms");
+  expect(replay).toMatchObject({ ok: true, replayed: true, rounds: [], waitingReviewId: null });
+  expect(JSON.stringify(replay)).not.toContain(REPORT.title);
+  expect(JSON.stringify(replay)).not.toContain(foreignReport.title);
+  const missing = await readOne(legacyId, "read-report-form");
+  expect(missing).toMatchObject({ ok: false, code: "workspace_forbidden" });
+  expect(JSON.stringify(missing)).not.toContain(REPORT.title);
+}, 30_000);
 
 test("Legatus form read refuses an unproved source before returning its stored title", async () => {
   const project = ensureLegatusProject();
@@ -1147,7 +1265,7 @@ test("privacy handover retires duplicate pending forms and keeps Legatus's first
   const people: string[] = [];
   const h = harness({ repository: () => ownRepository, legatusProject: () => project,
     projects: { [OTHER_SEAT]: otherProject }, readDenyList: () => ({ ...DENY, people }) });
-  const digest = await previewed(h);
+  const digest = unscopedPreview();
   const old = await h.asks(digest);
   const reviewId = await h.asks(digest);
   const waiting = () => operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id);
@@ -1231,13 +1349,15 @@ test("replaying a settled MCP form receipt still retires retained duplicate form
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
   designate(PROJECT, SEAT);
-  const h = harness({ repository: () => ownRepository, workspaceFence: true });
+  // The seat is a live conversation, so a settled receipt replays before dispatch.
+  const h = harness({ repository: () => ownRepository, workspaceFence: true, liveSeats: [SEAT] });
   const digest = await previewed(h);
   const receipts = new MemoryMcpReceiptStore();
   const seat = h.as(SEAT_CALLER, receipts);
   const replayArgs = { clientRequestId: "settled-form-replay", issueReport: shortId(digest) };
   const original = await seat.callTool("publish_prototype_review", replayArgs);
   expect(original).toMatchObject({ ok: true });
+  if (!original.ok) throw new Error(original.error);
   const originalId = resolvePrototypeReviewId(loadSeatRounds(PROJECT), original.reviewId as string)!;
   const replacementId = await h.asks(digest);
   seatRounds.mutateSeatRound(originalId, round => { delete round.supersededBy; });
@@ -1263,7 +1383,8 @@ test("the fenced HTTP MCP reads exact report text only within the assigned Legat
   createWorkspace(store, owner, { id: allowed, name: "First workspace", projects: [PROJECT, copyProject] });
   createWorkspace(store, owner, { id: excluded, name: "Second workspace", projects: [foreign] });
   store.putWorkspaceMember(allowed, member.id, "manager", owner.id, new Date().toISOString());
-  designate(project, legatusCaller.conversationId!, { workspaceId: allowed, memberId: member.id });
+  // A member's Legatus is bound to every workspace the member holds, as production designates it.
+  designate(project, legatusCaller.conversationId!, { workspaceId: MEMBER_WORKSPACE_SET, memberId: member.id });
   designate(PROJECT, SEAT);
   designate(foreign, OTHER_SEAT);
   designate(copyProject, copySeat.conversationId);
@@ -1329,7 +1450,7 @@ test.each([false, true])("rotation during claim admission refuses a saved human 
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
   const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
-  const digest = await previewed(h);
+  const digest = await previewed(h, REPORT, legatusCaller);
   const reviewId = await h.asks(digest, legatusCaller);
   await h.decides(reviewId, YES, proved ? process.env.DELEGATUS_OPERATOR_TOKEN : undefined);
   const consent = seatRounds.issueReportConsent;
