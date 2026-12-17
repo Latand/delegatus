@@ -8321,7 +8321,7 @@ async function orphanedStageHostRetry(conversationId: string, ports: PipelinePor
   try { stop = await ports.stopOrphanedStageHost?.(conversationId); }
   catch (error) { return { error: `the failed attempt's orphaned stage host could not be stopped: ${redactBounded(String(error), 300)}; retry was cancelled`, status: 409 }; }
   if (!stop || stop.state === "not-orphaned") return null;
-  if (stop.state === "stopped") return "stopped";
+  if (!("until" in stop)) return "stopped";
   const at = new Date(stop.until).toISOString();
   return { status: 409, error: stop.state === "grace"
     ? `the failed attempt's stage host lost its owner and still runs work (${stop.detail}); it can still call stage_report, and retry-stage is accepted from ${at}`

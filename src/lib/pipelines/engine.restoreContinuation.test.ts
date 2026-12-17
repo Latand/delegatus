@@ -1233,7 +1233,7 @@ test.each(["grace", "refused"] as const)("retry-stage names when an orphaned sta
     };
     const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
     expect(retry).toMatchObject({ status: 409, error: expect.stringContaining(new Date(until).toISOString()) });
-    expect(retry.error).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
+    expect(String(retry.error)).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
     expect(stops).toEqual([r.f.attempt.conversationId]);
     const after = loadPipelines()[0]!;
     expect(after.state).toBe("needs_decision");
