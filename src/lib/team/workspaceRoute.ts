@@ -236,8 +236,22 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
         const place = readablePlace(requested);
         const kept = keptPictureProject(requested, place);
         const project = kept === undefined ? projectForCwd(dirname(await realpath(place))) : kept;
-        projects.push(requestWorkspaceScope(request)?.canReadFile(project) ? project : null);
+        const scope = requestWorkspaceScope(request);
+        if (scope?.canReadFile(project)) projects.push(project);
+        else {
+          /* Files in stage scratch, the temp root or an evidence folder
+             resolve to no workspace project; the task that shows one does. */
+          const { taskFileProject } = await import("@/lib/taskAlbum/fileGrant");
+          projects.push(scope ? await taskFileProject(scope, url.searchParams.get("taskId"), requested, undefined, url.searchParams.get("from")) : null);
+        }
       } catch { projects.push(null); }
+      return;
+    }
+    if (key === "name" && route === "/api/inbox") {
+      /* A pasted picture is the operator's until a task shows it. */
+      const scope = requestWorkspaceScope(request);
+      const { taskInboxProject } = await import("@/lib/taskAlbum/fileGrant");
+      projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
