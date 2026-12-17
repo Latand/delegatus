@@ -1185,3 +1185,59 @@ test("a surviving engine idle at the cut resumes after the delivery deadline and
     expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
   } finally { await r.f.end(); }
 });
+
+/* Recorded 2026-12-17: retry-stage refused a parked attempt for its live
+   host, while a send to that conversation was refused because the attempt
+   had settled. The host was an orphan nobody could write to, and for five
+   minutes neither operation could go through. */
+async function orphanTheStageHost(r: Awaited<ReturnType<typeof restoredStage>>) {
+  const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+  const exited = new Promise(resolve => owner.once("exit", resolve));
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const oldOwner = captureProcessIdentity(owner.pid!);
+  owner.kill();
+  await exited;
+  r.f.registry.agentStateWrite(file => {
+    file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+  });
+}
+
+test("retry-stage stops an idle orphaned stage host and goes through", async () => {
+  const r = await restoredStage();
+  try {
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    const request = { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: 1 };
+    // While its owner lives, the live host keeps the refusal it always had.
+    r.ports.stopOrphanedStageHost = defaultPipelinePorts().stopOrphanedStageHost;
+    expect(await patchPipeline(lane.id, request, r.ports)).toMatchObject({ status: 409, error: expect.stringContaining("call stage_report") });
+    expect(await r.ports.conversationHostProcess!(r.f.attempt.conversationId!, { requireProcessEvidence: true }))
+      .toEqual({ state: "alive", pid: r.f.hostPid });
+
+    await orphanTheStageHost(r);
+    const retry = await patchPipeline(lane.id, request, r.ports);
+    expect(retry.error).toBeUndefined();
+    expect(loadPipelines()[0]).toMatchObject({ state: "running", cursor: { state: "pending" } });
+    expect((await r.ports.conversationHostProcess!(r.f.attempt.conversationId!, { requireProcessEvidence: true }))!.state).toBe("gone");
+  } finally { await r.f.end(); }
+});
+
+test.each(["grace", "refused"] as const)("retry-stage names when an orphaned stage host in its %s is stopped", async state => {
+  const r = await restoredStage();
+  try {
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    const until = Date.parse(r.cutAt) + 10 * 60_000;
+    const stops: string[] = [];
+    r.ports.stopOrphanedStageHost = async conversationId => {
+      stops.push(conversationId);
+      return { state, until, detail: state === "grace" ? "background work (background task b1)" : "a pending stop owns the row" };
+    };
+    const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
+    expect(retry).toMatchObject({ status: 409, error: expect.stringContaining(new Date(until).toISOString()) });
+    expect(retry.error).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
+    expect(stops).toEqual([r.f.attempt.conversationId]);
+    const after = loadPipelines()[0]!;
+    expect(after.state).toBe("needs_decision");
+    expect(after.cursor).toEqual(lane.cursor);
+    expect(r.f.signals).toEqual([]);
+  } finally { await r.f.end(); }
+});

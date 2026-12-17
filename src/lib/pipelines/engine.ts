@@ -118,9 +118,9 @@ import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHost
 import type { RuntimeOperationResult } from "@/lib/runtime/contracts";
 import { runtimeHostSocket, structuredHostsEnabled, supervisedRuntimeHostUnavailableReason } from "@/lib/runtime/flags";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
-import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
+import { restartCutEvidenceHolds, restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
 import { conversationTurnLiveness, outstandingDeliverySince, readHostProcessEvidence, type TurnLivenessDependencies } from "@/lib/runtime/liveness";
-import { reconnectableCodexOrphan, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
+import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, reconnectableCodexOrphan, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
 import { structuredDeliveryPublicationState } from "@/lib/runtime/structuredDeliveryController";
 import { tierCutState as tierCutStateSync } from "@/lib/runtime/tierSwitch";
 import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "@/lib/runtime/structuredDeliveryQueue";
@@ -501,6 +501,11 @@ export interface PipelinePorts {
   conversationHostProcess?(conversationId: string, options?: { requireProcessEvidence: true }): Promise<{ state: "alive" | "gone" | "unknown"; pid: number | null }>;
   /** Current native transport survived losing the Viewer that owned its turn. */
   conversationRestartSurvivor?(conversationId: string, transcriptPath: string): boolean;
+  /** Stops the conversation's orphaned stage host (its owner process gone, its
+      engine still running) through the same identity-fenced ladder and grace
+      a delivery uses. `grace` and `refused` carry the time the stop is due. */
+  stopOrphanedStageHost?(conversationId: string): Promise<
+    { state: "not-orphaned" | "stopped" } | { state: "grace" | "refused"; until: number; detail: string }>;
   /** How the conversation's recorded host ended, in one clause, when the host
       recorded it (#2790). Null for a running host and for one that recorded none. */
   conversationHostEnded?(conversationId: string, launchId?: string | null): string | null;
@@ -2960,6 +2965,20 @@ export function defaultPipelinePorts(
       const generation = conversation?.generations.at(-1);
       return Boolean(conversation && generation
         && restartCutEvidenceUnresolved(sessionKeyId({ engine: conversation.engine, sessionId: generation.id })));
+    },
+    stopOrphanedStageHost: async (conversationId) => {
+      const conversation = registry.conversation(conversationId as ViewerConversationId);
+      const generation = conversation?.generations.at(-1);
+      if (!conversation || !generation) return { state: "not-orphaned" };
+      const key = { engine: conversation.engine, sessionId: generation.id };
+      if (restartCutEvidenceHolds(sessionKeyId(key))) {
+        return { state: "refused", until: Date.now() + ORPHANED_HOST_STOP_REFUSED_HOLD_MS,
+          detail: "the host's restart cut evidence is still being decided" };
+      }
+      const { stopOrphanedStructuredHost } = await import("@/lib/runtime/registry");
+      const stop = await stopOrphanedStructuredHost(registry, key, { admittedAt: null, now: Date.now,
+        graceMs: ORPHANED_HOST_IN_FLIGHT_GRACE_MS, refusedHoldMs: ORPHANED_HOST_STOP_REFUSED_HOLD_MS });
+      return stop.state === "grace" || stop.state === "refused" ? { state: stop.state, until: stop.until, detail: stop.detail } : { state: stop.state };
     },
     conversationRestartSurvivor: (conversationId, transcriptPath) => {
       const conversation = registry.conversation(conversationId as ViewerConversationId);
@@ -8288,12 +8307,46 @@ function isRestoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attem
     || (!!pipeline.resumedAt && pipeline.stateDetail === pauseResumeDetail("resumed", OPERATOR_PAUSE_RESUME_ACTOR));
 }
 
+/**
+ * A live host retry-stage would refuse may be an orphan: its owner process is
+ * gone, so nothing can write to it, and a send to the parked attempt is
+ * refused once it stops because the attempt settled. Recorded 2026-12-17:
+ * that left no way forward for five minutes. Retry-stage therefore stops the
+ * orphan itself once its grace is over, and before that answers with the time
+ * it is stopped. Null when the host is no orphan.
+ */
+async function orphanedStageHostRetry(conversationId: string, ports: PipelinePorts): Promise<PipelinePatchResult | "stopped" | null> {
+  let stop: Awaited<ReturnType<NonNullable<PipelinePorts["stopOrphanedStageHost"]>>> | undefined;
+  try { stop = await ports.stopOrphanedStageHost?.(conversationId); }
+  catch (error) { return { error: `the failed attempt's orphaned stage host could not be stopped: ${redactBounded(String(error), 300)}; retry was cancelled`, status: 409 }; }
+  if (!stop || stop.state === "not-orphaned") return null;
+  if (stop.state === "stopped") return "stopped";
+  const at = new Date(stop.until).toISOString();
+  return { status: 409, error: stop.state === "grace"
+    ? `the failed attempt's stage host lost its owner and still runs work (${stop.detail}); it can still call stage_report, and retry-stage is accepted from ${at}`
+    : `the failed attempt's orphaned stage host could not be stopped yet (${stop.detail}); retry-stage again from ${at}` };
+}
+
+/** The live-host refusal, unless that host is an orphan retry-stage could stop. */
+async function liveStageHostRetryRefusal(conversationId: string, ports: PipelinePorts, refusal: PipelinePatchResult): Promise<PipelinePatchResult | null> {
+  const orphan = await orphanedStageHostRetry(conversationId, ports);
+  if (orphan === null) return refusal;
+  if (orphan !== "stopped") return orphan;
+  const after = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
+  return after?.state === "gone" ? null : refusal;
+}
+
 async function restoreRetryHostRefusal(target: StageCompletionTarget, ports: PipelinePorts): Promise<PipelinePatchResult | null> {
   const { conversationId } = target.attempt;
   const host = conversationId ? await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true }) : null;
   if (host?.state === "gone") return null;
-  const detail = host?.state === "alive" ? "the failed attempt still has a live stage host; retry was cancelled"
-    : "the stage host's exit is unconfirmed; retry was cancelled";
+  if (conversationId && host?.state === "alive") {
+    const canReport = reportablePark(target, ports) === "restore";
+    const detail = "the failed attempt still has a live stage host; retry was cancelled";
+    return await liveStageHostRetryRefusal(conversationId, ports,
+      { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 });
+  }
+  const detail = "the stage host's exit is unconfirmed; retry was cancelled";
   const canReport = reportablePark(target, ports) === "restore";
   return { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 };
 }
@@ -19688,7 +19741,9 @@ async function applyPipelinePatch(
         delete attempt.providerWait?.stageRetry;
       } else if (!restoreRetry && !completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
         && attempt.conversationId && (await ports.conversationHostProcess?.(attempt.conversationId))?.state === "alive") {
-        return { error: "the failed attempt still has a live stage host; retry was cancelled", status: 409 };
+        const refusal = await liveStageHostRetryRefusal(attempt.conversationId, ports,
+          { error: "the failed attempt still has a live stage host; retry was cancelled", status: 409 });
+        if (refusal) return refusal;
       }
       if (attempt?.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
         return { error: "the attempt has a pending delivery; retry once that delivery settles", status: 409 };
