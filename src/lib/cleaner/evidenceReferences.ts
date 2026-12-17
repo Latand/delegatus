@@ -10,7 +10,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 
 const taskText = new WeakMap<BoardTask, string>();
 
-function resolveReferencedPath(input: string): string {
+export function resolveReferencedPath(input: string): string {
   const root = path.parse(input).root;
   if (!path.isAbsolute(input)) throw new Error("task evidence path must be absolute");
   const pending = input.slice(root.length).split(path.sep).filter(Boolean);
@@ -31,7 +31,7 @@ function resolveReferencedPath(input: string): string {
   return current;
 }
 
-function evidenceTargets(body: string): string[] {
+export function evidenceTargets(body: string): string[] {
   const values = new Set<string>();
   for (const match of body.matchAll(/file:\/\/[^\s<>"')\]]+/g)) {
     try {

@@ -5,7 +5,18 @@ import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
 
 type Deferral = "busy" | "memory" | "backoff";
 
+/* The production server bundles this module once per Next layer, and the one
+ * sweep worker lives on globalThis: an error thrown by one copy reaches a
+ * catch in another. Each class answers `instanceof` from a brand on the
+ * value, so every copy classifies the same error the same way. Without it a
+ * memory deferral was recorded as a failed pass and backed off for a day. */
+type SweepErrorKind = "walk-deferred" | "memory-cap" | "time-cap";
+const branded = (value: unknown, kind: SweepErrorKind) =>
+  typeof value === "object" && value !== null && (value as { sweepErrorKind?: unknown }).sweepErrorKind === kind;
+
 export class SweepWalkDeferred extends Error {
+  readonly sweepErrorKind = "walk-deferred";
+  static [Symbol.hasInstance](value: unknown): boolean { return branded(value, "walk-deferred"); }
   /** `walkMs` is how long the helper held the request before deferring it. */
   constructor(readonly reason: Deferral, readonly walkMs?: number) {
     super(`cleanup walk deferred (${reason})`);
@@ -14,13 +25,18 @@ export class SweepWalkDeferred extends Error {
 
 /** The helper's tree grew past its memory cap and was ended. */
 export class SweepMemoryCapExceeded extends Error {
+  readonly sweepErrorKind = "memory-cap";
+  static [Symbol.hasInstance](value: unknown): boolean { return branded(value, "memory-cap"); }
   constructor(label: string, readonly rssBytes: number, capBytes: number,
     readonly termination: "rss" | "SIGKILL" | "exit-137" = "rss") {
     super(termination !== "rss" ? label + " ended by " + termination + " (memory cause unconfirmed)" : `${label} exceeded its ${Math.round(capBytes / 1024 ** 2)} MiB memory cap`);
   }
 }
 /** The request ran past its deadline and its helper was ended. */
-export class SweepTimeCapExceeded extends Error {}
+export class SweepTimeCapExceeded extends Error {
+  readonly sweepErrorKind = "time-cap";
+  static [Symbol.hasInstance](value: unknown): boolean { return branded(value, "time-cap"); }
+}
 
 const PRESSURE_SAMPLE_MS = 250;
 let pressureSample: { at: number; value: boolean } | undefined;
