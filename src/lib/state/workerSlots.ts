@@ -143,9 +143,11 @@ export async function acquireWorker(request: WorkerRequest): Promise<Decision> {
   return wait("unavailable");
 }
 
+// Bun counts the worker_active_clock trigger write in `changes`, so a
+// released row reports more than one change.
 export async function releaseWorker(id: string, proof: "unstarted" | "no-dispatch" | "verified-exit", current?: () => boolean) {
   return stateTransactionAsync(filename(), "worker_active", db => (!current || current()) && db.query(
-    "DELETE FROM worker_active WHERE grant_id=? AND (dispatched=0 OR ? <> 'unstarted')").run(id, proof).changes === 1);
+    "DELETE FROM worker_active WHERE grant_id=? AND (dispatched=0 OR ? <> 'unstarted')").run(id, proof).changes > 0);
 }
 
 export function workerWait(owner: string, generation: string) {
