@@ -75,7 +75,7 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
   return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
 }
 
-const nestedComparisonFile = (file: string): boolean => {
+export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)

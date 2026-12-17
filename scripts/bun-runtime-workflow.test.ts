@@ -4,7 +4,10 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
-import { omitRequiredOwnerTests, selectPullRequestTests } from "./ci-pr-tests";
+import {
+  CHROME_SOCKET_SUFFIX_BYTES, UNIX_SOCKET_PATH_BYTES, browserDrivers, omitRequiredOwnerTests, parseArguments,
+  selectPullRequestTests, shardFiles, shortBrowserTemp,
+} from "./ci-pr-tests";
 import { batchTests } from "./gate-plan";
 import { isolatedEnvironment } from "./local-gate";
 
@@ -33,7 +36,7 @@ interface WorkflowStep {
 }
 
 const workflow = Bun.YAML.parse(workflowSource) as {
-  jobs: Record<string, { if?: string; needs?: string[]; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string } }; steps: WorkflowStep[] }>;
+  jobs: Record<string, { if?: string; needs?: string[]; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[]; driver?: string[] } }; steps: WorkflowStep[] }>;
 };
 const steps = workflow.jobs["bun-runtime"].steps;
 const prSteps = workflow.jobs["pull-request-tests"].steps;
@@ -250,6 +253,113 @@ test("one stable runtime context receives the PR selection and both runtime jobs
   expect(runtimeGate.if).toBe(`always() && (${workflow.jobs["bun-runtime"]!.if})`);
   expect(scripts.join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
   expect(steps.findIndex(step => step.name === "Build the Viewer")).toBeLessThan(steps.findIndex(step => step.name?.startsWith("Enforce MCP")));
+});
+
+test("browser drivers report outside the required verdict, one job per driver", () => {
+  const browserJob = workflow.jobs["pull-request-browser"]!;
+  expect(runtimeGate.needs).not.toContain("pull-request-browser");
+  expect(browserJob.if).toBe("github.event_name == 'pull_request'");
+  expect(browserJob.strategy?.matrix.driver).toEqual(browserDrivers.map(driver => driver.file));
+  expect(browserJob.steps.at(-1)!.run).toContain('--browser "$DRIVER"');
+  const shards = workflow.jobs["pull-request-tests"]!;
+  expect(shards.strategy?.matrix.shard).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
+  expect(prSteps.at(-1)!.run).toContain('--shard "$SHARD"');
+});
+
+test("PR test shards cover every selected file once and spread comparator fixtures first", () => {
+  const sizes: Record<string, number> = {
+    "scripts/local-gate-tests.test.ts": 60, "scripts/local-gate-tests.recovery.test.ts": 29,
+    "scripts/local-gate-tests.baseline.test.ts": 21, "scripts/local-gate-tests.retry.test.ts": 20,
+    "src/lib/scanner/describe.test.ts": 90, "src/lib/proc/index.test.ts": 3, "bin/bind-guard.test.ts": 10,
+  };
+  const files = Object.keys(sizes).reverse();
+  const plan = [0, 1, 2, 3].map(index => shardFiles(files, index, 4, file => sizes[file]!));
+  expect(plan.flat().sort()).toEqual([...files].sort());
+  // Each of the four comparator fixtures lands on its own shard.
+  expect(plan.map(shard => shard.filter(file => file.startsWith("scripts/local-gate-tests")).length)).toEqual([1, 1, 1, 1]);
+  expect(plan[0]).toEqual(["scripts/local-gate-tests.test.ts", "src/lib/scanner/describe.test.ts"]);
+  // Input order and duplicates do not change the plan.
+  expect([0, 1, 2, 3].map(index => shardFiles([...files, ...files].sort(), index, 4, file => sizes[file]!))).toEqual(plan);
+  expect(shardFiles(files, 0, 1, file => sizes[file]!)).toEqual([...files].sort());
+  expect(() => shardFiles(files, 4, 4, () => 1)).toThrow("Invalid shard 5/4");
+});
+
+test("PR test arguments select one shard or one browser driver", () => {
+  const head = "a".repeat(40), base = "b".repeat(40);
+  expect(parseArguments([head, base])).toEqual({ head, base, shard: { index: 0, count: 1 } });
+  expect(parseArguments([head, base, "--shard", "3/4"])).toEqual({ head, base, shard: { index: 2, count: 4 } });
+  expect(parseArguments([head, base, "--browser", browserDrivers[0]!.file])).toEqual({ head, base, browser: browserDrivers[0]!.file });
+  for (const invalid of [[head], [head, base, "--shard"], [head, base, "--shard", "5/4"], [head, base, "--shard", "0/4"],
+    [head, base, "--shard", "1/4", "extra"], [head, base, "--other", "1"]]) {
+    expect(() => parseArguments(invalid)).toThrow("usage:");
+  }
+});
+
+test("a browser driver's temp root leaves room for Chrome's singleton socket", () => {
+  const root = shortBrowserTemp();
+  try {
+    expect(path.dirname(root)).toBe(os.tmpdir());
+    const socket = path.join(root, "llv-test-run-AbCdEf", "delegatus-local-gate-AbCdEf", "com.google.Chrome.AbCdEf", "SingletonSocket");
+    expect(Buffer.byteLength(socket) - Buffer.byteLength(root)).toBe(CHROME_SOCKET_SUFFIX_BYTES);
+    if (os.tmpdir() === "/tmp") expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(UNIX_SOCKET_PATH_BYTES);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  const deep = fs.mkdtempSync(path.join(os.tmpdir(), "x".repeat(40)));
+  try {
+    expect(() => shortBrowserTemp(deep)).toThrow("leaves no room for Chrome's singleton socket");
+    expect(fs.readdirSync(deep)).toEqual([]);
+  } finally { fs.rmSync(deep, { recursive: true, force: true }); }
+});
+
+test("only a change that reaches what a driver draws selects that browser driver", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pr-browser-select-"));
+  try {
+    const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" };
+    const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+      { cwd: scratch, env, encoding: "utf8", stdio: "pipe" }).trim();
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.join(scratch, path.dirname(file)), { recursive: true });
+      fs.writeFileSync(path.join(scratch, file), text);
+    };
+    for (const name of ["bun-runtime.yml", "platform-tests.yml"]) {
+      const file = path.join(".github/workflows", name);
+      write(file, fs.readFileSync(path.join(repositoryRoot, file), "utf8"));
+    }
+    const [kanban, conversation, mobile] = browserDrivers.map(driver => driver.file);
+    write(kanban!, `import { Card } from "@/components/shared/Card";\nimport { load } from "@/lib/board";\n`);
+    write(conversation!, `import { Thread } from "@/components/thread/Thread";\n`);
+    write(mobile!, `import { Card } from "@/components/shared/Card";\n`);
+    write("src/components/shared/Card.tsx", "export const Card = 1;\n");
+    write("src/components/thread/Thread.tsx", "export const Thread = 1;\n");
+    write("src/components/unused/Panel.tsx", "export const Panel = 1;\n");
+    write("src/lib/board.ts", "export const load = 1;\n");
+    write("src/app/api/board/route.ts", "export const GET = 1;\n");
+    write("scripts/tool.ts", "export const tool = 1;\n");
+    write("tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }));
+    git("init");
+    git("add", ".");
+    git("commit", "-m", "base");
+    const base = git("rev-parse", "HEAD");
+    const selected = (file: string) => {
+      git("checkout", "--quiet", "--detach", base);
+      fs.appendFileSync(path.join(scratch, file), "// changed\n");
+      git("commit", "--quiet", "-am", file);
+      return selectPullRequestTests(scratch, git("rev-parse", "HEAD"), base).browsers.map(driver => driver.file);
+    };
+    expect(selected("scripts/tool.ts")).toEqual([]);
+    expect(selected("src/lib/board.ts")).toEqual([]);
+    expect(selected("src/app/api/board/route.ts")).toEqual([]);
+    expect(selected("src/components/unused/Panel.tsx")).toEqual([]);
+    expect(selected("src/components/shared/Card.tsx")).toEqual([kanban, mobile]);
+    expect(selected("src/components/thread/Thread.tsx")).toEqual([conversation]);
+    expect(selected(kanban!)).toEqual([kanban]);
+    expect(selected("tsconfig.json")).toEqual([kanban, conversation, mobile]);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test("scoped PR tests leave exact-head coverage to existing required owners", () => {
