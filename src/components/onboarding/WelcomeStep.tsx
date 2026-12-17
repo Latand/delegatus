@@ -27,7 +27,7 @@ const BUTTON = `inline-flex h-8 shrink-0 items-center justify-center whitespace-
 
 const AGENT_PROGRAMS = ["claude", "codex", "antigravity"] as const;
 
-export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cliAnswered = true, canInstall = false, now, platform = "linux", onContinue, onAccounts }: {
+export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cliAnswered = true, canInstall = false, now, platform = "linux", wsl = false, onContinue, onAccounts }: {
   claude: EngineAccountsState;
   codex: EngineAccountsState;
   antigravity: AntigravityAccount;
@@ -40,6 +40,7 @@ export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cl
   canInstall?: boolean;
   now: number;
   platform?: HostPlatform;
+  wsl?: boolean;
   /** "Continue with these": the accounts found are carried on as they are. */
   onContinue: () => void;
   /** "Add an account" and "Choose what to install": the Accounts step. */
@@ -68,6 +69,7 @@ export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cl
       </div>
       <div className="flex flex-col gap-1.5">
         <h3 data-onboarding-welcome-programs="" className="text-label font-semibold uppercase tracking-[0.02em] text-secondary">{t(onHost ? "onboarding.welcome.programsHere" : "onboarding.welcome.programsHost")}</h3>
+        {wsl ? <p className="text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.wsl")}</p> : null}
         <ul data-onboarding-programs="" className="flex flex-col divide-y divide-border rounded-[12px] border border-border bg-card">
           {AGENT_PROGRAMS.map((program) => (
             <li key={program} data-onboarding-engine={program} className="flex min-w-0 items-center gap-3 px-4 py-2">

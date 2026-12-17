@@ -1159,7 +1159,7 @@
 .kb .seat [data-orchestrator-conversation] :is([data-feed-state], [data-agent-control-strip]),
 .kb .seat [data-orchestrator-conversation] > form { padding-left: var(--inset-seat); padding-right: var(--inset-seat); }
 .kb .seat-head [data-orchestrator-incumbent] { min-width: 0; }
-.kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail) { display: none; }
+.kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail):not([data-seat-recovery-alarm]) { display: none; }
 /* Two rows when the seat is open: the title, Previous seats and the seat's own
    controls on the first, who holds it and its host control (`.seat-meta`) on
    the second. The head wraps rather than squeezing, so a row that runs out of
@@ -2135,6 +2135,8 @@
 .card-state-words:not(.motion) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 /* The bar takes 43px of the line: on a narrow column a sentence that fit two lines without it gets a third, so its reason is not cut. */
 .card-state:has(> .task-progress) .card-state-words:not(.motion) { -webkit-line-clamp: 3; line-clamp: 3; }
+/* The check names appear only here, so let them wrap in a narrow column. */
+.card-state .card-state-words[data-check-lane] { display: block; overflow-wrap: anywhere; }
 .card-state-age { color: var(--color-muted); white-space: nowrap; }
 .card-state[data-card-state="you"] .card-state-words { color: var(--color-primary); font-weight: 600; }
 .card-state-toggle { display: flex; flex: 1; min-width: 0; text-align: left; color: inherit; border-radius: 4px; padding: 0 2px; margin: 0 -2px; }

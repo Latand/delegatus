@@ -135,8 +135,8 @@ test("stored default-advance needs_review resumes after its already passed final
   savePipelines([parked]);
   await tickPipelines([], h.ports);
   const current = loadPipelines()[0]!;
-  expect(current.state).toBe("running");
-  expect(current.cursor?.activatedBy?.budgetRecheck).toBe(true);
+  expect(current.state).toBe("completed");
+  expect(current.cursor).toBeNull();
   expect(current.reviewPending).toBeUndefined();
   expect(current.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
 }, TERMINAL_BUDGET_TEST_TIMEOUT_MS);

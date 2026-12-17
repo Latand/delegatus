@@ -1763,6 +1763,18 @@ function readTempSweepReport(): TempSweepReport | null {
   catch { return null; }
 }
 
+/** The minute attempt worker writes its own counters and time, independently
+ * of the stray sweep. Older reports may predate these counters. */
+export function attemptTempSweepStatus(): { at: string; removed: number; held: number; deferred: number } | null {
+  try {
+    const { at, stageScratch } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    if (typeof at === "string" && Number.isFinite(Date.parse(at)) && stageScratch
+      && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
+      return { at, removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
+  } catch { /* A missing or unreadable report has no counts for the wake. */ }
+  return null;
+}
+
 /** Operator summary for the existing resources surface. Held directories
     need Git preservation or tree inspection; their paths stay in the file. */
 export function tempSweepStatus(report: TempSweepReport | null = readTempSweepReport()) {

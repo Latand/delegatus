@@ -29,7 +29,7 @@ import { setIssueReportPolicy } from "@/lib/issueReports/policy";
 import { delegatusIssueRepository, issueReportPublisher } from "@/lib/issueReports/publish";
 import { fakeAppConnection, CONNECT_SOURCE } from "@/lib/forge/appConnect.fixture";
 import { FORGE_APP_ISSUE_PERMISSIONS, mintInstallationToken } from "../../../bin/forge-app-token.mjs";
-import { ISSUE_REPORT_QUESTION_ID, issueReportApprovalForm, issueReportApprovalReplies } from "@/lib/issueReports/approvalForm";
+import { ISSUE_REPORT_QUESTION_ID, issueReportApprovalForm, issueReportApprovalReplies, issueReportFixReplies } from "@/lib/issueReports/approvalForm";
 import { issueReportDigest, readIssueReportPreview, recordIssueReportPreview } from "@/lib/issueReports/store";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { writeStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
@@ -136,8 +136,10 @@ function request(url: string, body: unknown): NextRequest {
 
 /* The operator's answers, as the form's question takes them. */
 const YES = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [0] }] };
-const EDIT_FIRST = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [1] }] };
-const NO = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [2] }] };
+const PUBLISH_AND_FIX = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [1] }] };
+const FIX_LOCALLY = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [2] }] };
+const EDIT_FIRST = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [3] }] };
+const NO = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [4] }] };
 
 function harness(options: { legatusProject?: () => string; readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string>; memberCookie?: string; workspaceFence?: boolean } = {}) {
   updateOperatorSettings({ locale: options.locale ?? "en", source: "chosen" });
@@ -306,7 +308,7 @@ test("the seat asks in a decision form, and the operator's approving choice file
   /* Its approving option names the whole digest; the others refuse or ask for an edit. */
   expect(form.questions).toHaveLength(1);
   expect(form.questions[0]).toMatchObject({ id: ISSUE_REPORT_QUESTION_ID, other: true });
-  expect(form.questions[0]!.options.map((option) => option.label)).toEqual([issueReportApprovalReplies(digest).en, "No, change the text first", "No, do not publish it"]);
+  expect(form.questions[0]!.options.map((option) => option.label)).toEqual([issueReportApprovalReplies(digest).en, issueReportFixReplies(digest).en, "Do not publish; fix it locally only", "No, change the text first", "No, do not publish it"]);
   expect(answer).not.toHaveProperty("approvalReplies");
   expect(answer).not.toHaveProperty("approvalReplyDrafts");
   /* A reader who is no seat gets the text and no form to ask. */
@@ -352,6 +354,41 @@ test.each(["en", "uk"] as const)("viewer-context text cannot block or grant repo
   await h.decides(reviewId, { ...YES, comment });
   expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true, issueUrl: ISSUE_URL });
   expect(h.published).toEqual([{ ...REPORT, repository: REPOSITORY }]);
+});
+
+test("the seat's recommendation reaches the form; publish-and-fix files the text once and hands the fix back", async () => {
+  const h = harness();
+  const digest = await previewed(h);
+  const shown = await h.call(SEAT_CALLER, { action: "show", digest });
+  const reviewId = await h.asks(digest, SEAT_CALLER, { ...(shown.approvalForm as { issueReport: string }), issueReportRecommend: "publish-and-fix" } as never);
+  const [asked] = loadSeatRounds(PROJECT);
+  expect(asked!.questions).toEqual(issueReportApprovalForm({ digest, title: REPORT.title }, "en", "publish-and-fix").questions);
+
+  await h.decides(reviewId, PUBLISH_AND_FIX);
+  const published = await h.call(SEAT_CALLER, { action: "publish", digest });
+  expect(published).toMatchObject({ ok: true, published: true, issueUrl: ISSUE_URL, fixRequested: true });
+  expect(String(published.fixNext)).toContain(REPOSITORY);
+  expect(h.published).toEqual([{ ...REPORT, repository: REPOSITORY }]);
+  expect(readIssueReportPreview(digest, sandbox)?.publication).toMatchObject({ approval: issueReportFixReplies(digest).en, reviewId });
+  /* A replay still says the fix was asked for, and files nothing again. */
+  expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, replay: true, fixRequested: true });
+  expect(h.published).toHaveLength(1);
+});
+
+test("fix-locally publishes nothing, and a plain publish carries no fix request", async () => {
+  const h = harness();
+  const digest = await previewed(h);
+  await h.decides(await h.asks(digest), FIX_LOCALLY);
+  expect(await h.call(SEAT_CALLER, { action: "publish", digest }))
+    .toMatchObject({ ok: false, code: "issue_report_approval_required", details: { reason: "not_an_approval" } });
+  expect(h.published).toEqual([]);
+
+  /* A later form answered with the plain publish option files it without a fix. */
+  await h.decides(await h.asks(digest));
+  const published = await h.call(SEAT_CALLER, { action: "publish", digest });
+  expect(published).toMatchObject({ ok: true, published: true });
+  expect(published).not.toHaveProperty("fixRequested");
+  expect(h.published).toHaveLength(1);
 });
 
 test("the form is asked in the operator's language, and its English twin approves as well", async () => {

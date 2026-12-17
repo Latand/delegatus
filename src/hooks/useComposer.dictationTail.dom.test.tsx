@@ -4,15 +4,17 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { ComposerBar } from "@/components/ComposerBar";
 import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
 import { invalidateLiveToken } from "@/hooks/useDictation";
 import { en } from "@/lib/i18n/en";
+import { DICTATION_DRAIN_MS } from "@/lib/transcribe/dictationSession";
 
 /*
  * An incomplete stop always leaves a visible missing-tail warning.
  *
- * Every case drives the real `useComposer` over fake transports (a fake
- * peer connection for OpenAI, a fake socket for Soniox) and reads the composer's
+ * Every case drives the real `useComposer` over fake sockets (OpenAI's
+ * transcription socket and Soniox's) and reads the composer's
  * own `status` after the received text has been inserted: inserting text clears
  * the status, so a warning raised before the insert is lost.
  */
@@ -65,39 +67,24 @@ class Socket extends EventTarget {
   close() { this.readyState = 3; }
   open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
   emit(value: unknown) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
-}
-class FakeChannel extends EventTarget {
-  send() {}
-  close() { this.dispatchEvent(new Event("close")); }
-}
-class FakePeer extends EventTarget {
-  static all: FakePeer[] = [];
-  channel = new FakeChannel();
-  connectionState = "new";
-  constructor() { super(); FakePeer.all.push(this); }
-  createDataChannel() { return this.channel; }
-  addTrack() {}
-  async createOffer() { return { type: "offer", sdp: "v=0 offer" }; }
-  async setLocalDescription() {}
-  async setRemoteDescription() {
-    this.connectionState = "connected";
-    queueMicrotask(() => this.channel.dispatchEvent(new Event("open")));
-  }
-  close() {}
+  drop() { this.readyState = 3; this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "fixture" })); }
 }
 let provider = "openai";
+/* A lost connection after Stop recovers through the batch route; by default that recovery fails too. */
+let batchAnswer = () => new Response(null, { status: 503 });
+const uploads: number[] = [];
 const fakeFetch = (async (url: unknown) => {
   const target = String(url);
   if (target.endsWith("/diagnostics")) return new Response(null, { status: 204 });
   if (target.endsWith("/token")) return Response.json({ provider, token: "fixture" });
   if (target.endsWith("/backend")) return Response.json({ backend: provider });
-  if (target === "https://api.openai.com/v1/realtime/calls") return new Response("v=0 answer");
+  if (target.endsWith("/api/transcribe")) { uploads.push(1); return batchAnswer(); }
   throw new Error(`Unexpected fixture request ${target}`);
 }) as typeof fetch;
 for (const [key, value] of Object.entries({
   window: dom, document: dom.document, navigator: dom.navigator, HTMLElement: dom.HTMLElement, Node: dom.Node,
   requestAnimationFrame: () => 1, cancelAnimationFrame() {}, AudioContext: AudioFixture, WebSocket: Socket,
-  RTCPeerConnection: FakePeer, fetch: fakeFetch,
+  fetch: fakeFetch,
 })) {
   saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
   Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
@@ -105,24 +92,47 @@ for (const [key, value] of Object.entries({
 
 let root: Root | undefined;
 let composer: UseComposerReturn;
+const submitted: unknown[] = [];
 function Harness() {
-  const result = useComposer({ initialText: () => "", persistText: () => {}, submit: () => {} });
+  const result = useComposer({ initialText: () => "", persistText: () => {}, submit: (text?: string) => { submitted.push(text); } });
   useLayoutEffect(() => { composer = result; });
   return null;
 }
-function mount(which: string) {
-  provider = which;
-  invalidateLiveToken(); AudioFixture.processors = []; Socket.latest = undefined; FakePeer.all = [];
+/* The real composer bar, so an edit goes through the field the operator types in. */
+function BarHarness() {
+  const result = useComposer({ initialText: () => "", persistText: () => {}, submit: (text?: string) => { submitted.push(text); } });
+  useLayoutEffect(() => { composer = result; });
+  return (
+    <ComposerBar composer={result} placeholder="Prompt" textareaAriaLabel="Prompt" imageAriaLabel="Add images"
+      leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" sendIdleClassName="bg-accent" />
+  );
+}
+function mount(which: string, bar = false) {
+  provider = which; batchAnswer = () => new Response(null, { status: 503 }); uploads.length = 0;
+  invalidateLiveToken(); AudioFixture.processors = []; Socket.latest = undefined; submitted.length = 0;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
-  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(<Harness />));
+  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(bar ? <BarHarness /> : <Harness />));
 }
-function audio() {
-  AudioFixture.processors.at(-1)!.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(1600).fill(0.25) } });
+const field = () => dom.document.querySelector("textarea") as unknown as HTMLTextAreaElement;
+/* Types into the field through React's own change handler, the way the other
+   composer tests drive it; the test DOM does not deliver its input event there. */
+function type(value: string) {
+  const el = field();
+  const props = (el as unknown as Record<string, { onChange(event: unknown): void }>)[Object.keys(el).find((key) => key.startsWith("__reactProps$"))!]!;
+  flushSync(() => { el.value = value; props.onChange({ target: el, currentTarget: el }); });
 }
-function completed(peer: FakePeer, text: string) {
-  peer.channel.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
-    type: "conversation.item.input_audio_transcription.completed", item_id: "item-1", transcript: text,
-  }) }));
+const delta = (ws: Socket, item: string, text: string) =>
+  ws.emit({ type: "conversation.item.input_audio_transcription.delta", item_id: item, delta: text });
+function audio(value = 0.25) {
+  AudioFixture.processors.at(-1)!.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(1600).fill(value) } });
+}
+/* One spoken turn: 400 ms of speech and the 700 ms pause after which the client commits it. */
+function phrase() { for (let i = 0; i < 4; i++) audio(); for (let i = 0; i < 7; i++) audio(0); }
+/* OpenAI's answer to one commit: its item, a partial and the final transcript. */
+function turn(ws: Socket, item: string, text: string) {
+  ws.emit({ type: "input_audio_buffer.committed", item_id: item, previous_item_id: null });
+  ws.emit({ type: "conversation.item.input_audio_transcription.delta", item_id: item, delta: text.slice(0, 3) });
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: item, transcript: text });
 }
 const draft = () => composer.textRef.current;
 /* The existing message in the active language; no new copy. */
@@ -135,12 +145,83 @@ afterAll(async () => {
   for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else Reflect.deleteProperty(globalThis, key); }
 });
 
-test("OpenAI: Stop, then ten seconds without the final, keeps the draft and says the tail is missing", async () => {
+test("OpenAI: confirmed words join the typed draft while recording, the draft stays editable and nothing is sent", async () => {
   mount("openai");
-  await composer.dictation.start(); await tick(); const peer = FakePeer.all.at(-1)!; audio();
-  completed(peer, "received words");
+  composer.setText("Typed first.");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  phrase(); turn(ws, "item-1", "Привіт, як справи?"); await settleReact();
+  expect(draft()).toBe("Typed first. Привіт, як справи?");
+  expect(composer.dictation.phase).toBe("rec");
+  composer.setText(draft() + " edited");
+  phrase(); turn(ws, "item-2", "Как дела?"); await settleReact();
+  expect(draft()).toBe("Typed first. Привіт, як справи? edited Как дела?");
+  expect(await composer.dictation.stop()).toBe("");
+  await settleReact();
+  expect(draft()).toBe("Typed first. Привіт, як справи? edited Как дела?");
+  expect(submitted).toEqual([]); expect(composer.status).toBeNull();
+});
+
+test("OpenAI: the typed draft stays editable in the field while live words are shown; the edit survives completion and nothing is sent", async () => {
+  mount("openai", true);
+  flushSync(() => composer.setText("Typed first."));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 4; i++) audio();
+  delta(ws, "item-1", "Привіт"); await settleReact();
+  expect(field().readOnly).toBe(false);
+  expect(field().value).toBe("Typed first. Привіт");
+  // An edit of the typed draft in front of the live word is kept.
+  type("Typed first, edited. Привіт"); await settleReact();
+  expect(draft()).toBe("Typed first, edited.");
+  expect(field().value).toBe("Typed first, edited. Привіт");
+  // An edit inside the live word is undone; the provider still owns it.
+  type("Typed first, edited. Прив");
+  expect(field().value).toBe("Typed first, edited. Привіт");
+  expect(draft()).toBe("Typed first, edited.");
+  delta(ws, "item-1", ", як"); await settleReact();
+  expect(field().value).toBe("Typed first, edited. Привіт, як");
+  for (let i = 0; i < 7; i++) audio(0);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item-1", previous_item_id: null });
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-1", transcript: "Привіт, як справи?" });
+  await settleReact();
+  // The edit survived and the dictated words joined it once.
+  expect(draft()).toBe("Typed first, edited. Привіт, як справи?");
+  expect(field().value).toBe(draft());
+  expect(await composer.dictation.stop()).toBe(""); await settleReact();
+  expect(draft()).toBe("Typed first, edited. Привіт, як справи?");
+  expect(submitted).toEqual([]); expect(composer.status).toBeNull();
+});
+
+test("OpenAI: Stop with the socket held open past the drain deadline uploads the unfinished turn once and appends it after the typed draft and earlier turns", async () => {
+  mount("openai");
+  batchAnswer = () => Response.json({ text: "recovered tail" });
+  composer.setText("Typed first.");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  phrase(); turn(ws, "item-1", "Привіт."); await settleReact();
+  for (let i = 0; i < 4; i++) audio();
+  delta(ws, "item-2", "Как"); await settleReact();
+  expect(composer.dictation.liveText).toBe("Как");
   const stopped = composer.dictation.stop(); await tick();
-  await advance(10000);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item-2", previous_item_id: "item-1" });
+  await advance(DICTATION_DRAIN_MS);
+  const recovered = await stopped;
+  expect(recovered).toBe("recovered tail");
+  // Stop's text goes into the draft the way the mic button hands it over.
+  flushSync(() => composer.insertSpoken(recovered!)); await settleReact();
+  expect(draft()).toBe("Typed first. Привіт. recovered tail");
+  expect(uploads).toHaveLength(1);
+  // The retired socket's late final adds nothing.
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-2", transcript: "Как дела?" });
+  await settleReact();
+  expect(draft()).toBe("Typed first. Привіт. recovered tail");
+  expect(submitted).toEqual([]); expect(composer.status).toBeNull();
+});
+
+test("OpenAI: Stop, then the drain deadline and a failed batch recovery, keeps the draft and says the tail is missing", async () => {
+  mount("openai");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  phrase(); turn(ws, "item-1", "received words"); audio();
+  const stopped = composer.dictation.stop(); await tick();
+  await advance(8000);
   expect(await stopped).toBeNull();
   expect(draft()).toBe("received words");
   expect(composer.status).toEqual(missingTail());
@@ -148,10 +229,10 @@ test("OpenAI: Stop, then ten seconds without the final, keeps the draft and says
 
 test("OpenAI: a close after Stop and before the final keeps the draft and says the tail is missing", async () => {
   mount("openai");
-  await composer.dictation.start(); await tick(); const peer = FakePeer.all.at(-1)!; audio();
-  completed(peer, "received words");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  phrase(); turn(ws, "item-1", "received words"); audio();
   const stopped = composer.dictation.stop(); await tick();
-  peer.channel.close();
+  ws.drop();
   expect(await stopped).toBeNull();
   await settleReact();
   expect(draft()).toBe("received words");
@@ -160,9 +241,9 @@ test("OpenAI: a close after Stop and before the final keeps the draft and says t
 
 test("OpenAI: a close after Stop with nothing received still says the tail is missing", async () => {
   mount("openai");
-  await composer.dictation.start(); await tick(); const peer = FakePeer.all.at(-1)!; audio();
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
   const stopped = composer.dictation.stop(); await tick();
-  peer.channel.close();
+  ws.drop();
   expect(await stopped).toBeNull();
   await settleReact();
   expect(draft()).toBe("");

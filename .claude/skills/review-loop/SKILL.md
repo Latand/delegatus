@@ -23,10 +23,12 @@ Do not compose a `review-loop` stage kind; it exists only for stored lanes.
 
 An approval counts for the exact head the reviewer saw. A later commit needs a
 new review. A parked stage is answered with `pipeline_action resolve-decision`.
-`continue-review` is always refused: the review budget is fixed when the
-pipeline is created, so a budget that was too small needs a new pipeline. A
-terminal `advance` gate re-checks the last budget fix once before the lane
-completes; a failed re-check parks the lane.
+`continue-review` is always refused. Under `advance`, the last failed review sends
+its findings to one final fix. The terminal lane completes when the fix passes
+and the project merge setting and required hosted checks govern merging. File
+remaining findings as board tasks after merge. Never ask for another review round
+or propose a successor lane to run one. Use `accept-head` for a legacy failed
+terminal re-check.
 
 Read next:
 

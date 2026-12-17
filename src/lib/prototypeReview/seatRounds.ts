@@ -3,7 +3,7 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { initializeStateCollections, readStateCollectionRevisions, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
-import { issueReportDecisionApproves, issueReportFormLanguage, issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { issueReportDecisionApproves, issueReportFormLanguage, issueReportOptionDigest, issueReportOptions, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { readIssueReportText } from "@/lib/issueReports/store";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import type { PrototypeReviewRound } from "./types";
@@ -229,6 +229,9 @@ export function findSeatRound(reviewId: string): PrototypeReviewRound | undefine
 
 interface ReportConsent { digest: string; approved: boolean; operatorProof?: true }
 
+/** A report round's human answer approves publication on either option that names the report. */
+const reportApproved = (round: PrototypeReviewRound) => issueReportDecisionApproves(round.decision, ISSUE_REPORT_QUESTION_ID, issueReportOptions(round));
+
 export function reportPreviewForRound(round: PrototypeReviewRound | undefined, directory?: string) {
   const question = round?.questions?.[0];
   if (!round || round.taskId !== null || round.nativeAssociation || question?.id !== ISSUE_REPORT_QUESTION_ID) return null;
@@ -301,10 +304,10 @@ const consentSeed: StateCollectionSeed<unknown> = {
     const rows = new Map<string, ReportConsent>();
     const human = loadSeatRounds().filter(humanDecision).sort((a, b) =>
       a.decision!.at.localeCompare(b.decision!.at)
-        || Number(issueReportDecisionApproves(b.decision)) - Number(issueReportDecisionApproves(a.decision)));
+        || Number(reportApproved(b)) - Number(reportApproved(a)));
     for (const round of human) {
       const digest = reportPreviewForRound(round)?.digest;
-      if (digest) rows.set(digest, { digest, approved: issueReportDecisionApproves(round.decision), operatorProof: round.decision?.reportOperatorProof });
+      if (digest) rows.set(digest, { digest, approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof });
     }
     return [...rows.values()];
   },
@@ -362,7 +365,7 @@ export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeRe
     const result = change(round);
     if (reportHandoff && previousDecision?.issueReportApproval && !round.decision) supersedePendingReports(store, round, reportHandoff, tx.put);
     if (digest && humanDecision(round) && round.decision?.revision !== previousRevision) {
-      records.push({ digest, approved: issueReportDecisionApproves(round.decision), operatorProof: round.decision?.reportOperatorProof });
+      records.push({ digest, approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof });
     }
     if (JSON.stringify(round) !== before) tx.put(round);
     return result;

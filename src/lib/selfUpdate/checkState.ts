@@ -1,8 +1,21 @@
 /* Folding one check outcome into what the surface shows (#2007). */
 import type { CheckOutcome } from "./git";
-import { idleCheck, type CheckState, type Revision } from "./types";
+import { idleCheck, type CheckState, type Revision, type ManagedUpdateSelection } from "./types";
 
-export interface CheckSlice { installed: Revision | null; available: Revision | null; check: CheckState }
+export interface ManagedServing { viewer: string; host: string; pointer: string | null }
+export interface ManagedComparison {
+  selection: ManagedUpdateSelection;
+  delta: CheckState["delta"];
+  behind: number;
+  serving?: ManagedServing;
+}
+
+export interface CheckSlice {
+  installed: Revision | null;
+  available: Revision | null;
+  check: CheckState;
+  managed?: ManagedComparison;
+}
 
 export function initialCheck(): CheckSlice {
   return { installed: null, available: null, check: idleCheck() };

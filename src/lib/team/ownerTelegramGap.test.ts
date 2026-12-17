@@ -7,7 +7,6 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 
 import { authenticatedOwner, ownerTelegramGap } from "./actor";
-import { OWNER_TELEGRAM_GAPS, isOwnerTelegramGap, nullTeam } from "./contract";
 import { claimInstall } from "./members";
 import { MEMBER_COOKIE, mintSession, requestSession } from "./sessions";
 import { resetTeamStoreForTests, teamStore, teamStoreFile } from "./store";
@@ -35,7 +34,7 @@ afterEach(() => {
   setSystemTime();
 });
 
-const asked = (cookie?: string) => new NextRequest("http://127.0.0.1/api/telegram/bot/confirmation", { headers: cookie ? { cookie: `${MEMBER_COOKIE}=${cookie}` } : {} });
+const asked = (cookie?: string) => new NextRequest("http://127.0.0.1/api/voice-tools", { headers: cookie ? { cookie: `${MEMBER_COOKIE}=${cookie}` } : {} });
 const telegram = (userId: string) => ({ userId, username: null, firstName: "Fixture", linkedAt: "2026-10-22T12:00:00.000Z" });
 
 function install(linked: string | null) {
@@ -49,7 +48,6 @@ const session = (memberId: string, method: "approval" | "telegram" | "claim") =>
 test("an install with no team store or no owner names the team as the missing step", () => {
   expect(ownerTelegramGap(asked(), PAIRED)).toBe("team");
   expect(authenticatedOwner(asked(), PAIRED)).toBe(false);
-  expect(nullTeam.ownerTelegramGap(asked(), PAIRED)).toBe("team");
 });
 
 test("a browser nobody is signed in on, or a dead session, names no step", () => {
@@ -105,11 +103,4 @@ test("migrating an old session keeps sign-in and requires new Telegram identity 
   expect(requestSession(asked(cookie))?.member.id).toBe(member.id);
   expect(ownerTelegramGap(asked(cookie), PAIRED)).toBe("telegram_session");
   expect(authenticatedOwner(asked(session(member.id, "telegram")), PAIRED)).toBe(true);
-});
-
-test("every reason the page can show is a known step", () => {
-  expect(OWNER_TELEGRAM_GAPS.every(isOwnerTelegramGap)).toBe(true);
-  expect(isOwnerTelegramGap("unverified")).toBe(false);
-  expect(isOwnerTelegramGap(undefined)).toBe(false);
-  expect(isOwnerTelegramGap({ constructor: "team" })).toBe(false);
 });

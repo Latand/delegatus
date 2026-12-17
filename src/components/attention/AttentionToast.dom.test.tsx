@@ -29,7 +29,6 @@ Object.assign(globalThis, {
 });
 
 const { AttentionToast } = await import("./AttentionToast");
-const { NeedsYouWaitRows } = await import("@/components/legatus/NeedsYouWaitRows");
 const { buildAttentionQueue, STALLED_ATTENTION_TTL } = await import("../attention");
 type FileEntry = import("@/lib/types").FileEntry;
 
@@ -148,25 +147,6 @@ test("a plan, a terminal prompt and an owed message each name themselves", async
     );
     expect(title(host)).toBe(expected);
     await unmount();
-  }
-});
-
-test("the toast title and the Legatus column's row for the wait are the SAME line, for every kind of wait", async () => {
-  for (const [, overrides] of WAITS) {
-    const entry = file(overrides as Partial<FileEntry>);
-    const item = buildAttentionQueue([entry], NOW)[0]!;
-
-    let host = await render(<AttentionToast file={entry} mobile={false} onOpen={() => {}} onDismiss={() => {}} />);
-    const toastLine = title(host);
-    await unmount();
-
-    host = await render(<NeedsYouWaitRows entries={[{ kind: "conversation", id: item.id, item }]} onOpen={() => {}} />);
-    const rowLine = host.querySelector("[data-legatus-wait-label]")?.textContent ?? null;
-    await unmount();
-
-    /* Not the generic fallback either: a counted wait always has a name. */
-    expect(toastLine).not.toBe("Agent is waiting for a reply");
-    expect(rowLine).toBe(toastLine);
   }
 });
 

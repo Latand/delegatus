@@ -1,18 +1,19 @@
 import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
+import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { ordinaryCleanerJournal } from "@/lib/cleaner/ordinaryJournal";
 import { attemptTempJournalPath } from "@/lib/tempSweep";
 import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { attemptTempConfigParent } from "./attemptTempPaths";
-import { AttemptProtectionInventory } from "./attemptProtectionInventory";
+import { attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
 import { scratchRootUseCheck, scratchSelectionRefusal, type SelectedScratch } from "./attemptScratchLanes";
-import { ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS, attemptTempRootWindow, sweepAttemptTemps,
+import { EXPIRED_HOLD_RETRY_MS, scheduledRootWindow, sweepAttemptTemps,
   type AttemptTempStore, type AttemptTempSweepOptions } from "./attemptTempRetention";
 
 /** The Cleaner's pressure rule for a finished lane: its tree is idle this long. */
 export const ATTEMPT_TEMP_OVER_CAP_IDLE_MS = 3 * 60 * 60_000;
 
-export type OverCapPorts = Pick<AttemptTempSweepOptions, "scan" | "references" | "checkoutReads" | "beforeRootRetirement" | "accountCpuSeconds" | "onRetired"> & {
+export type OverCapPorts = Pick<AttemptTempSweepOptions, "scan" | "references" | "checkoutReads" | "checkoutProgress" | "beforeRootRetirement" | "accountCpuSeconds" | "onRetired"> & {
   mode: "on" | "dry-run";
   /** The effective cap of this tick's expiry page. */
   capBytes: number;
@@ -72,10 +73,6 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
     return { ...lane, ...(checkouts.length ? { checkouts } : {}),
       isCurrent: () => scratch.isCurrent() && lane.isCurrent() };
   };
-  /** The expiry page's rule: a root's window follows its recorded size, and a
-   * root with no measurement or a saved traversal may take the largest. */
-  const window = (owner: { directory: string; bytes: number }) => !owner.bytes || AttemptProtectionInventory.exists(owner.directory)
-    ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : attemptTempRootWindow(owner.bytes);
   const inUse = scratchRootUseCheck();
   const visited = new Set<string>();
   let wrapped = false, started = 0;
@@ -87,40 +84,44 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
       continue;
     }
     if (page.every(row => visited.has(row.directory))) { report.ended = "exhausted"; break; }
-    const selected = new Map<string, SelectedScratch & { expiresAt: number }>();
+    const selected = new Map<string, (typeof page)[number]>();
     let last: (typeof page)[number] | undefined;
     for (const row of page) {
       if (visited.has(row.directory)) continue;
       last = row;
-      let rootStat: ReturnType<typeof fs.lstatSync> | undefined;
-      try { rootStat = fs.lstatSync(row.directory, { throwIfNoEntry: false }); }
-      catch (error) {
-        const reason = `cannot inspect stage scratch root: ${error instanceof Error ? error.message : String(error)}`.slice(0, 512);
+      try {
+        const rootStat = fs.lstatSync(row.directory, { throwIfNoEntry: false });
+        if (!rootStat
+          && !fs.lstatSync(attemptTempJournalPath(row.directory), { throwIfNoEntry: false }) && !store.recoveredTrash(row.directory)) {
+          // A directory removed by someone else occupies nothing. Say so before
+          // deleting anything on its account; the expiry page settles its row.
+          if (row.bytes) { store.measure(row.directory, 0, now()); report.absent++; }
+          visited.add(row.directory);
+          continue;
+        }
+        const rebound = ports.mode === "on" ? store.rebindRenumberedRoot(row) : null;
+        if (rebound) report.rebound++;
+        selected.set(row.directory, { ...row, ...rebound });
+      } catch (error) {
+        const detail = attemptTempFailureDetail(error);
+        if (stateDatabaseBusy(error)) throw error;
+        const reason = `cannot inspect stage scratch root: ${detail}`.slice(0, 512);
+        const retryAt = attemptTempPermissionRefused(detail) ? now() + EXPIRED_HOLD_RETRY_MS : undefined;
+        if (retryAt !== undefined && ports.mode === "on") store.defer(row.directory, retryAt);
         report.errors++;
-        report.held.unreadable = { count: (report.held.unreadable?.count ?? 0) + 1,
-          bytes: (report.held.unreadable?.bytes ?? 0) + row.bytes };
-        report.outcomes.push({ directory: row.directory, disposition: "held", bytes: row.bytes, reason, reasonCode: "root_unreadable" });
+        const kept = report.held.unreadable ??= { count: 0, bytes: 0 };
+        kept.count++; kept.bytes += row.bytes;
+        report.outcomes.push({ directory: row.directory, disposition: "held", bytes: row.bytes, reason, reasonCode: "root_unreadable", retryAt });
         visited.add(row.directory);
-        continue;
       }
-      if (!rootStat
-        && !fs.lstatSync(attemptTempJournalPath(row.directory), { throwIfNoEntry: false }) && !store.recoveredTrash(row.directory)) {
-        // A directory removed by someone else occupies nothing. Say so before
-        // deleting anything on its account; the expiry page settles its row.
-        if (row.bytes) { store.measure(row.directory, 0, now()); report.absent++; }
-        visited.add(row.directory);
-        continue;
-      }
-      const rebound = ports.mode === "on" ? store.rebindRenumberedRoot(row) : null;
-      if (rebound) report.rebound++;
-      selected.set(row.directory, { ...row, ...rebound });
     }
     if (!over()) break;
     if (!selected.size) { store.checkpointOverCap(last!); continue; }
+    const window = (owner: { directory: string; bytes: number }) => scheduledRootWindow(selected.get(owner.directory) ?? owner);
     const refusal = (owner: SelectedScratch) => scratchSelectionRefusal(selected.get(owner.directory), owner, inUse);
     let stopped = false;
     const result = await sweepAttemptTemps(store, {
-      now: ports.now, mode: ports.mode, scan: ports.scan, references: ports.references, checkoutReads: ports.checkoutReads,
+      now: ports.now, mode: ports.mode, scan: ports.scan, references: ports.references, checkoutReads: ports.checkoutReads, checkoutProgress: ports.checkoutProgress,
       beforeRootRetirement: ports.beforeRootRetirement, accountCpuSeconds: ports.accountCpuSeconds, onRetired: ports.onRetired,
       availableBytes: ports.availableBytes, capBytes: ports.configuredCapBytes, runBudgetMs: remaining(),
       authority, state: async (owner, inventory) => (await authority(owner, inventory)).state,

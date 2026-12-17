@@ -4,12 +4,14 @@ import os from "node:os";
 import path from "node:path";
 
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
+import { AgentRegistry } from "@/lib/agent/registry";
 import { readAttentionDismissals, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissedBy } from "@/lib/attention/dismissalTypes";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 
 import { callerAttributionFrom, targetedConversationAtPath, viewerMcpBindings, type TargetedConversationDependencies } from "./bindings";
 import { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS, type McpToolResult } from "./server";
@@ -150,6 +152,57 @@ test("a seat of another project is refused for this project's target", async () 
   expect(result.ok).toBe(false);
   expect(result.details).toMatchObject({ code: "DISMISS_NOT_PERMITTED", refusedAs: "cross-project" });
   expect(state.writes).toEqual([]);
+});
+
+test.each(["off", "sqlite"] as const)("only the owner and the recipient Legatus seat acknowledge delivery uncertainty (%s)", async mode => {
+  const at = "2026-12-05T09:10:00.000Z";
+  const filename = path.join(sandbox, "registry.json");
+  let registry = new AgentRegistry(filename, () => false, undefined, { sqliteMode: mode, now: () => Date.parse(at) });
+  try {
+    const recipient = registry.ensureConversation("claude", path.join(sandbox, "recipient.jsonl"), null);
+    const foreign = registry.ensureConversation("claude", path.join(sandbox, "foreign.jsonl"), null);
+    const pending = registry.holdDelivery(recipient.id, "Pending proof", "pending-proof", "text", [], null,
+      { operationId: "a".repeat(64) });
+    const terminal = registry.holdDelivery(recipient.id, "Missing proof", "missing-proof", "text", [], null,
+      { operationId: "missing-proof" });
+    registry.recordDeliveryOutcome(pending.id, "delivery-uncertain");
+    registry.recordDeliveryOutcome(terminal.id, "failed", "confirmation timed out", "unverified");
+    const legatus: AttentionCallerAuthority = { kind: "worker", conversationId: recipient.id, role: "legatus" };
+    const seats = [
+      { conversationId: recipient.id, project: legatusProjectKey("fixture"), path: null },
+      { conversationId: foreign.id, project: "foreign", path: null },
+    ];
+    const service = (caller: AttentionCallerAuthority, authorizedSeats = () => seats) => serviceAs(caller, world(), new MemoryMcpReceiptStore(),
+      { authorizedSeats, unconfirmedDeliveryRegistry: () => registry });
+    const read = { clientRequestId: "review", target: { kind: "unconfirmed-delivery", conversationId: recipient.id } };
+    const acknowledge = { clientRequestId: "acknowledge", target: { ...read.target, operationId: pending.command.operationId } };
+    expect(TOOL_INPUT_SCHEMAS.dismiss_attention.safeParse(acknowledge).success).toBe(true);
+    const before = registry.unconfirmedDeliveryOwners(recipient.id);
+    const other = service({ kind: "worker", conversationId: foreign.id, role: "orchestrator" });
+    for (const args of [read, acknowledge]) {
+      expect(await other.callTool("dismiss_attention", args)).toMatchObject({ ok: false, code: "DISMISS_NOT_PERMITTED" });
+    }
+    expect(registry.unconfirmedDeliveryOwners(recipient.id)).toEqual(before);
+    expect(registry.incomingDeliveryHealth(recipient.id)?.uncertain).toBe(2);
+    const own = service(legatus);
+    expect(await own.callTool("dismiss_attention", read)).toMatchObject({ ok: true, total: 2,
+      rows: [{ operationId: pending.command.operationId }, { operationId: terminal.command.operationId }] });
+    expect(await own.callTool("dismiss_attention", acknowledge)).toMatchObject({ ok: true, changed: true,
+      acknowledgement: { at, by: { kind: "seat", conversationId: recipient.id } } });
+
+    registry.close();
+    registry = new AgentRegistry(filename, () => false, undefined, { sqliteMode: mode, now: () => Date.parse(at) });
+    registry.recordDeliveryOutcome(pending.id, "failed", "confirmation timed out", "unverified");
+    expect(registry.incomingDeliveryHealth(recipient.id)?.uncertain).toBe(1);
+    expect(await service(legatus).callTool("dismiss_attention", acknowledge)).toMatchObject({ ok: true, changed: false,
+      acknowledgement: { at, by: { kind: "seat", conversationId: recipient.id } } });
+    expect(await service(legatus, () => []).callTool("dismiss_attention", acknowledge)).toMatchObject({ ok: false, code: "DISMISS_NOT_PERMITTED" });
+    const owner = service(ROOT);
+    expect(await owner.callTool("dismiss_attention", { ...acknowledge, target: { ...read.target, operationId: terminal.command.operationId } }))
+      .toMatchObject({ ok: true, changed: true, acknowledgement: { at, by: { kind: "operator", conversationId: ROOT.conversationId } } });
+    expect(await own.callTool("dismiss_attention", read)).toMatchObject({ ok: true, rows: [], total: 0 });
+    expect(registry.heldDeliveryById(terminal.id)?.state).toBe("failed");
+  } finally { registry.close(); }
 });
 
 test("a replay of the same clientRequestId answers the first result and writes one record", async () => {
@@ -404,12 +457,12 @@ test("clearing one report resolves it in the log and leaves the seat's other que
     return needsYouAnswer({ files: [file], pipelines: [], tasks: [] }, null, Date.parse("2026-09-24T10:00:00Z") / 1000, PROJECT, { tasks: [], pipelines: [], reports: log, dismissals: [], admissions: [], unavailable: [] }) as unknown as Record<string, unknown>;
   } });
   const first = readBridgeReportLog().reports[0]!.seq;
-  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-before" })).toMatchObject({ count: 2 });
+  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-before" })).toMatchObject({ count: 0, rowCount: 2 });
   expect(await service.callTool("dismiss_attention", { clientRequestId: "report-clear", target: { kind: "report", seq: first }, reason: "The later turn answered this" })).toMatchObject({ ok: true });
-  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-after" })).toMatchObject({ count: 1, cleared: [{ undo: { kind: "report", seq: first }, cleared: { note: "The later turn answered this" } }] });
+  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-after" })).toMatchObject({ count: 0, rowCount: 1, cleared: [{ undo: { kind: "report", seq: first }, cleared: { note: "The later turn answered this" } }] });
   expect(readBridgeReportLog().resolvedAsks).toMatchObject([{ seq: first }]);
   expect(await service.callTool("dismiss_attention", { clientRequestId: "report-undo", target: { kind: "report", seq: first }, undo: true })).toMatchObject({ ok: true });
-  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-restored" })).toMatchObject({ count: 2, cleared: [] });
+  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-restored" })).toMatchObject({ count: 0, rowCount: 2, cleared: [] });
 });
 
 test("a worker, another project's seat and an unidentified maintainer cannot read or dismiss this project's rows", async () => {
