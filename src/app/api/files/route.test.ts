@@ -974,6 +974,39 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
         });
       });
 
+      /* A controller that rewrites hundreds of rows at once sends the next
+         registry read through a replay in slices; a message held behind
+         that burst still reaches its card at once, and confirming it clears
+         the banner at once. */
+      test("a not-confirmed message behind a burst of churn reaches its card, and its banner clears, without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `burst-${view}.jsonl`);
+        fs.writeFileSync(transcriptPath, "\n");
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        let sequence = await churnPending();
+
+        for (let row = 0; row < 300; row++) {
+          registry.upsert({ ...entry(), key: { engine: "codex" as const, sessionId: `burst-${view}-${row}` },
+            artifactPath: path.join(registryRoot, `burst-${view}-${row}.jsonl`) });
+        }
+        clock += 100;
+        expect((await read()).status).toBe("coalesced");
+        const held = registry.holdDelivery(conversation.id, "still there?", `burst-message-${view}`, "text", [], null,
+          { operationId: `burst-operation-${view}`, kind: "send", policy: "queue" });
+        expect(registry.beginDeliveryAttempt(held.id, held.generationId!)?.state).toBe("delivery-uncertain");
+        const stuck = await arrivesAtOnce(sequence);
+        expect(stuck.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toMatchObject({ state: "delivery-uncertain" });
+
+        heartbeat();
+        clock += 100;
+        sequence = (await read()).sequence;
+        expect((await read()).status).toBe("coalesced");
+        registry.discardDelivery(held.id);
+        const cleared = await arrivesAtOnce(sequence);
+        expect(cleared.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toBeUndefined();
+      });
+
       test("a new conversation message reaches the board without the floor", async () => {
         const transcriptPath = path.join(registryRoot, `messages-${view}.jsonl`);
         scannedFiles = [file(transcriptPath)];
