@@ -26,6 +26,7 @@ import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import { buildFilesResponse } from "./response";
 import { cachedFileScan, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
+import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { readSummaryBootstrap, type SummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { buildFilesResponseInWorker, filesResponseWorkerEnabled, seatAgendaInWorker } from "@/lib/scanner/filesResponseWorker";
 import { createFilesProjectionQueue, FilesProjectionQueueError, type FilesProjectionBuildSample, type FilesProjectionQueue, type FilesProjectionQueueDiagnostics } from "./projectionQueue";
@@ -78,8 +79,6 @@ const PROJECTION_STATE_FILES = [
   /* A state database fallback or a refused backup (#1870 slice 10) shows in
      `systemHealth.storage` on the next poll, not after some other store moves. */
   "storage-incidents.json",
-  /* The switch that shows or hides asks moves no scan and no other store. */
-  "asks-you-settings.json",
 ] as const;
 const projectionCacheStore = globalThis as typeof globalThis & {
   __llvFilesProjectionCache?: Map<string, CachedProjection>;
@@ -578,6 +577,7 @@ function applyScanHeaders(response: Response, scan: CachedScan, projectionTiming
   response.headers.set("x-llv-files-generation", String(scan.generation));
   response.headers.set("x-llv-files-target-generation", String(scan.targetGeneration));
   response.headers.set("x-llv-files-cache", scan.cacheStatus);
+  if (scan.warning) response.headers.set("x-llv-files-warning", scan.warning);
   response.headers.set("x-llv-files-cache-requests", String(scan.requestCount));
   const serverTiming = [`files-clone;dur=${scan.cloneDurationMs.toFixed(1)}`];
   if (scan.lastScan) {
@@ -721,6 +721,7 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
     vary: `accept-encoding, ${FILES_DELTA_ACCEPT_HEADER}`,
     "x-llv-files-projection-cache": "bootstrap",
     "x-llv-files-cache": "stale",
+    ...(fileScanWarning() ? { "x-llv-files-warning": fileScanWarning()! } : {}),
     "x-llv-files-generation": "0",
     "x-llv-files-target-generation": "1",
     [FILES_BUILT_HEADER]: formatFilesBuilt({ epoch: fileScanBootstrapEpoch(), generation: 0, sequence: 0 }),

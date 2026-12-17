@@ -468,8 +468,11 @@ test.each([
   const relay = setupRelay();
   relay.features = [RELAY_SERVICE_STATUS];
   expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, new Date(epoch).toISOString())?.locale?.value).toBe("uk");
+  // The marked notice is composed only for the owner's private chat with the relay.
+  const privateContext = { chat: { key: "fixture_private_owner_chat", type: "private" },
+    owner_delivery: { chat_id: 101, reply_to_message_id: 51, message_thread_id: null } };
   const request = { ...contextRequest, request_id: `late_service_${lease}_${marked}`, features: relay.features,
-    deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
+    deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, ...(marked ? privateContext : {}), answer: { max_chars: 4000, progress: "none" },
     input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
   const text = "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз.";
   const service: ExternalRelayAnswer["service"] = marked ? { code: "missing_outcome", language: "uk" } : undefined;
@@ -511,6 +514,50 @@ test.each([
     }
     expect(completions).toHaveLength(lease === "lease_lost" ? 1 : 0);
     if (lease === "lease_lost") expect(completions[0]).toMatchObject({ outcome: "answered", answer });
+  } finally {
+    clock.mockRestore();
+    const row = readRunLedger().runs.find(row => row.requestId === request.request_id);
+    dropRun(request.request_id);
+    if (row?.runDir) await fs.promises.rm(row.runDir, { recursive: true, force: true });
+    await peer.close();
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a withheld group notice past the service window sends nothing late and keeps no late answer", async () => {
+  const { readRunLedger, dropRun } = await import("./store");
+  const epoch = Date.parse("2026-10-24T15:00:00Z");
+  const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/late-withheld-notice-`);
+  const clockFile = `${directory}/clock`;
+  await fs.promises.writeFile(clockFile, String(epoch));
+  const relay = setupRelay();
+  relay.features = [RELAY_SERVICE_STATUS];
+  const request = { ...contextRequest, request_id: "late_withheld_group_notice", features: relay.features,
+    chat: { key: "fixture_group_chat_key", type: "group" },
+    deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+  const completions: unknown[] = [], sends: unknown[] = [];
+  const peer = await startTestRelay((req, payload) => {
+    if (req.url?.endsWith("/complete")) completions.push(payload);
+    if (req.url?.endsWith("/send")) { sends.push(payload); return { body: cloneReceipt() }; }
+    return { body: { status: "ok" } };
+  });
+  relay.origin = peer.origin; relay.api_base = `${peer.origin}/api/relay/v1`;
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  const clock = spyOn(Date, "now").mockReturnValue(epoch + 121_000);
+  try {
+    const output = await deliveryProcess(directory, { relay, request, epoch, clockFile, leaseWorker: true,
+      phase: "complete-now", finalText: null, observedAt: epoch + 121_000 });
+    const completion = output.split("\n").find(line => line.startsWith("fixture-result:"));
+    expect(JSON.parse(completion?.slice("fixture-result:".length) ?? "null"))
+      .toMatchObject({ outcome: "answered", answer: { action: "ignore", text: "" } });
+    const journal = output.split("\n").filter(line => line.includes("relay_owner_notice_withheld"));
+    expect(journal).toHaveLength(1);
+    expect(JSON.parse(journal[0]!.slice(journal[0]!.indexOf("{")))).toEqual({ event: "relay_owner_notice_withheld",
+      requestId: request.request_id, code: "missing_outcome", chatType: "group", guest: false });
+    expect(sends).toEqual([]);
+    expect(completions).toEqual([]);
+    expect(readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn?.lateAnswer).toBeUndefined();
   } finally {
     clock.mockRestore();
     const row = readRunLedger().runs.find(row => row.requestId === request.request_id);

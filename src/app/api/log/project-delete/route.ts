@@ -6,7 +6,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { listFiles } from "@/lib/scanner";
 import { catalogEntryToFileEntry, conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
-import { ownerTranscriptMayExist, transcriptDeletionBlocker } from "@/lib/scanner/deleteSafety";
+import { isDeletableProjectTranscript, ownerTranscriptMayExist, transcriptDeletionBlocker } from "@/lib/scanner/deleteSafety";
 import { removeProjectTranscriptsFromDisk } from "@/lib/scanner/deleteTranscript";
 import { refreshConversationCatalog } from "@/lib/scanner/discover";
 import { agentProcesses } from "@/lib/scanner/process";
@@ -41,7 +41,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
   await refreshConversationCatalog();
   const catalog = conversationCatalogSnapshot().map(catalogEntryToFileEntry);
   overlaySessionProjects(catalog);
-  const current = catalog.filter((entry) => entry.project === project);
+  const current = catalog.filter((entry) => entry.project === project && isDeletableProjectTranscript(entry));
   if (!projectDeletionMembershipMatches(new Set(targets), current)) {
     return NextResponse.json({ error: "project changed — refresh and try again" }, { status: 409 });
   }
@@ -73,7 +73,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
   await refreshConversationCatalog();
   const commitCatalog = conversationCatalogSnapshot().map(catalogEntryToFileEntry);
   overlaySessionProjects(commitCatalog);
-  const commitCurrent = commitCatalog.filter((entry) => entry.project === project);
+  const commitCurrent = commitCatalog.filter((entry) => entry.project === project && isDeletableProjectTranscript(entry));
   if (!projectDeletionMembershipMatches(new Set(targets), commitCurrent)) {
     return NextResponse.json({ error: "project changed — refresh and try again" }, { status: 409 });
   }

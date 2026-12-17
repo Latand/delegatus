@@ -7,7 +7,7 @@ import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
 import { actionOutcomeAnswer } from "./actionOutcome";
 import { CloudFailure, CloudLeaseUnsupported, cloudEnvironment, cloudTransport, runCloudRelay, type CloudTransport } from "./cloud";
-import { scrubOwnerOutput, scrubOwnerReply } from "./ownerOutput";
+import { OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerReply } from "./ownerOutput";
 import { cloudOwnerDirectory, CloudOwnerDirectoryError } from "./ownerRun";
 import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
@@ -29,7 +29,7 @@ import { ownerHandoffEvidence, ownerRelayAuthorized, liveOwnerRelayRequest, owne
 import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
-import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
+import { prototypeFormHeader, routePrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
@@ -54,7 +54,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
-import { authoredRelayServiceStatus, relayServiceLanguage } from "./serviceStatus";
+import { authoredRelayServiceStatus, relayServiceLanguage, relayServiceNoticeWithheld } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
 import {
@@ -73,8 +73,9 @@ import {
   type ExternalRelayProgress,
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext } from "./prompt";
-import { progressForEvent } from "./progress";
+import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { relayClock } from "./relayClock";
+import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
 import { readRelayStepObservation } from "./stepObservation";
 import { markRelayFailureNotice, noteRelayProgress, RELAY_FAILURE_NOTICE_OUTCOME, relayInflightRequests as inflight, relayUnrecordedAcceptances as unrecordedAcceptances } from "./activity";
@@ -368,6 +369,9 @@ export async function runClaimedRequest(
   // True while the body to deliver is a failure or timeout notice composed by
   // this runner. It reaches the service as `answered`; local records name it.
   let failureNotice = false;
+  // The owner turn withheld its service notice outside the owner's direct chat.
+  // Its ignore settles quietly and is never queued for late delivery.
+  let ownerNoticeWithheld = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
   let answerRoute: "owner-handoff" | "owner-project" | "owner-legatus" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
@@ -487,8 +491,9 @@ export async function runClaimedRequest(
       }
       journal.outcome = outcomeLabel(body);
       journal.delivery = "unconfirmed";
-      const finishQuietly = quotaResultStaysLocal && !failureReply
-        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff");
+      const finishQuietly = (quotaResultStaysLocal && !failureReply
+        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff"))
+        || (ownerNoticeWithheld && body.outcome === "answered" && body.answer.action === "ignore");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
@@ -818,21 +823,29 @@ export async function runClaimedRequest(
     const requester = request.input.requester;
     // Non-owner guest delivery stays in the closed, request-local answer profile.
     const ownerMessage = ownerTierFor({ ownerTier: true }, request);
-    let prototypeMatch: Promise<ReturnType<typeof matchPrototypeAnswer>> | undefined;
-    const ownerPrototype = () => prototypeMatch ??= (async () => {
-      if (!ownerMessage) return null;
+    // The form a message addresses: its reply parent (inline or recovered from
+    // the local publication record) and its own tag must name the same form.
+    const routeForm = async (message: OwnerInstruction): Promise<ReturnType<typeof routePrototypeAnswer>> => {
       const previousAnswer = readAnswerRecord(relay.id, target.id, requestId);
       const replayReviewId = previousAnswer?.profile?.owner && previousAnswer.requester?.key === requester?.key
         && previousAnswer.chatKey === (request.chat?.key ?? null) ? previousAnswer.profile.prototype : undefined;
-      const trigger = request.input.conversation.find(message => message.id === ownerMessage.messageId);
-      const parent = request.input.conversation.find(message => message.id === trigger?.reply_to && message.author.self);
-      const match = matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
-      if (match || !trigger?.reply_to) return match;
-      const context = await resolveOwnerOutboundContext(request, ownerMessage, relay).catch(() => null);
+      const trigger = request.input.conversation.find(item => item.id === message.messageId);
+      const inline = request.input.conversation.find(item => item.id === trigger?.reply_to && item.author.self)?.text;
+      // A parent that is missing or has lost its header cannot prove which
+      // form is addressed; a pasted tag must not outrank the stored parent.
+      if (!trigger?.reply_to || (inline !== undefined && prototypeFormHeader(inline)))
+        return routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, inline);
+      const context = await resolveOwnerOutboundContext(request, message, relay).catch(() => null);
       const localParent = context?.resolution === "explicit_parent" && context.origins[trigger.reply_to] === "review"
-        ? context.conversation.find(message => message.id === trigger.reply_to)?.text : undefined;
-      return localParent ? matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, localParent) : null;
-    })();
+        ? context.conversation.find(item => item.id === trigger.reply_to)?.text : undefined;
+      return localParent === undefined ? routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, inline)
+        : routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, localParent) ?? "unavailable";
+    };
+    let prototypeMatch: Promise<ReturnType<typeof routePrototypeAnswer>> | undefined;
+    const ownerPrototype = () => prototypeMatch ??= ownerMessage ? routeForm(ownerMessage) : Promise.resolve(null);
+    // A guest-delivered owner may not decide a form here, yet its reply to one
+    // is never a project name or a request to hand over.
+    const guestFormMessage = request.delivery === "guest" ? ownerTierFor({ ownerTier: true }, request, { guestHandoff: true }) : null;
     const elevationSettings = () => target.ownerTier || target.requesters || recovery ? readRelayStore() : null;
     const matchingElevation = (current: ReturnType<typeof elevationSettings>) => {
       if (!current) return null;
@@ -893,7 +906,17 @@ export async function runClaimedRequest(
         answer: { action: "reply", text: reply.text, reply_to: reply.message,
           ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
     }
-    if (!recovery) {
+    // Both task commands and an open project question can consume a private
+    // reply. Resolve its form first, including a locally recovered parent.
+    const prototype = await ownerPrototype();
+    if (guestFormMessage && !recovery && !prototype && await routeForm(guestFormMessage)) {
+      const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+        answer: { action: "reply", text: "Відповіді на форми приймаються лише в приватному чаті з ботом. Відкрийте форму там або в Delegatus.",
+          reply_to: guestFormMessage.messageId, ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
+    }
+    if (!recovery && !prototype) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts);
       if (legatus) {
@@ -903,7 +926,7 @@ export async function runClaimedRequest(
           answer: legatus.answer }, legatus.authorized);
       }
     }
-    if (dmTrigger) {
+    if (!prototype && dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
       const answer = await answerDmTask(relay, request, dmTrigger, caps!, deadline.at, leaseHeld);
@@ -912,7 +935,7 @@ export async function runClaimedRequest(
     }
     // The owner's reply to «which project?» hands the earlier request over
     // itself, before any agent or intent probe reads the message.
-    if (!recovery && openProjectQuestion(relay, request)) {
+    if (!prototype && !recovery && openProjectQuestion(relay, request)) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       const answer = leaseHeld() ? await answerProjectFollowUp(relay, request, caps!, leaseHeld) : null;
       if (answer) {
@@ -935,7 +958,6 @@ export async function runClaimedRequest(
     const earlyMemberDecline = memberDecline();
     if (earlyMemberDecline) return await finish(earlyMemberDecline);
     const profile = answerProfileFor(requester);
-    const prototype = await ownerPrototype();
     const prototypeGrant = prototype && requesterEntries(relay, target).find(entry => entry.kind === "paired-owner"
       && entry.source === "earlier-switch" && canonicalRelayProject(entry.project) === canonicalRelayProject(target.project));
     // Settings can change while the transport starts and waits for a heartbeat.
@@ -1290,6 +1312,9 @@ export async function runClaimedRequest(
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
       let providerOpened = false;
+      // The run's first streamed message, which the prompt asked for as a
+      // progress note; it is narration and never part of the answer text.
+      let progressNoteText = null as string | null;
       runFinished = false;
       let previousImages = new Set<string>();
       if (caps?.generate && conversation?.sessionId) {
@@ -1303,6 +1328,8 @@ export async function runClaimedRequest(
         if (!await lease.ack()) return null;
         await inbound?.dispose();
         inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
+          // An owner Codex session reads a video by its path (Video Understanding or its own digest).
+          ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
           authorize: () => { if (leaseUnavailable || releaseRequested || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409); } });
         callAbort.signal.throwIfAborted();
@@ -1367,17 +1394,25 @@ export async function runClaimedRequest(
         }
       }
       const final = rounds === RELAY_TOOL_ROUNDS || !!loop && loop.callsLeft() === 0;
+      // A progress line is requested only where the runner shows it and can
+      // strip it: a local run in notes mode without progress steps. Progress
+      // steps never show the agent's text, and a Codex Cloud round has no note
+      // channel (cloud.ts skips commentary), so neither gets the request.
+      const progressNote = !steps && request.answer.progress === "notes" && !(usingCloud && !cloudFailed && !prototype);
+      const ownerSeatRouting: AnswerPromptOptions["ownerSeatRouting"] = guestOwner && !owner
+        ? ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" : undefined;
       try {
-        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead }, target.engine)
-          : answerPrompt(request, target.engine, guestOwner && !owner
-            ? { ownerSeatRouting: ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" } : undefined);
+        // Every round reads the clock afresh: the round that writes the reply can come minutes after the first.
+        const clock = relayClock((runtime?.now ?? Date.now)());
+        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead, progressNote }, target.engine, clock)
+          : answerPrompt(request, target.engine, { progressNote, ownerSeatRouting }, clock);
         const frame = roundPrompt.slice(roundPrompt.lastIndexOf("[Answer with one JSON object"));
         const ownerTarget = target;
         if (owner && !cloud && !requesterTier) executionDeadline = Date.now() + target.hardCapMinutes * 60_000;
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { clock, mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.
@@ -1393,9 +1428,9 @@ export async function runClaimedRequest(
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
         }
-        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame);
+        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock);
         const persistentPrompt = preparedOwner?.prompt ?? (conversation ? rounds === 1 ? turn!.prompt
-          : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame) : roundPrompt);
+          : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame, clock) : roundPrompt);
         if (conversation) {
           const promptBytes = Buffer.byteLength(persistentPrompt);
           chain = rounds === 1 ? { continued: owner ? !!conversation.conversationId : !!conversation.sessionId, promptBytes }
@@ -1408,7 +1443,7 @@ export async function runClaimedRequest(
         const turnInbound = !conversation || rounds === 1 ? inbound : null;
         const agentPrompt = persistentPrompt + (!owner && turnInbound?.prompt ? "\n" + turnInbound.prompt : "");
         const roundDirectory = loop ? path.join(runDir, `round-${rounds}`) : runDir;
-        const inputFiles = [...(turnInbound?.files ?? []), ...(toolMedia?.files ?? [])];
+        const inputFiles = [...(turnInbound?.files ?? []), ...(turnInbound?.videoFrames ?? []), ...(toolMedia?.files ?? [])];
         let inputFile: string | undefined;
         if (!owner && target.engine === "claude" && inputFiles.length) {
           await fs.promises.mkdir(roundDirectory, { recursive: true, mode: 0o700 });
@@ -1429,7 +1464,7 @@ export async function runClaimedRequest(
           // A confirmed Cloud refusal may fall back to a native conversation;
           // recompute from unchanged inputs for that actual delivery mode.
           if (owner && cloudFailed) {
-            const fallbackAdditions = { mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
+            const fallbackAdditions = { clock, mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
               rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : ""].filter(Boolean).join("\n") };
             preparedOwner = conversation?.conversationId
               ? ownerContinuationPrompt(request, owner, ownerTarget.hardCapMinutes, conversation, fallbackAdditions)
@@ -1492,6 +1527,7 @@ export async function runClaimedRequest(
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
             onEvent: (event) => {
+              if (event.type === "note" && progressNote && progressNoteText === null) progressNoteText = event.text;
               if (event.type === "provider_open" && !event.open.search) providerOpened = true;
               if (event.type === "note" && providerOpened && !owner) return;
               if (steps) return;
@@ -1535,7 +1571,8 @@ export async function runClaimedRequest(
           ...(owner ? { decode: (text: string) => {
             const control = text.trim();
             if (control === "[ignore]" || control === "[handoff]") return ownerAnswer(control, request, owner!, ownerCredentials);
-            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich);
+            // A withheld reply fails decoding, so the run ends with no answer.
+            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich, true);
           } } : {}),
           onFallback: () => { cloudFailed = true; console.info("External relay Cloud failure confirmed; trying local execution once"); },
           local: async () => {
@@ -1580,7 +1617,7 @@ export async function runClaimedRequest(
       if (!launchedRun) throw new Error("external relay launch unavailable");
       // Record launched children and authenticated owner controls. The profile
       // identifies prototype decisions that used no agent or account capacity.
-      if ((launchedRun.pid || owner || usingCloud) && !recorder?.begun) recorder?.begin(usingCloud ? "codex-cloud" : target.engine, target.model, owner ? { ...profile, owner: true, ...(prototype ? { prototype: prototype.round.id } : {}) } : profile);
+      if ((launchedRun.pid || owner || usingCloud) && !recorder?.begun) recorder?.begin(usingCloud ? "codex-cloud" : target.engine, target.model, owner ? { ...profile, owner: true, ...(prototype && prototype !== "unavailable" ? { prototype: prototype.round.id } : {}) } : profile);
       await changeRunAsync(requestId, (current) => ({
         ...current,
         childPid: launchedRun.pid,
@@ -1624,6 +1661,10 @@ export async function runClaimedRequest(
       }
       if (ownerParts) { stagedAttachments = ownerParts.parts().attachments; answerDrops.push(...ownerParts.drops); }
       if (!usingCloud || cloudFailed || result.status !== "done") await ownerTools?.close(result.status);
+      // The requested progress line is narration: an answer that repeats it
+      // keeps only the reply, and one that held nothing else has no text.
+      if (!owner && result.status === "done" && progressNoteText !== null)
+        result = { ...result, answer: withoutProgressNote(result.answer, progressNoteText) };
       if (!owner && result.status === "done") {
         const refusal = await checkProviderOpens(result.providerOpens ?? [], rounds, {
           reader: runtime?.pageReader, signal: AbortSignal.any([callAbort.signal, AbortSignal.timeout(Math.max(1, Math.min(20_000, deadline.at - Date.now())))]) });
@@ -1650,10 +1691,18 @@ export async function runClaimedRequest(
       cancelStalledRun();
       if (leaseUnavailable && !ownerExecution) return null;
       const service = authoredRelayServiceStatus(result.answer);
+      ownerNoticeWithheld = !!owner && result.status === "done" && relayServiceNoticeWithheld(result.answer);
       const guest = request.delivery === "guest";
-      if (guest && result.status === "done")
-        result = { ...result, answer: scrubOwnerReply(result.answer, ownerCredentials, true) };
-      const renderOptions = owner || guest ? { scrubPlain: (text: string) => scrubOwnerOutput(text, ownerCredentials) }
+      if (guest && result.status === "done") {
+        // A private reply refuses like a group answer: the run fails with no answer.
+        const done = result;
+        try { result = { ...done, answer: scrubOwnerReply(done.answer, ownerCredentials, true, true) }; }
+        catch (error) {
+          if (!(error instanceof OwnerAnswerWithheld)) throw error;
+          result = { ...done, status: "failed", answer: null };
+        }
+      }
+      const renderOptions = owner || guest ? { scrubPlain: (text: string) => scrubOwnerAnswerText(text, ownerCredentials) }
         : { renderLegacyPlain: true };
       const decision = result?.status === "done"
         ? loop && !final ? checkedRoundV2(result.answer, request, caps!, { ...renderOptions, handoff: !loop.actionSent, ignore: !loop.sawUnknown }, answerDrops) : checkedAnswerV2(result.answer, request, caps!, { ...renderOptions, handoff: !loop?.actionSent && !ownerTools?.actionSent, ignore: !loop?.sawUnknown && !ownerTools?.sawUnknown, stagedAttachments: owner ? stagedAttachments.length : 0 }, answerDrops)

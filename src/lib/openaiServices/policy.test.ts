@@ -11,9 +11,7 @@ import { claimInstall, createInvite, redeemJoin } from "@/lib/team/members";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { readKey, removeOpenAiKey, writeKey, applyImport } from "@/lib/keys/store";
-import { asksYouSettingView } from "@/lib/asks/view";
 import { memorySettingView } from "@/lib/memory/view";
-import { readAsksYouSettings } from "@/lib/asks/settings";
 import { writeTtsBackend, ttsBackendInfo } from "@/lib/ttsBackend";
 import { writeTranscribeBackend, transcribeBackendInfo } from "@/lib/transcribeBackend";
 import { CompanionStorage } from "@/lib/voiceCompanion/storage";
@@ -52,7 +50,6 @@ test("saving and importing a key preserve explicit choices and use key routing f
   const before = servicesView().features.map(row => row.requested);
   expect(await writeKey("openai", credential)).toBe("ok");
   expect(servicesView().features.map(row => row.requested)).toEqual(before.map((provider, index) => SERVICE_FEATURES[index] === "rules" ? "openai" : provider));
-  expect(readAsksYouSettings().enabled).toBe(false);
   expect(new CompanionStorage().settings().enabled).toBe(false);
   expect(fs.readFileSync(configFilePath("openai-services.json"), "utf8")).not.toContain('"since"');
   await removeOpenAiKey();
@@ -130,10 +127,10 @@ test("new route returns states only and refuses invalid, oversized and staging w
   const response = await GET(request()); const text = await response.text();
   expect(response.headers.get("cache-control")).toBe("no-store");
   expect(text).not.toContain(credential); expect(text).not.toContain("masked"); expect(text).not.toContain("apiKey");
-  for (const body of [{ feature: "codex", provider: "openai" }, { feature: "asks", provider: "codex" }, { feature: "asks", provider: "x".repeat(1024) }]) expect((await PUT(request("PUT", body))).status).toBe(400);
+  for (const body of [{ feature: "codex", provider: "openai" }, { feature: "memory", provider: "codex" }, { feature: "memory", provider: "x".repeat(1024) }]) expect((await PUT(request("PUT", body))).status).toBe(400);
   expect((await remove(undefined, "soniox")).status).toBe(409);
   process.env.LLV_STAGING = "1";
-  expect((await PUT(request("PUT", { feature: "asks", provider: "openai" }))).status).toBe(409);
+  expect((await PUT(request("PUT", { feature: "memory", provider: "openai" }))).status).toBe(409);
   expect((await remove()).status).toBe(409);
   delete process.env.LLV_STAGING;
   process.env["OPENAI_API_KEY"] = credential;
@@ -144,7 +141,7 @@ test.each(["origin", "agent", "cookie", "service"])("hostile %s caller cannot re
   const headers: Record<string, string> = kind === "origin" ? { origin: "https://other.example" } : kind === "agent" ? { "x-llv-spawn-capability": "a".repeat(43) } : kind === "cookie" ? { cookie: "" } : internalServiceHeaders("mcp");
   await writeKey("openai", credential);
   expect((await GET(request("GET", undefined, headers))).status).toBe(403);
-  expect((await PUT(request("PUT", { feature: "asks", provider: "openai" }, headers))).status).toBe(403);
+  expect((await PUT(request("PUT", { feature: "memory", provider: "openai" }, headers))).status).toBe(403);
   expect((await remove(headers)).status).toBe(403);
   expect(readKey("openai").value).toBe(credential);
 });
@@ -156,19 +153,17 @@ test("a member in another workspace cannot adopt installation policy or remove i
   await writeKey("openai", credential);
   const headers = { cookie: `${MEMBER_COOKIE}=${member.cookie}`, "x-llv-workspace": "another-workspace" };
   expect((await GET(request("GET", undefined, headers))).status).toBe(403);
-  expect((await PUT(request("PUT", { feature: "asks", provider: "openai" }, headers))).status).toBe(403);
+  expect((await PUT(request("PUT", { feature: "memory", provider: "openai" }, headers))).status).toBe(403);
   expect((await remove(headers)).status).toBe(403);
-  expect((await PUT(request("PUT", { feature: "asks", provider: "openai" }, { cookie: `${MEMBER_COOKIE}=${owner.cookie}` }))).status).toBe(200);
-  expect(resolveService("asks").effective).toBe("openai");
+  expect((await PUT(request("PUT", { feature: "memory", provider: "openai" }, { cookie: `${MEMBER_COOKIE}=${owner.cookie}` }))).status).toBe(200);
+  expect(resolveService("memory").effective).toBe("openai");
 });
 
 test("classifier status views follow the effective provider's current key state", async () => {
   await writeKey("openai", credential);
-  await chooseService("asks", "openai"); await chooseService("memory", "openai");
-  expect(asksYouSettingView()).toMatchObject({ provider: "openai", keySource: "file", keyPath: configFilePath("openai-api-key") });
+  await chooseService("memory", "openai");
   expect(memorySettingView("repo-fixture")).toMatchObject({ provider: "openai", keySource: "file" });
   await removeOpenAiKey();
-  expect(asksYouSettingView()).toMatchObject({ provider: "openrouter", keySource: null });
   expect(memorySettingView("repo-fixture").reasons).toContain("noKey");
 });
 
@@ -180,11 +175,20 @@ test("a refused native write keeps the explicit OpenAI choice, and a later choic
   expect(fs.readFileSync(configFilePath("openai-services.json"), "utf8")).toBe(before);
   expect(resolveService("read").requested).toBe("openai");
   save("openai-services.json", "malformed");
-  await chooseService("asks", "openai");
-  expect(resolveService("asks")).toMatchObject({ effective: "openai", held: false });
+  await chooseService("memory", "openai");
+  expect(resolveService("memory")).toMatchObject({ effective: "openai", held: false });
   await removeOpenAiKey();
   process.env["OPENAI_API_KEY"] = credential;
-  expect(resolveService("asks")).toMatchObject({ effective: "openai", apiKey: credential, held: false });
+  expect(resolveService("memory")).toMatchObject({ effective: "openai", apiKey: credential, held: false });
+});
+
+test("a saved choice for the retired «Asks you» is dropped on read and keeps every other choice", async () => {
+  save("openai-services.json", JSON.stringify({ version: 1, openai: { asks: { since: "2026-10-08T22:51:57.882Z" }, memory: { since: "2026-10-08T22:51:57.882Z" } } }));
+  await writeKey("openai", credential);
+  expect(resolveService("memory")).toMatchObject({ requested: "openai", effective: "openai", held: false });
+  expect(servicesView().features.map(row => row.feature)).toEqual(["memory", "rules", "dictation", "read", "voice"]);
+  await chooseService("dictation", "openai");
+  expect(Object.keys(JSON.parse(fs.readFileSync(configFilePath("openai-services.json"), "utf8")).openai).sort()).toEqual(["dictation", "memory"]);
 });
 
 test("removal cannot uncover a former config-directory key", async () => {

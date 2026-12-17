@@ -451,8 +451,10 @@ setInterval(()=>{},1000);`;
 
 for (const newer of [false, true]) test(`withdrawing a refused stop preserves existing sender evidence (newer=${newer})`, () => {
   const process = { pid: 2147482596, startIdentity: `withdraw-fixture-${newer}`, bootEpoch: "fixture-boot" };
-  withHostStopOrigin({ path: "earlier-stop", operationId: "earlier-operation" }, () => recordHostStop(process, "SIGTERM", "fallback"));
+  const diagnostic = { reason: "turn-silence-timeout", lastItemKind: "sleep" };
+  withHostStopOrigin({ path: "earlier-stop", operationId: "earlier-operation" }, () => recordHostStop(process, "SIGTERM", "fallback", diagnostic));
   const earlier = readHostExit(process)?.stop;
+  expect(earlier).toMatchObject(diagnostic);
   const withdraw = withHostStopOrigin({ path: "refused-stop", operationId: "refused-operation" }, () => recordHostStop(process, "SIGKILL", "fallback"));
   if (newer) withHostStopOrigin({ path: "later-stop", operationId: "later-operation" }, () => recordHostStop(process, "SIGTERM", "fallback"));
   const expected = newer ? readHostExit(process)?.stop : earlier;

@@ -2,7 +2,7 @@ import { loadTasksForList } from "@/lib/tasks/store";
 import { runsElsewhere } from "@/lib/links/linked";
 import { normalizePrototypeAnswers, recommendedAnswers } from "./questions";
 import { FULL_TELEGRAM_PROTOTYPE_REFERENCE as fullReference, LEGACY_TELEGRAM_PROTOTYPE_REFERENCE as legacyReference,
-  hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "./reference";
+  unescapeTelegramPrototypeReply } from "./reference";
 import { loadSeatRounds } from "./seatRounds";
 import { prototypeTextLength } from "./textLength";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -31,6 +31,21 @@ export function normalizeTelegramAnswer(text: string): string {
 }
 export type PrototypeAnswerMatch = { round: PrototypeReviewRound; input: DecidePrototypeInput; error?: never }
   | { round: PrototypeReviewRound; error: string; input?: never };
+
+// Only a complete list can override recommendations. In particular, keep
+// reservations such as "2b needs discussion" verbatim.
+function recommendationOverrides(suffix: string): string[] | null {
+  const compact = suffix.replace(/\b(\d+)\s*[)-]\s*(?=[a-z]\b)/gi, "$1");
+  const tokens = compact.split(/[\s,;]+/).filter(Boolean);
+  return tokens.every(token => /^\d+[a-z)]?$/i.test(token)) ? tokens : null;
+}
+
+// Numbers, single option letters and separators only: a list of choices that
+// cannot be read in full, such as a dangling "3 -", is never a reservation.
+function choiceOnly(words: string): boolean {
+  const token = /(?<![\p{L}\p{N}])(?:\d+[a-z]?|[a-z])(?![\p{L}\p{N}])/giu;
+  return /\d/.test(words) && !/[\p{L}\p{N}]/u.test(words.replace(token, ""));
+}
 
 /** Structured choices are conveniences; every remaining word is an owner note. */
 export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, replyContext = false): PrototypeAnswerMatch {
@@ -61,16 +76,23 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
       choice[1]!.split(",").forEach(n => chosen.add(Number(n)));
       continue;
     }
-    const explicitAnswerList = /^відповіді(?:\s+|$)/i.test(segment);
-    let words = segment.replace(/^відповіді(?:\s+|$)/i, "");
+    const heading = /^(?:відповіді|ответы|answers)(?:\s+|$)/i;
+    const explicitAnswerList = heading.test(segment);
+    let words = segment.replace(heading, "");
     const recommendation = /^(?:рекомендовані|рекомендованные|рекомендованное|recommended)(?=$|[^\p{L}\p{N}_])/iu.exec(words);
     if (recommendation && questions.length) {
       recommended = true;
       words = words.slice(recommendation[0].length);
-      notesBeforeRecommendation = notes.length;
-      reservation = body.slice(part.index + part[0].indexOf(segment) + segment.length - words.length).replace(/^\r?\n/, "");
-      if (words.trim()) notes.push(words);
-      continue;
+      const overrides = recommendationOverrides(words);
+      if (overrides === null && choiceOnly(words)) { ambiguous = true; continue; }
+      if (overrides === null || !words.trim()) {
+        notesBeforeRecommendation = notes.length;
+        reservation = body.slice(part.index + part[0].indexOf(segment) + segment.length - words.length).replace(/^\r?\n/, "");
+        if (words.trim()) notes.push(words);
+        continue;
+      }
+      if (overrides.some(token => !/^[1-9]\d*[a-z]$/i.test(token))) ambiguous = true;
+      words = overrides.join(" ");
     }
     const completeShorthand = /^(?:[1-9]\d*\s*(?::\s*)?[a-z]+\+?)(?:[\s,;]+[1-9]\d*\s*(?::\s*)?[a-z]+\+?)*$/iu.test(words.trim());
     const canParseBundle = explicitAnswerList || completeShorthand;
@@ -92,7 +114,7 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
     if (remaining) notes.push(remaining);
   }
   const answerBody = body.replace(/^[\s·]+|[\s·]+$/g, "").replace(/^відповіді\s*/iu, "");
-  if (ambiguous || !answerBody || /^(?:[a-l]|\d+|так|ні|да|нет|yes|no|ок|ok)[.!?\s]*$/iu.test(answerBody))
+  if (ambiguous || !answerBody || /^[\s.,;?!]+$/.test(answerBody) || /^(?:[a-l]|\d+|так|ні|да|нет|yes|no|ок|ok)[.!?\s]*$/iu.test(answerBody))
     return { round, error: "уточніть питання й варіант, наприклад 1b, 2a, або напишіть власну відповідь" };
   const comment = reservation?.trim() && notes.length > notesBeforeRecommendation
     ? [...notes.slice(0, notesBeforeRecommendation), reservation].join("\n")
@@ -126,39 +148,49 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
   return { round, input };
 }
 
-/** Match all retained rounds before filtering: a short-reference collision refuses identity.
-    An owner may replace Legatus's answer. Replaying a human answer requires the runner's saved request. */
-export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] = loadTasksForList(), replayReviewId?: string,
-  seatRounds: readonly PrototypeReviewRound[] = loadSeatRounds(), replyToText?: string): PrototypeAnswerMatch | null {
-  const explicit = hasTelegramPrototypeReference(normalizeTelegramAnswer(text));
-  const identity = explicit ? text : replyToText ?? "";
-  const normalizedIdentity = normalizeTelegramAnswer(identity);
-  const allReferences = normalizedIdentity.match(fullReference) ?? [];
-  // Current decision forms place their canonical reference on a dedicated
-  // line. Ignore incidental references in project/task names on that parent.
-  const identityLines = normalizedIdentity.split("\n").map(line => line.trim());
-  // Current forms reserve line 2 for the canonical reference, independently
-  // of the project and task lines. Keep project text out
-  // of identity parsing even when its valid display name contains a ref.
-  const headerLine = identityLines[1];
-  const headerReference = /^#?\s*🧪 /.test(identityLines[0] ?? "") && headerLine
-    && headerLine.match(fullReference)?.[0] === headerLine ? headerLine : undefined;
-  if (explicit && (normalizedIdentity.match(legacyReference) ?? []).length) return null;
-  if (!explicit && !headerReference && (normalizedIdentity.match(legacyReference) ?? []).length) return null;
-  const references = !explicit && headerReference ? [headerReference] : allReferences;
-  if (!explicit && new Set(references.map(ref => ref.toLowerCase())).size !== 1) return null;
-  const line = !explicit && headerReference ? headerReference : references[0];
-  const ref = line?.match(fullReference)?.[0].toLowerCase();
-  if (!ref) return null;
+/** Current posts reserve line two. Ignore references in project names and
+    let the parser refuse a pasted answer addressed to another form. */
+export function prototypeFormHeader(postText: string): string | undefined {
+  const [heading, second] = normalizeTelegramAnswer(postText).split("\n", 2);
+  return /^#?\s*🧪 /.test(heading ?? "") && second && second.match(fullReference)?.[0] === second
+    ? second : undefined;
+}
+
+export type PrototypeRoute = PrototypeAnswerMatch | { round: PrototypeReviewRound; closed: "decided" | "expired" } | "unavailable";
+
+/** Reserve the owner message even when its form can no longer take an answer.
+    Only an unaddressed message may continue to project routing. */
+export function routePrototypeAnswer(text: string, tasks?: readonly BoardTask[], replayReviewId?: string,
+  seatRounds?: readonly PrototypeReviewRound[], replyToText?: string): PrototypeRoute | null {
+  const normalized = normalizeTelegramAnswer(text);
+  const parent = normalizeTelegramAnswer(replyToText ?? "");
+  const explicit = /#proto-pr_/i.test(normalized);
+  if (!explicit && !/#proto-pr_/i.test(parent)) return null;
+
+  const header = prototypeFormHeader(parent);
+  const identity = header ?? (explicit ? normalized : parent);
+  const references = identity.match(fullReference) ?? [];
+  if (identity.match(legacyReference) || (!explicit && new Set(references.map(ref => ref.toLowerCase())).size !== 1))
+    return "unavailable";
+  const ref = references[0]?.toLowerCase();
+  if (!ref) return "unavailable";
   const matches: Array<{ task?: BoardTask; round: PrototypeReviewRound }> = [
-    ...tasks.flatMap(task => (task.prototypeReviews ?? []).filter(round => prototypeReference(round) === ref).map(round => ({ task, round }))),
-    ...seatRounds.filter(round => prototypeReference(round) === ref).map(round => ({ round })),
+    ...(tasks ?? loadTasksForList()).flatMap(task => (task.prototypeReviews ?? []).filter(round => prototypeReference(round) === ref).map(round => ({ task, round }))),
+    ...(seatRounds ?? loadSeatRounds()).filter(round => prototypeReference(round) === ref).map(round => ({ round })),
   ];
-  if (matches.length !== 1) return null;
+  if (matches.length !== 1) return "unavailable";
   const { task, round } = matches[0]!;
   const replay = replayReviewId === round.id && !!round.decision;
   const current = !round.decision || round.decision.decidedBy?.kind === "legatus";
-  if (task ? runsElsewhere(task) || (!replay && (!current || task.prototypeReviews?.at(-1)?.id !== round.id))
-    : !current && !replay) return null;
+  if (task && runsElsewhere(task)) return "unavailable";
+  if (!replay && !current) return { round, closed: "decided" };
+  if (!replay && task && task.prototypeReviews?.at(-1)?.id !== round.id) return { round, closed: "expired" };
   return parsePrototypeAnswer(round, text, !explicit);
+}
+
+/** Callers looking for an actionable match exclude closed or missing rounds. */
+export function matchPrototypeAnswer(text: string, tasks?: readonly BoardTask[], replayReviewId?: string,
+  seatRounds?: readonly PrototypeReviewRound[], replyToText?: string): PrototypeAnswerMatch | null {
+  const route = routePrototypeAnswer(text, tasks, replayReviewId, seatRounds, replyToText);
+  return route && route !== "unavailable" && !("closed" in route) ? route : null;
 }

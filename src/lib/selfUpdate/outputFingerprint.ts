@@ -10,7 +10,13 @@ export const OUTPUT_INVENTORY_SOURCE = String.raw`
 const fs = require("node:fs");
 const { join } = require("node:path");
 const { createHash } = require("node:crypto");
-const [directory, output] = process.argv.slice(1);
+const [format, directory, output] = process.argv.slice(1);
+// Format 1 is the original receipt. Format 2 leaves out what the machine
+// changes in a release nobody touched: a file's ctime moves whenever another
+// install links or unlinks the same cached package file (Bun hardlinks from
+// its shared cache on Linux), and Next's own cache is trimmed by retention
+// and written by a serving release.
+const settled = format === "2";
 function walk() {
   const hash = createHash("sha256"), changes = createHash("sha256");
   const pending = [output.replace(/\/$/, "")];
@@ -18,17 +24,18 @@ function walk() {
   while (pending.length) {
     if (++visited > 250_000) throw new Error("Release output inventory exceeds its limit");
     const entry = pending.pop();
+    if (settled && entry === ".next/cache") continue;
     const file = join(directory, entry);
     const stat = fs.lstatSync(file, { bigint: true });
     hash.update(JSON.stringify([entry, String(stat.dev), String(stat.ino), String(stat.mode)]));
     // Directory times detect edits during the walk, but stay out of the
     // compatible receipt digest: the ready marker changes those times.
-    changes.update(JSON.stringify([entry, String(stat.mtimeNs), String(stat.ctimeNs)]));
+    changes.update(JSON.stringify([entry, String(stat.mtimeNs), settled && !stat.isDirectory() ? null : String(stat.ctimeNs)]));
     if (stat.isDirectory()) {
       for (const name of fs.readdirSync(file).sort().reverse()) pending.push(entry + "/" + name);
     } else if (stat.isFile() || stat.isSymbolicLink()) {
-      hash.update(JSON.stringify([String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs),
-        stat.isSymbolicLink() ? fs.readlinkSync(file) : null]));
+      hash.update(JSON.stringify(settled ? [String(stat.size), String(stat.mtimeNs), stat.isSymbolicLink() ? fs.readlinkSync(file) : null]
+        : [String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs), stat.isSymbolicLink() ? fs.readlinkSync(file) : null]));
     } else throw new Error("Release output has an unsupported file type");
   }
   return [hash.digest("hex"), changes.digest("hex")];
@@ -40,6 +47,11 @@ process.stdout.write(first[0] + "\n");
 `;
 
 export const OUTPUT_INVENTORY_TIMEOUT_MS = 120_000;
+
+/** The digest a receipt was written with. New receipts use 2; a receipt of
+ * format 1 is still checked with the digest it was written with. */
+export type OutputReceiptFormat = 1 | 2;
+export const OUTPUT_RECEIPT_FORMAT: OutputReceiptFormat = 2;
 
 /** Watch the complete output set while its digest is being proved and consumed.
  * Recursive native watches keep mutation observation off the server's walk
@@ -108,10 +120,10 @@ export async function withOutputMutationGuard<T>(dir: string, outputs: string[],
  * server. No dependency bytes or symlink destinations are traversed. Reject
  * only after close, including cancellation, so a retry owns no old worker. */
 function runOutputFingerprint(dir: string, output: string, signal: AbortSignal | undefined,
-  start: (command: string, args: string[], options: SpawnOptions) => ChildProcess, timeoutMs: number): Promise<string> {
+  start: (command: string, args: string[], options: SpawnOptions) => ChildProcess, timeoutMs: number, format: OutputReceiptFormat): Promise<string> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = start(process.execPath, ["--no-env-file", "--no-install", "--eval", OUTPUT_INVENTORY_SOURCE, absolutePath(dir), output], {
+    const child = start(process.execPath, ["--no-env-file", "--no-install", "--eval", OUTPUT_INVENTORY_SOURCE, String(format), absolutePath(dir), output], {
       // Next's ProcessEnv augmentation requires NODE_ENV for its own process;
       // this isolated Bun worker intentionally inherits no environment entries.
       cwd: dirname(process.execPath), env: {} as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", "pipe", "pipe"],
@@ -148,11 +160,11 @@ function runOutputFingerprint(dir: string, output: string, signal: AbortSignal |
  * observes mutations through the final worker's close and digest consumption. */
 export async function outputFingerprint(dir: string, output: string, signal?: AbortSignal,
   start: (command: string, args: string[], options: SpawnOptions) => ChildProcess = spawn,
-  timeoutMs = OUTPUT_INVENTORY_TIMEOUT_MS): Promise<string> {
+  timeoutMs = OUTPUT_INVENTORY_TIMEOUT_MS, format: OutputReceiptFormat = 1): Promise<string> {
   return withOutputMutationGuard(dir, [output], signal, async () => {
-    const first = await runOutputFingerprint(dir, output, signal, start, timeoutMs);
+    const first = await runOutputFingerprint(dir, output, signal, start, timeoutMs, format);
     signal?.throwIfAborted();
-    const second = await runOutputFingerprint(dir, output, signal, start, timeoutMs);
+    const second = await runOutputFingerprint(dir, output, signal, start, timeoutMs, format);
     if (first !== second) throw new Error("Release output changed after inventory");
     signal?.throwIfAborted();
     return second;

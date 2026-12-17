@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
+import { createRequire } from "node:module";
 import type { Root } from "react-dom/client";
 
 import { cpuQueueDetail } from "@/lib/runtime/cpuQueueText";
@@ -27,10 +28,19 @@ const OVERRIDES: Record<string, unknown> = {
 const HAS: Record<string, boolean> = {};
 const SAVED: Record<string, unknown> = {};
 beforeAll(() => { for (const key of Object.keys(OVERRIDES)) { HAS[key] = key in G; SAVED[key] = G[key]; G[key] = OVERRIDES[key]; } });
-/* React schedules the last unmount's passive effects on a timer; they read
-   `window`, so the globals stay until that timer has run. */
+/* Every commit queues a React scheduler task that reads `window.event`. On a
+   loaded machine the scheduler yields between chunks and a timer can run
+   first, so the globals stay until an idle task runs: the scheduler runs it
+   only after every queued render and effect task. */
+const scheduler = createRequire(import.meta.url)("scheduler") as {
+  unstable_IdlePriority: number;
+  unstable_scheduleCallback: (priority: number, callback: () => void) => unknown;
+};
+const schedulerIdle = () => new Promise<void>((resolve) => { scheduler.unstable_scheduleCallback(scheduler.unstable_IdlePriority, () => resolve()); });
 afterAll(async () => {
+  await schedulerIdle();
   await new Promise((resolve) => setTimeout(resolve, 0));
+  await schedulerIdle();
   for (const key of Object.keys(OVERRIDES)) { if (HAS[key]) G[key] = SAVED[key]; else delete G[key]; }
 });
 

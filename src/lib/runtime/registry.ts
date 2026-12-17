@@ -1126,6 +1126,13 @@ async function endRecordedStructuredTree(
         return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope);
       }),
     ...dependencies,
+    /* Recovery acts without an operator's request, so it ends only the
+       identities captured from the recorded root's tree. A process the agent
+       detached into its scope (a long test run) can outlive the engine by
+       hours; killing the whole cgroup once the root was dead ended such a run
+       during a startup retry. The row keeps the scope until systemd collects
+       it, which refuses a successor beside those processes meanwhile. */
+    scopeMembers: "verified",
   });
   if (outcome.ok) return true;
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
@@ -1136,7 +1143,7 @@ async function endRecordedStructuredTree(
 
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
-  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope">;
+  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState">;
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over
@@ -1836,13 +1843,21 @@ export async function reconcileDeadStructuredRegistryHostsOffLoop(
   preparedSnapshot?: RegistryFile,
 ): Promise<void> {
   const reuse = preparedSnapshot && registryStartupSelectionUnchanged(preparedSnapshot) === true;
-  const prepared = reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot();
-  const rows = await startupStructuredHostEntries(prepared, assertActive);
-  for (const [index, selected] of rows.entries()) {
+  function* pagedRows() {
+    for (const key of registry.reaperKeys("structured")) {
+      const row = registry.reaperEntry(key);
+      if (row) yield row;
+    }
+  }
+  const rows = !reuse && registry.usesPagedInventory() ? pagedRows()
+    : await startupStructuredHostEntries(reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot(), assertActive);
+  let index = 0;
+  for (const selected of rows) {
+    assertActive();
     if (!selected.structuredHost?.process) continue;
     const observed = reuse ? startupHostSnapshot(registry, selected.key).entries[sessionKeyId(selected.key)] : selected;
     if (!observed?.structuredHost?.process) continue;
-    if (index > 0 && index % 16 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    if (++index % 16 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
     await registry.deliveryWriteOrBusy({ label: "registry.dead-hosts" }, () => {
       assertActive();
       const snapshot = startupHostSnapshot(registry, observed.key);
