@@ -1,4 +1,5 @@
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
+import { protectsSeatRecipient } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
@@ -709,6 +710,14 @@ async function recipientStillWorking(
       if (conversation.engine !== "claude" && conversation.engine !== "codex") return false;
       // A surviving stdio engine can keep working without its old Viewer's
       // stream. Its fresh native work renews the wait without replacing it.
+      if (protectsSeatRecipient(file)) {
+        if (entry.structuredHost.activeTurnRef) return true;
+        if (conversation.engine === "claude") {
+          const { verifiedBackgroundWork } = await import("@/lib/pipelines/backgroundTasks");
+          const background = await verifiedBackgroundWork(generation.path, now);
+          if (background.state === "read" && background.names.length) return processIdentityStatus(entry.structuredHost.process) === "alive";
+        }
+      }
       const { readTranscriptCutEvidence } = await import("./liveness");
       const work = await readTranscriptCutEvidence(conversation.engine, generation.path);
       const observed = work.lastWork?.at;
@@ -839,7 +848,10 @@ function recipientProvenDead(file: RegistryFile, conversationId: ViewerConversat
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
   if (!entry || entry.status === "starting" || entry.status === "handoff") return false;
   const process = entry.structuredHost?.process;
-  return process ? processIdentityStatus(process) === "dead" : entry.status === "dead";
+  const dead = process ? processIdentityStatus(process) === "dead" : entry.status === "dead";
+  // A seat can resume the same generation. Keep its original queue and
+  // ordinary deadline during the gap. Explicit cancellation still wins.
+  return dead && !protectsSeatRecipient(file);
 }
 
 /**

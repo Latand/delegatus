@@ -855,6 +855,32 @@ test("a dropped send settles as failed, and the fence stops the queue from deliv
   }
 });
 
+test("a seat send waits across engine exit and settles once on the replacement", async () => {
+  const clock = () => Date.parse("2026-08-30T10:01:00Z");
+  const active = fixture("seat-handover", { engine: "claude", now: clock, journalNow: clock });
+  try {
+    const { registry, client, conversationId, generationId } = active;
+    const ports = { registry, client, now: clock };
+    registry.rememberMembership(conversationId, { kind: "orchestrator", containerId: "fixture-project",
+      role: "orchestrator", slot: "seat", stageId: null, stageOrder: null, round: null, parentConversationId: null });
+    const entry = registry.hostEntry({ engine: "claude", sessionId: generationId })!;
+    registry.upsert({ ...entry, status: "dead" });
+    const text = "fixture held input";
+    const { operationId } = acceptSend(active, { clientMessageId: "seat-gap", text });
+    expect(await settleDueSends(ports)).toMatchObject({ examined: 1, settled: [] });
+    expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ state: "in-flight" });
+    registry.upsert({ ...entry, status: "idle" });
+    const { host, received } = recordingHost(generationId);
+    const queue = new StructuredDeliveryQueue(stalePortFor(active, operationId, "seat-gap", text), () => host);
+    try {
+      await queue.drain();
+      expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ state: "delivered" });
+      await queue.drain();
+      expect(received).toEqual([text]);
+    } finally { queue.retire(); }
+  } finally { active.close(); }
+});
+
 test("with no reader asking, the background deadline ends a dropped send and the queue never delivers it", async () => {
   /* Incident 2026-10-06: settlement ran only when somebody read the receipt.
      Here nobody does: the sweep the delivery controller runs on a timer is the
