@@ -4,6 +4,17 @@
 # (docs/design/cpu-placement.md). The slot lock files are the ones the installed
 # /var/tmp/llv-gate uses, so both gates count against one set of slots.
 set -euo pipefail
+# Reject an ambiguous pool before recording, routing or taking a slot.
+if [[ ${1:-} != --wait && -n ${LLV_GATE_LOCK_DIR:-} ]]; then
+  absolute='^/'
+  if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
+    absolute='^([a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+([\\/]|$))'
+  fi
+  if [[ ! $LLV_GATE_LOCK_DIR =~ $absolute ]]; then
+    echo "gate-slot: LLV_GATE_LOCK_DIR must be an absolute path" >&2
+    exit 2
+  fi
+fi
 gate_bun=${LLV_GATE_BUN:-bun}
 if [[ -z ${LLV_GATE_BUN:-} && -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   gate_bun=/usr/local/bin/bun-container

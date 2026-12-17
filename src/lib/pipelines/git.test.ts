@@ -4193,6 +4193,22 @@ test("post-push settlement contention stays recoverable in the same live Viewer"
   }
 });
 
+test("the Viewer refuses publication with a relative gate lock directory before running commands", async () => {
+  const box = await publishSandbox();
+  const previous = process.env.LLV_GATE_LOCK_DIR;
+  try {
+    const head = await box.commit("stage.txt", "stage work\n");
+    process.env.LLV_GATE_LOCK_DIR = "locks";
+    const exec: ExecPort = () => { throw new Error("publication launched a command"); };
+    expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head }))
+      .toEqual({ ok: false, error: "LLV_GATE_LOCK_DIR must be an absolute path" });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+    else process.env.LLV_GATE_LOCK_DIR = previous;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 test("the publication's dependency install and its push run without the Viewer's own settings", async () => {
   const box = (await publishSandbox());
   // What the live Viewer carries: its language parked five lanes on 2026-10-04.
