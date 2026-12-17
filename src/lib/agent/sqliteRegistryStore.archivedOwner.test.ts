@@ -150,6 +150,13 @@ test("stable cache charges UTF-16, evicts before admission and skips oversized o
   writer.mutate(file => {
     file.conversations[conversation]!.generations.at(-1)!.launchProfile.title = "force a new reader";
   }, false);
+  /* The published reader replays what its journal still names; a journal
+     that no longer reaches its view takes a new reader. */
+  const journal = new Database(data.filename);
+  try {
+    const last = journal.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+    journal.query("DELETE FROM registry_changes WHERE seq < ?").run(last);
+  } finally { journal.close(); }
   const next = (await store.prepareReadOnlySnapshot()).file;
   const secondReader = internal.preparedReader;
   expect(firstReader).not.toBe(secondReader);
