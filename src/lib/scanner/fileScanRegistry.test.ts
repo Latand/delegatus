@@ -34,7 +34,7 @@ test("the scanner reads the same archived and live identities without loading th
         const pins = [...pinnedPathsFor([data.conversations[0]!.conversationId, data.conversations.at(-1)!.path])];
         const projects = sessionProjectProjection(true);
         const files: FileEntry[] = data.conversationPaths.map(name => ({
-          path: name, name, root: "codex-sessions", project: "fixture", engine: "codex", fmt: "codex",
+          path: name, name, title: "", root: "codex-sessions", project: "fixture", engine: "codex", fmt: "codex",
           kind: "session", parent: null, size: 1, mtime: 1, activity: "recent", proc: null, pid: null,
           model: null, pendingQuestion: null, waitingInput: null, handoff: true,
         }));

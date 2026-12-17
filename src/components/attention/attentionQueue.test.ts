@@ -305,10 +305,10 @@ test("an answered form whose delivery needs attention leaves «Needs you» and s
 
 test("a live file update reads new questions and queue decisions without rebuilding task ownership", () => {
   let scans = 0;
-  const completed = {
-    id: "done", project: PROJECT, status: "done", text: "Finished", createdAt: asked(700), updatedAt: asked(600),
+  const completed: BoardTask = {
+    id: "done", project: PROJECT, status: "done", placement: "unplaced", text: "Finished", createdAt: asked(700), updatedAt: asked(600),
     get assignments() { scans++; return []; },
-  } as BoardTask;
+  };
   const read = prepareNeedsYouQueue([completed], []);
   const initial = scans;
   expect(initial).toBeGreaterThan(0);
