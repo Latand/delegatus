@@ -1,4 +1,4 @@
-import { accountQuotaVerdict, selectHeadlessAccount, selectLeastUsedAccount, type AccountCapacityRanking } from "./headlessSelection";
+import { accountQuotaVerdict, selectHeadlessAccount, selectLeastUsedAccount, type AccountCapacityRanking, type HeadlessAccountSelection } from "./headlessSelection";
 import { ceilingBreach, effectiveCeiling, type CeilingBreach } from "./usageCeiling";
 import { accountReserveStatuses, type ReserveStatus } from "./accountReserve";
 import { accountCreditGuardBlock } from "./creditPolicy";
@@ -306,7 +306,7 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   if (selected.kind === "available") return selected;
   /* Every allowed account is over its ceiling or spent: ceilings are ignored
      and the least used one takes the work, so a launch never waits on them. */
-  let outcome = selected;
+  let outcome: HeadlessAccountSelection = selected;
   if (over.size) {
     const leastUsed = input.ranking ? null
       : selectLeastUsedAccount(open, [...input.observations], preferred, [...(input.excludedIds ?? [])], now, input.model, paid);

@@ -1587,7 +1587,7 @@ test("«Не брати» is disabled with its reason on the last allowed accoun
 
 test("a refused save shows an alert and returns the choice to what is on record", async () => {
   const saved = globalThis.fetch;
-  globalThis.fetch = (async () => new Response(JSON.stringify({ message: "the binding could not be written" }), { status: 500, headers: { "content-type": "application/json" } })) as typeof fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ message: "the binding could not be written" }), { status: 500, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
   try {
     const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase());
     mounted.push(view);
@@ -1705,7 +1705,7 @@ test("a Claude row sets its reserve on the Claude engine through the same contro
 
 test("a refused reserve save shows an alert and returns the choice to what is on record", async () => {
   const saved = globalThis.fetch;
-  globalThis.fetch = (async () => new Response(JSON.stringify({ error: "only the operator may change an account reserve" }), { status: 403, headers: { "content-type": "application/json" } })) as typeof fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ error: "only the operator may change an account reserve" }), { status: 403, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
   try {
     const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex" }), "header");
     mounted.push(view);
