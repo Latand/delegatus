@@ -1590,6 +1590,11 @@ export interface SqliteRegistryStoreOptions {
   onWorktreeProtectionQuery?(collection: "entries" | "conversations", sql: string, bindings: readonly (string | null)[]): void;
   onRowPayloadParse?(collection: RowCollection, count: number): void;
   onRevisionQuery?(): void;
+  /** False keeps no parse of hot rows between reads (see `parseRow`). A
+      process that reads the registry seldom and replays the journal between
+      reads gains nothing from the cache and holds every hot row's stored
+      JSON and its parse for its lifetime. Default true. */
+  retainRowParses?: boolean;
   /** Test seam for the hard ceiling; production uses two attempts. */
   maxMutationAttempts?: number;
   /** Test seam for the writer-acquisition deadline: the clock it is measured
@@ -3113,12 +3118,13 @@ export class SqliteAgentRegistryStore {
         if (replay.done) break;
         await yieldToRuntime();
       }
+      /* The replay is published either way; a caller that left gets its refusal. */
+      abort.signal.throwIfAborted();
       if (replay.result) return replay.result;
       if (this.closed) throw new Error("registry closed during preparation");
       if (replay.error !== undefined) {
         console.error("[registry prepare] sliced journal replay failed", replay.error instanceof Error ? replay.error.name : typeof replay.error);
       }
-      abort.signal.throwIfAborted();
       if (this.preparingReader === shared) this.preparingReader = null;
       const whole = this.preparingReader ?? this.startReaderPreparation();
       for (const notify of progressListeners) whole.progressListeners.add(notify);
@@ -7986,7 +7992,7 @@ export class SqliteAgentRegistryStore {
     valueJson: string,
     useCache: boolean,
   ): unknown {
-    if (!useCache || this.coldKeys.has(grantDecisionKey(collection,key))) {
+    if (!useCache || this.options.retainRowParses === false || this.coldKeys.has(grantDecisionKey(collection,key))) {
       this.onRowPayloadParse?.(collection, 1);
       return parseSqliteJson(valueJson, this.db);
     }

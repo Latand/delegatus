@@ -247,6 +247,7 @@ test("a preparation after many commits to a few rows replays them without a whol
 test("a preparation after changes to more rows than one step replays replays them in slices on the published reader", async () => {
   const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
   await reader.prepareReadOnlySnapshot();
+  const hotRows = counts.reads;
   const loaded = completeLoads();
   const template = writer.snapshot().file.receipts[receipt]!;
   for (let round = 0; round < 300; round++) {
@@ -257,9 +258,11 @@ test("a preparation after changes to more rows than one step replays replays the
   const prepared = await reader.prepareReadOnlySnapshot(undefined, { onSlice: () => { slices += 1; } });
   expect(completeLoads()).toBe(loaded);
   expect(slices).toBeGreaterThan(0);
-  /* The rows the journal names, plus the receipts' conversations: never the hot set. */
-  expect(counts.reads).toBeLessThan(400);
+  /* The rows the journal names and the attestors their decisions read: a few
+     keyed reads per row, never the hot set a whole load reads. */
   expect(counts.reads).toBeGreaterThanOrEqual(300);
+  expect(counts.reads).toBeLessThanOrEqual(300 * 6);
+  expect(counts.reads).toBeLessThan(hotRows);
   const whole = wholeLoad(dataset.filename);
   const wholeFile = (await whole.prepareReadOnlySnapshot()).file;
   expect(prepared.revision).toBe(whole.revision());
@@ -344,7 +347,9 @@ test("a trimmed journal takes the whole preparation, which reuses the shared par
   const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
   const first = await reader.prepareReadOnlySnapshot();
   const hotRows = counts.reads;
+  const firstParses = counts.parses;
   expect(hotRows).toBeGreaterThan(500);
+  expect(firstParses).toBeGreaterThan(500);
   const loaded = completeLoads();
   const template = writer.snapshot().file.receipts[receipt]!;
   for (let round = 0; round < 3; round++) {
@@ -360,7 +365,9 @@ test("a trimmed journal takes the whole preparation, which reuses the shared par
   const prepared = await reader.prepareReadOnlySnapshot();
   expect(completeLoads()).toBe(loaded + 1);
   expect(counts.reads).toBeGreaterThanOrEqual(hotRows);
-  expect(counts.parses).toBeLessThan(20);
+  /* A reader with a cache of its own parsed every hot row again here. What
+     remains is archived rows, which are never cached, and the new rows. */
+  expect(counts.parses).toBeLessThan(firstParses / 4);
   expect(prepared.file.receipts["trimmed-2"]?.launchId).toBe("trimmed-2");
   expect(Object.keys(prepared.file.receipts)).toEqual([...Object.keys(first.file.receipts), "trimmed-0", "trimmed-1", "trimmed-2"]);
 }, 60_000);
@@ -443,4 +450,42 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
   expect(loads).toBe(loaded);
   expect(withdrawn.file.receipts[key]).toEqual((await wholeLoad(key))!);
   expect(withdrawn.revision).toBe(open(false).snapshot().revision);
+}, 60_000);
+
+/* The files projection worker reads the registry once per build. It keeps no
+   parse of hot rows, and its views still equal a store's that does. */
+test("a store that retains no row parses keeps none across preparations and replays, and reads the same view", async () => {
+  const { dataset, writer, receipt } = fixture();
+  const parses = { count: 0 };
+  const lean = new SqliteAgentRegistryStore(dataset.filename, {
+    normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("the dataset must already exist"); },
+    retainRowParses: false,
+    onRowPayloadParse: (_collection, count) => { parses.count += count; },
+  });
+  stores.push(lean);
+  const held = (store: SqliteAgentRegistryStore) => {
+    const internal = store as unknown as { rowCache: Map<string, Map<string, unknown>>; preparedReader: { rowCache: Map<string, Map<string, unknown>> } | null };
+    return [internal.rowCache, internal.preparedReader?.rowCache].reduce((sum, cache) =>
+      sum + [...(cache?.values() ?? [])].reduce((rows, collection) => rows + collection.size, 0), 0);
+  };
+  await lean.prepareReadOnlySnapshot();
+  const template = writer.snapshot().file.receipts[receipt]!;
+  writer.mutate((file) => { file.receipts[receipt]!.clientAttemptId = "lean-few"; }, false);
+  await lean.prepareReadOnlySnapshot();
+  writer.mutate((file) => {
+    for (let index = 0; index < 400; index++) file.receipts[`lean-${index}`] = { ...template, launchId: `lean-${index}` };
+  }, false);
+  const replayed = await lean.prepareReadOnlySnapshot();
+  writer.mutate((file) => { file.receipts["lean-7"]!.clientAttemptId = "lean-sync"; }, false);
+  const synchronous = lean.readOnlySnapshot();
+  expect(held(lean)).toBe(0);
+  expect(parses.count).toBeGreaterThan(400);
+  const whole = wholeLoad(dataset.filename);
+  const wholeFile = (await whole.prepareReadOnlySnapshot()).file;
+  expect(synchronous.revision).toBe(whole.revision());
+  expect(Object.keys(synchronous.file.receipts)).toEqual(Object.keys(wholeFile.receipts));
+  expect(synchronous.file.receipts["lean-7"]).toEqual(wholeFile.receipts["lean-7"]!);
+  expect(synchronous.file.receipts[receipt]).toEqual(wholeFile.receipts[receipt]!);
+  expect(replayed.file.receipts["lean-399"]?.launchId).toBe("lean-399");
 }, 60_000);

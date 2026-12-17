@@ -6354,6 +6354,10 @@ export class AgentRegistry {
       onRowPayloadRead: storage.onSqliteRowPayloadRead,
       onRowPayloadParse: storage.onSqliteRowPayloadParse,
       onRevisionQuery: storage.onSqliteRevisionQuery,
+      /* The files projection worker reads the registry once per build and
+         replays the journal between builds; retaining a parse of every hot
+         row was the largest part of its resident memory. */
+      retainRowParses: process.env.LLV_FILES_RESPONSE_WORKER !== "1",
     });
     if (probeReader && backend.pendingJsonImport) {
       throw new RegistryReadError("the registry is waiting for the serving Viewer to import it");
