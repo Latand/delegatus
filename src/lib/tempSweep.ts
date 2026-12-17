@@ -1776,18 +1776,25 @@ export function attemptTempInterruption(at: unknown, state: PassState) {
   return null;
 }
 
-export function attemptTempSweepStatus(): { at: string; status?: string; alarm?: "legacy_lock_unproven"; removed?: number; held?: number; deferred?: number } | null {
+export type AttemptTempSweepAlarm = "legacy_lock_unproven" | "sweep_claim_unverifiable";
+export function attemptTempSweepStatus(): { at: string; status?: string; alarm?: AttemptTempSweepAlarm; alarmReason?: string;
+  removed?: number; held?: number; deferred?: number } | null {
   const state = passState("attempt-temp");
   try {
-    const { at, stageScratch, status, legacyLock } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    const { at, stageScratch, status, legacyLock, sweepClaim } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
     // A claim of the previous lock protocol stops every later tick the same
     // way until it is proven ended; it is not ordinary contention. The
     // helper records such a tick as waiting (busy) after writing the report,
     // and a later killed tick writes no report, so the latest report's alarm
     // stands beside either. A tick that stops before any sweep admission (a
     // budget stop, a busy ledger database) carries the alarm into its own
-    // report; only a tick that reaches the journal replaces it.
-    const alarm = legacyLock && typeof legacyLock === "object" ? { alarm: "legacy_lock_unproven" as const } : {};
+    // report; only a tick that reaches the journal replaces it. A claim of
+    // this protocol that cannot be opened or verified for a reason load does
+    // not explain (another user's file, a damaged or copied record) holds the
+    // queue the same way and is its own alarm, named by step and errno.
+    const alarm = legacyLock && typeof legacyLock === "object" ? { alarm: "legacy_lock_unproven" as const }
+      : sweepClaim && typeof sweepClaim === "object" && sweepClaim.transient === false && typeof sweepClaim.reason === "string"
+        ? { alarm: "sweep_claim_unverifiable" as const, alarmReason: sweepClaim.reason } : {};
     const interrupted = attemptTempInterruption(at, state);
     if (interrupted) return { ...interrupted, ...alarm };
     if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return null;

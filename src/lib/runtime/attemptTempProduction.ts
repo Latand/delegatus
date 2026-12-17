@@ -230,23 +230,33 @@ const LEGACY_LOCK_RECOVERY = "A sweep-journal claim written by the previous lock
   + " It is removed automatically once a scan from the initial PID namespace finds no process started at its recorded tick."
   + " Where no such scan is possible, stop every process of the previous release that could hold the journal, then remove the named claim.";
 type LegacyLockAlarm = { claim: string; gap: string; at: string };
+/** A sweep-journal claim the last admission could not open or verify. A
+ * non-transient one stops every later admission the same way until it can
+ * be read, so it is an alarm; a transient one is contention. */
+type SweepClaimNote = { claim: string; reason: string; transient: boolean; at: string };
 function recordedReport(file: string, mode: TickCondition["mode"]): { condition: TickCondition; retention?: unknown;
   /** The cap of a tick whose over-cap reclaim had no time to visit anything. */
   starvedCap?: number;
   /** The previous-protocol claim the last report named. It stands until a
    * tick whose admission reaches the journal decides it again. */
   legacyLock?: LegacyLockAlarm;
+  /** The unverifiable claim the last report named, carried the same way. */
+  sweepClaim?: SweepClaimNote;
   /** The ledger's last measured allocation and when it was measured. An
    * interrupted tick carries these forward: the ledger keeps its size. */
   ledger?: { bytes: number; capBytes?: number; measuredAt: string } } {
   try {
     const report = JSON.parse(fs.readFileSync(file, "utf8")), condition = report?.condition;
     const measuredAt = typeof report?.bytesMeasuredAt === "string" ? report.bytesMeasuredAt : report?.at;
-    const legacy = report?.legacyLock;
+    const legacy = report?.legacyLock, claim = report?.sweepClaim;
+    const claimAt = typeof claim?.at === "string" ? claim.at : report?.at;
     return { condition: condition && typeof condition.overCap === "boolean" && typeof condition.failing === "boolean"
       ? condition : quiet(mode), retention: report?.retention,
       ...(legacy && typeof legacy === "object" && typeof legacy.claim === "string" && typeof legacy.gap === "string" && typeof legacy.at === "string"
         ? { legacyLock: { claim: legacy.claim, gap: legacy.gap, at: legacy.at } } : {}),
+      ...(claim && typeof claim === "object" && typeof claim.claim === "string" && typeof claim.reason === "string"
+        && typeof claim.transient === "boolean" && typeof claimAt === "string"
+        ? { sweepClaim: { claim: claim.claim, reason: claim.reason, transient: claim.transient, at: claimAt } } : {}),
       ...(Number.isSafeInteger(report?.bytes) && report.bytes >= 0 && typeof measuredAt === "string" && Number.isFinite(Date.parse(measuredAt))
         ? { ledger: { bytes: report.bytes, measuredAt, ...(Number.isSafeInteger(report.capBytes) && report.capBytes >= 0 ? { capBytes: report.capBytes } : {}) } }
         : {}),
@@ -280,20 +290,29 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     return refusal && Date.parse(refusal.at) >= tickStartedAt ? { ...refusal, recovery: LEGACY_LOCK_RECOVERY } : null;
   };
   // A claim this tick's admission could not open or verify: named with its
-  // step and errno, kept, and never given the legacy claim's recovery.
-  const claimUnverifiable = () => {
-    if (sweepAdmissionDecisions(journal) === decisionsAtStart) return null;
+  // step and errno, kept, and never given the legacy claim's recovery. A
+  // tick that never reached the journal carries the last report's note.
+  const claimUnverifiable = (): (SweepClaimNote & { carried?: true }) | null => {
+    if (sweepAdmissionDecisions(journal) === decisionsAtStart)
+      return previous.sweepClaim ? { ...previous.sweepClaim, carried: true } : null;
     const refusal = sweepClaimRefusal(journal);
-    return refusal && Date.parse(refusal.at) >= tickStartedAt ? { claim: refusal.claim, reason: refusal.reason, transient: refusal.transient } : null;
+    return refusal && Date.parse(refusal.at) >= tickStartedAt
+      ? { claim: refusal.claim, reason: refusal.reason, transient: refusal.transient, at: refusal.at } : null;
   };
-  const claimText = (claim: NonNullable<ReturnType<typeof claimUnverifiable>>) =>
-    `Sweep-journal claim ${claim.claim} could not be verified (${claim.reason}); it is kept and admission retries.`;
+  // Load passes; a claim that is unreadable for any other reason stays
+  // unreadable and every sweep admission waits behind it.
+  const claimText = (claim: SweepClaimNote) => claim.transient
+    ? `Sweep-journal claim ${claim.claim} could not be verified (${claim.reason}); it is kept and admission retries.`
+    : `Alarm sweep_claim_unverifiable: sweep-journal claim ${claim.claim} could not be verified (${claim.reason}). `
+      + "It is kept, and every sweep admission waits behind it while it stays unverifiable.";
+  const claimField = (claim: SweepClaimNote) => ({ claim: claim.claim, reason: claim.reason, transient: claim.transient, at: claim.at });
   const legacyField = (legacy: NonNullable<ReturnType<typeof legacyLock>>) =>
     ({ claim: legacy.claim, gap: legacy.gap, at: legacy.at, recovery: legacy.recovery });
   const interrupt = (cause: "budget" | "busy" | "failed") => {
     const legacy = legacyLock(), unverified = legacy ? null : claimUnverifiable();
     // Only a refusal this tick makes the claim the tick's reason.
-    const reason = legacy && !("carried" in legacy) && cause !== "failed" ? "legacy_lock_unproven" : cause;
+    const reason = cause === "failed" ? cause : legacy && !("carried" in legacy) ? "legacy_lock_unproven"
+      : unverified && !unverified.transient && !unverified.carried ? "sweep_claim_unverifiable" : cause;
     if (legacy) console.error(`[attempt temp] legacy_lock_unproven: ${legacy.claim} (${legacy.gap}); ${legacy.recovery}`);
     if (unverified) console.error(`[attempt temp] sweep_claim_unverifiable: ${unverified.claim} (${unverified.reason})`);
     // Only this tick's removal counters are unknown. The ledger's size and
@@ -305,7 +324,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + (legacy ? ` Alarm legacy_lock_unproven: claim ${legacy.claim} (${legacy.gap}). ${legacy.recovery}` : "")
         + (unverified ? ` ${claimText(unverified)}` : ""),
       retryCap: previous.starvedCap, ...(legacy ? { legacyLock: legacyField(legacy) } : {}),
-      ...(unverified ? { sweepClaim: unverified } : {}),
+      ...(unverified ? { sweepClaim: claimField(unverified) } : {}),
       ...(ledger ? { bytes: ledger.bytes, bytesMeasuredAt: ledger.measuredAt, ...(ledger.capBytes !== undefined ? { capBytes: ledger.capBytes } : {}) } : {}),
       ...(previous.retention !== undefined ? { retention: previous.retention } : {}) });
     return null;
@@ -513,12 +532,14 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       + Number(incomplete.has("allocation_partial"));
     const legacy = legacyLock(), unverified = legacy ? null : claimUnverifiable();
     if (legacy) incomplete.add("legacy_lock_unproven");
+    const claimAlarm = unverified !== null && !unverified.transient;
+    if (claimAlarm) incomplete.add("sweep_claim_unverifiable");
     if (deferred.count || backfill.deferred) incomplete.add("deferred");
     if (observationErrors) incomplete.add("unverified");
     const errors = phaseErrors + roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0);
     const status = errors || copies.errors ? "failed" : incomplete.size ? "partial" : "completed";
     const report = { ...roots, stageScratch, errors, observationErrors, copies, backfill, status, mode, ledReclaim: leading,
-      ...(legacy ? { legacyLock: legacyField(legacy) } : {}), ...(unverified ? { sweepClaim: unverified } : {}),
+      ...(legacy ? { legacyLock: legacyField(legacy) } : {}), ...(unverified ? { sweepClaim: claimField(unverified) } : {}),
       incomplete: [...incomplete], durationMs: duration(), outcomes: registered, blocked: store.blockedRoots(),
       held: live.count + evidence.count + operator.count + other.count, otherHeldBytes: other.bytes,
       liveHeld: live.count, liveHeldBytes: live.bytes, operatorHeld: operator.count, operatorHeldBytes: operator.bytes,
@@ -533,13 +554,13 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       retention: { ...store.retention(Date.now(), options.retentionMs), scratchPeriodDays: ATTEMPT_SCRATCH_RETENTION_MS / 86400000,
         evidencePeriodDays: FINISHED_LANE_RETENTION_MS / 86400000 } };
     const condition: TickCondition = { mode, overCap: report.overCapBytes > 0, ...(report.lowSpace ? { lowSpace: true } : {}),
-      failing: status === "failed" || observationErrors > 0 || legacy !== null };
+      failing: status === "failed" || observationErrors > 0 || legacy !== null || claimAlarm };
     const changed = JSON.stringify(previous.condition) !== JSON.stringify(condition);
     const forecastChanged = previous.retention !== undefined && JSON.stringify(previous.retention) !== JSON.stringify(report.retention);
     const noteworthy = overCap || report.rebound || unregistered?.removed || unregistered?.finishedInterrupted || unregistered?.errors || unregistered?.trigger || unregistered?.deferred
       || report.pass || report.adopted || report.operatorHeld || report.removed || copies.removed || copies.sourceAttributed || report.errors || copies.errors
       || report.spaceError || report.lowSpace || report.deferred || report.overCapBytes || changed || forecastChanged
-      || report.retention.dueBytes || report.retention.upcomingBytes || legacy;
+      || report.retention.dueBytes || report.retention.upcomingBytes || legacy || claimAlarm;
     {
       const gb = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
       const minutes = (ms: number) => `${(ms / 60000).toFixed(1)} min`;

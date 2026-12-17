@@ -787,11 +787,20 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
   const legacyProofs = new Map<string, SweepLegacyProofGap>();
   // The last claim found standing decides; a round the deadline cut short
   // keeps the previous one.
+  let claimsRead = false, settled = false;
   const noteClaim = (claim: string, state: SweepClaimState) => {
+    claimsRead = true;
     legacyBlocker = state.kind === "unproven" ? { claim: path.basename(claim), gap: state.gap } : undefined;
     claimBlocker = state.kind === "unverifiable" ? { claim: path.basename(claim), reason: state.reason, transient: state.transient } : undefined;
   };
-  const decided = () => { if (sweep) sweepAdmissionCounts.set(inProcessPath, sweepAdmissionDecisions(inProcessPath) + 1); };
+  const decided = () => { settled = true; if (sweep) sweepAdmissionCounts.set(inProcessPath, sweepAdmissionDecisions(inProcessPath) + 1); };
+  // What this admission found standing is recorded whether it ends refused,
+  // aborted or by an error: a claim it recovered no longer stands.
+  const settle = () => {
+    decided();
+    if (sweep && legacyBlocker) sweepLegacyRefusals.set(inProcessPath, { ...legacyBlocker, at: new Date(Date.now()).toISOString() });
+    else if (sweep && claimBlocker) sweepClaimRefusals.set(inProcessPath, { ...claimBlocker, at: new Date(Date.now()).toISOString() });
+  };
   const firstLiveTicketAsync = async (): Promise<string | null> => {
     for (const entry of (await fsp.readdir(queuePath)).filter(name => name.endsWith(".json")).sort()) {
       const candidate = path.join(queuePath, entry);
@@ -833,15 +842,10 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
   // does not pass with time the way contention does. One behind a claim
   // this reader could not verify is named with its own reason.
   const refuse = () => {
-    decided();
-    if (sweep && legacyBlocker) {
-      sweepLegacyRefusals.set(inProcessPath, { ...legacyBlocker, at: new Date(Date.now()).toISOString() });
-      return new SweepLegacyClaimError(busyMessage, legacyBlocker.claim, legacyBlocker.gap);
-    }
-    if (sweep && claimBlocker) {
-      sweepClaimRefusals.set(inProcessPath, { ...claimBlocker, at: new Date(Date.now()).toISOString() });
+    settle();
+    if (sweep && legacyBlocker) return new SweepLegacyClaimError(busyMessage, legacyBlocker.claim, legacyBlocker.gap);
+    if (sweep && claimBlocker)
       return new SweepClaimUnverifiableError(busyMessage, claimBlocker.claim, claimBlocker.reason, claimBlocker.transient);
-    }
     return new FileTransactionBusyError(busyMessage);
   };
   try {
@@ -884,6 +888,7 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
     }
     throw refuse();
   } finally {
+    if (sweep && claimsRead && !settled) settle();
     await removeOwnedAsync(ticket.ticketPath, owner.token);
     if (waited) {
       const durationMs = (admittedAt ?? performance.now()) - startedAt;
