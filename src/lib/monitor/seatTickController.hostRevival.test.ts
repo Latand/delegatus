@@ -471,3 +471,138 @@ test("a persisted incoming delivery recovery owns a severed seat across controll
   expect(successor.revivals).toEqual([]);
   expect(successor.row().hostRecovery).toMatchObject(pending);
 });
+
+/* The 2026-12-16 seat: the reaper stopped an orphaned seat host, a resume
+   claimed the writer and failed during setup, and its launch roots were
+   already dead when cleanup looked, with no launch scope captured. That
+   resume keeps the writer claim until its tree is proven gone, which on the
+   same boot nothing can prove, so every later resume is refused with
+   "structured resume host claim is unavailable" while deliverability answers
+   reclaimed. The seat tick replaces such a seat at once. A failed resume whose
+   cleanup can be proven is reconciled and the same conversation resumed in
+   the same check; one whose root may still run keeps the ordinary backoff. */
+test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a failed resume (%s) is resumed, replaced or held by one check", async scenario => {
+  const { spawn } = await import("node:child_process");
+  const { recoverDeadStructuredConversation } = await import("@/lib/runtime/structuredRecovery");
+  const { spawnStructuredConversation } = await import("@/lib/runtime/structuredSpawn");
+  const { captureProcessIdentity, processIdentityStatus } = await import("@/lib/processIdentity");
+  const { conversationDeliverabilityFromRecord } = await import("@/lib/conversation/deliverability");
+  const { ORPHANED_HOST_REAP } = await import("@/lib/runtime/hostExit");
+  const dir = fs.mkdtempSync(path.join(SANDBOX, `resume-fence-${scenario}-`));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  const registry = new AgentRegistry(path.join(dir, "agent-registry.json"), undefined, undefined,
+    { sqliteMode: "sqlite", sqliteFilename: path.join(dir, "agent-registry.sqlite") });
+  setAgentRegistryForTests(registry);
+  const digest = createHash("sha256").update(`resume-fence-${scenario}`).digest("hex");
+  const sessionId = [digest.slice(0, 8), digest.slice(8, 12), `4${digest.slice(13, 16)}`, `8${digest.slice(17, 20)}`, digest.slice(20, 32)].join("-");
+  const seatPath = path.join(dir, `${sessionId}.jsonl`);
+  fs.writeFileSync(seatPath, `${JSON.stringify({ type: "user", message: { role: "user", content: "fixture prompt" } })}\n`);
+  const conversation = registry.ensureConversation("claude", seatPath, null);
+  const key = sessionKeyFromTranscript("claude", seatPath)!;
+  const launchProfile = emptyLaunchProfile({ cwd, title: "Designated orchestrator" });
+  const launched = registry.beginSpawnRequest({ engine: "claude", cwd, transport: "structured", conversationId: conversation.id,
+    expectedArtifactPath: seatPath, launchProfile, spawnCapabilityDigest: "a".repeat(64) });
+  registry.completeSpawn(launched.receipt.launchId, { key, artifactPath: seatPath, cwd, accountId: null, launchProfile,
+    status: "dead", host: null, structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null });
+  // The reaped host leaves its released columns and no process.
+  const reaped = { pid: 2_000_000_002, startIdentity: "reaped-seat-host", bootEpoch: captureProcessIdentity(process.pid).bootEpoch };
+  registry.upsert({ ...registry.hostEntry(key)!, status: "dead", claimOwner: null, structuredHost: {
+    kind: "claude-broker", endpoint: "stdio:released", process: null, eventCursor: 7, protocolVersion: null,
+    writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+
+  // The failed resume, through the writers that recorded it.
+  const owner = captureProcessIdentity(process.pid);
+  const begun = registry.beginSpawnRequest({ engine: "claude", cwd, transport: "structured", purpose: "resume-successor",
+    expectedArtifactPath: seatPath, conversationId: conversation.id, accountId: "default", launchProfile });
+  if (begun.kind !== "created") throw new Error("expected a resume");
+  const failedResume = begun.receipt.launchId;
+  const claim = registry.claimStructuredHost(key, owner, { allowUnhosted: true })!;
+  registry.beginStructuredHostSetup(failedResume, owner, NOW - 30 * MINUTE);
+  const waiter = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = new Promise(resolve => waiter.once("exit", resolve));
+  const waiterIdentity = captureProcessIdentity(waiter.pid!);
+  registry.recordStructuredHostSetupWaiter(failedResume, owner, waiterIdentity);
+  try {
+    if (scenario !== "live-root") { waiter.kill("SIGKILL"); await exited; }
+    await registry.failStructuredSpawnOffLoop(failedResume, "Viewer MCP launch failed: runtime event ledger failed", {
+      releaseSetupOwner: owner, resumeClaimEpoch: claim.claimEpoch,
+      setupCleanupEvidence: { cleanupIncomplete: true, cleanupUnresolvedPids: [waiter.pid!],
+        ...(scenario === "provable" ? {} : { cleanupTreeUnverified: true }) },
+    });
+    if (scenario !== "provable") {
+      // The 16.12 signature: the claim is refused and deliverability answers reclaimed.
+      await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+      expect(registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })).toBeNull();
+      expect((await conversationDeliverabilityFromRecord(registry.readOnlySnapshot(), { conversationId: conversation.id })).condition)
+        .toBe("reclaimed");
+    }
+    expect(!!registry.resumeFencedUntilReboot(key)).toBe(scenario === "reboot-only");
+
+    const stateFile = path.join(dir, "seat-tick.json");
+    writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, ...RECENT, lastProposalAt: new Date(NOW - MINUTE).toISOString() }, stateFile);
+    // 16.12 left the reaper's stop; the other cases a host fault, so the tick revives either way.
+    const stopPath = scenario === "reboot-only" ? ORPHANED_HOST_REAP : "claude-host-fault";
+    const exit: HostExitRecord = { process: reaped,
+      stop: { path: stopPath, operationId: `claude:${sessionId}`, signal: "SIGKILL", at: new Date(NOW - 40 * MINUTE).toISOString() },
+      exit: { at: new Date(NOW - 40 * MINUTE).toISOString(), code: null, signal: "SIGKILL" } };
+    const rig = harness({ stateFile, registry, seat: { conversationId: conversation.id, seatEpoch: 7, path: seatPath },
+      settings: defaultSeatTickSettings(PROJECT),
+      seatActivity: { ...severedSeat(exit), conversationId: conversation.id, verified: true } });
+    const errors: string[] = [];
+    rig.deps.sources!.reviveSeatHost = async request => {
+      try {
+        return await recoverDeadStructuredConversation(request, { registry,
+          client: { command: async () => ({}), append: async () => ({}), transitionOperation: async () => ({}) } as unknown as RuntimeHostClient,
+          transportAvailable: () => true, park: () => null, requestDeliveryDrain: () => {},
+          resolveAccount: () => ({ engine: "claude", accountId: "default", kind: "legacy", home: dir, transcriptRoot: dir, env: { NODE_ENV: "test" } }) as never,
+          spawn: input => spawnStructuredConversation(input, {
+            startHost: async () => ({ identity: { sessionId: key.sessionId }, viewerMcpTransport: "stdio", release: async () => {},
+              health: async () => ({ status: "idle", pid: null, processStartIdentity: null }) }) as never,
+            bindHost: async (bound, claimedKey, _host, hostOwner, epoch) => {
+              bound.setStructuredHostClaimed(claimedKey, { kind: "claude-broker", endpoint: "stdio:revived", process: captureProcessIdentity(process.pid),
+                eventCursor: 0, protocolVersion: "v1", writerClaimEpoch: epoch, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+              "idle", hostOwner, epoch);
+              return () => {};
+            },
+            publishHost: async (_key, _host, owns) => { expect(await owns!()).toBe(true); return async () => {}; },
+          }) });
+      } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); throw error; }
+    };
+    const rotations: unknown[] = [];
+    rig.deps.seatRecovery = { rotate: async (request, _a, _b, options) => {
+      expect(await options?.replacementHold?.()).toBeNull();
+      rotations.push(request);
+      return { status: 200, body: { ok: true } };
+    } };
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    const row = readSeatTickState(PROJECT, stateFile);
+    const hostCards = rig.cards.filter(({ card }) => card.kind === "host-recovery" && card.ref === "seat-host-recovery");
+    expect(rig.sent).toEqual([]);
+    if (scenario === "reboot-only") {
+      expect(errors).toEqual(["structured resume host claim is unavailable"]);
+      expect(rotations).toEqual([expect.objectContaining({ project: PROJECT, expectedIncumbentSeatEpoch: 7 })]);
+      expect(row.hostRecovery).toMatchObject({ id: seatHostRecoveryKey(PROJECT, 7, conversation.id), state: "rotated" });
+      expect(row.hostRecovery?.detail).toContain("cannot be proven gone until the machine restarts");
+      // One status line for the operator, carrying the reason.
+      expect(hostCards).toHaveLength(1);
+      expect(hostCards[0]!.card.record).toContain("cannot be proven gone until the machine restarts");
+      expect(record?.detail).toContain("seat host recovery: rotated");
+    } else if (scenario === "provable") {
+      expect(errors).toEqual([]);
+      expect(rotations).toEqual([]);
+      expect(row.hostRecovery).toMatchObject({ state: "revived", attempts: 1 });
+      expect(registry.hostEntry(key)?.structuredHost?.process?.pid).toBe(process.pid);
+      expect(record?.detail).toContain("seat host revival: revived");
+    } else {
+      expect(processIdentityStatus(waiterIdentity)).toBe("alive");
+      expect(errors).toEqual(["structured resume host claim is unavailable"]);
+      expect(rotations).toEqual([]);
+      expect(row.hostRecovery).toMatchObject({ state: "unrevived", attempts: 1 });
+      expect(row.hostRecovery?.retryAt).toBe(new Date(Date.parse(row.hostRecovery!.at) + seatHostRevivalBackoffMs(1, DEFAULT_SEAT_TICK_POLICY.checkIntervalMs)).toISOString());
+    }
+  } finally {
+    if (waiter.exitCode === null && waiter.signalCode === null) { waiter.kill("SIGKILL"); await exited; }
+    registry.close();
+  }
+});

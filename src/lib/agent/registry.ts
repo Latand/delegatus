@@ -2727,6 +2727,27 @@ function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt, proof?: SetupExi
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
 
+/** Failed receipts read for one transcript's resume fence. Beyond this the
+    answer is unknown, never a fence. */
+const RESUME_FENCE_RECEIPT_LIMIT = 512;
+
+/** Why this failed resume holds its predecessor's writer claim until the
+    machine boots again, or null. It must still own exactly that claim, every
+    process it recorded must be gone, and its tree must be unprovable on this
+    boot: no captured launch scope, and roots recorded on the current boot.
+    A scope proof that may still arrive, or a root that may still run, is not
+    such a fence. */
+function resumeSetupFencedUntilReboot(receipt: SpawnReceipt, entry: AgentRegistryEntry, boot: string): boolean {
+  const setup = receipt.hostSetup;
+  return !!setup && failedResumeSetup(receipt) && receipt.engine === entry.key.engine
+    && receipt.resumeSourcePath === entry.artifactPath
+    && setup.resumeClaimEpoch === entry.claimEpoch && !!receipt.admissionOwner
+    && structuredClaimOwner(receipt.admissionOwner) === entry.claimOwner
+    && !setup.cleanupConfirmed && setup.cleanupTreeUnverified === true && !setup.cleanupScope
+    && setup.processes.length > 0 && setup.processes.every(root => root.bootEpoch === boot)
+    && setupProcessesGone(setup);
+}
+
 interface LaunchSetupVerdict {
   launchId: string;
   roots: { pid: number; status: ReturnType<typeof processIdentityStatus> }[];
@@ -8849,6 +8870,34 @@ export class AgentRegistry {
       if (keys.length > LAUNCH_SETUP_CLEANUP_BATCH) return file.receipts[keys[LAUNCH_SETUP_CLEANUP_BATCH]!]?.launchId ?? keys[LAUNCH_SETUP_CLEANUP_BATCH]!;
       return null;
     }, { skipColdKeyInitialization: true });
+  }
+
+  /** Why resuming this session cannot take its writer claim until the
+      machine boots again, or null. A failed resume keeps the predecessor's
+      claim until its setup tree is proven gone, and a tree whose roots died
+      before any census, with no captured launch scope, is proven gone only by
+      a new boot. The claim is then refused on every attempt of this boot, so
+      a seat is replaced instead of retried. A claim any other writer holds,
+      a live host, or an incomplete read all answer null. */
+  resumeFencedUntilReboot(key: SessionKey): string | null {
+    const boot = systemBootEpoch();
+    if (!boot) return null;
+    return this.readKeyed(file => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.host || host.process || !entry.claimOwner || entry.pendingAction
+        || host.writerClaimEpoch !== entry.claimEpoch || entry.structuredTerminationSurvivors?.length
+        || (entry.status !== "dead" && entry.status !== "unhosted")) return null;
+      const keys = registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: entry.artifactPath }, { field: "state", value: "failed" },
+      ], RESUME_FENCE_RECEIPT_LIMIT + 1);
+      if (keys.length > RESUME_FENCE_RECEIPT_LIMIT) return null;
+      const fenced = keys.some(id => {
+        const receipt = file.receipts[id];
+        return !!receipt && resumeSetupFencedUntilReboot(receipt, entry, boot);
+      });
+      return fenced ? "an earlier resume of this session failed and its processes cannot be proven gone until the machine restarts" : null;
+    });
   }
 
   /** Advance even past live and unverifiable receipts so a later dead setup

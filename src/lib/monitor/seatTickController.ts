@@ -1918,6 +1918,17 @@ async function check(
   };
   // Host loss, MCP health and delivery progress are separate observations.
   // Bind the bounded host probe to the seat and registry identity across I/O.
+  /** The registry's reason this session's resume is refused until the
+      machine restarts, or null when a later attempt may still succeed. */
+  const resumeFenceFor = (conversationId: string): string | null => {
+    try {
+      const registry = sources.registry();
+      const conversation = registry.conversation(conversationId as never);
+      const generation = conversation?.generations.at(-1);
+      return conversation && generation
+        ? registry.resumeFencedUntilReboot({ engine: conversation.engine, sessionId: generation.id }) : null;
+    } catch { return null; } // An unreadable registry proves no fence.
+  };
   const hostReachabilityFor = async (seat: { conversationId: string; seatEpoch: number }, observed = recoveryIdentity(seat.conversationId)) => {
     let deadHost = false;
     let live = false;
@@ -1950,8 +1961,13 @@ async function check(
           const generation = conversation?.generations.at(-1);
           const domain = generation && conversation ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id })
             ?.structuredHost?.signalDomain : undefined;
-          deadHost = row?.verified === true && row.reason === "host_gone_turn_settled" && domain?.retired === true
+          const settled = row?.verified === true && row.reason === "host_gone_turn_settled";
+          deadHost = settled && domain?.retired === true
             && !!exit?.process.bootEpoch && sameRecordedProcessIdentity(domain.native, exit.process);
+          /* A resume claimed this writer after the reap, so the reaped host no
+             longer describes the seat; that resume failed with every process
+             it recorded gone, and its fence lasts until the machine restarts. */
+          if (!deadHost && settled && resumeFenceFor(seat.conversationId)) deadHost = true;
           if (!deadHost) detail = "orphan reap lacks verified retirement evidence for this host";
         }
       }
@@ -2258,6 +2274,21 @@ async function check(
       detail = error instanceof Error ? error.message : "host revival failed";
     }
     if (!stillDesignated()) return;
+    /* A refusal that lasts until the machine restarts is no failure to back
+       off from: no later attempt of this boot can take the writer claim. The
+       seat is replaced now, and the rotation carries its undelivered work to
+       the successor. A rotation that did not start leaves the ordinary
+       unrevived record and its backoff. */
+    if (state === "unrevived") {
+      const fence = resumeFenceFor(seat.conversationId);
+      if (fence) {
+        const rotationId = seatHostRecoveryKey(canonical, seat.seatEpoch, seat.conversationId);
+        const before = JSON.stringify(readState(canonical).hostRecovery ?? null);
+        await rotateLostSeat(seat, null, `seat host revival impossible: ${fence}`);
+        const after = readState(canonical).hostRecovery;
+        if (after?.id === rotationId && JSON.stringify(after) !== before) return;
+      }
+    }
     const at = new Date(sources.now()).toISOString();
     const record: SeatHostRecovery = { id, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, at, state,
       detail: redactMonitorText(detail).slice(0, 500), told: false, attempts, ...(lost ? { lost } : {}),
