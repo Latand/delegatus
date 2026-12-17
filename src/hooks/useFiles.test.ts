@@ -1381,7 +1381,8 @@ test("a full lane record replaces its summary row while its revision matches the
   });
   try {
     await stale.cache.revalidate();
-    expect(await stale.cache.readPipelineRecord("lane-1")).toBe(false);
+    // Another revision than the row's: answered, never drawn, and no failed read.
+    expect(await stale.cache.readPipelineRecord("lane-1")).toBe("overtaken");
     expect(stale.cache.read().pipelines[0]!.spec).toBeUndefined();
     expect(stale.cache.read().pipelines[0]!.omitted).toEqual({ texts: true });
   } finally { stale.cache.dispose(); }
@@ -1428,22 +1429,93 @@ test("a slow detail read cannot hold up a newer revision or replace its contents
     expect(current).not.toBe(old);
     expect(await current).toBe(true);
     finish(answer("r1"));
-    expect(await old).toBe(false);
+    expect(await old).toBe("overtaken");
     expect(cache.read().tasks[0]?.details).toBe("r2");
     expect(requests.filter(url => url.startsWith("/api/tasks"))).toHaveLength(2);
   } finally { finish(answer("r1")); cache.dispose(); }
 });
 
-test("a detail reply for another revision leaves the row partial and ends loading", async () => {
+test("a detail reply for another revision leaves the row partial and is reported as overtaken, never as a failed read", async () => {
   const { cache } = summaryCache({
     summary: () => ({ files: [], tasks: [summaryTask("item", "r2")], pipelines: [], flows: [], workflows: [] }),
     tasks: () => Response.json({ tasks: [summaryTask("item", "r1", { omitted: undefined, details: "obsolete" })] }),
   });
   try {
     await cache.revalidate();
-    expect(await cache.readTaskRecord("item")).toBe(false);
+    expect(await cache.readTaskRecord("item")).toBe("overtaken");
     expect(cache.read().tasks[0]?.details).toBeUndefined();
     expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+  } finally { cache.dispose(); }
+});
+
+test("a full record newer than its catalog row waits for the catalog: nothing is drawn over the older row, and the row's own revision reads it", async () => {
+  let catalog = "r1";
+  let stored = "r2";
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("item", `task-v1:${catalog}`)], pipelines: [summaryLane("lane", `lane-${catalog}`)], flows: [], workflows: [] }),
+    tasks: () => Response.json({ tasks: [summaryTask("item", `task-v1:${stored}`, { omitted: undefined, details: `Details ${stored}` })] }),
+    pipeline: () => Response.json({ revision: `lane-${stored}`, pipeline: { ...creationPipeline("lane"), project: "project-a", spec: `Spec ${stored}` } }),
+  });
+  const reads = (prefix: string) => requests.filter(url => url.startsWith(prefix)).length;
+  try {
+    await cache.revalidate();
+    // The task and the lane changed after this catalog was built.
+    expect(await cache.readTaskRecord("item")).toBe("overtaken");
+    expect(await cache.readPipelineRecord("lane")).toBe("overtaken");
+    expect(cache.read().tasks[0]).toMatchObject({ revision: "task-v1:r1", omitted: { details: true } });
+    expect(cache.read().tasks[0]?.details).toBeUndefined();
+    expect(cache.read().pipelines[0]).toMatchObject({ boardRevision: "lane-r1", omitted: { texts: true } });
+    // Retry under the same row answers the same, and still draws nothing.
+    expect(await cache.readTaskRecord("item", true)).toBe("overtaken");
+    expect(await cache.readPipelineRecord("lane", true)).toBe("overtaken");
+    expect(cache.read().tasks[0]?.details).toBeUndefined();
+    // The catalog carries the newer rows: the same reads are accepted.
+    catalog = "r2";
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("item")).toBe(true);
+    expect(await cache.readPipelineRecord("lane")).toBe(true);
+    expect(cache.read().tasks[0]).toMatchObject({ revision: "task-v1:r2", details: "Details r2" });
+    expect(cache.read().tasks[0]?.omitted).toBeUndefined();
+    expect(cache.read().pipelines[0]).toMatchObject({ spec: "Spec r2" });
+    expect(cache.read().pipelines[0]?.omitted).toBeUndefined();
+    expect([reads("/api/tasks"), reads("/api/pipelines/")]).toEqual([3, 3]);
+    // A record that changed again is overtaken again; the drawn one is displaced only by its own row.
+    stored = "r3";
+    catalog = "r3";
+    await cache.revalidate();
+    stored = "r4";
+    expect(await cache.readTaskRecord("item")).toBe("overtaken");
+    expect(cache.read().tasks[0]).toMatchObject({ revision: "task-v1:r3", omitted: { details: true } });
+  } finally { cache.dispose(); }
+});
+
+test("a refused, malformed or foreign full answer stays a failed read beside the overtaken one", async () => {
+  let task: () => Response = () => new Response(null, { status: 403 });
+  let lane: () => Response = () => new Response(null, { status: 403 });
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("item", "task-v1:r1")], pipelines: [summaryLane("lane", "lane-r1")], flows: [], workflows: [] }),
+    tasks: () => task(),
+    pipeline: () => lane(),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("item")).toBe(false);
+    expect(await cache.readPipelineRecord("lane")).toBe(false);
+    // A summary row in place of the full record, a record with no revision, another record's answer.
+    task = () => Response.json({ tasks: [summaryTask("item", "task-v1:r2")] });
+    expect(await cache.readTaskRecord("item", true)).toBe(false);
+    task = () => Response.json({ tasks: [summaryTask("item", undefined as never, { omitted: undefined, details: "No revision" })] });
+    expect(await cache.readTaskRecord("item", true)).toBe(false);
+    task = () => Response.json({ tasks: [summaryTask("other", "task-v1:r2", { omitted: undefined, details: "Another task" })] });
+    expect(await cache.readTaskRecord("item", true)).toBe(false);
+    lane = () => Response.json({ revision: "lane-r2", pipeline: { ...creationPipeline("other"), project: "project-a" } });
+    expect(await cache.readPipelineRecord("lane", true)).toBe(false);
+    lane = () => Response.json({ pipeline: { ...creationPipeline("lane"), project: "project-a" } });
+    expect(await cache.readPipelineRecord("lane", true)).toBe(false);
+    lane = () => Response.json({ revision: "lane-r2", pipeline: summaryLane("lane", "lane-r2") });
+    expect(await cache.readPipelineRecord("lane", true)).toBe(false);
+    expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+    expect(cache.read().pipelines[0]?.omitted).toEqual({ texts: true });
   } finally { cache.dispose(); }
 });
 
