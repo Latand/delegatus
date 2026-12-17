@@ -1469,8 +1469,10 @@ already posted in the chat by the service, so it adds no line to the fixed
 reply. When every established outcome was announced that way, the answer is
 `ignore`. Guest delivery cannot ignore and keeps the fixed reply. A failure,
 an unknown outcome, a pending confirmation and a done outcome without
-`delivered` still produce it. The call row records `delivered`. The earlier reply-only uncertainty frame below remains the
-legacy path for actions without a declaration.
+`delivered` still produce it. An owner turn settles that `ignore` quietly,
+inside the service window and past it, so it never becomes a late answer.
+The call row records `delivered`. The earlier reply-only uncertainty frame
+below remains the legacy path for actions without a declaration.
 
 **[ra]** Every action is framed as real and possibly irreversible, and must
 be requested by the message in `<request>`. At most one action runs per round.
