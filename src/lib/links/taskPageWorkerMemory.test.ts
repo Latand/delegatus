@@ -7,6 +7,8 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-worker-memory-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
 const { TaskPageWorker } = await import("./taskPageWorker");
+const { captureProcessIdentity, processIdentityMayRun } = await import("@/lib/processIdentity");
+const { signalFixtureIdentity } = await import("@/lib/testing/fixtureProcess");
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const LESSON = "Keep the amber ledger readable for every later reader of the fixture";
@@ -64,4 +66,40 @@ test("a job that adds much resident memory is named in the journal by kind and s
     expect(lines.map(line => JSON.parse(String(line).slice("[task-page-worker] memory step ".length)))).toEqual([1, 2].map(served => ({ kind: "filter", addedBytes: expect.any(Number), rssBytes: expect.any(Number), served })));
     expect(lines.join("")).not.toContain("amber");
   } finally { log.mockRestore(); await worker.shutdown(); }
+}, 60_000);
+
+/** Kernel child list of one process, across every thread. */
+const childPids = (pid: number) => fs.readdirSync(`/proc/${pid}/task`).flatMap(tid =>
+  fs.readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number));
+
+test.skipIf(process.platform !== "linux")("shutdown waits for a guardian stalled past the retirement bound and leaves no helper process running", async () => {
+  const worker = new TaskPageWorker({ timeoutMs: 30_000 });
+  let guardian: ReturnType<typeof captureProcessIdentity> | undefined;
+  try {
+    expect((await filter(worker, 0)).value).toBe("job 0: [learned rule]");
+    const guardians = childPids(process.pid).filter(pid => {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      return argv.some(arg => arg.endsWith("helper-lease.mjs")) && argv.includes("task-export");
+    });
+    expect(guardians).toHaveLength(1);
+    guardian = captureProcessIdentity(guardians[0]!);
+    const helpers = childPids(guardian.pid).map(pid => captureProcessIdentity(pid));
+    expect(helpers).toHaveLength(1);
+    // A starved guardian cannot act on its lease yet. Hold it past the
+    // five-second bound a job waits for retirement; shutdown must keep waiting.
+    expect(signalFixtureIdentity(guardian, "SIGSTOP")).toBe(true);
+    let outcome = "pending" as "pending" | "closed" | "refused";
+    const stopping = worker.shutdown().then(() => { outcome = "closed"; }, () => { outcome = "refused"; });
+    await Bun.sleep(5_500);
+    expect(outcome).toBe("pending");
+    expect([guardian, ...helpers].every(identity => processIdentityMayRun(identity))).toBe(true);
+    expect(signalFixtureIdentity(guardian, "SIGCONT")).toBe(true);
+    await stopping;
+    expect(outcome).toBe("closed");
+    // The guardian ended the worker's group before it closed.
+    expect([guardian, ...helpers].filter(identity => processIdentityMayRun(identity))).toEqual([]);
+  } finally {
+    if (guardian) signalFixtureIdentity(guardian, "SIGCONT");
+    await worker.shutdown();
+  }
 }, 60_000);
