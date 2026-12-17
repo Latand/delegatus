@@ -1075,6 +1075,34 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
   return bytes;
 }
 
+/** One bounded walk per physical checkout, which also covers namespace
+ * aliases. Each walk keeps its own visited set and drops it afterwards: only
+ * the checkout roots and the hard-linked identities outlive it. A shared set
+ * of every inode across hundreds of retained checkouts outgrew the sweep
+ * helper's 768 MiB cap. Returns how many checkouts were walked. */
+export async function seedRetainedLinks(roots: readonly Pick<TempSweepRoot, "via" | "anchor" | "path">[], checkouts: readonly string[],
+  measure: (directory: string, seen: Set<string>, includeRoot: boolean, excluded: readonly string[], linkedFiles: Set<string>) => Promise<number>,
+  linked: Set<string>, stillVisible: (root: Pick<TempSweepRoot, "via" | "anchor" | "path">) => boolean = () => true): Promise<number> {
+  const walkedRoots = new Set<string>();
+  let walked = 0;
+  for (const root of roots) {
+    for (const checkout of checkouts) {
+      let identity: string;
+      try {
+        const stat = fs.statSync(root.via + checkout);
+        identity = `${stat.dev}:${stat.ino}`;
+      } catch { continue; }
+      if (walkedRoots.has(identity)) continue;
+      walkedRoots.add(identity);
+      const links = new Set<string>();
+      await measure(root.via + checkout, new Set<string>(), false, [], links);
+      walked++;
+      if (stillVisible(root)) for (const link of links) linked.add(link);
+    }
+  }
+  return walked;
+}
+
 /** Bounded allocation observation for the attempt ledger. */
 export async function measureTempBytes(directory: string): Promise<number> {
   return measureBytes(directory, new Set(), true);
@@ -1500,16 +1528,8 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   }
   // Retained checkouts own their shared file allocations. Seed only hard-link
   // identities; enclosing temp trees still own the checkout directory blocks.
-  // One bounded walk per physical checkout also covers namespace aliases.
-  const seenAccounted = new Set<string>();
-  for (const root of candidates.length ? roots : []) {
-    if (!namespaceStill(root.anchor, procRoot)) continue;
-    for (const checkout of accounted) {
-      const links = new Set<string>();
-      await measure(root.via + checkout, seenAccounted, false, [], links);
-      if (namespaceStill(root.anchor, procRoot)) for (const identity of links) seenAllocations.add(identity);
-    }
-  }
+  if (candidates.length) await seedRetainedLinks(roots.filter(root => namespaceStill(root.anchor, procRoot)), accounted, measure, seenAllocations,
+    root => namespaceStill(root.anchor, procRoot));
   // Nested owned roots receive their own allocations before a parent walk.
   // Strays come after owned names; among strays, trees an agent was recorded
   // using come first, then the oldest.
