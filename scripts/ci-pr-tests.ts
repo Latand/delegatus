@@ -187,7 +187,10 @@ async function runBrowserDriver(root: string, head: string, base: string, file: 
   }
 }
 
-export function parseArguments(args: readonly string[]) {
+type PullRequestTestRequest = { head: string; base: string } & (
+  { browser: string } | { shard: { index: number; count: number } });
+
+export function parseArguments(args: readonly string[]): PullRequestTestRequest {
   const [head, base, mode, value, ...extra] = args;
   const usage = "usage: ci-pr-tests.ts <head-sha> <merge-base-sha> [--shard <k>/<n> | --browser <driver>]";
   if (!head || !base || extra.length || (mode !== undefined && value === undefined)) throw new Error(usage);
