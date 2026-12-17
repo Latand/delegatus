@@ -10,13 +10,16 @@ import { Database } from "bun:sqlite";
 
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { registryHostEvidence } from "@/lib/lifecycle/owners";
+import { livenessProbe } from "@/lib/agent/accountLiveness";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
 import { UNKNOWN_RESET_RECHECK_MS } from "./accountPark";
 import type { RuntimeHostClient } from "./client";
-import { reconcileDeadStructuredRegistryHost } from "./registry";
+import { reconcileDeadStructuredRegistryHost, stopOrphanedStructuredHost, stopTerminalStructuredOrphan } from "./registry";
 import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS } from "./orphanedHost";
 import { materializeStructuredHostAccess, structuredResumeSessionId } from "./structuredSpawn";
@@ -2167,12 +2170,14 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
   owner: ReturnType<typeof captureProcessIdentity>;
   activeTurnRef?: string | null;
   records?: string;
+  sqlite?: boolean;
 }) {
   const sessionId = crypto.randomUUID();
   const cwd = fs.mkdtempSync(path.join(sandbox, `orphan-${engine}-`));
   const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, options.records ?? "");
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined,
+    options.sqlite ? { sqliteMode: "sqlite", sqliteFilename: path.join(cwd, "agent-registry.sqlite") } : { sqliteMode: "off" });
   const conversation = registry.ensureConversation(engine, artifactPath, "default");
   const key = { engine, sessionId } as const;
   registry.upsert({
@@ -2204,6 +2209,121 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
 }
 
 const ORPHAN_ADMITTED_AT = "2026-07-13T00:00:00.000Z";
+
+test.each(["turn", "background", "native"] as const)("a surviving seat keeps its %s work beyond the orphan grace", async work => {
+  const host = orphanFixtureChild();
+  const viewer = orphanFixtureChild();
+  const owner = captureProcessIdentity(viewer.pid!);
+  await stopFixtureTree(viewer);
+  const identity = captureProcessIdentity(host.pid!);
+  const record = work === "background" ? {
+    type: "user", timestamp: ORPHAN_ADMITTED_AT,
+    message: { role: "user", content: [{ tool_use_id: "fixture-job", type: "tool_result", content: "Command running in background with ID: seatjob." }] },
+    toolUseResult: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "seatjob" },
+  } : { type: "assistant", timestamp: ORPHAN_ADMITTED_AT,
+    message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", name: "Read", id: "fixture-tool" }] } };
+  const f = orphanHostFixture("claude", { host: identity, owner, activeTurnRef: work === "turn" ? "seat-turn" : null,
+    records: JSON.stringify(record) + "\n" });
+  try {
+    const project = "seat-survivor-" + work;
+    beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+    completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: f.conversation.id, path: f.artifactPath });
+    const request = { path: f.artifactPath, conversationId: f.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
+    const now = Date.parse(ORPHAN_ADMITTED_AT);
+    for (const at of [now, now + 2 * ORPHANED_HOST_IN_FLIGHT_GRACE_MS]) {
+      await expect(recoverDeadStructuredConversation(request, f.dependencies(at))).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      expect(processIdentityStatus(identity)).toBe("alive");
+      expect(f.spawnCalls()).toBe(0);
+    }
+    // A disconnected stream can also publish a terminal row over the
+    // same live process. The claim retry must respect the same work.
+    f.registry.upsert({ ...f.registry.hostEntry(f.key)!, status: "dead" });
+    expect(await stopTerminalStructuredOrphan(f.registry, f.key)).toBeFalse();
+    expect(processIdentityStatus(identity)).toBe("alive");
+    await stopFixtureTree(host);
+    await expect(recoverDeadStructuredConversation(request, f.dependencies(now + 600_000))).resolves.toMatchObject({ spawned: true });
+    expect(f.spawnCalls()).toBe(1);
+  } finally {
+    f.registry.close();
+    if (host.exitCode === null && host.signalCode === null) await stopFixtureTree(host);
+  }
+});
+
+test.each(["designation", "new work"] as const)("orphan stop checks again before signalling after %s", async change => {
+  const host = orphanFixtureChild();
+  const viewer = orphanFixtureChild();
+  const owner = captureProcessIdentity(viewer.pid!);
+  await stopFixtureTree(viewer);
+  const identity = captureProcessIdentity(host.pid!);
+  const f = orphanHostFixture("claude", { host: identity, owner, records: JSON.stringify({
+    type: "assistant", timestamp: ORPHAN_ADMITTED_AT,
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "done" }] },
+  }) + "\n" });
+  try {
+    const project = "seat-stop-race-" + (change === "designation" ? "start" : "work");
+    const designate = () => {
+      beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+      completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: f.conversation.id, path: f.artifactPath });
+    };
+    if (change === "new work") designate();
+    let changed = false;
+    const stop = await stopOrphanedStructuredHost(f.registry, f.key, {
+      now: () => Date.parse(ORPHAN_ADMITTED_AT), admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
+      recheck: () => {
+        if (change === "designation") designate();
+        else fs.appendFileSync(f.artifactPath, JSON.stringify({ type: "api-request", id: "another" }) + "\n");
+        changed = true;
+      },
+    });
+    expect(changed).toBeTrue();
+    expect(stop.state).toBe("refused");
+    expect(processIdentityStatus(identity)).toBe("alive");
+  } finally {
+    await stopFixtureTree(host);
+    f.registry.close();
+  }
+});
+
+test.each(["same", "successor", "unverified"] as const)("resume cleanup keeps the exact writer fence (%s)", async scenario => {
+  const waiter = orphanFixtureChild();
+  const owner = captureProcessIdentity(process.pid);
+  const f = orphanHostFixture("claude", { host: owner, owner, sqlite: true });
+  const { registry, key, artifactPath } = f;
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, status: "dead", structuredHost: { ...entry.structuredHost!, process: null }, claimOwner: null });
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd: entry.cwd, transport: "structured",
+      purpose: "resume-successor", expectedArtifactPath: artifactPath, conversationId: f.conversation.id,
+      accountId: "default", launchProfile: emptyLaunchProfile({ cwd: entry.cwd, title: "Restore the seat" }) });
+    if (begun.kind !== "created") throw new Error("expected a resume");
+    const id = begun.receipt.launchId;
+    const claim = registry.claimStructuredHost(key, owner, { allowUnhosted: true })!;
+    registry.beginStructuredHostSetup(id, owner, Date.parse(ORPHAN_ADMITTED_AT));
+    registry.recordStructuredHostSetupWaiter(id, owner, captureProcessIdentity(waiter.pid!));
+    await registry.failStructuredSpawnOffLoop(id, "fixture setup stopped", {
+      releaseSetupOwner: owner, resumeClaimEpoch: claim.claimEpoch,
+      setupCleanupEvidence: { cleanupIncomplete: true, cleanupUnresolvedPids: [waiter.pid!],
+        ...(scenario === "unverified" ? { cleanupTreeUnverified: true } : {}) },
+    });
+    const reconcile = () => registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    await reconcile();
+    expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBeUndefined();
+    expect(registry.claimStructuredHost(key, owner)).toBeNull();
+    expect(registryHostEvidence(registry.hostEntry(key), livenessProbe()).state).toBe("gone");
+    if (scenario === "successor") {
+      expect(registry.releaseStructuredHostClaim(key, claim.claimOwner!, claim.claimEpoch)).toBeTrue();
+      expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
+    }
+    await stopFixtureTree(waiter);
+    await reconcile();
+    expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBe(scenario === "unverified" ? undefined : true);
+    expect(registry.hostEntry(key)?.claimOwner).toBe(scenario === "same" ? null : claim.claimOwner);
+    expect(!!registry.claimStructuredHost(key, owner)).toBe(scenario === "same");
+  } finally {
+    if (waiter.exitCode === null && waiter.signalCode === null) await stopFixtureTree(waiter);
+    registry.close();
+  }
+});
 
 test.each(["claude", "codex"] as const)("a %s host whose owner process is gone is stopped and resumed, never handed back as live", async engine => {
   const host = orphanFixtureChild();
