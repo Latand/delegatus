@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ALWAYS_IN_SCOPE, executedPaths } from "./ci-platform-scope";
 import { discover, plan } from "./gate-plan";
 import { isolatedEnvironment } from "./local-gate";
 import { comparatorEnding, nestedComparisonFile, touchedTests } from "./local-gate-tests";
@@ -12,17 +11,6 @@ export const browserDrivers = [
   { file: "src/components/conversation/conversationWindow.browser.test.tsx", flag: "LLV_CONVERSATION_BROWSER_TEST" },
   { file: "src/components/mobile/issue1671Evidence.browser.test.tsx", flag: "LLV_SWIPE_BROWSER_TEST" },
 ];
-// A change to how the drivers are installed or run exercises every driver.
-const sharedBrowserInputs = new Set([...ALWAYS_IN_SCOPE, "test-preload.ts", "scripts/ci-test.ts",
-  "scripts/ci-pr-tests.ts", ".github/workflows/bun-runtime.yml"]);
-
-/** Files that change what a browser draws. The drivers' import closure covers
- * most of `src/lib`; logic there has its own unit tests, so a server, script
- * or library change alone does not start a browser. */
-export function rendersInBrowser(file: string): boolean {
-  if (file.startsWith("src/app/api/")) return false;
-  return /^src\/(?:components|hooks|styles|app|lib\/i18n)\//.test(file) || file.endsWith(".css") || file.startsWith("public/");
-}
 
 /** Chrome's SingletonSocket path must fit `sun_path` (107 bytes on Linux).
  * Under this root the test preload, the gate sandbox and Chrome's own profile
@@ -77,15 +65,7 @@ export function selectPullRequestTests(root: string, head: string, base: string)
   // These suites already have exact-head required owners on every PR where
   // they apply. Avoid charging the scoped selection for the same coverage.
   const touched = omitRequiredOwnerTests(filesFor("touched tests"), !!scope.privacySelfTests?.length);
-  const drawn = changed.filter(rendersInBrowser);
-  const browsers = browserDrivers.filter(({ file }) => {
-    const owner = path.posix.dirname(file) + "/";
-    if (changed.some(changedFile => sharedBrowserInputs.has(changedFile) || changedFile.startsWith(owner))) return true;
-    if (!drawn.length) return false;
-    const inputs = executedPaths(root, [file, "src/app/globals.css"]);
-    return drawn.some(changedFile => inputs.has(changedFile) || changedFile.startsWith("public/"));
-  });
-  return { touched, linux: filesFor("Linux tests"), browsers };
+  return { touched, linux: filesFor("Linux tests") };
 }
 
 /** Deterministic longest-first packing. Comparator fixtures run one at a time
@@ -158,28 +138,43 @@ async function runPullRequestTests(root: string, head: string, base: string, sha
   }
 }
 
-async function runBrowserDriver(root: string, head: string, base: string, file: string) {
+/** One named driver at `head`, for a dispatched run. `base` is the revision
+ * its paired cases compare against; `tests` optionally narrows it by name. */
+export function browserDriverEnvironment(driver: (typeof browserDrivers)[number], base: string, chrome: string,
+  isolated: NodeJS.ProcessEnv, temp: string, evidence: string): NodeJS.ProcessEnv {
+  return {
+    ...isolated, CHROME_BIN: chrome, [driver.flag]: "1", LLV_TEST_STARTUP_HOME: isolated.HOME,
+    LLV_EVIDENCE_DIR: evidence, TMPDIR: temp, CLAUDE_CODE_TMPDIR: temp, LLV_CHROME_TMPDIR: temp,
+    // The conversation driver reads its parser baseline from this revision.
+    LLV_HISTORY_BASE: base,
+    // Paired composer timings need a prebuilt base bundle that only a local
+    // measurement supplies; a hosted run checks the isolation smoke cell.
+    ISOLATION_MODE: isolated.ISOLATION_MODE ?? "smoke",
+  };
+}
+
+async function runBrowserDriver(root: string, head: string, base: string, file: string, tests: string | undefined, budgetMinutes: number) {
   const driver = browserDrivers.find(candidate => candidate.file === file);
   if (!driver) throw new Error(`Unknown browser driver ${file}`);
-  const selected = selectPullRequestTests(root, head, base).browsers.includes(driver);
-  await summarize([`### Browser driver \`${file}\``, "", selected ? "Selected by this change." : "Not selected: no change reaches what it draws."]);
-  if (!selected) return 0;
+  for (const sha of [head, base]) {
+    if (!/^[0-9a-f]{40}$/.test(sha) || git(root, "rev-parse", "--verify", `${sha}^{commit}`).trim() !== sha) {
+      throw new Error("Browser drivers require the head and its resolved base");
+    }
+  }
+  if (git(root, "rev-parse", "HEAD").trim() !== head) throw new Error("Browser driver checkout must be at the head");
+  await summarize([`### Browser driver \`${file}\``, "", `Head \`${head}\`, base \`${base}\`${tests ? `, tests matching \`${tests}\`` : ""}`]);
   const chrome = Bun.which("google-chrome");
-  if (!chrome) throw new Error("The selected browser driver requires Google Chrome");
+  if (!chrome) throw new Error("The browser driver requires Google Chrome");
   const browser = mkdtempSync(path.join(tmpdir(), "pr-browser-"));
   // Chrome's singleton socket lives under TMPDIR, so the driver's temp root
   // stays short and apart from the isolated tree that holds its home and state.
   const temp = shortBrowserTemp();
   try {
-    const browserEnv = isolatedEnvironment(browser, process.env);
     const evidence = path.join(browser, "evidence");
     mkdirSync(evidence);
-    Object.assign(browserEnv, {
-      CHROME_BIN: chrome, [driver.flag]: "1", LLV_TEST_STARTUP_HOME: browserEnv.HOME,
-      LLV_EVIDENCE_DIR: evidence, TMPDIR: temp, CLAUDE_CODE_TMPDIR: temp, LLV_CHROME_TMPDIR: temp,
-    });
-    execFileSync(chrome, ["--version"], { env: browserEnv, stdio: "inherit" });
-    await owned(root, browserEnv, 55 * 60_000, "scripts/ci-test.ts", file, "--", "--timeout=60000");
+    const env = browserDriverEnvironment(driver, base, chrome, isolatedEnvironment(browser, process.env), temp, evidence);
+    execFileSync(chrome, ["--version"], { env, stdio: "inherit" });
+    await owned(root, env, budgetMinutes * 60_000, "scripts/ci-test.ts", file, "--", "--timeout=60000", ...(tests ? ["-t", tests] : []));
     return 0;
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -188,16 +183,25 @@ async function runBrowserDriver(root: string, head: string, base: string, file: 
 }
 
 type PullRequestTestRequest = { head: string; base: string } & (
-  { browser: string } | { shard: { index: number; count: number } });
+  { browser: string; tests?: string; budgetMinutes: number } | { shard: { index: number; count: number } });
 
 export function parseArguments(args: readonly string[]): PullRequestTestRequest {
   const [head, base, mode, value, ...extra] = args;
-  const usage = "usage: ci-pr-tests.ts <head-sha> <merge-base-sha> [--shard <k>/<n> | --browser <driver>]";
-  if (!head || !base || extra.length || (mode !== undefined && value === undefined)) throw new Error(usage);
+  const usage = "usage: ci-pr-tests.ts <head-sha> <base-sha> [--shard <k>/<n> | --browser <driver> [--budget-minutes <m>] [--tests <pattern>]]";
+  if (!head || !base || (mode !== undefined && value === undefined)) throw new Error(usage);
   if (mode === undefined) return { head, base, shard: { index: 0, count: 1 } };
-  if (mode === "--browser") return { head, base, browser: value! };
+  if (mode === "--browser") {
+    let budgetMinutes = 55, tests: string | undefined;
+    for (let at = 0; at < extra.length; at += 2) {
+      const [option, setting] = [extra[at], extra[at + 1]];
+      if (option === "--tests" && setting && tests === undefined) tests = setting;
+      else if (option === "--budget-minutes" && setting && /^[1-9]\d*$/.test(setting)) budgetMinutes = Number(setting);
+      else throw new Error(usage);
+    }
+    return { head, base, browser: value!, budgetMinutes, ...(tests ? { tests } : {}) };
+  }
   const match = mode === "--shard" ? /^([1-9]\d*)\/([1-9]\d*)$/.exec(value!) : null;
-  if (!match || Number(match[1]) > Number(match[2])) throw new Error(usage);
+  if (extra.length || !match || Number(match[1]) > Number(match[2])) throw new Error(usage);
   return { head, base, shard: { index: Number(match[1]) - 1, count: Number(match[2]) } };
 }
 
@@ -206,7 +210,7 @@ if (import.meta.main) {
     const request = parseArguments(process.argv.slice(2));
     const root = path.resolve(".");
     process.exitCode = "browser" in request
-      ? await runBrowserDriver(root, request.head, request.base, request.browser)
+      ? await runBrowserDriver(root, request.head, request.base, request.browser, request.tests, request.budgetMinutes)
       : await runPullRequestTests(root, request.head, request.base, request.shard);
   } catch (error) {
     const ending = comparatorEnding(error);
