@@ -85,8 +85,11 @@ for (const failure of ["unstructured 400", "different 400 code", "lost repair ac
       const result = await completeRelayRequest(relay, "format_delivery_boundary", body, () => until,
         undefined, undefined, undefined, undefined, undefined, undefined, context);
       if (failure === "lost repair acknowledgement") {
-        expect(result).toEqual({ body: repaired, delivery: "unconfirmed", formatRepaired: true });
-        expect(raw).toEqual([JSON.stringify(body), JSON.stringify(repaired), JSON.stringify(repaired)]);
+        // The structured refusal of the replay proves the repair did not
+        // settle, so the one plain fallback follows and the second refusal stops.
+        const plain: typeof body = { ...body, answer: { action: "reply", text: "😀 Person has an update.", reply_to: "m1", format: "plain", buttons: [] } };
+        expect(result).toEqual({ body: plain, delivery: "refused", formatRepaired: true, refusalCode: "malformed" });
+        expect(raw).toEqual([JSON.stringify(body), JSON.stringify(repaired), JSON.stringify(repaired), JSON.stringify(plain)]);
       } else if (failure === "invalid format after repair") {
         expect(result).toEqual({ body: repaired, delivery: "refused", formatRepaired: true });
         expect(posted).toEqual([body, repaired]);
@@ -102,6 +105,93 @@ for (const failure of ["unstructured 400", "different 400 code", "lost repair ac
     } finally { await server.close(); }
   });
 }
+
+for (const replayAnswer of ["invalid format", "malformed", "rate limit", "already completed", "unstructured 400"] as const) {
+  test(`completion after an unanswered attempt handles a replay answered by ${replayAnswer}`, async () => {
+    const { request, body } = formatFixture();
+    if (replayAnswer === "invalid format") delete body.answer.mentions;
+    const posted: unknown[] = [];
+    const raw: string[] = [];
+    const server = await startTestRelay((_req, received, bytes) => {
+      posted.push(received);
+      raw.push(bytes!.toString());
+      if (posted.length === 1) return { drop: true };
+      if (posted.length > 2) return completionAck;
+      switch (replayAnswer) {
+        case "invalid format": return { status: 422, body: { error: { code: "invalid_format" } } };
+        case "malformed": return malformedCompletion;
+        case "rate limit": return { status: 429, body: { error: { code: "rate_limited", retry_after_s: 0 } } };
+        case "already completed": return { status: 409, body: { error: { code: "already_completed" } } };
+        case "unstructured 400": return { status: 400, raw: Buffer.from("proxy error") };
+      }
+    });
+    const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+    const until = Date.now() + 5000;
+    const context = answerCapabilities(request, "");
+    try {
+      const result = await completeRelayRequest(relay, "format_replay_refusal", body, () => until,
+        undefined, undefined, undefined, undefined, undefined, undefined, context);
+      const replay = JSON.stringify(body);
+      if (replayAnswer === "invalid format") {
+        const plain: typeof body = { ...body, answer: { action: "reply", text: body.answer.text, reply_to: "m1", format: "plain", buttons: [] } };
+        expect(result).toEqual({ body: plain, delivery: "accepted" });
+        expect(raw).toEqual([replay, replay, JSON.stringify(plain)]);
+      } else if (replayAnswer === "malformed") {
+        const repaired = { ...body, answer: { ...body.answer } };
+        delete repaired.answer.mentions;
+        expect(result).toEqual({ body: repaired, delivery: "accepted", formatRepaired: true });
+        expect(raw).toEqual([replay, replay, JSON.stringify(repaired)]);
+      } else if (replayAnswer === "rate limit") {
+        expect(result).toEqual({ body, delivery: "accepted" });
+        expect(raw).toEqual([replay, replay, replay]);
+      } else {
+        expect(result).toEqual({ body, delivery: "unconfirmed" });
+        expect(raw).toEqual([replay, replay]);
+      }
+    } finally { await server.close(); }
+  });
+}
+
+test("completion sends no second copy of a plain fallback the revalidation already produced", async () => {
+  const { request, body } = formatFixture();
+  body.answer.text = "😀 Person has an **update**.\n\nSecond paragraph.";
+  request.input.format = { ...request.input.format!, max_blocks: 1 };
+  const raw: string[] = [];
+  const server = await startTestRelay((_req, _received, bytes) => {
+    raw.push(bytes!.toString());
+    return malformedCompletion;
+  });
+  const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+  const until = Date.now() + 5000;
+  const plain: typeof body = { ...body, answer: { action: "reply", text: "😀 Person has an update.\n\nSecond paragraph.",
+    reply_to: "m1", format: "plain", buttons: [] } };
+  try {
+    const result = await completeRelayRequest(relay, "format_plain_once", body, () => until,
+      undefined, undefined, undefined, undefined, undefined, undefined, answerCapabilities(request, ""));
+    expect(result).toEqual({ body: plain, delivery: "refused", formatRepaired: true, refusalCode: "malformed" });
+    expect(raw).toEqual([JSON.stringify(body), JSON.stringify(plain)]);
+  } finally { await server.close(); }
+});
+
+test("completion answers a length refusal of the repaired body with the plain resend", async () => {
+  const { request, body } = formatFixture();
+  const repaired = { ...body, answer: { ...body.answer } };
+  delete repaired.answer.mentions;
+  const plain: typeof body = { ...body, answer: { action: "reply", text: body.answer.text, reply_to: "m1", format: "plain", buttons: [] } };
+  const raw: string[] = [];
+  const server = await startTestRelay((_req, _received, bytes) => {
+    raw.push(bytes!.toString());
+    return raw.length === 1 ? malformedCompletion : raw.length === 2 ? { status: 413, body: { error: { code: "too_large" } } } : completionAck;
+  });
+  const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+  const until = Date.now() + 5000;
+  try {
+    const result = await completeRelayRequest(relay, "format_repair_length", body, () => until,
+      undefined, undefined, undefined, undefined, undefined, undefined, answerCapabilities(request, ""));
+    expect(result).toEqual({ body: plain, delivery: "accepted", formatRepaired: true });
+    expect(raw).toEqual([JSON.stringify(body), JSON.stringify(repaired), JSON.stringify(plain)]);
+  } finally { await server.close(); }
+});
 
 for (const revokeAt of [1, 2]) {
   test(`completion rechecks owner authority after malformed refusal ${revokeAt}`, async () => {

@@ -31,6 +31,10 @@ export async function completeRelayRequest(
   let attachmentRemoved = false;
   let attachmentFallbackUsed = false;
   let unresolved = false;
+  // A repairable reply whose last attempt got no answer. The next attempt
+  // replays the same bytes; only a complete structured refusal of that
+  // replay, other than already_completed, proves the variant did not settle.
+  let replaying = false;
   let tooLong = false;
   let formatAttempt: "original" | "revalidated" | "plain" = "original";
   const result = (delivery: RelayAnswerDelivery) => ({ body, delivery, ...(tooLong ? { tooLong: true as const } : {}),
@@ -56,7 +60,7 @@ export async function completeRelayRequest(
     return true;
   };
   let refusalCode: string | undefined;
-  const refused = () => ({ ...result(unresolved ? "unconfirmed" : "refused"),
+  const refused = () => ({ ...result(unresolved || replaying ? "unconfirmed" : "refused"),
     ...(refusalCode ? { refusalCode } : {}) });
   const authorizedBody = () => {
     if ((body.outcome === "answered" || body.outcome === "declined" && body.reason === "handoff")
@@ -95,6 +99,11 @@ export async function completeRelayRequest(
         if (error.status === 409 && error.code === "lease_lost") refusalCode = error.code;
         if (allowOwnerReply && error.status === 409 && error.code === "already_completed") return result("unconfirmed");
         if (unresolved && error.status >= 400 && error.status < 500) return refused();
+        if (replaying && error.status >= 400 && error.status < 500 && error.status !== 429) {
+          if (error.status === 409 && error.code === "already_completed" || responseStatus !== error.status || !error.payload)
+            return result("unconfirmed");
+          replaying = false;
+        }
         if (repairContext && body.outcome === "answered" && error.status === 400 && error.code === "malformed") {
           // A complete, structured service refusal proves that this variant
           // did not settle. A parser error can also have code "malformed".
@@ -102,7 +111,8 @@ export async function completeRelayRequest(
           refusalCode = "malformed";
           if (formatAttempt === "plain" || tooLong || downgraded && !attachmentRemoved) return refused();
           if (formatAttempt === "revalidated") {
-            if (!plainReply(body, refusal)) return refused();
+            // A body that is already the plain fallback is not sent again.
+            if (isPlainFallback(body.answer) || !plainReply(body, refusal)) return refused();
             formatAttempt = "plain";
           } else {
             const { answer } = body;
@@ -123,7 +133,7 @@ export async function completeRelayRequest(
           continue;
         }
         if (tooLong && error.status >= 400 && error.status < 500 && error.status !== 429) return refused();
-        if (formatAttempt !== "original" && [413, 415, 422].includes(error.status)) return refused();
+        if (formatAttempt !== "original" && [415, 422].includes(error.status)) return refused();
         if (plainKeyboard && body.outcome === "answered" && (error.status === 413 || error.status === 415
           || error.status === 400 && error.code === "malformed" || error.status === 422 && error.code === "invalid_format")) {
           downgraded = true;
@@ -182,14 +192,20 @@ export async function completeRelayRequest(
         if ([400, 401, 404, 409, 413, 426].includes(error.status)) return refused();
       }
       // An uncertain delivery keeps the same variant on retries.
-      unresolved ||= !!allowOwnerReply || choiceKeyboard || plainKeyboard
-        || !!repairContext && (responseStatus !== 429 || !(error instanceof ExternalRelayError) || error.status !== 429);
+      unresolved ||= !!allowOwnerReply || choiceKeyboard || plainKeyboard;
+      replaying ||= !!repairContext && !(error instanceof ExternalRelayError && responseStatus === error.status
+        && error.status >= 400 && error.status < 500 && (error.status === 429 || !!error.payload));
       if (Date.now() >= until()) return result("unconfirmed");
       if (body.outcome === "answered" && (body.answer.format !== undefined || tooLong) && error instanceof ExternalRelayError && error.status === 429 && error.retryAfterSeconds !== null) wait = Math.max(1, error.retryAfterSeconds * 1000);
       await new Promise(resolve => setTimeout(resolve, Math.min(wait, Math.max(0, until() - Date.now()))));
       wait = Math.min(wait * 2, 5000);
     }
   }
+}
+
+function isPlainFallback(answer: ReplyCompletion["answer"]): boolean {
+  return answer.format === "plain" && !answer.buttons?.length && !answer.choice_buttons && !answer.mentions?.length
+    && !answer.attachments?.length && !hasActiveMediaReference(answer.text);
 }
 
 function hasActiveMediaReference(text: string): boolean {

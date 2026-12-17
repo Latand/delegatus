@@ -13,8 +13,12 @@ A confirmed 400 `malformed` permits one repair. Remove all mention
 annotations, preserve `reply_to`, and check the reply against `input.format`.
 Keep the rich format when it passes those checks. A second confirmed 400
 `malformed` permits one final plain fallback without annotations, subject to
-the plain text limit. A lost acknowledgement permits replay of the same body
-under the same lease. The validation-before-settlement and byte-digest checks
+the plain text limit. A fallback that revalidation already produced is not
+sent again. A lost acknowledgement permits replay of the same body under the
+same lease. A complete structured refusal of that replay proves the body did
+not settle, so the rules in §7.4 then apply to it. A replay answered with 409
+`already_completed`, or with an incomplete or unstructured refusal, ends with
+delivery unconfirmed and no changed body. The validation-before-settlement and byte-digest checks
 are in `relay_v1.py` and `relay_protocol.py` at receiver revision
 `0f1ca74c6eb5323af988902183a8c774e9a14c52`.
 
