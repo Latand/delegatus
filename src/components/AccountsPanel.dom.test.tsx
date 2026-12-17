@@ -1686,6 +1686,23 @@ test("the open row sets the reserve and its hours through the operator route, an
   } finally { globalThis.fetch = saved; }
 });
 
+test("a Claude row sets its reserve on the Claude engine through the same control", async () => {
+  const patches: unknown[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    patches.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "claude", refresh: async () => true }), "header");
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "ceiling:85");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(patches).toEqual([{ engine: "claude", accountId: "acc-a", reserve: { shape: "ceiling", percent: 85, daytime: null } }]);
+  } finally { globalThis.fetch = saved; }
+});
+
 test("a refused reserve save shows an alert and returns the choice to what is on record", async () => {
   const saved = globalThis.fetch;
   globalThis.fetch = (async () => new Response(JSON.stringify({ error: "only the operator may change an account reserve" }), { status: 403, headers: { "content-type": "application/json" } })) as typeof fetch;

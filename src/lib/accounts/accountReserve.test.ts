@@ -191,3 +191,39 @@ test("installed statuses read the day start from the limits history", () => {
   expect(statuses.get("main")).toMatchObject({ todaySpend: 10, blocks: true });
   expect(accountReserveStatuses("copilot", ["main"], [], NOW, null, [reserve("pace", 5)]).size).toBe(0);
 });
+
+test("the operator's three settings hold on either engine: a night ceiling, a pace floor and an always-on ceiling", () => {
+  const DAY = Date.parse("2026-12-17T10:00:00.000Z"); // 12:00 in Kyiv
+  const NEXT_DAYTIME = Date.parse("2026-12-17T06:00:00.000Z"); // 08:00 in Kyiv
+  const at = (accountId: string, used: number, engine: "claude" | "codex", now = NOW) => reading(accountId, used, { engine, now });
+  const forEngine = (engine: "claude" | "codex", value: AccountReserve): AccountReserve => ({ ...value, engine });
+  for (const engine of ["claude", "codex"] as const) {
+    // An 85 % weekly ceiling at night only: blocks at 02:05, lifts at 08:00, spends freely by day.
+    const night = forEngine(engine, reserve("ceiling", 85, { start: 8, end: 23 }, "night"));
+    const blocked = evaluateAccountReserve(night, at("night", 86, engine), NOW, evaluation());
+    expect(blocked).toMatchObject({ engine, active: true, blocks: true, until: Math.floor(NEXT_DAYTIME / 1_000) });
+    expect(blocked.reason).toContain(`${engine} account night`);
+    expect(evaluateAccountReserve(night, at("night", 86, engine, DAY), DAY, evaluation())).toMatchObject({ active: false, blocks: false });
+
+    // Reach the reset with at least 5 % left: a daily pace, and a hard stop at 95 %.
+    const paced = forEngine(engine, reserve("pace", 5, null, "paced"));
+    expect(evaluateAccountReserve(paced, at("paced", 96, engine), NOW, evaluation(96))).toMatchObject({ blocks: true, until: RESET });
+    expect(evaluateAccountReserve(paced, at("paced", 40, engine), NOW, evaluation(40))).toMatchObject({ blocks: false, todaySpend: 0 });
+
+    // Never chosen once less than 15 % of the week remains, day or night.
+    const always = forEngine(engine, reserve("ceiling", 85, null, "always"));
+    expect(evaluateAccountReserve(always, at("always", 85.5, engine), NOW, evaluation())).toMatchObject({ blocks: true, until: RESET });
+    expect(evaluateAccountReserve(always, at("always", 85.5, engine, DAY), DAY, evaluation())).toMatchObject({ active: true, blocks: true });
+    expect(evaluateAccountReserve(always, at("always", 84, engine, DAY), DAY, evaluation())).toMatchObject({ blocks: false });
+  }
+});
+
+test("a Claude reserve is stored beside a Codex reserve on the same account id and evaluated on its own engine", () => {
+  setAccountReserve("codex", "shared", { shape: "ceiling", percent: 85, daytime: null });
+  setAccountReserve("claude", "shared", { shape: "ceiling", percent: 85, daytime: null });
+  expect(accountReserves().map(item => item.engine).sort()).toEqual(["claude", "codex"]);
+  const claude = accountReserveStatuses("claude", ["shared"], [reading("shared", 90, { engine: "claude" })], NOW);
+  const codex = accountReserveStatuses("codex", ["shared"], [reading("shared", 50)], NOW);
+  expect(claude.get("shared")).toMatchObject({ engine: "claude", blocks: true });
+  expect(codex.get("shared")).toMatchObject({ engine: "codex", blocks: false });
+});

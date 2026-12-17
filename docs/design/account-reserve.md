@@ -3,7 +3,9 @@
 The operator can keep part of an account's weekly window away from automatic
 selection. The reserve extends the per-project weekly ceiling
 (`src/lib/accounts/usageCeiling.ts`) to the account itself in every project.
-The code is in `src/lib/accounts/accountReserve.ts`.
+The code is in `src/lib/accounts/accountReserve.ts`. A reserve belongs to one
+account on one engine, Claude or Codex, and applies in every project. The same
+account id on the other engine carries its own reserve, or none.
 
 ## Shapes
 
@@ -24,6 +26,13 @@ window of the launched model. On Claude that includes the model's own weekly
 window. A weekly reading names a lower bound until its reset, however old the
 reading is. A reading without a future reset counts only while it is fresh and
 live.
+
+Three typical settings, each chosen per account in the accounts panel:
+
+- an 85 % ceiling with the default daytime hours: nights keep the last 15 %;
+- a 5 % pace: the account reaches its weekly reset with at least 5 % left;
+- an 85 % ceiling at all hours: the account is never chosen once less than
+  15 % of its week remains.
 
 ## Daytime window
 
@@ -66,7 +75,7 @@ the damage. A damaged entry never stops selection on every account.
 
 ## Out of scope
 
-Automatic moves to another engine are out of scope. A Codex-only role whose
-accounts are all held parks with the reserve's reason. Moving a role to Claude
-is a role-registry decision. Transferring reserves between installs is also
-out of scope.
+Automatic moves to another engine are out of scope. A role limited to one
+engine, Codex or Claude, whose accounts are all held parks with the reserve's
+reason. Moving a role to the other engine is a role-registry decision.
+Transferring reserves between installs is also out of scope.

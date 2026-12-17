@@ -707,3 +707,26 @@ test("the installed reserve record is read when no verdicts are passed", () => {
   const statuses = accountReserveStatuses("codex", [RESERVED, SPARE], observations, NOW, null, reserves);
   expect(selectProjectAccount(codexInput(observations, [], { reserves: statuses }))).toEqual({ kind: "available", accountId: SPARE });
 });
+
+test("Claude-only work moves to another Claude account past a reserve, and parks with the reason when none has room", () => {
+  const claudeWeekly = (accountId: string, used: number): DurableQuotaObservation => {
+    const sample = observation(accountId, 5, CEILING_RESET);
+    sample.limits!.weekly = { usedPercent: used, resetsAt: CEILING_RESET };
+    return sample;
+  };
+  const stored = (accountId: string) => ({ engine: "claude" as const, accountId, shape: "ceiling" as const, percent: 85, daytime: null, updatedAt: "2026-08-30T00:00:00.000Z" });
+  const observations = [claudeWeekly(RESERVED, 88), claudeWeekly(SPARE, 60)];
+  const input = (reserves: ReadonlyMap<string, ReserveStatus>) => ({
+    project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS, observations, bindings: [binding(RESERVED), binding(SPARE)], preferredId: RESERVED, now: NOW, reserves,
+  });
+  const one = accountReserveStatuses("claude", [RESERVED, SPARE], observations, NOW, null, [stored(RESERVED)]);
+  expect(selectProjectAccount(input(one))).toEqual({ kind: "available", accountId: SPARE });
+  // A Codex reserve on the same id never fences Claude work.
+  const codexOnly = accountReserveStatuses("claude", [RESERVED, SPARE], observations, NOW, null, [{ ...stored(RESERVED), engine: "codex" as const }]);
+  expect(codexOnly.size).toBe(0);
+  const spentSpare = [claudeWeekly(RESERVED, 88), claudeWeekly(SPARE, 86)];
+  const both = accountReserveStatuses("claude", [RESERVED, SPARE], spentSpare, NOW, null, [stored(RESERVED), stored(SPARE)]);
+  const parked = selectProjectAccount({ ...input(both), observations: spentSpare });
+  expect(parked).toMatchObject({ kind: "exhausted", allowedAccountIds: [RESERVED, SPARE], reserve: { accountIds: [RESERVED, SPARE] } });
+  expect(parked.kind === "exhausted" && parked.reserve?.reason).toContain("claude account");
+});
