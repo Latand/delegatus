@@ -3714,6 +3714,12 @@ export async function spawnStructuredConversation(
         });
       });
       adoptionClaim = await claimResume();
+      if (!adoptionClaim && claimDecision.refusal === "writer-owned") {
+        // A previous setup may have finished draining since its failure.
+        // Reconcile under its original fences before retrying this claim.
+        await input.registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
+        adoptionClaim = await claimResume();
+      }
       /* Retire the exact orphan custody before retrying a refused claim.
          Terminal rows can still record a live engine (#2790); a nonterminal
          row qualifies only with a proven-dead engine. The termination ladder
@@ -4299,7 +4305,20 @@ export async function spawnStructuredConversation(
             || error instanceof StructuredSessionMaterializationError);
         settlingUnstagedFailure = input.receipt.purpose === "launch" && hostStartRequested
           && !key && !adoptionClaim && !nativeSetupPending;
-        if (cleanupError !== null && !transcriptFailureMustSettle && !settlingUnstagedFailure) throw error;
+        if (cleanupError !== null && !transcriptFailureMustSettle && !settlingUnstagedFailure) {
+          if (!key && !nativeSetupPending && adoptionClaim && foregroundAdmissionOwner
+            && input.receipt.purpose === "resume-successor") {
+            // Terminalize this attempt without releasing a possibly live tree.
+            // Reconciliation can release only this exact writer after proof.
+            await input.registry.failStructuredSpawnOffLoop(operationId, failureReason, {
+              releaseSetupOwner: foregroundAdmissionOwner, setupCleanupEvidence,
+              resumeClaimEpoch: adoptionClaim.claimEpoch,
+              recoveryFence: (_file, receipt) => receipt.state === "starting" && !receipt.key
+                && !!receipt.admissionOwner && sameRecordedProcessIdentity(receipt.admissionOwner, foregroundAdmissionOwner),
+            });
+          }
+          throw error;
+        }
         let failedEntry: AgentRegistryEntry | null = null;
         let failedIdentity = resumeIdentity;
         if (key) {
