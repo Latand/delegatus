@@ -156,12 +156,14 @@ function LegatusAnswers({ answers }: { answers: AnswerLog | null }) {
  * switch is in; the body says what that means now (switch off, on with a seat,
  * on with no seat running), what stays with the operator and how many answers
  * Legatus has given; the answers themselves are listed in «Answered for you»
- * under it. With no seat the block opens by itself, beside «Start Legatus», so
- * both facts are on the first screen.
+ * under it. It is closed on arrival in every state: its summary already names
+ * the mode, so with no seat the two facts stand together («Legatus is not
+ * running» and «… · on») beside «Start Legatus», and an open body would push
+ * the first waiting form out of the not-started placeholder's fixed height.
  */
 export function LegatusAutonomy({ seat }: { seat: boolean }) {
   const { t } = useLocale();
-  const [open, setOpen] = useState(!seat);
+  const [open, setOpen] = useState(false);
   const { mode, policy, answers } = useLegatusAutonomy(open);
   const path = `${t("headerMenu.settings")} → ${t("settings.section.roles")}`;
   const switchName = t("settings.legatus.label");

@@ -182,16 +182,20 @@ test("on with an issue-report policy that is on names the exception; a policy th
   }
 });
 
-test("on with no seat running says both facts, is open on arrival, and is drawn beside the start action in the not-started screen", async () => {
+test("on with no seat running names the mode while closed, says both facts once open, and is drawn beside the start action in the not-started screen", async () => {
   installation = { legatus: { enabled: true }, policy: null, answers: 0 };
   const host = await render(withOrigin(<LegatusAutonomy seat={false} />));
-  expect(block(host).open).toBe(true);
   await until(() => block(host).getAttribute("data-legatus-autonomy") === "on");
+  /* Closed on arrival, as with a seat: the summary names the mode beside «Legatus is not running». */
+  expect(block(host).open).toBe(false);
+  expect(summary(host)).toBe(translate("en", "legatus.autonomy.summaryMode", { mode: translate("en", "legatus.autonomy.mode.on") }));
+  await open(host);
   await until(() => lines(host).includes("stays"));
   expect(block(host).getAttribute("data-legatus-autonomy-seat")).toBe("none");
   expect(lines(host)).toEqual(["on-no-seat", "stays"]);
   expect(host.querySelector('[data-legatus-autonomy-line="on-no-seat"]')!.textContent).toBe(translate("en", "legatus.autonomy.onNoSeat"));
   await unmount();
+  calls.length = 0;
 
   const screen = await render(
     <LegatusScreen files={[]} projectDisplayNames={{}} needsByProject={new Map()} waitingCount={0} now={Date.parse("2026-12-01T12:00:00.000Z")}
@@ -200,6 +204,10 @@ test("on with no seat running says both facts, is open on arrival, and is drawn 
   const face = screen.querySelector("[data-legatus-not-started]")!;
   await until(() => face.querySelector("[data-legatus-autonomy]")?.getAttribute("data-legatus-autonomy") === "on");
   expect(face.querySelector("[data-legatus-autonomy]")!.getAttribute("data-legatus-autonomy-seat")).toBe("none");
+  expect(face.textContent).toContain(translate("en", "legatus.notStarted.title"));
+  expect((face.querySelector("[data-legatus-autonomy]") as HTMLDetailsElement).open).toBe(false);
+  /* Closed, the block reads the switch alone; the log waits until it opens. */
+  expect(calls.filter((call) => call.url.startsWith("/api/legatus/decisions"))).toHaveLength(0);
   /* The start action is still there and still works. */
   const start = face.querySelector("[data-legatus-start]") as HTMLButtonElement;
   expect(start.disabled).toBe(false);

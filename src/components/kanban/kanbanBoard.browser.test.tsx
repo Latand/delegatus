@@ -42699,14 +42699,17 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    *                  three lines)
    *
    * At 390, 820, 1100 and 1440 px, en and uk, light and dark, over a log whose
-   * questions wrap. Each frame is read before it is shot: the mode in the
-   * summary, the lines the state allows and no others, the answer count and no
-   * answer of the log inside the block (they are listed in «Answered for
-   * you»), every text range inside the block and the window, and no sideways
-   * scroll. With no seat, «Start Legatus» (its box and its text range) and the
-   * first waiting form of «Needs you» lie wholly inside their section: inside
-   * every box between them and the section that clips, the section's own
-   * included, so a fixed-height placeholder that pushes either out fails.
+   * questions wrap. Each frame is read twice. On arrival (`<tag>.png`): the
+   * block is closed, its summary names the mode, and with no seat «Start
+   * Legatus» (its box and its text range) and the first waiting form of «Needs
+   * you» lie wholly inside their section: inside every box between them and
+   * the section that clips, the section's own included, so a fixed-height
+   * placeholder that pushes either out fails. Opened (`<tag>-open.png`,
+   * `<tag>-block.png`): the lines the state allows and no others, the answer
+   * count and no answer of the log inside the block (they are listed in
+   * «Answered for you»), every text range inside the block and the window,
+   * and no sideways scroll; where the opened block leaves the first form is
+   * recorded in `readings.json`, not judged.
    *
    *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
@@ -42733,8 +42736,8 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
     try {
       for (const state of STATES) for (const size of WIDTHS) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
         const tag = `${state.name}-${size.width}-${lang}-${theme}`;
-        const opened = await openFixture(browser, `${server.base}?lang=${lang}&${state.query}&scenario=forms&forms=2&answers=7`, size, theme, lang, "reduce", size.width < 500);
-        const { page } = opened;
+        const openedPage = await openFixture(browser, `${server.base}?lang=${lang}&${state.query}&scenario=forms&forms=2&answers=7`, size, theme, lang, "reduce", size.width < 500);
+        const { page } = openedPage;
         const fail = (what: string) => failures.push(`${tag}: ${what}`);
         try {
           /* Phone layout opens Legatus from the project list; a desktop layout from the attention count. */
@@ -42751,31 +42754,17 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           const block = page.locator("[data-legatus-autonomy]");
           await block.waitFor({ timeout: 20_000 });
           await page.waitForFunction(() => document.querySelector("[data-legatus-autonomy]")?.getAttribute("data-legatus-autonomy") !== "reading", undefined, { timeout: 10_000 });
-          if (!(await block.evaluate((node) => (node as HTMLDetailsElement).open))) await page.locator("[data-legatus-autonomy] summary").click();
-          await page.waitForSelector("[data-legatus-answers-count]", { timeout: 10_000 });
-          await page.waitForFunction((count) => document.querySelectorAll("[data-legatus-autonomy-line]").length === count, state.lines.length, { timeout: 10_000 });
-          await page.waitForSelector("[data-legatus-column] [data-decision-row]", { timeout: 10_000 });
-          await block.scrollIntoViewIfNeeded();
+          await page.waitForSelector("[data-legatus-column] [data-decision-review], [data-legatus-column] [data-decision-row]", { timeout: 10_000 });
           await page.waitForTimeout(300);
-          const reading = await page.evaluate(() => {
-            const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
-            const rootBox = root.getBoundingClientRect();
-            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
-            const cut: Array<{ text: string; left: number; right: number }> = [];
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (!node.textContent?.trim()) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const box = range.getBoundingClientRect();
-              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
-            }
-            /*
-             * Vertical fit: the part of a box its section lets show is the
-             * section's box cut by every box between them that clips. A box
-             * height above zero proves nothing; a button pushed under the
-             * placeholder's lower edge still has its height.
-             */
+          /*
+           * Vertical fit: the part of a box its section lets show is the
+           * section's box cut by every box between them that clips. A box
+           * height above zero proves nothing; a button pushed under the
+           * placeholder's lower edge still has its height. The first waiting
+           * form is the list's first entry, open (the newest form opens by
+           * itself) or folded.
+           */
+          const measureFit = () => page.evaluate(() => {
             const clips = (node: Element) => { const style = getComputedStyle(node); return style.overflowY !== "visible" || style.overflowX !== "visible"; };
             const shown = (node: Element) => {
               const section = node.closest("section");
@@ -42802,41 +42791,73 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
                 whole: inside(box) && (!textBox || inside(textBox)),
               };
             };
+            const root = document.querySelector<HTMLDetailsElement>("[data-legatus-autonomy]")!;
             const start = document.querySelector<HTMLButtonElement>("[data-legatus-start]");
-            const firstForm = document.querySelector("[data-legatus-column] [data-decision-row]");
+            const firstForm = document.querySelector("[data-legatus-column] [data-decision-review], [data-legatus-column] [data-decision-row]");
+            return {
+              open: root.open,
+              summary: root.querySelector("summary")?.textContent?.trim() ?? "",
+              start: start ? { ...fit(start, true), enabled: !start.disabled } : null,
+              firstForm: firstForm ? { kind: firstForm.hasAttribute("data-decision-review") ? "open" : "folded", ...fit(firstForm) } : null,
+            };
+          });
+          /* On arrival: the block is closed in every state, its summary names the mode, and with no seat «Start Legatus» and the first waiting form lie whole inside their section. */
+          const arrival = await measureFit();
+          if (arrival.open) fail("the block is open on arrival");
+          if (arrival.summary !== translate(lang, "legatus.autonomy.summaryMode", { mode: translate(lang, state.mode === "on" ? "legatus.autonomy.mode.on" : "legatus.autonomy.mode.off") })) fail(`summary «${arrival.summary}»`);
+          if (state.seat === "none" && !(arrival.start?.whole && arrival.start.enabled)) fail(`the start action is not whole inside its section ${JSON.stringify(arrival.start)}`);
+          if (state.seat === "none" && !arrival.firstForm?.whole) fail(`the first waiting form is not whole inside its section ${JSON.stringify(arrival.firstForm)}`);
+          if (state.seat === "running" && arrival.start) fail("a running seat still offers the start action");
+          await page.screenshot({ path: path.join(OUT, `${tag}.png`) });
+          /* Opened: its lines, its count and none of the log's answers, every text range inside the block and the window. */
+          await page.locator("[data-legatus-autonomy] summary").click();
+          await page.waitForSelector("[data-legatus-answers-count]", { timeout: 10_000 });
+          await page.waitForFunction((count) => document.querySelectorAll("[data-legatus-autonomy-line]").length === count, state.lines.length, { timeout: 10_000 });
+          await block.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate(() => {
+            const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const rootBox = root.getBoundingClientRect();
+            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
+            const cut: Array<{ text: string; left: number; right: number }> = [];
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (!node.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const box = range.getBoundingClientRect();
+              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            }
             return {
               mode: root.getAttribute("data-legatus-autonomy"),
               seat: root.getAttribute("data-legatus-autonomy-seat"),
-              open: (root as HTMLDetailsElement).open,
-              summary: root.querySelector("summary")?.textContent?.trim() ?? "",
               lines: [...root.querySelectorAll("[data-legatus-autonomy-line]")].map((line) => line.getAttribute("data-legatus-autonomy-line")),
               count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
               answers: root.querySelectorAll("[data-legatus-answer]").length,
+              text: root.textContent ?? "",
               cut,
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
-              start: start ? { ...fit(start, true), enabled: !start.disabled } : null,
-              firstForm: fit(firstForm),
             };
           });
-          readings[tag] = { ...reading, pageErrors: opened.pageErrors };
-          if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+          /* Recorded, not judged: what the operator's own opening of the block leaves of the first form. */
+          const opened = await measureFit();
+          readings[tag] = { arrival, ...reading, text: undefined, opened, pageErrors: openedPage.pageErrors };
+          if (openedPage.pageErrors.length) fail(`page errors ${openedPage.pageErrors.join("; ")}`);
           if (reading.mode !== state.mode) fail(`mode ${reading.mode}`);
           if (reading.seat !== state.seat) fail(`seat ${reading.seat}`);
-          if (reading.summary !== translate(lang, "legatus.autonomy.summaryMode", { mode: translate(lang, state.mode === "on" ? "legatus.autonomy.mode.on" : "legatus.autonomy.mode.off") })) fail(`summary «${reading.summary}»`);
           if (JSON.stringify(reading.lines) !== JSON.stringify(state.lines)) fail(`lines ${JSON.stringify(reading.lines)}`);
           if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
+          /* The log's questions (one wraps over several lines) belong to «Answered for you», never to the block. */
+          for (const question of ["Which cache should the catalog use?", "Який кеш обрати для каталогу?", "Move the nightly rebuild", "Перенести нічне перевбудовування"]) if (reading.text.includes(question)) fail(`the block lists the log's answer «${question}»`);
           if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
           if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
-          if (state.seat === "none" && !(reading.start?.whole && reading.start.enabled)) fail(`the start action is not whole inside its section ${JSON.stringify(reading.start)}`);
-          if (state.seat === "none" && !reading.firstForm?.whole) fail(`the first waiting form is not whole inside its section ${JSON.stringify(reading.firstForm)}`);
-          if (state.seat === "running" && reading.start) fail("a running seat still offers the start action");
-          await page.screenshot({ path: path.join(OUT, `${tag}.png`) });
+          await page.screenshot({ path: path.join(OUT, `${tag}-open.png`) });
           await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
         } catch (error) {
           await page.screenshot({ path: path.join(OUT, `${tag}-failed.png`) }).catch(() => {});
           fail(error instanceof Error ? error.message : String(error));
-        } finally { await opened.context.close(); }
+        } finally { await openedPage.context.close(); }
       }
       fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
     } finally { await browser.close(); server.stop(); }

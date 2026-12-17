@@ -623,7 +623,10 @@ it remains the operator's action.
   Legatus answers waiting forms, that an earlier operator answer stands, and
   what stays with the operator (prototype variants, secrets, app approvals,
   issue reports, forms of another machine). On with no seat: it says both
-  facts, opens on arrival and leaves «Start Legatus» in place. While the
+  facts and leaves «Start Legatus» in place. It is closed on arrival in
+  every state; its summary names the mode, so with no seat «Legatus is not
+  running» and «… · on» stand together, and an open body would push the
+  first waiting form out of the fixed-height placeholder. While the
   issue-report policy of #4739 is on, it names that exception: Legatus may
   approve a report for Delegatus's own repository once the preview is clear
   of privacy hints; reports for any other repository stay with the operator.
@@ -631,8 +634,7 @@ it remains the operator's action.
   newest 2,000 rows; the count is the log walked to its end in pages of 100,
   and a count cut at the log's limit or at the 20-page bound is drawn as
   «at least N»). The block lists none of the answers: slice 8's «Answered
-  for you» shows them under it, and with no seat a list in the block pushed
-  «Needs you» out of the fixed-height placeholder. The log is the owner's: a
+  for you» shows them under it. The log is the owner's: a
   refused read leaves the count out. Stopped agents, redelivery, open
   questions and the operator's own answers add nothing to the count; an
   answer the operator changed afterwards still counts.
