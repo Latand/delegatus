@@ -10,6 +10,8 @@ import { runHeadlessCodexOnce } from "@/lib/agent/headless";
 import { headlessFixtureTransport, setHeadlessSpawnForTests } from "@/lib/runtime/agentSignalSandbox";
 import { spawn } from "node:child_process";
 import { procBackend } from "@/lib/proc";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { createCodexUpdateTicker } from "./scheduler";
 
 const roots: string[] = [];
@@ -477,18 +479,25 @@ test("a monitor wrapper is visible through its live Codex descendant", async () 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-monitor-test-")); roots.push(root);
   const engine = path.join(root, "codex"), monitor = path.join(root, "monitor.js"), pidFile = path.join(root, "engine.pid");
   let enginePid: number | undefined;
+  let engineIdentity: ProcessIdentity | undefined;
   fs.writeFileSync(engine, `#!${process.execPath}\nsetInterval(()=>{},1000);\n`, { mode: 0o700 });
   fs.writeFileSync(monitor, `const {spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.argv[2],[],{stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);`);
   const wrapper = spawn(process.execPath, [monitor, engine], { detached: true, stdio: "ignore" });
+  // The wrapper leads its own group; that group is signalled only while the recorded leader is alive.
+  const wrapperIdentity = captureProcessIdentity(wrapper.pid!);
   try {
     const deadline = Date.now() + 5_000;
     while (!fs.existsSync(pidFile) && Date.now() < deadline) await Bun.sleep(5);
     expect(fs.existsSync(pidFile)).toBeTrue();
     await waitForCodexProcess(wrapper, 1_000);
     enginePid = Number(fs.readFileSync(pidFile, "utf8"));
+    engineIdentity = captureProcessIdentity(enginePid);
     expect(procBackend.pidAlive(enginePid) && !procBackend.processExited(enginePid)).toBeTrue();
   } finally {
-    try { process.kill(-wrapper.pid!, "SIGKILL"); } catch { /* the owned process group already exited */ }
+    if (processIdentityStatus(wrapperIdentity) === "alive") {
+      try { process.kill(-wrapperIdentity.pid, "SIGKILL"); } catch { /* the owned process group already exited */ }
+    }
+    if (engineIdentity) signalFixtureIdentity(engineIdentity, "SIGKILL");
     const deadline = Date.now() + 5_000;
     while ((procBackend.pidAlive(wrapper.pid!) && !procBackend.processExited(wrapper.pid!)
       || enginePid !== undefined && procBackend.pidAlive(enginePid) && !procBackend.processExited(enginePid)) && Date.now() < deadline) await Bun.sleep(10);

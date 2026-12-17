@@ -2139,7 +2139,7 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
     const executable = path.join(sandbox, "claude"); fs.symlinkSync(process.execPath, executable);
     const parent = ownFixtureChild(Bun.spawn([executable, parentScript], { cwd: process.cwd(), env: environment, stdin: "pipe", stdout: "ignore", stderr: "pipe" }));
     const parentErrors = new Response(parent.stderr).text();
-    const descendants: { pid: number; identity: string | null }[] = [];
+    const descendants: { pid: number; startIdentity: string | null }[] = [];
     try {
       const until = Date.now() + 10_000;
       while (!fs.existsSync(ready)) {
@@ -2149,16 +2149,16 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
       }
       const child = JSON.parse(fs.readFileSync(ready, "utf8"));
       if (entry === "bundle") expect(child.parent).toBe(parent.pid);
-      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, identity: procBackend.processIdentity(child.parent) }); }
-      descendants.push({ pid: child.pid, identity: procBackend.processIdentity(child.pid) });
+      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, startIdentity: procBackend.processIdentity(child.parent) }); }
+      descendants.push({ pid: child.pid, startIdentity: procBackend.processIdentity(child.pid) });
       parent.kill(9); await parent.exited;
       const deadline = Date.now() + 5_000;
-      const alive = ({ pid, identity }: { pid: number; identity: string | null }) => identity !== null && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid);
+      const alive = ({ pid, startIdentity }: { pid: number; startIdentity: string | null }) => startIdentity !== null && procBackend.processIdentity(pid) === startIdentity && !procBackend.processExited(pid);
       while (descendants.some(alive) && Date.now() < deadline) await Bun.sleep(10);
       expect(descendants.filter(alive)).toEqual([]);
     } finally {
       parent.stdin?.end(); if (parent.exitCode === null) parent.kill(9);
-      for (const { pid, identity } of descendants) if (identity && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid)) process.kill(pid, "SIGKILL");
+      for (const entry of descendants) if (entry.startIdentity && procBackend.processIdentity(entry.pid) === entry.startIdentity && !procBackend.processExited(entry.pid)) process.kill(entry.pid, "SIGKILL");
       await parent.exited;
     }
   }, 20_000);

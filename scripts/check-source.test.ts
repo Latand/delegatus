@@ -8,7 +8,7 @@ import { checkSource } from "./check-source";
 import { isolatedEnvironment } from "./local-gate";
 import { fixtureGitEnv } from "./local-gate.fixture";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
-import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
+import { signalFixtureIdentity, stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 
 const roots: string[] = [], children: Bun.Subprocess[] = [];
 afterEach(async () => {
@@ -236,7 +236,8 @@ test.skipIf(process.platform === "win32")("keeps a source export until its activ
   };
   const started = await waitFor(ready);
   roots.push(path.dirname(started.cwd));
-  process.kill(started.supervisor, "SIGKILL");
+  // The supervisor is alive while its command waits; it is signalled only as the recorded process.
+  expect(signalFixtureIdentity(captureProcessIdentity(started.supervisor), "SIGKILL")).toBe(true);
   await expect(checking).rejects.toThrow("completion is unconfirmed");
   expect(fs.existsSync(started.cwd)).toBeTrue();
   const result = await waitFor(finished);

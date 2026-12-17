@@ -13,6 +13,8 @@ import { spawnSync } from "node:child_process";
 import { backgroundCommand, MAINTENANCE_UNIT_PREFIX } from "../maintenance/backgroundPriority";
 import { reconcileAutomaticDiskCleaner } from "../cleaner/diskController";
 import { passState, resetPassLedgerForTests } from "../maintenance/passLedger";
+import { captureProcessIdentity, type ProcessIdentity } from "../processIdentity";
+import { signalFixtureIdentity } from "../testing/fixtureProcess";
 
 const roots: string[] = [];
 const workers: WorktreeSweepWorker[] = [];
@@ -922,7 +924,8 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
     try { return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.[0]; }
     catch { return undefined; }
   };
-  let guardian: number | undefined, suspendedHelper: number | undefined;
+  // Job-control signals reach the reported guardian and helper only while each is the recorded process.
+  let guardian: ProcessIdentity | undefined, suspendedHelper: ProcessIdentity | undefined;
   try {
     await waitForFile(path.join(first.root, starting ? "helper" : "owner-ready"));
     const held = JSON.parse(fs.readFileSync(path.join(first.root, "helper"), "utf8"));
@@ -932,10 +935,10 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
       return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map(Number) : [];
     };
     expect(walkPids(first.root)).toEqual(starting ? [] : [held.pid]);
-    guardian = held.guardian as number;
-    process.kill(guardian, "SIGSTOP");
-    suspendedHelper = held.pid as number;
-    process.kill(suspendedHelper, "SIGSTOP");
+    guardian = captureProcessIdentity(held.guardian as number);
+    expect(signalFixtureIdentity(guardian, "SIGSTOP")).toBe(true);
+    suspendedHelper = captureProcessIdentity(held.pid as number);
+    expect(signalFixtureIdentity(suspendedHelper, "SIGSTOP")).toBe(true);
     predecessor.kill("SIGKILL");
     await predecessor.exited;
     const successor = launch(second, false);
@@ -944,9 +947,9 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
     expect(fs.existsSync(path.join(second.root, "starts"))).toBeFalse();
     expect(walkPids(second.root)).toEqual([]);
     fs.writeFileSync(path.join(first.root, "continue-start"), "continue");
-    process.kill(suspendedHelper, "SIGCONT");
+    signalFixtureIdentity(suspendedHelper, "SIGCONT");
     suspendedHelper = undefined;
-    process.kill(guardian, "SIGCONT");
+    signalFixtureIdentity(guardian, "SIGCONT");
     guardian = undefined;
     const until = Date.now() + 6_000;
     while (procState(held.pid) && procState(held.pid) !== "Z" && Date.now() < until) await Bun.sleep(20);
@@ -957,8 +960,8 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
     expect(walkPids(second.root)).toEqual(starts);
   } finally {
     fs.writeFileSync(path.join(first.root, "continue-start"), "continue");
-    if (suspendedHelper !== undefined) process.kill(suspendedHelper, "SIGCONT");
-    if (guardian !== undefined) process.kill(guardian, "SIGCONT");
+    if (suspendedHelper !== undefined) signalFixtureIdentity(suspendedHelper, "SIGCONT");
+    if (guardian !== undefined) signalFixtureIdentity(guardian, "SIGCONT");
     if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill();
     await predecessor.exited;
   }

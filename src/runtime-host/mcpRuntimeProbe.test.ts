@@ -13,6 +13,8 @@ import { RuntimeHost } from "./host";
 import { RuntimeJournal } from "./journal";
 import { McpHealthProbeAdmissions } from "./mcpHealthProbeAdmission";
 import { McpProbeStdioTransport } from "./mcpProbeStdioTransport";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { mcpProbeCallFailures, mcpProbeFailureDetail, probeControlUrl, probeMcpRuntime, VIEWER_CONTROL_URL_ENV } from "./mcpRuntimeProbe";
 import { serveRuntimeHost } from "./socket";
 
@@ -339,6 +341,9 @@ for (const scenario of ["termination", "inherited pipes", "cleanup deadline"] as
     : `a timed-out probe handles ${scenario} through every shared close`, async () => {
     let processId: number | null = null;
     let descendantId: number | null = null;
+    // Captured as each PID is learned; cleanup signals only these identities.
+    let processIdentity: ProcessIdentity | null = null;
+    let descendantIdentity: ProcessIdentity | null = null;
     let closeStartedTransport: (() => Promise<void>) | undefined;
     const unhandled: unknown[] = [];
     const onUnhandled = (error: unknown) => { unhandled.push(error); };
@@ -355,11 +360,15 @@ for (const scenario of ["termination", "inherited pipes", "cleanup deadline"] as
       // The child announces readiness after installing its TERM handler, so
       // even a slow launcher must exercise escalation rather than an early exit.
       const ready = new Promise<void>((resolve) => this.stderr.once("data", (chunk: Buffer) => {
-        if (scenario === "inherited pipes") descendantId = Number(chunk.toString().trim());
+        if (scenario === "inherited pipes") {
+          descendantId = Number(chunk.toString().trim());
+          descendantIdentity = captureProcessIdentity(descendantId);
+        }
         resolve();
       }));
       await startTransport.call(this);
       processId = this.pid;
+      if (processId !== null) processIdentity = captureProcessIdentity(processId);
       await ready;
     });
     const closed = spyOn(McpProbeStdioTransport.prototype, "close").mockImplementation(function (this: McpProbeStdioTransport) {
@@ -412,11 +421,9 @@ for (const scenario of ["termination", "inherited pipes", "cleanup deadline"] as
       closed.mockRestore();
       killed.mockRestore();
       await closeStartedTransport?.().catch(() => {});
-      if (descendantId !== null) {
-        try { process.kill(descendantId, "SIGKILL"); } catch { /* already exited */ }
-      }
-      if (processId !== null && childIsRunning()) {
-        process.kill(processId, "SIGKILL");
+      if (descendantIdentity !== null) signalFixtureIdentity(descendantIdentity, "SIGKILL");
+      if (processIdentity !== null && childIsRunning()) {
+        signalFixtureIdentity(processIdentity, "SIGKILL");
         const until = performance.now() + 2_000;
         while (childIsRunning() && performance.now() < until) await Bun.sleep(10);
       }

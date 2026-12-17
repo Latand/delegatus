@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { procBackend } from "@/lib/proc";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 import { AgentInstaller, downloadScript, InstallCanceled, InstallError, type AgentInstallPorts, type InstallJobRecord } from "./job";
 import { installFixturePorts, scriptSources, VIEWER_ONLY, type InstallFixtureClock } from "./job.fixture";
@@ -53,18 +55,26 @@ function work(routes: Record<string, Served>, overrides: Partial<AgentInstallPor
   const clock: InstallFixtureClock = { now: 1_700_000_000_000 };
   const ports = installFixturePorts(root, base, clock, overrides);
   const installer = new AgentInstaller(ports);
-  /* Only what this test started is stopped: the pids its own installer script wrote down, each checked before the signal. */
-  cleanups.push(async () => {
+  /* Only what this test started is stopped: each pid its own installer script writes down is recorded with its
+     start identity as soon as it appears, and only that recorded identity is ever signalled. */
+  const reported = new Map<number, ProcessIdentity>();
+  const recordReported = () => {
     for (const name of ["leader.pid", "child.pid"]) {
       const pid = pidAt(path.join(ports.home, name));
-      if (pid && running(pid)) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+      if (pid && !reported.has(pid)) reported.set(pid, captureProcessIdentity(pid));
     }
+  };
+  const recording = setInterval(recordReported, 5);
+  const reportedIdentity = (pid: number) => { recordReported(); return reported.get(pid); };
+  cleanups.push(async () => {
+    clearInterval(recording);
+    for (const identity of reported.values()) signalFixtureIdentity(identity, "SIGKILL");
     await server.stop(true);
     fs.rmSync(root, { recursive: true, force: true });
   });
   const record = (operationId: string) => JSON.parse(fs.readFileSync(path.join(ports.directory, operationId, "job.json"), "utf8")) as InstallJobRecord;
   const settle = async (view: InstallJobView) => { await installer.settled(view.operationId); return installer.get(view.operationId, true)!; };
-  return { root, base, clock, ports, installer, requests, record, settle, home: ports.home };
+  return { root, base, clock, ports, installer, requests, record, settle, reportedIdentity, home: ports.home };
 }
 
 const pidAt = (file: string): number | null => { try { return Number(fs.readFileSync(file, "utf8").trim()) || null; } catch { return null; } };
@@ -372,6 +382,7 @@ describe("the install job across a Viewer restart", () => {
     const code = await new Promise<number | null>((resolve) => viewer.once("exit", resolve));
     if (code !== 0) throw new Error(`the first Viewer exited ${code}: ${err}`);
     await until(() => pidAt(path.join(made.home, "child.pid")) !== null, "the orphaned installer to write its pids");
+    for (const name of ["leader.pid", "child.pid"]) made.reportedIdentity(pidAt(path.join(made.home, name))!);
     return { ...made, operationId: out.trim(), leader: pidAt(path.join(made.home, "leader.pid"))!, child: pidAt(path.join(made.home, "child.pid"))! };
   }
 
@@ -408,9 +419,10 @@ describe("the install job across a Viewer restart", () => {
   }, 40_000);
 
   test("an install whose process is gone is closed as failed, and the row is free", async () => {
-    const { ports, operationId, home, record, root, base, leader, child } = await diedMidInstall();
-    /* The installer ends by itself with nothing installed: its group is this test's own, named by the pids it wrote. */
-    for (const pid of [child, leader]) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    const { ports, operationId, home, record, root, base, leader, child, reportedIdentity } = await diedMidInstall();
+    /* The installer ends by itself with nothing installed: its group is this test's own, named by the pids it wrote
+       and recorded with their identities when they appeared. */
+    for (const pid of [child, leader]) { const identity = reportedIdentity(pid); if (identity) signalFixtureIdentity(identity, "SIGKILL"); }
     await until(() => !running(leader) && !running(child), "the installer to end");
     const next = new AgentInstaller(installFixturePorts(root, base, undefined, { operationId: () => "operation-0002" }));
     expect(next.get(operationId, false)).toBeNull();
