@@ -277,7 +277,7 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
    * English, with only a retry of the same refusal. The seat's entry point now shows the designation, its gone
    * host and a deliberate Rotate. This case renders exactly that state from synthetic answers: the seat read with
    * its transcript present, the status read reporting the host gone as its rotation cause, and a runtime snapshot
-   * whose session for the seat is dead. At 390x844 (phone, touch) and 1280x800, in uk and en, it reads the gone
+   * that still reports a hosted session for it after a Viewer restart. At 390x844 (phone, touch) and 1280x800, in uk and en, it reads the gone
    * host badge, the cause line and the Rotate control on the first screen, opens the rotation draft and cancels
    * it, then opens it again and confirms. Opening and cancelling send no rotation and no create; the confirm
    * sends exactly one rotation and no create.
@@ -313,7 +313,8 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
     });
     const incumbentRow = row(incumbentId, incumbentPath, mandate, Math.floor(Date.parse(designatedAt) / 1_000) + 60);
     const successorRow = row(successorId, successorPath, mandate, Math.floor(Date.now() / 1_000));
-    /* The runtime plane's own word for the seat: its session is dead, so the board classifies the host as gone. */
+    /* The runtime snapshot still says hosted after a Viewer restart, on every surface and language: the status read
+       alone reports the engine gone, and the closed phone card must read it too. */
     const session = (conversationId: string, artifactPath: string, host: "dead" | "hosted") => ({
       conversationId, sessionKey: { engine: "claude", sessionId: `${conversationId}-session` }, hostKind: "claude-broker", host,
       turn: "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [], accountId: "default",
@@ -375,7 +376,7 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
         snapshots += 1;
         return Response.json({
           schemaVersion: 1, snapshotSeq: snapshots, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
-          sessions: [session(incumbentId, incumbentPath, "dead"), ...(rotated ? [session(successorId, successorPath, "hosted")] : [])],
+          sessions: [session(incumbentId, incumbentPath, "hosted"), ...(rotated ? [session(successorId, successorPath, "hosted")] : [])],
           attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [], deployments: [],
         });
       },
@@ -391,7 +392,7 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
         sent.length = 0;
         const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}`;
         const tr = (key: Parameters<typeof translate>[1]) => translate(lang, key);
-        const reading: Record<string, unknown> = { label, width, height, lang, text: {} };
+        const reading: Record<string, unknown> = { label, width, height, lang, staleHosted: true, text: {} };
         const text = reading.text as Record<string, unknown>;
         const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${label}: ${what}`); };
         const words = async (target: Locator) => ((await target.textContent()) ?? "").replace(/\s+/g, " ").trim();
@@ -20047,8 +20048,33 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     try {
       for (const width of [1440]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
         const label = `${width}-${lang}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&optional=1`, { width, height: 900 }, scheme, lang);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&optional=1&pending=1`, { width, height: 900 }, scheme, lang);
         try {
+          const waiting = page.locator(card("t-merge-wait"));
+          const pending = translate(lang, "pipelineBlock.mergeReason.pending", { names: "runtime-gate" });
+          const status = translate(lang, "cardState.waiting.checks", { pr: 2240 });
+          await waiting.locator('[data-pipeline="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
+          await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
+          expect(await waiting.locator("[data-card-state-text]").textContent()).toContain(`${status} · runtime-gate`);
+          expect((await waiting.innerText()).match(/runtime-gate/g)).toHaveLength(1);
+          const draft = translate(lang, "pipelineBlock.mergeReason.draft");
+          for (const [key, detail] of [
+            ["pending", pending],
+            ["failed", translate(lang, "pipelineBlock.mergeReason.check", { name: "runtime-gate" })],
+            ["unknown", translate(lang, "pipelineBlock.mergeReason.requiredUnknown")],
+            ["unconfigured", translate(lang, "pipelineBlock.mergeReason.requiredEmpty")],
+          ] as const) {
+            const stopped = page.locator(card(`t-merge-${key}`));
+            await stopped.scrollIntoViewIfNeeded();
+            await stopped.screenshot({ path: path.join(OUT, `draft-${key}-${label}.png`) });
+            const line = stopped.locator("[data-card-state-text]");
+            expect(await line.innerText()).toContain(`${draft} · ${detail}`);
+            const text = await stopped.innerText();
+            expect(text.split(detail), text).toHaveLength(2);
+            expect(await stopped.locator('[data-chronology-kind="merge-stopped"]').count()).toBe(1);
+            expect(text.match(/runtime-gate/g) ?? []).toHaveLength(detail.includes("runtime-gate") ? 1 : 0);
+            expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+          }
           const lane = page.locator('[data-pipeline="p-merge-done"]');
           const note = lane.locator('[data-merge-note="optional-failures"]');
           await note.waitFor({ state: "visible", timeout: 30_000 });

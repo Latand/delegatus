@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_STEPS_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
+import { BACKOFF_STEPS_MS, CAPPED_RETRY_MS, SCAN_CAP_RETRY_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
   resetPassLedgerForTests, type PassResult } from "./passLedger";
 
 const NOW = Date.UTC(2026, 10, 30, 14);
@@ -33,6 +33,28 @@ test("failed passes that removed nothing wait 1 h, 4 h, 16 h, then a day", () =>
     expect(passState("worktrees").failures).toBe(index + 1);
   }
   expect(backoffUntil("worktrees", NOW + 4 + 24 * HOUR)).toBeNull();
+});
+
+test("a pass ended at its memory or time cap, or by the kernel, waits one interval however often it repeats", () => {
+  expect(CAPPED_RETRY_MS).toBe(HOUR);
+  const capped: Partial<PassResult>[] = [{ outcome: "memory-cap" }, { outcome: "time-cap" }, { outcome: "failed", termination: "SIGKILL" }];
+  for (const fields of capped) {
+    resetPassLedgerForTests(); fs.rmSync(path.join(state, "maintenance"), { recursive: true, force: true });
+    for (let index = 0; index < 6; index++) {
+      const at = index * HOUR;
+      recordPass("worktrees", pass(at, { errors: 1, ...fields }));
+      expect(passState("worktrees").failures).toBe(index + 1);
+      expect(backoffUntil("worktrees", NOW + at)).toBe(NOW + at + HOUR);
+    }
+    // A restarted Viewer reads the same one-interval wait.
+    resetPassLedgerForTests();
+    expect(backoffUntil("worktrees", NOW + 5 * HOUR)).toBe(NOW + 6 * HOUR);
+  }
+  // Other failures still grow.
+  resetPassLedgerForTests(); fs.rmSync(path.join(state, "maintenance"), { recursive: true, force: true });
+  recordPass("temp", pass(0, { outcome: "failed" }));
+  recordPass("temp", pass(HOUR, { outcome: "failed" }));
+  expect(backoffUntil("temp", NOW + HOUR)).toBe(NOW + HOUR + 4 * HOUR);
 });
 
 test("a removal, a clean pass and every failure outcome are told apart", () => {
@@ -108,4 +130,23 @@ test("a deferral note keeps the last result and a later pass drops it", async ()
   expect(await readPassState("temporary-data")).toMatchObject({ failures: 1, waiting: { reason: "memory" }, last: { errors: 3 } });
   recordPass("temporary-data", pass(10, { removed: 1 }));
   expect(passState("temporary-data").waiting).toBeUndefined();
+});
+
+test.each(["memory-cap", "time-cap"] as const)("a %s file scan waits one fixed pause that never grows and a success clears it", (outcome) => {
+  expect(SCAN_CAP_RETRY_MS).toBe(30_000);
+  for (const round of [0, 1, 2]) {
+    const at = round * 100_000;
+    recordPass("file-scan", pass(at, { outcome, reason: outcome }));
+    expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: NOW + at + SCAN_CAP_RETRY_MS });
+    expect(backoffUntil("file-scan", NOW + at + SCAN_CAP_RETRY_MS - 1)).toBe(NOW + at + SCAN_CAP_RETRY_MS);
+    expect(backoffUntil("file-scan", NOW + at + SCAN_CAP_RETRY_MS)).toBeNull();
+  }
+  // A reload keeps the pause and shortens a longer wait an older Viewer saved.
+  const file = path.join(state, "maintenance", "file-scan.json");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...saved, failures: 6, notBefore: NOW + 200_000 + 600_000 }));
+  resetPassLedgerForTests();
+  expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: NOW + 200_000 + SCAN_CAP_RETRY_MS });
+  recordPass("file-scan", pass(300_000, { errors: 0 }));
+  expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: null, last: { outcome: "done" } });
 });

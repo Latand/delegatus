@@ -53,8 +53,10 @@ export type FilesResponseWorkerRequest = {
   secretRequestNotices?: import("@/lib/secretRequests/view").SecretRequestNotice[];
   /** Hash of the board scope; asks for a delta from its previous build. */
   deltaScope?: string;
-  /** The parent's certified base, which may differ from a discarded build. */
-  deltaFrom?: { bodyFile: string; etag: string };
+  /** The parent's certified base, which may differ from a discarded build.
+      Without `bodyFile` it names the base this worker built last for the
+      scope; a worker that no longer holds it refuses with DELTA_BASE_MISSING. */
+  deltaFrom?: { bodyFile?: string; etag: string };
   /** v2 structured base belongs to this Viewer epoch and deltaScope. */
   boardEpoch?: string;
 };
@@ -172,7 +174,13 @@ type ResidentWorker = {
   nextId: number;
   retired: boolean;
   drainReason?: string;
+  /** The ETag of the last body this worker answered for each delta scope. A
+      parent base with that ETag is named, not written to a file. */
+  deltaBases: Map<string, string>;
 };
+
+/** The worker no longer holds the delta base the parent named by ETag. */
+export class FilesDeltaBaseMissingError extends Error {}
 
 /* The Viewer loads this module through more than one bundle, and two pools
    would be two resident workers. */
@@ -324,7 +332,8 @@ function answer(worker: ResidentWorker, frame: string): void {
     const message = typeof parsed.error === "string" ? parsed.error : "files response worker failed";
     const description = `${message}${detail ? `: ${detail}` : ""}`;
     pending.reject(parsed.errorCode === "STATE_ADMISSION_BUSY" ? new StateLockDeferredError(description)
-      : parsed.errorCode === "DEADLINE_EXCEEDED" ? new DeadlineExceededError(description, 0) : new Error(description));
+      : parsed.errorCode === "DEADLINE_EXCEEDED" ? new DeadlineExceededError(description, 0)
+        : parsed.errorCode === "DELTA_BASE_MISSING" ? new FilesDeltaBaseMissingError(description) : new Error(description));
     return;
   }
   const result = representation(parsed.result);
@@ -364,6 +373,7 @@ function startWorker(
     rssBytes: 0,
     nextId: 0,
     retired: false,
+    deltaBases: new Map(),
   };
   child.stdout!.setEncoding("utf8");
   child.stdout!.on("data", (chunk: string) => {
@@ -487,14 +497,31 @@ async function dispatch(
 ): Promise<FilesResponseRepresentation> {
   const worker = residentWorker(runtime);
   let previousFile: string | undefined;
+  const deltaScope = request.type === "project" ? request.deltaScope : undefined;
+  const withBaseFile = async (): Promise<WorkerRequest> => {
+    previousFile = path.join(worker.resultDirectory, `${process.pid}-${crypto.randomUUID()}.base.json`);
+    await fs.promises.mkdir(worker.resultDirectory, { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(previousFile, previous!.body, { encoding: "utf8", mode: 0o600 });
+    return { ...request as FilesResponseWorkerRequest, deltaFrom: { bodyFile: previousFile, etag: previous!.etag } };
+  };
   try {
-    if (previous && request.type === "project" && request.deltaScope) {
-      previousFile = path.join(worker.resultDirectory, `${process.pid}-${crypto.randomUUID()}.base.json`);
-      await fs.promises.mkdir(worker.resultDirectory, { recursive: true, mode: 0o700 });
-      await fs.promises.writeFile(previousFile, previous.body, { encoding: "utf8", mode: 0o600 });
-      request = { ...request, deltaFrom: { bodyFile: previousFile, etag: previous.etag } };
+    if (previous && deltaScope) {
+      /* The worker that built this base still holds it: name it. Any other
+         base (another worker's, one this process re-encoded) rides in a file. */
+      request = worker.deltaBases.get(deltaScope) === previous.etag
+        ? { ...request as FilesResponseWorkerRequest, deltaFrom: { etag: previous.etag } }
+        : await withBaseFile();
     }
-    const result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
+    let result: FilesResponseWorkerWireRepresentation;
+    try {
+      result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
+    } catch (error) {
+      if (!(error instanceof FilesDeltaBaseMissingError) || previousFile || worker.retired) throw error;
+      /* It refused before building: ask once more with the base in a file. */
+      worker.deltaBases.delete(deltaScope!);
+      request = await withBaseFile();
+      result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
+    }
     const { bodyFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, ...metadata } = result;
     const stateWrites = stateWritesJson ? JSON.parse(stateWritesJson) as StateWriteHealth : undefined;
     if (stateWrites && (!record(stateWrites)
@@ -510,6 +537,10 @@ async function dispatch(
       ? { epoch: snapshotEpoch, generation }
       : undefined;
     pool.__llvFilesResponseWorkerBuilds = (pool.__llvFilesResponseWorkerBuilds ?? 0) + 1;
+    if (deltaScope) {
+      if (/^"[0-9a-f]{40}"$/.test(metadata.etag)) worker.deltaBases.set(deltaScope, metadata.etag);
+      else worker.deltaBases.delete(deltaScope);
+    }
     return { ...metadata, body, ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
   } finally {
     if (previousFile) await fs.promises.rm(previousFile, { force: true }).catch(() => undefined);
