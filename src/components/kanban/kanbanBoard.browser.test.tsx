@@ -42694,9 +42694,9 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    *
    *  - off:          `legatus=normal&autonomy=off`
    *  - on, a seat:   `legatus=normal&autonomy=on&issuePolicy=on` (the #4739 exception named)
-   *  - on, no seat:  `legatus=not-started&autonomy=on&issuePolicy=on` (open on
-   *                  arrival, beside «Start Legatus», with the #4739 exception's
-   *                  three lines)
+   *  - on, no seat:  `legatus=not-started&autonomy=on&issuePolicy=on` (closed
+   *                  on arrival beside «Start Legatus», its summary naming the
+   *                  mode; opened, the #4739 exception's three lines)
    *
    * At 390, 820, 1100 and 1440 px, en and uk, light and dark, over a log whose
    * questions wrap. Each frame is read twice. On arrival (`<tag>.png`): the
