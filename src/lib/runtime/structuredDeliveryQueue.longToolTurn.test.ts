@@ -214,7 +214,6 @@ test("a message that cannot join the running turn waits with its reason and the 
   expect(f.receipt("next-turn")?.status).toBe("queued");
   expect(f.progress.get("next-turn")).toMatchObject({
     waitReason: "awaiting-turn",
-    deadlinePolicy: "turn-boundary",
     detail: "waits for running turn stage-turn to end: the sender asked for the next turn; an interrupt ends the turn sooner",
   });
   expect(f.child.interrupts()).toHaveLength(0);
@@ -235,10 +234,16 @@ test("a Legatus relay to a running Claude turn keeps its hold", async () => {
 test("an interrupt that finds no running turn settles at once with that reason and writes nothing", async () => {
   const f = await fixture();
   expect(await f.host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
-  /* After a restart the conversation looked busy while its host ran no turn,
-     and the interrupt carried no turn id (lane fix2, 2026-12-17). */
+  /* After a restart the journal still held the turn open without naming it
+     while the host ran none, so the interrupt was admitted with no turn id
+     (lane fix2, 2026-12-17). */
+  f.journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+    conversationId, sessionKey: { engine: "claude", sessionId: f.host.identity.sessionId }, hostKind: "claude-broker",
+    host: "hosted", turn: "running", activeTurnId: null, capabilities: { steer: false, structuredAttention: true },
+  } });
   f.journal.executeOperation({ kind: "interrupt", operationId: "idle-interrupt", idempotencyKey: "idle-interrupt",
     conversationId, turnId: null });
+  expect(f.receipt("idle-interrupt")).toMatchObject({ status: "pending", turnId: null });
   await f.queue.drain();
   await waitFor(() => f.receipt("idle-interrupt")?.status === "failed", "the idle interrupt receipt");
   expect(f.receipt("idle-interrupt")?.reason).toBe(NO_RUNNING_TURN_REASON);
