@@ -70,7 +70,7 @@ export const WORKSPACE_ROUTES = {
   "/api/flows/[id]": "owner",
   "/api/forge/app-connect": "owner",
   "/api/image": "project",
-  "/api/inbox": "owner",
+  "/api/inbox": "project",
   "/api/recorded-check": "capability",
   "/api/keys": "owner",
   "/api/keys/[id]": "owner",

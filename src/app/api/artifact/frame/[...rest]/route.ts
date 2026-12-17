@@ -233,7 +233,10 @@ async function getFrame(req: NextRequest, deadline: number): Promise<NextRespons
     const store = existingTeamStore();
     const session = store?.session(grant.sessionId);
     const targetProject = projectForCwd(path.dirname(real));
-    if (!store || !session || !workspaceScope(store, session.memberId).canReadFile(targetProject))
+    const scope = store && session ? workspaceScope(store, session.memberId) : null;
+    /* A report the metadata route admitted for a task (stage scratch, an
+       evidence folder) carries that task's project, signed with the grant. */
+    if (!scope || !(scope.canReadFile(targetProject) || (grant.workspaceProject !== null && scope.canReadFile(grant.workspaceProject))))
       return refuse(403, "workspace file access was revoked");
   }
 
