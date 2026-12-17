@@ -22,6 +22,11 @@ import { diskBaseline, diskWorsened } from "@/lib/maintenance/diskWorsening";
 import { diskCleanerMode } from "./mode";
 
 const DEFAULT_FREE_GB = 150;
+/** The early tier: a pass starts while a volume still has this share free,
+ * well before the warning level (10% capped at 100 GiB) that stays the
+ * emergency tier. On a 1.8 TB disk the absolute 150 GB alone waited until
+ * free space was down to about 8%. */
+const DEFAULT_FREE_PERCENT = 20;
 export const DISK_CLEANER_COOLDOWN_MS = 15 * 60_000;
 const UNCHANGED_RETRY_MS = 60 * 60_000;
 const PASS_BUDGET_MS = 20 * 60_000;
@@ -34,9 +39,23 @@ export function diskCleanerThreshold(env: Readonly<Record<string, string | undef
   return Number.isFinite(value * 1e9) && value >= 0 ? value * 1e9 : DEFAULT_FREE_GB * 1e9;
 }
 
-function needsCleaning(pressure: DiskPressure, threshold: number, readings: CleanerSpace[]) {
+/** The share of a volume the cleaner keeps free, from `LLV_CLEANER_FREE_PERCENT`
+ * (0 turns the tier off). */
+export function diskCleanerFreeShare(env: Readonly<Record<string, string | undefined>> = process.env) {
+  const raw = env.LLV_CLEANER_FREE_PERCENT?.trim();
+  const value = raw ? Number(raw) : DEFAULT_FREE_PERCENT;
+  return Number.isFinite(value) && value >= 0 && value < 100 ? value / 100 : DEFAULT_FREE_PERCENT / 100;
+}
+
+/** Whether a volume is below the cleaner's absolute or relative free-space floor. */
+export function needsCleaning(pressure: DiskPressure, threshold: number, readings: CleanerSpace[], share = DEFAULT_FREE_PERCENT / 100) {
+  const key = (row: { volume?: string; roles: string[] }) => row.volume ?? `unknown:${row.roles.join("/")}`;
+  const totals = new Map(pressure.volumes.filter(row => row.totalBytes).map(row => [key(row), row.totalBytes!]));
+  const below = (free: number | null, total: number | undefined) => free !== null
+    && (free < threshold || share > 0 && total !== undefined && free < share * total);
   return pressure.volumes.some(row => row.level === "warning" || row.level === "critical")
-    || [...pressure.volumes, ...readings].some(row => row.freeBytes !== null && row.freeBytes < threshold);
+    || pressure.volumes.some(row => below(row.freeBytes, row.totalBytes))
+    || readings.some(row => below(row.freeBytes, totals.get(row.volume)));
 }
 
 function pressureWorsened(pressure: DiskPressure, levels: Record<string, "ok" | "warning" | "critical" | "unknown"> | undefined,
@@ -137,7 +156,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
     if (ports.measure) return ports.measure(pressure);
     return measureCleanerSpace(pressure, !after);
   };
-  const threshold = diskCleanerThreshold(env);
+  const threshold = diskCleanerThreshold(env), share = diskCleanerFreeShare(env);
   const cooling = (pass: DiskCleanerPass | null, project: string) => {
     if (!pass?.finished || pass.mode !== mode || pass.project !== project) return false;
     const { finished } = pass;
@@ -157,7 +176,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
   };
   const existing = readDiskCleanerPass();
   const before = readSpace();
-  if ((!existing || existing.finished && existing.card) && !needsCleaning(pressure, threshold, before)) return;
+  if ((!existing || existing.finished && existing.card) && !needsCleaning(pressure, threshold, before, share)) return;
   try {
     await withFileTransactionAsync(file, "automatic disk cleaner", async () => {
       if (!active()) return;
@@ -196,7 +215,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       }
       if (!active() || pass?.finished && (!pass.card || cooling(pass, currentProject))) return;
       const before = readSpace();
-      if (!needsCleaning(pressure, threshold, before)) return;
+      if (!needsCleaning(pressure, threshold, before, share)) return;
       const project = currentProject;
       const run: DiskCleanerPass = pass && !pass.finished
         ? { ...pass, deferredAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
