@@ -134,6 +134,8 @@ export interface ClaudeDeliveryState {
   confirmation?: "operation-bound" | "inferred" | "unverified";
   native?: ClaudeNativeInput;
   nativeUnverified?: boolean;
+  /** A dead writer's interrupted input still fences its own id. */
+  nativeInterrupted?: boolean;
   nativeNoWrite?: boolean;
   nativeResult?: ClaudeNativeResult;
   nativeTerminal?: ClaudeNativeTerminal;
@@ -922,15 +924,43 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
   return users;
 }
 
+/** An open request after a tool result belongs to the severed process.
+ * No arrival is inferred for an input missing from that transcript. A
+ * later writer's durable result also proves the session advanced beyond it
+ * when the original cut has scrolled out of the native tail. */
+function isolateInterruptedInputs(states: ClaudeDeliveryState[], tail: StableTailRead, sessionId: string): void {
+  const request = openClaudeApiRequest(tail);
+  const messages = request ? tail.records.slice(0, request.index)
+    .filter(row => row.type === "user" || row.type === "assistant") : [];
+  const result = messages.at(-1), tool = messages.at(-2);
+  const main = (row: JsonObject) => !row.isSidechain && row.parent_tool_use_id == null && row.agent_id == null
+    && (row.sessionId ?? row.session_id ?? sessionId) === sessionId;
+  const results = record(result?.message)?.content, calls = record(tool?.message)?.content;
+  const cut = request && main(tail.records[request.index]!)
+    && result?.type === "user" && main(result) && tool?.type === "assistant" && main(tool)
+    && Array.isArray(results) && Array.isArray(calls) && results.some(block => {
+      const item = record(block);
+      return item?.type === "tool_result" && typeof item.tool_use_id === "string" && item.tool_use_id.length > 0
+        && calls.some(call => record(call)?.type === "tool_use" && record(call)?.id === item.tool_use_id);
+    });
+  let successor: ClaudeNativeResult | undefined;
+  for (let index = states.length - 1; index >= 0; index--) {
+    const state = states[index]!;
+    if (state.nativeResult) successor = state.nativeResult;
+    if (!state.native || state.delivered || state.nativeNoWrite || state.nativeTerminal || state.nativeTurnBoundary) continue;
+    if ((cut || successor && !sameNativeWriter(state.native, successor))
+      && processIdentityStatus(state.native.process) === "dead") state.nativeInterrupted = true;
+  }
+}
+
 /** Identify the idle-origin turn owed by a dead writer and recover its
  * arrival if the stream echo never became durable. The canonical prompt
  * proves this input only. */
 async function recoverStalledClaudeInput(sessionId: string, states: ClaudeDeliveryState[],
-  options: ClaudeStreamBrokerHostOptions): Promise<{ turnId: string; reload: boolean } | null> {
+  options: ClaudeStreamBrokerHostOptions, tail: StableTailRead): Promise<{ turnId: string; reload: boolean } | null> {
   const ledger = options.deliveryLedger;
   if (!ledger?.recordNativeConsumed || states.some(state => state.nativeUnverified)
     || !states.some(owesClaudeTurn)) return null;
-  const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
   const request = openClaudeApiRequest(tail);
   if (!request) return null;
   const input = claudeApiRequestPrompt(tail, request);
@@ -1392,10 +1422,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
       initialDeliveries = await loadDeliveries();
-      if (resume) {
-        const recovery = await recoverStalledClaudeInput(sessionId, initialDeliveries, options);
+      if (resume && initialDeliveries.some(state => owesClaudeTurn(state)
+        || state.native && !state.delivered && !state.nativeNoWrite && !state.nativeTerminal && !state.nativeTurnBoundary)) {
+        const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
+        const recovery = await recoverStalledClaudeInput(sessionId, initialDeliveries, options, tail);
         if (recovery?.reload) initialDeliveries = await loadDeliveries();
         stalledTurn = recovery?.turnId;
+        isolateInterruptedInputs(initialDeliveries, tail, sessionId);
       }
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
@@ -1413,9 +1446,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
     try {
+      // Discovery can emit events before initialize responds. Its first
+      // append must follow the durable tail even if the Viewer lagged it.
+      const stored = host.restoreEventCursor();
       if (options.claudeConfigDir) await host.verifyViewerMcp();
       if (stalledTurn) options.assertCurrent?.();
-      host.restore(initialDeliveries, stalledTurn);
+      host.restore(initialDeliveries, stored, stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
         : defaultTranscriptUsers(options.cwd, sessionId, options.claudeProjectsDir));
@@ -2048,12 +2084,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private nativeIdleSafe(unwrittenEntryId?: string): boolean {
     return this.activeTurnId === null && !this.nativeProtocolUncertain && this.deliveries.every(state => !state.nativeUnverified
-      && (state.entry.id === unwrittenEntryId || !state.native || state.delivered || state.nativeNoWrite || state.nativeTerminal || state.nativeTurnBoundary));
+      && (state.entry.id === unwrittenEntryId || !state.native || state.nativeInterrupted || state.delivered || state.nativeNoWrite || state.nativeTerminal || state.nativeTurnBoundary));
   }
 
   private refreshNativeUncertainty(): void {
     this.nativeUncertain = this.nativePersistenceUncertain || this.nativeReducerDeadlines.size > 0 || this.nativeProtocolUncertain || this.deliveries.some(state => state.nativeUnverified
-      || state.native && !state.nativeNoWrite && !state.delivered && !state.nativeEchoAdmission
+      || state.native && !state.nativeInterrupted && !state.nativeNoWrite && !state.delivered && !state.nativeEchoAdmission
         && (!this.nativeOutstanding.has(state.entry.id) || this.nativeObservationUncertain.has(state.entry.id)));
   }
 
@@ -2416,7 +2452,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return requests;
   }
 
-  private restore(initialDeliveries: ClaudeDeliveryState[], stalledTurn?: string): void {
+  private restoreEventCursor() {
     const stored = this.eventStore.load(this.identity.sessionId);
     /* The restore below reads the whole ledger once; only the window stays. */
     this.eventWindow.restore(stored);
@@ -2426,12 +2462,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.cursor,
       this.onEventCursorRecovery,
     );
+    return stored;
+  }
+
+  private restore(initialDeliveries: ClaudeDeliveryState[], stored: RuntimeEvent[], stalledTurn?: string): void {
     for (const delivery of initialDeliveries) {
       const entry = normalizeQueueEntry(delivery.entry);
       this.deliveries.push({ ...delivery, ...(delivery.native ? { nativeReplayShape: nativeReplayShape(entry) } : {}),
         entry: delivery.nativeTerminal || delivery.nativeTurnBoundary || delivery.nativeNoWrite || delivery.delivered && delivery.confirmation !== "unverified" ? settledDeliveryEntry(entry) : entry });
     }
-    this.nativeUncertain = this.deliveries.some(state => state.nativeUnverified || state.native && !state.nativeResult && !state.nativeNoWrite && !state.delivered);
+    this.refreshNativeUncertainty();
     let restoredTurn: string | null = null;
     const heldTurns = new Set<string>();
     for (const event of stored) {
