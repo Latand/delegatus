@@ -182,8 +182,9 @@ no process proof are still handled.
     60 open ones and replaces the helper above 320 MiB, as production does.
   - `src/lib/maintenance/storageRetention.test.ts` covers 2,000 Bun cache
     entries and 51,000 evidence files on a clock that runs in real time.
-  On the remote test runner they peaked at 152 MB, 122 MB and 134 MB, in 5
-  slices, 13 slices and 32 passes.
+  Each child reads its peak from its own `VmHWM`, because getrusage keeps the
+  forking test runner's peak across exec. On the remote test runner they
+  peaked at 116 MB, 122 MB and 115 MB, in 5 slices, 13 slices and 32 passes.
 - Release retention ignores a release's own `node_modules` and `.next` when
   they hold only rebuildable contents, package images included, or are links.
   Git metadata inside them still keeps the release. Package images had kept
