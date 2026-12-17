@@ -10026,6 +10026,8 @@ export function viewerReadTools(
     agent_activity: (args: McpToolArgs, context?: McpToolCallContext) => agentActivity(args, domainDependencies, context),
     conversation_messages: (args: McpToolArgs, context?: McpToolCallContext) => conversationMessages(args, domainDependencies, context),
     search_transcripts: (args: McpToolArgs, context?: McpToolCallContext) => searchTranscripts(args, viewerControlForCall(controlDependencies, context)),
+    /* The observer endpoint's `deployments` (docs/design/observer-mcp-oauth.md). */
+    deployment_status: (args: McpToolArgs, context?: McpToolCallContext) => deploymentStatus(args, viewerControlForCall(controlDependencies, context), domainDependencies),
   };
 }
 
