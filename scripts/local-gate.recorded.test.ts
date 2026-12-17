@@ -21,7 +21,8 @@ function setup() {
   writeFileSync(f.writablePath("example.ts"), "export const value = 2;\n");
   f.git("add", "example.ts");
   f.git("commit", "-m", "change");
-  const env: NodeJS.ProcessEnv = { ...f.env, PATH: f.git("--exec-path").toString().trim() + path.delimiter + f.env.PATH,
+  const fixtureEnv: NodeJS.ProcessEnv = f.env;
+  const env: NodeJS.ProcessEnv = { ...fixtureEnv, PATH: f.git("--exec-path").toString().trim() + path.delimiter + fixtureEnv.PATH,
     NODE_OPTIONS: "--max-old-space-size=11264", LC_CTYPE: "C.UTF-8" };
   for (const key of ["LLV_GATE_PLAN_HANDOFF", "LLV_GATE_PUSH_HEAD", "LLV_GATE_CANONICAL_TOOLS", "LLV_GATE_CANONICAL_COMPARATOR",
     "LLV_GATE_PUBLICATION_RECEIPT", "LLV_GATE_PUBLICATION_POLICY", "LLV_GATE_RECORD_STEP"]) delete env[key];
