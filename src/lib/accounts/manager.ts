@@ -804,6 +804,7 @@ export const accountManager: AccountManager = {
       bindings: accountProjectBindings(),
       requestedId: request.requestedId,
       requireCapacity: request.requireCapacity,
+      reserveExempt: request.reserveExempt === true,
       ranking: request.ranking,
       model: request.model,
       /* The caller's continuity hint outranks the engine's routing as an

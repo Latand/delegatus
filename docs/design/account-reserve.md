@@ -14,7 +14,7 @@ account id on the other engine carries its own reserve, or none.
 - **Daily pace.** The account keeps `percent` % for its weekly reset. At the
   start of each day in the operator's time zone, the selector computes
   `(100 − percent − used at day start) / days to the reset`. That value is
-  today's allowance. Once today's spend reaches it, the account is not chosen
+  today's allowance. Once today's spend exceeds it, the account is not chosen
   for new work until the next day. The account is also refused once usage
   reaches `100 − percent`. The day-start reading comes from the limits history
   (`limitsHistoryStore.ts`): the last sample at or before midnight inside the
@@ -56,13 +56,49 @@ Unlike the project ceiling, the reserve is never overridden by the least-used
 step. When no allowed account is under its reserve, the selection answers
 `exhausted` with a `reserve` field. The refusal names the reserve. `resetsAt`
 is the earliest time the reserve lifts: the next day, the start of the daytime
-window or the weekly reset. A launch parks until then.
+window or the weekly reset.
 
-A pinned account, such as a pipeline stage's recorded account or an agent's
-named account, is refused past the reserve with the reason. A choice the
-operator makes in the launch draft is exempt. Running work is never moved or
-stopped. Placing work that already runs on an account is continuity, and the
-reserve does not apply to it.
+## Where held work goes
+
+A pipeline stage the reserve refuses at launch, before anything was reserved,
+goes one of two ways (`settleAccountReserveRefusal` in
+`src/lib/pipelines/engine.ts`):
+
+- **Unpinned Codex work** whose role may run on Claude (`lockedEngine` in
+  `src/lib/roles/locks.ts`) moves to the role's Claude equivalent
+  (`equivalentConfig`) and launches there in a new attempt. The controller
+  records the move as a graph edit with the cause `account-reserve`, and later
+  attempts of the stage stay on Claude.
+- **Everything else parks** with the reserve's reason: a pinned stage, Claude
+  work, a role locked to its engine, and a move the role cannot make (its
+  failure is appended to the reason). The attempt keeps a structured
+  `accountReserveHold` with the engine, the held accounts and `resetsAt`. The
+  controller reads selection again on its ticks and admits the same attempt
+  as soon as an allowed account has room: the daytime window opens, the local
+  day turns, the weekly reset passes or the operator changes the reserve. A
+  wake is booked for `resetsAt`, at most six hours ahead; the controller's
+  periodic pass covers the rest.
+
+## Pins and continuity
+
+A pinned account is refused past the reserve with the reason unless the
+operator pinned it. The operator's choices are:
+
+- the account they name in the launch draft;
+- a stage pin that came with a lane the operator created without a creator
+  conversation, or that the operator set with `override-stage`, or a runtime
+  switch onto a named account the operator requested
+  (`src/lib/pipelines/operatorAccountPin.ts`). The lane's own records decide:
+  the newest edit or committed switch that set the pin names its actor.
+
+A pin an agent set, a stage an agent added, a service launch and anything a
+team member names are refused past the reserve. A member's lane is never the
+operator's.
+
+Running work is never moved or stopped. A check of work that already runs on an
+account is continuity, and the reserve does not apply to it: placing a live
+conversation, a submitted cloud task polling its account, and a finished cloud
+stage re-checking its account before it applies its diff.
 
 ## Authority
 
@@ -75,7 +111,5 @@ the damage. A damaged entry never stops selection on every account.
 
 ## Out of scope
 
-Automatic moves to another engine are out of scope. A role limited to one
-engine, Codex or Claude, whose accounts are all held parks with the reserve's
-reason. Moving a role to the other engine is a role-registry decision.
-Transferring reserves between installs is also out of scope.
+Claude work is never moved to Codex by the reserve, and nothing changes the
+role registry. Transferring reserves between installs is also out of scope.

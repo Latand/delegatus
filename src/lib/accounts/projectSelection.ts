@@ -190,10 +190,11 @@ export interface ProjectAccountSelectionInput {
   model?: string | null;
   now?: number;
   /**
-   * The operator named this account themselves (the launch draft's picker), so
-   * the operator's reserve does not refuse it. Every other named account — a
-   * pipeline stage's recorded account, an agent's `accountId` — is refused past
-   * the reserve, with the reason.
+   * The operator's reserve does not refuse `requestedId`: the operator named
+   * this account themselves (the launch draft's picker, a stage pin or runtime
+   * switch they set), or the check is continuity for work already running on
+   * it. Every other named account — an agent's stage pin or `accountId` — is
+   * refused past the reserve, with the reason.
    */
   reserveExempt?: boolean;
   /** Reserve verdicts per account; omitted reads the installed reserves. */

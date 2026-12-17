@@ -18,13 +18,14 @@ import type { BindingEngine } from "./projectBindings";
  * - `ceiling` — new work is refused once the weekly window is `percent` % used.
  * - `pace` — the account keeps `percent` % for its weekly reset. Each day in
  *   the operator's time zone it may spend (remaining above that floor) / (days
- *   to the reset), measured at the day's start; once today's spend reaches that
+ *   to the reset), measured at the day's start; once today's spend exceeds that
  *   pace it is not chosen for new work until the next day.
  *
  * An optional `daytime` window lifts the reserve inside those hours, so day
  * work may spend what nights keep. Unlike the project ceiling, a reserve is a
- * fence: when every allowed account is past its reserve, unpinned work parks
- * with the reason, and is never handed to the least used account. Running work
+ * fence: when every allowed account is past its reserve, the selection refuses
+ * with the reason and never hands the work to the least used account; the
+ * pipeline moves unpinned Codex work to Claude or parks it. Running work
  * is never moved or stopped by it; only new launches and automatic moves are.
  * The operator alone sets it (`/api/accounts/reserve`).
  */
@@ -299,7 +300,7 @@ export function evaluateAccountReserve(reserve: AccountReserve, observation: Dur
     return { ...status, blocks: true, until: lift([reset]),
       reason: `${reserve.engine} account ${reserve.accountId} is at ${round1(reading.used)}% of its weekly window, into the ${reserve.percent}% the operator keeps for its reset${window}` };
   }
-  if (pacePerDay !== null && todaySpend !== null && todaySpend >= pacePerDay) {
+  if (pacePerDay !== null && todaySpend !== null && todaySpend > pacePerDay) {
     return { ...status, blocks: true, until: lift([Math.floor(day.next / 1_000), reset]),
       reason: `${reserve.engine} account ${reserve.accountId} spent ${round1(todaySpend)} points of its weekly window today, past the operator's daily pace of ${round1(pacePerDay)} that keeps ${reserve.percent}% for its reset${window}` };
   }

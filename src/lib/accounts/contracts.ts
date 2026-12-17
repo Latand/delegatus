@@ -94,6 +94,12 @@ export type ProjectSpawnRequest = {
   requestedId?: string | null;
   /** Automatically selected recovery target: require current capacity without substituting another account. */
   requireCapacity?: boolean;
+  /**
+   * The operator's account reserve does not refuse `requestedId`: the operator
+   * named that account themselves, or the check is continuity for work that
+   * already runs on it. Every other named account is refused past the reserve.
+   */
+  reserveExempt?: boolean;
   /** Use subscription capacity for an automatic seat replacement. */
   ranking?: "seat-recovery";
   /**

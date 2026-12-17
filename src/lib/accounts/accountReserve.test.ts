@@ -110,6 +110,15 @@ test("the daily pace divides what is left above the floor by the days to the res
   expect(under.blocks).toBe(false);
 });
 
+test("pace blocks only once today's spend exceeds it: spend exactly at the pace still admits", () => {
+  /* Two whole days to the reset from the local day start: (95 - 55) / 2 = 20 points a day. */
+  const reset = Math.floor((KYIV_MIDNIGHT + 2 * 86_400_000) / 1_000);
+  const at = evaluateAccountReserve(reserve("pace", 5), reading("main", 75, { resetsAt: reset }), NOW, evaluation(55));
+  expect(at).toMatchObject({ blocks: false, pacePerDay: 20, todaySpend: 20 });
+  const past = evaluateAccountReserve(reserve("pace", 5), reading("main", 75.01, { resetsAt: reset }), NOW, evaluation(55));
+  expect(past).toMatchObject({ blocks: true, until: Math.floor(NEXT_KYIV_MIDNIGHT / 1_000) });
+});
+
 test("pace without a recorded day start counts today's spend from the current reading", () => {
   expect(evaluateAccountReserve(reserve("pace", 5), reading("main", 70), NOW, evaluation(null))).toMatchObject({ blocks: false, todaySpend: 0 });
   /* A history value above the current reading (a reset in between) cannot make spend negative. */

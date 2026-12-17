@@ -54,7 +54,7 @@ import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationSt
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
-import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
+import type { PipelineAccountHold, PipelineGraphEditCause, PipelineRuntimeSwitch } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { isAccountMutationContention } from "@/lib/accounts/contentionMessage";
 import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
@@ -185,7 +185,8 @@ import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
-import { isReadOnlyLockedRole } from "@/lib/roles/locks";
+import { isReadOnlyLockedRole, lockedEngine } from "@/lib/roles/locks";
+import { stageAccountPinnedByOperator } from "./operatorAccountPin";
 import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
 import { withPrivacyWorkerOwner } from "@/lib/memory/privacyDiagnostics";
 import { ROLE_MEMORY_PREPARATION_MESSAGE, isRoleMemoryDeferralReason, ROLE_MEMORY_CHANGED_MESSAGE, roleMemoryRevisionToken, storedLessonRevision } from "@/lib/memory/roleStore";
@@ -371,6 +372,9 @@ export interface PipelinePorts {
     /** Delegatus, not the stage, picked `requestedAccountId` (a recovery or
         runtime-switch target); absent means the account was named. */
     accountChosenAutomatically?: boolean;
+    /** The operator pinned `requestedAccountId`, so their account reserve
+        does not refuse it (`stageAccountPinnedByOperator`). */
+    reserveExempt?: boolean;
     /** Accounts proven unavailable by earlier attempts of this same activation. */
     unavailableAccountIds?: string[];
     title: string;
@@ -902,6 +906,7 @@ async function spawnPipelineAgent(
   const request = {
     project: input.project, requestedId: input.requestedAccountId, model: input.role.model,
     requireCapacity: input.requireAccountCapacity,
+    ...(input.reserveExempt && input.requestedAccountId && !input.accountChosenAutomatically ? { reserveExempt: true } : {}),
     ...((input.unavailableAccountIds?.length || (serviceTier && offers?.lacking.length))
       ? { unavailableIds: [...input.unavailableAccountIds ?? [], ...(serviceTier ? offers?.lacking ?? [] : [])] } : {}),
   };
@@ -4166,17 +4171,21 @@ function codexRefusalsOfStage(pipeline: Pipeline, stage: PipelineStage, attempt:
       .filter(entry => entry.action === "wait" && codexCybersecurityRefusal(entry.condition)).length, 0);
 }
 
-/** Rewrite the stage onto the role's Claude equivalent at Opus. Every later
-    attempt of the stage binds it. A Codex account pin is dropped so the
-    project's normal Claude selection applies. Returns a refusal reason. */
-function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): string | null {
+/** Rewrite the stage onto the role's Claude equivalent: at Opus after Codex
+    refusals, at the role's own Claude model when the operator's reserve holds
+    every allowed Codex account. Every later attempt of the stage binds it. A
+    Codex account pin is dropped so the project's normal Claude selection
+    applies. Returns a refusal reason. */
+function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts,
+  cause: PipelineGraphEditCause = "codex-cybersecurity-refusal"): string | null {
   const from = attempt.effectiveRole;
   const row = stage.role ? { roleId: stage.role.roleId } : undefined;
   // A role that leaves model or effort to its default maps by the role row alone.
   const equivalent = equivalentConfig({ engine: from.engine, model: from.model ?? "", effort: from.effort ?? "high" }, "claude", row);
-  const effort = (equivalent.engine === "claude" ? clampEffortToScale("claude", "opus", equivalent.effort) : null)
-    ?? clampEffortToScale("claude", "opus", from.effort ?? "high") ?? "high";
-  const resolved = resolvePipelineRole({ role: stage.role, engine: "claude", model: "opus", effort,
+  const model = cause === "account-reserve" && equivalent.engine === "claude" && equivalent.model ? equivalent.model : "opus";
+  const effort = (equivalent.engine === "claude" ? clampEffortToScale("claude", model, equivalent.effort) : null)
+    ?? clampEffortToScale("claude", model, from.effort ?? "high") ?? "high";
+  const resolved = resolvePipelineRole({ role: stage.role, engine: "claude", model, effort,
     access: isReadOnlyLockedRole(stage.role?.roleId) ? undefined : stage.access }, stage.kind, ports.roleLookup, pipeline.project);
   if (!resolved.role) return resolved.error ?? "the role has no Claude configuration";
   if (resolved.role.engine !== "claude" || !isEffectiveRole(resolved.role)) return "the role has no Claude configuration";
@@ -4195,8 +4204,9 @@ function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, 
   if (pinned) delete stage.account;
   recordGraphEdit(pipeline, ports, PIPELINE_CONTROLLER_ACTOR, {
     action: "override-stage", stageId: stage.id, ...reach, ...(pinned ? { accountOverride: null } : {}),
-    cause: "codex-cybersecurity-refusal",
-    summary: `moved stage ${stage.id} to Claude ${resolved.role.model} ${resolved.role.effort} after Codex refused it twice as a cybersecurity risk${pinned ? "; the Codex account pin was cleared" : ""}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}`,
+    cause,
+    summary: `moved stage ${stage.id} to Claude ${resolved.role.model} ${resolved.role.effort} ${cause === "account-reserve"
+      ? "because the operator's reserve holds every allowed Codex account" : "after Codex refused it twice as a cybersecurity risk"}${pinned ? "; the Codex account pin was cleared" : ""}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}`,
   });
   return null;
 }
@@ -9836,17 +9846,113 @@ async function spawnCorrelatedRunStage(
           await retireStageGitGuard(attempt.launchId);
         }
       }
+      let parkDetail = detail;
       if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
         && (error instanceof ProjectAccountRefusedError || error instanceof AccountAuthenticationRequiredError)) {
         if (error instanceof AccountAuthenticationRequiredError) attempt.accountId = error.accountId;
         attempt.completedAt = ports.now();
+        if (error instanceof ProjectAccountRefusedError) {
+          const reserve = await settleAccountReserveRefusal(pipeline, stage, attempt, error, detail, ports, persist);
+          if (reserve === "deferred") return;
+          if (reserve) parkDetail = reserve;
+        }
       }
-      await park(pipeline, detail, attempt);
+      await park(pipeline, parkDetail, attempt);
     }
   } finally {
     /* The key only means "this spawn is in flight in this process". */
     spawnsThisProcess.delete(attemptKey(pipeline, stage, attempt));
   }
+}
+
+/** Longest single timer for a reserve wake; the controller's periodic pass covers the rest. */
+const ACCOUNT_RESERVE_WAKE_MAX_MS = 6 * 3_600_000;
+
+/** The controller wants this unpinned Codex stage on Claude: the reserve holds every allowed Codex account. */
+function movableByAccountReserve(stage: PipelineStage, attempt: PipelineStageAttempt): boolean {
+  const engine = attempt.effectiveRole.engine;
+  return engine === "codex" && !attemptStage(stage, attempt).account?.trim() && !providerTargetAccountOn(attempt, engine)
+    && lockedEngine(attempt.effectiveRole.roleId) !== "codex";
+}
+
+/**
+ * A launch the operator's account reserve refused before anything was
+ * reserved. It runs inside the launch, which may hold only a copy of the lane
+ * (the activation drain writes back the attempt, the lane state and the
+ * cursor), so it changes nothing else:
+ *
+ * - unpinned Codex work whose role may run on Claude goes back to pending
+ *   with a request to move; the controller's next launch pass makes the move
+ *   on the live record (`moveAccountReserveStage`), and answers "deferred";
+ * - anything else (a pinned stage, Claude work, a role locked to its engine)
+ *   parks with the reserve's reason. The attempt keeps a structured hold, so
+ *   the controller admits it again once selection finds room, and a wake is
+ *   booked for the time the reserve lifts.
+ *
+ * Returns null when the refusal was not the reserve's.
+ */
+async function settleAccountReserveRefusal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  error: ProjectAccountRefusedError, detail: string, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<"deferred" | string | null> {
+  const resolution = error.resolution;
+  const engine = attempt.effectiveRole.engine;
+  if (resolution.kind !== "exhausted" || !resolution.reserve || (engine !== "claude" && engine !== "codex")) return null;
+  attempt.accountReserveHold = { engine, resetsAt: resolution.resetsAt, accountIds: [...resolution.reserve.accountIds] };
+  if (movableByAccountReserve(stage, attempt)) {
+    attempt.accountReserveHold.move = { engine: "claude", detail: redactBounded(detail, 600) };
+    attempt.state = "pending";
+    attempt.error = null;
+    attempt.completedAt = null;
+    setCursorState(pipeline, stage.id, "pending");
+    pipeline.stateDetail = `moving stage ${stage.id} to Claude: the operator's reserve holds every allowed Codex account`;
+    await persist();
+    ports.scheduleTick?.(0);
+    return "deferred";
+  }
+  if (resolution.resetsAt !== null) {
+    const wait = resolution.resetsAt * 1_000 - unixMs(ports.now());
+    ports.scheduleTick?.(Math.min(ACCOUNT_RESERVE_WAKE_MAX_MS, Math.max(0, wait) + 1_000));
+  }
+  return detail;
+}
+
+/**
+ * The move a reserve refusal asked for, made on the live record before the
+ * stage launches again: the stage takes the role's Claude equivalent (a graph
+ * edit with the cause `account-reserve`), the refused attempt fails with the
+ * reserve's reason and a new attempt launches on Claude. A move the role cannot
+ * make parks the refused attempt with the reason and the failure; it keeps its
+ * hold, so it is admitted again on Codex once the reserve lifts.
+ */
+async function moveAccountReserveStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  const hold = attempt.accountReserveHold;
+  if (!hold?.move || attempt.launchId || attempt.conversationId || attempt.agentPath || attempt.paneId) return false;
+  const detail = hold.move.detail;
+  delete hold.move;
+  const now = ports.now();
+  const refused = movableByAccountReserve(stage, attempt)
+    ? moveRefusedStageToClaudeOpus(pipeline, stage, attempt, ports, "account-reserve") : "the stage is pinned or no longer on Codex";
+  attempt.completedAt = now;
+  if (refused) {
+    await park(pipeline, `${detail}; moving it to Claude failed: ${redactBounded(refused, 300)}`, attempt);
+    if (hold.resetsAt !== null) {
+      const wait = hold.resetsAt * 1_000 - unixMs(now);
+      ports.scheduleTick?.(Math.min(ACCOUNT_RESERVE_WAKE_MAX_MS, Math.max(0, wait) + 1_000));
+    }
+    await persist();
+    return true;
+  }
+  attempt.state = "failed";
+  attempt.error = detail;
+  setCursorState(pipeline, stage.id, "pending");
+  const retry = await newAttempt(pipeline, stage, now, "account-limit");
+  if (retry) {
+    pipeline.state = "running";
+    pipeline.stateDetail = `moved stage ${stage.id} to Claude ${stage.effectiveRole.model}: the operator's reserve holds every allowed Codex account`;
+  }
+  await persist();
+  ports.scheduleTick?.(0);
+  return true;
 }
 
 async function holdStageLaunchForUpdate(pipeline: Pipeline, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
@@ -10182,6 +10288,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
         return { role, runtimeProfile: pipelineStageRuntimeProfile(bound), cwd: pipeline.worktreeDir!, project: pipeline.project,
           ...(memory.learnedRules ? { learnedRules: memory.learnedRules } : {}), ...(memory.cleanMemory ? { cleanMemory: true } : {}),
           requestedAccountId: record.to.accountId, ...(record.to.accountPinned ? {} : { accountChosenAutomatically: true }),
+          ...(record.to.accountPinned && record.actor.kind === "operator" && !pipeline.workspace ? { reserveExempt: true } : {}),
           title: pipelineStageTitle(pipeline.task, stage.id), prompt: composed,
           parentPath: record.from.agentPath, clientAttemptId: `switch_${record.seq}_${clientAttemptId(pipeline, stage, attempt)}`.slice(0,128),
           creatorConversationId: pipeline.srcConversationId, workspace: pipeline.workspace, supersedes: record.from.conversationId,
@@ -10480,7 +10587,8 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
     resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine,
       { project: pipeline.project, model: replacement.effectiveRole.model,
         ...(preserveAccountPin
-          ? { requestedId: requestedAccountId, requireCapacity: true }
+          ? { requestedId: requestedAccountId, requireCapacity: true,
+            ...(stageAccountPinnedByOperator(pipeline, stage, requestedAccountId) ? { reserveExempt: true } : {}) }
           : { ...(configuredRetry ? { requestedId: null } : { preferredId: attempt.accountId }) }),
         unavailableIds: [...new Set([...blocked && engine === attempt.effectiveRole.engine && attempt.accountId ? [attempt.accountId] : [], ...holds.map(hold => hold.accountId)])] });
   } catch (error) {
@@ -10739,8 +10847,13 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       if (transportError) { if (!provider) throw new HostedCloudError(transportError, "unavailable"); throw new Error(transportError); }
       const client = provider!;
       const modelMatches = (reported: string | null) => !!reported && (client.sameModel?.(reported, bound.model!) ?? reported === bound.model);
+      const operatorPin = stageAccountPinnedByOperator(pipeline, stage, bound.account);
       const resolve = (requestedId: string | null, unavailableIds: string[] = []) => {
-        const request = { project: pipeline.project, requestedId, unavailableIds, model: attempt.effectiveRole.model, requireCapacity: requestedId === null };
+        // A submitted task is continuity, and the operator's own pin passes
+        // their reserve; the reserve fences only a new submission.
+        const reserveExempt = requestedId !== null && (!!cloud.taskId || recovering || (operatorPin && requestedId === bound.account));
+        const request = { project: pipeline.project, requestedId, unavailableIds, model: attempt.effectiveRole.model, requireCapacity: requestedId === null,
+          ...(reserveExempt ? { reserveExempt: true } : {}) };
         return ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
       };
       const assertLane = () => {
@@ -11221,7 +11334,8 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
           candidate.conversationId && !(run.stageId === stage.id && candidate.n === attempt.n)));
         if (ports.stageHostTreeStillRunning?.(prior.map(candidate => candidate.conversationId!))) throw new Error(`${label} prior stage writer is still running`);
         assertProactivePipelineExecution(current, "effect");
-        const request = { project: pipeline.project, requestedId: cloud.accountId ?? attempt.accountId, model: attempt.effectiveRole.model, requireCapacity: false };
+        // Continuity for work that already ran there: the reserve fences new launches only.
+        const request = { project: pipeline.project, requestedId: cloud.accountId ?? attempt.accountId, model: attempt.effectiveRole.model, requireCapacity: false, reserveExempt: true };
         const account = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
         if (account.kind !== "available") throw new Error(`${label} account ${account.kind}`);
       };
@@ -11333,6 +11447,7 @@ async function tickRunStage(
   }
 
   if (attempt.state === "pending") {
+    if (await moveAccountReserveStage(pipeline, stage, attempt, ports, persist)) return;
     if (!attempt.spawnAdmissionBudget && (attempt.spawnCalls ?? 0) > 0 && attempt.controllerWait?.budgetMs !== undefined) {
       // Capture legacy allowance and diagnostics before a hold replaces the
       // display reason, and let the shared gates suspend its waiting clock.
@@ -11392,16 +11507,19 @@ async function tickRunStage(
       let resolution: ReturnType<typeof accountManager.resolveProjectSpawn>;
       try {
         const model = attempt.definition ? attempt.effectiveRole.model : stage.effectiveRole.model;
+        const reserveExempt = requestedId === attemptStage(stage, attempt).account && stageAccountPinnedByOperator(pipeline, stage, requestedId);
         resolution = ports.resolveProjectSpawn?.(engine, {
           project: pipeline.project,
           model,
           requestedId,
           unavailableIds,
+          ...(reserveExempt ? { reserveExempt: true } : {}),
         }) ?? accountManager.resolveProjectSpawn(engine, {
           project: pipeline.project,
           model,
           requestedId,
           unavailableIds,
+          ...(reserveExempt ? { reserveExempt: true } : {}),
         });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -11555,6 +11673,7 @@ async function tickRunStage(
         requestedAccountId: bound.account ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? null,
         requireAccountCapacity: Boolean(providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || priorAttempt?.suspension),
         ...(!bound.account && providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ? { accountChosenAutomatically: true } : {}),
+        ...(stageAccountPinnedByOperator(pipeline, stage, bound.account) ? { reserveExempt: true } : {}),
         unavailableAccountIds: [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
           .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
           .map((limited) => limited.accountId).concat(((attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === attempt.effectiveRole.engine
@@ -12992,6 +13111,7 @@ function availableProviderRetryAccount(pipeline: Pipeline, stage: PipelineStage,
     if (pinned && unavailableIds.includes(pinned)) return null;
     const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
       project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+      ...(stageAccountPinnedByOperator(pipeline, stage, pinned) ? { reserveExempt: true } : {}),
     });
     const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
     return resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
@@ -13020,8 +13140,11 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
     const authRefusal = attempt.error === `${engine} account requires authentication`;
     const capacityRefusal = attempt.error.startsWith(`no allowed ${engine} account has capacity for project ${pipeline.project} (`);
     const priorPool = capacityRefusal ? attempt.error.split(`(allowed ${engine} accounts: `)[1]?.split(")")[0]?.split(", ") ?? [] : [];
+    // The operator's reserve records a structured hold; it lifts by itself.
+    const reserveRefusal = attempt.accountReserveHold?.engine === engine;
     const accountRefusal = authRefusal
       || capacityRefusal
+      || reserveRefusal
       || attempt.error.startsWith(`no allowed ${engine} account is available for project ${pipeline.project} (`)
       || attempt.error === engineNotConnectedMessage({ stageId: stage.id, role, engine, reason: "signed-out" });
     const controlledAt = Math.max(unixMs(pipeline.pausedAt ?? ""), unixMs(pipeline.resumedAt ?? ""));
@@ -13040,6 +13163,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
           attempt.effectiveRole.model, "usage_limit") !== true).concat(failedAccounts);
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
           project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+      ...(stageAccountPinnedByOperator(pipeline, stage, pinned) ? { reserveExempt: true } : {}),
         });
         const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
         if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
@@ -13048,6 +13172,19 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
           && (!authRefusal || attempt.accountId || ports.accountRecovered?.(engine, resolution.account.accountId,
             cutAt, attempt.effectiveRole.model, "auth_required") === true)) target = resolution.account.accountId;
       } catch { /* Unavailable admission evidence keeps the recorded refusal. */ }
+      if (target && reserveRefusal) {
+        // Nothing ran out of quota: the launch selects again from the pool.
+        delete attempt.accountReserveHold;
+        attempt.state = "pending";
+        attempt.error = null;
+        attempt.completedAt = null;
+        delete attempt.controllerWait;
+        resetStageForRetry(pipeline, stage);
+        await clearEngineTaskNote(pipeline);
+        await persist();
+        ports.scheduleTick?.(0);
+        return true;
+      }
       if (target) {
         const at = ports.now();
         // Carry the admitted target and the old refusal through live spawn
@@ -19906,7 +20043,10 @@ async function applyPipelinePatch(
            admission must not prevent undo after the paid approval ends. */
         if (ports.resolveProjectSpawn && !(turboTierOnly && req.applyNowCut === "none")) {
           const requestedId = turboTierOnly ? preferredId : target.account;
-          const resolution = ports.resolveProjectSpawn(engine, { project: pipeline.project, model, requestedId, preferredId, unavailableIds });
+          // The operator's own pin passes their reserve; an agent's or a member's is refused past it.
+          const reserveExempt = !turboTierOnly && !!target.account && actor?.kind === "operator" && !pipeline.workspace && !workspaceMemberId;
+          const resolution = ports.resolveProjectSpawn(engine, { project: pipeline.project, model, requestedId, preferredId, unavailableIds,
+            ...(reserveExempt ? { reserveExempt: true } : {}) });
           if (resolution.kind !== "available" || !allowed(resolution.account.accountId)) {
             if (resolution.kind === "unavailable" && offers) {
               const evaluated = tierAccounts.filter(account => allowed(account.id)

@@ -6259,6 +6259,7 @@ export const en = {
   "kanban.graph.editedByOperator": "operator",
   "kanban.graph.editedByController": "the pipeline controller",
   "kanban.graph.edit.cause.codex-cybersecurity-refusal": "moved to Claude Opus after two Codex cybersecurity refusals",
+  "kanban.graph.edit.cause.account-reserve": "moved to Claude because every allowed Codex account is held by the operator's reserve",
   "kanban.graph.edit.add-stage": "added {stage}",
   "kanban.graph.edit.remove-stage": "removed {stage}",
   "kanban.graph.edit.reorder-stage": "reordered stages",

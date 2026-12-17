@@ -34,6 +34,17 @@ export type ProjectFrame = {
   ignored?: boolean;
   next?: string | null;
 };
+/** The operator's reserve a state shows on an account, as `GET /api/accounts` sends it (`AccountReserveView`), times in hours from now. */
+export type ReserveFrame = {
+  shape: "ceiling" | "pace";
+  percent: number;
+  daytime?: { start: number; end: number } | null;
+  active?: boolean;
+  pacePerDay?: number | null;
+  todaySpend?: number | null;
+  blocks?: boolean;
+  untilInHours?: number | null;
+};
 type Raw = Record<string, unknown> & { id: string; label: string };
 type Model = Record<RowEngine, { active: string; accounts: Raw[] }>;
 
@@ -103,6 +114,17 @@ export function accountRowModel(set: RowSet): Model {
   };
 }
 
+/** The reserve view of one account: its weekly reading and reset come from the account's own limits. */
+function reserveView(account: Raw, frame: ReserveFrame) {
+  const weekly = (account.limits as { weekly?: { usedPercent: number; resetsAt: number } | null } | null | undefined)?.weekly ?? null;
+  return {
+    shape: frame.shape, percent: frame.percent, daytime: frame.daytime ?? null, active: frame.active ?? true,
+    usedPercent: weekly?.usedPercent ?? null, resetsAt: weekly?.resetsAt ?? null,
+    pacePerDay: frame.shape === "pace" ? frame.pacePerDay ?? null : null, todaySpend: frame.shape === "pace" ? frame.todaySpend ?? null : null,
+    blocks: frame.blocks === true, until: frame.untilInHours == null ? null : clock() + frame.untilInHours * HOUR,
+  };
+}
+
 type Handler = (request: Request) => Response | Promise<Response>;
 type Call = { method: string; path: string; body: unknown };
 
@@ -113,17 +135,21 @@ export function accountRowRoutes() {
     next: null as string | null,
     /** The project view of a state read inside a project; null reads outside one. */
     project: null as ProjectFrame | null,
-    refuse: { spend: false, remove: false, save: false },
+    refuse: { spend: false, remove: false, save: false, reserve: false },
     /** Whether `GET /api/limits/history` answers with a week for every account that reports one; off, the read fails and a row draws nothing behind it. */
     history: false,
     /** Accounts whose history read fails even with `history` on: a row with a reading and no series. */
     noHistory: new Set<string>(["reserve"]),
     calls: [] as Call[],
     model: accountRowModel("core"),
-    reset(set: RowSet, next: string | null = null, project: ProjectFrame | null = null) {
+    reset(set: RowSet, next: string | null = null, project: ProjectFrame | null = null, reserves: Partial<Record<RowEngine, Record<string, ReserveFrame>>> = {}) {
       control.set = set; control.next = next; control.model = accountRowModel(set);
       control.project = project ? structuredClone(project) : null;
-      control.refuse = { spend: false, remove: false, save: false }; control.calls = [];
+      control.refuse = { spend: false, remove: false, save: false, reserve: false }; control.calls = [];
+      for (const engine of ["claude", "codex"] as const) for (const [id, frame] of Object.entries(reserves[engine] ?? {})) {
+        const account = control.model[engine].accounts.find((row) => row.id === id);
+        if (account) account.reserve = reserveView(account, frame);
+      }
     },
   };
   const find = (engine: RowEngine, id: unknown) => control.model[engine].accounts.find((account) => account.id === id);
@@ -192,6 +218,14 @@ export function accountRowRoutes() {
         .map((accountId) => ({ engine, accountId, project: "atlas", fallback: project.fallback?.includes(accountId) === true,
           ...(project.stored?.[accountId] !== undefined ? { ceiling: project.stored[accountId] } : {}) })));
       return Response.json({ project: "atlas", engines, bindings });
+    },
+    /* The operator's one reserve write; the row reads the panel again after it. */
+    "/api/accounts/reserve": async (request) => {
+      const body = await record(request, null, "/reserve") as { engine?: RowEngine; accountId?: string; reserve?: ReserveFrame | null } | null;
+      if (control.refuse.reserve || !body?.engine || !body.accountId) return Response.json({ error: "the reserve could not be written" }, { status: 503 });
+      const account = find(body.engine, body.accountId)!;
+      if (body.reserve) account.reserve = reserveView(account, body.reserve); else delete account.reserve;
+      return Response.json({ ok: true });
     },
     "/api/accounts/codex/spend-credits": async (request) => {
       const body = await record(request, "codex", "/spend-credits");
@@ -271,7 +305,9 @@ export type RowState = {
   next?: string;
   /** Reads inside a project: the scene gets this project's roles, ceilings and over-ceiling readings. */
   project?: ProjectFrame;
-  refuse?: Partial<{ spend: boolean; remove: boolean; save: boolean }>;
+  /** The operator's reserve on accounts of the state's engine. */
+  reserve?: Record<string, ReserveFrame>;
+  refuse?: Partial<{ spend: boolean; remove: boolean; save: boolean; reserve: boolean }>;
   /** The frame holds a height change half way, so it is not waited out. */
   inMotion?: boolean;
   /** Drives the page into the state and returns the selector of the element that defines it. */
@@ -298,7 +334,7 @@ async function pressTool(page: Page, id: string, tool: string) {
 }
 
 /** States that only open, close or read: they send nothing. */
-const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed"]);
+const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed", "reserve-night", "reserve-blocks", "reserve-pace", "reserve-pace-long", "reserve-controls", "reserve-claude"]);
 
 export const ROW_STATES: RowState[] = [
   { id: "rest", set: "core", engine: "codex", run: async () => `${rowOf("night-shift")} [data-account-default-mark]` },
@@ -390,7 +426,61 @@ export const ROW_STATES: RowState[] = [
     await page.locator(`${rowOf("studio")} [data-project-account-failed]`).waitFor();
     return `${rowOf("studio")} [data-project-account-failed]`;
   } },
+  /* The operator's reserve (docs/design/account-reserve.md): the line under the limits, the dot's popover while it
+     holds, the two selects in an open row, and a refused save. */
+  // A night ceiling during the day: the reserve is set and open by day, its dot quiet.
+  { id: "reserve-night", set: "core", engine: "codex", reserve: { studio: { shape: "ceiling", percent: 85, daytime: { start: 8, end: 23 }, active: false } },
+    run: async (page) => { await expectReserve(page, "studio", false); return `[data-account-reserve="studio"]`; } },
+  // A ceiling that holds new work now: an amber dot on the line and the same words in the status popover, no pill.
+  { id: "reserve-blocks", set: "core", engine: "codex", reserve: { "night-shift": { shape: "ceiling", percent: 85, blocks: true, untilInHours: 48 } }, run: async (page) => {
+    await expectReserve(page, "night-shift", true);
+    await page.locator(`${rowOf("night-shift")} [data-account-status]`).click();
+    await settlePopover(page);
+    return `[data-account-status-popover="night-shift"]`;
+  } },
+  // A daily pace with room left today: the pace and today's spend on the line.
+  { id: "reserve-pace", set: "core", engine: "codex", reserve: { studio: { shape: "pace", percent: 5, pacePerDay: 8.1, todaySpend: 3.4 } },
+    run: async (page) => { await expectReserve(page, "studio", false); return `[data-account-reserve="studio"]`; } },
+  // The long Ukrainian name past its pace at night: the longest line the row carries, with its popover open.
+  { id: "reserve-pace-long", set: "edge", engine: "codex", reserve: { "long-name": { shape: "pace", percent: 15, daytime: { start: 8, end: 23 }, pacePerDay: 6.2, todaySpend: 9.8, blocks: true, untilInHours: 6 } }, run: async (page) => {
+    await expectReserve(page, "long-name", true);
+    await page.locator(`${rowOf("long-name")} [data-account-status]`).click();
+    await settlePopover(page);
+    return `[data-account-reserve="long-name"]`;
+  } },
+  // The open row's controls on the panel's own select: eight presets and none, three daytime windows and always, and the running-turns line.
+  { id: "reserve-controls", set: "core", engine: "codex", reserve: { studio: { shape: "ceiling", percent: 85, daytime: { start: 8, end: 23 }, active: false } }, run: async (page) => {
+    await openRow(page, "studio");
+    await expectReserveChoices(page, "studio");
+    return `[data-account-reserve-controls="studio"]`;
+  } },
+  { id: "reserve-claude", set: "core", engine: "claude", reserve: { "opus-main": { shape: "pace", percent: 5, pacePerDay: 11.2, todaySpend: 2 } }, run: async (page) => {
+    await openRow(page, "opus-main");
+    await expectReserveChoices(page, "opus-main");
+    return `[data-account-reserve-controls="opus-main"]`;
+  } },
+  { id: "reserve-save-failed", set: "core", engine: "codex", refuse: { reserve: true }, run: async (page) => {
+    await openRow(page, "studio");
+    await page.locator(`[data-account-reserve-select="studio"]`).selectOption("ceiling:85");
+    await page.locator(`${rowOf("studio")} [data-account-reserve-failed]`).waitFor();
+    return `${rowOf("studio")} [data-account-reserve-failed]`;
+  } },
 ];
+
+/** The reserve line is drawn, and its dot says whether it holds new work now. */
+async function expectReserve(page: Page, id: string, blocks: boolean) {
+  const line = page.locator(`[data-account-reserve="${id}"]`);
+  await line.waitFor();
+  if ((await line.getAttribute("data-account-reserve-blocks") === "true") !== blocks) throw new Error(`reserve ${id}: the line says blocks=${!blocks}, the state ${blocks}`);
+}
+
+/** The open row offers the reserve presets and the daytime windows on the panel's select. */
+async function expectReserveChoices(page: Page, id: string) {
+  const counts = await page.evaluate((account) => [`[data-account-reserve-select="${account}"]`, `[data-account-reserve-daytime="${account}"]`]
+    .map((selector) => document.querySelector(selector)?.querySelectorAll("option").length ?? 0), id);
+  if (counts[0] !== 9 || counts[1] !== 4) throw new Error(`reserve ${id}: expected 9 reserve and 4 daytime choices, saw ${counts.join(" and ")}`);
+  if (!(await page.locator(`${rowOf(id)} [data-account-reserve-scope]`).isVisible())) throw new Error(`reserve ${id}: the running-turns line is not shown`);
+}
 
 async function settlePopover(page: Page) {
   // The popover places itself in its own layout effect and then hides what it lies over.
@@ -621,7 +711,7 @@ export async function captureAccountRowFrames(options: FrameOptions): Promise<{ 
   const only = options.only?.filter(Boolean) ?? [];
   const states = ROW_STATES.filter((state) => only.length === 0 || only.some((needle) => state.id.includes(needle)));
   for (const width of widths) for (const locale of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const state of states) {
-    routes.control.reset(state.set, state.next ?? null, state.project ?? null);
+    routes.control.reset(state.set, state.next ?? null, state.project ?? null, state.reserve ? { [state.engine]: state.reserve } : {});
     Object.assign(routes.control.refuse, state.refuse ?? {});
     const key = `${surface}-${width}-${locale}-${theme}-${state.id}`;
     const query = `scenario=account-row&surface=${surface}&engine=${state.engine}${state.next ? `&next=${state.next}` : ""}${state.project ? "&project=atlas" : ""}`;

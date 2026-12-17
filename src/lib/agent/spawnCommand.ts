@@ -1085,8 +1085,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
           launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking,
-          /* Only the operator's own named choice passes their account reserve. */
-          { reserveExempt: !agentInitiated && internalServiceClaim(req).claim !== "valid" });
+          /* Only the operator's own named choice passes their account reserve:
+             not an agent's, a service's or a team member's. */
+          { reserveExempt: !agentInitiated && internalServiceClaim(req).claim !== "valid" && !workspacePrincipal });
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch

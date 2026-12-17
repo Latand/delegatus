@@ -6193,6 +6193,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.graph.editedByOperator": "оператор",
   "kanban.graph.editedByController": "контролер конвеєра",
   "kanban.graph.edit.cause.codex-cybersecurity-refusal": "перенесено на Claude Opus після двох відмов Codex через кіберризик",
+  "kanban.graph.edit.cause.account-reserve": "перенесено на Claude, бо всі дозволені акаунти Codex тримає резерв оператора",
   "kanban.graph.edit.add-stage": "додано {stage}",
   "kanban.graph.edit.remove-stage": "прибрано {stage}",
   "kanban.graph.edit.reorder-stage": "переставлено етапи",

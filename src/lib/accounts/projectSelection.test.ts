@@ -688,6 +688,25 @@ test("a pinned account past its reserve is refused with the reason unless the op
     .toMatchObject({ kind: "exhausted", reserve: { accountIds: [RESERVED] } });
 });
 
+test("continuity for work already running on an account past its reserve passes, and so does a stage pin the operator set", () => {
+  const observations = [codexWeekly(RESERVED, 88), codexWeekly(SPARE, 60)];
+  const reserves = held(reserveStatus(RESERVED, true));
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  // A finished cloud stage re-checks its own account before applying its diff.
+  expect(selectProjectAccount(codexInput(observations, rows, { reserves, requestedId: RESERVED, requireCapacity: false, reserveExempt: true })))
+    .toEqual({ kind: "available", accountId: RESERVED });
+  // The same check without the exemption is the new-launch refusal.
+  expect(selectProjectAccount(codexInput(observations, rows, { reserves, requestedId: RESERVED, requireCapacity: false })))
+    .toMatchObject({ kind: "exhausted", reserve: { accountIds: [RESERVED] } });
+  // A forwarded stage pin the operator set, on a fresh launch and on a capacity-checked relaunch.
+  for (const choice of [{}, { requireCapacity: true }]) {
+    expect(selectProjectAccount(codexInput(observations, rows, { reserves, requestedId: RESERVED, reserveExempt: true, ...choice })))
+      .toEqual({ kind: "available", accountId: RESERVED });
+  }
+  // The exemption covers only the named account: unpinned work still skips it.
+  expect(selectProjectAccount(codexInput(observations, rows, { reserves, reserveExempt: true }))).toEqual({ kind: "available", accountId: SPARE });
+});
+
 test("an automatic move under rate-limit pressure parks on a target past its reserve, bound project or not", () => {
   const observations = [codexWeekly(RESERVED, 40), codexWeekly(SPARE, 60)];
   const admit = (bindings: AccountProjectBinding[], reserves: ReadonlyMap<string, ReserveStatus>, project: string | null = ATLAS) =>
