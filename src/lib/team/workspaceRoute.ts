@@ -236,7 +236,14 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
         const place = readablePlace(requested);
         const kept = keptPictureProject(requested, place);
         const project = kept === undefined ? projectForCwd(dirname(await realpath(place))) : kept;
-        projects.push(requestWorkspaceScope(request)?.canReadFile(project) ? project : null);
+        const scope = requestWorkspaceScope(request);
+        if (scope?.canReadFile(project)) projects.push(project);
+        else {
+          /* Pictures in stage scratch, the temp root or an evidence folder
+             resolve to no workspace project; the task that names one does. */
+          const { taskFileProject } = await import("@/lib/taskAlbum/fileGrant");
+          projects.push(scope ? await taskFileProject(scope, url.searchParams.get("taskId"), requested) : null);
+        }
       } catch { projects.push(null); }
       return;
     }
