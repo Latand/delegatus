@@ -738,6 +738,32 @@ kbd {
 .band .compat dt { color: var(--ink-2); }
 .band .compat dd { color: var(--ink); }
 
+/* ---------- The app downloads, in the footer band beside the prompt ----------
+   On a computer they sit in the band's first column under its text, while the
+   install box spans both rows of the second; the first row keeps the text's
+   height because the flexible second row takes the box's extra length. */
+
+.band-inner { grid-template-rows: auto 1fr; }
+.band-inner > .install-slot { grid-column: 2; grid-row: 1 / span 2; }
+.get-app { grid-column: 1; grid-row: 2; margin-top: 40px; max-width: 440px; }
+.get-app-lead { margin: 0; font-size: 17px; line-height: 1.55; color: var(--ink-2); text-wrap: pretty; }
+.get-app-list { display: grid; gap: 16px; margin: 20px 0 0; padding: 0; list-style: none; }
+.get-app-list li { display: grid; gap: 6px; }
+.dl-btn {
+  display: flex; align-items: center; gap: 10px;
+  min-height: 48px; padding: 10px 16px 10px 14px; border-radius: 10px;
+  color: var(--ink); font-size: 15px; font-weight: 600; line-height: 1.3;
+  box-shadow: inset 0 0 0 1px var(--ink-2);
+  transition: box-shadow 150ms, transform 120ms var(--ease);
+}
+.dl-btn:hover { box-shadow: inset 0 0 0 2px var(--ink); }
+.dl-btn:active { transform: translateY(1px); }
+.dl-btn .i { width: 17px; height: 17px; }
+.dl-needs { padding-inline: 2px; font-size: 13.5px; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
+.get-app-note { margin: 18px 2px 0; font-size: 13.5px; color: var(--ink-2); }
+.get-app-note a { color: var(--ink); text-decoration: underline; text-decoration-color: color-mix(in oklab, var(--ink) 35%, transparent); text-underline-offset: 4px; }
+.get-app-note a:hover { text-decoration-color: currentColor; }
+
 /* The phone visitor's action; on a computer the prompt is the action. */
 .share { display: none; }
 
@@ -789,7 +815,9 @@ kbd {
   .sec-open, .sec-auto { grid-template-columns: 1fr; row-gap: 32px; }
   .vtabs { grid-template-columns: 1fr 1fr; }
   .sec-reach { grid-template-columns: 1fr; row-gap: 16px; }
-  .band-inner { grid-template-columns: 1fr; row-gap: 40px; }
+  .band-inner { grid-template-columns: 1fr; grid-template-rows: none; row-gap: 40px; }
+  .band-inner > .install-slot, .get-app { grid-column: auto; grid-row: auto; }
+  .get-app { margin-top: 0; }
   .caps { max-width: 46ch; }
   .live-open, .live-auto { margin-top: 24px; }
   .sec-faq { grid-template-columns: 1fr; row-gap: 28px; }
