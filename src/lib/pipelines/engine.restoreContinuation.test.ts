@@ -1241,3 +1241,81 @@ test.each(["grace", "refused"] as const)("retry-stage names when an orphaned sta
     expect(r.f.signals).toEqual([]);
   } finally { await r.f.end(); }
 });
+
+/* Recorded 2026-12-17 (lane 7228da83, fix2 attempt 1): the restarted host
+   wrote the CLI's transcript-only task notification and waited for a prompt.
+   The continuation was reserved, and the queue asked the stage once more just
+   before running it. That question counted the continuation's own assigned
+   reservation as a newer delivery, so it cancelled itself ("automatic
+   continuation cancelled after newer stage activity"), the deadline parked the
+   attempt, and its live host kept the stage. Every restart continuation that
+   reached the queue since 2026-11-26 ended this way. */
+test.each(["its own reservation", "another delivery"] as const)
+("a restart continuation the queue re-checks after reserving it counts only %s as outstanding", async pending => {
+  const r = await restoredStage();
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
+  const { delegatusMessageOrigin } = await import("@/lib/runtime/agentMessageAuthor");
+  type RuntimeHostClient = import("@/lib/runtime/client").RuntimeHostClient;
+  const journal = new RuntimeJournal(path.join(path.dirname(r.f.transcriptPath), "delivery.sqlite"), { structuredHosts: true });
+  journal.append({ scope: { type: "session", id: r.f.attempt.conversationId! }, kind: "session-status", payload: {
+    conversationId: r.f.attempt.conversationId, sessionKey: r.f.key, hostKind: "claude-broker", host: "hosted", turn: "idle",
+    activeTurnId: null, attentionIds: [], provenance: "structured", artifactPath: r.f.transcriptPath,
+    writerClaim: "fixture:1", capabilities: { steer: false, structuredAttention: true },
+  } });
+  let deliveries = 0;
+  let otherArrived = false;
+  const client = {
+    readSession: async () => journal.readSession({ conversationId: r.f.attempt.conversationId! }),
+    operationStatus: async (id: string) => journal.operationResult(id),
+    command: async (command: Parameters<RuntimeHostClient["command"]>[0]) => {
+      let result = journal.executeOperation(command);
+      if (result.receipt.status === "queued") {
+        result = journal.transitionOperation(result.operationId, "delivering");
+        if (result.receipt.status === "delivering") { deliveries++; result = journal.transitionOperation(result.operationId, "delivered"); }
+      }
+      return result;
+    },
+  } as unknown as RuntimeHostClient;
+  // The production view, over the registry the queue writes its reservation to.
+  r.ports.conversationDeliveryOutstanding = (conversationId, except) =>
+    otherArrived || defaultPipelinePorts().conversationDeliveryOutstanding!(conversationId, except);
+  let refusal: string | null = null;
+  r.ports.resumeSeveredTurn = async input => {
+    const result = await enqueueStructuredMessage({ path: input.transcriptPath, conversationId: input.conversationId,
+      clientMessageId: input.clientMessageId, text: input.text, policy: input.policy,
+      origin: delegatusMessageOrigin("pipeline", input.project, input.cwd), ...(input.cohortAt ? { cohortAt: input.cohortAt } : {}) }, {
+      enabled: () => true, registry: () => r.f.registry, client: () => client, kick: () => {},
+      idleContinuationAllowed: async () => {
+        // In the control, a different send lands once this one is reserved.
+        if (pending === "another delivery"
+          && r.f.registry.deliveryAdmissionForKey(input.conversationId, input.clientMessageId).outcome === "admitted") otherArrived = true;
+        return await input.continuationAllowed!();
+      },
+    });
+    if (result?.ok) r.sends.push(input); else refusal = result?.error ?? null;
+    return result?.ok === true;
+  };
+  try {
+    await tickPipelines([], r.ports);
+    const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+    const admission = r.f.registry.deliveryAdmissionForKey(attempt.conversationId!, attempt.restoreContinuation!.clientMessageId);
+    if (pending === "its own reservation") {
+      expect(refusal).toBeNull();
+      expect(deliveries).toBe(1);
+      expect(admission).toMatchObject({ outcome: "admitted", state: "delivered" });
+      expect(attempt.restoreContinuation!.acceptedAt).toBeDefined();
+      // Past the deadline the same attempt is still working, not parked.
+      r.advance(WAIT + 1_000);
+      await tickPipelines([], r.ports);
+      const lane = loadPipelines()[0]!;
+      expect(lane.state).toBe("running");
+      expect(lane.runs[0]!.attempts).toHaveLength(1);
+      expect(lane.runs[0]!.attempts[0]!.error ?? null).toBeNull();
+    } else {
+      expect(deliveries).toBe(0);
+      expect(admission).toMatchObject({ outcome: "admitted", state: "failed" });
+      expect(attempt.restoreContinuation!.acceptedAt).toBeUndefined();
+    }
+  } finally { journal.close(); await r.f.end(); }
+});

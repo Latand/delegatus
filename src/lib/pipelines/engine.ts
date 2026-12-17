@@ -541,8 +541,9 @@ export interface PipelinePorts {
   /** Latest native ownership observation; missing probes retain legacy recovery. */
   publicationRepairProducerState?(conversationId: string): Promise<"active" | "idle" | "gone" | "blocked" | "unknown">;
   /** Whether a delivery for this conversation is still waiting to land. A
-      continuation is never added on top of one (#1747). */
-  conversationDeliveryOutstanding?(conversationId: string): boolean;
+      continuation is never added on top of one (#1747). `except` leaves out
+      the delivery the caller is itself admitting. */
+  conversationDeliveryOutstanding?(conversationId: string, except?: { clientMessageId: string }): boolean;
   /** Settles the repair's own send by its durable key, never by conversation activity. */
   stageRepairDelivery?(conversationId: string, clientMessageId: string, deadline: number): Promise<import("./types").PipelineRepairDelivery>;
   /** Whether the transcript artifact a launch receipt named exists. A delivery
@@ -3001,8 +3002,8 @@ export function defaultPipelinePorts(
         return null;
       }
     },
-    conversationDeliveryOutstanding: (conversationId) =>
-      outstandingDeliverySince(currentSnapshot(), conversationId) !== null,
+    conversationDeliveryOutstanding: (conversationId, except) =>
+      outstandingDeliverySince(currentSnapshot(), conversationId, except?.clientMessageId) !== null,
     stageRepairDelivery: async (conversationId, clientMessageId, deadline) => {
       try { return await stageRepairDelivery(registry, conversationId, clientMessageId, deadline, { client: runtimeHostClient() }); }
       finally { invalidateRegistryProjection(); }
@@ -8518,7 +8519,11 @@ async function continueRestoredClaudeStage(
     const deployCut = await deployCutOf(attempt, ports);
     return current() && !survived() && !restartCutHoldsStageRecovery(attempt, ports)
       && !deployCutHoldsAttempt(deployCut, ports)
-      && !ports.conversationDeliveryOutstanding?.(conversationId)
+      /* The queue asks this again once the continuation's own reservation is
+         assigned, just before it runs; that reservation is not a newer
+         delivery. Counting it cancelled every restart continuation that
+         reached the queue (recorded 2026-12-17). */
+      && !ports.conversationDeliveryOutstanding?.(conversationId, { clientMessageId: recovery.clientMessageId })
       && (latestActive !== true || !!latestInterrupted)
       && (latest.turn !== "busy" || (latest.lastAgentOutputAt ?? 0) <= unixMs(recovery.cutAt) || idleTurnSilent(latest, ports))
       && (!latest.snapshot || stageTurnEvidenceCurrent(latest) === true)
