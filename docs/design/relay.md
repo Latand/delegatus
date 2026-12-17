@@ -1464,7 +1464,12 @@ For an action with an outcome declaration, the install supplies the final
 reply directly from its established outcome, including a named verification
 failure. It needs no further member-agent round. The same result replaces a
 contradictory owner-agent answer. Restricted service output is excluded from
-that fixed reply. The earlier reply-only uncertainty frame below remains the
+that fixed reply. A done outcome whose result says `delivered: true` was
+already posted in the chat by the service, so it adds no line to the fixed
+reply. When every established outcome was announced that way, the answer is
+`ignore`. Guest delivery cannot ignore and keeps the fixed reply. A failure,
+an unknown outcome, a pending confirmation and a done outcome without
+`delivered` still produce it. The call row records `delivered`. The earlier reply-only uncertainty frame below remains the
 legacy path for actions without a declaration.
 
 **[ra]** Every action is framed as real and possibly irreversible, and must

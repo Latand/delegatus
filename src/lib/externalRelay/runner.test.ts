@@ -2686,6 +2686,30 @@ for (const settled of ["ok", "error", "denied"] as const)
     expect(run.completions).toHaveLength(1);
   });
 
+// The service can post its own result for an action and say so with
+// `delivered: true`. A done outcome it announced gets no second confirmation;
+// every other outcome still reaches the chat from the install.
+for (const [status, delivered] of [["ok", true], ["ok", false], ["error", false], ["error", true]] as const)
+  test(`trigger ${status} ${delivered ? "announced by the service" : "without a service announcement"} confirms in the chat once`, async () => {
+    const request = x1Request("actions_admin");
+    request.request_id = `trigger_announced_${status}_${delivered}`;
+    request.input.request_text = "Створи правило тригера";
+    const run = await runLoopCase({ request,
+      plan: actionPlan("request_trigger_rule_update", `{...reply,text:'A second confirmation.'}`),
+      response: body => ({ body: { ...actionResponse("action_ok", body).body, status, delivered, calls_remaining: 0 } }) });
+    const announced = status === "ok" && delivered;
+    expect(run.completion).toMatchObject({ outcome: "answered", answer: announced
+      ? { action: "ignore", text: "", reply_to: null }
+      : { action: "reply", text: status === "ok" ? "Виконано: оновлення правила тригера." : "Не виконано: оновлення правила тригера." } });
+    expect(run.rounds).toHaveLength(1);
+    expect(run.calls).toHaveLength(1);
+    expect(run.completions).toHaveLength(1);
+    const row = run.record?.toolCalls?.[0];
+    expect(row).toMatchObject({ outcome: status === "ok" ? "done" : "not_done", effect: "action" });
+    expect(row?.delivered).toBe(delivered ? true : undefined);
+    expect(run.record?.answer).toMatchObject({ action: announced ? "ignore" : "reply" });
+  });
+
 test("a post-execution switch-off denial prevents a changed-reason ban after switch-on", async () => {
   let actionsEnabled = true;
   const executed = new Set<string>();
