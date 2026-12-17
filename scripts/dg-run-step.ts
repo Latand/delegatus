@@ -51,7 +51,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
@@ -206,8 +206,8 @@ function gitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** The copy dg-run sends: a repository whose objects are the capture's and
- * whose index is the scanned tree less what dg-run leaves out, its files hard
- * links to the checkout's after they are proven to hold that tree. */
+ * whose index is the scanned tree less what dg-run leaves out, its files copies
+ * of the checkout's, proven to hold that tree. */
 export function prepareCopy(root: string, scratch: string, shipment: Shipment, listed: string[], tracked: string[], base: string | undefined, env: NodeJS.ProcessEnv) {
   const clean = gitEnv(env);
   const sent = new Set(listed);
@@ -235,14 +235,19 @@ export function prepareCopy(root: string, scratch: string, shipment: Shipment, l
   writeFileSync(path.join(copy, ".git", "objects", "info", "alternates"), `${path.join(shipment.gitDir, "objects")}\n${path.join(common, "objects")}\n`);
   const inCopy = (args: string[], input?: string) => sh("git", ["-C", copy, "-c", "core.hooksPath=/dev/null", ...args], { env: clean, input });
   must("indexing the copy", inCopy(["read-tree", headTree]));
+  // Copies, never hard links: a new link changes the inode's ctime, and dg-run
+  // refuses a file whose ctime moved while it hashed it ("source changed during
+  // snapshot"). The publication's steps prepare their copies at the same time
+  // from one checkout, so linked copies broke each other's snapshots.
   for (const file of listed) {
     const target = path.join(copy, file);
     mkdirSync(path.dirname(target), { recursive: true });
-    try { linkSync(path.join(root, file), target); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw new NoVerdict(`copying ${file} failed: ${(error as Error).message}`);
-      copyFileSync(path.join(root, file), target);
+    const source = path.join(root, file);
+    try {
+      if (lstatSync(source).isSymbolicLink()) symlinkSync(readlinkSync(source), target);
+      else copyFileSync(source, target);
     }
+    catch (error) { throw new NoVerdict(`copying ${file} failed: ${(error as Error).message}`); }
   }
   // Every file is read and hashed: the copy must hold exactly the scanned tree.
   sh("git", ["-C", copy, "update-index", "-q", "--refresh"], { env: clean });

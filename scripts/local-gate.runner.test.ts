@@ -18,12 +18,13 @@
 // for a slow capture or scan.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { dgRunProject, dgRunRoute, dgRunSetting, plan, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, STEP_PLACES, TEST_MACHINE, type PushDeadline, type Prepared, type Step, type StepPasses } from "./local-gate";
 import { decisiveRefusal, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
-import { checkInputsLeftOut, launchBudgets } from "./dg-run-step";
+import { checkInputsLeftOut, launchBudgets, prepareCopy } from "./dg-run-step";
+import { findTree, ship } from "./gate-runner/client";
 
 const roots: string[] = [];
 afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -436,3 +437,31 @@ test("Linux tests run on the test machine with the same verdict as here", async 
   expect(remote.verdict).toEqual(local.verdict);
   expect(remote.placed.sort()).toEqual([`Linux tests runner http://127.0.0.1:1 ${remote.baseTree}`, `touched tests runner http://127.0.0.1:1 ${remote.baseTree}`]);
 }, 120_000);
+
+// The steps of one publication prepare their copies from the same checkout at
+// the same time, while dg-run hashes the other copies and refuses a file whose
+// ctime moves under it. A hard link moves the ctime of the checkout's inode,
+// so the copy shares no inode with the checkout and leaves its files as they were.
+test("a routed step's copy holds the scanned tree and leaves the checkout's files untouched", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-copy-")); roots.push(dir);
+  const { repo, base } = fixture(dir);
+  chmodSync(path.join(repo, "scripts", "gate-slot.sh"), 0o755);
+  git(repo, "commit", "-qam", "executable");
+  const tree = findTree(repo);
+  if ("reason" in tree) throw new Error(tree.reason);
+  const files = git(repo, "ls-files").split("\n");
+  const before = new Map(files.map(file => [file, lstatSync(path.join(repo, file), { bigint: true })]));
+  const scratch = path.join(dir, "scratch"); mkdirSync(scratch);
+  const shipment = ship(tree, scratch, undefined);
+  const { copy } = prepareCopy(repo, scratch, shipment, files, files, base, process.env);
+  for (const file of files) {
+    const was = before.get(file)!, now = lstatSync(path.join(repo, file), { bigint: true }), copied = lstatSync(path.join(copy, file), { bigint: true });
+    expect({ file, nlink: now.nlink, ctime: now.ctimeNs }).toEqual({ file, nlink: was.nlink, ctime: was.ctimeNs });
+    expect({ file, shared: copied.ino === now.ino && copied.dev === now.dev, mode: copied.mode }).toEqual({ file, shared: false, mode: now.mode });
+    expect(readFileSync(path.join(copy, file), "utf8")).toBe(readFileSync(path.join(repo, file), "utf8"));
+  }
+  expect(git(copy, "diff-files", "--name-only")).toBe("");
+  // A listed file that cannot be copied gives no verdict naming it.
+  const again = path.join(dir, "again"); mkdirSync(again);
+  expect(() => prepareCopy(repo, again, ship(tree, again, undefined), [...files, "missing.txt"], files, base, process.env)).toThrow(/copying missing\.txt failed/);
+});

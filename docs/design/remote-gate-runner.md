@@ -1792,9 +1792,12 @@ unchanged, and so does the privacy-publication gate.
 2. **An isolated copy.** It compares `dg-run --tracked-only --list` with `git
    ls-files` and refuses to send any untracked path. The copy is a
    repository whose objects are the capture's and whose index is the scanned
-   tree less the paths dg-run leaves out. Its files are hard links to the
+   tree less the paths dg-run leaves out. Its files are copies of the
    checkout's, and every one is hashed to prove the copy holds exactly the
-   scanned tree. For eslint and touched tests the copy also carries
+   scanned tree. They are never hard links: the three steps prepare their
+   copies from one checkout at the same time, a new link moves the ctime of
+   the shared inode, and dg-run refuses a file whose ctime moved while it
+   hashed it ("source changed during snapshot"). For eslint and touched tests the copy also carries
    `.delegatus-gate/base.patch`, a binary diff from the base tree (less the
    same paths) to that tree. The base is public main content; a step gets it
    only when its command names the base. Before sending,
