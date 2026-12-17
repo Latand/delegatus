@@ -1734,6 +1734,7 @@ export const en = {
   // Human receipt reasons (issue #247 §7)
   "receipt.human.deadHost": "the agent's host has died",
   "receipt.human.staleKey": "the delivery key was stale",
+  "receipt.human.noRunningTurn": "there was no running turn to interrupt",
   "receipt.human.duplicate": "already delivered",
   "receipt.human.turnActive": "the agent is mid-turn",
   "receipt.human.switchingAccounts": "Switching accounts — your message goes out right after",
