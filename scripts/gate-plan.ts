@@ -78,7 +78,7 @@ export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvir
   const touched = new Set(env.privacySelfTests);
   if (changedFiles.some(file => ["scripts/gate-cache.ts", "scripts/local-gate.fixture.ts", "scripts/gateTest.fixture.ts", "scripts/publicationHook.fixture.ts"].includes(file))) {
     for (const test of env.tests) if (checkpointTest.test(test)
-      || /^scripts\/(?:local-gate(?:\.(?:receipts|hooks|publication|(?:transport|lint|binding)(?:\.[^.]+)?|git|native|runtime|execution|groups|invalidation)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
+      || /^scripts\/(?:local-gate(?:\.(?:receipts|hooks|publication|(?:transport|lint|binding|native)(?:\.[^.]+)?|git|runtime|execution|groups|invalidation)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
   }
   if (changedFiles.some(file => ["scripts/owned-runner.integration.fixture.ts", "scripts/owned-runner.cleanup.ts"].includes(file))) {
     for (const test of env.tests) if (/^scripts\/owned-runner(?:\.[^.]+)+\.test\.ts$/.test(test)) touched.add(test);
