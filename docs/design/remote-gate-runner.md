@@ -706,22 +706,37 @@ so a local run carries no extra process. Everything else is the client's job,
    fingerprints, `--require-known-values`, the hook's privacy environment
    (`local-gate.ts:795-799`) and the caller's `LLV_PRIVACY_KNOWN_VALUES_FILE`:
    - in a git work tree, the scratch checkout is a repository whose `HEAD`
-     is the bundle's head and whose index and files are `T`, scanned with
-     `--base <merge-base head origin/main> --check-commits`;
+     is the bundle's head and whose index and files are `T`. The lane's
+     commits are scanned as the pre-push gate scans them for publication,
+     `--base <merge-base head origin/main> --check-commits --added-lines`:
+     every commit's message and identities, the lines each commit adds over
+     its first parent with three lines of context, a binary blob whole, and
+     a merge through its combined diff. What a lane file shares with the
+     merge base is main's, and public. The files `T` changes on top of the
+     head have no commit to read and are scanned whole with `--paths`;
    - in a review export, a plain directory holding `T`, scanned with
      `--paths <the files that differ between the bundle's parent and C>`
      (§8.4). No commit message of the lane travels from an export, so there
      is nothing for `--check-commits` to read.
 
-   The bundle also carries what that scan does not read: in a git work tree,
-   every blob of every lane commit, including a version a later commit
-   replaced or deleted. Every blob the bundle carries outside the scanned
-   paths of `T` (`git rev-list --objects` of its tips, minus the mirror's
+   In a git work tree the commit walk reads every blob of every lane commit,
+   including a version a later commit replaced or deleted. Every other blob
+   the bundle carries outside the scanned paths of `T` (`git rev-list
+   --objects` of its tips, minus the lane commits' own objects, the mirror's
    main and the local `origin/main`, which are public) is written under the
    name it travelled with and scanned with `--paths`. So is a list of every
    path name the transmitted commits touch. A finding in any of them runs
    the command here: a private value one commit added and a later one
    deleted never leaves this machine.
+
+   Until 2026-12-18 the lane's changed files were read whole instead. A lane
+   that touched a large file main also carries read all of it, and every
+   earlier version its commits and merges of main had made, again: the
+   tree's own gate reads a whole text file at about 7 ms a line, so a merge
+   of main into a lane that edits the 56,000-line kanban browser test ran
+   past 600 s and the routed steps of its push ended without a verdict. The
+   same merge now scans in about 5 s, against 3.5 s for the pre-push gate
+   (`remoteScanReuse.test.ts` merges main into such a lane).
 
    The answer is cached by object ids only: the kind, `C`, head, the merge
    base or parent, and a digest of the known values and every other
@@ -740,15 +755,16 @@ so a local run carries no extra process. Everything else is the client's job,
    gate's other imports, `package.json`, `bun.lock`) and the privacy settings
    digest, at most 32 keys of 50,000 pairs. A later scan under the same key
    passes `--paths` with only the changed files whose blob under that name
-   never passed, and still `--base <merge base> --check-commits`, so every
-   commit's message and identity is read again; the bundle's other blobs are
-   skipped on the same rule. A text verdict depends only on the name, the
+   never passed; in a git work tree that is the files `T` changes on top of
+   the head, and the commit walk still reads every commit again. The
+   bundle's other blobs are skipped on the same rule. A text verdict depends only on the name, the
    bytes, the gate and the known values; media (whose provenance reads other
    files) and vendored files (whose exemptions read the vendor root) are
    always read again. `remoteScanReuse.test.ts` plants a known value through
    the tree's own catalog after a 400-file lane passed and shows a new file,
-   a new commit's message, a file a later commit deletes and an uncommitted
-   edit are each still refused.
+   a new commit's message, a file a later commit deletes, an uncommitted
+   edit and a lane version of a shared file that a merge of main replaced
+   are each still refused.
 
    The scan's budget is the push deadline less a minute, or 15 minutes. A
    caller that ends the command at a deadline of its own is found in the
@@ -1367,7 +1383,7 @@ off Linux, as `scripts/gate-slot.test.ts:101` does.
 | T23 | The client's config lookup (through `machineHome()`) and the shell branch's, run with `HOME` and `XDG_CONFIG_HOME` set to temporary directories | Either resolves under `HOME`, or under anything other than field 6 of `getent passwd <uid>`. |
 | T30 | `scanBudget` with and without a push deadline, an enclosing owned run or `timeout`, and a set budget; then a captured tree whose privacy gate records its pid and holds while a hold file exists, scanned with a 10 s bound, then released and scanned again | The budget is not what is left of the push budget less a minute (at least 30 s), or 15 minutes without one; the held scan is a refusal, is cached, or returns while the gate's process still lives; the released scan is not scanned again and cached. |
 | T31 | Callers read from a synthetic `/proc`: an owned runner's launch record, environment and default; GNU `timeout` durations; the gate's import closure against the gate inputs; which first bytes make a file reusable | An allowance, duration or label is wrong, a path reaches a label, or a gate import is not a gate input. |
-| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; three concurrent captures of one tree | The next commit's scan reads more than the new file or drops `--check-commits`; any planted value passes; the concurrent captures run more than one whole scan. |
+| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; a lane that edits a 1,500-line file main carries and merges main twice, once with the value in a lane version the merge replaced; three concurrent captures of one tree | The commit scan drops `--check-commits` or `--added-lines`, or a committed lane file or main's shared file is read whole; any planted value passes; the concurrent captures run more than one whole scan. |
 | T33 | A held scan stopped by TERM to the client's process group, by TERM to the gate alone, and run under `timeout 60` | The stopped command writes `here` or exits other than 143 without a `cancelled` line naming the step and budget; the gate alone ending is a cached refusal or unnamed; under `timeout` the scan does not end first at half of what is left, naming that budget. |
 
 The cases live in `scripts/gate-runner/`: `client.test.ts` holds the fast
