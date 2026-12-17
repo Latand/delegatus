@@ -5900,13 +5900,15 @@ describe("ClaudeStreamBrokerHost", () => {
     expect(confirmed).toEqual({ outcome: "turn-started", turnId: "utf8-replay" });
   });
 
+  /* A `steer-or-queue` follow-up to a running turn joins it at the next tool
+     boundary (structuredDeliveryQueue.longToolTurn.test.ts), so it stays
+     deferred here only behind a permission wait. */
   test.each([
     { policy: "queue", pathway: "completed", predecessorOrigin: "agent" },
-    { policy: "steer-or-queue", pathway: "completed", predecessorOrigin: "agent" },
     { policy: "queue", pathway: "permission-answered", predecessorOrigin: "agent" },
     { policy: "steer-or-queue", pathway: "permission-expired", predecessorOrigin: "agent" },
     ...(["agent", "operator", "absent"] as const).flatMap(predecessorOrigin =>
-      (["queue", "steer-or-queue"] as const).flatMap(policy =>
+      (["queue"] as const).flatMap(policy =>
         (["operator-during-turn", "operator-during-permission"] as const).map(pathway => ({ policy, pathway, predecessorOrigin })))),
   ] as const)("review: an operator send reaches past deferred follow-ups without interrupting: $policy / $pathway / $predecessorOrigin", async ({ policy, pathway, predecessorOrigin }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-contained-"));

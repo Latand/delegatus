@@ -72,7 +72,7 @@ import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
 import { autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
-import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
+import { readDeliveryProgress, type DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
 import { maintainerCallerOf, maintainerTaskWriteRefusal, maintenanceChange, retiredSeatTask, type MaintainerCaller } from "@/lib/boardMaintenance/guard";
 import { recordMaintenanceChange, recordMaintenanceLogGap } from "@/lib/boardMaintenance/store";
 import { maintenanceLaneIsOpen } from "@/lib/boardMaintenance/evidence";
@@ -2162,7 +2162,8 @@ function agendaRelayOperationId(receipt: ReturnType<typeof legatusMessageReceipt
  * ever admitted is refused rather than answered with an invented in-flight
  * state.
  */
-async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
+async function messageReceipt(args: McpToolArgs, control?: ViewerControlDependencies,
+  now: () => number = Date.now): Promise<McpToolPayload> {
   const operationId = required(args, "operationId");
   const agenda = operationId.startsWith("agenda_") ? legatusMessageReceipt(operationId) : null;
   const relayOperationId = agendaRelayOperationId(agenda);
@@ -2170,6 +2171,8 @@ async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
   const receipt = operationId.startsWith("agenda_") ? (relay ? { ...relay, project: agenda!.project, operationId } : agenda)
     : operationId.startsWith("seatmsg_") ? seatMessageReceipt(operationId) : await resolveSendReceipt(operationId);
   if (!receipt) {
+    const controlReceipt = await controlOperationReceipt(control, operationId);
+    if (controlReceipt) return controlReceipt;
     throw new McpToolRefusal(
       "No accepted send is recorded under that operationId. Copy operationId from the send acknowledgement; launchId, pipelineId and clientRequestId belong to other receipt families. For uncertain sends recover with the original send tool, key and arguments; a missing receipt does not prove that the send had no effect.",
       { code: "OPERATION_UNKNOWN", retryable: false },
@@ -2180,7 +2183,20 @@ async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
      An explanation beside the verdict; a store that cannot be read omits it. */
   const progressId = "redirectedTo" in receipt && receipt.redirectedTo ? receipt.redirectedTo.operationId : relayOperationId ?? operationId;
   const progress = readDeliveryProgress([progressId]).get(progressId);
-  return { ...receipt, ...(progress ? { progress } : {}) };
+  return { ...receipt, ...(progress ? { progress: progressWithAges(progress, now()) } : {}) };
+}
+
+/** How long an open delivery has waited in all and in its current reason,
+    so an `awaiting-turn` row says its age without the caller doing date math. */
+function progressWithAges(progress: DeliveryProgressRecord, now: number): DeliveryProgressRecord & { ageMs?: number; waitingForMs?: number } {
+  if (progress.terminal) return progress;
+  const since = (iso: string | null | undefined) => {
+    const at = iso ? Date.parse(iso) : NaN;
+    return Number.isFinite(at) ? Math.max(0, now - at) : undefined;
+  };
+  const ageMs = since(progress.admittedAt);
+  const waitingForMs = since(progress.phaseSince);
+  return { ...progress, ...(ageMs !== undefined ? { ageMs } : {}), ...(waitingForMs !== undefined ? { waitingForMs } : {}) };
 }
 
 /**
@@ -8078,16 +8094,82 @@ async function conversationAction(
   if (result.ok !== true) {
     throw new Error(text(result.error) || "conversation action failed");
   }
+  /* An interrupt is admitted before the delivery queue issues it, so the
+     answer above carries the admission-time `pending`. The queue settles it
+     within about a second (2026-12-17), and a caller left with `pending` read
+     a turn the interrupt had already stopped as one it never reached. */
+  const settlement = action === "interrupt" && objectRecord(result.receipt) && typeof result.operationId === "string"
+    ? await awaitControlSettlement(control, result.operationId, result.receipt, context)
+    : null;
   const receipt = result.receipt
-    ? { operationId: result.operationId, receipt: result.receipt }
+    ? { operationId: result.operationId, receipt: settlement?.receipt ?? result.receipt }
     : mutationReceipt(operationId);
   return redactPayload({
     conversationId: conversationId || null,
     transcriptPath: transcriptPath || null,
     ...result,
     ...receipt,
+    ...(settlement ? { settled: settlement.settled, ...(settlement.settled ? {} : {
+      next: "The interrupt is admitted and has not settled yet; read message_receipt with this operationId for its outcome.",
+    }) } : {}),
     ...selectedContextEcho(selected.target),
   });
+}
+
+/** Statuses after which a runtime control operation changes no more. */
+const CONTROL_TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  "delivered", "applied", "answered", "interrupted", "rejected", "failed", "uncertain",
+]);
+/** How long conversation_action waits for its interrupt to settle, inside the
+    call's own deadline: the queue issues it within a pass, about a second. */
+export const INTERRUPT_SETTLEMENT_BUDGET_MS = 8_000;
+const INTERRUPT_SETTLEMENT_POLL_MS = 250;
+
+/** Reads the operation's journal receipt until it settles or the budget ends.
+    A read that fails keeps the receipt already held: it proves nothing. */
+async function awaitControlSettlement(
+  control: ViewerControlDependencies,
+  operationId: string,
+  initial: Record<string, unknown>,
+  context: McpToolCallContext,
+): Promise<{ receipt: Record<string, unknown>; settled: boolean }> {
+  let receipt = initial;
+  const settled = () => CONTROL_TERMINAL_STATUSES.has(String(receipt.status));
+  if (settled() || !control.get) return { receipt, settled: settled() };
+  const deadline = Math.min(Date.now() + INTERRUPT_SETTLEMENT_BUDGET_MS, (context.deadlineAt ?? Infinity) - 500);
+  while (!settled() && Date.now() + INTERRUPT_SETTLEMENT_POLL_MS < deadline && !context.signal?.aborted) {
+    await new Promise(resolve => setTimeout(resolve, INTERRUPT_SETTLEMENT_POLL_MS));
+    try {
+      const read = await readViewerControl(control, `/api/runtime/operations/${encodeURIComponent(operationId)}`);
+      if (read.operationId === operationId && objectRecord(read.receipt) && read.receipt.operationId === operationId) receipt = read.receipt;
+    } catch { /* The next read, or the caller's own receipt read, decides. */ }
+  }
+  return { receipt, settled: settled() };
+}
+
+/** The journal receipt of a conversation control (interrupt, kill, compact,
+    answer, reconfigure), for message_receipt over an id that names no send. */
+async function controlOperationReceipt(control: ViewerControlDependencies | undefined, operationId: string): Promise<McpToolPayload | null> {
+  if (!control?.get || operationId.includes(":") || /\s/.test(operationId)) return null;
+  let read: Record<string, unknown>;
+  try { read = await readViewerControl(control, `/api/runtime/operations/${encodeURIComponent(operationId)}`); }
+  catch { return null; }
+  const receipt = objectRecord(read.receipt) ? read.receipt : null;
+  if (!receipt || read.operationId !== operationId || receipt.operationId !== operationId
+    || !["interrupt", "kill", "compact", "answer", "reconfigure"].includes(String(receipt.kind))) return null;
+  const terminal = CONTROL_TERMINAL_STATUSES.has(String(receipt.status));
+  return {
+    operationId,
+    conversationId: typeof receipt.conversationId === "string" ? receipt.conversationId : null,
+    kind: receipt.kind,
+    control: true,
+    state: terminal ? "settled" : "in-flight",
+    status: receipt.status,
+    reason: typeof receipt.reason === "string" ? receipt.reason : null,
+    turnId: typeof receipt.turnId === "string" ? receipt.turnId : null,
+    admittedAt: typeof receipt.admittedAt === "string" ? receipt.admittedAt : null,
+    ...(terminal && typeof receipt.at === "string" ? { settledAt: receipt.at } : {}),
+  };
 }
 
 async function conversationMigration(args: McpToolArgs, control: ViewerControlDependencies): Promise<McpToolPayload> {
@@ -10113,7 +10195,7 @@ export function viewerMcpBindings(
     }),
     spawn_agent: (args, context) => spawnAgent(args, viewerControlForCall(controlDependencies, context), context, domainDependencies),
     send_message: (args, context) => sendMessage(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
-    message_receipt: (args) => messageReceipt(args),
+    message_receipt: (args, context) => messageReceipt(args, viewerControlForCall(controlDependencies, context)),
     create_task: requireTaskCreateDue(orchestratorProjectBinding(domainDependencies, (args, context) => withTaskCallLease(context, () => createBoardTask(args, domainDependencies)), true, true, true)),
     update_task: Object.assign((args: McpToolArgs, context?: McpToolCallContext) =>
       withTaskCallLease(context, () => updateBoardTask(args, domainDependencies, context?.taskAppendGeneration)), {
