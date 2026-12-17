@@ -214,7 +214,7 @@ test.skipIf(process.platform === "win32")("keeps a source export until its activ
   fs.mkdirSync(source); execFileSync("git", ["init", "-q"], { cwd: source, env: fixtureGitEnv() });
   fs.writeFileSync(path.join(source, "input.txt"), "source retained until command exit");
   const command = [process.execPath, "-e", `
-    require('node:fs').writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ supervisor: process.ppid, cwd: process.cwd() }));
+    require('node:fs').writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ supervisor: process.ppid, pid: process.pid, cwd: process.cwd() }));
     setTimeout(() => {}, 30_000);
   `];
   const consumer = Bun.spawn([process.execPath, "-e", `
@@ -236,13 +236,23 @@ test.skipIf(process.platform === "win32")("keeps a source export until its activ
   };
   const started = await waitFor(ready);
   roots.push(path.dirname(started.cwd));
-  // The supervisor is alive while its command waits; it is signalled only as the recorded process.
-  expect(signalFixtureIdentity(captureProcessIdentity(started.supervisor), "SIGKILL")).toBe(true);
-  await expect(checking).rejects.toThrow("completion is unconfirmed");
-  expect(fs.existsSync(started.cwd)).toBeTrue();
-  const result = await waitFor(finished);
-  expect(result).toEqual({ exportExists: true, input: "source retained until command exit" });
-  expect(await consumer.exited).toBe(0);
+  // Supervisor loss can leave the command running; the test records and stops it.
+  const commandIdentity = captureProcessIdentity(started.pid);
+  try {
+    // The supervisor is alive while its command waits; it is signalled only as the recorded process.
+    expect(signalFixtureIdentity(captureProcessIdentity(started.supervisor), "SIGKILL")).toBe(true);
+    await expect(checking).rejects.toThrow("completion is unconfirmed");
+    expect(fs.existsSync(started.cwd)).toBeTrue();
+    const result = await waitFor(finished);
+    expect(result).toEqual({ exportExists: true, input: "source retained until command exit" });
+    expect(await consumer.exited).toBe(0);
+    // A systemd-owned check unit may already have ended the command with its
+    // supervisor; the portable runner leaves it running. Either way it ends here.
+    await stopFixtureIdentity(commandIdentity);
+    expect(processIdentityStatus(commandIdentity)).toBe("dead");
+  } finally {
+    await stopFixtureIdentity(commandIdentity);
+  }
 }, 30_000);
 
 test.skipIf(process.platform === "win32")("keeps a source export when its supervisor exits 1 before the command settles", async () => {

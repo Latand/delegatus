@@ -539,7 +539,7 @@ repeated for this inventory correction.
 | `scripts/check-admission.test.ts` | 17, 123, 138, 259, 305, 350, 413, 452, 453, 456, 537, 568, 575 | owned |
 | `scripts/check-legacy-admission.test.ts` | 67 | owned |
 | `scripts/check-publication-admission.test.ts` | 24 | owned |
-| `scripts/check-source.test.ts` | 52, 100, 183, 220, 263 | owned |
+| `scripts/check-source.test.ts` | 52, 100, 183, 220, 273 | owned |
 | `scripts/check-worker-broker.test.ts` | 42, 43, 101, 186, 227, 261, 291, 316, 318, 330, 344, 345, 355, 366, 368, 386, 387, 402, 419 | owned |
 | `scripts/ci-test.test.ts` | 17, 56 | owned |
 | `scripts/cloud-checks.test.ts` | 1071 | owned |
