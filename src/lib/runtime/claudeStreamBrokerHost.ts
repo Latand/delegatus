@@ -1229,6 +1229,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private heldStream: HeldStream | null = null;
   /** True while a held stream's frames are written: they began during discovery and keep that origin after it. */
   private flushingHeldStream = false;
+  /** The stream a written held sequence left unfinished. Stored proof keeps applying to history that interrupts it, until its stop or a fresh result. */
+  private startupStream: { messageId: string | null } | null = null;
   /** Stdout is paused because a pinned held sequence is full; only a refused release resumes it. */
   private heldStdoutPaused = false;
   /** Identities decided to be replays, kept for the life of the host so a later frame of the same message agrees. */
@@ -3141,7 +3143,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const userUuid = stringField(message, "user_message_uuid");
         const messageId = stringField(assistant, "id");
         // Decide before this frame can change the running turn or emit any text.
-        if (this.replaysMessage(messageId, userUuid, this.flushingHeldStream)) {
+        if (this.replaysMessage(messageId, userUuid, this.provisionalProof())) {
           this.rememberReplay(messageId, userUuid);
           return;
         }
@@ -3213,7 +3215,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.emit({ kind: "item", turnId: this.activeTurnId, phase: "completed", item: { type, subtype: message.subtype, task_id: message.task_id } });
     }
     if (type === "result") {
-      if (this.assistantCandidate === "discard" && this.mainAssistantEnvelope(message)) this.assistantCandidate = null;
+      // A discarded stream's tail ends at its own boundary; history an earlier generation proved is not that boundary.
+      if (this.assistantCandidate === "discard" && this.mainAssistantEnvelope(message) && !this.historicalResult(message)) this.assistantCandidate = null;
       if (this.nativeWriter && this.deliveries.some(state => state.native && this.turnQueue.includes(state.entry.id)
         || claudeNativeUuid(message.uuid) && (state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary)?.resultUuid === message.uuid)) return this.acceptNativeResult(message);
       this.acceptResult(message);
@@ -3228,14 +3231,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const event = record(message.event);
     if (event?.type !== "message_start") {
       const suppress = this.replayOnWire;
-      if (event?.type === "message_stop") this.replayOnWire = false;
+      if (event?.type === "message_stop") {
+        // The stop of an interrupting replay ends that replay; any other main stop ends the startup stream.
+        if (!suppress) this.startupStream = null;
+        this.replayOnWire = false;
+      }
       return suppress;
     }
     const assistant = record(event.message);
     const id = stringField(assistant, "id");
     const input = stringField(message, "user_message_uuid");
     const held = this.heldStream;
-    this.replayOnWire = assistant?.role === "assistant" && this.replaysMessage(id, input, !!held || this.flushingHeldStream);
+    this.replayOnWire = assistant?.role === "assistant" && this.replaysMessage(id, input, !!held || this.provisionalProof());
     if (!this.replayOnWire) return false;
     this.rememberReplay(id, input);
     if (held && id && held.messageId === id) {
@@ -3296,6 +3303,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return (this.startup !== null || provisional) && this.replaysStoredInput(userUuid);
   }
 
+  /** Frames being written from a held sequence, and the rest of a stream that sequence began, can still be history the stored proof names. */
+  private provisionalProof(): boolean {
+    return this.flushingHeldStream || this.startupStream !== null;
+  }
+
   private rememberReplay(messageId: string | null, userUuid: string | null): void {
     for (const key of [messageId && `message:${messageId}`, userUuid && this.replaysStoredInput(userUuid) && `input:${userUuid}`]) {
       if (!key) continue;
@@ -3322,6 +3334,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const held: HeldStream = { messageId, frames: [{ line, owned: true }], bytes, stopped: false, verdict: "open",
       deadline: Date.now() + this.heldStreamMs, replayMark: this.replayDecisions, tail: { messageId }, queuedReplay: false, timer: null };
     this.heldStream = held;
+    this.startupStream = null;
     this.assistantCandidate = null;
     this.armHeldStreamTimer(held);
     return true;
@@ -3427,13 +3440,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const roomFor = !this.heldSequenceFull(held, Buffer.byteLength(line));
     const eventType = type === "stream_event" ? stringField(record(message.event), "type") : null;
     if (eventType !== null && eventType !== "message_start" && main && !held.stopped && (roomFor || pinned)) return "own";
-    // Both produce durable items without deciding who owns the held text.
-    if (notification || echoAt) return roomFor || pinned ? "keep" : "live";
+    // Each produces durable output without deciding who owns the held text. A result an earlier
+    // generation already proved closes that generation's turn and says nothing about this stream.
+    if (notification || echoAt || type === "result" && main && this.historicalResult(message)) return roomFor || pinned ? "keep" : "live";
     if (type === "assistant" && main) {
       const assistant = record(message.message);
       if (assistant?.role === "assistant") {
         const messageId = stringField(assistant, "id");
         const userUuid = stringField(message, "user_message_uuid");
+        // The frame that names this stream's own message and an input a stored proof names closes it as that
+        // replay, whichever copies of the input were decided around the stream.
+        if (held.messageId !== null && messageId === held.messageId && userUuid !== null && this.replaysStoredInput(userUuid)) return "replay";
         const idsAgree = held.messageId !== null
           ? messageId === null || messageId === held.messageId
           : messageId === null || userUuid !== null && this.replaysStoredInput(userUuid);
@@ -3514,6 +3531,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.acceptMessage(frame.line, frame);
       }
     } finally { this.flushingHeldStream = wasFlushing; }
+    // A stream the sequence left unfinished goes on after it is written, and history can still interrupt it.
+    if (decision === "live" && !this.dead && !this.released) this.startupStream = held.tail;
   }
 
   /**
@@ -3677,6 +3696,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.interruptedTurns.delete(turnId);
     this.joinedUserUuids.clear();
     this.assistantCandidate = null;
+    this.startupStream = null;
     this.activeUserUuid = null;
     /* Issue #765: a `result` proves the CLI's turn is over, so any control
        request it left unanswered can never be answered — the await behind it
