@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,8 @@ import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
 import { attemptTempTally, scheduledSweep } from "@/lib/pipelines/worktreeSweepWorker";
 import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
-import { FileTransactionBusyError, withFileTransactionAsync } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, legacySweepWriterEnded, sweepLegacyProofPorts, sweepLegacyRefusal, withFileTransactionAsync } from "@/lib/state/fileTransaction";
+import { attemptScratchCategories } from "@/lib/state/diskPressure";
 import { attemptTempSweepStatus } from "@/lib/tempSweep";
 import { attemptTempRemaining, ATTEMPT_TEMP_REPLY_MARGIN_MS, sweepMonotonicNow, withAttemptTempDeadline } from "./attemptTempDeadline";
 import * as filesystem from "./attemptTempFilesystem";
@@ -271,13 +273,15 @@ test("the sweep lock survives a conflicting PID identity and serializes recorded
 
 test("legacy, malformed and copied claims without kernel proof remain untouched", async () => {
   const file = statePath("attempt-temp.sqlite.sweep"), lock = file + ".write-lock";
-  for (const raw of ["{", JSON.stringify({ pid: 2147483646, startIdentity: null, token: "old" }),
-    JSON.stringify({ pid: 2147483646, sweepFence: "kernel-v1:1:1", token: "0".repeat(36) })]) {
+  for (const [raw, gap] of [["{", "claim_unreadable"], [JSON.stringify({ pid: 2147483646, startIdentity: null, token: "old" }), "no_start_identity"],
+    [JSON.stringify({ pid: 2147483646, sweepFence: "kernel-v1:1:1", token: "0".repeat(36) }), "claim_unverifiable"]] as const) {
     fs.writeFileSync(lock, raw);
     fs.utimesSync(lock, 1, 1);
-    await expect(withFileTransactionAsync(file, "attempt-temp sweep admission", () => true, { waitMs: 150 }))
-      .rejects.toBeInstanceOf(FileTransactionBusyError);
+    const refused = withFileTransactionAsync(file, "attempt-temp sweep admission", () => true, { waitMs: 150 });
+    await expect(refused).rejects.toBeInstanceOf(FileTransactionBusyError);
+    await expect(refused).rejects.toMatchObject({ reasonCode: "legacy_lock_unproven", claim: path.basename(lock), gap });
     expect(fs.readFileSync(lock, "utf8")).toBe(raw);
+    expect(sweepLegacyRefusal(file)).toMatchObject({ claim: path.basename(lock), gap });
   }
 });
 
@@ -290,6 +294,12 @@ test("two successors recover the same ended writer once despite PID reuse", asyn
   expect(await child.exited, await new Response(child.stderr).text()).toBe(17);
   const owner = JSON.parse(fs.readFileSync(lock, "utf8"));
   fs.writeFileSync(lock, JSON.stringify({ ...owner, pid: process.pid, startIdentity: null }));
+  // The admission clock stands still, so no deadline can decide this case on
+  // a loaded runner. Only recovery admits both; without it each contender
+  // spends its bounded attempts and is refused.
+  const frozen = performance.now();
+  const clock = spyOn(performance, "now").mockReturnValue(frozen);
+  restore.push(() => clock.mockRestore());
   let active = 0, peak = 0, writes = 0;
   const enter = () => withFileTransactionAsync(file, "attempt-temp sweep admission", async () => {
     peak = Math.max(peak, ++active);
@@ -300,7 +310,134 @@ test("two successors recover the same ended writer once despite PID reuse", asyn
   expect([peak, writes]).toEqual([1, 2]);
   expect(fs.existsSync(lock)).toBeFalse();
   expect(fs.readdirSync(file + ".write-locks")).toEqual([]);
-}, 10_000);
+}, 120_000);
+
+// A process table in the shape /proc presents, for the legacy-claim proof.
+function processTable(options: { namespace?: string; mount?: string; processes: [string, string][]; timeNamespaces?: Record<string, string> }) {
+  const proc = path.join(root, "proc");
+  fs.mkdirSync(proc, { recursive: true });
+  const self = options.processes[0]![0];
+  for (const [pid, ticks] of options.processes) {
+    fs.mkdirSync(path.join(proc, pid, "ns"), { recursive: true });
+    fs.writeFileSync(path.join(proc, pid, "stat"), `${pid} (writer) S ${Array(18).fill("0").join(" ")} ${ticks} 0 0\n`);
+    fs.symlinkSync(options.timeNamespaces?.[pid] ?? "time:[4026531834]", path.join(proc, pid, "ns", "time"));
+  }
+  fs.symlinkSync(options.namespace ?? "pid:[4026531836]", path.join(proc, self, "ns", "pid"));
+  fs.writeFileSync(path.join(proc, self, "mountinfo"), `22 1 0:21 / ${proc} ${options.mount ?? "rw,nosuid - proc proc rw"}\n`);
+  fs.symlinkSync(self, path.join(proc, "self"));
+  const before = sweepLegacyProofPorts.procRoot;
+  sweepLegacyProofPorts.procRoot = proc;
+  restore.push(() => { sweepLegacyProofPorts.procRoot = before; });
+  return proc;
+}
+/** A claim as the previous protocol wrote it: a ticket and its hard link. */
+function legacyClaim(file: string, pid = 4321, ticks = "777") {
+  // Written before this run's own admissions, so it sorts ahead of them.
+  const queue = file + ".write-locks", ticket = path.join(queue, `${String(Date.UTC(2026, 0, 1)).padStart(16, "0")}-${pid}-${crypto.randomUUID()}.json`);
+  fs.mkdirSync(queue, { recursive: true, mode: 0o700 });
+  const raw = JSON.stringify({ pid, startIdentity: `${pid}:${ticks}`, token: crypto.randomUUID(), role: "unowned" });
+  fs.writeFileSync(ticket, raw, { mode: 0o600 });
+  fs.linkSync(ticket, file + ".write-lock");
+  return { ticket, raw };
+}
+
+test("a legacy claim is proven ended only by a complete process table from the initial namespaces", async () => {
+  const record = JSON.stringify({ pid: 4321, startIdentity: "4321:777", token: "t" });
+  // The writer's PID now names another process; only start times count.
+  processTable({ processes: [["100", "500"], ["4321", "900"]] });
+  expect(await legacySweepWriterEnded(record)).toEqual({ ended: true });
+  const gaps: [Parameters<typeof processTable>[0], string, string?][] = [
+    [{ processes: [["100", "500"], ["300", "777"]] }, "start_time_in_use"],
+    [{ processes: [["100", "500"]], namespace: "pid:[4026532001]" }, "not_initial_pid_namespace"],
+    [{ processes: [["100", "500"]], mount: "rw,nosuid - proc proc rw,hidepid=2" }, "process_table_hidden"],
+    [{ processes: [["100", "500"], ["300", "1"]], timeNamespaces: { "300": "time:[4026532002]" } }, "time_namespace"],
+    [{ processes: [["100", "500"]] }, "no_start_identity", JSON.stringify({ pid: 4321, startIdentity: null, token: "t" })],
+    [{ processes: [["100", "500"]] }, "claim_unreadable", "{\"pid\":43"],
+  ];
+  for (const [table, gap, raw] of gaps) {
+    for (const reset of restore.splice(1).reverse()) reset();
+    fs.rmSync(path.join(root, "proc"), { recursive: true, force: true });
+    processTable(table);
+    expect(await legacySweepWriterEnded(raw ?? record)).toEqual({ ended: false, gap });
+  }
+  // An unreadable process entry leaves the table incomplete.
+  fs.rmSync(path.join(root, "proc", "100", "stat"));
+  fs.mkdirSync(path.join(root, "proc", "100", "stat"));
+  expect(await legacySweepWriterEnded(record)).toEqual({ ended: false, gap: "process_table_unreadable" });
+});
+
+test("a base-format claim left by an exited writer is recovered at the next admission", async () => {
+  const file = statePath("attempt-temp.sqlite.sweep");
+  const { ticket } = legacyClaim(file);
+  processTable({ processes: [["100", "500"], ["4321", "900"]] });
+  let calls = 0;
+  await withFileTransactionAsync(file, "attempt-temp sweep admission", () => calls++, { waitMs: 1500 });
+  expect(calls).toBe(1);
+  expect(fs.existsSync(file + ".write-lock")).toBeFalse();
+  expect(fs.existsSync(ticket)).toBeFalse();
+  expect(sweepLegacyRefusal(file)).toBeNull();
+});
+
+test("a base-format claim from a live writer stays and every tick names it until the writer ends", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  const file = store.filename + ".sweep", lock = file + ".write-lock";
+  const { ticket, raw } = legacyClaim(file);
+  const proc = processTable({ processes: [["100", "500"], ["300", "777"]] });
+  const monotonic = spyOn(process.hrtime, "bigint").mockReturnValue(BigInt(0));
+  try {
+    await expect(withFileTransactionAsync(file, "recorded-check handoff", () => true, { waitMs: 150 }))
+      .rejects.toMatchObject({ name: "SweepLegacyClaimError", reasonCode: "legacy_lock_unproven", gap: "start_time_in_use" });
+    for (let tick = 0; tick < 2; tick++) {
+      now += 60_000;
+      expect(await withAttemptTempDeadline(ATTEMPT_TEMP_REPLY_MARGIN_MS + 150, () => runAttemptTempSweep(ports, env))).toBeNull();
+      expect(report()).toMatchObject({ status: "blocked", reason: "legacy_lock_unproven", condition: { failing: true },
+        legacyLock: { claim: path.basename(ticket), gap: "start_time_in_use" } });
+      expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "blocked", alarm: "legacy_lock_unproven" });
+      // The sweep helper then records the tick as waiting, as production
+      // does for a null report; the alarm still shows beside it.
+      recordWaiting("attempt-temp", "busy", new Date(now).toISOString());
+      expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "busy", alarm: "legacy_lock_unproven" });
+      expect([fs.readFileSync(lock, "utf8"), fs.readFileSync(ticket, "utf8")]).toEqual([raw, raw]);
+      expect(fs.existsSync(directory)).toBeTrue();
+    }
+    // The writer exits: no process started at its tick any more.
+    fs.rmSync(path.join(proc, "300"), { recursive: true });
+    now += 60_000;
+    await runAttemptTempSweep(ports, env);
+    expect(report().legacyLock).toBeUndefined();
+    expect(report().status).not.toBe("blocked");
+    expect([fs.existsSync(lock), fs.existsSync(ticket), fs.existsSync(directory)]).toEqual([false, false, false]);
+  } finally { monotonic.mockRestore(); store.close(); }
+}, 30_000);
+
+test("an interrupted tick keeps the ledger's measured size for disk-pressure attribution", async () => {
+  const GiB = 1024 ** 3, measuredAt = new Date(NOW - 60_000).toISOString();
+  const retention = { periodDays: 7, dueBytes: GiB, upcomingBytes: 0, until: null };
+  fs.writeFileSync(statePath("attempt-temp-report.json"), JSON.stringify({ at: measuredAt, status: "completed", bytes: 140 * GiB,
+    capBytes: 100 * GiB, retention, stageScratch: { removed: 0, held: 0, deferred: 0 } }));
+  const store = new AttemptTempStore();
+  const monotonic = spyOn(process.hrtime, "bigint").mockReturnValue(BigInt(0));
+  try {
+    // A recorded-check handoff holds the journal for the whole tick.
+    await withFileTransactionAsync(store.filename + ".sweep", "recorded-check handoff", async () => {
+      expect(await withAttemptTempDeadline(ATTEMPT_TEMP_REPLY_MARGIN_MS + 150, () => runAttemptTempSweep(ports, env))).toBeNull();
+    });
+  } finally { monotonic.mockRestore(); store.close(); }
+  expect(report()).toMatchObject({ status: "blocked", reason: "busy", bytes: 140 * GiB, bytesMeasuredAt: measuredAt, capBytes: 100 * GiB, retention });
+  const [ledger, untracked] = attemptScratchCategories(report(), passState("attempt-temp"), 150 * GiB);
+  expect(ledger).toMatchObject({ bytes: 140 * GiB });
+  expect(ledger!.name).toContain(measuredAt);
+  expect(untracked).toEqual({ name: "Scratch поза обліком розміру", bytes: 10 * GiB });
+  // A helper killed after that (no report of its own) changes nothing either.
+  now += 60_000;
+  recordPass("attempt-temp", { at: new Date(now).toISOString(), removed: 0, errors: 1, outcome: "memory-cap" });
+  expect(attemptScratchCategories(report(), passState("attempt-temp"), 150 * GiB).map(row => row.bytes)).toEqual([140 * GiB, 10 * GiB]);
+  // A ledger never measured is unknown, never untracked scratch.
+  expect(attemptScratchCategories({ at: measuredAt, status: "blocked" }, passState("attempt-temp"), 150 * GiB))
+    .toEqual([{ name: "Scratch (обсяг обліку спроб ще не виміряно)", bytes: 150 * GiB }]);
+});
 
 test("a large ledger finishes over bounded ticks when every helper reaches its memory yield mark mid-page", async () => {
   // Every root is in the ledger; one in 25 belongs to the finished lane and

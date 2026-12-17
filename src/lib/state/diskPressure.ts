@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { stateDir, statePath } from "@/lib/configDir";
 // eslint-disable-next-line no-restricted-imports -- The leased disk-pressure helper scans processes; injected ports keep direct test reads available.
 import { attemptTempInterruption, isOwnedTempConsumerName, ownTempRoots, discoverSweepRoots, type TempSweepRoot } from "@/lib/tempSweep";
-import { readPassState } from "@/lib/maintenance/passLedger";
+import { readPassState, type PassState } from "@/lib/maintenance/passLedger";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { attemptTempConfigParent } from "@/lib/runtime/attemptTempPaths";
@@ -349,6 +349,24 @@ export function attemptRetentionCategory(retention?: { periodDays: number; dueBy
   const until = retention.until === null ? "—" : new Date(retention.until).toISOString().slice(0, 10);
   return `Тимчасові дані агентів. Звільнений scratch етапу підлягає прибиранню після завершення спроби. Строк для незвільненого scratch — понад ${(retention.scratchPeriodDays ?? 1) * 24} год, для доказів — ${retention.evidencePeriodDays ?? retention.periodDays} днів. ${retention.scratchPeriodDays === undefined ? "Облік строків оновлюється. " : ""}До прибирання загалом ${formatDiskBytes(retention.dueBytes)} найближчими проходами, ще ${formatDiskBytes(retention.upcomingBytes)} — до ${until}`;
 }
+/** Splits measured scratch into the ledger's allocation and the rest. The
+ * ledger's size belongs to the ledger: an interrupted or killed cleanup tick
+ * leaves its last measurement standing, named with its time, and a ledger
+ * never measured is shown as unknown instead of as untracked scratch. */
+export function attemptScratchCategories(report: unknown, lastPass: PassState | null, scratchBytes: number): DiskCategory[] {
+  const attempt = report && typeof report === "object" ? report as Record<string, unknown> : {};
+  const bytes = attempt.bytes;
+  if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0)
+    return [{ name: "Scratch (обсяг обліку спроб ще не виміряно)", bytes: scratchBytes }];
+  const measuredAt = typeof attempt.bytesMeasuredAt === "string" ? attempt.bytesMeasuredAt : attempt.at;
+  const interrupted = (lastPass ? attemptTempInterruption(attempt.at, lastPass) : null)
+    ?? (attempt.status === "blocked" || attempt.status === "failed"
+      ? { at: typeof attempt.at === "string" ? attempt.at : "", status: String(attempt.reason ?? attempt.status) } : null);
+  const name = attemptRetentionCategory(attempt.retention as Parameters<typeof attemptRetentionCategory>[0])
+    + (interrupted ? `. Обсяг за останнім виміром ${typeof measuredAt === "string" ? measuredAt : "—"}; прохід ${interrupted.at} перервано (${interrupted.status})` : "");
+  return [{ name, bytes }, { name: "Scratch поза обліком розміру", bytes: Math.max(0, scratchBytes - bytes) }];
+}
+
 export function diskPressureLabel(pressure: DiskPressure): string {
   const low = pressure.volumes.filter(row => row.level === "warning" || row.level === "critical");
   const consumers = [...pressure.consumers].sort((a, b) => b.bytes - a.bytes);
@@ -549,16 +567,10 @@ export async function readDiskPressureInHelper(ports: {
         if (target.pressure.episode !== episode) return;
         const evidenceBytes = await diskConsumerBytes(statePath("evidence"), [], undefined, budget);
         if (target.pressure.episode !== episode) return;
-        let ledgerBytes = 0, attemptCategory = "Тимчасові дані агентів";
-        try {
-          const lastPass = await readPassState("attempt-temp");
-          const attempt = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
-          if (!attemptTempInterruption(attempt.at, lastPass)
-            && Number.isFinite(attempt.bytes) && attempt.bytes >= 0) {
-            ledgerBytes = attempt.bytes;
-            attemptCategory = attemptRetentionCategory(attempt.retention);
-          }
-        } catch { /* No measured ledger yet. */ }
+        let attempt: unknown = null, lastPass: PassState | null = null;
+        try { lastPass = await readPassState("attempt-temp"); } catch { /* No pass record yet. */ }
+        try { attempt = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8")); } catch { /* No measured ledger yet. */ }
+        const scratchRows = attemptScratchCategories(attempt, lastPass, scratchBytes);
         if (target.pressure.episode !== episode) return;
         const kept = readWorktreeSweepReport()?.kept ?? [];
         const worktreeKinds = new Map<string, number>();
@@ -569,8 +581,7 @@ export async function readDiskPressureInHelper(ports: {
         target.pressure.consumers = [{ kind: "state", bytes: stateBytes, measuredAt }, { kind: "worktrees", bytes: worktreeBytes, measuredAt }, { kind: "temp", bytes: tempBytes, measuredAt },
           ...dockerRows.map(row => ({ ...row, measuredAt }))];
         target.pressure.categories = [
-          { name: attemptCategory, bytes: ledgerBytes },
-          { name: "Scratch поза обліком розміру", bytes: Math.max(0, scratchBytes - ledgerBytes) },
+          ...scratchRows,
           { name: "Збережені зображення та звіти", bytes: evidenceBytes },
           ...[...worktreeKinds].map(([reason, bytes]) => ({ name: `Робочі дерева (${reason})`, bytes })),
           { name: "Обліковані тимчасові дані поза scratch", bytes: tempBytes - scratchBytes },

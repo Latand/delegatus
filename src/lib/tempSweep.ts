@@ -1776,16 +1776,22 @@ export function attemptTempInterruption(at: unknown, state: PassState) {
   return null;
 }
 
-export function attemptTempSweepStatus(): { at: string; status?: string; removed?: number; held?: number; deferred?: number } | null {
+export function attemptTempSweepStatus(): { at: string; status?: string; alarm?: "legacy_lock_unproven"; removed?: number; held?: number; deferred?: number } | null {
   const state = passState("attempt-temp");
   try {
-    const { at, stageScratch, status } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    const { at, stageScratch, status, legacyLock } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    // A claim of the previous lock protocol stops every later tick the same
+    // way until it is proven ended; it is not ordinary contention. The
+    // helper records such a tick as waiting (busy) after writing the report,
+    // and a later killed tick writes no report, so the latest report's alarm
+    // stands beside either until a tick that reaches the journal replaces it.
+    const alarm = legacyLock && typeof legacyLock === "object" ? { alarm: "legacy_lock_unproven" as const } : {};
     const interrupted = attemptTempInterruption(at, state);
-    if (interrupted) return interrupted;
+    if (interrupted) return { ...interrupted, ...alarm };
     if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return null;
-    if (!stageScratch && (status === "blocked" || status === "failed")) return { at, status };
+    if (!stageScratch && (status === "blocked" || status === "failed")) return { at, status, ...alarm };
     if (stageScratch && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
-      return { at, ...(status === "partial" || status === "failed" ? { status } : {}),
+      return { at, ...(status === "partial" || status === "failed" ? { status } : {}), ...alarm,
         removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
   } catch { return attemptTempInterruption(null, state); }
   return null;

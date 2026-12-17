@@ -1,6 +1,6 @@
 import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { reclaimOverCapScratch, type OverCapReport } from "./attemptTempOverCap";
-import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, sweepLegacyRefusal } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
 import { attemptTempEffectiveCapBytes, AttemptTempStore, skippedExpiryPage, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
@@ -226,13 +226,23 @@ function setting(raw: string | undefined, fallback: number) {
 }
 type TickCondition = { mode: "on" | "dry-run"; overCap: boolean; failing: boolean; lowSpace?: boolean };
 const quiet = (mode: TickCondition["mode"]): TickCondition => ({ mode, overCap: false, failing: false });
+const LEGACY_LOCK_RECOVERY = "A sweep-journal claim written by the previous lock protocol has no proof that its writer ended."
+  + " It is removed automatically once a scan from the initial PID namespace finds no process started at its recorded tick."
+  + " Where no such scan is possible, stop every process of the previous release that could hold the journal, then remove the named claim.";
 function recordedReport(file: string, mode: TickCondition["mode"]): { condition: TickCondition; retention?: unknown;
   /** The cap of a tick whose over-cap reclaim had no time to visit anything. */
-  starvedCap?: number } {
+  starvedCap?: number;
+  /** The ledger's last measured allocation and when it was measured. An
+   * interrupted tick carries these forward: the ledger keeps its size. */
+  ledger?: { bytes: number; capBytes?: number; measuredAt: string } } {
   try {
     const report = JSON.parse(fs.readFileSync(file, "utf8")), condition = report?.condition;
+    const measuredAt = typeof report?.bytesMeasuredAt === "string" ? report.bytesMeasuredAt : report?.at;
     return { condition: condition && typeof condition.overCap === "boolean" && typeof condition.failing === "boolean"
       ? condition : quiet(mode), retention: report?.retention,
+      ...(Number.isSafeInteger(report?.bytes) && report.bytes >= 0 && typeof measuredAt === "string" && Number.isFinite(Date.parse(measuredAt))
+        ? { ledger: { bytes: report.bytes, measuredAt, ...(Number.isSafeInteger(report.capBytes) && report.capBytes >= 0 ? { capBytes: report.capBytes } : {}) } }
+        : {}),
       ...(Number.isFinite(report?.retryCap) ? { starvedCap: report.retryCap }
         : !report?.ledReclaim && report?.overCap?.checked === 0 && report.overCap.ended === "budget" && Number.isFinite(report.overCap.capBytes)
           ? { starvedCap: report.overCap.capBytes } : {}) };
@@ -249,11 +259,27 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
   const duration = () => Math.max(0, Math.round(sweepMonotonicNow() - started));
   const previous = recordedReport(file, mode);
   const progress = { checked: 0, removed: 0, reclaimedBytes: 0 };
-  const interrupt = (reason: "budget" | "busy" | "failed") => {
+  // A sweep admission this tick refused behind a claim of the previous lock
+  // protocol that nothing proves ended. Contention passes; this does not.
+  const tickStartedAt = Date.now(), journal = statePath("attempt-temp.sqlite") + ".sweep";
+  const legacyLock = () => {
+    const refusal = sweepLegacyRefusal(journal);
+    return refusal && Date.parse(refusal.at) >= tickStartedAt ? { ...refusal, recovery: LEGACY_LOCK_RECOVERY } : null;
+  };
+  const interrupt = (cause: "budget" | "busy" | "failed") => {
+    const legacy = cause === "failed" ? null : legacyLock();
+    const reason = legacy ? "legacy_lock_unproven" : cause;
+    if (legacy) console.error(`[attempt temp] legacy_lock_unproven: ${legacy.claim} (${legacy.gap}); ${legacy.recovery}`);
+    // Only this tick's removal counters are unknown. The ledger's size and
+    // forecast stay those of their last measurement, marked by its time.
+    const ledger = previous.ledger;
     writeJsonDurably(file, { at: new Date(Date.now()).toISOString(), durationMs: duration(),
       status: reason === "failed" ? "failed" : "blocked", reason, confirmed: progress,
-      condition: { mode, overCap: null, failing: true }, summary: `Attempt scratch sweep interrupted (${reason}).`,
-      retryCap: previous.starvedCap });
+      condition: { mode, overCap: null, failing: true }, summary: `Attempt scratch sweep interrupted (${reason}).`
+        + (legacy ? ` Claim ${legacy.claim} (${legacy.gap}). ${legacy.recovery}` : ""),
+      retryCap: previous.starvedCap, ...(legacy ? { legacyLock: legacy } : {}),
+      ...(ledger ? { bytes: ledger.bytes, bytesMeasuredAt: ledger.measuredAt, ...(ledger.capBytes !== undefined ? { capBytes: ledger.capBytes } : {}) } : {}),
+      ...(previous.retention !== undefined ? { retention: previous.retention } : {}) });
     return null;
   };
   if (attemptTempRemaining() <= 0) return interrupt("budget");
@@ -457,11 +483,14 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const observationErrors = registered.filter(row => uncertain.has(row.reasonCode)).length
       + (unregistered?.kept.process_scan_unverified ?? 0) + Number(roots.spaceError !== null)
       + Number(incomplete.has("allocation_partial"));
+    const legacy = legacyLock();
+    if (legacy) incomplete.add("legacy_lock_unproven");
     if (deferred.count || backfill.deferred) incomplete.add("deferred");
     if (observationErrors) incomplete.add("unverified");
     const errors = phaseErrors + roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0);
     const status = errors || copies.errors ? "failed" : incomplete.size ? "partial" : "completed";
     const report = { ...roots, stageScratch, errors, observationErrors, copies, backfill, status, mode, ledReclaim: leading,
+      ...(legacy ? { legacyLock: legacy } : {}),
       incomplete: [...incomplete], durationMs: duration(), outcomes: registered, blocked: store.blockedRoots(),
       held: live.count + evidence.count + operator.count + other.count, otherHeldBytes: other.bytes,
       liveHeld: live.count, liveHeldBytes: live.bytes, operatorHeld: operator.count, operatorHeldBytes: operator.bytes,
@@ -476,13 +505,13 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       retention: { ...store.retention(Date.now(), options.retentionMs), scratchPeriodDays: ATTEMPT_SCRATCH_RETENTION_MS / 86400000,
         evidencePeriodDays: FINISHED_LANE_RETENTION_MS / 86400000 } };
     const condition: TickCondition = { mode, overCap: report.overCapBytes > 0, ...(report.lowSpace ? { lowSpace: true } : {}),
-      failing: status === "failed" || observationErrors > 0 };
+      failing: status === "failed" || observationErrors > 0 || legacy !== null };
     const changed = JSON.stringify(previous.condition) !== JSON.stringify(condition);
     const forecastChanged = previous.retention !== undefined && JSON.stringify(previous.retention) !== JSON.stringify(report.retention);
     const noteworthy = overCap || report.rebound || unregistered?.removed || unregistered?.finishedInterrupted || unregistered?.errors || unregistered?.trigger || unregistered?.deferred
       || report.pass || report.adopted || report.operatorHeld || report.removed || copies.removed || copies.sourceAttributed || report.errors || copies.errors
       || report.spaceError || report.lowSpace || report.deferred || report.overCapBytes || changed || forecastChanged
-      || report.retention.dueBytes || report.retention.upcomingBytes;
+      || report.retention.dueBytes || report.retention.upcomingBytes || legacy;
     {
       const gb = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
       const minutes = (ms: number) => `${(ms / 60000).toFixed(1)} min`;
@@ -508,6 +537,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       const u = report.unregistered;
       const unregisteredText = u ? unregisteredScratchSummary(u, mode, gb) : "";
       const summary = `Attempt scratch tick ${status} in ${report.durationMs} ms. ${observationErrors} incomplete observations. `
+        + (legacy ? `Alarm legacy_lock_unproven: claim ${legacy.claim} (${legacy.gap}). ${legacy.recovery} ` : "")
         + passText + overCapText + unregisteredText + `${report.lowSpace ? "Scratch free space is below the working reserve. " : ""}`
         + `${report.spaceError ? `Scratch free-space observation failed: ${report.spaceError}. ` : ""}`
         + `This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
@@ -517,7 +547,8 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + `automatic copies reclaimed ${gb(copies.removedBytes)}; unattributed copies retained ${gb(copies.unattributed.bytes)}; `
         + `${copies.sourceAttributed} legacy copies matched registered scratch this tick. `
         + "Hold categories describe this page; unexamined allocation still needs classification.";
-      writeJsonDurably(file, { at: new Date(Date.now()).toISOString(), condition, summary, ...report });
+      const at = new Date(Date.now()).toISOString();
+      writeJsonDurably(file, { at, bytesMeasuredAt: at, condition, summary, ...report });
       if (noteworthy) console.log(`[attempt temp] ${status}, ${observationErrors} incomplete observations, ${mode === "dry-run" ? "would remove" : "removed"} ${report.removed} directories, ${report.removedBytes} bytes `
         + `(expiry page ${roots.removed} directories, ${roots.removedBytes} bytes; over-cap reclaim ${overCap?.removed ?? 0} directories, ${overCap?.removedBytes ?? 0} bytes${overCap ? `, ${overCap.checked} visited, ${overCap.ended}${kept ? `, kept ${kept}` : ""}` : ""}); `
         + (report.rebound ? `${report.rebound} roots bound again after a device renumber; ` : "")

@@ -203,30 +203,145 @@ interface LockOwner {
 // sometimes in different PID namespaces. Its FIFO ticket and lock are hard
 // links to the same inode. Publish only after locking that inode and keep
 // the descriptor through release. A dead process drops both claims together.
-async function recoverSweepTicket(file: string) {
+type SweepClaimState = { kind: "gone" | "held" | "recovered" } | { kind: "unproven"; gap: SweepLegacyProofGap };
+
+/** Why a sweep-journal claim without kernel ownership evidence stays. */
+export type SweepLegacyProofGap = "claim_unreadable" | "claim_unverifiable" | "no_start_identity" | "unsupported_platform"
+  | "not_initial_pid_namespace" | "time_namespace" | "process_table_hidden" | "process_table_unreadable"
+  | "start_time_in_use" | "budget";
+
+/** The kernel's fixed inode numbers for the initial PID and time namespaces. */
+const INITIAL_PID_NAMESPACE = "pid:[4026531836]";
+const INITIAL_TIME_NAMESPACE = "time:[4026531834]";
+/** Test seam: the process table the legacy proof reads. */
+export const sweepLegacyProofPorts = { procRoot: "/proc" };
+
+/**
+ * A claim the previous lock protocol wrote carries a PID and the writer's
+ * start time in clock ticks since boot, read by the writer itself. A PID is
+ * namespace-local and can be reused, so its absence proves nothing. The start
+ * time is the same in every PID namespace. From the initial PID and time
+ * namespaces, with a /proc that hides no process, a complete scan in which no
+ * process started at that tick proves the writer ended. Anything less leaves
+ * the claim in place and names what is missing.
+ */
+export async function legacySweepWriterEnded(raw: string, deadline = Infinity): Promise<{ ended: true } | { ended: false; gap: SweepLegacyProofGap }> {
+  const procRoot = sweepLegacyProofPorts.procRoot;
+  let owner: unknown;
+  try { owner = JSON.parse(raw); } catch { return { ended: false, gap: "claim_unreadable" }; }
+  if (!owner || typeof owner !== "object") return { ended: false, gap: "claim_unreadable" };
+  const { pid, startIdentity } = owner as { pid?: unknown; startIdentity?: unknown };
+  if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return { ended: false, gap: "claim_unreadable" };
+  const match = typeof startIdentity === "string" ? /^(\d+):(\d+)$/.exec(startIdentity) : null;
+  if (!match || match[1] !== String(pid)) return { ended: false, gap: "no_start_identity" };
+  const startTicks = match[2]!;
+  if (process.platform !== "linux" && procRoot === "/proc") return { ended: false, gap: "unsupported_platform" };
+  try {
+    if (await fsp.readlink(path.join(procRoot, "self", "ns", "pid")) !== INITIAL_PID_NAMESPACE)
+      return { ended: false, gap: "not_initial_pid_namespace" };
+  } catch { return { ended: false, gap: "not_initial_pid_namespace" }; }
+  try {
+    if (await fsp.readlink(path.join(procRoot, "self", "ns", "time")) !== INITIAL_TIME_NAMESPACE) return { ended: false, gap: "time_namespace" };
+  } catch (error) {
+    // A kernel without time namespaces has no such link and no offsets.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { ended: false, gap: "time_namespace" };
+  }
+  let self: string;
+  try {
+    self = await fsp.readlink(path.join(procRoot, "self"));
+    const mounts = (await fsp.readFile(path.join(procRoot, "self", "mountinfo"), "utf8")).split("\n");
+    // The last mount at the table's own path is the visible one.
+    const mount = mounts.map(line => line.split(" - ")).filter(([head, tail]) => head?.split(" ")[4] === procRoot && tail?.split(" ")[0] === "proc").at(-1);
+    const options = mount?.[1]?.split(" ")[2]?.split(",") ?? null;
+    if (!options || options.some(option => /^hidepid=/.test(option) && !/^hidepid=(0|off)$/.test(option)))
+      return { ended: false, gap: "process_table_hidden" };
+  } catch { return { ended: false, gap: "process_table_unreadable" }; }
+  let entries: string[];
+  try { entries = (await fsp.readdir(procRoot)).filter(name => /^\d+$/.test(name)); }
+  catch { return { ended: false, gap: "process_table_unreadable" }; }
+  // A table without this process is not the table this process lives in.
+  if (!entries.includes(self)) return { ended: false, gap: "process_table_unreadable" };
+  for (const [index, entry] of entries.entries()) {
+    if (index % 64 === 0 && performance.now() >= deadline) return { ended: false, gap: "budget" };
+    let stat: string;
+    try { stat = await fsp.readFile(path.join(procRoot, entry, "stat"), "utf8"); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") continue; // Exited during the scan.
+      return { ended: false, gap: "process_table_unreadable" };
+    }
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)[19];
+    if (!ticks || !/^\d+$/.test(ticks)) return { ended: false, gap: "process_table_unreadable" };
+    if (ticks === startTicks) return { ended: false, gap: "start_time_in_use" };
+    // A process in another time namespace saw its own start time shifted, so
+    // a live writer there would not match. The link is readable for this
+    // user's processes, which wrote this user's journal; another user's
+    // process, whose link is closed to us, is assumed in the initial one.
+    try {
+      if (await fsp.readlink(path.join(procRoot, entry, "ns", "time")) !== INITIAL_TIME_NAMESPACE) return { ended: false, gap: "time_namespace" };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH" && code !== "EACCES" && code !== "EPERM") return { ended: false, gap: "process_table_unreadable" };
+    }
+  }
+  return { ended: true };
+}
+
+async function recoverSweepTicket(file: string, deadline = Infinity, proofs?: Map<string, SweepLegacyProofGap>): Promise<SweepClaimState> {
   const { tryLockFenceExclusive } = await import("../../runtime-host/fenceLock");
   try {
     const before = await fsp.lstat(file, { bigint: true });
-    if (!before.isFile() || before.size > BigInt(4096)) return;
+    if (!before.isFile()) return { kind: "unproven", gap: "claim_unverifiable" };
+    if (before.size > BigInt(4096)) return { kind: "unproven", gap: "claim_unreadable" };
     const handle = await fsp.open(file, "r+");
     try {
       const lease = tryLockFenceExclusive({ fd: handle.fd, filename: file });
-      if (!lease) return;
+      if (!lease) return { kind: "held" };
       try {
         const stat = await handle.stat({ bigint: true });
-        if (before.dev !== stat.dev || before.ino !== stat.ino) return;
-        const owner = JSON.parse(await handle.readFile("utf8")) as LockOwner;
-        // A legacy or damaged claim carries no kernel ownership evidence.
-        if (owner?.sweepFence !== `kernel-v1:${stat.dev}:${stat.ino}` || typeof owner.token !== "string"
-          || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(owner.token)
-          || !(owner.startIdentity === null || typeof owner.startIdentity === "string")
-          || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return;
+        if (before.dev !== stat.dev || before.ino !== stat.ino) return { kind: "held" };
+        const raw = await handle.readFile("utf8");
+        let owner: LockOwner | null = null;
+        try { owner = JSON.parse(raw) as LockOwner; } catch { /* A legacy writer can leave a partial record. */ }
+        const kernel = owner !== null && typeof owner === "object" && "sweepFence" in owner;
+        if (kernel) {
+          // A damaged or copied kernel claim carries no proof for this inode.
+          if (owner!.sweepFence !== `kernel-v1:${stat.dev}:${stat.ino}` || typeof owner!.token !== "string"
+            || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(owner!.token)
+            || !(owner!.startIdentity === null || typeof owner!.startIdentity === "string")
+            || !Number.isSafeInteger(owner!.pid) || owner!.pid <= 0) return { kind: "unproven", gap: "claim_unverifiable" };
+        } else {
+          // The previous protocol took no kernel lock, so holding one here
+          // says nothing about its writer. Ask the process table instead,
+          // once per claim and admission: the table does not change the
+          // answer for a writer that is still running.
+          const key = `${stat.dev}:${stat.ino}:${raw}`;
+          const known = proofs?.get(key);
+          if (known) return { kind: "unproven", gap: known };
+          const proof = await legacySweepWriterEnded(raw, deadline);
+          if (!proof.ended) {
+            if (proof.gap !== "budget") proofs?.set(key, proof.gap);
+            return { kind: "unproven", gap: proof.gap };
+          }
+        }
         const current = await fsp.lstat(file, { bigint: true });
-        if (current.isFile() && current.dev === stat.dev && current.ino === stat.ino) await fsp.unlink(file);
+        if (current.isFile() && current.dev === stat.dev && current.ino === stat.ino) {
+          await fsp.unlink(file);
+          return { kind: "recovered" };
+        }
+        return { kind: "gone" };
       } finally { lease.release(); }
     } finally { await handle.close(); }
-  } catch { /* Missing, unreadable and replaced names give no authority. */ }
+  } catch (error) {
+    // Missing names are gone; unreadable or replaced ones give no authority.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "gone" } : { kind: "unproven", gap: "claim_unverifiable" };
+  }
 }
+
+/** The latest sweep admission each journal refused because an unproven
+ * legacy claim stood at its head. A later admission of that journal clears it. */
+const sweepLegacyRefusals = new Map<string, { claim: string; gap: SweepLegacyProofGap; at: string }>();
+export function sweepLegacyRefusal(filePath: string) { return sweepLegacyRefusals.get(transactionPath(filePath)) ?? null; }
 
 interface LockTicket {
   lockPath: string;
@@ -239,6 +354,18 @@ export class FileTransactionBusyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "FileTransactionBusyError";
+  }
+}
+
+/** A sweep admission refused because the claim at the head of the journal
+ * was written by the previous lock protocol and nothing proves its writer
+ * ended. Unlike contention it does not pass by itself while that writer's
+ * record stays; the report names it as `legacy_lock_unproven`. */
+export class SweepLegacyClaimError extends FileTransactionBusyError {
+  readonly reasonCode = "legacy_lock_unproven";
+  constructor(message: string, readonly claim: string, readonly gap: SweepLegacyProofGap) {
+    super(`${message}: legacy_lock_unproven (${claim}, ${gap})`);
+    this.name = "SweepLegacyClaimError";
   }
 }
 
@@ -611,13 +738,22 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
       if (value.token === token) await fsp.rm(ownerPath, { force: true });
     } catch { /* The owner exited or another contender recovered its stale record. */ }
   };
+  // The unproven legacy claim, if any, that stopped this round; and the
+  // proofs already refused for a claim during this admission.
+  let legacyBlocker: { claim: string; gap: SweepLegacyProofGap } | undefined;
+  const legacyProofs = new Map<string, SweepLegacyProofGap>();
+  // The last claim found standing decides; a round the deadline cut short
+  // keeps the previous one.
+  const noteClaim = (claim: string, state: SweepClaimState) => {
+    legacyBlocker = state.kind === "unproven" ? { claim: path.basename(claim), gap: state.gap } : undefined;
+  };
   const firstLiveTicketAsync = async (): Promise<string | null> => {
     for (const entry of (await fsp.readdir(queuePath)).filter(name => name.endsWith(".json")).sort()) {
       const candidate = path.join(queuePath, entry);
       if (sweep) {
         if (performance.now() >= deadline || options.signal?.aborted) return null;
         if (candidate === ticketPath) return candidate;
-        await recoverSweepTicket(candidate);
+        noteClaim(candidate, await recoverSweepTicket(candidate, deadline, legacyProofs));
         try { await fsp.lstat(candidate); return candidate; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         continue;
@@ -642,16 +778,23 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (sweep) await recoverSweepTicket(lockPath);
+      if (sweep) noteClaim(lockPath, await recoverSweepTicket(lockPath, deadline, legacyProofs));
       else if (await ownerIsStaleAsync(lockPath)) await fsp.rm(lockPath, { force: true });
       return false;
     }
   };
 
+  // A refusal behind an unproven legacy claim is named and remembered: it
+  // does not pass with time the way contention does.
+  const refuse = () => {
+    if (!sweep || !legacyBlocker) return new FileTransactionBusyError(busyMessage);
+    sweepLegacyRefusals.set(inProcessPath, { ...legacyBlocker, at: new Date(Date.now()).toISOString() });
+    return new SweepLegacyClaimError(busyMessage, legacyBlocker.claim, legacyBlocker.gap);
+  };
   try {
     for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
       options.signal?.throwIfAborted();
-      if (performance.now() >= deadline) throw new FileTransactionBusyError(busyMessage);
+      if (performance.now() >= deadline) throw refuse();
       if (!await acquireAsync()) {
         if (!waited) {
           waited = true;
@@ -676,6 +819,7 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
         if (performance.now() >= deadline) throw new FileTransactionBusyError(busyMessage);
         admittedAt = performance.now();
         noteWriterAdmitted();
+        if (sweep) sweepLegacyRefusals.delete(inProcessPath);
         const result = operation();
         // A synchronous commit releases before another in-process synchronous
         // writer can run. Only an asynchronous body holds across a microtask.
@@ -684,7 +828,7 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
         await removeOwnedAsync(lockPath, owner.token);
       }
     }
-    throw new FileTransactionBusyError(busyMessage);
+    throw refuse();
   } finally {
     await removeOwnedAsync(ticket.ticketPath, owner.token);
     if (waited) {
