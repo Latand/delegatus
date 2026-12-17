@@ -181,7 +181,30 @@ no process proof are still handled.
   set aside, when it holds only a real `node_modules` directory or nothing.
 - The daily tool-cache request runs `uv cache prune`, which removes only
   entries nothing uses, under the same checkpoint rules as the Docker request.
-  The Bun cache has no such primitive and stays.
+
+## Storage no other pass owns
+
+`src/lib/maintenance/storageRetention.ts` runs on the same maintenance request
+once a day, and again within the hour while a backlog remains. It owns four
+classes, each with one bound:
+
+| Class | Location | Bound |
+| --- | --- | --- |
+| Backup copies | top level of `state/backups`, outside the managed `sqlite` rotation and `engine-memory` | newest 2 per kind kept; older copies go after 7 days |
+| Legacy evidence | `~/.local/share/delegatus-private-evidence`, `~/.local/share/delegatus-evidence`, `~/.local/state/legatus-evidence` | an entry goes once nothing under it changed for 14 days |
+| Bun cache | `BUN_INSTALL_CACHE_DIR`, else `~/.bun/install/cache` | an entry goes after 14 days with no install reading or writing it |
+| npm cache | `_cacache` under the npm cache directory | cleared once it holds more than 2 GiB |
+
+A backup's kind is its name up to the first part that carries a digit, so
+`agent-registry-before-<sha>-<time>.sqlite` copies form one kind. An entry an
+open board task names by path or by its own name stays. The pass moves at most
+64 expired entries aside, takes one process inventory after the move, restores
+every entry a process still uses, and removes the rest. An inventory that cannot
+read a process other than the user manager and its key agents restores them all,
+by the rule the attempt sweeps use. Each walk is bounded by entries and time
+and keeps only a directory stack. Measuring a Bun cache entry puts back its access
+time, so a dry run does not refresh it. Every pass writes what it freed, or would
+free in dry-run mode, to `state/storage-retention.json`.
 
 An archived pipeline owns its checkout under the same settlement rule as a live
 one. A compact archive row records whether its close, teardown and delivery had
