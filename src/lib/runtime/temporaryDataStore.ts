@@ -12,6 +12,20 @@ export type TemporaryDataCandidate = {
 };
 export type TemporaryNamespace = { directory: string; kind: string; owner: string; cursor: string; checkedAt: number };
 
+function agentLaunch(db: Database, hash: string): string | undefined {
+  return db.query<{ launchId: string }, [string]>("SELECT launchId FROM agent_bindings WHERE hash=?").get(hash)?.launchId;
+}
+
+/** The Viewer uses the retention index without creating it or running discovery on a read. */
+export function findEvidenceAgentLaunch(hash: string): string | undefined {
+  const filename = statePath("temporary-data.sqlite");
+  assertNotOperatorStateUnderTest(path.dirname(filename), "agent evidence ownership");
+  const sqlite = process.getBuiltinModule("bun:sqlite") as typeof import("bun:sqlite");
+  const db = new sqlite.Database(filename, { readonly: true });
+  try { return agentLaunch(db, hash); }
+  finally { db.close(); }
+}
+
 /** Only discovery and bounded due pages are read on a tick. Identity replacement
  * starts a fresh adoption clock; an outstanding intent is never rebound. */
 export class TemporaryDataStore {
@@ -71,7 +85,7 @@ export class TemporaryDataStore {
   checkpoint(row: TemporaryNamespace) {
     this.db.query("UPDATE namespaces SET cursor=?,checkedAt=? WHERE directory=?").run(row.cursor, row.checkedAt, row.directory);
   }
-  agent(hash: string) { return this.db.query<{ launchId: string }, [string]>("SELECT launchId FROM agent_bindings WHERE hash=?").get(hash)?.launchId; }
+  agent(hash: string) { return agentLaunch(this.db, hash); }
   bindAgent(hash: string, launchId: string) {
     this.db.query("INSERT INTO agent_bindings VALUES(?,?) ON CONFLICT(hash) DO UPDATE SET launchId=CASE WHEN launchId=excluded.launchId THEN launchId ELSE '' END").run(hash, launchId);
   }

@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +8,11 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 import { KEEP_PNG, KEEP_TEXT, localFileKeepFixture, legacyReportPictureFixture } from "@/lib/artifact/localFile.fixture";
 import { admittedAs, lexicalAllowedRoots } from "@/lib/artifact/localFile";
+import { seedAgentMarkdownEvidence } from "@/lib/artifact/agentMarkdown.fixture";
 import { reportMediaRoot } from "@/lib/reportMedia/lookup";
+import { MEMBER_COOKIE } from "@/lib/team/sessions";
+import { TemporaryDataStore } from "@/lib/runtime/temporaryDataStore";
+import { GET as frameGET } from "./frame/[...rest]/route";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-artifact-route-"));
 const { GET: serve } = await import("./route");
@@ -410,6 +415,100 @@ test("evidence metadata refuses escapes, hidden reports, the picture store and o
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ code: "access-denied" });
   }
+});
+
+test("saved agent Markdown paths follow their producer's workspace for metadata and bytes", async () => {
+  const fixture = seedAgentMarkdownEvidence(home);
+  const [owner, reader, other] = fixture.sessions;
+  const body = "# Garden report\n\n## Seedlings\n\nThree trays.\n";
+  const queries: Record<string, string>[] = [{ mode: "meta" }, {}, { download: "1" }];
+  const read = (file: string, value: string | undefined, query: Record<string, string> = {}, headers: Record<string, string> = {}) =>
+    GET(request({ path: file, ...query }, value ? { cookie: `${MEMBER_COOKIE}=${value}`, ...headers } : headers));
+  const report = (directory: string, file = "report.md") => {
+    const target = path.join(directory, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, body);
+    return target;
+  };
+  try {
+    const parent = report(fixture.parent.directory);
+    const child = report(fixture.child.directory, "notes/report.MARKDOWN");
+    const foreign = report(fixture.foreign.directory);
+    for (const [file, value] of [[parent, owner], [parent, reader], [child, owner], [child, reader], [foreign, other]] as const) {
+      const meta = await read(file, value, { mode: "meta" });
+      expect(meta.status).toBe(200);
+      const metadata = await meta.json() as { kind: string; mime: string; etag: string; frame?: string };
+      expect(metadata).toMatchObject({ kind: "text", mime: "text/plain; charset=utf-8", size: Buffer.byteLength(body) });
+      expect(metadata.frame).toBeUndefined();
+      const response = await read(file, value, {}, { "if-match": metadata.etag, range: "bytes=0-14" });
+      expect(response.status).toBe(206);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(await response.text()).toBe(body.slice(0, 15));
+      const download = await read(file, value, { download: "1" });
+      expect(download.status).toBe(200);
+      expect(download.headers.get("content-disposition")).toStartWith("attachment;");
+      expect(await download.text()).toBe(body);
+    }
+
+    const missingHash = "d".repeat(32);
+    const falseHash = "e".repeat(32);
+    const absentLaunch = "fixture-absent-launch";
+    const staleHash = createHash("sha256").update(absentLaunch).digest("hex").slice(0, 32);
+    const missing = report(path.join(home, "state/evidence/agents", missingHash));
+    const falseBinding = report(path.join(home, "state/evidence/agents", falseHash));
+    const stale = report(path.join(home, "state/evidence/agents", staleHash));
+    const index = new TemporaryDataStore();
+    try {
+      index.bindAgent(falseHash, fixture.child.launchId);
+      index.bindAgent(staleHash, absentLaunch);
+    } finally { index.close(); }
+    const privateState = report(path.join(home, "state/private"));
+    const hidden = report(fixture.child.directory, ".internal/report.md");
+    const nonMarkdown = report(fixture.child.directory, "report.txt");
+    const rootReport = report(path.join(home, "state/evidence"));
+    const aliases = [privateState, foreign].map((target, i) => {
+      const alias = path.join(fixture.child.directory, `alias-${i}.md`);
+      fs.symlinkSync(target, alias);
+      return alias;
+    });
+    const projectAlias = path.join(home, "from-project.md");
+    fs.symlinkSync(child, projectAlias);
+    const directoryAlias = path.join(fixture.child.directory, "other");
+    fs.symlinkSync(fixture.foreign.directory, directoryAlias, "dir");
+    for (const query of queries) {
+      for (const [file, value, status, code] of [
+        [parent, undefined, 401, "member_required"], [child, other, 403, "workspace_forbidden"], [foreign, reader, 403, "workspace_forbidden"],
+        ...[privateState, hidden, nonMarkdown, rootReport, missing, falseBinding, stale, projectAlias, ...aliases, path.join(directoryAlias, "report.md")]
+          .flatMap(file => [[file, owner, 403, "access-denied"], [file, reader, 403, undefined]] as const),
+      ] as const) {
+        const denied = await read(file, value, query);
+        expect(denied.status, path.basename(file)).toBe(status);
+        const text = await denied.text();
+        if (code) expect(JSON.parse(text)).toMatchObject({ code });
+        expect(text).not.toContain("Three trays");
+      }
+    }
+
+    const forgedProject = await read(foreign, reader, { mode: "meta", project: fixture.project });
+    expect(await errorCode(forgedProject)).toBe("workspace_forbidden");
+
+    // The existing project HTML route still mints a frame for a workspace reader.
+    const html = write("project-report.html", "<h1>Project report</h1>");
+    const meta = await read(html, reader, { mode: "meta" });
+    expect(meta.status).toBe(200);
+    const frame = (await meta.json() as { frame: string }).frame;
+    const rendered = await frameGET(new NextRequest(new URL(frame, "http://127.0.0.1:8898"), { headers: { host: "127.0.0.1" } }));
+    expect(rendered.status).toBe(200);
+    expect(await rendered.text()).toContain("<h1>Project report</h1>");
+    expect((await read(html, other, { mode: "meta" })).status).toBe(403);
+
+    const earlier = await read(child, reader, { mode: "meta" });
+    const { etag } = await earlier.json() as { etag: string };
+    fixture.revokeReader();
+    const revoked = await read(child, reader, {}, { "if-match": etag });
+    expect(revoked.status).toBe(403);
+    expect(await errorCode(revoked)).toBe("workspace_forbidden");
+  } finally { fixture.close(); }
 });
 
 test("a same-directory evidence HTML alias opens and a missing report returns not found", async () => {
