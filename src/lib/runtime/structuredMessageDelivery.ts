@@ -1,4 +1,5 @@
 import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
+import { withClaudeVideoDigests } from "./videoAttachmentIntake";
 import { settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
@@ -1497,6 +1498,17 @@ export async function enqueueStructuredMessage(
   });
   if (deputyRefusal) return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", ...deputyRefusal });
   if (!(dependencies.enabled ?? structuredHostsEnabled)()) return null;
+  /* A Claude recipient reads an attached video as key frames and a local
+     transcript, folded in before the images are stored and the digest taken.
+     A Codex host decides for itself at dispatch (videoInputItems). */
+  if (!dependencies.idleContinuationAllowed && /\.(?:mp4|mov|webm)\b/i.test(request.text)) {
+    try {
+      const snapshot = (dependencies.registry ?? agentRegistry)().conversationDeliverySnapshot(request);
+      const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
+      const target = request.conversationId ? lookup.conversation(request.conversationId as ViewerConversationId) : lookup.conversationForPath(request.path);
+      if (target?.engine === "claude") request = await withClaudeVideoDigests(request);
+    } catch { /* the message goes as it is; its paths still name the video */ }
+  }
   const imageAdmission = admitRuntimeImagePayload({ images: request.images ?? [] });
   if (imageAdmission.error) {
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: imageAdmission.error.error, status: imageAdmission.error.status });
