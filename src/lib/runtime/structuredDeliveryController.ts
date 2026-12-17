@@ -56,7 +56,7 @@ import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activi
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 
-import { DELIVERY_RECOVERY_INTERVAL_MS, requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
+import { DELIVERY_RECOVERY_ABSENT, DELIVERY_RECOVERY_INTERVAL_MS, requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
 import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
@@ -1148,9 +1148,9 @@ export async function bindStructuredDeliveryQueue(
   const queue: StructuredDeliveryQueue = new StructuredDeliveryQueue(
     {
       progress,
-      /* A send held before the journal is the account-migration drain's: a
-         wake of its that passed with nothing looking is lost, and that drain
-         is asked for a pass now. */
+      /* A send held before the journal is the delivery recovery's: a wake of
+         its that passed with nothing looking is lost, and that recovery is
+         asked for a pass now. */
       /* A4: the reservation is asked before a wake is called lost. The
          operation a lane or section is acting on keeps its own phase and
          stall; another assigned send of a conversation something works on
@@ -1158,6 +1158,10 @@ export async function bindStructuredDeliveryQueue(
          switch is doing. Only the rest are lost wakes. */
       unlistedWakeDue: (records) => {
         let lost = false;
+        /* Asked at the first lost wake, so its record can name the cause when
+           nothing in this process claims a send left assigned. The pass runs
+           on a later microtask, after every note below is written. */
+        let drainAvailable: boolean | null = null;
         for (const record of records) {
           let reservation: HeldDelivery | null = null;
           try {
@@ -1174,14 +1178,19 @@ export async function bindStructuredDeliveryQueue(
             recordWait(progressStore, registry, reservation, { reason: "switching-accounts" });
             continue;
           }
+          drainAvailable ??= requestDeliveryRecoveryTick();
           progressStore.note(record.operationId, record.conversationId, {
             waitReason: "wake-lost",
-            detail: "no delivery pass reached it when due",
+            detail: drainAvailable ? "no delivery pass reached it when due" : DELIVERY_RECOVERY_ABSENT,
             nextWakeMs: DELIVERY_RECOVERY_INTERVAL_MS,
           });
           lost = true;
         }
-        if (lost) requestDeliveryRecoveryTick();
+        if (lost && drainAvailable === false) {
+          controllerDiagnosticError("[structured delivery] accepted sends wait for a delivery recovery this process does not run", {
+            operations: records.length,
+          });
+        }
       },
       coalescesConversation: (conversationId) => isCurrentOrchestratorSeat(
         conversationIdsResolvingTo(registry.readOnlySnapshot(), conversationId as ViewerConversationId)),

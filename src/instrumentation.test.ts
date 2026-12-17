@@ -542,6 +542,22 @@ test("automatic host retirement starts with the release that owns traffic, not w
   expect(started).toEqual(["pipelines", "host-retirement"]);
 });
 
+test("the retired account-controller switch still starts the maintenance that recovers accepted sends", async () => {
+  /* 2026-12-16: the switch took the only pass claiming a send its own request
+     left assigned, and every later send to one idle, deliverable seat waited
+     behind it until its settlement deadline. Delivery recovery now lives in
+     Viewer maintenance, which the switch no longer gates. */
+  for (const env of [{ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {}]) {
+    const started: string[] = [];
+    await startCurrentReleaseControllers(env, {
+      loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("maintenance"); } }),
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(started).toEqual(["pipelines", "maintenance"]);
+  }
+});
+
 test("the seat tick starts with the release that owns traffic — one clock, one process", async () => {
   /* #1245: the thing that drove orchestrator sessions was a prompt an agent
      scheduled for itself, so it died with the session and every rotation

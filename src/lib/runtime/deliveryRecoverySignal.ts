@@ -33,8 +33,17 @@ export function registerDeliveryRecoveryTick(tick: RecoveryTick): () => void {
   };
 }
 
-export function requestDeliveryRecoveryTick(): void {
-  if (signal.scheduled || signal.tick === null) return;
+/** The wait a lost wake records when nothing in its process recovers sends
+    left assigned: the send cannot arrive by waiting, and its settlement
+    deadline fences it so it may be sent again. */
+export const DELIVERY_RECOVERY_ABSENT =
+  "no delivery pass reached it when due, and no delivery recovery runs in this process; it is fenced at its settlement deadline and may then be sent again";
+
+/** Asks for a delivery recovery pass. Answers whether this process has one to
+    ask: a lost wake with nothing registered is never delivered by waiting. */
+export function requestDeliveryRecoveryTick(): boolean {
+  if (signal.tick === null) return false;
+  if (signal.scheduled) return true;
   signal.scheduled = true;
   queueMicrotask(() => {
     signal.scheduled = false;
@@ -44,4 +53,5 @@ export function requestDeliveryRecoveryTick(): void {
       console.error("[delivery recovery] requested reconciliation failed", error);
     });
   });
+  return true;
 }
