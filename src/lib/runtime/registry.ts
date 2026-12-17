@@ -1163,6 +1163,13 @@ async function endRecordedStructuredTree(
         return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope);
       }),
     ...dependencies,
+    /* Recovery acts without an operator's request, so it ends only the
+       identities captured from the recorded root's tree. A process the agent
+       detached into its scope (a long test run) can outlive the engine by
+       hours; killing the whole cgroup once the root was dead ended such a run
+       during a startup retry. The row keeps the scope until systemd collects
+       it, which refuses a successor beside those processes meanwhile. */
+    scopeMembers: "verified",
   });
   if (outcome.ok) return true;
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
@@ -1173,7 +1180,7 @@ async function endRecordedStructuredTree(
 
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
-  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope">;
+  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState">;
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over

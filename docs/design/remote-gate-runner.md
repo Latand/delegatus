@@ -674,7 +674,12 @@ so a local run carries no extra process. Everything else is the client's job,
    resolve", "the runner's host key is not the pinned one", "the runner
    refused this machine's key", "the runner refused the connection", "the
    connection to the runner timed out", "the runner's network is
-   unreachable" or "the runner closed the connection". Every other reason
+   unreachable" or "the runner closed the connection". A host name that does
+   not resolve is usually this machine's resolver catching up after a network
+   change, so the probe and the load probe ask again after 1 and 3 s; the
+   reason then reads "the runner's host name does not resolve on this machine
+   (asked 3 times over <n> s)", and that refusal is not cached, so the next
+   call asks again instead of staying here for a minute. Every other reason
    the client prints, keeps in the health file or appends to the decision
    log (a setup step's last line from the runner, a capture error) passes
    through one redaction first, which replaces absolute and home-relative
@@ -718,9 +723,55 @@ so a local run carries no extra process. Everything else is the client's job,
    the command here: a private value one commit added and a later one
    deleted never leaves this machine.
 
-   The answer is cached by object ids only: the kind, `C`, head, base or
-   parent, the bundle's prerequisite and the known-value digests, at most
-   256 entries, oldest evicted first. A refusal or a configuration error
+   The answer is cached by object ids only: the kind, `C`, head, the merge
+   base or parent, and a digest of the known values and every other
+   `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
+   tip and the bundle's prerequisite are left out of the key: what they
+   exclude is public, and the phases of one push often fetch main in between.
+   One scan runs per key at a time: the first caller claims
+   `privacy-scans/<key>.lock` (its pid and start time) in the cache directory,
+   and every other caller for the same subject waits for its cached answer
+   within its own budget. A holder that is gone without an answer is replaced.
+
+   A whole scan that passes also records, in `privacy-passes.json`, each
+   path and blob it read that is plain text: a text extension, no media
+   signature in its first bytes, outside `vendor/`. The record's key is the
+   blobs of every gate input (`scripts/privacy-*`, `src/lib/privacy/`, the
+   gate's other imports, `package.json`, `bun.lock`) and the privacy settings
+   digest, at most 32 keys of 50,000 pairs. A later scan under the same key
+   passes `--paths` with only the changed files whose blob under that name
+   never passed, and still `--base <merge base> --check-commits`, so every
+   commit's message and identity is read again; the bundle's other blobs are
+   skipped on the same rule. A text verdict depends only on the name, the
+   bytes, the gate and the known values; media (whose provenance reads other
+   files) and vendored files (whose exemptions read the vendor root) are
+   always read again. `remoteScanReuse.test.ts` plants a known value through
+   the tree's own catalog after a 400-file lane passed and shows a new file,
+   a new commit's message, a file a later commit deletes and an uncommitted
+   edit are each still refused.
+
+   The scan's budget is the push deadline less a minute, or 15 minutes. A
+   caller that ends the command at a deadline of its own is found in the
+   process ancestry (`scripts/gate-runner/callers.ts`): an owned runner, whose
+   allowance is in its launch record or `LLV_OWNED_RUN_TIMEOUT_MS`, and a GNU
+   `timeout` command. The scan then gets at most half of what the tightest of
+   them has left, at least 10 s, so that deadline does not land inside the
+   scan and a fallback here keeps the other half. On 2026-12-16, 14 of 37
+   offers stayed here because such a deadline (a pre-commit's 900 s owned run,
+   an agent's `timeout 590`) sent TERM to the process group while the
+   15-minute scan ran; the client logged it as a refusal, `exit SIGTERM`, and
+   answered `here` to a wrapper that had been told to stop.
+
+   The gate runs as an asynchronous child, so a stop this client receives is
+   handled while it runs. The client ends the child only at its budget or on
+   cancellation. A budget that runs out says which: `it did not finish within
+   <n> s (<source>)`. A child that dies of a signal the client did not send
+   is reported as `the scan process alone was ended by <signal> after <n> s,
+   not by this client`, with the callers and any caller deadline that had
+   come; it is no refusal and is not cached. A stop sent to the whole command
+   is a cancellation (§8.9).
+
+   A refusal or a configuration error
    runs the command here; only a refusal by the gate itself is cached. That
    includes a changed media file in an export, whose provenance the scan
    cannot read without git, and a media file whose earlier version a lane
@@ -1038,9 +1089,15 @@ nothing. The steps are the ones that set up today's server:
 4. create the bare mirror `~/mirror/delegatus.git` and the checkout `~/warm`
    with a frozen install, plus a user timer that every 5 minutes fetches the
    mirror, moves `~/warm` to `main` and installs again when `bun.lock`
-   changed;
+   changed. The refresh holds `~/.refresh-mirror.lock` for its whole run,
+   and provisioning moves `~/warm` only through that refresh. The timer
+   starts only after the first refresh has checked out `main` and installed.
+   On a host that booted more than a minute ago, starting the timer fires it
+   at once: a refresh started that way and provisioning's own checkout once
+   collided on `~/warm/.git/index.lock`. `provision.sh --warm --repository
+   <URL>` runs this step alone as the runner account;
 5. install Chromium with the lockfile's `playwright-core` from `~/warm`, and
-   its system libraries;
+   its system libraries, both under the refresh's lock;
 6. derive the concurrency settings from `nproc` and `MemTotal` (§1.3) and
    write them as `gate`:
    - `~/.gate-runner.env` with
@@ -1125,8 +1182,12 @@ quotas, budgets and the verdict are then exactly today's.
 
 **Decision log.** Each call the client handles appends one line to
 `~/.cache/delegatus-gate/runner-decisions.log` under the passwd home: the
-time, the decision (`remote`, `here` or `ineligible`), its reason, the shape
-and the tree kind. The log is kept to its last 10,000 lines. It measures what
+time, the decision (`remote`, `here`, `ineligible` or `cancelled`), its
+reason, the shape and the tree kind. A `cancelled` line names the signal, the
+step it interrupted (capture, the privacy scan with its elapsed time, budget
+and budget source, the upload, the remote run or the return of outputs),
+whether a caller's own deadline had come, and the caller chain by script
+name. The log is kept to its last 10,000 lines. It measures what
 stays here (§1.2, §8.12), and Q4 decides who is told about fallbacks.
 
 ### 8.8 Driver outputs
@@ -1188,7 +1249,11 @@ oversized return writes nothing and ends the run with 75 (§8.6).
 
 ### 8.9 Cancellation and cleanup
 
-- **Cancellation.** On `SIGTERM` or `SIGINT` the client closes the run
+- **Cancellation.** A `SIGTERM` or `SIGINT` before the run ends the client
+  with 143 or 130 and writes no `here`, so the wrapper does not start the
+  command on this machine after its caller stopped it; the decision log gets
+  a `cancelled` line (§8.7).
+  On `SIGTERM` or `SIGINT` during the run, the client closes the run
   session's standard input, ends the session and calls `serve.ts remove`
   (below), whether the run was in setup or in its command. `serve.ts run`
   stops both its units when its standard input reaches end of file, so a
@@ -1300,7 +1365,10 @@ off Linux, as `scripts/gate-slot.test.ts:101` does.
 | T28 | Probe failures whose ssh text names a sentinel host, account, address and key path: host name not resolving, key refused, changed host key, connection refused | The `running here` line lacks the failure's kind, or a sentinel appears in the client's output, the health file or the decision log. |
 | T29 | Returns with `tree/evidence/c` and `tree/evidence/c/child` in both orders, a duplicate entry, nested `out/` entries; output maps naming one directory twice, a nested directory, a link into the checkout, and the checkout's parent; missing directories beneath a link to the checkout, beneath a link to another output, and beneath a dangling link; a staged write that fails part-way | Any return is accepted, eligibility admits an overlapping map, or any file or directory changes; a missing directory beneath a link elsewhere is not written at its real place. |
 | T23 | The client's config lookup (through `machineHome()`) and the shell branch's, run with `HOME` and `XDG_CONFIG_HOME` set to temporary directories | Either resolves under `HOME`, or under anything other than field 6 of `getent passwd <uid>`. |
-| T30 | `scanBudgetMs` with and without a push deadline; then a captured tree whose privacy gate records its pid and holds while a hold file exists, scanned with a 10 s bound, then released and scanned again | The budget is not what is left of the push budget less a minute (at least 30 s), or 15 minutes without one; the held scan is a refusal, is cached, or returns while the gate's process still lives; the released scan is not scanned again and cached. |
+| T30 | `scanBudget` with and without a push deadline, an enclosing owned run or `timeout`, and a set budget; then a captured tree whose privacy gate records its pid and holds while a hold file exists, scanned with a 10 s bound, then released and scanned again | The budget is not what is left of the push budget less a minute (at least 30 s), or 15 minutes without one; the held scan is a refusal, is cached, or returns while the gate's process still lives; the released scan is not scanned again and cached. |
+| T31 | Callers read from a synthetic `/proc`: an owned runner's launch record, environment and default; GNU `timeout` durations; the gate's import closure against the gate inputs; which first bytes make a file reusable | An allowance, duration or label is wrong, a path reaches a label, or a gate import is not a gate input. |
+| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; three concurrent captures of one tree | The next commit's scan reads more than the new file or drops `--check-commits`; any planted value passes; the concurrent captures run more than one whole scan. |
+| T33 | A held scan stopped by TERM to the client's process group, by TERM to the gate alone, and run under `timeout 60` | The stopped command writes `here` or exits other than 143 without a `cancelled` line naming the step and budget; the gate alone ending is a cached refusal or unnamed; under `timeout` the scan does not end first at half of what is left, naming that budget. |
 
 The cases live in `scripts/gate-runner/`: `client.test.ts` holds the fast
 ones (selection, streams, archives, health cache, T13, T17, T18, T22, T23,
@@ -1312,7 +1380,9 @@ most three cases each, so every file stays under half the comparator's
 `remoteControl.test.ts` (T8, T20), `remoteLifecycle.test.ts` (T10, T11),
 `remoteOutputs.test.ts` (T14), `remoteShip.test.ts` (T4's symlink and index
 flags), `remoteVerdict.test.ts` (T24, T25), `remoteCleanup.test.ts` (T26) and
-`remotePrivacy.test.ts` (T27, T30's scan half). The stub records every process group it
+`remotePrivacy.test.ts` (T27, T30's scan half), with `callers.test.ts`
+(T31, T30's enclosing bounds), `remoteScanReuse.test.ts` (T32) and
+`remoteScanStop.test.ts` (T33). The stub records every process group it
 starts, and each test stops and waits for them, because the runner side
 outlives a killed session as it would on a real host. A test that interrupts
 a run does so at a line the command prints, and a deadline in a fixture is

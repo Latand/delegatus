@@ -2652,9 +2652,27 @@ export function launchSetupIdentities(receipt: LaunchSetupReceipt): ProcessIdent
 }
 
 function unstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  // A resume successor is admitted with the transcript it resumes as its
+  // artifact path. That path existed before setup, so it stages nothing.
+  const resumedSource = receipt.purpose === "resume-successor" && !!receipt.artifactPath
+    && receipt.artifactPath === receipt.resumeSourcePath;
   return receipt.transport === "structured"
-    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
-    && receipt.artifactLifecycle !== "materialized" && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.completionMode
+    && (resumedSource || !receipt.artifactPath && receipt.artifactLifecycle !== "materialized")
+    && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
+const ABANDONED_SETUP_ERROR = "structured setup died unadopted: every recorded setup process exited before identity staging";
+
+/** A pre-identity structured setup whose recorded roots, survivors and
+    unresolved pids are all gone. The setup census terminalizes it only in
+    the same write that confirms whole-tree exit; the admitting Viewer's
+    liveness does not matter, because no setup process remains to stage it. */
+function abandonedStartingSetup(receipt: SpawnReceipt): boolean {
+  const setup = receipt.hostSetup;
+  return receipt.state === "starting" && !receipt.queuedPinnedSpawn && unstagedStructuredSetup(receipt)
+    && !!setup && setup.processes.length > 0 && !setup.cleanupConfirmed
+    && setupProcessesGone(setup);
 }
 
 function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
@@ -8856,25 +8874,29 @@ export class AgentRegistry {
       if (Date.now() >= waitDeadlineAt) return { rows: [], next: after };
       const keys = (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
         ? this.sqliteStore!.launchSetupKeys({ after, limit: LAUNCH_SETUP_CLEANUP_BATCH })
-        : Object.keys(file.receipts).filter(key => key > after && file.receipts[key]!.state === "failed"
+        : Object.keys(file.receipts).filter(key => key > after && (file.receipts[key]!.state === "failed"
           && (unconfirmedLaunchSetup(file.receipts[key]!) || file.receipts[key]!.hostSetup?.cleanupConfirmed
-            && file.receipts[key]!.admissionOwner)).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
+            && file.receipts[key]!.admissionOwner) || abandonedStartingSetup(file.receipts[key]!)))
+          .sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
       const next = keys.length === LAUNCH_SETUP_CLEANUP_BATCH ? keys.at(-1)! : "";
       const rows = keys.flatMap(key => {
         const receipt = file.receipts[key];
-        if (!receipt || receipt.state !== "failed" || !receipt.hostSetup) return [];
+        const abandoned = !!receipt && abandonedStartingSetup(receipt);
+        if (!receipt || (receipt.state !== "failed" && !abandoned) || !receipt.hostSetup) return [];
+        const unstaged = abandoned || failedUnstagedStructuredSetup(receipt);
         const unverified = unconfirmedLaunchSetup(receipt)?.cleanupTreeUnverified;
         const rootsGone = unverified && setupProcessesGone(receipt.hostSetup);
-        if (unverified) {
-          if (mode === "deploy" && (!failedUnstagedStructuredSetup(receipt) || !receipt.hostSetup.processes.length
+        // An abandoned setup is inspected; only a whole-tree proof changes it.
+        if (!abandoned && unverified) {
+          if (mode === "deploy" && (!unstaged || !receipt.hostSetup.processes.length
             || !rootsGone)) return [];
-        } else if (mode !== "deploy" || !(failedLaunchSetupCanBeConfirmed(receipt)
+        } else if (!abandoned && (mode !== "deploy" || !(failedLaunchSetupCanBeConfirmed(receipt)
           || receipt.hostSetup.cleanupConfirmed
             && !receipt.hostSetup.cleanupIncomplete && receipt.admissionOwner
-            && setupTreeProvenGone(receipt, receipt.hostSetup))) return [];
+            && setupTreeProvenGone(receipt, receipt.hostSetup)))) return [];
         return [{
           launchId: receipt.launchId, conversationId: receipt.conversationId, key: detachedRow(receipt.key),
-          unstaged: failedUnstagedStructuredSetup(receipt), rootsGone,
+          abandoned, unstaged, rootsGone,
           spawnCapabilityDigest: receipt.spawnCapabilityDigest, hostSetupStartedAt: receipt.hostSetupStartedAt,
           owner: detachedRow(receipt.admissionOwner), setup: detachedRow(receipt.hostSetup),
         }];
@@ -8890,12 +8912,12 @@ export class AgentRegistry {
       return { ...row, proof };
     }));
     const candidates = inspected.filter(row => {
-      if (!row.setup.cleanupTreeUnverified) return true;
+      if (!row.setup.cleanupTreeUnverified && !row.abandoned) return true;
       const reason = !row.unstaged ? "setup already staged or adopted"
         : !row.setup.processes.length || missingSetupProcess(row.setup) ? "missing process evidence"
-        : !row.rootsGone ? "live or unresolved process"
+        : row.setup.cleanupTreeUnverified && !row.rootsGone ? "live or unresolved process"
         : Date.now() >= waitDeadlineAt ? "deadline expired"
-        : !row.proof || !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
+        : !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
       if (mode !== "deploy") verdicts.set(row.launchId, {
         launchId: row.launchId, proof: row.proof,
         roots: row.setup.processes.map(root => ({ pid: root.pid, status: processIdentityStatus(root) })),
@@ -8907,6 +8929,7 @@ export class AgentRegistry {
     const correlation = { label: "spawn.reconcile-setup-cleanup", operationId: candidates[0]!.launchId, waitDeadlineAt };
     const confirm = () => this.mutate(file => {
       const confirmed: string[] = [];
+      const failed: SpawnReceipt[] = [];
       for (const observed of candidates) {
         if (Date.now() >= waitDeadlineAt) break;
         const current = file.receipts[observed.launchId];
@@ -8914,8 +8937,16 @@ export class AgentRegistry {
           || current.spawnCapabilityDigest !== observed.spawnCapabilityDigest
           || current.hostSetupStartedAt !== observed.hostSetupStartedAt
           || !isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)
-          || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)
-          || !(failedLaunchSetupCanBeConfirmed(current, observed.proof)
+          || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)) continue;
+        if (observed.abandoned) {
+          // Re-read under the writer. Fail only a setup whose cleanup this
+          // write confirms; without proof the receipt stays untouched.
+          if (!abandonedStartingSetup(current) || !setupTreeProvenGone(current, current.hostSetup!, observed.proof)) continue;
+          const claim = this.claimStructuredSpawnFailure(file, observed.launchId, ABANDONED_SETUP_ERROR, {});
+          if (!claim.claimed || !claim.receipt) continue;
+          failed.push(claim.receipt);
+        }
+        if (!(failedLaunchSetupCanBeConfirmed(current, observed.proof)
             || current.state === "failed" && current.hostSetup?.cleanupConfirmed
               && !current.hostSetup.cleanupIncomplete && current.admissionOwner)) continue;
         if (current.hostSetup && !settleSetupCleanup(current, current.hostSetup, undefined, false, observed.proof)) continue;
@@ -8947,13 +8978,14 @@ export class AgentRegistry {
           current.admissionOwner = null;
         }
       }
-      return confirmed;
+      return { confirmed, failed };
     }, { deliveryOnly: true, skipColdKeyInitialization: true });
     const written = this.sqliteMode === "read" || this.sqliteMode === "sqlite"
       ? await this.whenWriterHeld(correlation, confirm) : this.deliveryWriteNow(correlation, confirm);
+    if (written.acquired) for (const receipt of written.value.failed) this.reportFailedLaunch(receipt);
     for (const result of verdicts.values()) {
       if (result.verdict !== "would-confirm") continue;
-      if (written.acquired && written.value.includes(result.launchId)) result.verdict = "confirmed";
+      if (written.acquired && written.value.confirmed.includes(result.launchId)) result.verdict = "confirmed";
       else {
         result.verdict = "leave-alone";
         result.reason = written.acquired ? "custody changed or proof expired" : "writer unavailable";
