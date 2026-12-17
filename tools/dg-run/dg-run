@@ -200,6 +200,8 @@ def main():
         req["queue_timeout"] = cfg.queue_timeout
     if cfg.action == "run" and not cfg.json:
         print(f"dg-run: {len(rows)} files, skipped {skipped}, tree {tree[:12]}", file=sys.stderr, flush=True)
+    # Every runner setting is read before connecting, so a broken runner.json starts no job.
+    host = runner("host")
     # No command, filename, key material or project content is sent as SSH arguments.
     child = subprocess.Popen(transport(mode), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              start_new_session=True)
@@ -220,7 +222,7 @@ def main():
             data = json.loads(payload)
             if kind == b"X":
                 raise ProtocolError(data.get("error", "runner refused the request"))
-            if kind not in (b"I", b"R") or data.get("tree") != tree or data.get("project") != proj or data.get("host") != runner("host"):
+            if kind not in (b"I", b"R") or data.get("tree") != tree or data.get("project") != proj or data.get("host") != host:
                 raise ProtocolError("invalid response identity")
             if cfg.json:
                 data["elapsed"] = round(time.monotonic() - start, 3)
