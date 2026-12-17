@@ -121,3 +121,51 @@ Five tables in `team.sqlite`: `oauth_clients`, `oauth_codes`, `oauth_grants`,
 `docs/design/workspaces.md` requires for added tables: raising it would make
 the release before refuse the file on rollback, which is a sign-in outage, and
 an older release ignores tables it does not know.
+
+## 8. Operator guide (Ukrainian)
+
+Інструкція для власника: як додати конектор Delegatus у Claude після деплою.
+
+Передумови: у середовищі Delegatus задано `DELEGATUS_PUBLIC_ORIGIN` (публічна
+https-адреса) і ключ доступу; ви ввійшли в Delegatus як учасник команди. URL
+конектора — `<публічна адреса>/api/observer/mcp`, точно так, без скісної риски в
+кінці.
+
+**Шлях A — опублікована особа Claude (CIMD, рекомендовано)**
+
+1. Claude → Settings → Connectors → «Add custom connector».
+2. Name: Delegatus. URL: `<публічна адреса>/api/observer/mcp`. Advanced settings
+   залиште порожніми.
+3. Add, потім Connect. Claude відкриє сторінку «Підключення застосунку» на вашому
+   Delegatus; якщо ви не ввійшли, спершу буде сторінка входу, а після неї
+   повернення сюди.
+4. Перевірте рядок «Застосунок опублікований на claude.ai» і натисніть
+   «Дозволити читання».
+5. У новій розмові увімкніть конектор і попросіть, наприклад, «покажи картки, що
+   чекають на мене»: має спрацювати `list_waiting_on_owner`.
+
+**Шлях B — динамічна реєстрація (DCR)**
+
+1. Якщо Claude сам обирає DCR, кроки ті самі, що в A; на сторінці згоди буде
+   «Цю назву застосунок дав собі сам».
+2. Щоб перевірити DCR примусово, зареєструйте клієнта: `POST <публічна
+   адреса>/oauth/register` з JSON
+   `{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`.
+   У відповіді буде `client_id`, що починається з `dcr_`.
+3. У «Add custom connector» відкрийте Advanced settings, вставте цей `client_id` у
+   «OAuth Client ID», Client Secret залиште порожнім, далі Add → Connect →
+   «Дозволити читання».
+4. Реєстрація без згоди зникає за добу.
+
+**Що вміє конектор (лише читання):** `list_projects`, `list_cards`, `get_card`,
+`list_waiting_on_owner`, `legatus_decisions`, `legatus_status`,
+`orchestrator_messages`, `events_since`, `deployments` (лише власнику),
+`list_pull_requests`.
+
+**Відключення:** Delegatus → Команда → Сеанси → «Підключені застосунки» →
+«Відключити». Токени перестають діяти одразу. Доступ також завершується, коли
+учасника вилучено.
+
+**Якщо не підключається:** 404 на `/.well-known/...` — запит прийшов на адресу,
+відмінну від `DELEGATUS_PUBLIC_ORIGIN`; `invalid_target` — URL конектора
+відрізняється від точного; 429 — понад 60 викликів за хвилину на один токен.
