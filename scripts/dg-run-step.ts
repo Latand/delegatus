@@ -37,9 +37,17 @@
  * unfinished scan, a broken transport, a failed rebuild or install, an
  * `interrupted` attempt). Nothing runs on this machine in its place.
  *
+ * dg-run leaves some tracked paths out of what it sends (directories such as
+ * build/ or dist/, files such as *.log, and anything it takes for private
+ * material). The remote check then sees a smaller tree than the one scanned
+ * here, so every left-out path is written into the receipt, and a left-out
+ * path the check could read (source or JSON a compiler or linter reads, a test
+ * snapshot, a path the command names or a file beside one) ends with
+ * `remote-runner-unavailable` naming it, never with the check's verdict.
+ *
  * FILE receives one JSON object: the job id, the remote exit status, the
- * status line, the seconds queued, the trees and, without a verdict, its kind
- * and cause, or the privacy gate's refusal.
+ * status line, the seconds queued, the trees, the left-out paths and, without
+ * a verdict, its kind and cause, or the privacy gate's refusal.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -64,10 +72,14 @@ export const TRANSFER = ".delegatus-gate";
 
 export type NoVerdictKind = "remote-runner-unavailable" | "remote-runner-queue-timeout" | "remote-runner-deadline";
 export interface Receipt { job?: string; exit?: number; status?: string; queueSeconds?: number; queueTimeout?: number; timeout?: number; tree?: string; headTree?: string; baseTree?: string;
-  kind?: NoVerdictKind; cause?: string; privacy?: string; attempts: number }
+  kind?: NoVerdictKind; cause?: string; privacy?: string; attempts: number; leftOut?: string[] }
 export interface Options { dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[] }
 type PrivacyVerdict = { ok: true } | { ok: false; line: string; unfinished?: true };
-export interface Dependencies { privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv): Promise<PrivacyVerdict> }
+export interface Dependencies {
+  privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv): Promise<PrivacyVerdict>;
+  /** The clock the budgets and the deadline stop read; tests inject one. */
+  now?: () => number;
+}
 
 export function parseArguments(argv: readonly string[]): Options {
   const at = argv.indexOf("--");
@@ -161,6 +173,17 @@ export function receiptRecord(line: string): { id: string; message: string; tree
   } catch { return null; }
 }
 
+/** Tracked paths dg-run leaves out that the command could read: source and
+    JSON (compiler, linter and test inputs), test snapshots, bun.lock, and any
+    path the command names, lies under, or sits in the directory of. */
+export function checkInputsLeftOut(leftOut: readonly string[], command: readonly string[]): string[] {
+  const named = command.filter(arg => !arg.startsWith("-")).map(arg => arg.replace(/^\.\//, "").replace(/\/+$/, "")).filter(Boolean);
+  const besides = new Set(named.map(arg => path.posix.dirname(arg)).filter(dir => dir !== "."));
+  return leftOut.filter(file => /\.(?:[cm]?[jt]sx?|json|snap)$/.test(file) || path.posix.basename(file) === "bun.lock"
+    || named.some(arg => file === arg || file.startsWith(`${arg}/`))
+    || [...besides].some(dir => file.startsWith(`${dir}/`)));
+}
+
 /** Paths dg-run would send that Git does not track. */
 export function untrackedInSnapshot(listed: string, tracked: string): string[] {
   const known = new Set(tracked.split("\0").filter(Boolean));
@@ -237,10 +260,10 @@ export function prepareCopy(root: string, scratch: string, shipment: Shipment, l
 type Attempt = { verdict: true; receipt: Receipt } | { verdict: false; receipt: Receipt; retry: boolean };
 const TIMEOUT_LINE = /^dg-run: job (\S+): \S+ queue timeout after (\d+)s/;
 
-async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void): Promise<Attempt> {
+async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number): Promise<Attempt> {
   const receipt: Receipt = { attempts, headTree: trees.head, ...(trees.base ? { baseTree: trees.base } : {}) };
   const launchedAt = Date.now();
-  const budgets = launchBudgets(options, launchedAt);
+  const budgets = launchBudgets(options, now());
   if ("cause" in budgets) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline", cause: budgets.cause } };
   receipt.queueTimeout = budgets.queueSeconds; receipt.timeout = budgets.timeoutSeconds;
   const marker = `dg-run-step:${randomUUID()}`;
@@ -254,7 +277,7 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
     stopped = true;
     // SIGINT lets dg-run close its SSH session; the runner then drops the job.
     child.kill("SIGINT");
-  }, Math.max(0, budgets.stopAt - Date.now()));
+  }, Math.max(0, budgets.stopAt - now()));
   const lines = (stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
     let pending = "";
     stream.setEncoding("utf8");
@@ -321,8 +344,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   dependencies: Dependencies = { privacy: (tree, shipment, scanEnv) => privacy(tree, shipment, scanEnv) }): Promise<number> {
   const out = (text: string) => process.stdout.write(text), err = (text: string) => process.stderr.write(text);
   const options = parseArguments(argv);
+  const now = dependencies.now ?? Date.now;
+  let leftOut: string[] | undefined;
   const finish = (receipt: Receipt, code: number) => {
-    writeFileSync(options.report, `${JSON.stringify(receipt)}\n`);
+    writeFileSync(options.report, `${JSON.stringify(leftOut ? { ...receipt, leftOut } : receipt)}\n`);
     if (receipt.privacy) err(`gate-runner: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}\n`);
     else if (receipt.cause) err(`gate-runner: no verdict: ${receipt.kind ?? "remote-runner-unavailable"}: ${receipt.cause}\n`);
     else err(`gate-runner: dg-run job ${receipt.job} exit ${receipt.exit} after ${receipt.queueSeconds ?? 0}s queued: ${receipt.status}\n`);
@@ -349,8 +374,13 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       if (!listing.ok || !tracked.ok) throw new NoVerdict(`the snapshot file list could not be read (${listing.ok ? tracked.err : listing.err})`);
       const extra = untrackedInSnapshot(listing.out, tracked.out);
       if (extra.length) throw new NoVerdict(`the snapshot would carry ${extra.length} untracked paths, first ${extra[0]}`);
-      const listed = listing.out.split("\n").filter(Boolean);
-      prepared = prepareCopy(tree.root, scratch, shipment, listed, tracked.out.split("\0").filter(Boolean), options.base, env);
+      const listed = listing.out.split("\n").filter(Boolean), trackedFiles = tracked.out.split("\0").filter(Boolean);
+      const sending = new Set(listed);
+      leftOut = trackedFiles.filter(file => !sending.has(file));
+      const inputs = checkInputsLeftOut(leftOut, options.command);
+      if (inputs.length) throw new NoVerdict(`dg-run leaves out ${inputs.length} tracked ${inputs.length === 1 ? "path" : "paths"} this check could read, so the test machine would check a different tree: ${inputs.slice(0, 5).join(", ")}${inputs.length > 5 ? ", …" : ""}`);
+      if (leftOut.length) err(`gate-runner: dg-run leaves out ${leftOut.length} tracked ${leftOut.length === 1 ? "path" : "paths"} no check reads (first ${leftOut[0]}); the receipt lists them\n`);
+      prepared = prepareCopy(tree.root, scratch, shipment, listed, trackedFiles, options.base, env);
       const sent = sh(options.dgRun, ["-C", prepared.copy, "--tracked-only", "--list"], { env });
       const expected = [...listed, ...(prepared.baseTree ? [`${TRANSFER}/base.patch`] : [])].sort().join("\n");
       if (!sent.ok || sent.out.split("\n").filter(Boolean).sort().join("\n") !== expected) throw new NoVerdict("the copy's file list differs from the checkout's");
@@ -360,7 +390,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
     let result!: Attempt;
     for (let attempts = 1; ; attempts++) {
-      result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err);
+      result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now);
       if (result.verdict) return finish(result.receipt, result.receipt.exit!);
       const status = runnerStatus(options, env);
       err(`gate-runner: dg-run attempt ${attempts} had no verdict: ${result.receipt.cause}; ${status}\n`);

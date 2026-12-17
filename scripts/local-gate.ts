@@ -17,7 +17,7 @@ import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicati
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
-import { ciPublicationPlan, gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 import { machineHome } from "../src/lib/runtime/cpuAdmission";
@@ -442,19 +442,35 @@ export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: st
  * (docs/design/remote-gate-runner.md §8.15). "test machine" steps run only
  * there: without a remote verdict the hook ends with no verdict and never runs
  * the step here instead. Every other step stays on this machine, and its entry
- * names the state it needs here. */
+ * names the state it needs here. A step the plan can produce and this table
+ * does not name has no place; local-gate.runner.test.ts refuses that. */
+export const TEST_MACHINE = "test machine";
+const PINNED_BUN = "the Dockerfile's pinned Bun, which pinnedRuntime installs into this machine's gate cache (the test machine has only its own Bun)";
+const RUNTIME_TREE = `reads the Viewer build that "Viewer build" wrote into this machine's runtime check tree, and runs under ${PINNED_BUN}`;
 export const STEP_PLACES: Readonly<Record<string, string>> = {
-  types: "test machine",
-  eslint: "test machine",
-  "touched tests": "test machine",
+  types: TEST_MACHINE,
+  eslint: TEST_MACHINE,
+  "touched tests": TEST_MACHINE,
+  // The same comparator and base as touched tests.
+  "Linux tests": TEST_MACHINE,
+  "Linux backend": TEST_MACHINE,
+  "audit retry tests": TEST_MACHINE,
   privacy: "decides what may leave this machine, so it reads this checkout's commits and runs before anything is sent",
   "staged whitespace": "reads this checkout's Git index",
   "publication whitespace": "reads the pushed commits in this checkout's Git object store",
   "frozen install": "installs into this checkout's node_modules, which the steps that stay here use",
   "supply chain": "verifies the packages installed in this checkout's node_modules",
+  "runtime verdict tests": `runs under ${PINNED_BUN}`,
+  "Viewer build": `writes this machine's runtime check tree, which the next four runtime steps read here, under ${PINNED_BUN}`,
+  "MCP size budgets": RUNTIME_TREE,
+  "Viewer runtime": RUNTIME_TREE,
+  "runtime host": RUNTIME_TREE,
+  "runtime negative controls": RUNTIME_TREE,
+  "native Codex shared contracts": `runs under ${PINNED_BUN}`,
 };
-const OTHER_STEPS_HERE = "outside the 2026-12-16 order's compatible set (types, eslint, touched tests); not yet moved";
-export const stepPlace = (step: string) => STEP_PLACES[step] ?? OTHER_STEPS_HERE;
+const NATIVE_CODEX = `starts the Codex executable of its version that codexFixture installs into this machine's gate cache, under ${PINNED_BUN}`;
+/** The step's place, or undefined for a step this table does not know. */
+export const stepPlace = (step: string): string | undefined => STEP_PLACES[step] ?? (step.startsWith(`${NATIVE_GROUP} `) ? NATIVE_CODEX : undefined);
 /** What a routed command receives from the step's environment besides its
  * private directories: the heap limit (tsc needs more than Node's default) and
  * the comparator's runner cap. */
@@ -462,7 +478,8 @@ const FORWARDED = ["NODE_OPTIONS", "LLV_GATE_TEST_RUNNERS"] as const;
 /** Execution time each routed step keeps back from its queue budget (at most
  * half of what is left of the deadline): the full compile took about five
  * minutes there, one comparator file has five, and lint a minute or two. */
-export const EXECUTION_RESERVE_MS: Readonly<Record<string, number>> = { types: 8 * 60_000, "touched tests": 6 * 60_000, eslint: 2 * 60_000 };
+export const EXECUTION_RESERVE_MS: Readonly<Record<string, number>> = { types: 8 * 60_000, "touched tests": 6 * 60_000, "Linux tests": 6 * 60_000,
+  eslint: 2 * 60_000, "Linux backend": 60_000, "audit retry tests": 60_000 };
 
 /** The caller's runner choice for the admitted half. The parent hands the half
  * to gate-slot with LLV_GATE_RUNNER=off so the half itself stays here; this
@@ -504,17 +521,19 @@ export function dgRunProject(prefix: string, branch: string, step: string): stri
 export function dgRunRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
   route: { runner: string | undefined; setting: { prefix: string } | undefined; branch: string; dgRun: string | undefined; report: string; base?: string; deadline?: number },
   wrapper: string, execPath = process.execPath): { command: string[]; env: NodeJS.ProcessEnv; remote: { report: string } } | undefined {
-  if (route.runner === undefined || route.runner === "off" || !route.setting || stepPlace(step) !== "test machine") return;
+  if (route.runner === undefined || route.runner === "off" || !route.setting || stepPlace(step) !== TEST_MACHINE) return;
   const env: Record<string, string | undefined> = { ...callerEnv, TMPDIR: stepEnv.TMPDIR, LLV_CPU_WAIT_ROOTS: stepEnv.LLV_CPU_WAIT_ROOTS };
   delete env.NODE_ENV;
   delete env.LLV_GATE_PLAN_HANDOFF;
   // The machine gives the command its own private directories.
   const forwarded = FORWARDED.flatMap(name => stepEnv[name] ? [`${name}=${stepEnv[name]}`] : []);
-  // Lint and a few test files fit a light slot; the compiler and larger test
-  // selections take a regular one.
-  const light = step === "eslint" || step === "touched tests" && command.filter(isTest).length <= 3;
+  // Lint, the backend probe and a few test files fit a light slot; the
+  // compiler and larger test selections take a regular one.
+  const light = step === "eslint" || step === "Linux backend" || step !== "types" && command.filter(isTest).length <= 3;
   return { command: [execPath, wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting.prefix, route.branch, step),
-    ...(light ? ["--light"] : []), ...(route.base && step !== "types" ? ["--base", route.base] : []),
+    ...(light ? ["--light"] : []),
+    // Only a command that names the base gets it rebuilt there.
+    ...(route.base && command.includes(route.base) ? ["--base", route.base] : []),
     // The step's own deadline bounds dg-run's queue and execution budgets.
     ...(route.deadline !== undefined && Number.isFinite(route.deadline) ? ["--deadline", String(Math.floor(route.deadline)), "--reserve", String(EXECUTION_RESERVE_MS[step] ?? 0)] : []),
     "--report", route.report, "--", ...(forwarded.length ? ["env", ...forwarded] : []), ...command], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };
@@ -523,10 +542,12 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
 /** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
  * marked with its cause; it is never a pass and never a refusal of the change. */
 function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void): Outcome {
-  let receipt: { job?: string; exit?: number; status?: string; queueSeconds?: number; kind?: string; cause?: string; privacy?: string } | undefined;
+  let receipt: { job?: string; exit?: number; status?: string; queueSeconds?: number; kind?: string; cause?: string; privacy?: string; leftOut?: string[] } | undefined;
   try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* no receipt: the wrapper was stopped */ }
   if (receipt?.privacy) say(`pre-push: ${step}: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}`);
-  if (receipt?.job) say(`pre-push: ${step}: test machine receipt: dg-run job ${receipt.job}, queued ${receipt.queueSeconds ?? 0}s, exit ${receipt.exit ?? "none"}, status ${receipt.status ?? "none"}`);
+  const left = receipt?.leftOut;
+  const leftOut = Array.isArray(left) && left.length ? `; left out ${left.length} tracked ${left.length === 1 ? "path" : "paths"} no check reads, first ${left[0]}` : "";
+  if (receipt?.job) say(`pre-push: ${step}: test machine receipt: dg-run job ${receipt.job}, queued ${receipt.queueSeconds ?? 0}s, exit ${receipt.exit ?? "none"}, status ${receipt.status ?? "none"}${leftOut}`);
   if (receipt?.cause && outcome.code === 75 && !outcome.stopped && !outcome.leaked) return { ...outcome, runnerNoVerdict: `${receipt.kind ?? "remote-runner-unavailable"}: "${step}": ${receipt.cause}` };
   return outcome;
 }
@@ -1180,6 +1201,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         dgRun: Bun.which("dg-run", { PATH: workerEnv.PATH ?? "" }) ?? [path.join(machineHome(), ".local", "bin", "dg-run")].find(file => existsSync(file)), report: path.join(sandbox, `dg-run-${randomUUID()}.json`), base, deadline: until },
       path.join(import.meta.dir, "dg-run-step.ts")) : undefined;
       if (routed) console.error(`pre-push: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
+      else if (dgRun && handoff?.runner !== undefined && handoff.runner !== "off") console.error(`pre-push: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
       return { command: routed ? routed.command : runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
         env: routed ? routed.env : env, ...(routed ? { remote: routed.remote } : {}), ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
         // This is the last consumer of the shared build. Release its source

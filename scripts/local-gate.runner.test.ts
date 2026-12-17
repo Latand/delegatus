@@ -6,22 +6,24 @@
 //
 // The fixture is a small repository with a base commit on origin/main and a
 // lane commit on top. The stub dg-run keeps dg-run's contract: `--list` shows
-// the tracked files, a run copies them into a fresh directory, prints `--json`
+// the tracked files less what dg-run leaves out (build/ directories and *.log
+// files here), a run copies those into a fresh directory, prints `--json`
 // receipt records on stderr and a result record with the command's exit
-// status, or ends without one (125, a dropped connection, the queue timeout
-// line after `--queue-timeout` seconds), and `status` reports the last
-// attempt. It runs the
-// wrapper's real remote script there, which rebuilds the base and the head
-// with Git; only `bun install` is a stub. The privacy verdict is injected
-// through the wrapper's dependencies; the real scan is the SSH client's.
+// status, or ends without one (125, a dropped connection, dg-run's queue
+// timeout line), and `status` reports the last attempt. It runs the wrapper's
+// real remote script there, which rebuilds the base and the head with Git;
+// only `bun install` is a stub. The privacy verdict and the wrapper's clock
+// are injected through the wrapper's dependencies; the real scan is the SSH
+// client's. The privacy stub can also wait before it answers, which stands
+// for a slow capture or scan.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { dgRunProject, dgRunRoute, dgRunSetting, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, type PushDeadline, type Prepared, type Step, type StepPasses } from "./local-gate";
+import { dgRunProject, dgRunRoute, dgRunSetting, plan, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, STEP_PLACES, TEST_MACHINE, type PushDeadline, type Prepared, type Step, type StepPasses } from "./local-gate";
 import { decisiveRefusal, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
-import { launchBudgets } from "./dg-run-step";
+import { checkInputsLeftOut, launchBudgets } from "./dg-run-step";
 
 const roots: string[] = [];
 afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -42,14 +44,15 @@ while [ $# -gt 0 ]; do
     *) shift;;
   esac
 done
-if [ -n "$list" ]; then echo list >> "$STUB_DG_CALLS"; git -C "$src" ls-files; exit 0; fi
+sent() { git -C "$src" ls-files | grep -Ev '(^|/)build/|[.]log$'; }
+if [ -n "$list" ]; then echo list >> "$STUB_DG_CALLS"; sent; exit 0; fi
 if [ -n "$status" ]; then echo status >> "$STUB_DG_CALLS"; printf '{"action":"status","exit":0,"host":"test-host","id":"s","project":"p","tree":"t","message":"test-host, regular 2/2, light 2/2","last":{"id":"${JOB}","state":"interrupted"}}\\n' >&2; exit 0; fi
 echo "run queue=$queue timeout=$timeout" >> "$STUB_DG_CALLS"
 record "requesting regular slot for project p, job ${JOB}"
 record "waiting for an earlier eligible request, regular queue #2, waited 0s, job ${JOB}"
 case "$STUB_DG_MODE" in
   refused) echo "dg-run: connection refused" >&2; exit 125;;
-  busy) sleep "$queue"; echo "dg-run: job ${JOB}: regular queue timeout after \${queue}s, command did not start" >&2; exit 125;;
+  busy) echo "dg-run: job ${JOB}: regular queue timeout after \${queue}s, command did not start" >&2; exit 125;;
 esac
 record "running on test-host, tree t, job ${JOB}" ',"queue_seconds":0'
 case "$STUB_DG_MODE" in
@@ -57,7 +60,7 @@ case "$STUB_DG_MODE" in
   slow) trap 'exit 130' INT; while :; do sleep 0.05; done;;
 esac
 remote=$(mktemp -d)
-git -C "$src" ls-files -z | tar -C "$src" --null -T - -cf - | tar -C "$remote" -xf -
+sent | tar -C "$src" -T - -cf - | tar -C "$remote" -xf -
 (cd "$remote" && PATH="$STUB_REMOTE_BIN:$PATH" CHECK_PLACE=runner "$@"); status=$?
 rm -rf "$remote"
 record "test-host, job ${JOB}, exit $status, worktree removed" ",\\"action\\":\\"run\\",\\"exit\\":$status,\\"queue_seconds\\":0"
@@ -80,8 +83,16 @@ const PRIVACY_LINE = "PRIVACY GATE: FAIL notes.md:1 transcript_content";
 const entry = (calls: string) => `import { main } from ${JSON.stringify(path.join(import.meta.dir, "dg-run-step.ts"))};
 import { appendFileSync } from "node:fs";
 const mode = process.env.STUB_PRIVACY;
-process.exit(await main(process.argv.slice(2), process.env, process.cwd(), { privacy: async () => {
+// STUB_LEFT_AT_LAUNCH: the wrapper's clock reads that many milliseconds before
+// the deadline at its first reading, then runs at real speed, however long
+// the work before it took.
+const left = Number(process.env.STUB_LEFT_AT_LAUNCH || 0), argv = process.argv.slice(2);
+const deadline = Number(argv[argv.indexOf("--deadline") + 1]);
+let first: number | undefined;
+const now = left ? () => { first ??= Date.now(); return deadline - left + Date.now() - first; } : undefined;
+process.exit(await main(argv, process.env, process.cwd(), { now, privacy: async () => {
   appendFileSync(${JSON.stringify(calls)}, "privacy\\n");
+  await Bun.sleep(Number(process.env.STUB_PRIVACY_DELAY_MS || 0));
   if (mode === "refuse") return { ok: false, line: ${JSON.stringify(PRIVACY_LINE)} };
   if (mode === "unfinished") return { ok: false, line: "it did not finish within 30 s (the push deadline less a minute)", unfinished: true };
   return { ok: true };
@@ -97,8 +108,8 @@ const git = (cwd: string, ...args: string[]) => {
 };
 
 /** A lane checkout: a base on origin/main, then a commit that changes a file,
- * deletes one and adds a test. */
-function fixture(dir: string) {
+ * deletes one, adds a test and adds `extra`. */
+function fixture(dir: string, extra: Record<string, string> = {}) {
   const repo = path.join(dir, "repo");
   mkdirSync(path.join(repo, "scripts", "gate-runner"), { recursive: true });
   git(dir, "init", "-q", repo);
@@ -112,15 +123,18 @@ function fixture(dir: string) {
   writeFileSync(path.join(repo, "a.txt"), "lane\n");
   writeFileSync(path.join(repo, "lane.test.ts"), "test('x', () => {});\n");
   git(repo, "rm", "-q", "gone.txt");
+  for (const [file, text] of Object.entries(extra)) { mkdirSync(path.dirname(path.join(repo, file)), { recursive: true }); writeFileSync(path.join(repo, file), text); }
   git(repo, "add", "-A"); git(repo, "commit", "-q", "-m", "lane");
   return { repo, base, baseTree: git(repo, "rev-parse", `${base}^{tree}`) };
 }
 
 /** Runs one push-checks group whose steps print `output` and exit `code`,
  * with dg-run behaving as `route` and the privacy gate answering `privacy`. */
-async function judge(route: Route, steps: Step[], check: { output: string; code: number }, privacy: "pass" | "refuse" | "unfinished" = "pass", deadlineMs = 60_000) {
+interface Setting { privacy?: "pass" | "refuse" | "unfinished"; deadlineMs?: number; leftAtLaunchMs?: number; privacyDelayMs?: number; extra?: Record<string, string> }
+async function judge(route: Route, steps: Step[], check: { output: string; code: number }, setting: Setting = {}) {
+  const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra } = setting;
   const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-route-")); roots.push(dir);
-  const { repo, base, baseTree } = fixture(dir);
+  const { repo, base, baseTree } = fixture(dir, extra);
   const bin = path.join(dir, "remote-bin"), dgRun = path.join(dir, "dg-run"), calls = path.join(dir, "calls.log"), places = path.join(dir, "places.log");
   const wrapper = path.join(dir, "entry.ts");
   mkdirSync(bin);
@@ -135,13 +149,15 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   const lines: string[] = [], passed: string[] = [];
   const passes: StepPasses = { reused: () => false, passed: step => { passed.push(step.name); } };
   const caller: Record<string, string | undefined> = { ...process.env, LLV_VIEWER_CONTROL_URL: undefined, STUB_DG_MODE: route, STUB_DG_CALLS: calls,
-    STUB_REMOTE_BIN: bin, STUB_PRIVACY: privacy, LLV_GATE_RUNNER: "off" };
+    STUB_REMOTE_BIN: bin, STUB_PRIVACY: privacy, STUB_LEFT_AT_LAUNCH: leftAtLaunchMs === undefined ? undefined : String(leftAtLaunchMs),
+    STUB_PRIVACY_DELAY_MS: privacyDelayMs === undefined ? undefined : String(privacyDelayMs), LLV_GATE_RUNNER: "off" };
   let reports = 0;
   const started = Date.now();
   const deadline: PushDeadline = { at: started + deadlineMs, startedAt: started };
   const error = await runSteps("pre-push", steps, { root: repo, deadline, logDir: dir, passes, say: said => lines.push(...said.split("\n")),
     prepare: (step, until): Prepared => {
-      const command = ["/bin/sh", "-c", script, "check", step.name, base];
+      // As in the plan, the compiler's command names no base.
+      const command = ["/bin/sh", "-c", script, "check", step.name, ...(step.name === "types" ? [] : [base])];
       const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "test", TMPDIR: dir };
       delete env.LLV_VIEWER_CONTROL_URL;
       const routed = route === "local" ? undefined : dgRunRoute(step.name, command, env, caller,
@@ -158,10 +174,12 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
     .map(line => line.replace(/passed in \d+ s/, "passed")).sort();
   const log = readFileSync(calls, "utf8").split("\n").filter(Boolean);
   const runs = log.filter(call => call.startsWith("run "));
-  return { error, lines, verdict, passed, placed, baseTree, log, runs, attempts: runs.length, elapsed: Date.now() - started, deadline: deadline.at };
+  const receipts = Array.from({ length: reports }, (_, at) => path.join(dir, `report-${at + 1}.json`))
+    .flatMap(file => { try { return [JSON.parse(readFileSync(file, "utf8"))]; } catch { return []; } });
+  return { error, lines, verdict, passed, placed, baseTree, log, runs, receipts, attempts: runs.length, elapsed: Date.now() - started, deadline: deadline.at };
 }
 
-const group = (...names: string[]): Step[] => names.map(name => ({ name, command: [], group: "push checks", lane: name === "touched tests" ? "tests" : "types and lint" }));
+const group = (...names: string[]): Step[] => names.map(name => ({ name, command: [], group: "push checks", lane: ["touched tests", "Linux tests"].includes(name) ? "tests" : "types and lint" }));
 
 test("a pass is the same verdict here and on the test machine, which rebuilds the base for eslint and touched tests", async () => {
   const steps = group("types", "eslint", "touched tests");
@@ -173,7 +191,7 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
     expect(result.passed.sort()).toEqual(["eslint", "touched tests", "types"]);
   }
   expect(remote.verdict).toEqual(local.verdict);
-  expect(local.placed.sort()).toEqual(["eslint", "touched tests", "types"].map(step => `${step} here unset ${local.baseTree}`));
+  expect(local.placed.sort()).toEqual([`eslint here unset ${local.baseTree}`, `touched tests here unset ${local.baseTree}`, "types here unset no-base"]);
   // Each step ran once there, isolated; eslint and touched tests see the
   // lane's own base tree under the rebuilt base commit. Types gets no base.
   expect(remote.placed.sort()).toEqual([`eslint runner http://127.0.0.1:1 ${remote.baseTree}`, `touched tests runner http://127.0.0.1:1 ${remote.baseTree}`, "types runner http://127.0.0.1:1 no-base"]);
@@ -198,13 +216,12 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   const long = dgRunProject("gate", `pipeline/${"x".repeat(120)}`, "types");
   expect(long).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/);
   expect(long).not.toBe(dgRunProject("gate", `pipeline/${"x".repeat(121)}`, "types"));
-  for (const step of ["privacy", "staged whitespace", "frozen install", "supply chain"]) expect(stepPlace(step)).not.toBe("test machine");
   const stepEnv: Record<string, string> = { NODE_ENV: "test", HOME: "/sandbox/home", TMPDIR: "/sandbox/tmp", LLV_CPU_WAIT_ROOTS: '["/sandbox/wait"]',
     NODE_OPTIONS: "--max-old-space-size=11264", LLV_GATE_TEST_RUNNERS: "2", LLV_STATE_DIR: "/sandbox/state" };
   const callerEnv: Record<string, string> = { HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: "{}", NODE_ENV: "production" };
   const base = "b".repeat(40);
   const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json", base };
-  for (const step of ["privacy", "frozen install", "Linux tests"]) expect(dgRunRoute(step, ["x"], stepEnv, callerEnv, route, "/w.ts", "/bun")).toBeUndefined();
+  for (const step of ["privacy", "frozen install", "Viewer build", "native Codex 0.1.0"]) expect(dgRunRoute(step, ["x"], stepEnv, callerEnv, route, "/w.ts", "/bun")).toBeUndefined();
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, runner: "off" }, "/w.ts", "/bun")).toBeUndefined();
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, runner: undefined }, "/w.ts", "/bun")).toBeUndefined();
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, setting: undefined }, "/w.ts", "/bun")).toBeUndefined();
@@ -218,6 +235,14 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   const tests = (count: number) => ["bun", "scripts/local-gate-tests.ts", "--base", base, ...Array.from({ length: count }, (_, at) => `src/t${at}.test.ts`)];
   expect(dgRunRoute("touched tests", tests(3), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).toContain("--light");
   expect(dgRunRoute("touched tests", tests(4), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).not.toContain("--light");
+  // Platform tests run the same comparator against the same base; the backend
+  // probe and the audit tests name no base and get none.
+  const linux = dgRunRoute("Linux tests", tests(18), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
+  expect(linux.slice(0, linux.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-tests", "--base", base, "--report", "/sandbox/report.json"]);
+  const backend = dgRunRoute("Linux backend", ["bun", "scripts/verify-platform-backend.ts", "--expect", "linux"], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
+  expect(backend.slice(0, backend.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-backend", "--light", "--report", "/sandbox/report.json"]);
+  const audit = dgRunRoute("audit retry tests", ["bun", "test", "./scripts/audit-with-retry.test.ts", "./scripts/supply-chain-check.test.ts"], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
+  expect(audit.slice(0, audit.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-audit-retry-tests", "--light", "--report", "/sandbox/report.json"]);
   // A finite push deadline reaches the wrapper with the step's execution reserve.
   const bounded = dgRunRoute("types", ["bunx", "tsc", "--noEmit"], stepEnv, callerEnv, { ...route, deadline: 1_234_567.8 }, "/w.ts", "/bun")!.command;
   expect(bounded.slice(bounded.indexOf("--deadline"), bounded.indexOf("--deadline") + 4)).toEqual(["--deadline", "1234567", "--reserve", String(8 * 60_000)]);
@@ -281,46 +306,49 @@ test("without a remote verdict the hook reads the runner's status, retries where
 
 test("dg-run's queue and execution budgets come from the publication deadline; a queue timeout or the deadline is a named verdict and nothing runs here", async () => {
   const budgets = (run: string) => { const [, queue, timeout] = /^run queue=(\d+) timeout=(\d+)$/.exec(run)!; return { queue: Number(queue) * 1000, timeout: Number(timeout) * 1000 }; };
-  // A slot that never comes: the queue budget leaves room for execution, and
-  // the queue timeout's own line names how long it waited.
-  const busy = await judge("busy", group("types"), { output: "never printed", code: 0 }, "pass", 10_000);
-  expect((busy.error as Error).message).toMatch(/^gate-runner: no verdict: remote-runner-queue-timeout: "types": waited [1-9]\d*s for a slot \(queue budget [1-9]\d*s\)/);
+  // The wrapper's clock puts each launch a fixed time before the deadline, so
+  // a slow capture or scan (five seconds here) changes nothing.
+  const slowScan = { privacyDelayMs: 5_000 };
+  const [busy, slow, late] = await Promise.all([
+    // A slot that never comes: the queue budget leaves room for execution,
+    // and the queue timeout's own line names how long it waited.
+    judge("busy", group("types"), { output: "never printed", code: 0 }, { ...slowScan, leftAtLaunchMs: 10_000 }),
+    // A job still running at the deadline is stopped before it, with no verdict.
+    judge("slow", group("types"), { output: "never printed", code: 0 }, { ...slowScan, leftAtLaunchMs: 3_000 }),
+    // Too little left to queue and run: nothing is launched.
+    judge("remote", group("types"), { output: "never printed", code: 0 }, { ...slowScan, leftAtLaunchMs: 2_000 }),
+  ]);
+  // 10 s left: a margin of 1 s, half of the remaining 9 s kept for execution.
+  expect((busy.error as Error).message).toStartWith('gate-runner: no verdict: remote-runner-queue-timeout: "types": waited 4s for a slot (queue budget 4s)');
+  expect(busy.runs).toEqual(["run queue=4 timeout=9"]);
   expect(busy.attempts).toBe(1);
-  const given = budgets(busy.runs[0]!);
-  expect(given.queue).toBeGreaterThan(0);
-  expect(given.queue).toBeLessThanOrEqual(given.timeout / 2 + 1000);
-  expect(given.timeout).toBeLessThanOrEqual(10_000);
-  expect(busy.elapsed).toBeLessThan(10_000);
   expect(busy.placed).toEqual([]);
   expect(busy.lines.some(line => decisiveRefusal(line))).toBe(false);
   expect(publicationDeadlineOnly([...busy.lines, (busy.error as Error).message, "admitted checks exited 75"].join("\n"))).toBe(true);
 
-  // A job still running at the deadline is stopped before it, with no verdict.
-  const slow = await judge("slow", group("types"), { output: "never printed", code: 0 }, "pass", 6_000);
-  expect((slow.error as Error).message).toMatch(/^gate-runner: no verdict: remote-runner-deadline: "types": the publication deadline arrived after \d+s running \(queued 0s\)/);
-  expect(slow.attempts).toBe(1);
-  expect(slow.elapsed).toBeLessThan(6_000);
+  // 3 s left: the wrapper stops dg-run after 2.7 s of the job running.
+  expect((slow.error as Error).message).toMatch(/^gate-runner: no verdict: remote-runner-deadline: "types": the publication deadline arrived after [0-3]s running \(queued 0s\)/);
+  expect(slow.runs).toEqual(["run queue=1 timeout=2"]);
   expect(slow.placed).toEqual([]);
 
-  // Too little left to queue and run: nothing is launched.
-  const late = await judge("remote", group("types"), { output: "never printed", code: 0 }, "pass", 2_000);
-  expect((late.error as Error).message).toMatch(/^gate-runner: no verdict: remote-runner-deadline: "types": the publication deadline leaves \ds, too little to queue and run/);
+  expect((late.error as Error).message).toStartWith('gate-runner: no verdict: remote-runner-deadline: "types": the publication deadline leaves 2s, too little to queue and run');
   expect(late.attempts).toBe(0);
   expect(late.placed).toEqual([]);
+  for (const result of [busy, slow, late]) expect(result.log[0]).toBe("privacy");
 
   // Without a deadline dg-run still gets explicit budgets, never its three-hour default;
   // with one, queue wait plus the execution reserve and the execution itself fit before it.
   expect(launchBudgets({ reserveMs: 0 }, 0)).toEqual({ queueSeconds: 1200, timeoutSeconds: 3600 });
   expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, 0)).toEqual({ queueSeconds: 292, timeoutSeconds: 585, stopAt: 585_000 });
   expect(launchBudgets({ deadline: 2_000, reserveMs: 480_000 }, 0)).toEqual({ cause: "the publication deadline leaves 2s, too little to queue and run" });
-  const pass = await judge("remote", group("types"), { output: "ok", code: 0 });
-  const normal = budgets(pass.runs[0]!);
-  expect(normal.timeout).toBeLessThanOrEqual(60_000);
-  expect(normal.queue + Math.min(8 * 60_000, normal.timeout / 2)).toBeLessThanOrEqual(60_000 + 1000);
+  const pass = await judge("remote", group("types"), { output: "ok", code: 0 }, { leftAtLaunchMs: 60_000 });
+  expect(pass.error).toBeNull();
+  // 60 s left: a 6 s margin, then half of the remaining 54 s for the queue.
+  expect(pass.runs.map(budgets)).toEqual([{ queue: 27_000, timeout: 54_000 }]);
 }, 120_000);
 
 test("a privacy refusal sends nothing and fails the step with the gate's reason; an unfinished scan sends nothing and has no verdict", async () => {
-  const refused = await judge("remote", group("types", "eslint"), { output: "never printed", code: 0 }, "refuse");
+  const refused = await judge("remote", group("types", "eslint"), { output: "never printed", code: 0 }, { privacy: "refuse" });
   expect((refused.error as Error).message).toMatch(/^"(?:types|eslint)" failed: 1$/);
   expect(refused.error).not.toBeInstanceOf(RunnerNoVerdict);
   expect(refused.passed).toEqual([]);
@@ -330,9 +358,81 @@ test("a privacy refusal sends nothing and fails the step with the gate's reason;
   expect(refused.lines.some(line => decisiveRefusal(line))).toBe(true);
   expect(publicationDeadlineOnly(refused.lines.join("\n"))).toBe(false);
 
-  const unfinished = await judge("remote", group("types"), { output: "never printed", code: 0 }, "unfinished");
+  const unfinished = await judge("remote", group("types"), { output: "never printed", code: 0 }, { privacy: "unfinished" });
   expect(unfinished.error).toBeInstanceOf(RunnerNoVerdict);
   expect((unfinished.error as Error).message).toContain("the privacy scan did not finish: it did not finish within 30 s");
   expect(unfinished.log).toEqual(["privacy"]);
   expect(unfinished.placed).toEqual([]);
+}, 120_000);
+
+test("a tracked path dg-run leaves out is in the receipt, and one the check could read gives no verdict naming it, never a pass", async () => {
+  const output = "touched-tests: 0 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky";
+  // A changed source file under a build/ directory: eslint and the compiler
+  // would read it, and the test machine would never see it.
+  const hidden = await judge("remote", group("types", "eslint"), { output, code: 0 }, { extra: { "scripts/build/generate.ts": "export const x = 1;\n", "checks/run.log": "log\n" } });
+  expect(hidden.error).toBeInstanceOf(RunnerNoVerdict);
+  expect((hidden.error as Error).message).toMatch(/^gate-runner: no verdict: remote-runner-unavailable: "(?:types|eslint)": dg-run leaves out 1 tracked path this check could read, so the test machine would check a different tree: scripts\/build\/generate\.ts/);
+  expect(hidden.passed).toEqual([]);
+  expect(hidden.runs).toEqual([]);
+  expect(hidden.placed).toEqual([]);
+  for (const receipt of hidden.receipts) expect(receipt.leftOut).toEqual(["checks/run.log", "scripts/build/generate.ts"]);
+  expect(hidden.lines.some(line => decisiveRefusal(line))).toBe(false);
+
+  // A log no check reads is left out, named in the receipt, and the check runs.
+  const logs = await judge("remote", group("types", "touched tests"), { output, code: 0 }, { extra: { "checks/run.log": "log\n" } });
+  expect(logs.error).toBeNull();
+  expect(logs.passed.sort()).toEqual(["touched tests", "types"]);
+  expect(logs.receipts.map(receipt => receipt.leftOut)).toEqual([["checks/run.log"], ["checks/run.log"]]);
+  expect(logs.lines.filter(line => line.includes(`test machine receipt: dg-run job ${JOB}`) && line.endsWith("; left out 1 tracked path no check reads, first checks/run.log"))).toHaveLength(2);
+
+  // What counts as an input the check could read.
+  const leftOut = ["evidence/checks/a.log", "build/out.js", "dist/types.json", "src/__snapshots__/a.test.ts.snap", "fixtures/run/data.db", "src/fixtures/x.db", "secrets/bun.lock", "notes.log"];
+  expect(checkInputsLeftOut(leftOut, ["bunx", "tsc", "--noEmit"])).toEqual(["build/out.js", "dist/types.json", "src/__snapshots__/a.test.ts.snap", "secrets/bun.lock"]);
+  expect(checkInputsLeftOut(leftOut, ["bun", "scripts/local-gate-tests.ts", "--base", "b".repeat(40), "./src/a.test.ts", "./fixtures/run"]))
+    .toEqual(["build/out.js", "dist/types.json", "src/__snapshots__/a.test.ts.snap", "fixtures/run/data.db", "src/fixtures/x.db", "secrets/bun.lock"]);
+}, 120_000);
+
+test("every step the publication plan can produce has a place: the test machine, or the state it needs on this machine", () => {
+  const base = "b".repeat(40);
+  const changed = ["package.json", "src/a.ts", "src/a.test.ts", "Dockerfile"];
+  const environment = { base, existing: new Set(changed), tests: ["src/a.test.ts"], linux: true, native: true,
+    linuxTests: ["src/lib/proc/index.test.ts"], runtimeTests: ["src/runtime.test.ts"], codexVersions: ["0.1.0", "0.2.0"] };
+  const names = new Set([...plan("pre-push", changed, { ...environment, runtime: true }), ...plan("pre-push", changed, { ...environment, runtime: false }),
+    ...plan("pre-commit", changed, { ...environment, runtime: false })].map(step => step.name));
+  // The CI publication plan adds this one (scripts/gate-plan.ts ciPublicationPlan).
+  names.add("publication whitespace");
+  expect([...names].sort()).toEqual(["Linux backend", "Linux tests", "MCP size budgets", "Viewer build", "Viewer runtime", "audit retry tests", "eslint", "frozen install",
+    "native Codex 0.1.0", "native Codex 0.2.0", "native Codex shared contracts", "privacy", "publication whitespace", "runtime host", "runtime negative controls",
+    "runtime verdict tests", "staged whitespace", "supply chain", "touched tests", "types"]);
+  for (const name of names) expect(stepPlace(name)).toBeString();
+  expect(Object.keys(STEP_PLACES).filter(name => !names.has(name))).toEqual([]);
+  expect(stepPlace("a step nobody planned")).toBeUndefined();
+  // Every step that runs tests on a file the change selected runs there.
+  for (const name of ["types", "eslint", "touched tests", "Linux tests", "Linux backend", "audit retry tests"]) expect(stepPlace(name)).toBe(TEST_MACHINE);
+  const pinned = "the Dockerfile's pinned Bun, which pinnedRuntime installs into this machine's gate cache (the test machine has only its own Bun)";
+  const built = `reads the Viewer build that "Viewer build" wrote into this machine's runtime check tree, and runs under ${pinned}`;
+  expect(Object.fromEntries([...names].filter(name => stepPlace(name) !== TEST_MACHINE).sort().map(name => [name, stepPlace(name)]))).toEqual({
+    "MCP size budgets": built,
+    "Viewer build": `writes this machine's runtime check tree, which the next four runtime steps read here, under ${pinned}`,
+    "Viewer runtime": built,
+    "frozen install": "installs into this checkout's node_modules, which the steps that stay here use",
+    "native Codex 0.1.0": `starts the Codex executable of its version that codexFixture installs into this machine's gate cache, under ${pinned}`,
+    "native Codex 0.2.0": `starts the Codex executable of its version that codexFixture installs into this machine's gate cache, under ${pinned}`,
+    "native Codex shared contracts": `runs under ${pinned}`,
+    privacy: "decides what may leave this machine, so it reads this checkout's commits and runs before anything is sent",
+    "publication whitespace": "reads the pushed commits in this checkout's Git object store",
+    "runtime host": built,
+    "runtime negative controls": built,
+    "runtime verdict tests": `runs under ${pinned}`,
+    "staged whitespace": "reads this checkout's Git index",
+    "supply chain": "verifies the packages installed in this checkout's node_modules",
+  });
+});
+
+test("Linux tests run on the test machine with the same verdict as here", async () => {
+  const output = "touched-tests: 0 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky";
+  const [local, remote] = await Promise.all((["local", "remote"] as const).map(route => judge(route, group("touched tests", "Linux tests"), { output, code: 0 })));
+  for (const result of [local, remote]) { expect(result.error).toBeNull(); expect(result.passed.sort()).toEqual(["Linux tests", "touched tests"]); }
+  expect(remote.verdict).toEqual(local.verdict);
+  expect(remote.placed.sort()).toEqual([`Linux tests runner http://127.0.0.1:1 ${remote.baseTree}`, `touched tests runner http://127.0.0.1:1 ${remote.baseTree}`]);
 }, 120_000);
