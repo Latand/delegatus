@@ -61,6 +61,7 @@ import { useSeatTickSettings } from "./orchestrator/useSeatTickSettings";
 import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
+import { ConversationTaskContext, useConversationTaskIndex } from "./feed/fileGrant";
 import { OnboardingHost } from "./onboarding/OnboardingDialog";
 import { OnboardingWalk } from "./onboarding/OnboardingWalk";
 import { publishBlockerNames, useWantedBlockerNames } from "./selfUpdate/blockerNames";
@@ -285,6 +286,8 @@ function ViewerApp() {
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
+  /* Which task holds each conversation: a feed reads its files for it. */
+  const conversationTasks = useConversationTaskIndex(tasks, pipelines);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -2061,7 +2064,9 @@ function ViewerApp() {
     <KeepAwakeProvider>
       <WorkLinksProvider value={workLinks}>
         <ServerReachProvider value={reach}>
-          <ViewerSheetContext.Provider value={isMobile ? renderSheet : null}>{shell}</ViewerSheetContext.Provider>
+          <ConversationTaskContext.Provider value={conversationTasks}>
+            <ViewerSheetContext.Provider value={isMobile ? renderSheet : null}>{shell}</ViewerSheetContext.Provider>
+          </ConversationTaskContext.Provider>
         </ServerReachProvider>
       </WorkLinksProvider>
     </KeepAwakeProvider>
