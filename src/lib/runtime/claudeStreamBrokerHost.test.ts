@@ -6011,6 +6011,32 @@ describe("ClaudeStreamBrokerHost", () => {
           expect(journal.operationResult(`answer-${batch}`)?.receipt.status).toBe("answered");
         }
         result(); await idle();
+        if (policy === "steer-or-queue") {
+          /* Released, the first follow-up starts a turn and the rest join it
+             one at a time, in order, without interrupting it. */
+          const echoed = new Set<string>();
+          const status = (command: (typeof commands)[number]) => journal.operationResult(command.operationId)?.receipt.status;
+          for (let round = 0; round < 20 && queued.some(command => status(command) !== "delivered"); round++) {
+            let drained = false;
+            const draining = queue.drain().finally(() => { drained = true; });
+            for (let attempt = 0; attempt < 400 && !drained; attempt++) {
+              for (const command of queued) {
+                if (!echoed.has(command.operationId) && users().some(frame => JSON.stringify(frame.message).includes(command.text))) {
+                  echoed.add(command.operationId); echo(command);
+                }
+              }
+              await Bun.sleep(5);
+            }
+            await draining;
+          }
+          expect(queued.map(command => journal.operationResult(command.operationId)?.receipt))
+            .toEqual(queued.map(() => expect.objectContaining({ status: "delivered", turnId: queued[0]!.operationId })));
+          expect(users().slice(written).map(frame => queued.findIndex(command => JSON.stringify(frame.message).includes(command.text))))
+            .toEqual([0, 1, 2]);
+          expect(child.inputs.filter(frame => frame.type === "control_request")).toHaveLength(0);
+          result(); await idle();
+          continue;
+        }
         for (const command of queued) {
           await deliver(command);
           const count = users().length;
