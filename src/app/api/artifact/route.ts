@@ -138,9 +138,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   const kept = keptPictureProject(requested, abs);
   let workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
   if (workspace && !workspace.canReadFile(workspaceProject)) {
-    /* A member also reads a file the named task's album names (stage scratch,
-       temp, evidence): that task's project is then the file's project. */
-    workspaceProject = await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested);
+    /* A member also reads a file the named task shows (stage scratch, temp,
+       evidence): its album, its conversations, or a document it names that
+       links to the file. That task's project is then the file's project. */
+    workspaceProject = await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested, undefined, req.nextUrl.searchParams.get("from"));
     if (!workspaceProject) return workspaceDenied();
   }
   /* realpath resolved every link above; a link appearing at the final

@@ -11,6 +11,7 @@ import { messageTextAttachmentFromText } from "@/lib/messageTextAttachment";
 import { resolveLink } from "@/lib/artifact/linkTarget";
 import { artifactContentUrl } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
+import { useFileGrant } from "./fileGrant";
 
 import { ChevronUp, FileText, Layers } from "../icons";
 import { stripTaskReferencePrelude, taskReferencesFromText } from "@/lib/selection/selectedContext";
@@ -94,6 +95,7 @@ export function UserMessageRow({
   const body = tasks?.length ? stripTaskReferencePrelude(rawText, tasks).replace(/^\n+/, "") : rawText;
   const attachment = messageTextAttachmentFromText(body);
   const attachmentTarget = attachment ? resolveLink(attachment.path) : null;
+  const grant = useFileGrant();
   /* A message that went as a file shows the operator's own opening words; the
      footer names the file beside the count of their other attachments. */
   const text = attachment ? attachment.excerpt ?? "" : body;
@@ -151,12 +153,12 @@ export function UserMessageRow({
                   {tr("composer.attachmentsCount", { count: attachment.operatorPaths.length })}
                 </span>
               ) : null)}
-              <a data-text-attachment href={artifactContentUrl(attachment.path)}
+              <a data-text-attachment href={artifactContentUrl(attachment.path, { grant })}
                 onClick={(event) => {
                   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
                     || attachmentTarget?.kind !== "file") return;
                   event.preventDefault();
-                  openArtifactPreview(attachment.path, attachmentTarget);
+                  openArtifactPreview(attachment.path, attachmentTarget, { grant });
                 }}
                 className="inline-flex items-center gap-1 rounded border border-border bg-sunken px-2 py-1 text-caption font-semibold text-muted transition-[border-color,color] duration-150 hover:border-accent/50 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
                 <FileText className="h-3 w-3" aria-hidden />
