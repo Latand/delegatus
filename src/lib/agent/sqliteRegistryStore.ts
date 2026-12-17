@@ -1238,6 +1238,14 @@ const PREPARED_REPLAY_CHANGES = 256;
     dozen rows; refusing on the entry count sent each such preparation
     through a whole load of every hot row. */
 const PREPARED_REPLAY_JOURNAL_ENTRIES = 4_096;
+/** Journal entries a published reader replays in bounded slices when the
+    synchronous replay above refuses (more distinct rows, or an archived
+    version moved). Its work scales with the rows named, as the synchronous
+    replay's does; a whole preparation instead re-reads, re-parses and
+    re-normalizes every hot row, which is what kept the idle Viewer busy when
+    a controller rewrote a few hundred rows at once. A longer gap, a trimmed
+    journal or a replaced file takes the whole preparation. */
+const SLICED_REPLAY_JOURNAL_ENTRIES = 65_536;
 
 type StoredRow = { collection: string; row_key: string; value_json: string; row_order: number };
 export type SpawnMarkerBackup = {
@@ -1297,6 +1305,14 @@ export type StartupFallbackSweep = {
 
 type MetaRow = { key: string; value: string };
 type CachedRow = { valueJson: string; parsed: unknown };
+/* A cached parse is shared by every snapshot and reader that reads the same
+   stored JSON, so nothing may change it in place. Tests freeze each one: a
+   write through any path that reaches a cached parse throws there, which is
+   the proof the shared cache relies on. Production skips the walk. */
+const FREEZE_CACHED_ROW_PARSES = process.env.NODE_ENV === "test";
+function cachedRowParse(parsed: unknown): unknown {
+  return FREEZE_CACHED_ROW_PARSES ? deepFreeze(parsed) : parsed;
+}
 
 /** Per grant-bearing row, the stored JSON it was decided from and the MCP lists
     the assembled decision left on it: one for an entry or a receipt, one per
@@ -1608,6 +1624,15 @@ declare const DECIDED: unique symbol;
 export type DecidedRegistryFile = RegistryFile & { readonly [DECIDED]: true };
 
 type StampedSnapshot = SqliteRegistrySnapshot & { stamp: string };
+/** One sliced journal replay and its outcome once its steps are exhausted. */
+type SliceReplay = {
+  steps: Generator<void, StampedSnapshot | null>;
+  /** Set while a step runs, so a read reached from inside it cannot re-enter. */
+  running: boolean;
+  done: boolean;
+  result: StampedSnapshot | null;
+  error?: unknown;
+};
 
 /** Mutable snapshots own their changes. Accessors defer copying a row until
     the caller reads it; JSON serialization and structuredClone still read a
@@ -1830,7 +1855,15 @@ export class SqliteAgentRegistryStore {
     abort: AbortController;
     waiters: number;
     progressListeners: Set<() => void>;
+    /** Set while the published reader replays the journal in slices. */
+    sliced?: true;
   } | null = null;
+  /** A journal replay this published reader runs in bounded slices
+      (`startSliceReplay`). It holds one read transaction and changes the
+      reader's bookkeeping as it goes, so every synchronous entry into the
+      reader finishes it first (`finishSliceReplay`): no read ever sees a
+      half-applied replay, and no second replay interleaves with it. */
+  private sliceReplay: SliceReplay | null = null;
   private closed = false;
   /** Used while the wrapper retires a replaced inode, letting issued cold
       snapshots finish against their still-open reader connection. */
@@ -1853,7 +1886,12 @@ export class SqliteAgentRegistryStore {
   private readonly onWorktreeProtectionQuery: SqliteRegistryStoreOptions["onWorktreeProtectionQuery"];
   private onRowPayloadParse: ((collection: RowCollection, count: number) => void) | undefined;
   private onRevisionQuery: (() => void) | undefined;
-  private readonly rowCache = new Map<RowCollection, Map<string, CachedRow>>();
+  /** Parsed hot rows by stored JSON. One map is shared by the writer store and
+      every reader it prepares (`startReaderPreparation`): an entry is the parse
+      of exactly the JSON it is keyed with, so it holds for any snapshot that
+      reads that JSON, and cached parses are never changed in place (frozen
+      under test, see `parseRow`). */
+  private rowCache = new Map<RowCollection, Map<string, CachedRow>>();
   private cwdIndexesPreparation: Promise<void> | null = null;
   private revisionCache: { signature: string; revision: number } | null = null;
   /** Stamped like the grant record: a complete snapshot is only ever handed
@@ -2694,6 +2732,7 @@ export class SqliteAgentRegistryStore {
       this.resetNativeArtifacts();
       this.writerSnapshotCache = null;
       this.writerSnapshotStarted = false;
+      this.abandonSliceReplay(new Error("registry closed during journal replay"));
       try { this.preparedReader?.close(); }
       finally { this.db.close(); }
     }
@@ -2785,6 +2824,7 @@ export class SqliteAgentRegistryStore {
   }
 
   snapshot(): SqliteRegistrySnapshot {
+    this.finishSliceReplay();
     // Preparation transfers ownership to its read connection; keep one cache.
     if (this.preparedReader && !this.writerHeld) return this.preparedReader.snapshot();
     return performanceSpans.sync("registry.writer-snapshot", () => {
@@ -2872,6 +2912,7 @@ export class SqliteAgentRegistryStore {
   }
 
   readOnlySnapshot(): SqliteRegistrySnapshot {
+    this.finishSliceReplay();
     if (this.preparedReader && !this.writerHeld) return this.preparedReader.readOnlySnapshot();
     return measureRegistryRead("registry.snapshot", () => this.readOnlySnapshotMeasured(), true);
   }
@@ -2956,6 +2997,9 @@ export class SqliteAgentRegistryStore {
   private prepareReadOnlySnapshotWork(signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const reader = this.preparedReader;
+    /* A sliced replay holds the published reader's read transaction: its
+       stamp and view are those of a replay still running. Join it. */
+    if (this.preparingReader?.sliced) return this.joinPreparation(this.preparingReader, signal, onSlice);
     if (reader?.readOnlyCache) {
       // The stamp query can reopen the database and clear the cached view.
       // A replacement can have the same counters, so take the cache afterward.
@@ -2981,9 +3025,17 @@ export class SqliteAgentRegistryStore {
           console.error("[registry prepare] journal replay failed", error instanceof Error ? error.name : typeof error);
         }
         if (replayed) return Promise.resolve(replayed);
+        if (!this.preparingReader) {
+          const sliced = this.startSlicedReplayPreparation(reader);
+          if (sliced) return this.joinPreparation(sliced, signal, onSlice);
+        }
       }
     }
-    const shared = this.preparingReader ?? this.startReaderPreparation();
+    return this.joinPreparation(this.preparingReader ?? this.startReaderPreparation(), signal, onSlice);
+  }
+
+  private joinPreparation(shared: NonNullable<SqliteAgentRegistryStore["preparingReader"]>,
+    signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
     if (!onSlice) return this.awaitReaderPreparation(shared, signal);
     // Preparation can have started for another caller. Subscribe until this
     // caller completes or aborts, without changing ownership of the reader.
@@ -3036,6 +3088,94 @@ export class SqliteAgentRegistryStore {
     return true;
   }
 
+  /** A whole preparation re-reads every hot row; when the published reader's
+      journal still names everything since its view, replay it there in
+      bounded slices instead. The shared preparation runs it to its end even
+      after every caller left, because a replay stopped halfway would leave the
+      reader's bookkeeping ahead of its view; the work is bounded by the
+      journal. A replay that refuses (a trimmed journal, a replaced file) or
+      fails hands over to the whole preparation. Null when the journal is
+      longer than a replay is worth. */
+  private startSlicedReplayPreparation(reader: SqliteAgentRegistryStore): NonNullable<SqliteAgentRegistryStore["preparingReader"]> | null {
+    const replay = reader.startSliceReplay();
+    if (!replay) return null;
+    const abort = new AbortController();
+    const progressListeners = new Set<() => void>();
+    const shared: NonNullable<SqliteAgentRegistryStore["preparingReader"]> = {
+      run: Promise.resolve(null as never), abort, waiters: 0, progressListeners, sliced: true };
+    shared.run = (async (): Promise<SqliteRegistrySnapshot> => {
+      // Like a whole preparation, never run a slice inside the caller's turn.
+      await yieldToRuntime();
+      for (;;) {
+        // Every caller may have left; the replay still finishes (see above).
+        performanceSpans.sync("registry.prepare.slice", () => reader.stepSliceReplay(replay, performance.now() + 8));
+        for (const notify of progressListeners) notify();
+        if (replay.done) break;
+        await yieldToRuntime();
+      }
+      if (replay.result) return replay.result;
+      if (this.closed) throw new Error("registry closed during preparation");
+      if (replay.error !== undefined) {
+        console.error("[registry prepare] sliced journal replay failed", replay.error instanceof Error ? replay.error.name : typeof replay.error);
+      }
+      abort.signal.throwIfAborted();
+      if (this.preparingReader === shared) this.preparingReader = null;
+      const whole = this.preparingReader ?? this.startReaderPreparation();
+      for (const notify of progressListeners) whole.progressListeners.add(notify);
+      return this.awaitReaderPreparation(whole, abort.signal);
+    })().finally(() => { if (this.preparingReader === shared) this.preparingReader = null; });
+    shared.run.catch(() => {});
+    this.preparingReader = shared;
+    return shared;
+  }
+
+  /** Begin replaying this published reader's journal in slices, or null when
+      it is not eligible: no view to replay onto, no journal, a write
+      transaction held here, a replay already running, or a journal that no
+      longer reaches this view or names too many entries since it. */
+  private startSliceReplay(): SliceReplay | null {
+    if (this.sliceReplay || !this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld || this.db.inTransaction) return null;
+    const journal = this.db.query<{ first: number; last: number }, []>(`
+      SELECT (SELECT COALESCE(MIN(seq),0) FROM registry_changes) AS first,
+             (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
+    if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last < this.snapshotChangeId) return null;
+    if (journal.last - this.snapshotChangeId > SLICED_REPLAY_JOURNAL_ENTRIES) return null;
+    const replay: SliceReplay = { steps: this.refreshSnapshotSteps(), running: false, done: false, result: null };
+    this.sliceReplay = replay;
+    return replay;
+  }
+
+  /** Run the replay's steps until `deadline` (performance.now() time) or its end. */
+  private stepSliceReplay(replay: SliceReplay, deadline: number): void {
+    if (replay.done || replay.running) return;
+    replay.running = true;
+    try {
+      let next = replay.steps.next();
+      while (!next.done && performance.now() < deadline) next = replay.steps.next();
+      if (next.done) { replay.done = true; replay.result = next.value; }
+    } catch (error) {
+      replay.done = true;
+      replay.error = error;
+    } finally { replay.running = false; }
+    if (replay.done && this.sliceReplay === replay) this.sliceReplay = null;
+  }
+
+  /** A synchronous read of this reader finishes the replay in progress. */
+  private finishSliceReplay(): void {
+    const replay = this.sliceReplay;
+    if (replay) this.stepSliceReplay(replay, Infinity);
+  }
+
+  /** Stop an unfinished replay; its transaction rolls back and its outcome is `error`. */
+  private abandonSliceReplay(error: Error): void {
+    const replay = this.sliceReplay;
+    if (!replay || replay.running) return;
+    this.sliceReplay = null;
+    try { replay.steps.return(null); } catch { /* The transaction is already closed. */ }
+    replay.done = true;
+    replay.error = error;
+  }
+
   /** Attach one caller to the shared preparation. A caller without a signal
       keeps it alive to its end; a signalled caller leaves at its own abort,
       and the last one to leave stops the work and waits for its bounded
@@ -3080,6 +3220,10 @@ export class SqliteAgentRegistryStore {
       // still pins its own grant decision and database identity.
       reader.coldStable = this.coldStable;
       reader.mergedShapes = this.mergedShapes;
+      /* One parse per stored row for the writer and all its readers. A reader
+         with a cache of its own kept a second parse of every hot row next to
+         the writer's, and a third while the next reader prepared. */
+      reader.rowCache = this.rowCache;
       // Reuse the bounded frozen-row cache across preparations. Stored values,
       // normalized receipt defaults and decided grants determine equality.
       const priorReader = this.preparedReader;
@@ -3193,8 +3337,12 @@ export class SqliteAgentRegistryStore {
                 // Published views own frozen hot rows and lazy archive
                 // readers. The retired connection no longer refreshes its
                 // hot parse cache; retaining it duplicates every generation.
-                for (const rows of previousReader.rowCache.values()) rows.clear();
-                previousReader.rowCache.clear();
+                // The cache it shared with this store stays with the store.
+                if (previousReader.rowCache === this.rowCache) previousReader.rowCache = new Map();
+                else {
+                  for (const rows of previousReader.rowCache.values()) rows.clear();
+                  previousReader.rowCache.clear();
+                }
                 previousReader.coldRowProjections.clear();
                 registerRetiredPreparedReader(previousView.file, previousReader);
               } else previousReader.close();
@@ -7849,7 +7997,7 @@ export class SqliteAgentRegistryStore {
     }
     const cached = collectionCache.get(key);
     if (cached?.valueJson === valueJson) return cached.parsed;
-    const parsed = parseSqliteJson(valueJson, this.db);
+    const parsed = cachedRowParse(parseSqliteJson(valueJson, this.db));
     this.onRowPayloadParse?.(collection, 1);
     collectionCache.set(key, { valueJson, parsed });
     return parsed;
@@ -7870,7 +8018,7 @@ export class SqliteAgentRegistryStore {
         this.localRows.set(grantDecisionKey(collection,key),{ dataVersion: stamps.after.split(":")[0]!,valueJson });
         while (this.localRows.size > 128) this.localRows.delete(this.localRows.keys().next().value!);
         if (valueJson === null) { cache?.delete(key); continue; }
-        cache?.set(key,{ valueJson,parsed: parseSqliteJson(valueJson, this.db) });
+        cache?.set(key,{ valueJson,parsed: cachedRowParse(parseSqliteJson(valueJson, this.db)) });
       }
     }
   }

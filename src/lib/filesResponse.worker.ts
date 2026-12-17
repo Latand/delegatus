@@ -14,6 +14,7 @@ import { diffFilesBodies } from "@/lib/filesDelta";
 import { BoardEncoder } from "@/lib/boardEncoding";
 import type { FilesResponseWorkerRequest, SeatSourceWorkerRequest } from "@/lib/scanner/filesResponseWorker";
 import type { StateWriteHealth } from "@/lib/state/diskFull";
+import { cacheSizes } from "@/lib/cacheTelemetry";
 
 /** One request frame. A whole snapshot can ride inline, so the bound is large. */
 const FRAME_MAX_BYTES = 8 * 1024 * 1024;
@@ -213,6 +214,28 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   };
 }
 
+/* With LLV_FILES_WORKER_CENSUS=1 this process writes what holds its memory
+   after each build to `files-worker-census.json` in its state directory: the
+   JavaScriptCore heap and its largest object types, the named caches and the
+   bodies it keeps for deltas. A diagnostic for a measurement; off otherwise. */
+async function writeCensus(): Promise<void> {
+  if (process.env.LLV_FILES_WORKER_CENSUS !== "1" || !process.versions.bun) return;
+  const { heapStats } = await import("bun:jsc");
+  const heap = heapStats();
+  const types = Object.entries(heap.objectTypeCounts as Record<string, number>).sort((a, b) => b[1] - a[1]).slice(0, 16);
+  let heldChars = 0;
+  for (const base of deltaBases.values()) heldChars += base.body.length;
+  const census = {
+    at: new Date().toISOString(), pid: process.pid, memoryUsage: process.memoryUsage(),
+    heap: { heapSize: heap.heapSize, heapCapacity: heap.heapCapacity, extraMemorySize: heap.extraMemorySize, objectCount: heap.objectCount, objectTypes: Object.fromEntries(types) },
+    caches: cacheSizes().caches.sort((a, b) => b.bytes - a.bytes).slice(0, 16),
+    deltaBases: { count: deltaBases.size, chars: heldChars },
+  };
+  const target = statePath("files-worker-census.json");
+  await fs.promises.writeFile(`${target}.${process.pid}.tmp`, JSON.stringify(census), { mode: 0o600 });
+  await fs.promises.rename(`${target}.${process.pid}.tmp`, target);
+}
+
 async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<string, string>> {
   let value: unknown = null;
   if (request.type === "seat-liveness") {
@@ -349,6 +372,7 @@ async function handle(frame: string): Promise<void> {
     const request = workerRequest(envelope.request);
     if (!request) throw new Error("files response worker received an invalid request");
     reply({ id, ok: true, result: await (request.type === "project" ? build(request) : seatSource(request)), rssBytes: residentBytes() });
+    if (request.type === "project") await writeCensus().catch(() => undefined);
   } catch (error) {
     reply({
       id,

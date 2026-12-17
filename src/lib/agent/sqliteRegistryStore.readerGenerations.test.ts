@@ -23,11 +23,16 @@ function fixture() {
   directories.push(directory);
   const dataset = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.05));
   let completeLoads = 0;
+  const counts = { reads: 0, parses: 0 };
   const open = (counted: boolean) => {
     const store = new SqliteAgentRegistryStore(dataset.filename, {
       normalize: normalizeRegistry,
       initialSnapshot: () => { throw new Error("the dataset must already exist"); },
-      ...(counted ? { onSnapshotLoad: () => { completeLoads += 1; } } : {}),
+      ...(counted ? {
+        onSnapshotLoad: () => { completeLoads += 1; },
+        onRowPayloadRead: (_collection: string, count: number) => { counts.reads += count; },
+        onRowPayloadParse: (_collection: string, count: number) => { counts.parses += count; },
+      } : {}),
     });
     stores.push(store);
     return store;
@@ -36,7 +41,7 @@ function fixture() {
   const writer = open(false);
   const judge = open(false);
   const receipt = dataset.grantSubjects.find(subject => subject.collection === "receipts")!.key;
-  return { dataset, reader, writer, judge, receipt, completeLoads: () => completeLoads };
+  return { dataset, reader, writer, judge, receipt, counts, completeLoads: () => completeLoads };
 }
 
 function accessors(): number {
@@ -236,18 +241,128 @@ test("a preparation after many commits to a few rows replays them without a whol
   expect(prepared.file.receipts[receipt]).toEqual(judge.snapshot().file.receipts[receipt]!);
 }, 60_000);
 
-test("a preparation after changes to more rows than one step replays takes the cooperative path", async () => {
-  const { reader, writer, judge, receipt, completeLoads } = fixture();
+/* A whole preparation reads, parses and normalizes every hot row; on an
+   installed registry that is 305 MB, and a controller that rewrites a few
+   hundred rows at once used to send the next preparation through it. */
+test("a preparation after changes to more rows than one step replays replays them in slices on the published reader", async () => {
+  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
   await reader.prepareReadOnlySnapshot();
   const loaded = completeLoads();
   const template = writer.snapshot().file.receipts[receipt]!;
   for (let round = 0; round < 300; round++) {
     writer.mutate((file) => { file.receipts[`replay-bound-${round}`] = { ...template, launchId: `replay-bound-${round}` }; }, false);
   }
+  counts.reads = 0;
+  let slices = 0;
+  const prepared = await reader.prepareReadOnlySnapshot(undefined, { onSlice: () => { slices += 1; } });
+  expect(completeLoads()).toBe(loaded);
+  expect(slices).toBeGreaterThan(0);
+  /* The rows the journal names, plus the receipts' conversations: never the hot set. */
+  expect(counts.reads).toBeLessThan(400);
+  expect(counts.reads).toBeGreaterThanOrEqual(300);
+  const whole = wholeLoad(dataset.filename);
+  const wholeFile = (await whole.prepareReadOnlySnapshot()).file;
+  expect(prepared.revision).toBe(whole.revision());
+  expect(Object.keys(prepared.file.receipts)).toEqual(Object.keys(wholeFile.receipts));
+  for (let round = 0; round < 300; round++) {
+    expect(prepared.file.receipts[`replay-bound-${round}`]).toEqual(wholeFile.receipts[`replay-bound-${round}`]!);
+  }
+}, 60_000);
+
+function wholeLoad(filename: string): SqliteAgentRegistryStore {
+  const store = new SqliteAgentRegistryStore(filename, {
+    normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("the dataset must already exist"); },
+  });
+  stores.push(store);
+  return store;
+}
+
+type SliceProbe = { preparingReader: { sliced?: true } | null; preparedReader: { sliceReplay: unknown } | null };
+const sliceProbe = (store: SqliteAgentRegistryStore) => store as unknown as SliceProbe;
+
+/* A replay held half-applied across a slice boundary must never be what a
+   synchronous read sees: the read finishes it, then sees every commit. */
+test("a synchronous read during a sliced replay finishes the replay and reads its own writes", async () => {
+  const { reader, writer, receipt, completeLoads, dataset } = fixture();
+  await reader.prepareReadOnlySnapshot();
+  const loaded = completeLoads();
+  const template = writer.snapshot().file.receipts[receipt]!;
+  writer.mutate((file) => {
+    for (let index = 0; index < 3_000; index++) file.receipts[`sliced-${index}`] = { ...template, launchId: `sliced-${index}` };
+  }, false);
+  let midReplay: RegistryFile | null = null;
+  let stillReplaying = false;
+  const pending = reader.prepareReadOnlySnapshot(undefined, { onSlice: () => {
+    const probe = sliceProbe(reader);
+    if (midReplay || !probe.preparingReader?.sliced || !probe.preparedReader?.sliceReplay) return;
+    stillReplaying = true;
+    writer.mutate((file) => { file.receipts[receipt]!.clientAttemptId = "written-during-the-replay"; }, false);
+    midReplay = reader.readOnlySnapshot().file;
+    expect(probe.preparedReader.sliceReplay).toBeNull();
+  } });
+  const prepared = await pending;
+  expect(stillReplaying).toBe(true);
+  expect(midReplay!.receipts["sliced-2999"]?.launchId).toBe("sliced-2999");
+  expect(midReplay!.receipts[receipt]!.clientAttemptId).toBe("written-during-the-replay");
+  expect(prepared.file.receipts["sliced-2999"]?.launchId).toBe("sliced-2999");
+  expect(completeLoads()).toBe(loaded);
+  const whole = wholeLoad(dataset.filename);
+  const wholeFile = (await whole.prepareReadOnlySnapshot()).file;
+  const latest = reader.readOnlySnapshot();
+  expect(latest.revision).toBe(whole.revision());
+  expect(Object.keys(latest.file.receipts)).toEqual(Object.keys(wholeFile.receipts));
+  expect(latest.file.receipts[receipt]).toEqual(wholeFile.receipts[receipt]!);
+}, 60_000);
+
+test("closing the store during a sliced replay refuses the preparation and leaves no transaction open", async () => {
+  const { reader, writer, receipt } = fixture();
+  await reader.prepareReadOnlySnapshot();
+  const template = writer.snapshot().file.receipts[receipt]!;
+  writer.mutate((file) => {
+    for (let index = 0; index < 3_000; index++) file.receipts[`closing-${index}`] = { ...template, launchId: `closing-${index}` };
+  }, false);
+  let closed = false;
+  const pending = reader.prepareReadOnlySnapshot(undefined, { onSlice: () => {
+    const probe = sliceProbe(reader);
+    if (closed || !probe.preparedReader?.sliceReplay) return;
+    closed = true;
+    reader.close();
+  } });
+  await expect(pending).rejects.toThrow(/closed/);
+  expect(closed).toBe(true);
+  stores.splice(stores.indexOf(reader), 1);
+  /* The reader's read transaction rolled back: a writer can still checkpoint and commit. */
+  writer.mutate((file) => { file.receipts[receipt]!.clientAttemptId = "after-close"; }, false);
+  expect(writer.snapshot().file.receipts[receipt]!.clientAttemptId).toBe("after-close");
+}, 60_000);
+
+/* A journal that no longer reaches the published view takes the whole
+   preparation, and that preparation parses only what changed: the writer
+   and every reader share one parse per stored row. */
+test("a trimmed journal takes the whole preparation, which reuses the shared parse of every unchanged row", async () => {
+  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
+  const first = await reader.prepareReadOnlySnapshot();
+  const hotRows = counts.reads;
+  expect(hotRows).toBeGreaterThan(500);
+  const loaded = completeLoads();
+  const template = writer.snapshot().file.receipts[receipt]!;
+  for (let round = 0; round < 3; round++) {
+    writer.mutate((file) => { file.receipts[`trimmed-${round}`] = { ...template, launchId: `trimmed-${round}` }; }, false);
+  }
+  const journal = new Database(dataset.filename);
+  try {
+    const last = journal.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+    journal.query("DELETE FROM registry_changes WHERE seq < ?").run(last);
+  } finally { journal.close(); }
+  counts.reads = 0;
+  counts.parses = 0;
   const prepared = await reader.prepareReadOnlySnapshot();
   expect(completeLoads()).toBe(loaded + 1);
-  expect(prepared.file.receipts["replay-bound-299"]?.launchId).toBe("replay-bound-299");
-  expect(prepared.revision).toBe(judge.snapshot().revision);
+  expect(counts.reads).toBeGreaterThanOrEqual(hotRows);
+  expect(counts.parses).toBeLessThan(20);
+  expect(prepared.file.receipts["trimmed-2"]?.launchId).toBe("trimmed-2");
+  expect(Object.keys(prepared.file.receipts)).toEqual([...Object.keys(first.file.receipts), "trimmed-0", "trimmed-1", "trimmed-2"]);
 }, 60_000);
 
 /* About three conversation rows change a minute on an installed registry, and

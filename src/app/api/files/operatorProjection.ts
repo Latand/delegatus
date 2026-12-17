@@ -229,9 +229,16 @@ function filesystemExhausted(): boolean {
   return health.freeBytes !== null && health.freeBytes < STATE_DISK_FULL_FLOOR_BYTES;
 }
 
+/* A collection imports an absent legacy file as an empty collection at
+   revision 0 (`importStateCollection`), and the first read that needs it is
+   what imports it. Both sides of that import show the same rows, so they
+   carry the same signature: otherwise the body built by the read that
+   created the collection is already out of date for the identical read after
+   it. A legacy file still waiting to be imported keeps its own signature. */
 function hotStateSignature(collection: string, legacyFilename: string): string {
   const revision = readStateCollectionRevision(statePath("state.sqlite"), collection);
-  return revision === null ? stateFileSignature(legacyFilename) : `${collection}:sqlite:${revision}`;
+  if (revision !== null) return `${collection}:sqlite:${revision}`;
+  return fs.existsSync(statePath(legacyFilename)) ? stateFileSignature(legacyFilename) : `${collection}:sqlite:0`;
 }
 
 function projectionBaseKey(
@@ -277,7 +284,7 @@ function projectionBaseKey(
       hotStateSignature("reply_suggestions", "reply-suggestions.json"),
       /* The orchestrators' own questions ride beside the tasks: a question
          asked or answered moves no other store. */
-      `seat-decisions:${readStateCollectionRevision(statePath("state.sqlite"), SEAT_DECISIONS_COLLECTION) ?? "none"}`,
+      `seat-decisions:${readStateCollectionRevision(statePath("state.sqlite"), SEAT_DECISIONS_COLLECTION) ?? 0}`,
       /* A tick switched off hands its project's routed asks back to the operator. */
       hotStateSignature("seat_tick_settings", "seat-tick-settings.json"),
       /* Who answers a worker's ask is the project's designated seat

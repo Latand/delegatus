@@ -536,6 +536,28 @@ test("repeated files reads reuse the pure read snapshot and retain ETag behavior
   expect(first.headers.get("server-timing")).toMatch(/files-role-titles;dur=\d+(?:\.\d+)?/);
 });
 
+/* The first read of a fresh state directory imports the absent session-title
+   file as an empty collection. Nothing the body shows changed, so the
+   identical read after it is a hit; it used to miss once and hit only on the
+   third read. */
+test("a collection the first read creates empty keeps the identical next read a hit", async () => {
+  scannedFiles = [];
+  const database = path.join(stateDir, "state.sqlite");
+  expect(readStateCollectionRevision(database, "session_titles")).toBeNull();
+  expect(fs.existsSync(path.join(stateDir, "session-titles.json"))).toBe(false);
+  const first = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(first.status).toBe(200);
+  expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+  expect(readStateCollectionRevision(database, "session_titles")).toBe(0);
+  const second = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(second.headers.get("x-llv-files-projection-cache")).toBe("hit");
+  expect(second.headers.get("etag")).toBe(first.headers.get("etag"));
+  /* A real change to the same collection still rebuilds. */
+  writeSessionTitle(["uuid:codex:created-empty"], "uuid:codex:created-empty", "A title that moves the revision", undefined, "2026-07-12T00:00:00.000Z");
+  const third = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(third.headers.get("x-llv-files-projection-cache")).not.toBe("hit");
+});
+
 test("cached files responses avoid scan copies and keep inline enrichment out of the scan cache", async () => {
   const pathname = path.join(registryRoot, "cached-copy.jsonl");
   scannedFiles = deepFreeze([file(pathname)]) as FileEntry[];
