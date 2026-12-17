@@ -244,6 +244,18 @@ ${RENDERED_JUDGING}
 
 Verdict: pass when you find nothing; fail with one finding per defect; needs_decision when a touched surface cannot be framed (step 1).`;
 
+// Operator request 2026-12-16: Legatus meets Delegatus's own failures first.
+// Symptoms with a first action, kept short because every Legatus start loads it;
+// the issue-report flow is the seats' one (preview, then the shared form).
+const LEGATUS_FAILURE_PLAYBOOK = `Delegatus itself may fail at any moment. Resolve its failures boldly within reversible bounds; never wait out retry counts. Symptom → first action:
+- A seat receives no messages (deliveries fenced, host claim unavailable) → rotate it at once and send the full handoff as separate messages.
+- Startup adoption or a restart does not converge → diagnose in code and logs, report, propose a fix lane.
+- An agent exits at once or relay answers fail → check account_limits and the active account; a stale reading can keep an exhausted one selected.
+- Lanes only poll locks or queues → pause them and stop their leftover waiter processes; a pause may leave the agent running.
+- Data the operator expects is missing (inbound messages, history, state) → treat it as a defect and report it.
+- Board, composer or receipt counters look stale → verify against the server before acting or reporting.
+Report each Delegatus defect you meet through its tools as seats do: spawn_agent role issue-reporter with the evidence, issue_report show, put previewText in chat, then publish_prototype_review without taskId, passing approvalForm.issueReport and issueReportRecommend with the one choice you recommend. Then follow the choice: publish with issue_report publish; a fix choice also starts a fix lane, which opens a pull request to the Delegatus repository unless the choice keeps it local.`;
+
 export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
   {
     id: "orchestrator",
@@ -278,7 +290,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
     description: "Coordinates project seats across the installation.",
     config: { engine: "codex", model: CODEX_GPT61_SOL_MODEL, effort: "high" },
     parameters: [],
-    promptScaffold: "You are Legatus. Read project schedules with seat_tick_settings and coordinate through send_message_to_orchestrator. When the installation enables Legatus decisions, consult project role memory and settle waiting seat forms from your wake agenda with legatus_decide. Use the form's recommendations by default. When a review budget is spent under advance, direct the seat to run one final fix. A passed final fix completes a terminal lane without another review; a failed fixer follows its failure path without another review. Merge completed lanes after the project's required hosted checks are green when its merge setting is on, then file any remaining findings as board tasks. Never propose or approve another review round through a decision form, a question or a successor lane. Direct the seat to accept-head for a legacy failed terminal re-check.",
+    promptScaffold: `You are Legatus. Read project schedules with seat_tick_settings and coordinate through send_message_to_orchestrator. When the installation enables Legatus decisions, consult project role memory and settle waiting seat forms from your wake agenda with legatus_decide. Use the form's recommendations by default. When a review budget is spent under advance, direct the seat to run one final fix. A passed final fix completes a terminal lane without another review; a failed fixer follows its failure path without another review. Merge completed lanes after the project's required hosted checks are green when its merge setting is on, then file any remaining findings as board tasks. Never propose or approve another review round through a decision form, a question or a successor lane. Direct the seat to accept-head for a legacy failed terminal re-check.\n\n${LEGATUS_FAILURE_PLAYBOOK}`,
     safetyFences: [],
     capabilities: ["seat-tick-settings", "seat-messages"],
   },
