@@ -639,7 +639,10 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
       if (scenario === "legacy timeout") {
         attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
       } else if (scenario === "successor") {
-        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" });
+        // A replacement attempt carries its own accounting, never attempt 1's.
+        const successor = { ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" as const };
+        delete successor.accounting;
+        run.attempts.push(successor);
       } else if (scenario === "other park") {
         attempt.error = lane.stateDetail = "An operator decision is required.";
       } else {
@@ -1179,7 +1182,8 @@ test("a surviving engine idle at the cut resumes after the delivery deadline and
     const [attempt, ...others] = loadPipelines()[0]!.runs[0]!.attempts;
     expect(others).toEqual([]);
     expect(attempt!.verdict?.status).toBe("pass");
-    expect(refusals).toHaveLength(1);
+    // One restart continuation, never a second one past the survivor's deadline.
+    expect(refusals.filter(key => key.startsWith("stage-restore-"))).toEqual([reserved.clientMessageId]);
     expect(r.h.spawnInputs).toHaveLength(1);
     expect(r.f.signals).toEqual([]);
     expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
@@ -1232,8 +1236,10 @@ test.each(["grace", "refused"] as const)("retry-stage names when an orphaned sta
       return { state, until, detail: state === "grace" ? "background work (background task b1)" : "a pending stop owns the row" };
     };
     const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
-    expect(retry).toMatchObject({ status: 409, error: expect.stringContaining(new Date(until).toISOString()) });
-    expect(String(retry.error)).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
+    expect(retry.status).toBe(409);
+    const error = String(retry.error);
+    expect(error).toContain(new Date(until).toISOString());
+    expect(error).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
     expect(stops).toEqual([r.f.attempt.conversationId!]);
     const after = loadPipelines()[0]!;
     expect(after.state).toBe("needs_decision");
