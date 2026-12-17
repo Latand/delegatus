@@ -4,7 +4,7 @@ import { claudeMessageProvenance } from "./claudeMessageProvenance";
 import { decodeCodexStructuredUserText } from "./codexStructuredUserText.server";
 import { deliveredMessageOccurrences } from "./deliveredMessageOccurrences";
 import { messageTextDigest } from "./messageTextDigest";
-import type { DeliveredMessageProvenance, MessageOrigin } from "./messageOrigin";
+import type { DeliveredMessageProvenance, LinkedSeatOrigin, MessageOrigin } from "./messageOrigin";
 
 const NO_OCCURRENCE_DIGESTS: ReadonlySet<string> = new Set();
 
@@ -13,6 +13,7 @@ export interface AgentRecordAuthor {
   role: string;
   project?: string;
   conversationId?: string;
+  linkedSeat?: LinkedSeatOrigin;
 }
 
 export interface AuthorEvidenceRecord {
@@ -28,12 +29,14 @@ export interface AuthorEvidenceRecord {
 function authorFromOrigin(origin: MessageOrigin): AgentRecordAuthor {
   return { kind: "agent", role: origin.role ?? "agent",
     ...(origin.project ? { project: origin.project } : {}),
+    ...(origin.linkedSeat ? { linkedSeat: origin.linkedSeat } : {}),
     ...(origin.conversationId ? { conversationId: origin.conversationId } : {}) };
 }
 
 function authorFromProvenance(provenance: DeliveredMessageProvenance): AgentRecordAuthor {
   return { kind: "agent", role: provenance.senderRole ?? "agent",
     ...(provenance.senderProject ? { project: provenance.senderProject } : {}),
+    ...(provenance.linkedSeat ? { linkedSeat: provenance.linkedSeat } : {}),
     ...(provenance.senderConversationId ? { conversationId: provenance.senderConversationId } : {}) };
 }
 
