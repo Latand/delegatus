@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { inspectTree, matchesSnapshot, mountPointsUnder, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
-import { classifyStatus, disposableGeneratedTree, disposableIgnoredPath, keptIgnored, lockCheckoutHead, parseWorktreeList } from "@/lib/pipelines/worktreeSweep";
+import { classifyStatus, disposableGeneratedTree, disposableIgnoredPath, keptIgnored, lockCheckoutHead, parseWorktreeList, releaseBuildOutput } from "@/lib/pipelines/worktreeSweep";
 import { runGit } from "./git";
 import { builtRevision, releaseBuilt } from "./steps";
 import { adoptLegacyTrash, isGatedTrashRow, quarantineTree, reopenGate, restoreGatedTrash, settleGatedTrash } from "./gatedTrash";
@@ -240,7 +240,9 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     const status = await run(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], directory);
     if (status.code !== 0) return { ok: false, changed: ["status unavailable"], ignored: [] as string[], allIgnored: [] as string[] };
     const classified = classifyStatus(status.stdout, true);
-    return { ok: true, changed: classified.changed, ignored: keptIgnored(directory, classified.ignored), allIgnored: classified.ignored };
+    // A release checkout's own build output leaves with the release itself.
+    const own = record.checkout ? classified.ignored.filter(entry => !releaseBuildOutput(directory, entry)) : classified.ignored;
+    return { ok: true, changed: classified.changed, ignored: keptIgnored(directory, own), allIgnored: own };
   };
   const safeTrackedFlags = async (directory: string) => {
     const tagged = await run(["ls-files", "--cached", "-v", "-z"], directory);
