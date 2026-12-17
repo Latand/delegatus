@@ -46,7 +46,10 @@ def _identity():
 
 HOST, ACCOUNT = _identity()
 MIN_FREE = 32 * 1024**3
-IDLE_DAYS = 7
+# A project cache, and a build or package bucket inside one, is removed after
+# this many hours without a job. With one cache per branch, a 7-day limit
+# filled the runner's disk in two days.
+IDLE_HOURS = 6
 SLOTS = 2
 LIGHT_SLOTS = 2
 PODMAN = "/usr/bin/podman"
@@ -438,7 +441,7 @@ def admission(key, job, pool, announce, budget=3600):
 
 def prune():
     cleared = 0
-    cutoff = time.time() - 86400 * IDLE_DAYS
+    cutoff = time.time() - 3600 * IDLE_HOURS
     for folder in (ROOT / "cache").iterdir():
         if not PROJECT.fullmatch(folder.name) or folder.is_symlink():
             continue
@@ -526,7 +529,7 @@ def cache_args(cfg, cache, dst, guest_mounts=None):
         require(bucket.resolve() == bucket, "unexpected cache folder")
         for old in bucket.iterdir():
             if (not old.is_symlink() and old.is_dir() and re.fullmatch(r"(?:[0-9a-f]{20}|[0-9a-f]{64})", old.name)
-                    and old.stat().st_mtime < time.time() - 86400 * IDLE_DAYS and old.stat().st_uid == os.getuid()):
+                    and old.stat().st_mtime < time.time() - 3600 * IDLE_HOURS and old.stat().st_uid == os.getuid()):
                 make_removable(old)
                 shutil.rmtree(old)
     args = ["-v", str(packages) + ":/cache:rw"]
@@ -758,6 +761,10 @@ def run(cfg, sizes, total, info, announce, project_lease, slot):
         if cfg.get("light"):
             (run_dir / "light").touch(exist_ok=False)
         directory(cache)
+        # Mark the cache in use at the start and again at the end (finally
+        # below), so prune() only ever sees the age of a cache no job touched.
+        if not cfg["transient"]:
+            os.utime(cache, None)
         objects = directory(cache / "source")
         incoming = directory(run_dir / "incoming")
         workspace = directory(run_dir / "work")

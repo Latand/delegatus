@@ -38,6 +38,16 @@ the current release ships none, so it stays in history.
 | `56db00de6f4493b1` | 2026-12-16 18:58 | yes | yes |
 | `4b372cbfaae3fc67` | 2026-12-16 20:16 | yes | yes (current) |
 
+Next release, built from this repository and installed after its pull request
+merges: `201f4f83d22c09b4` (client and runner). It is the first release that
+reads `runner.json` on both sides. The runner removes a project cache, and a
+build or package bucket inside one, after 6 hours without a job
+(`IDLE_HOURS` in `serve.py`; it was 7 days), and every job marks its cache as
+used when it starts and again when it ends. The dispatch lock, the
+waiting-ticket check, the project lease and the recheck under that lease
+still keep any cache a job holds or waits for. The protocol `VERSION` is
+unchanged.
+
 The imported files differ from the installed releases in four places only, so
 that the repository carries no host configuration:
 
@@ -131,12 +141,16 @@ Each file runs in its own process with fresh `HOME` and `TMPDIR`:
 ```sh
 python3 -I tools/dg-run/tests/test_client.py
 python3 -I tools/dg-run/tests/test_server_identity.py
+python3 -I tools/dg-run/tests/test_prune.py
 ```
 
 `test_client.py` runs the real `dg-run` script with only its SSH child
 replaced by `tests/fake_runner.py`, which speaks the same protocol. On the
 runner itself: `dg-run -p <name> --light -- python3 -I dg-run/tests/test_client.py`
 from a directory holding a copy of this folder.
+
+`test_prune.py` loads `serve.py` against a private state folder with a frozen
+clock and checks which caches `prune()` removes and that a job touches its cache.
 
 `test_integration.py` compares the installed release with this copy against
 the current runner (`status`, and `--light -- true` under project
