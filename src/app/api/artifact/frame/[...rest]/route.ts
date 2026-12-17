@@ -235,8 +235,11 @@ async function getFrame(req: NextRequest, deadline: number): Promise<NextRespons
     const targetProject = projectForCwd(path.dirname(real));
     const scope = store && session ? workspaceScope(store, session.memberId) : null;
     /* A report the metadata route admitted for a task (stage scratch, an
-       evidence folder) carries that task's project, signed with the grant. */
-    if (!scope || !(scope.canReadFile(targetProject) || (grant.workspaceProject !== null && scope.canReadFile(grant.workspaceProject))))
+       evidence folder) carries that task's project, signed with the grant.
+       It answers only for files of the report's own folder project: a
+       subfolder that is another project keeps its own rule. */
+    const signedProject = grant.workspaceProject !== null && targetProject === projectForCwd(directory) ? grant.workspaceProject : null;
+    if (!scope || !(scope.canReadFile(targetProject) || (signedProject !== null && scope.canReadFile(signedProject))))
       return refuse(403, "workspace file access was revoked");
   }
 
