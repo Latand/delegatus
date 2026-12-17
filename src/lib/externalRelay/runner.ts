@@ -1314,6 +1314,8 @@ export async function runClaimedRequest(
         if (!await lease.ack()) return null;
         await inbound?.dispose();
         inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
+          // An owner Codex session reads a video by its path (Video Understanding or its own digest).
+          ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
           authorize: () => { if (leaseUnavailable || releaseRequested || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409); } });
         callAbort.signal.throwIfAborted();
@@ -1427,7 +1429,7 @@ export async function runClaimedRequest(
         const turnInbound = !conversation || rounds === 1 ? inbound : null;
         const agentPrompt = persistentPrompt + (!owner && turnInbound?.prompt ? "\n" + turnInbound.prompt : "");
         const roundDirectory = loop ? path.join(runDir, `round-${rounds}`) : runDir;
-        const inputFiles = [...(turnInbound?.files ?? []), ...(toolMedia?.files ?? [])];
+        const inputFiles = [...(turnInbound?.files ?? []), ...(turnInbound?.videoFrames ?? []), ...(toolMedia?.files ?? [])];
         let inputFile: string | undefined;
         if (!owner && target.engine === "claude" && inputFiles.length) {
           await fs.promises.mkdir(roundDirectory, { recursive: true, mode: 0o700 });

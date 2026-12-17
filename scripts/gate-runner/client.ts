@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
+import { bounds, callers, describe, expired, type Bound } from "./callers";
 import { envClass } from "./env-classes";
 import { LOAD_PROBE, localAdmission, parseLoad, saturationReason } from "./load";
 
@@ -247,15 +248,40 @@ function sshArgs(alias: string, command: string, extra: string[] = []): string[]
   return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=no", ...extra, alias, command];
 }
 
+const UNRESOLVED = "the runner's host name does not resolve";
+/** A name lookup that fails is usually this machine's resolver catching up
+ * (a network change, a restarted resolver), so it is asked again after 1 and
+ * 3 s before the command runs here. Tests shorten the waits. */
+function resolveRetries(env: Env): number[] {
+  const wait = Number(env.LLV_GATE_RUNNER_RESOLVE_RETRY_MS);
+  return env.LLV_GATE_RUNNER_RESOLVE_RETRY_MS && wait >= 0 ? [wait, wait] : [1_000, 3_000];
+}
+/** One SSH command bounded at 10 s, asked again while the host name does not
+ * resolve. The reason says how often and for how long it was asked. */
+export function sshProbe(env: Env, alias: string, command: string): { ok: true; stdout: string } | { ok: false; reason: string; unresolved: boolean } {
+  const started = Date.now(), waits = resolveRetries(env);
+  for (let tries = 1; ; tries++) {
+    const result = spawnSync(sshCommand(env), sshArgs(alias, command), { encoding: "utf8", timeout: 10_000, env: process.env });
+    if (result.status === 0) return { ok: true, stdout: result.stdout ?? "" };
+    const reason = sshFailure(result.status, String(result.stderr ?? ""), !!result.error);
+    if (!reason.endsWith(UNRESOLVED)) return { ok: false, reason, unresolved: false };
+    const wait = waits[tries - 1];
+    if (wait === undefined) return { ok: false, reason: `${reason} on this machine (asked ${tries} times over ${Math.round((Date.now() - started) / 1000)} s)`, unresolved: true };
+    Bun.sleepSync(wait);
+  }
+}
+
 export function health(env: Env, alias: string, now = Date.now()): Health {
   const cached = readHealth(env);
   if (cached?.unhealthyUntil && cached.unhealthyUntil > now) return { ...cached, healthy: false, reason: `marked unhealthy after a failed run (${cached.reason ?? "no reason recorded"}) until ${new Date(cached.unhealthyUntil).toISOString().slice(11, 16)}Z` };
   if (cached && !cached.unhealthyUntil && now - cached.checkedAt < HEALTH_TTL_MS && now >= cached.checkedAt) return cached;
-  const result = spawnSync(sshCommand(env), sshArgs(alias, PROBE), { encoding: "utf8", timeout: 10_000, env: process.env });
-  const answer: Health = result.status === 0
-    ? { checkedAt: now, ...parseProbe(result.stdout ?? "", Bun.version) }
-    : { checkedAt: now, healthy: false, reason: sshFailure(result.status, String(result.stderr ?? ""), !!result.error) };
-  writeHealth(env, answer);
+  const result = sshProbe(env, alias, PROBE);
+  const answer: Health = result.ok
+    ? { checkedAt: now, ...parseProbe(result.stdout, Bun.version) }
+    : { checkedAt: now, healthy: false, reason: result.reason };
+  // An unresolved name is this machine's state, not the runner's: the next
+  // call asks again instead of reading a cached refusal for a minute.
+  if (result.ok || !result.unresolved) writeHealth(env, answer);
   return answer;
 }
 
@@ -348,11 +374,12 @@ function trustNoStat(root: string, env: Env): void {
 
 // ---------------------------------------------------------------- privacy
 
+type CacheEntry = { ok: boolean; at: number; line?: string };
 function privacyKey(parts: string[]): string { return createHash("sha256").update(parts.join("\0")).digest("hex"); }
-function readPrivacyCache(env: Env): Record<string, { ok: boolean; at: number; line?: string }> {
+function readPrivacyCache(env: Env): Record<string, CacheEntry> {
   try { return JSON.parse(fs.readFileSync(path.join(cacheDirectory(env), "privacy-cache.json"), "utf8")); } catch { return {}; }
 }
-function writePrivacyCache(env: Env, cache: Record<string, { ok: boolean; at: number; line?: string }>): void {
+function writePrivacyCache(env: Env, cache: Record<string, CacheEntry>): void {
   try {
     const entries = Object.entries(cache).sort((a, b) => b[1].at - a[1].at).slice(0, PRIVACY_ENTRIES);
     const file = path.join(cacheDirectory(env), "privacy-cache.json"), next = `${file}.${process.pid}.next`;
@@ -362,13 +389,131 @@ function writePrivacyCache(env: Env, cache: Record<string, { ok: boolean; at: nu
   } catch { /* uncached */ }
 }
 
-function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
+/** Everything outside the tree that the gate's verdict depends on: the known
+ * values by content and every other privacy setting by value. The committed
+ * catalog is part of the tree. */
+function privacySettingsDigest(env: Env): string {
   const knownValues = env.LLV_PRIVACY_KNOWN_VALUES_FILE;
   let digest = "none";
   try { if (knownValues) digest = createHash("sha256").update(fs.readFileSync(knownValues)).digest("hex"); } catch { digest = "unreadable"; }
-  const inline = createHash("sha256").update(`${env.LLV_PRIVACY_KNOWN_VALUES ?? ""}\0${env.LLV_PRIVACY_KNOWN_VALUES_FORMAT ?? ""}`).digest("hex");
-  return privacyKey([tree.kind, shipment.commit, shipment.head ?? "", shipment.base ?? shipment.parent ?? "", shipment.prerequisite, digest, inline]);
+  // The scan sets the fingerprint catalog to the captured tree's own.
+  const others = Object.keys(env).filter(name => name.startsWith("LLV_PRIVACY_") && !["LLV_PRIVACY_KNOWN_VALUES_FILE", "LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE"].includes(name)).sort();
+  return privacyKey([digest, ...others.map(name => `${name}=${env[name] ?? ""}`)]);
 }
+
+/** Where the lane's changes start: the merge base with main, or an export's parent. */
+function scanBase(tree: Tree, shipment: Shipment): string | null {
+  if (tree.kind === "export") return shipment.parent ?? null;
+  const mergeBase = git(["--git-dir", shipment.gitDir, "merge-base", shipment.head!, shipment.base!], { env: gitEnvironment(process.env) });
+  return mergeBase.ok ? mergeBase.out : null;
+}
+
+/** The verdict's subject: the captured commit (its tree and head), where the
+ * lane starts, and the privacy settings. Main's tip and the mirror's are left
+ * out: what they exclude from the bundle is public, and a push whose phases
+ * fetch main in between asks about the same tree. */
+function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
+  return privacyKey(["v2", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env)]);
+}
+
+/** Files the tree's own gate reads to reach a verdict besides its subject:
+ * its import closure (checked by a test), its catalog and its dependencies. */
+const GATE_INPUT = /^(?:scripts\/(?:generate-)?privacy-[^/]+|src\/lib\/privacy\/.+|src\/lib\/environmentIsolation\.ts|package\.json|bun\.lock)$/;
+export const isGateInput = (name: string) => GATE_INPUT.test(name);
+
+/** Text whose verdict depends only on its name, its bytes, the gate and the
+ * known values: no media kind (whose provenance reads other files), no
+ * vendored file (whose exemptions read the vendor root) and nothing a media
+ * signature could claim. Its pass is reusable under the same gate and values. */
+const REUSABLE_TEXT = new Set([".cjs", ".css", ".csv", ".js", ".json", ".jsx", ".lock", ".md", ".mdx", ".mjs", ".py", ".sh", ".sql", ".toml", ".ts", ".tsx", ".txt", ".xml", ".yaml", ".yml"]);
+export function reusableText(name: string, head: Buffer): boolean {
+  if (name.startsWith("vendor/") || !REUSABLE_TEXT.has(path.extname(name).toLowerCase())) return false;
+  const prefix = head.subarray(0, 12);
+  if (prefix.some(byte => !(byte === 0x09 || byte === 0x0a || byte === 0x0d || (byte >= 0x20 && byte <= 0x7e)))) return false;
+  const text = prefix.toString("latin1");
+  return !/^(?:BM|II|MM|ID3|RIFF|GIF8)/.test(text) && text.slice(4, 8) !== "ftyp";
+}
+function fileHead(file: string): Buffer | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const buffer = Buffer.alloc(12);
+    return buffer.subarray(0, fs.readSync(fd, buffer, 0, 12, 0));
+  } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** Names and blobs that passed a whole scan, per gate and privacy settings.
+ * A later scan reads a file again only when its blob under that name never
+ * passed: a lane's next commit, or the next phase of a push, scans what it
+ * changed. Commit messages and identities are read again every time. */
+type PassLedger = Record<string, { at: number; pairs: string[] }>;
+const PASS_KEYS = 32, PASS_PAIRS = 50_000;
+function readPasses(env: Env): PassLedger {
+  try { return JSON.parse(fs.readFileSync(path.join(cacheDirectory(env), "privacy-passes.json"), "utf8")); } catch { return {}; }
+}
+function recordPasses(env: Env, key: string, pairs: string[], now = Date.now()): void {
+  if (!pairs.length) return;
+  try {
+    const ledger = readPasses(env);
+    const merged = [...new Set([...pairs, ...(ledger[key]?.pairs ?? [])])].slice(0, PASS_PAIRS);
+    ledger[key] = { at: now, pairs: merged };
+    const entries = Object.entries(ledger).sort((a, b) => b[1].at - a[1].at).slice(0, PASS_KEYS);
+    const file = path.join(cacheDirectory(env), "privacy-passes.json"), next = `${file}.${process.pid}.next`;
+    fs.mkdirSync(cacheDirectory(env), { recursive: true });
+    fs.writeFileSync(next, JSON.stringify(Object.fromEntries(entries)));
+    fs.renameSync(next, file);
+  } catch { /* the next scan reads everything */ }
+}
+
+/** One scan per subject at a time: the phases of one push (and several
+ * agents on one lane) capture the same tree within seconds of each other. The
+ * first claims the subject; the others wait for its cached answer. */
+type Flight = { owner: true; release: () => void } | { owner: false; entry: CacheEntry } | { owner: false; waited: number };
+async function claimScan(env: Env, key: string, until: number, signal?: AbortSignal): Promise<Flight> {
+  const dir = path.join(cacheDirectory(env), "privacy-scans");
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return { owner: true, release: () => {} }; }
+  const file = path.join(dir, `${key}.lock`);
+  const self = `${process.pid} ${processStart(process.pid) ?? "?"}`;
+  const started = Date.now();
+  for (;;) {
+    try {
+      fs.writeFileSync(file, self, { flag: "wx" });
+      const release = () => { try { if (fs.readFileSync(file, "utf8") === self) fs.rmSync(file); } catch { /* gone */ } };
+      // The previous holder writes its answer before it lets go.
+      const answered = readPrivacyCache(env)[key];
+      if (answered && answered.line !== PRIVACY_SLOT_UNAVAILABLE) { release(); return { owner: false, entry: answered }; }
+      return { owner: true, release };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return { owner: true, release: () => {} };
+    }
+    const hit = readPrivacyCache(env)[key];
+    if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return { owner: false, entry: hit };
+    let holder = "";
+    try { holder = fs.readFileSync(file, "utf8"); } catch { continue; }
+    const [pid, start] = holder.split(" ");
+    if (!pid || processStart(Number(pid)) !== start) {
+      // The holder is gone without an answer: the next claim scans.
+      try { if (fs.readFileSync(file, "utf8") === holder) fs.rmSync(file); } catch { /* raced */ }
+      continue;
+    }
+    if (Date.now() >= until || signal?.aborted) return { owner: false, waited: Date.now() - started };
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
+function processStart(pid: number): string | null {
+  if (!Number.isSafeInteger(pid) || pid < 1) return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "latin1");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
+  } catch { return null; }
+}
+
+/** What a caller learns about a scan in progress: main reports a stop that
+ * arrives during it with these. */
+export interface ScanProgress { startedAt?: number; budget?: ScanBudget }
+/** A TERM or INT this client itself received, recorded by main's handlers. */
+let clientStop: NodeJS.Signals | null = null;
+export function noteClientStop(signal: NodeJS.Signals): void { clientStop ??= signal; }
 
 /** The tree's own privacy gate, here, before anything leaves this machine.
  *
@@ -379,61 +524,131 @@ function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
  * earlier version a later commit replaced or deleted) and every path name it
  * carries are scanned as well. The cache key names only object ids, so an
  * edit made after capture can neither change the subject nor seed an entry. */
-export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; line: string; unfinished?: true }> {
+export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?: AbortSignal, progress: ScanProgress = {}): Promise<{ ok: true } | { ok: false; line: string; unfinished?: true }> {
   let key = shipmentPrivacyKey(tree, shipment, env);
   const hit = readPrivacyCache(env)[key];
   if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
-  const budget = scanBudgetMs(env);
-  let slot;
-  if (tree.kind === "git" && env.CI === undefined) {
-    try { slot = await installedPrivacyAdmission()?.(asProcessEnv(env), signal); }
-    catch { return { ok: false, line: PRIVACY_SLOT_UNAVAILABLE, unfinished: true }; }
+  const chain = callers();
+  const budget = scanBudget(env, Date.now(), bounds(chain));
+  progress.budget = budget;
+  progress.startedAt = Date.now();
+  const flight = await claimScan(env, key, progress.startedAt + budget.ms, signal);
+  // Waiting for a concurrent scan spends this caller's budget.
+  const left = Math.max(0, budget.ms - (Date.now() - progress.startedAt));
+  if (!flight.owner) {
+    if ("entry" in flight) return flight.entry.ok ? { ok: true } : { ok: false, line: flight.entry.line ?? "refused" };
+    return { ok: false, line: `a concurrent scan of the same tree did not finish within ${Math.round(flight.waited / 1000)} s (${budget.source})`, unfinished: true };
   }
-  let verdict: ScanVerdict;
   try {
-    // Catalog files may have refreshed while waiting for machine admission.
-    if (slot) key = shipmentPrivacyKey(tree, shipment, env);
-    verdict = scanShipment(tree, shipment, env, Date.now() + budget, budget, slot?.fd);
-  } finally { slot?.release(); }
-  // A configuration error, an unreadable capture or a scan that ran out of
-  // time says nothing about the tree.
-  if (verdict.ok || verdict.cacheable) {
-    const cache = readPrivacyCache(env);
-    cache[key] = { ok: verdict.ok, at: Date.now(), ...(verdict.ok ? {} : { line: verdict.line }) };
-    writePrivacyCache(env, cache);
-  }
-  return verdict.ok ? { ok: true } : { ok: false, line: verdict.line, ...(verdict.unfinished ? { unfinished: true as const } : {}) };
+    let slot;
+    if (tree.kind === "git" && env.CI === undefined) {
+      try { slot = await installedPrivacyAdmission()?.(asProcessEnv(env), signal); }
+      catch { return { ok: false, line: PRIVACY_SLOT_UNAVAILABLE, unfinished: true }; }
+    }
+    let verdict: ScanVerdict;
+    try {
+      // Catalog files may have refreshed while waiting for machine admission.
+      if (slot) key = shipmentPrivacyKey(tree, shipment, env);
+      progress.startedAt = Date.now();
+      verdict = await scanShipment(tree, shipment, env, { until: progress.startedAt + left, budget, startedAt: progress.startedAt, slotFd: slot?.fd, signal });
+    } finally { slot?.release(); }
+    // A configuration error, an unreadable capture or a scan that ran out of
+    // time says nothing about the tree.
+    if (verdict.ok || verdict.cacheable) {
+      const cache = readPrivacyCache(env);
+      cache[key] = { ok: verdict.ok, at: Date.now(), ...(verdict.ok ? {} : { line: verdict.line }) };
+      writePrivacyCache(env, cache);
+    }
+    return verdict.ok ? { ok: true } : { ok: false, line: verdict.line, ...(verdict.unfinished ? { unfinished: true as const } : {}) };
+  } finally { flight.release(); }
 }
 
-/** How long the scan may take. The tree's own gate needs about 150
- * CPU-seconds for a large lane, longer on a busy machine (§8.12), so it gets
- * what is left of the push budget less a minute for the run, or the
- * publication budget when there is none. Tests shorten it. */
-export function scanBudgetMs(env: Env, now = Date.now()): number {
+export interface ScanBudget { ms: number; source: string }
+/** The tree's own gate needs about 150 CPU-seconds for a large lane, longer
+ * on a busy machine (§8.12). It gets what is left of the push budget less a
+ * minute, or 15 minutes without one; inside a caller that ends the command
+ * at a deadline of its own (an owned run, a `timeout`), at most half of what
+ * that caller has left, so the deadline never lands inside the scan and a
+ * fallback here keeps the other half. Tests set it outright. */
+export function scanBudget(env: Env, now = Date.now(), enclosing: Bound[] = []): ScanBudget {
   const override = Number(env.LLV_GATE_RUNNER_SCAN_TIMEOUT_MS);
-  if (override > 0) return override;
+  if (override > 0) return { ms: override, source: "LLV_GATE_RUNNER_SCAN_TIMEOUT_MS" };
+  let budget: ScanBudget = { ms: 15 * 60_000, source: "the default budget" };
   const deadline = Number(env.LLV_GATE_PUSH_DEADLINE);
-  if (env.LLV_GATE_PUSH_DEADLINE && Number.isFinite(deadline)) return Math.max(30_000, Math.floor(deadline - now - 60_000));
-  return 15 * 60_000;
+  if (env.LLV_GATE_PUSH_DEADLINE && Number.isFinite(deadline)) budget = { ms: Math.max(30_000, Math.floor(deadline - now - 60_000)), source: "the push deadline less a minute" };
+  for (const bound of enclosing) {
+    const half = Math.max(10_000, Math.floor((bound.endsAt - now) / 2));
+    if (half < budget.ms) budget = { ms: half, source: `half of what the enclosing ${bound.label} had left` };
+  }
+  return budget;
 }
+export function scanBudgetMs(env: Env, now = Date.now()): number { return scanBudget(env, now).ms; }
 
 type ScanVerdict = { ok: true } | { ok: false; line: string; cacheable: boolean; unfinished?: true };
+interface ScanOptions { until: number; budget: ScanBudget; startedAt: number; slotFd?: number; signal?: AbortSignal }
+type Ended = { kind: "exit"; code: number | null; signal: NodeJS.Signals | null; output: string } | { kind: "budget" } | { kind: "cancelled" };
 
-function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, budget: number, slotFd?: number): ScanVerdict {
+const OUTPUT_TAIL = 4 * 1024 * 1024;
+/** The gate as a child this client waits for without blocking its own event
+ * loop, so a stop this client receives is seen and attributed while the scan
+ * runs. The client ends the child only at its budget or on cancellation. */
+function runGate(argv: string[], cwd: string, env: Env, until: number, slotFd: number | undefined, signal?: AbortSignal): Promise<Ended> {
+  return new Promise(resolve => {
+    const child = spawn(argv[0]!, argv.slice(1), { cwd, env: asProcessEnv(env), stdio: ["ignore", "pipe", "pipe", ...(slotFd === undefined ? [] : [slotFd])] });
+    let output = "", ended: "budget" | "cancelled" | null = null;
+    const keep = (chunk: Buffer) => { output += chunk.toString("utf8"); if (output.length > OUTPUT_TAIL) output = output.slice(-OUTPUT_TAIL); };
+    child.stdout!.on("data", keep);
+    child.stderr!.on("data", keep);
+    const stop = (why: "budget" | "cancelled") => { if (ended) return; ended = why; try { child.kill("SIGKILL"); } catch { /* gone */ } };
+    const timer = setTimeout(() => stop("budget"), Math.max(0, until - Date.now()));
+    const abort = () => stop("cancelled");
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    let settled = false;
+    const finish = (value: Ended) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      resolve(value);
+    };
+    // A gate that could not start is no verdict on the tree.
+    child.once("error", error => finish({ kind: "exit", code: 70, signal: null, output: `${output}\nthe gate could not start: ${error.message}` }));
+    child.once("close", (code, killed) => finish(ended ? { kind: ended } : { kind: "exit", code, signal: killed, output }));
+  });
+}
+
+async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: ScanOptions): Promise<ScanVerdict> {
+  const { until, budget, startedAt, slotFd, signal } = options;
   const scratch = fs.mkdtempSync(path.join(path.dirname(shipment.gitDir), "privacy-"));
   try {
     const base = gitEnvironment(process.env);
     const captured = (args: string[], options: { env?: Env; input?: string } = {}) => git(["--git-dir", shipment.gitDir, ...args], { env: { ...base, ...options.env }, input: options.input });
-    let from: string;
-    if (tree.kind === "git") {
-      const mergeBase = captured(["merge-base", shipment.head!, shipment.base!]);
-      if (!mergeBase.ok) return { ok: false, line: "no merge base with origin/main", cacheable: false };
-      from = mergeBase.out;
-    } else from = shipment.parent!;
+    const from = scanBase(tree, shipment);
+    if (!from) return { ok: false, line: "no merge base with origin/main", cacheable: false };
+
+    // What earlier whole scans under the same gate and settings passed.
+    const listing = captured(["ls-tree", "-r", "-z", shipment.tree]);
+    if (!listing.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
+    const entries = new Map<string, { mode: string; blob: string }>();
+    for (const entry of listing.out.split("\0").filter(Boolean)) {
+      const match = /^(\d+) blob ([0-9a-f]+)\t([^]*)$/.exec(entry);
+      if (match) entries.set(match[3]!, { mode: match[1]!, blob: match[2]! });
+    }
+    const gateInputs = [...entries].filter(([name]) => isGateInput(name)).sort(([a], [b]) => a.localeCompare(b)).map(([name, entry]) => `${entry.mode} ${entry.blob}\t${name}`);
+    const ledgerKey = privacyKey(["passes-v1", privacyKey(gateInputs), privacySettingsDigest(env)]);
+    const passed = new Set(readPasses(env)[ledgerKey]?.pairs ?? []);
+    const pairs: string[] = [];
+    const reusable = (name: string, blob: string, mode: string, file: string) => {
+      if (mode !== "100644" && mode !== "100755") return;
+      const head = fileHead(file);
+      if (head && reusableText(name, head)) pairs.push(`${blob}\t${name}`);
+    };
 
     // 1. The captured tree, checked out from the capture's objects.
     const scan = path.join(scratch, "tree");
     let gateArgs: string[];
+    let subject: string[];
     if (tree.kind === "git") {
       if (!git(["init", "--quiet", scan], { env: base }).ok) return { ok: false, line: "the capture could not be checked out for the scan", cacheable: false };
       fs.writeFileSync(path.join(scan, ".git", "objects", "info", "alternates"), `${path.join(shipment.gitDir, "objects")}\n${shipment.objects}\n`);
@@ -441,44 +656,59 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
       if (!scanGit(["update-ref", "--no-deref", "HEAD", shipment.head!]).ok || !scanGit(["read-tree", "--reset", "-u", shipment.tree]).ok) {
         return { ok: false, line: "the capture could not be checked out for the scan", cacheable: false };
       }
-      gateArgs = ["--repository", scan, "--base", from, "--check-commits", "--require-known-values"];
+      // The gate's own selection: what the lane's commits changed and what
+      // the captured tree changes on top of its head.
+      const committed = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", from, shipment.head!]);
+      const uncommitted = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", shipment.head!, shipment.tree]);
+      if (!committed.ok || !uncommitted.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
+      subject = [...new Set([...committed.out.split("\0"), ...uncommitted.out.split("\0")].filter(Boolean))];
+      const unread = subject.filter(name => !passed.has(`${entries.get(name)?.blob}\t${name}`));
+      if (!passed.size) gateArgs = ["--repository", scan, "--base", from, "--check-commits", "--require-known-values"];
+      else {
+        // Every commit's message and identity are read again; only files
+        // whose blob already passed under this name are left out.
+        const placeholder = path.join(scratch, "no-unread-file.txt");
+        fs.writeFileSync(placeholder, "");
+        gateArgs = ["--repository", scan, "--base", from, "--check-commits", "--require-known-values", "--paths", ...(unread.length ? unread.map(name => path.join(scan, name)) : [placeholder])];
+      }
     } else {
       fs.mkdirSync(scan);
       const checkout = captured(["read-tree", "--reset", "-u", shipment.tree], { env: { GIT_WORK_TREE: scan, GIT_INDEX_FILE: path.join(scratch, "index") } });
       if (!checkout.ok) return { ok: false, line: "the capture could not be checked out for the scan", cacheable: false };
-      gateArgs = shipment.changed.length ? ["--repository", scan, "--require-known-values", "--paths", ...shipment.changed] : [];
+      subject = shipment.changed;
+      const unread = subject.filter(name => !passed.has(`${entries.get(name)?.blob}\t${name}`));
+      gateArgs = unread.length ? ["--repository", scan, "--require-known-values", "--paths", ...unread] : [];
     }
-    const unfinished = (): ScanVerdict => ({ ok: false, line: `it did not finish within ${Math.round(budget / 1000)} s`, cacheable: false, unfinished: true });
-    const gate = (args: string[]): ScanVerdict => {
-      const left = until - Date.now();
-      if (left <= 0) return unfinished();
-      const result = spawnSync(process.execPath, [path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], {
-        cwd: scan, encoding: "utf8", timeout: left, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "pipe", ...(slotFd === undefined ? [] : [slotFd])],
-        env: asProcessEnv({ ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
-          LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }),
-      });
-      if (result.status === 0) return { ok: true };
-      if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" || Date.now() >= until) return unfinished();
-      const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-      const line = output.split("\n").map(text => text.trim()).filter(Boolean).at(-1) ?? `exit ${result.status ?? result.signal}`;
-      if (result.status === 75 || line === PRIVACY_SLOT_UNAVAILABLE) return { ok: false, line: line.slice(0, 200), cacheable: false, unfinished: true };
-      return { ok: false, line: line.slice(0, 200), cacheable: result.status === 1 && !/configuration_error/.test(output) };
+    const unfinished = (): ScanVerdict => ({ ok: false, line: `it did not finish within ${Math.round(budget.ms / 1000)} s (${budget.source})`, cacheable: false, unfinished: true });
+    const gate = async (args: string[]): Promise<ScanVerdict> => {
+      if (until - Date.now() <= 0) return unfinished();
+      const ended = await runGate([process.execPath, path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], scan,
+        { ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
+          LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }, until, slotFd, signal);
+      if (ended.kind === "cancelled") return { ok: false, line: "the scan was cancelled", cacheable: false, unfinished: true };
+      if (ended.kind === "budget") return unfinished();
+      if (ended.code === 0) return { ok: true };
+      if (ended.signal) return outsideStop(ended.signal, startedAt);
+      const line = ended.output.split("\n").map(text => text.trim()).filter(Boolean).at(-1) ?? `exit ${ended.code}`;
+      if (ended.code === 75 || line === PRIVACY_SLOT_UNAVAILABLE) return { ok: false, line: line.slice(0, 200), cacheable: false, unfinished: true };
+      return { ok: false, line: line.slice(0, 200), cacheable: ended.code === 1 && !/configuration_error/.test(ended.output) };
     };
     if (gateArgs.length) {
-      const verdict = gate(gateArgs);
+      const verdict = await gate(gateArgs);
       if (!verdict.ok) return verdict;
+    }
+    for (const name of subject) {
+      const entry = entries.get(name);
+      if (entry) reusable(name, entry.blob, entry.mode, path.join(scan, name));
     }
 
     // 2. What else the bundle carries: blobs outside that scan, and every name.
     const scanned = new Set<string>();
     const changed = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", from, shipment.commit]);
-    const listing = captured(["ls-tree", "-r", "-z", shipment.tree]);
-    if (!changed.ok || !listing.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
-    const changedPaths = new Set(changed.out.split("\0").filter(Boolean));
-    for (const entry of listing.out.split("\0").filter(Boolean)) {
-      const match = /^\d+ blob ([0-9a-f]+)\t([^]*)$/.exec(entry);
-      if (match && changedPaths.has(match[2]!)) scanned.add(match[1]!);
+    if (!changed.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
+    for (const name of changed.out.split("\0").filter(Boolean)) {
+      const entry = entries.get(name);
+      if (entry) scanned.add(entry.blob);
     }
     const tips = tree.kind === "git" ? ["refs/gate/tree", "refs/gate/head"] : ["refs/gate/tree"];
     const objects = captured(["rev-list", "--objects", ...tips, "--not", shipment.prerequisite, ...(tree.kind === "git" ? ["refs/gate/base"] : [])]);
@@ -498,7 +728,7 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
     const unscanned: [string, string][] = [];
     for (const match of named) {
       if (match[2]) names.add(match[2]);
-      if (blobs.has(match[1]!) && !scanned.has(match[1]!)) unscanned.push([match[1]!, match[2]!]);
+      if (blobs.has(match[1]!) && !scanned.has(match[1]!) && !passed.has(`${match[1]}\t${match[2]}`)) unscanned.push([match[1]!, match[2]!]);
     }
     const history = path.join(scratch, "history");
     const extra = path.join(history, "names.txt");
@@ -507,6 +737,7 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
     // One layer per reuse of a name, so each blob keeps the name it travelled under.
     const layers: string[][] = [];
     const taken: Set<string>[] = [];
+    const written: [string, string, string][] = [];
     for (const [id, name] of unscanned) {
       if (name.split("/").some(segment => segment === "" || segment === "." || segment === ".." || segment === ".git")) return { ok: false, line: "the bundle carries an unsafe path name", cacheable: true };
       let layer = taken.findIndex(set => !set.has(name));
@@ -518,16 +749,38 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, body.stdout);
       layers[layer]!.push(target);
+      written.push([id, name, target]);
     }
-    if (!layers.length) return gate(["--repository", history, "--require-known-values", "--paths", extra]);
-    for (const [index, files] of layers.entries()) {
-      const verdict = gate(["--repository", path.join(history, `layer-${index}`), "--require-known-values", "--paths", ...files, ...(index === 0 ? [extra] : [])]);
+    if (!layers.length) {
+      const verdict = await gate(["--repository", history, "--require-known-values", "--paths", extra]);
       if (!verdict.ok) return verdict;
     }
+    for (const [index, files] of layers.entries()) {
+      const verdict = await gate(["--repository", path.join(history, `layer-${index}`), "--require-known-values", "--paths", ...files, ...(index === 0 ? [extra] : [])]);
+      if (!verdict.ok) return verdict;
+    }
+    for (const [id, name, target] of written) reusable(name, id, "100644", target);
+    recordPasses(env, ledgerKey, pairs);
     return { ok: true };
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** The gate died of a signal this client did not send. Either the stop was
+ * meant for the whole command (this client got it too and main reports it as
+ * a cancellation), or something ended the scan process alone; the line then
+ * names the callers and the deadline that had come, if one had. */
+async function outsideStop(signal: NodeJS.Signals, startedAt: number): Promise<ScanVerdict> {
+  const at = Date.now();
+  // A stop sent to the whole process group reaches this client in the same
+  // instant; its handler runs on the next turn of the event loop.
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const seconds = Math.round((at - startedAt) / 1000);
+  if (clientStop) return { ok: false, line: `${clientStop} reached this command during the scan after ${seconds} s`, cacheable: false, unfinished: true };
+  const chain = callers();
+  const due = expired(bounds(chain), at);
+  return { ok: false, line: `the scan process alone was ended by ${signal} after ${seconds} s, not by this client${due ? `; the ${due.label} deadline had come` : ""} (callers: ${describe(chain)})`, cacheable: false, unfinished: true };
 }
 
 // ---------------------------------------------------------------- the stream
@@ -727,7 +980,16 @@ export function applyReturn(plan: { target: string; body: Buffer }[]): void {
 
 // ---------------------------------------------------------------- the decision log
 
-export function logDecision(env: Env, decision: "remote" | "here" | "ineligible", reason: string, shape: string, kind: string, now = new Date()): void {
+/** Why a stop ended this command: what it interrupted, how far a scan had
+ * come against which budget, and whether a caller's own deadline had come. */
+export function cancellationReason(signal: NodeJS.Signals, step: string, scan: ScanProgress, now = Date.now(), chain = callers()): string {
+  const due = expired(bounds(chain), now);
+  const progress = step === "the privacy scan" && scan.startedAt !== undefined && scan.budget
+    ? ` after ${Math.round((now - scan.startedAt) / 1000)} s of its ${Math.round(scan.budget.ms / 1000)} s budget (${scan.budget.source})` : "";
+  return `${signal} reached this command during ${step}${progress}; ${due ? `the ${due.label} deadline had come` : "no caller's deadline had come"} (callers: ${describe(chain)})`;
+}
+
+export function logDecision(env: Env, decision: "remote" | "here" | "ineligible" | "cancelled", reason: string, shape: string, kind: string, now = new Date()): void {
   try {
     const dir = cacheDirectory(env);
     fs.mkdirSync(dir, { recursive: true });
@@ -819,15 +1081,18 @@ async function main(argv: string[]): Promise<number> {
   if (!status.healthy) return here(`the runner is unavailable: ${status.reason}`, "here");
 
   // Fresh load, independent of the health cache, before capture or dispatch.
-  const load = sshSync(env, target.alias, LOAD_PROBE, 10_000);
-  if (load.status !== 0) return here(`the runner is unavailable: ${sshFailure(load.status, String(load.stderr ?? ""), !!load.error)}`, "here");
-  const saturated = saturationReason(parseLoad(String(load.stdout ?? "")), () => localAdmission(env));
+  const load = sshProbe(env, target.alias, LOAD_PROBE);
+  if (!load.ok) return here(`the runner is unavailable: ${load.reason}`, "here");
+  const saturated = saturationReason(parseLoad(load.stdout), () => localAdmission(env));
   if (saturated) return here(saturated, "here");
 
   const scratch = fs.mkdtempSync(path.join(env.TMPDIR && fs.existsSync(env.TMPDIR) ? env.TMPDIR : "/tmp", "gate-runner-"));
   const id = randomBytes(6).toString("hex");
   let session: ChildProcess | null = null, uploaded = false, cancelled: NodeJS.Signals | null = null, phase: "prepare" | "run" | "outputs" = "prepare";
   let settle: ((code: number) => void) | null = null;
+  // What the command was doing when a stop arrived, for the decision log.
+  let step = "capture";
+  const scan: ScanProgress = {};
   /** Null once the runner confirmed the run is gone (or nothing was uploaded);
    * otherwise why not. The run's directory and lease then stay there, and the
    * runner's sweep removes them once the lease is 30 minutes old. */
@@ -844,7 +1109,9 @@ async function main(argv: string[]): Promise<number> {
   const cancel = (signal: NodeJS.Signals) => {
     if (cancelled) return;
     cancelled = signal;
+    noteClientStop(signal);
     admission.abort();
+    logDecision(env, "cancelled", cancellationReason(signal, step, scan), shapeName, kind);
     const code = signal === "SIGINT" ? 130 : 143;
     if (phase === "run" && session) {
       // The session's end makes `serve.ts run` stop both units; `remove`
@@ -875,8 +1142,10 @@ async function main(argv: string[]): Promise<number> {
     try { shipment = ship(tree, scratch, status.main); }
     catch (error) { return here(`capturing the tree failed: ${(error as Error).message}`, "here"); }
     if (cancelled) return -1;
-    const verdict = await privacy(tree, shipment, env, admission.signal);
+    step = "the privacy scan";
+    const verdict = await privacy(tree, shipment, env, admission.signal, scan);
     if (cancelled) return -1;
+    step = "the upload";
     if (!verdict.ok) return here(verdict.unfinished ? `the privacy scan did not finish: ${verdict.line}` : `the privacy scan refused the tree: ${verdict.line}`, "here");
     const manifest = {
       version: 1, id, kind: tree.kind, tree: shipment.tree,
@@ -900,7 +1169,7 @@ async function main(argv: string[]): Promise<number> {
       remove();
       return here(`upload failed: ssh exited ${sent.status ?? "on timeout"}`, "here");
     }
-    phase = "run";
+    phase = "run"; step = "the remote run";
     const result = await remoteRun(target.alias, env, id, shipment.tree, child => { session = child; });
     if (cancelled) return -1;
     if (!result.started) {
@@ -925,7 +1194,7 @@ async function main(argv: string[]): Promise<number> {
       return 75;
     }
     if (shape.driver) {
-      phase = "outputs";
+      phase = "outputs"; step = "the return of outputs";
       const returned = returnOutputs(env, target.alias, id, tree.root, remoteEnv.outputs);
       if (returned) {
         markUnhealthy(env, "outputs were not returned");
