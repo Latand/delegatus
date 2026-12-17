@@ -62,7 +62,7 @@ export function AccountReserveLine({ account, now, className }: { account: Accou
   const note = reserveDotNote(reserve, now, t) ?? (reserve.active ? null : t("accounts.reserve.openByDay"));
   if (note) parts.push(note);
   return (
-    <p data-account-reserve={account.id} data-account-reserve-blocks={reserve.blocks ? "true" : undefined} className={`flex items-baseline gap-1.5 break-words ${className}`}>
+    <p data-account-reserve={account.id} data-account-reserve-blocks={reserve.blocks ? "true" : undefined} data-account-line className={`flex items-baseline gap-1.5 break-words ${className}`}>
       <span aria-hidden className={`inline-block h-1.5 w-1.5 shrink-0 translate-y-[-1px] rounded-full ${reserve.blocks ? "bg-warning" : "bg-muted/60"}`} />
       <span className={reserve.blocks ? "text-warning" : "text-muted"}>{parts.join(" · ")}</span>
     </p>

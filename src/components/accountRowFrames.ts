@@ -642,8 +642,9 @@ function measure(args: { target: string; phone: boolean; viewport: { width: numb
       const tone = left <= 10 ? "danger" : left <= 30 ? "warning" : "engine";
       if (fill.getAttribute("data-meter-tone") !== tone) failures.push(`${id}: a ${left}% bar is toned ${fill.getAttribute("data-meter-tone")}`);
     }
+    // The design system's one select recipe is the row's form control, not a pill.
     const pills = row.querySelectorAll("[class*='rounded-full'][class*='border'], [class*='bg-card'][class*='border']");
-    if ([...pills].some((pill) => pill.textContent?.trim() && visible(pill))) failures.push(`${id}: a pill or a bordered box in the row`);
+    if ([...pills].some((pill) => pill.tagName !== "SELECT" && pill.textContent?.trim() && visible(pill))) failures.push(`${id}: a pill or a bordered box in the row`);
   }
   facts.credits = rows.filter((row) => row.querySelector("[data-account-spend-credits]")).map((row) => row.getAttribute("data-account-row"));
   // The defining element is on screen, whole, and not hidden by the status.
