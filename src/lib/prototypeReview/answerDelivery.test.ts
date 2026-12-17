@@ -229,7 +229,7 @@ test.each(["current", "older"])("a colleague's amendment keeps the owner's answe
     decidePrototype(new NextRequest("http://localhost", { headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${cookie}` } }), "task-a",
       { reviewId: ID, chosen: [], comment: "", answers: [{ questionId: "where", options: [option] }] }, world);
   };
-  answerAs(MEMBER, 1);
+  answerAs(MEMBER, 0);
   /* A record from before answers carried the owner's role. */
   if (kind === "older") saveTasks(loadTasks().map(row => {
     const next = structuredClone(row);
@@ -237,7 +237,7 @@ test.each(["current", "older"])("a colleague's amendment keeps the owner's answe
     return next;
   }));
   setSystemTime(NOW + 3_600_000);
-  answerAs(colleague, 2);
+  answerAs(colleague, 1);
   await settlePrototypeDeliveriesForTests();
   const held = loadTasks()[0]!;
   expect(held.prototypeReviews![0]!.decision!).toMatchObject({ decidedBy: { kind: "member", memberId: colleague }, ownerAnsweredAt: at });

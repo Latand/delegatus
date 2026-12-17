@@ -220,9 +220,16 @@ export function seatTickRequestPage(input: SeatTickCheckInput): SeatTickRequestP
   const key = (id: string) => `${OPERATOR_REQUEST_REMINDER_PREFIX}${createHash("sha256").update(id).digest("hex")}`;
   const ledger = input.state.itemsShown ?? [];
   const shown = new Set(ledger.filter(version => recentReminderVersion(version, input.now)).map(version => version.split("@")[0]));
-  const namedAt = new Map(ledger.map(version => [version.split("@")[0]!, Number(version.split("@")[1]) || 0]));
+  /* One wake stamps every row it names with the same time. Delivery appends
+     them to the ledger in page order, so the ledger position breaks that tie
+     and a row named late in a wake does not return ahead of its page mates. */
+  const namedAt = new Map(ledger.map((version, index) => [version.split("@")[0]!, { at: Number(version.split("@")[1]) || 0, index }]));
+  const never = { at: 0, index: -1 };
   const due = aged.filter(entry => !shown.has(key(entry.task.id)))
-    .sort((a, b) => (namedAt.get(key(a.task.id)) ?? 0) - (namedAt.get(key(b.task.id)) ?? 0));
+    .sort((a, b) => {
+      const x = namedAt.get(key(a.task.id)) ?? never, y = namedAt.get(key(b.task.id)) ?? never;
+      return x.at - y.at || x.index - y.index;
+    });
   const count = (state: SeatTickRequestAgeing["state"]) => marked.filter(entry => entry.ageing.state === state).length;
   const header = (page: number) => `Operator requests: ${aged.length} without movement over 48 h and no choice, ${count("queued")} queued, ${count("asked")} waiting for the operator, ${count("moving")} moving. This page: ${page}. For each row: queue it (postponed hold with until, at most 7 days), close it with a note, or ask the operator in a form (publish_prototype_review with taskId).`;
   const rows: SeatTickRequestPage["rows"] = [];
