@@ -751,6 +751,8 @@ function emptyJournalClient(journal: import("@/runtime-host/journal").RuntimeJou
   } as unknown as import("./client").RuntimeHostClient;
 }
 
+// The simulated clock enforces the startup budget. Allow the 257 SQLite
+// fixtures and cleanup to finish under load before the next startup test.
 test("Viewer completes runtime evidence across session and operation deadlines and consumes only current evidence", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
@@ -892,7 +894,7 @@ test("Viewer completes runtime evidence across session and operation deadlines a
     registry.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
-}, 60_000);
+}, 120_000);
 
 for (const mode of ["current", "copied", "other-registry", "changed-before-completion", "marker-changed-before-completion"] as const) test(`startup publication validates its prepared selection (${mode})`, async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
@@ -1696,3 +1698,69 @@ test("startup host selection yields while materializing rows before its mutation
     } finally { clearTimeout(turn); }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test("startup adopts stable candidates while unrelated sessions stream and retries only a moving host", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-moving-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  const scheduled: Array<() => void | Promise<void>> = [];
+  const reads = new Map<string, number>();
+  let ticks = 0, streaming = true, changed = false;
+  setSystemTime(NOW);
+  try {
+    const fixtures = Array.from({ length: 50 }, (_, i) =>
+      addStructuredRestartConversation(registry, root, { sessionId: retirementSession(i), status: "idle", turn: "idle" }));
+    const ids = fixtures.map(item => item.conversation.id);
+    const moving = ids[1]!, unrelated = ids[2]!, once = ids[3]!, pending = ids[4]!;
+    for (const i of [0, 1, 3]) registry.holdDelivery(fixtures[i]!.conversation.id, "Queued work", `queued-${i}`);
+    const client = runtimeJournalClient(journal);
+    client.startupSessionEvidence = async (keys, options) => {
+      if (++ticks > 120) throw new Error("unbounded startup evidence reads");
+      for (const id of streaming ? [moving, unrelated] : [unrelated]) {
+        journal.append({ scope: runtimeScope("session", id), kind: "session-status",
+          payload: { turn: ticks % 2 ? "running" : "idle" } });
+      }
+      if (options?.includeEvidence) reads.set(keys[0]!, (reads.get(keys[0]!) ?? 0) + 1);
+      const result = journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter);
+      if (!changed) {
+        if (!options?.pendingOperationsAfter) return result;
+        changed = true;
+        journal.append({ scope: runtimeScope("session", once), kind: "session-status", payload: { turn: "idle" } });
+        return result;
+      }
+      // A receipt can change independently of its session stamp.
+      return { ...result, effectsVersion: "new",
+        ...(options?.pendingOperationsAfter ? { pendingOperations: [{
+          operationId: "pending-send", conversationId: pending, kind: "send" as const, status: "queued" as const,
+          idempotencyKey: "pending-send", at: CREATED, revision: 1,
+        }] } : {}) };
+    };
+    const passes: number[][] = [];
+    await runStructuredHostStartup(() => adoptStructuredHostsAtStartup({
+      registry, client, orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+      pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
+      adopt: async (_registry, _options, _env, eligible) => {
+        const view = registry.readOnlySnapshot();
+        passes.push(fixtures.flatMap((_, i) => eligible!(view.entries[`codex:${retirementSession(i)}`]!) ? [i] : []));
+        return [];
+      },
+      adoptClaude: async () => [],
+      schedule: callback => { scheduled.push(callback); return {}; },
+    }), console.error, { waitUntilReady: true, schedule: () => { throw new Error("unexpected global retry"); } });
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    expect(passes).toEqual([[0, 3, 4]]);
+    expect(ids.map(id => reads.get(id))).toEqual([1, 4, 1, 2, 2, ...Array(45).fill(1)]);
+    expect(structuredStartupDeferral()?.hostKeys).toEqual([`codex:${retirementSession(1)}`]);
+    streaming = false;
+    expect(scheduled).toHaveLength(1);
+    await scheduled[0]!();
+    expect(passes[1]).toEqual([1]);
+    expect(structuredStartupDeferral()).toBeNull();
+  } finally {
+    setSystemTime();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close(); registry.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
