@@ -189,7 +189,7 @@ export function nativeShard(selected: readonly string[], index: number, count: n
 }
 
 /** `[--shard <k>/<n>]` may follow the other arguments. */
-export function parseNativeArguments(args: readonly string[]) {
+export function parseNativeArguments(args: readonly string[]): { binary: string | undefined; selection: string | undefined; shard: { index: number; count: number } } {
   const at = args.indexOf("--shard");
   let shard = { index: 0, count: 1 };
   let rest = [...args];
