@@ -573,6 +573,7 @@ async function declaredRequiredContexts(repository: string, tip: string, run: Gi
 export function resetAutoMergeForTests(): void {
   repositoryFacts().clear();
   branchRules().cached.clear();
+  draftReadBackoff().clear();
   admissionReasons.clear();
   laneReasons.clear();
   scheduleHost.__llvAutoMergeRunning = null;
@@ -770,18 +771,43 @@ function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMe
     && !mergeWithdrawalReason(pipeline, owners));
 }
 
+// A lane whose draft-readiness read failed waits out the shared GitHub read
+// backoff before its next read. One entry per lane the latest pass could
+// reconcile; a new PR, delivery epoch or published head starts it afresh.
+// Memory-only: a restart costs each failing lane one early read.
+const draftHost = globalThis as typeof globalThis & {
+  __llvDraftReadBackoff?: Map<string, { target: string; failures: number; until: number }>;
+};
+const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
+
 /** Draft status is reconciled independently of auto-merge admission. A PR can
  * outlive the controller that created it, so each pass proves the current
- * published head and complete required-check rollup before marking it ready. */
+ * published head and complete required-check rollup before marking it ready.
+ * A merged PR has nothing left to reconcile, the required-check policy is
+ * read once per repository and base in a pass, and a lane whose read failed
+ * is skipped until its backoff ends. */
 async function reconcileDraftReadiness(
   pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
 ): Promise<void> {
+  // A failed read is not shared: one transient error must not reach the
+  // other lanes of the repository in this pass.
+  const policies = new Map<string, Promise<RequiredPolicy>>();
+  const backoff = draftReadBackoff();
+  const visited = new Set<string>();
   for (const observed of pipelines) {
     if (!canReconcileDraft(observed, owners)) continue;
     const linked = ports.pullRequestOf(observed);
     if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
     const { number, repository } = linked;
     const expected = observed.publishedCommit;
+    const merge = observed.merge;
+    if (ports.cachedState(repository, number) === "merged" || (merge?.state === "merged" && !merge.gitOnly
+      && merge.repository === repository && merge.prNumber === number)) continue;
+    visited.add(observed.id);
+    const target = `${repository}#${number}@${observed.delivery?.epoch}:${observed.baseBranch}:${expected}`;
+    const paused = backoff.get(observed.id);
+    if (paused?.target === target && ports.now() < paused.until) continue;
+    let failed = false;
     const currentOwner = () => {
       const rows = ports.loadPipelines();
       const live = rows.find(pipeline => pipeline.id === observed.id);
@@ -798,10 +824,30 @@ async function reconcileDraftReadiness(
       },
     );
     try {
-      let currentPolicy: RequiredPolicy | null = null;
-      try { currentPolicy = await requiredPolicy(repository, observed.baseBranch, ports); }
-      catch { ports.log?.(`[auto merge] PR #${number} required checks could not be verified; keeping it draft`); }
+      const policyKey = `${repository}\n${observed.baseBranch}`;
+      const shared = policies.has(policyKey);
+      const readPolicy = async (): Promise<RequiredPolicy | null> => {
+        try {
+          let policy = policies.get(policyKey);
+          if (!policy) {
+            policy = requiredPolicy(repository, observed.baseBranch, ports);
+            policies.set(policyKey, policy);
+            policy.catch(() => { if (policies.get(policyKey) === policy) policies.delete(policyKey); });
+          }
+          return await policy;
+        } catch {
+          failed = true;
+          ports.log?.(`[auto merge] PR #${number} required checks could not be verified; keeping it draft`);
+          return null;
+        }
+      };
+      let currentPolicy = await readPolicy();
       const readiness = await readMergeReadiness(repository, number, ports.run);
+      if (shared && currentPolicy?.baseTip && currentPolicy.baseTip !== readiness.baseTip) {
+        // The base moved since an earlier lane of this pass read the policy.
+        policies.delete(policyKey);
+        currentPolicy = await readPolicy();
+      }
       const live = currentOwner();
       if (!live) continue;
       if (readiness.view.state !== "OPEN") continue;
@@ -833,9 +879,17 @@ async function reconcileDraftReadiness(
         await reconcileDraftStop(latest, expected, ports, null);
       }
     } catch (error) {
+      failed = true;
       ports.log?.(`[auto merge] PR #${number} draft readiness could not be verified`, error);
+    } finally {
+      if (!failed) backoff.delete(observed.id);
+      else {
+        const failures = (paused?.target === target ? paused.failures : 0) + 1;
+        backoff.set(observed.id, { target, failures, until: ports.now() + githubReadBackoff(failures) });
+      }
     }
   }
+  for (const id of backoff.keys()) if (!visited.has(id)) backoff.delete(id);
 }
 
 function failedCheckReason(name: string, required: readonly CheckRequirement[] | null): string {
