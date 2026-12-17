@@ -333,6 +333,10 @@ test("one stable runtime context receives the PR selection and every runtime job
   // The checks that need no build do not wait for it.
   expect(workflow.jobs["runtime-controls"]!.needs).toBeUndefined();
   expect(controlSteps.some(step => step.name?.startsWith("Enforce MCP"))).toBeTrue();
+  const readmeRules = controlSteps.find(step => step.run?.includes("scripts/capture-readme-media.test.ts"));
+  expect(readmeRules?.run).toContain('CHROME_BIN="$(command -v google-chrome)"');
+  expect(readmeRules?.env?.LLV_STATE_DIR).toBe("${{ runner.temp }}/readme-rules-state");
+  expect(scripts.join("\n")).not.toContain("capture-readme-media.test.ts");
   const shards = workflow.jobs["pull-request-tests"]!;
   expect(shards.strategy?.matrix.shard).toEqual([1, 2, 3, 4, 5, 6]);
   expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
@@ -619,13 +623,13 @@ if [[ "$2" == scripts/npm-package-smoke.mjs ]]; then CHECK=package; else CHECK=r
 ${record}
 case "$2" in
   scripts/npm-package-smoke.mjs) exit "$PACKAGE_EXIT" ;;
-  scripts/ci-test.ts) [[ "$CHROME_BIN" == */google-chrome ]] || exit 91; exit "$SEED_EXIT" ;;
-  *) exit "$LAYOUT_EXIT" ;;
+  scripts/capture-readme-media.ts) [[ "$CHROME_BIN" == */google-chrome ]] || exit 91; exit "$LAYOUT_EXIT" ;;
+  *) exit 92 ;;
 esac
 `);
     const chrome = path.join(bin, "google-chrome");
-    type Sample = { chrome?: boolean; version?: number; tarballs?: number; package?: number; seed?: number; layout?: number; serve?: number; socket?: number };
-    const samples: Sample[] = [{}, { chrome: false }, { version: 19 }, { seed: 17 }, { layout: 23 }, { package: 29 }, { tarballs: 0 },
+    type Sample = { chrome?: boolean; version?: number; tarballs?: number; package?: number; layout?: number; serve?: number; socket?: number };
+    const samples: Sample[] = [{}, { chrome: false }, { version: 19 }, { layout: 23 }, { package: 29 }, { tarballs: 0 },
       { tarballs: 2 }, { serve: 31 }, { socket: 37 }];
     for (const sample of samples) {
       const { chrome: installed = true, version = 0, tarballs = 1 } = sample;
@@ -638,21 +642,19 @@ esac
       if (tarballs !== 1) fs.writeFileSync(path.join(scratch, "started-package"), "");
       const result = Bun.spawnSync([Bun.which("bash")!, "-c", builtChecks.run!], {
         cwd: root, timeout: 20_000, env: { PATH: bin, RUNNER_TEMP: scratch, VERSION_EXIT: String(version),
-          PACKAGE_EXIT: String(sample.package ?? 0), SEED_EXIT: String(sample.seed ?? 0), LAYOUT_EXIT: String(sample.layout ?? 0),
+          PACKAGE_EXIT: String(sample.package ?? 0), LAYOUT_EXIT: String(sample.layout ?? 0),
           SERVE_EXIT: String(sample.serve ?? 0), SOCKET_EXIT: String(sample.socket ?? 0) },
       });
       const output = result.stdout.toString() + result.stderr.toString();
-      const failed = !installed || version || tarballs !== 1 || sample.package || sample.seed || sample.layout || sample.serve || sample.socket;
+      const failed = !installed || version || tarballs !== 1 || sample.package || sample.layout || sample.serve || sample.socket;
       expect(result.exitCode, output).toBe(failed ? 1 : 0);
       for (const check of ["package", "readme", "serve"]) expect(output).toMatch(new RegExp(`::group::${check} exited \\d+`));
       const calls = fs.existsSync(path.join(scratch, "invocations"))
         ? fs.readFileSync(path.join(scratch, "invocations"), "utf8").trim().split("\n").map(line => line.split("|")) : [];
       const of = (check: string) => calls.filter(call => call[0] === check).map(call => call[3]);
       expect(of("package")).toEqual(tarballs === 1 ? [`bun scripts/npm-package-smoke.mjs --mcp-assets ${scratch}/delegatus-cli-0.tgz`] : []);
-      expect(of("readme")).toEqual(!installed || version ? [] : [
-        "bun scripts/ci-test.ts scripts/capture-readme-media.test.ts",
-        ...(sample.seed ? [] : ["bun scripts/capture-readme-media.ts --check-layout"]),
-      ]);
+      // The README capture rules need no build and run in runtime-controls.
+      expect(of("readme")).toEqual(!installed || version ? [] : ["bun scripts/capture-readme-media.ts --check-layout"]);
       expect(of("serve")).toEqual(["scripts/verify-viewer-runtime.ts", ...(sample.serve ? [] : ["scripts/verify-viewer-runtime.ts --codex-socket"])]);
       // The package and README checks each run in their own isolated roots.
       for (const check of ["package", "readme"]) for (const call of calls.filter(call => call[0] === check)) {

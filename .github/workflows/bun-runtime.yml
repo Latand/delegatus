@@ -380,6 +380,26 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
           bun scripts/ci-test.ts src/lib/mcp/answerSizes.test.ts
 
+      # The README capture rules drive Chrome against their own stub pages and
+      # need no Viewer build, so they run here beside the build. The layout
+      # check over the built Viewer stays in the build job.
+      - name: Check README capture rules in Chrome
+        env:
+          HOME: ${{ runner.temp }}/readme-rules-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/readme-rules-config
+          LLV_STATE_DIR: ${{ runner.temp }}/readme-rules-state
+          TMPDIR: ${{ runner.temp }}/readme-rules-tmp
+          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
+          # Hosted runners have no Delegatus user systemd manager.
+          DELEGATUS_AGENT_CPU: "off"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          CHROME_BIN="$(command -v google-chrome)"
+          export CHROME_BIN
+          "$CHROME_BIN" --version
+          bash scripts/gate-slot.sh bun scripts/ci-test.ts scripts/capture-readme-media.test.ts
+
       # The other process. Two runtime-host generations under the same
       # interpreter, one singleton-fence succession driven to completion, and
       # both endpoints held through a bounded observation window while half the
@@ -511,7 +531,6 @@ jobs:
             CHROME_BIN="$(command -v google-chrome)"
             export CHROME_BIN
             "$CHROME_BIN" --version
-            bash scripts/gate-slot.sh bun scripts/ci-test.ts scripts/capture-readme-media.test.ts
             bash scripts/gate-slot.sh bun scripts/capture-readme-media.ts --check-layout
           }
           serve() {
