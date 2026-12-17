@@ -2707,24 +2707,33 @@ describe("ClaudeStreamBrokerHost", () => {
         for (const [heldStreamMs, released] of [[40, false], [60_000, true]] as const) {
           const messageId = crypto.randomUUID();
           const before = reread(home, sessionId).length;
-          const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, before, frames => {
-            replyOnImmediate(frames);
-            frames.emitJson(streamStart(sessionId, messageId));
-            frames.emitJson(streamText(sessionId, `text ${heldStreamMs}`));
-          }, { ...nativeExtra(deliveries, version), heldStreamMs }, native);
-          const host = await adopting;
-          hosts.push(host);
-          if (released) {
-            expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta")).toEqual([]);
-            await host.release();
-            hosts.pop();
-            expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta" || event.kind === "turn-started")).toEqual([]);
-          } else {
-            await until(() => deltaText(home, sessionId).includes(`text ${heldStreamMs}`));
-            expect(startsOf(home, sessionId)).toContain(backgroundTurnFor(sessionId, messageId));
-            await host.release();
-            hosts.pop();
-          }
+          // The deadline of the bounded case runs on a controlled clock; the released case never reaches its own.
+          const clock = released ? null : holdClock(heldStreamMs);
+          try {
+            const { adopting } = await adoptWithEarlyFrames(home, sessionId, events, before, frames => {
+              replyOnImmediate(frames);
+              frames.emitJson(streamStart(sessionId, messageId));
+              frames.emitJson(streamText(sessionId, `text ${heldStreamMs}`));
+            }, { ...nativeExtra(deliveries, version), heldStreamMs }, native);
+            const host = await adopting;
+            hosts.push(host);
+            if (clock) {
+              expect(deltaText(home, sessionId)).toBe("");
+              expect(clock.armed.map(timer => timer.delay)).toEqual([heldStreamMs]);
+              setSystemTime(new Date(clock.origin + heldStreamMs));
+              clock.armed[0]!.fire();
+              await drainReducers(host);
+              expect(deltaText(home, sessionId)).toContain(`text ${heldStreamMs}`);
+              expect(startsOf(home, sessionId)).toContain(backgroundTurnFor(sessionId, messageId));
+              await host.release();
+              hosts.pop();
+            } else {
+              expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta")).toEqual([]);
+              await host.release();
+              hosts.pop();
+              expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta" || event.kind === "turn-started")).toEqual([]);
+            }
+          } finally { clock?.restore(); }
         }
         expect(killSpy).not.toHaveBeenCalled();
       } finally {
