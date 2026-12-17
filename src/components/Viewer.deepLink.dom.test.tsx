@@ -580,6 +580,30 @@ test("a held link to another project's older task is retired by opening a carrie
   expect(board.requests).toEqual(["t-elsewhere"]);
 });
 
+test("a `#task` link still being read is retired the same way: opening a carried task leaves its late answer with nowhere to take the board", async () => {
+  const carried = openTask("t-here", TARGET_PROJECT, "Review the export on this board");
+  const elsewhere = finishedTask("t-elsewhere", "other-project", "Close the June ledger");
+  boardTasks = [carried];
+  const board = summaryBoard({ "other-project": 1 });
+  const host = await summaryViewer(TARGET_PROJECT);
+  const scrolled = recordScrolls();
+
+  await act(async () => { dom.location.hash = `#task=${elsewhere.id}`; });
+  expect(await waitFor(() => board.requests.length === 1 && noticeState(host) === "loading")).toBe(true);
+  /* The operator opens a task of this board while the address's task is read. */
+  await board.link(carried.id);
+  expect(await waitFor(() => scrolled.includes("task:t-here"))).toBe(true);
+  expect(linkNotice(host)).toBeNull();
+  const went = scrolled.length;
+  /* The held read answers now, with the task in its own project: the board stays where the operator went. */
+  await board.answer(0, Response.json({ tasks: [elsewhere] }));
+  await act(async () => { await Bun.sleep(200); });
+  expect({ project: dom.localStorage.getItem("llvProject"), focus: dom.sessionStorage.getItem("llvTaskFocus"), notice: linkNotice(host), tray: trayTarget(), scrolled: scrolled.length })
+    .toEqual({ project: TARGET_PROJECT, focus: null, notice: null, tray: null, scrolled: went });
+  expect(host.querySelector('[data-kanban-card="task:t-here"]')).not.toBeNull();
+  expect(board.requests).toEqual(["t-elsewhere"]);
+});
+
 test("a `#task` link opened after a conversation's link is read on its own: the earlier link's Retry and gone lines do not stand in its way", async () => {
   const later = finishedTask("t-later", TARGET_PROJECT, "File the July returns");
   boardTasks = [openTask("t-done", TARGET_PROJECT, "Shipped this week", "done")];

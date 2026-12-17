@@ -1348,11 +1348,14 @@ function ViewerApp() {
 
   /* The operator went somewhere on the board: nothing still being looked up
      for them may take them elsewhere afterwards. That is the conversation link
-     waiting for its transcript, and a conversation's task link waiting for its
-     record, which would otherwise open its task, in its own project, whenever
-     the answer came. */
+     waiting for its transcript, and either task link waiting for its record,
+     the one a conversation carried and the one the address named (`#task`):
+     each would otherwise open its task, in its own project, whenever the
+     answer came. A link that has landed is already cleared by then, so the
+     board's own arrival at its task retires nothing. */
   const cancelPendingIntent = useCallback(() => {
     setPendingHash(null);
+    setPendingTaskLink(null);
     setConversationTaskLink(null);
   }, []);
   const requestFocus = useCallback((path: string) => {
@@ -1360,6 +1363,7 @@ function ViewerApp() {
        unresolved deep-link intent; a stale pin must never re-steal focus when
        its target shows up in a later poll. */
     setPendingHash(null);
+    setPendingTaskLink(null);
     setConversationTaskLink(null);
     /* On the phone a focus opens the conversation's screen over the place the
        operator is (#2105), so Back returns there: an attention jump, an
