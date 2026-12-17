@@ -370,6 +370,12 @@ export interface OperationReconciliation {
  * route refuses anyway. `readDue` spaces the reads of one operation (see
  * {@link operationReadDue}); nothing is read before the grace period, and one
  * pass reads a bounded batch.
+ *
+ * `acknowledged` names operations whose unconfirmed delivery the recipient
+ * seat or the installation owner acknowledged. While the row's fate stays
+ * unknown it is owed nothing more, so it is never read again, whichever
+ * source holds it: a shown receipt, a stored recovery row or the queue's own
+ * receipt. A known outcome that reaches it later comes on the stream.
  */
 export function operationsToReconcile(
   queue: readonly OutboxEntry[],
@@ -377,6 +383,7 @@ export function operationsToReconcile(
   tail: readonly RuntimeReceipt[],
   readDue: (operationId: string) => boolean,
   nowMs: number,
+  acknowledged: ReadonlySet<string> = new Set(),
 ): OperationReconciliation[] {
   const shown = new Map(receipts.map((receipt) => [receipt.operationId, receipt]));
   const live = new Map(tail.map((receipt) => [receipt.operationId, receipt]));
@@ -390,9 +397,10 @@ export function operationsToReconcile(
   const candidates = new Map<string, OperationReconciliation & { since: number }>();
   const unsettled = (receipt: RuntimeReceipt) => !receiptHasAbsorbingOutcome(receipt)
     && (!receiptIsTerminal(receipt.status) || receiptHasUnknownFate(receipt));
-  const consider = (receipt: RuntimeReceipt, since: number) => {
+  const consider = (receipt: RuntimeReceipt, since: number, fateUnknown = receiptHasUnknownFate(receipt)) => {
     const operationId = receipt.operationId;
     if (!operationId || operationId.includes(":") || /\s/.test(operationId) || candidates.has(operationId)) return;
+    if (fateUnknown && acknowledged.has(operationId)) return;
     if (leftToStream(operationId) || !readDue(operationId)) return;
     if (!Number.isFinite(since) || nowMs - since < OPERATION_RECONCILE_GRACE_MS) return;
     candidates.set(operationId, { operationId, idempotencyKey: receipt.idempotencyKey, original: receipt, since });
@@ -410,7 +418,7 @@ export function operationsToReconcile(
       operationId, idempotencyKey: entry.id, conversationId: "", kind: "send",
       status: "pending", at: new Date(entry.at).toISOString(), revision: 0,
     };
-    consider(original, entry.dispatchedAt ?? entry.at);
+    consider(original, entry.dispatchedAt ?? entry.at, Boolean(entry.deliveryUncertain) || receiptHasUnknownFate(original));
   }
   for (const receipt of receipts) {
     if (!unsettled(receipt)) continue;

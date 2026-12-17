@@ -2406,6 +2406,25 @@ describe("operationsToReconcile", () => {
       .map((item) => item.operationId)).toEqual(["op-abandoned"]);
   });
 
+  test("an acknowledged operation of unknown fate is not read again, whichever source holds it", () => {
+    const acknowledged = new Set(["op-held", "op-shown", "op-copy", "op-moving-ack"]);
+    // Only the queue holds it: a parked uncertain send whose receipt left every other list.
+    const held = row("row-held", { deliveryUncertain: true, deliveryReceipt: receipt("op-held", { idempotencyKey: "row-held", status: "uncertain" }) });
+    // The queue flags it uncertain while its own receipt still reads as moving.
+    const copy = row("row-copy", { deliveryUncertain: true, deliveryReceipt: receipt("op-copy", { idempotencyKey: "row-copy" }) });
+    const shown = receipt("op-shown", { status: "failed", resend: "verify-first" });
+    // An acknowledged operation whose shown receipt is still moving and not unknown is read as before.
+    const moving = receipt("op-moving-ack");
+    const read = (set?: ReadonlySet<string>) => operationsToReconcile([held, copy], [shown, moving], [], () => true, now, set)
+      .map((item) => item.operationId).sort();
+    expect(read(acknowledged)).toEqual(["op-moving-ack"]);
+    // Without the acknowledgement every one of them is read.
+    expect(read()).toEqual(["op-copy", "op-held", "op-moving-ack", "op-shown"]);
+    // A queue row the composer also shows under its operation is skipped by the shown receipt's fate.
+    const shownHeld = receipt("op-held", { idempotencyKey: "row-held", status: "failed", resend: "verify-first" });
+    expect(operationsToReconcile([held], [shownHeld], [], () => true, now, acknowledged)).toEqual([]);
+  });
+
   test("a shown receipt of unknown fate is read even without a local row", () => {
     const uncertain = receipt("op-uncertain", { status: "uncertain" });
     const verifyFirst = receipt("op-verify", { status: "failed", resend: "verify-first" });

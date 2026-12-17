@@ -2809,6 +2809,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runtimeReceipts, cardId]);
   const liveTailRef = useRef(runtimeReceipts);
+  const acknowledgedDeliveryIdsRef = useRef(acknowledgedDeliveryIds);
+  useLayoutEffect(() => {
+    acknowledgedDeliveryIdsRef.current = acknowledgedDeliveryIds;
+  });
   const applyOperationReadRef = useRef(applyOperationRead);
   useLayoutEffect(() => {
     liveTailRef.current = runtimeReceipts;
@@ -2835,13 +2839,16 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       if (stopped || documentHidden()) return;
       const now = nowMs();
       /* An acknowledged operation whose fate stays unknown is owed nothing
-         more; its record is not read again for this tab. */
-      const acknowledged = new Set(readAcknowledgedDeliveries(cardId));
-      const owed = displayedRuntimeReceiptsRef.current.filter((receipt) =>
-        !(acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt)));
-      for (const item of operationsToReconcile(readOutbox(cardId), owed, liveTailRef.current,
-        (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now)) readOperationBackRef.current(item);
+         more; its record is not read again for this tab, whether a receipt,
+         a stored row, the queue or a retained copy holds it. The list is
+         read from storage on each pass, so a remount keeps it. The queue
+         entry itself stays: its bubble is the message, whose delivery is
+         still unconfirmed. */
+      const acknowledged = new Set([...readAcknowledgedDeliveries(cardId), ...acknowledgedDeliveryIdsRef.current]);
+      for (const item of operationsToReconcile(readOutbox(cardId), displayedRuntimeReceiptsRef.current, liveTailRef.current,
+        (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now, acknowledged)) readOperationBackRef.current(item);
       for (const item of payloadOperationReads.current) {
+        if (acknowledged.has(item.operationId) && receiptHasUnknownFate(item.original)) continue;
         if (!held.has(item.operationId) && operationReadDue(item.operationId, now)) void readOperationBackRef.current(item);
       }
     };
@@ -4972,6 +4979,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        or any other refusal, stays on the row as its own sentence beside the
        Discard that can be pressed again, never only in a passing status. */
     const delays = admissionTiming.discardRetryDelaysMs ?? COMPOSER_DISCARD_RETRY_DELAYS_MS;
+    /* The composer can switch conversations while a discard waits. Its
+       answer then belongs to the conversation that asked: a taken discard is
+       stored there only, and a refusal neither retries nor marks the
+       conversation now shown. */
+    const epoch = legacyResponseEpoch.current;
+    const origin = cardId;
     try {
       for (let attempt = 0; ; attempt += 1) {
         let failure: string;
@@ -4981,12 +4994,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           const body = (await response.json().catch(() => ({}))) as { operationId?: string; receipt?: RuntimeReceipt; error?: string };
           const accepted = body.receipt && rememberRuntimeReceipt(body.receipt, receipt, false, body.operationId);
           if (response.ok && accepted) {
-            if (body.receipt?.reason === "delivery-discarded") dismissReceipts([operationId]);
+            if (body.receipt?.reason === "delivery-discarded") {
+              if (epoch.active) dismissReceipts([operationId]);
+              else writeDismissedReceipts(origin, withDismissedReceipts(readDismissedReceipts(origin), [operationId]));
+            }
             return;
           }
+          if (!epoch.active) return;
           failure = t(response.status === 409 ? "composer.deliveryDiscardBusy" : "composer.deliveryDiscardFailed");
           retryable = response.status === 503 || response.status === 502 || response.status === 504;
         } catch {
+          if (!epoch.active) return;
           failure = t("common.serverUnavailable");
           retryable = true;
         }
@@ -4996,6 +5014,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        if (!epoch.active) return;
       }
     } finally {
       setBusy(false);
