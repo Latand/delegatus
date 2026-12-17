@@ -24,6 +24,7 @@ export const WORKSPACE_ROUTES = {
   "/api/accounts/codex/spend-credits": "owner",
   "/api/accounts/codex/terminal": "owner",
   "/api/accounts/copilot": "owner",
+  "/api/accounts/reserve": "owner",
   "/api/accounts/copilot/models": "owner",
   "/api/accounts/install": "owner",
   "/api/accounts/install/[operationId]": "owner",

@@ -21,6 +21,7 @@ import { accountProjection, currentObservation, liveFreshObservation } from "@/l
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
 import { projectCeilingView, selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { accountReserves, accountReserveStatuses } from "@/lib/accounts/accountReserve";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -180,6 +181,11 @@ export async function GET() {
   const claudeNextChosen = selectNext("claude", claudeAccountList);
   const codexCeilings = ceilingsFor("codex", codexAccountList, codexNextChosen);
   const claudeCeilings = ceilingsFor("claude", claudeAccountList, claudeNextChosen);
+  /* The operator's reserve per account: its setting, the pace and today's
+     spend, and whether it refuses new work now. */
+  const reserveRecord = accountReserves();
+  const codexReserves = accountReserveStatuses("codex", codexAccountList.map(account => account.id), Object.values(codexObservations), now, null, reserveRecord);
+  const claudeReserves = accountReserveStatuses("claude", claudeAccountList.map(account => account.id), Object.values(claudeObservations), now, null, reserveRecord);
   const codexLogins = managedCodexRuntime().peekLogins(codexAccountList);
   const codexAccounts = codexAccountList.map((account) => {
     const projection = accountProjection(codexObservations[account.id], account.authPresent, now);
@@ -193,6 +199,7 @@ export async function GET() {
       ...(codexNextChosen ? { nextChosen: codexNextChosen === account.id } : {}),
       ...(codexCeilings.over.has(account.id) ? { overCeiling: codexCeilings.over.get(account.id) } : {}),
       ...(codexCeilings.ignored && codexNextChosen === account.id ? { ceilingsIgnored: true } : {}),
+      ...(codexReserves.has(account.id) ? { reserve: codexReserves.get(account.id) } : {}),
       kind: account.kind,
       authPresent: account.authPresent,
       loginPending: compatibilityPending || login.state === "pending",
@@ -224,6 +231,7 @@ export async function GET() {
       ...(claudeNextChosen ? { nextChosen: claudeNextChosen === account.id } : {}),
       ...(claudeCeilings.over.has(account.id) ? { overCeiling: claudeCeilings.over.get(account.id) } : {}),
       ...(claudeCeilings.ignored && claudeNextChosen === account.id ? { ceilingsIgnored: true } : {}),
+      ...(claudeReserves.has(account.id) ? { reserve: claudeReserves.get(account.id) } : {}),
       kind: account.kind,
       ...(account.provider ? { provider: account.provider } : {}),
       authPresent: account.authPresent,
