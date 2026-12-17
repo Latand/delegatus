@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { isWindowsPlace, linuxPathFromWindows, onWindowsDrive, type WslPaths } from "./windowsPaths";
+import { linuxPathFromWindows, onWindowsDrive, type WslPaths } from "./windowsPaths";
 
 const WSL: WslPaths = { mountRoot: "/mnt/", distro: "Ubuntu" };
 
@@ -37,17 +37,6 @@ test("Linux paths, relative paths, other shares and every input outside WSL are 
   expect(linuxPathFromWindows("\\\\wsl$\\Ubuntu\\srv", undefined)).toBe("\\\\wsl$\\Ubuntu\\srv");
 });
 
-test("a Windows place is a drive path with a separator or a WSL share", () => {
-  expect(isWindowsPlace("D:\\projects\\atlas")).toBe(true);
-  expect(isWindowsPlace("d:/projects")).toBe(true);
-  expect(isWindowsPlace("\\\\wsl$\\Ubuntu\\home")).toBe(true);
-  expect(isWindowsPlace("\\\\wsl.localhost\\Ubuntu\\home")).toBe(true);
-  expect(isWindowsPlace("D:")).toBe(false);
-  expect(isWindowsPlace("D:projects")).toBe(false);
-  expect(isWindowsPlace("\\\\server\\share")).toBe(false);
-  expect(isWindowsPlace("/mnt/d")).toBe(false);
-});
-
 test("only a folder on a mounted drive letter is on a Windows drive", () => {
   expect(onWindowsDrive("/mnt/d/x", "/mnt/")).toBe(true);
   expect(onWindowsDrive("/mnt/d", "/mnt/")).toBe(true);
@@ -57,4 +46,12 @@ test("only a folder on a mounted drive letter is on a Windows drive", () => {
   expect(onWindowsDrive("/mnt/data", "/mnt/")).toBe(false);
   expect(onWindowsDrive("/d/x", "/")).toBe(true);
   expect(onWindowsDrive("/srv/x", "/")).toBe(false);
+});
+
+test("drive detection follows the normalized POSIX directory", () => {
+  const pasted = linuxPathFromWindows("C:\\..\\..\\srv\\projects", WSL);
+  expect(onWindowsDrive(pasted, WSL.mountRoot)).toBe(false);
+  expect(onWindowsDrive("/mnt/c/..", WSL.mountRoot)).toBe(false);
+  expect(onWindowsDrive("/srv/..//mnt/./d/projects", WSL.mountRoot)).toBe(true);
+  expect(onWindowsDrive("/mnt/c/projects/..", WSL.mountRoot)).toBe(true);
 });
