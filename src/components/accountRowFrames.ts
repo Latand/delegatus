@@ -334,7 +334,9 @@ async function pressTool(page: Page, id: string, tool: string) {
 }
 
 /** States that only open, close or read: they send nothing. */
-const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed", "reserve-night", "reserve-blocks", "reserve-pace", "reserve-pace-long", "reserve-controls", "reserve-claude"]);
+const LONG_PACE: ReserveFrame = { shape: "pace", percent: 15, daytime: { start: 8, end: 23 }, pacePerDay: 6.2, todaySpend: 9.8, blocks: true, untilInHours: 6 };
+
+const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed", "reserve-night", "reserve-blocks", "reserve-pace", "reserve-pace-long", "reserve-pace-long-status", "reserve-controls", "reserve-claude"]);
 
 export const ROW_STATES: RowState[] = [
   { id: "rest", set: "core", engine: "codex", run: async () => `${rowOf("night-shift")} [data-account-default-mark]` },
@@ -441,12 +443,15 @@ export const ROW_STATES: RowState[] = [
   // A daily pace with room left today: the pace and today's spend on the line.
   { id: "reserve-pace", set: "core", engine: "codex", reserve: { studio: { shape: "pace", percent: 5, pacePerDay: 8.1, todaySpend: 3.4 } },
     run: async (page) => { await expectReserve(page, "studio", false); return `[data-account-reserve="studio"]`; } },
-  // The long Ukrainian name past its pace at night: the longest line the row carries, with its popover open.
-  { id: "reserve-pace-long", set: "edge", engine: "codex", reserve: { "long-name": { shape: "pace", percent: 15, daytime: { start: 8, end: 23 }, pacePerDay: 6.2, todaySpend: 9.8, blocks: true, untilInHours: 6 } }, run: async (page) => {
+  // The long Ukrainian name past its pace at night: the longest line the row carries.
+  { id: "reserve-pace-long", set: "edge", engine: "codex", reserve: { "long-name": LONG_PACE },
+    run: async (page) => { await expectReserve(page, "long-name", true); return `[data-account-reserve="long-name"]`; } },
+  // Its popover with the same words; the line it lies over is hidden whole.
+  { id: "reserve-pace-long-status", set: "edge", engine: "codex", reserve: { "long-name": LONG_PACE }, run: async (page) => {
     await expectReserve(page, "long-name", true);
     await page.locator(`${rowOf("long-name")} [data-account-status]`).click();
     await settlePopover(page);
-    return `[data-account-reserve="long-name"]`;
+    return `[data-account-status-popover="long-name"]`;
   } },
   // The open row's controls on the panel's own select: eight presets and none, three daytime windows and always, and the running-turns line.
   { id: "reserve-controls", set: "core", engine: "codex", reserve: { studio: { shape: "ceiling", percent: 85, daytime: { start: 8, end: 23 }, active: false } }, run: async (page) => {
