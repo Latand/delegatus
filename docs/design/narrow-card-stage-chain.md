@@ -251,7 +251,8 @@ The rules:
   base: arrows, wrap, and branches at the end. The new attributes and the
   `--pb-order` custom property are read only inside the container query.
   (The branches at the end changed on 2026-10-16: see "The wide lane draws a
-  branch under its stage" below.)
+  branch under its stage" below. The wrap changed on 2026-12-17: see "The wide
+  chain owns its line".)
 - **The pill.** Its size, padding, outline, tone classes, glyph and badge,
   `CountCircle`, `ReturnSuffix`, colours, tooltip, aria label and click target.
   The only exception is the name wrapping in the vertical chain.
