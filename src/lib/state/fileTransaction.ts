@@ -203,10 +203,17 @@ interface LockOwner {
 // sometimes in different PID namespaces. Its FIFO ticket and lock are hard
 // links to the same inode. Publish only after locking that inode and keep
 // the descriptor through release. A dead process drops both claims together.
-type SweepClaimState = { kind: "gone" | "held" | "recovered" } | { kind: "unproven"; gap: SweepLegacyProofGap };
+// Only a record in the previous protocol's format is ever `unproven`; a
+// claim this reader cannot open or verify is `unverifiable` with the step and
+// errno that stopped it, and carries no recovery advice.
+type SweepClaimState = { kind: "gone" | "held" | "recovered" } | { kind: "unproven"; gap: SweepLegacyProofGap }
+  | { kind: "unverifiable"; reason: string; transient: boolean };
+/** Errors that pass with load (descriptor or memory pressure, interruption):
+ * contention, not a property of the claim. */
+const TRANSIENT_CLAIM_ERRORS = new Set(["EMFILE", "ENFILE", "EAGAIN", "EINTR", "ENOMEM", "EBUSY"]);
 
 /** Why a sweep-journal claim without kernel ownership evidence stays. */
-export type SweepLegacyProofGap = "claim_unreadable" | "claim_unverifiable" | "no_start_identity" | "unsupported_platform"
+export type SweepLegacyProofGap = "claim_unreadable" | "no_start_identity" | "unsupported_platform"
   | "not_initial_pid_namespace" | "time_namespace" | "process_table_hidden" | "process_table_unreadable"
   | "start_time_in_use" | "budget";
 
@@ -289,27 +296,35 @@ export async function legacySweepWriterEnded(raw: string, deadline = Infinity): 
 
 async function recoverSweepTicket(file: string, deadline = Infinity, proofs?: Map<string, SweepLegacyProofGap>): Promise<SweepClaimState> {
   const { tryLockFenceExclusive } = await import("../../runtime-host/fenceLock");
+  let operation = "lstat";
   try {
     const before = await fsp.lstat(file, { bigint: true });
-    if (!before.isFile()) return { kind: "unproven", gap: "claim_unverifiable" };
-    if (before.size > BigInt(4096)) return { kind: "unproven", gap: "claim_unreadable" };
+    // Neither protocol writes anything but a small regular file; the format
+    // of anything else is unknown, so it is never called a legacy claim.
+    if (!before.isFile()) return { kind: "unverifiable", reason: "not_regular_file", transient: false };
+    if (before.size > BigInt(4096)) return { kind: "unverifiable", reason: "oversized", transient: false };
+    operation = "open";
     const handle = await fsp.open(file, "r+");
     try {
+      operation = "lock";
       const lease = tryLockFenceExclusive({ fd: handle.fd, filename: file });
       if (!lease) return { kind: "held" };
       try {
+        operation = "stat";
         const stat = await handle.stat({ bigint: true });
         if (before.dev !== stat.dev || before.ino !== stat.ino) return { kind: "held" };
+        operation = "read";
         const raw = await handle.readFile("utf8");
         let owner: LockOwner | null = null;
         try { owner = JSON.parse(raw) as LockOwner; } catch { /* A legacy writer can leave a partial record. */ }
         const kernel = owner !== null && typeof owner === "object" && "sweepFence" in owner;
         if (kernel) {
           // A damaged or copied kernel claim carries no proof for this inode.
+          // It is a current-protocol record: it stays, under its own reason.
           if (owner!.sweepFence !== `kernel-v1:${stat.dev}:${stat.ino}` || typeof owner!.token !== "string"
             || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(owner!.token)
             || !(owner!.startIdentity === null || typeof owner!.startIdentity === "string")
-            || !Number.isSafeInteger(owner!.pid) || owner!.pid <= 0) return { kind: "unproven", gap: "claim_unverifiable" };
+            || !Number.isSafeInteger(owner!.pid) || owner!.pid <= 0) return { kind: "unverifiable", reason: "kernel_claim_mismatch", transient: false };
         } else {
           // The previous protocol took no kernel lock, so holding one here
           // says nothing about its writer. Ask the process table instead,
@@ -324,8 +339,10 @@ async function recoverSweepTicket(file: string, deadline = Infinity, proofs?: Ma
             return { kind: "unproven", gap: proof.gap };
           }
         }
+        operation = "recheck";
         const current = await fsp.lstat(file, { bigint: true });
         if (current.isFile() && current.dev === stat.dev && current.ino === stat.ino) {
+          operation = "unlink";
           await fsp.unlink(file);
           return { kind: "recovered" };
         }
@@ -333,8 +350,12 @@ async function recoverSweepTicket(file: string, deadline = Infinity, proofs?: Ma
       } finally { lease.release(); }
     } finally { await handle.close(); }
   } catch (error) {
-    // Missing names are gone; unreadable or replaced ones give no authority.
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "gone" } : { kind: "unproven", gap: "claim_unverifiable" };
+    // Missing names are gone. Any other failure gives no authority and says
+    // nothing about the claim's format: it keeps the step and the errno.
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { kind: "gone" };
+    const name = typeof code === "string" && code ? code : error instanceof Error ? error.name : "unknown";
+    return { kind: "unverifiable", reason: `${operation}:${name}`, transient: TRANSIENT_CLAIM_ERRORS.has(name) };
   }
 }
 
@@ -342,6 +363,15 @@ async function recoverSweepTicket(file: string, deadline = Infinity, proofs?: Ma
  * legacy claim stood at its head. A later admission of that journal clears it. */
 const sweepLegacyRefusals = new Map<string, { claim: string; gap: SweepLegacyProofGap; at: string }>();
 export function sweepLegacyRefusal(filePath: string) { return sweepLegacyRefusals.get(transactionPath(filePath)) ?? null; }
+/** The latest sweep admission each journal refused because a claim at its
+ * head could not be opened or verified; cleared by a later admission. */
+const sweepClaimRefusals = new Map<string, { claim: string; reason: string; transient: boolean; at: string }>();
+export function sweepClaimRefusal(filePath: string) { return sweepClaimRefusals.get(transactionPath(filePath)) ?? null; }
+/** How many sweep admissions of each journal this process has decided,
+ * admitted or refused. A caller that sees the count unchanged across its
+ * work knows nothing it did reached the journal. */
+const sweepAdmissionCounts = new Map<string, number>();
+export function sweepAdmissionDecisions(filePath: string) { return sweepAdmissionCounts.get(transactionPath(filePath)) ?? 0; }
 
 interface LockTicket {
   lockPath: string;
@@ -366,6 +396,18 @@ export class SweepLegacyClaimError extends FileTransactionBusyError {
   constructor(message: string, readonly claim: string, readonly gap: SweepLegacyProofGap) {
     super(`${message}: legacy_lock_unproven (${claim}, ${gap})`);
     this.name = "SweepLegacyClaimError";
+  }
+}
+
+/** A sweep admission refused because the claim at the head of the journal
+ * could not be opened or verified (another user's claim, descriptor
+ * pressure, a damaged or copied current-protocol record). The claim stays;
+ * nothing about it is attributed to the previous protocol. */
+export class SweepClaimUnverifiableError extends FileTransactionBusyError {
+  readonly reasonCode = "sweep_claim_unverifiable";
+  constructor(message: string, readonly claim: string, readonly reason: string, readonly transient: boolean) {
+    super(`${message}: sweep_claim_unverifiable (${claim}, ${reason})`);
+    this.name = "SweepClaimUnverifiableError";
   }
 }
 
@@ -738,15 +780,18 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
       if (value.token === token) await fsp.rm(ownerPath, { force: true });
     } catch { /* The owner exited or another contender recovered its stale record. */ }
   };
-  // The unproven legacy claim, if any, that stopped this round; and the
-  // proofs already refused for a claim during this admission.
+  // The unproven legacy or unverifiable claim, if any, that stopped this
+  // round; and the proofs already refused for a claim during this admission.
   let legacyBlocker: { claim: string; gap: SweepLegacyProofGap } | undefined;
+  let claimBlocker: { claim: string; reason: string; transient: boolean } | undefined;
   const legacyProofs = new Map<string, SweepLegacyProofGap>();
   // The last claim found standing decides; a round the deadline cut short
   // keeps the previous one.
   const noteClaim = (claim: string, state: SweepClaimState) => {
     legacyBlocker = state.kind === "unproven" ? { claim: path.basename(claim), gap: state.gap } : undefined;
+    claimBlocker = state.kind === "unverifiable" ? { claim: path.basename(claim), reason: state.reason, transient: state.transient } : undefined;
   };
+  const decided = () => { if (sweep) sweepAdmissionCounts.set(inProcessPath, sweepAdmissionDecisions(inProcessPath) + 1); };
   const firstLiveTicketAsync = async (): Promise<string | null> => {
     for (const entry of (await fsp.readdir(queuePath)).filter(name => name.endsWith(".json")).sort()) {
       const candidate = path.join(queuePath, entry);
@@ -785,11 +830,19 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
   };
 
   // A refusal behind an unproven legacy claim is named and remembered: it
-  // does not pass with time the way contention does.
+  // does not pass with time the way contention does. One behind a claim
+  // this reader could not verify is named with its own reason.
   const refuse = () => {
-    if (!sweep || !legacyBlocker) return new FileTransactionBusyError(busyMessage);
-    sweepLegacyRefusals.set(inProcessPath, { ...legacyBlocker, at: new Date(Date.now()).toISOString() });
-    return new SweepLegacyClaimError(busyMessage, legacyBlocker.claim, legacyBlocker.gap);
+    decided();
+    if (sweep && legacyBlocker) {
+      sweepLegacyRefusals.set(inProcessPath, { ...legacyBlocker, at: new Date(Date.now()).toISOString() });
+      return new SweepLegacyClaimError(busyMessage, legacyBlocker.claim, legacyBlocker.gap);
+    }
+    if (sweep && claimBlocker) {
+      sweepClaimRefusals.set(inProcessPath, { ...claimBlocker, at: new Date(Date.now()).toISOString() });
+      return new SweepClaimUnverifiableError(busyMessage, claimBlocker.claim, claimBlocker.reason, claimBlocker.transient);
+    }
+    return new FileTransactionBusyError(busyMessage);
   };
   try {
     for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
@@ -815,11 +868,12 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
         continue;
       }
       try {
+        // Holding the lock proves no claim stands ahead of this writer.
+        if (sweep) { decided(); sweepLegacyRefusals.delete(inProcessPath); sweepClaimRefusals.delete(inProcessPath); }
         options.signal?.throwIfAborted();
         if (performance.now() >= deadline) throw new FileTransactionBusyError(busyMessage);
         admittedAt = performance.now();
         noteWriterAdmitted();
-        if (sweep) sweepLegacyRefusals.delete(inProcessPath);
         const result = operation();
         // A synchronous commit releases before another in-process synchronous
         // writer can run. Only an asynchronous body holds across a microtask.

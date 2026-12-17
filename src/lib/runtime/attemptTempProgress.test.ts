@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
@@ -10,10 +12,12 @@ import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
 import { attemptTempTally, scheduledSweep } from "@/lib/pipelines/worktreeSweepWorker";
 import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
-import { FileTransactionBusyError, legacySweepWriterEnded, sweepLegacyProofPorts, sweepLegacyRefusal, withFileTransactionAsync } from "@/lib/state/fileTransaction";
-import { attemptScratchCategories } from "@/lib/state/diskPressure";
+import { FileTransactionBusyError, legacySweepWriterEnded, sweepClaimRefusal, sweepLegacyProofPorts, sweepLegacyRefusal, withFileTransactionAsync } from "@/lib/state/fileTransaction";
+import { attemptRetentionCategory, attemptScratchCategories } from "@/lib/state/diskPressure";
+import { seatTickMachineLine } from "@/lib/monitor/seatTickSources";
 import { attemptTempSweepStatus } from "@/lib/tempSweep";
 import { attemptTempRemaining, ATTEMPT_TEMP_REPLY_MARGIN_MS, sweepMonotonicNow, withAttemptTempDeadline } from "./attemptTempDeadline";
+import * as evidenceCopies from "./attemptEvidenceCopies";
 import * as filesystem from "./attemptTempFilesystem";
 import { ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS } from "./attemptScratchPolicy";
 import { attemptTempConfigParent } from "./attemptTempPaths";
@@ -271,10 +275,9 @@ test("the sweep lock survives a conflicting PID identity and serializes recorded
   expect(calls).toBe(1);
 });
 
-test("legacy, malformed and copied claims without kernel proof remain untouched", async () => {
+test("legacy and malformed claims without kernel proof remain untouched", async () => {
   const file = statePath("attempt-temp.sqlite.sweep"), lock = file + ".write-lock";
-  for (const [raw, gap] of [["{", "claim_unreadable"], [JSON.stringify({ pid: 2147483646, startIdentity: null, token: "old" }), "no_start_identity"],
-    [JSON.stringify({ pid: 2147483646, sweepFence: "kernel-v1:1:1", token: "0".repeat(36) }), "claim_unverifiable"]] as const) {
+  for (const [raw, gap] of [["{", "claim_unreadable"], [JSON.stringify({ pid: 2147483646, startIdentity: null, token: "old" }), "no_start_identity"]] as const) {
     fs.writeFileSync(lock, raw);
     fs.utimesSync(lock, 1, 1);
     const refused = withFileTransactionAsync(file, "attempt-temp sweep admission", () => true, { waitMs: 150 });
@@ -284,6 +287,72 @@ test("legacy, malformed and copied claims without kernel proof remain untouched"
     expect(sweepLegacyRefusal(file)).toMatchObject({ claim: path.basename(lock), gap });
   }
 });
+
+test("a current-protocol claim the sweeper cannot open or verify stays under its own reason without the legacy alarm", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  const file = store.filename + ".sweep", lock = file + ".write-lock";
+  // The reader's open of a claim (ticket or lock) fails as it does for a
+  // claim another user wrote (EACCES) or under descriptor pressure (EMFILE).
+  // Each admission's own draft opens normally.
+  let failure: string | null = null;
+  const open = fsp.open.bind(fsp);
+  const opens = spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
+    if (failure && String(args[0]).startsWith(lock) && args[1] === "r+")
+      throw Object.assign(new Error(`${failure}: refused`), { code: failure });
+    return open(...args);
+  }) as typeof fsp.open);
+  restore.push(() => opens.mockRestore());
+  const monotonic = spyOn(process.hrtime, "bigint").mockReturnValue(BigInt(0));
+  restore.push(() => monotonic.mockRestore());
+  const tick = () => withAttemptTempDeadline(ATTEMPT_TEMP_REPLY_MARGIN_MS + 150, () => runAttemptTempSweep(ports, env));
+  const unalarmed = (reason: string, transient: boolean) => {
+    expect(report()).toMatchObject({ status: "blocked", reason: "busy", sweepClaim: { reason, transient } });
+    expect(report().legacyLock).toBeUndefined();
+    expect(sweepLegacyRefusal(file)).toBeNull();
+    const status = attemptTempSweepStatus();
+    expect(status).toEqual({ at: new Date(now).toISOString(), status: "blocked" });
+    expect(seatTickMachineLine(null, undefined, status)).toBe(`Last stage scratch sweep at ${new Date(now).toISOString()} (blocked). Counts unavailable.`);
+    expect(fs.existsSync(directory)).toBeTrue();
+  };
+  try {
+    for (const [code, transient] of [["EACCES", false], ["EMFILE", true]] as const) {
+      now += 60_000;
+      // A live writer of this release holds the journal.
+      await withFileTransactionAsync(file, "recorded-check handoff", async () => {
+        const raw = fs.readFileSync(lock, "utf8");
+        failure = code;
+        try {
+          await expect(withFileTransactionAsync(file, "recorded-check handoff", () => true, { waitMs: 150 })).rejects.toMatchObject({
+            name: "SweepClaimUnverifiableError", reasonCode: "sweep_claim_unverifiable", reason: `open:${code}`, transient });
+          expect(sweepClaimRefusal(file)).toMatchObject({ reason: `open:${code}`, transient });
+          expect(await tick()).toBeNull();
+          unalarmed(`open:${code}`, transient);
+        } finally { failure = null; }
+        expect(fs.readFileSync(lock, "utf8")).toBe(raw);
+      });
+    }
+    // A current-protocol record copied onto another inode proves nothing
+    // about that inode; it stays, named for what it is.
+    const copied = JSON.stringify({ pid: 2147483646, startIdentity: null, token: crypto.randomUUID(), role: "unowned", sweepFence: "kernel-v1:1:1" });
+    fs.writeFileSync(lock, copied, { mode: 0o600 });
+    now += 60_000;
+    await expect(withFileTransactionAsync(file, "recorded-check handoff", () => true, { waitMs: 150 })).rejects.toMatchObject({
+      name: "SweepClaimUnverifiableError", reason: "kernel_claim_mismatch", transient: false });
+    expect(await tick()).toBeNull();
+    unalarmed("kernel_claim_mismatch", false);
+    expect(fs.readFileSync(lock, "utf8")).toBe(copied);
+    // Once the record is gone, the next tick reaches the journal and the
+    // refusal leaves the report.
+    fs.rmSync(lock);
+    now += 60_000;
+    await runAttemptTempSweep(ports, env);
+    expect(report().sweepClaim).toBeUndefined();
+    expect(sweepClaimRefusal(file)).toBeNull();
+    expect(report().status).not.toBe("blocked");
+  } finally { store.close(); }
+}, 30_000);
 
 test("two successors recover the same ended writer once despite PID reuse", async () => {
   const file = statePath("attempt-temp.sqlite.sweep"), lock = file + ".write-lock";
@@ -402,6 +471,30 @@ test("a base-format claim from a live writer stays and every tick names it until
       expect([fs.readFileSync(lock, "utf8"), fs.readFileSync(ticket, "utf8")]).toEqual([raw, raw]);
       expect(fs.existsSync(directory)).toBeTrue();
     }
+    // Ticks that stop before any sweep admission learn nothing new about the
+    // claim: a budget stop and a busy ledger database each keep the alarm,
+    // with the time it was last observed, in every surface.
+    const observedAt = report().legacyLock.at;
+    const holdDatabase = () => {
+      const peer = new Database(store.filename);
+      peer.exec("BEGIN IMMEDIATE");
+      return () => { peer.exec("ROLLBACK"); peer.close(); };
+    };
+    for (const [cause, margin, hold] of [["budget", 0, null], ["busy", 150, holdDatabase]] as const) {
+      now += 60_000;
+      const release = hold?.();
+      try {
+        expect(await withAttemptTempDeadline(ATTEMPT_TEMP_REPLY_MARGIN_MS + margin, () => runAttemptTempSweep(ports, env))).toBeNull();
+      } finally { release?.(); }
+      expect(report()).toMatchObject({ at: new Date(now).toISOString(), status: "blocked", reason: cause, condition: { failing: true },
+        legacyLock: { claim: path.basename(ticket), gap: "start_time_in_use", at: observedAt } });
+      const status = attemptTempSweepStatus();
+      expect(status).toEqual({ at: new Date(now).toISOString(), status: "blocked", alarm: "legacy_lock_unproven" });
+      expect(seatTickMachineLine(null, undefined, status)).toContain(", alarm legacy_lock_unproven: ");
+      recordWaiting("attempt-temp", "busy", new Date(now).toISOString());
+      expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "busy", alarm: "legacy_lock_unproven" });
+      expect([fs.readFileSync(lock, "utf8"), fs.readFileSync(ticket, "utf8")]).toEqual([raw, raw]);
+    }
     // The writer exits: no process started at its tick any more.
     fs.rmSync(path.join(proc, "300"), { recursive: true });
     now += 60_000;
@@ -437,6 +530,17 @@ test("an interrupted tick keeps the ledger's measured size for disk-pressure att
   // A ledger never measured is unknown, never untracked scratch.
   expect(attemptScratchCategories({ at: measuredAt, status: "blocked" }, passState("attempt-temp"), 150 * GiB))
     .toEqual([{ name: "Scratch (обсяг обліку спроб ще не виміряно)", bytes: 150 * GiB }]);
+  // A tick that runs to its end with an error is "failed", but it measured
+  // the ledger itself: its category is the plain retention one.
+  now += 60_000;
+  const copies = spyOn(evidenceCopies, "sweepEvidenceCopies").mockRejectedValue(new Error("copy listing failed"));
+  try { await runAttemptTempSweep(ports, env); } finally { copies.mockRestore(); }
+  const completed = report();
+  expect(completed).toMatchObject({ at: new Date(now).toISOString(), bytesMeasuredAt: new Date(now).toISOString(), status: "failed" });
+  expect(completed.errors).toBeGreaterThan(0);
+  expect(completed.stageScratch).toBeDefined();
+  expect(attemptScratchCategories(completed, passState("attempt-temp"), 150 * GiB)[0])
+    .toEqual({ name: attemptRetentionCategory(completed.retention), bytes: completed.bytes });
 });
 
 test("a large ledger finishes over bounded ticks when every helper reaches its memory yield mark mid-page", async () => {

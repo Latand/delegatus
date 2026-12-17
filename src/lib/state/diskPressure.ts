@@ -359,8 +359,10 @@ export function attemptScratchCategories(report: unknown, lastPass: PassState | 
   if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0)
     return [{ name: "Scratch (обсяг обліку спроб ще не виміряно)", bytes: scratchBytes }];
   const measuredAt = typeof attempt.bytesMeasuredAt === "string" ? attempt.bytesMeasuredAt : attempt.at;
+  // Only an interrupted tick writes a report without stage-scratch counts. A
+  // completed tick with errors is "failed" too, but it measured the ledger.
   const interrupted = (lastPass ? attemptTempInterruption(attempt.at, lastPass) : null)
-    ?? (attempt.status === "blocked" || attempt.status === "failed"
+    ?? (!attempt.stageScratch && (attempt.status === "blocked" || attempt.status === "failed")
       ? { at: typeof attempt.at === "string" ? attempt.at : "", status: String(attempt.reason ?? attempt.status) } : null);
   const name = attemptRetentionCategory(attempt.retention as Parameters<typeof attemptRetentionCategory>[0])
     + (interrupted ? `. Обсяг за останнім виміром ${typeof measuredAt === "string" ? measuredAt : "—"}; прохід ${interrupted.at} перервано (${interrupted.status})` : "");

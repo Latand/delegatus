@@ -1784,7 +1784,9 @@ export function attemptTempSweepStatus(): { at: string; status?: string; alarm?:
     // way until it is proven ended; it is not ordinary contention. The
     // helper records such a tick as waiting (busy) after writing the report,
     // and a later killed tick writes no report, so the latest report's alarm
-    // stands beside either until a tick that reaches the journal replaces it.
+    // stands beside either. A tick that stops before any sweep admission (a
+    // budget stop, a busy ledger database) carries the alarm into its own
+    // report; only a tick that reaches the journal replaces it.
     const alarm = legacyLock && typeof legacyLock === "object" ? { alarm: "legacy_lock_unproven" as const } : {};
     const interrupted = attemptTempInterruption(at, state);
     if (interrupted) return { ...interrupted, ...alarm };
