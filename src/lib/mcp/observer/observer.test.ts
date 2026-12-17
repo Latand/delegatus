@@ -42,8 +42,9 @@ const at = (offsetMinutes: number) => new Date(START + offsetMinutes * 60_000).t
 function task(id: string, project: string, extra: Partial<BoardTask> = {}): BoardTask {
   return { id, project, text: `${id} title\nmore text`, status: "inbox", placement: "unplaced", assignments: [], createdAt: at(0), updatedAt: at(1), ...extra } as BoardTask;
 }
+const STATUS_BY = { actor: { kind: "operator" as const }, from: "inbox" as const, at: at(3) };
 const TASKS = [
-  task("task-alpha", "repo-alpha", { dueAt: at(600), statusBy: "operator", hold: { kind: "operator", note: "needs the owner", since: at(2) } } as Partial<BoardTask>),
+  task("task-alpha", "repo-alpha", { dueAt: at(600), statusBy: STATUS_BY, hold: { kind: "operator", note: "needs the owner", since: at(2) } } as Partial<BoardTask>),
   task("task-alpha-hidden", "repo-alpha", { board: "hidden" } as Partial<BoardTask>),
   task("task-beta", "repo-beta", { hold: { kind: "operator", note: "beta hold", since: at(2) } } as Partial<BoardTask>),
 ];
@@ -231,7 +232,7 @@ describe("the ten tools", () => {
     const token = await tokenFor(owner);
     const cards = (await tool(token, "list_cards", { project: "repo-alpha" })).json!.cards as Array<Record<string, unknown>>;
     expect(cards).toEqual([
-      expect.objectContaining({ id: "task-alpha", title: "task-alpha title", board: "shown", dueAt: at(600), statusBy: "operator",
+      expect.objectContaining({ id: "task-alpha", title: "task-alpha title", board: "shown", dueAt: at(600), statusBy: STATUS_BY,
         hold: { kind: "operator", note: "needs the owner", since: at(2) } }),
       expect.objectContaining({ id: "task-alpha-hidden", board: "hidden", hidden: true }),
     ]);
