@@ -2649,7 +2649,20 @@ test("checkout progress above the old per-checkout cap reloads after a store res
     expect(Buffer.byteLength(JSON.stringify([...reads]))).toBeGreaterThan(32 * 1024 ** 2);
     store.saveCheckoutLinks(repository, NOW, reads);
     store.close(); store = new AttemptTempStore(filename);
-    expect(store.loadCheckoutLinks(repository, NOW).size).toBe(reads.size);
+    const replayed = store.loadCheckoutLinks(repository, NOW);
+    expect(replayed.size).toBe(reads.size);
+    const db = new Database(filename);
+    try {
+      const bytes = db.query<{ total: number }, []>("SELECT sum(bytes) AS total FROM checkout_link_progress_chunks").get()!.total;
+      expect(bytes).toBeLessThan(32 * 1024 ** 2);
+      db.exec("UPDATE checkout_link_progress_chunks SET reads='z1:broken' WHERE chunk=1");
+      // Returning the valid prefix would be an incomplete protection inventory.
+      expect(store.loadCheckoutLinks(repository, NOW).size).toBe(0);
+    } finally { db.close(); }
+    for (const index of [0, 9000, 17999]) {
+      const key = path.join(repository, String(index).padStart(5, "0") + "-" + "p".repeat(1_800));
+      expect(replayed.get(key)).toEqual(reads.get(key));
+    }
   } finally { store.close(); }
 });
 

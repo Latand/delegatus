@@ -4644,9 +4644,12 @@ test("a failed bootstrap refinement leaves saved bytes available for a later ret
   expect(await retry.text()).toBe(saved);
   expect(work).toHaveLength(1);
   setFileScanRunnerForTests(filesRouteScanRunner);
-  await work.shift()!();
-  const refined = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
-  expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 30_000);
+  try {
+    await work.shift()!();
+    const refined = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
+    expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
+  } finally { clock.mockRestore(); }
 });
 
 /* A refused cold scope: the projection queue holds one build that has not

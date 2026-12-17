@@ -1,5 +1,6 @@
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
+import { operatorDecisionSchema, operatorDecisionSchemaNames } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
@@ -378,6 +379,12 @@ function assertSqliteWriteAuthority(filename: string): void {
   if (!hotStateSqliteWriterReady(path.dirname(filename))) {
     throw new FileTransactionBusyError("hot state writes are fenced during release handoff");
   }
+}
+
+/** The release check every collection write runs at admission and before
+    commit, for a writer that uses `stateTransactionAsync` directly. */
+export function assertStateWriteAuthority(filename: string): void {
+  assertSqliteWriteAuthority(filename);
 }
 
 function assertSqliteInitializationAuthority(filename: string, allowFencedExisting = false): void {
@@ -862,8 +869,12 @@ const stateSchema = [
 ];
 stateSchema.push(...seatAgendaSchema);
 stateSchema.push(...legatusDecisionSchema);
+// docs/design/operator-decisions-table.md §3.2–§3.4. Readiness admits a
+// database without these objects for processes that may not migrate it.
+stateSchema.push(...operatorDecisionSchema);
 
-const stateSchemaNames = ["task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)];
+const stateSchemaNames = ["task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)]
+  .filter(name => !operatorDecisionSchemaNames.includes(name));
 
 function taskDueIndexCurrent(db: Database): boolean {
   const sql = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='index' AND name='state_rows_task_due'").get()?.sql;
@@ -981,6 +992,7 @@ function openRawDatabase(filename: string): Database {
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
+          && (operatorDecisionSchemaNames.every(name => names.has(name)) || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
           && pipelineControllerReferenceIndexesCurrent(db)
           && (pipelineControllerReferencesCurrent(db) || !mayRunStateStartupMutation(path.dirname(filename)))
@@ -2941,6 +2953,23 @@ export class SqliteStateCollection<T> {
     if (!row) return null;
     const decoded = this.decodeRow(row.value_json);
     return decoded === null ? null : this.options.clone(decoded);
+  }
+
+  /** A synchronous guard needs a fresh snapshot but only a few facts from each
+   * row. Stream one statement, never load the full history into the list cache.
+   * An opaque row may still own a checkout, so reject the entire projection. */
+  projectOwners<R>(project: (record: T) => R): R[] {
+    const context = this.refreshReadCache();
+    const rows: R[] = [];
+    for (const row of this.readDb.query<{ value_json: string }, [string]>(
+      "SELECT value_json FROM state_rows WHERE collection=? ORDER BY row_order, row_key",
+    ).iterate(this.options.collection)) {
+      const record = this.decodeRow(row.value_json);
+      if (record === null) throw new Error("cannot verify ownership of an unreadable state row");
+      rows.push(project(record));
+    }
+    this.assertReadContext(context);
+    return rows;
   }
 
   /** Cold history never warms the full collection cache. Pages are pinned by

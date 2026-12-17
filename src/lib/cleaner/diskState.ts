@@ -11,6 +11,8 @@ export type DiskCleanerPass = {
   mode: "on" | "dry-run";
   startedAt: number;
   before: CleanerSpace[];
+  /** Only the automatic host-wide pass can bind other projects' scratch. */
+  scratchScope?: "installation";
   scratchCursor?: string;
   deferredAt?: number;
   evidenceSlices?: number;
@@ -59,11 +61,11 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
   }
 }
 
-export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
+export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode" | "scratchScope">) {
   const currentMode = diskCleanerMode(process.env);
   if (!currentMode || !viewerReleaseOwnsTraffic()) return false;
   const pass = readDiskCleanerPass();
   return pass?.id === id && !pass.finished
     && pass.mode === currentMode
-    && (!expected || pass.project === expected.project && pass.mode === expected.mode);
+    && (!expected || pass.project === expected.project && pass.mode === expected.mode && pass.scratchScope === expected.scratchScope);
 }

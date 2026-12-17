@@ -13,6 +13,8 @@ import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { createTask } from "@/lib/tasks/commands";
 import { saveTasks } from "@/lib/tasks/store";
 import { TemporaryDataStore, type TemporaryDataCandidate } from "./temporaryDataStore";
+import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
+import { withAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
 import { sweepTemporaryData, temporaryDataProtection, TEMPORARY_DATA_RETENTION_MS as WEEK, type TemporaryDataPorts } from "./temporaryDataRetention";
 
 const roots: string[] = [], stores: TemporaryDataStore[] = [];
@@ -34,6 +36,32 @@ function fixture(directory = true, cleaner = false) {
     authority: async () => ({ expiresAt: NOW - 1, reason: "young", revision: "one", current: () => true }), references: async () => true };
   return { root, store, row, ports };
 }
+
+test("an exhausted parent admits no evidence row and leaves the due page untouched", async () => {
+  const { row, store, ports } = fixture();
+  const result = await withAttemptTempDeadline(sweepMonotonicNow(), () => sweepTemporaryData(store, ports));
+  expect(result).toMatchObject({ checked: 0, deferred: 1, removed: 0, errors: 0 });
+  expect(store.due(NOW)[0]?.directory).toBe(row.directory);
+  expect(fs.existsSync(row.directory)).toBeTrue();
+});
+
+test("an interrupted reference check rotates just its row and resumes behind untouched evidence", async () => {
+  const { row, store, ports } = fixture();
+  const other = row.directory + "-second";
+  fs.cpSync(row.directory, other, { recursive: true });
+  const stat = fs.lstatSync(other);
+  store.register({ ...row, directory: other, identity: String(stat.dev) + ":" + stat.ino });
+  let paused = false;
+  const result = await withAttemptTempDeadline(sweepMonotonicNow() + 30000, () => sweepTemporaryData(store, {
+    ...ports, references: async () => { paused = true; throw new AttemptTempBudgetDeferred("tick deadline exhausted"); },
+  }), () => paused);
+  expect(result).toMatchObject({ checked: 1, deferred: 2, removed: 0, errors: 0 });
+  expect(store.due(NOW).map(r => r.directory)).toEqual([other]);
+  expect(fs.existsSync(row.directory)).toBeTrue();
+  expect(fs.existsSync(other)).toBeTrue();
+  const next = await sweepTemporaryData(store, { ...ports, mode: "dry-run" });
+  expect(next).toMatchObject({ checked: 1, wouldRemove: 1, removed: 0 });
+});
 
 test("Cleaner applies the seven-day tree-age guard to ownerless copies before and after quarantine", async () => {
   for (const age of [WEEK - 1, WEEK + 1]) {

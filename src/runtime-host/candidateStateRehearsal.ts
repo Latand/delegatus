@@ -126,10 +126,31 @@ export interface CandidateRehearsalOutcome {
   attempts: Pair[];
 }
 
+const REHEARSAL_MS = 420_000;
+const REPEAT_RESERVE_MS = 5_000;
+
+export function candidateRehearsalBudget(paired: boolean, ceiling: number, now = () => performance.now()) {
+  const started = now();
+  const ordinaryDeadline = Math.min(started + REHEARSAL_MS, ceiling);
+  // Preserve the first pair's full ordinary window. Confirmation is admitted
+  // afterward from the measured duration, so a healthy pair is never cut off
+  // merely to reserve time for a repeat it may not need.
+  let deadline = ordinaryDeadline;
+  return {
+    deadline: () => deadline,
+    repeatFits(durationMs: number, purpose: "retry" | "confirmation") {
+      const needed = now() + durationMs + REPEAT_RESERVE_MS;
+      if (needed > (purpose === "confirmation" ? ceiling : ordinaryDeadline)) return false;
+      deadline = Math.max(ordinaryDeadline, needed);
+      return true;
+    },
+  };
+}
+
 export async function compareCandidateRehearsal(
   paired: boolean,
   run: (order: readonly ("base" | "candidate")[]) => Promise<{ candidate: CandidateRehearsalRun; base: CandidateRehearsalRun | null }>,
-  repeatFits: (durationMs: number) => boolean,
+  repeatFits: (durationMs: number, purpose: "retry" | "confirmation") => boolean,
   now = () => performance.now(),
 ): Promise<CandidateRehearsalOutcome> {
   const attempts: Pair[] = [];
@@ -144,10 +165,11 @@ export async function compareCandidateRehearsal(
     const started = now();
     const runs = await run(paired ? index % 2 ? ["candidate", "base"] : ["base", "candidate"] : ["candidate"]);
     if ("failed" in runs.candidate) {
-      if (runs.candidate.retryable && !retried && repeatFits(now() - started)) {
+      if (runs.candidate.retryable && !retried && repeatFits(now() - started, "retry")) {
         retried = true;
         continue;
       }
+      if (runs.candidate.retryable && cleanPairs.length) return unavailable(runs.candidate.failed.detail ?? "local rehearsal confirmation did not report");
       return { attempts, storage: runs.candidate.failed, board: null, timing: null, retryable: runs.candidate.retryable };
     }
     const candidate = runs.candidate.report;
@@ -167,7 +189,7 @@ export async function compareCandidateRehearsal(
     if (missingSensors.length) pair.missingSensors = missingSensors;
     if (runs.base && "failed" in runs.base) pair.baseFailure = runs.base.failed.detail ?? "serving rehearsal did not report";
     if (pair.spoiled || pair.missingSensors || pair.baseFailure !== undefined) {
-      if (!retried && repeatFits(now() - started)) {
+      if (!retried && repeatFits(now() - started, "retry")) {
         retried = true;
         continue;
       }
@@ -193,7 +215,9 @@ export async function compareCandidateRehearsal(
         ? { ...result, timing: { ok: false, detail: `small-machine degradation: ${repeated.metric} ${repeated.candidate} ms against ${repeated.base} ms for the serving release` } }
         : { ...result, timing: { ok: true, detail: "the timing flag cleared on repeat", notes: comparison.notes } };
     }
-    if (!repeatFits(now() - started)) return unavailable("local rehearsal inconclusive: a paired confirmation did not fit the budget");
+    if (!repeatFits(now() - started, "confirmation")) {
+      return unavailable("local rehearsal inconclusive: the remaining budget could not cover a paired confirmation");
+    }
   }
   return unavailable("local rehearsal inconclusive after retry");
 }

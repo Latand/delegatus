@@ -65,7 +65,7 @@ test("roles route returns all merged role definitions with scaffold previews and
   const body = await (await GET()).json() as Catalog;
   expect(body.schemaVersion).toBe(6);
   expect(body.roles.map((role) => role.id)).toEqual([
-    "orchestrator", "reviewer", "verifier", "builder", "architect",
+    "orchestrator", "legatus", "reviewer", "verifier", "builder", "architect",
     "cleaner", "prod-auditor", "deployer", "merger", "maintainer", "curator", "issue-reporter", "visual-critic",
   ]);
   expect(body.roles.find((role) => role.id === "maintainer")?.config).toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" });

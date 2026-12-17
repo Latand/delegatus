@@ -31,6 +31,7 @@ import {
   hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
   type SeatHostRecovery, type SeatHostRecoveryAlarm, type SeatHostRecoveryPorts,
 } from "./seatHostRecovery";
+import { reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
 import { seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
@@ -77,7 +78,7 @@ import { SeatTickPendingJournal } from "./seatTickPendingJournal";
 import { redactBounded, redactMonitorText } from "./redact";
 import { seatMcpHealth, type SeatMcpHealth } from "./seatMcpHealth";
 import { withChildFinalMessages } from "./childFinalMessage";
-import { seatTickBullet, seatTickNoteRevision, seatTickProposalMessage, seatTickWakePayload } from "./report";
+import { renderedSeatTickBullet, seatTickNoteRevision, seatTickProposalMessage, seatTickWakePayload } from "./report";
 import { SEAT_TICK_WAKE_INTERVAL_MS, seatTickCatchUpItemCursor, seatTickDecision, seatTickPolicy, seatTickReportRequest, seatTickWakeCommit, seatTickWakeCommitPlan, seatTurnProgressing } from "./seatTick";
 import { seatTickFenceBoundMs, seatTickFenceLapsesAt, seatTickFenceRetirableOnAge, seatTickFenceSentence, seatTickReportedFence, seatTickWakeFence } from "./seatTickFence";
 import { effectiveSeatTickSettings, seatTickDefaultInterval, readSeatTickSettingsFile, readTurboSettings, seatTickSettingsAfterLapse, writeSeatTickSettings } from "./seatTickSettings";
@@ -1765,7 +1766,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
   const urgent = renderedVerdict.kind === "wake" ? renderedVerdict.urgentLegatus : undefined;
   const payload = urgent && renderedVerdict.kind === "wake"
-    ? { items: renderedVerdict.items, text: `A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(item => redactMonitorText(seatTickBullet(item))).join("\n")}` }
+    ? { items: renderedVerdict.items, text: `A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}` }
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,
@@ -2674,6 +2675,17 @@ async function check(
     // Later writes start from this row, so it carries what settlement stored.
     if (await settleHostLoss(openingSeat, reachability)) opened = seatTickStateForEpoch(readState(canonical), openingSeat.seatEpoch);
   } else if (await settleHostLoss(null, null)) opened = seatTickStateForEpoch(readState(canonical), null);
+  if (openingSeat?.conversationId) {
+    const current = () => {
+      assertSeatTickWork();
+      const active = sources.seatFor(canonical).active;
+      return active?.conversationId === openingSeat.conversationId && active?.seatEpoch === openingSeat.seatEpoch;
+    };
+    try {
+      await seatTickMutation("delivery.reconcile-unconfirmed", () =>
+        reconcileSeatUnconfirmedDeliveries(sources.registry(), openingSeat.conversationId as `conversation_${string}`, current));
+    } catch { /* An unreadable transcript or busy writer leaves the alarm standing for the next check. */ }
+  }
   await reconcileHostRecoveryAlarm(openingSeat, openingReachability?.observation ?? null);
   opened = seatTickStateForEpoch(readState(canonical), openingSeat?.seatEpoch ?? null);
   /* Whether the project came into this check with anything its card could be

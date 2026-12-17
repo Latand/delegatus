@@ -272,24 +272,22 @@ shims are POSIX shell; on Windows a launched agent keeps the environment it had.
 
 ## Batch landing
 
-The shipped Merger lands reviewed pull requests through the batch procedure a
-project's instruction files name. This repository's procedure is
-`scripts/merge-batch.ts`. Install frozen dependencies in the caller checkout,
-then `build` with the reviewed PR pairs and run `land`. The script owns a
-temporary worktree and records the run in `$TMPDIR/merge-batch.json`.
-Landing requires the reviewed heads, their clean patches on current main and
-all required GitHub checks green on the published tip. The script scans the
-candidate and generated PR body for privacy before publishing.
+The Merger follows the project's batch procedure. For Delegatus use
+[automatic selection](docs/merge-batch.md) in a private run directory.
+Install frozen dependencies in the trusted checkout. Gather current lane
+evidence and run `bun scripts/merge-batch.ts select` within merge authority.
+Explicit pairs narrow discovery. Route main conflicts to integration even
+when selection is empty. Run `build --selected` and one full `gate --local`
+through `~/.local/bin/delegatus-heavy` for the chosen membership. The driver
+halves confirmed failures. Verify each repair handoff and validate the
+combined survivors once.
 
-A required check failing on a member's reviewed head as well as the batch tip
-identifies that member. The script removes the culprit, rebuilds, and waits
-for required checks on the replacement tip. An unattributable red stops the
-pass. Use `gate --local` for optional local diagnostics, with `--browser` for
-full browser campaigns. See [the batch procedure](docs/merge-batch.md).
-
-After the batch lands or becomes empty, run `resolve N` for each deferred PR.
-Stage the conflict resolution in the recorded worktree, then run `resolve N`
-again to check and fast-forward the original branch for independent review.
+Run `land` directly. Only a main-only rebuild preserving ordered heads and
+patches carries the local receipt. Every new tip needs trusted privacy scans
+and green strict required checks. A hosted failure needs the same red check
+and App on the unchanged member. An unresolved failure stops landing.
+One checked batch merge supplies the ordered per-PR landing receipts.
+Use `resolve N` only for specifically assigned integration work.
 
 ## Review exports
 

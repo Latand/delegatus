@@ -29,6 +29,7 @@ test("fresh installs and config:null resets restore every shipped role and varia
       verifier: codex("gpt-6.1-sol", "high"),
       architect: claude("opus", "xhigh"),
       orchestrator: claude("opus", "high"),
+      legatus: codex("gpt-6.1-sol", "high"),
       cleaner: codex("gpt-6.1-sol", "high"),
       curator: codex("gpt-6.1-sol", "high"),
       "prod-auditor": codex("gpt-6.1-sol", "xhigh"),

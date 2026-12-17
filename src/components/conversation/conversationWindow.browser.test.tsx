@@ -3542,7 +3542,7 @@ describe("the runtime pill offers only current models and keeps a saved one", ()
     { name: "phone-390", width: 390, height: 844, touch: true },
   ] as const;
   const reasoningLabel = (lang: "en" | "uk", tier: string) => translate(lang, `reasoningTier.${tier}` as Parameters<typeof translate>[1]);
-  const CODEX = ["GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna"];
+  const CODEX = ["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna"];
   const CLAUDE = ["Opus 5.5", "Fable 5.2", "Sonnet", "Claude Sonnet 5.5", "Haiku 5.5"];
   const FILES = {
     "legacy-sol": { models: [...CODEX, "GPT-5.6-Sol"], model: "GPT-5.6-Sol", tiers: 6, tier: "high" },
@@ -8151,4 +8151,65 @@ describe("attached pictures on the phone", () => {
     }
     expect(failures).toEqual([]);
   }, 900_000);
+});
+
+describe("operator delivery evidence", () => {
+  browserTest("each message shows its own evidence across reload and an explicit late check", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "operator-delivery");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(path.join(process.env.TMPDIR!, "delivery-browser"), FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const measurements = [];
+    try {
+      for (const width of [390, 768, 1280]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${served.base}?case=operator-delivery&lang=${lang}`,
+          { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const labels = lang === "en" ? ["Accepted", "Delivered", "Delivery unconfirmed", "Not delivered"]
+            : ["Прийнято", "Доставлено", "Доставку не підтверджено", "Не доставлено"];
+          const ready = async () => {
+            await page.locator("[data-operator-delivery=lost]").waitFor({ timeout: 5000 });
+            expect(await page.locator("[data-outbox-status]").allTextContents()).toEqual(labels);
+          };
+          await ready();
+          await page.reload();
+          await ready();
+          const reading = await page.evaluate(() => {
+            const rows = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery]")];
+            function luminance(color: string) {
+              const ctx = document.createElement("canvas").getContext("2d")!;
+              ctx.fillStyle = color;
+              ctx.fillRect(0, 0, 1, 1);
+              return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)).reduce((sum, channel, index) => {
+                const c = channel / 255;
+                return sum + [0.2126, 0.7152, 0.0722][index]! * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+              }, 0);
+            }
+            const bg = luminance(getComputedStyle(document.querySelector("main")!).backgroundColor);
+            return rows.map((row, i) => {
+              const box = row.getBoundingClientRect();
+              const fg = luminance(getComputedStyle(row).color);
+              const target = row.querySelector("button")?.getBoundingClientRect();
+              return { top: box.top, bottom: box.bottom, clipped: box.left < 0 || box.right > innerWidth || row.scrollWidth > row.clientWidth,
+                overlap: i > 0 && rows[i - 1]!.getBoundingClientRect().bottom > box.top,
+                contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05), target: target && Math.min(target.width, target.height) };
+            });
+          });
+          measurements.push({ width, theme, lang, reading });
+          await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
+          expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
+          expect(await page.locator("[data-outbox-operation-retry]").count()).toBe(1);
+          for (const index of [2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          await page.locator("[data-outbox-check]").click();
+          await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ timeout: 5000 });
+          expect(await page.locator("[data-method=GET]").count()).toBe(1);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "measurements.json"), JSON.stringify(measurements));
+      await browser.close(); sockets.close(); served.stop();
+    }
+  }, 180_000);
 });
