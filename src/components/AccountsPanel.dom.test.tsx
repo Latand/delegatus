@@ -1483,10 +1483,14 @@ const projectAccounts = ["acc-a", "acc-b"].map((id) => ({ id, label: id.toUpperC
 const projectBase = (over: Partial<ProjectAccountContext> = {}): ProjectAccountContext => ({
   project: "project-fixture", restricted: false, allowed: [], carrying: [], outsidePool: [], ...over,
 });
-/** A select's change, as React hears it. */
+/** A select's change, as React hears it: the DOM's own change event. The
+    test DOM's select hides React's props key from enumeration, so the handler
+    is reached the way a browser reaches it. */
 const choose = (select: HTMLSelectElement, value: string) => {
-  const key = Object.keys(select).find((name) => name.startsWith("__reactProps$"))!;
-  flushSync(() => (select as unknown as Record<string, { onChange(event: unknown): void }>)[key]!.onChange({ target: { value } }));
+  flushSync(() => {
+    select.value = value;
+    select.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event);
+  });
 };
 const optionTexts = (select: Element) => [...select.querySelectorAll("option")].map((option) => option.textContent);
 
@@ -1618,4 +1622,81 @@ test.each(["en", "uk"] as const)("a reading at the ceiling is said once on the r
     expect(popover).toContain(translate(locale, "projectAccounts.allOver"));
     expect(popover).toContain(words("projectAccounts.ceilingReachedNoReset", { ceiling: 95, used: 95 }));
   } finally { setLocale(previous); }
+});
+
+/* ── The operator's account reserve on the row ─────────────────────────── */
+
+test.each(["en", "uk"] as const)("the row shows the reserve, its pace and today's spend, and the dot's popover says when it holds new work in %s", async (locale) => {
+  const previous = getLocale();
+  const now = 1_800_000_000;
+  setSystemTime(new Date(now * 1000));
+  setLocale(locale);
+  try {
+    const until = now + 6 * 3_600;
+    const accounts = [
+      { ...projectAccounts[0]!, reserve: { shape: "pace" as const, percent: 5, daytime: null, active: true, usedPercent: 63, resetsAt: now + 4 * 86_400, pacePerDay: 7.9, todaySpend: 8.1, blocks: true, until } },
+      { ...projectAccounts[1]!, reserve: { shape: "ceiling" as const, percent: 85, daytime: { start: 8, end: 23 }, active: false, usedPercent: 88, resetsAt: now + 86_400, pacePerDay: null, todaySpend: null, blocks: false, until: null } },
+    ];
+    const view = await mount(state(login(), { accounts, active: "acc-a", engine: "codex" }), "header");
+    mounted.push(view);
+    const line = (id: string) => view.host.querySelector(`[data-account-reserve="${id}"]`)!;
+    const words = (key: Parameters<typeof translate>[1], params: Record<string, string | number> = {}) => translate(locale, key, params);
+    const holding = words("accounts.reserve.holdingUntil", { time: formatResetClock(until, now) });
+    expect(line("acc-a").getAttribute("data-account-reserve-blocks")).toBe("true");
+    expect(line("acc-a").textContent).toBe([words("accounts.reserve.paceLine", { percent: 5 }), words("accounts.reserve.pace", { pace: 7.9 }),
+      words("accounts.reserve.today", { spend: 8.1 }), holding].join(" · "));
+    expect(line("acc-b").getAttribute("data-account-reserve-blocks")).toBeNull();
+    expect(line("acc-b").textContent).toBe([words("accounts.reserve.ceilingLine", { percent: 85 }), words("accounts.reserve.nightsOnly", { start: "08", end: "23" }),
+      words("accounts.reserve.openByDay")].join(" · "));
+    // Status as a dot: the hold is said in the existing status dot's short popover, not in a pill.
+    flushSync(() => { (view.host.querySelector('[data-account-row="acc-a"] [data-account-status]') as HTMLButtonElement).click(); });
+    expect(document.body.querySelector('[data-account-status-popover="acc-a"]')!.textContent).toContain(`${words("accounts.reserve.label")}: ${holding}`);
+  } finally { setLocale(previous); }
+});
+
+test("the open row sets the reserve and its hours through the operator route, and says running turns continue", async () => {
+  const patches: unknown[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    patches.push({ url: String(_input), method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  let reads = 0;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex", refresh: async () => { reads += 1; return true; } }), "header");
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    expect(view.host.querySelector('[data-account-reserve-scope]')?.textContent).toBe(translate(getLocale(), "accounts.reserve.scope"));
+    const select = view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!;
+    expect(select.value).toBe("none");
+    // The hours control appears only once there is a reserve to apply.
+    expect(view.host.querySelector('[data-account-reserve-daytime="acc-a"]')).toBeNull();
+    choose(select, "ceiling:85");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-daytime="acc-a"]')!, "8-23");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "none");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(patches).toEqual([
+      { url: "/api/accounts/reserve", method: "PATCH", body: { engine: "codex", accountId: "acc-a", reserve: { shape: "ceiling", percent: 85, daytime: null } } },
+      { url: "/api/accounts/reserve", method: "PATCH", body: { engine: "codex", accountId: "acc-a", reserve: { shape: "ceiling", percent: 85, daytime: { start: 8, end: 23 } } } },
+      { url: "/api/accounts/reserve", method: "PATCH", body: { engine: "codex", accountId: "acc-a", reserve: null } },
+    ]);
+    expect(reads).toBe(3);
+  } finally { globalThis.fetch = saved; }
+});
+
+test("a refused reserve save shows an alert and returns the choice to what is on record", async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ error: "only the operator may change an account reserve" }), { status: 403, headers: { "content-type": "application/json" } })) as typeof fetch;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex" }), "header");
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "pace:5");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(view.host.querySelector('[data-account-reserve-failed][role="alert"]')?.textContent).toBe(translate(getLocale(), "accounts.reserve.saveFailed"));
+    expect(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!.value).toBe("none");
+  } finally { globalThis.fetch = saved; }
 });

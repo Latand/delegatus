@@ -894,8 +894,8 @@ test("the phone screen opened from a project sets each account's role and weekly
   await open(view.host, "a");
   const ceiling = view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="a"]')!;
   expect(ceiling.value).toBe("default");
-  const key = Object.keys(ceiling).find((name) => name.startsWith("__reactProps$"))!;
-  await act(async () => { (ceiling as unknown as Record<string, { onChange(event: unknown): void }>)[key]!.onChange({ target: { value: "80" } }); });
+  /* The test DOM's select hides React's props key, so the change arrives as the DOM's own event. */
+  await act(async () => { ceiling.value = "80"; ceiling.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event); });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(posts).toEqual([{ action: "set", project: "project-p", engine: "claude", accountId: "a", ceiling: 80 }]);
   expect(reads).toBe(2);
