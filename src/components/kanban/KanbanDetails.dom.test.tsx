@@ -254,3 +254,145 @@ test("the card shows a passive current note under its title, with time and full 
   view.render([task("note", "assigned", "Check the routes\nPreserve the description.")]);
   expect(cardEl(view.host, "note")!.querySelector("[data-task-note]")).toBeNull();
 });
+
+/* The board summary leaves `details` out (docs/design/board-cold-load-summary.md):
+   the opened card reads the full record, and the editor waits for it. */
+test("a summary row's Details row waits for the full record, takes no edit meanwhile, then edits the stored text", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  globalThis.fetch = ((input: string) => { asked.push(String(input)); return new Promise<Response>(() => {}); }) as typeof fetch;
+  try {
+    const summaryRow = task("a", "assigned", "Fold agent context away\nThe card reads for a human first.", { omitted: { details: true } });
+    const view = mount([summaryRow]);
+    await tick();
+    expect(asked).toContain("/api/tasks?id=a");
+    click(toggle(view.host, "a"));
+    expect(cardEl(view.host, "a")?.querySelector(".details [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    // No edit control while the details are not here: a save could only erase them.
+    expect(detailsText(view.host, "a")).toBeNull();
+    expect(editor(view.host, "a")).toBeNull();
+
+    // The full record arrives with the same revision.
+    view.render([task("a", "assigned", "Fold agent context away\nThe card reads for a human first.", { details: AGENT_CONTEXT })]);
+    expect(detailsText(view.host, "a")?.textContent).toBe(AGENT_CONTEXT);
+    click(detailsText(view.host, "a"));
+    expect(editor(view.host, "a")!.value).toBe(AGENT_CONTEXT);
+    type(editor(view.host, "a")!, `${AGENT_CONTEXT}\nOne more rule.`);
+    key(editor(view.host, "a"), "Enter", { ctrlKey: true });
+    await tick();
+    expect(view.server.patches.map((patch) => patch.body)).toEqual([{ details: `${AGENT_CONTEXT}\nOne more rule.`, expectedProject: "fixture", expectedRevision: REV(1) }]);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("one failed read offers one retry for details and conversations", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
+  try {
+    const view = mount([task("b", "assigned", "Read fails\nThe card stays.", {
+      assignments: [{ state: "linked", path: "/fixture/one", panePid: null, error: null, at: new Date(NOW * 1000).toISOString() }],
+      omitted: { details: true, recorded: 29, assignments: 29 } })]);
+    expect(cardEl(view.host, "b")?.querySelector("[data-task-read=loading]")).not.toBeNull();
+    expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
+    click(toggle(view.host, "b"));
+    await tick(20);
+    view.render();
+    const card = cardEl(view.host, "b")!;
+    expect(card.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(card.querySelector(".details [data-task-read=failed] button")).not.toBeNull();
+    click(toggle(view.host, "b"));
+    expect(card.querySelectorAll("[data-task-read=failed] button")).toHaveLength(1);
+    click(card.querySelector("[data-task-read=failed] button"));
+    expect(card.querySelector("[data-task-read=loading]")).not.toBeNull();
+    await tick(20);
+    expect(card.querySelectorAll("[data-task-read=failed]")).toHaveLength(1);
+    expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
+    expect(detailsText(view.host, "b")).toBeNull();
+    expect(cardEl(view.host, "b")?.querySelector(".title")?.textContent).toBe("Read fails");
+    expect(view.server.patches).toEqual([]);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test.each(["", "Local draft"])("a partial poll during a details edit preserves %j until conflict resolution", async draft => {
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect: () => {} });
+  try {
+    const initial = task("poll", "assigned", "Review", { details: "Original" });
+    const view = mount([initial]);
+    click(toggle(view.host, "poll"));
+    click(detailsText(view.host, "poll"));
+    type(editor(view.host, "poll")!, draft);
+    view.render([{ ...initial, revision: REV(2), details: undefined, omitted: { details: true } } as BoardTask]);
+    key(editor(view.host, "poll"), "Enter", { ctrlKey: true });
+    await tick(0);
+    expect(view.server.patches).toEqual([]);
+    expect(editor(view.host, "poll")!.value).toBe(draft);
+    expect(view.host.querySelector("[data-edit-incoming]")).toBeNull();
+    view.render([{ ...initial, revision: REV(2), details: "Incoming" } as BoardTask]);
+    const deadline = performance.now() + 2000;
+    while (!view.host.querySelector("[data-edit-incoming]") && performance.now() < deadline) await tick(0);
+    const incoming = view.host.querySelector("[data-edit-incoming]");
+    expect(incoming?.textContent).toContain("Incoming");
+    click(incoming?.querySelector("button:last-of-type"));
+    key(editor(view.host, "poll"), "Enter", { ctrlKey: true });
+    await tick(0);
+    expect(view.server.patches.map(patch => patch.body)).toEqual([{ details: draft, expectedProject: "fixture", expectedRevision: REV(2) }]);
+  } finally { globalThis.fetch = fetcher; }
+});
+
+test("current and retired seats can open notes omitted from their task rows", async () => {
+  const { PreviousSeatsControl } = await import("@/components/orchestrator/PreviousSeats");
+  const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const { setRuntimeBusForTests } = await import("@/hooks/runtimeBus");
+  const { emptyStore } = await import("@/components/runtime/runtimeModel");
+  const fetcher = globalThis.fetch;
+  const rows = ["current", "retired"].map(id => task(id, "done", id, { omitted: { details: true } }));
+  /* Every task read this test makes, whole and in order: an unexpected one
+     (a second read, another id, another filter) fails the exact list below.
+     The boards mounted earlier in this file left loaders running on their own
+     clocks. The tab's runtime bus, which keeps asking for its snapshot, is
+     replaced by an idle one for this test; any other path (a task icon
+     retry) is refused without being counted as a task read. */
+  const requests: string[] = [];
+  setRuntimeBusForTests({
+    getState: () => ({ store: emptyStore(), connection: "offline", resyncedAt: null, lastEventAt: null, enabled: false, structuredHostsEnabled: false }),
+    start() {}, stop() {}, refresh: async () => true, subscribe: () => () => {}, subscribeFilesRevision: () => () => {},
+  });
+  globalThis.fetch = (async (input: string) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname !== "/api/tasks") return new Response(null, { status: 404 });
+    requests.push(String(input));
+    const id = url.searchParams.get("id");
+    if (!rows.some(row => row.id === id)) return new Response(null, { status: 404 });
+    return Response.json({ tasks: [task(id!, "done", id!, { details: "Notes for " + id })] });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    const status = { exists: true, seat: { conversationId: "current", activatedAt: null },
+      currentTask: { taskId: "current", hasNotes: true },
+      previous: [{ taskId: "retired", conversationId: "retired", hasNotes: true, heldFrom: null, heldTo: null }] };
+    const render = (previous: typeof status.previous) => flushSync(() => root.render(
+      <PreviousSeatsControl project="fixture" tasks={rows} status={{ ...status, previous } as never} />,
+    ));
+    render([]);
+    expect(host.querySelector("[data-previous-seats]")).not.toBeNull();
+    render(status.previous);
+    click(host.querySelector("[data-previous-seats]"));
+    expect(requests).toEqual([]);
+    for (const row of rows) {
+      click(document.querySelector(`[data-seat-row="${row.id}"] [data-seat-notes-toggle]`));
+      const deadline = performance.now() + 2000;
+      const notes = () => document.querySelector("[data-seat-notes]")?.textContent;
+      while (notes() !== "Notes for " + row.id && performance.now() < deadline) await tick(0);
+      expect(notes()).toBe("Notes for " + row.id);
+    }
+    expect(requests).toEqual(["/api/tasks?id=current", "/api/tasks?id=retired"]);
+  } finally {
+    flushSync(() => root.unmount());
+    resetFilesClientCacheForTests();
+    setRuntimeBusForTests(null);
+    globalThis.fetch = fetcher;
+  }
+});

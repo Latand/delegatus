@@ -21,7 +21,7 @@ import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
-import { refreshTeamView } from "@/components/team/teamClient";
+import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
@@ -1520,7 +1520,11 @@ const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridg
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
-  if (["stale-working", "task-summary"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
+  // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
+  // The board's read waits for the driver's release, so it starts on the throttled network.
+  const scenario = new URLSearchParams(location.search).get("scenario") ?? "";
+  if (scenario === "cold-summary" && url.pathname === "/api/files") await (window as unknown as { coldReady?: Promise<void> }).coldReady;
+  if (["stale-working", "task-summary", "cold-summary"].includes(scenario)
     && ["/api/files", "/api/tasks"].includes(url.pathname)) return serverFetch(input, init);
 
   if (RUNTIME_PERF && url.pathname === "/api/runtime/snapshot") return serverFetch(input, init);
@@ -2193,6 +2197,11 @@ function VoiceFullSheet() {
 }
 /* The team view is read once the fetch double above answers it. */
 if (WORKSPACES) void refreshTeamView();
+if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") {
+  setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } });
+}
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")

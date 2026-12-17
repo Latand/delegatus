@@ -1006,6 +1006,11 @@ function ProjectDashboardView({
     () => (seatTaskIds.size ? projectTasks.filter((task) => !seatTaskIds.has(task.id)) : projectTasks),
     [projectTasks, seatTaskIds],
   );
+  /* Older finished tasks page into the Tasks list from the server; the seat's
+     own task stays out of them as it stays out of `faceTasks`. */
+  const olderSeatOnly = useCallback((task: BoardTask) => seatOnlyTask(task, allSeatRefs, pipelines)
+    || (task.project === project && seatOnlyTask(task, seatRefsForBoard, pipelines)),
+  [allSeatRefs, seatRefsForBoard, pipelines, project]);
   /** Open tasks as the phone menu's Tasks row counts them. */
   const openTaskCount = faceTasks.filter((task) => task.status !== "done").length;
   /* Compact default Kanban/status stacks: quiet placed cards fold off the
@@ -2349,6 +2354,7 @@ function ProjectDashboardView({
              agents and its status, on the same stack as the board. A stage or
              an agent opens its conversation above it, and ‹ comes back here. */
           <MobileTaskScreen
+            catalogReady={loaded || cached}
             taskId={mobileTop.id}
             layout={pipelineLayout}
             project={project}
@@ -2648,6 +2654,7 @@ function ProjectDashboardView({
           project={project}
           projectName={projectName}
           tasks={faceTasks}
+          olderHidden={olderSeatOnly}
           files={files}
           initialView={mobileTaskSheetView}
           onClose={() => mobileNav.closeSheet()}
