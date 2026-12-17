@@ -404,8 +404,10 @@ export interface StructuredHostTerminationDependencies {
   /** `verified` only: the agent's own running background commands, which this
       termination leaves running. They are never captured or signalled, and
       a scope that still holds nothing but them is released to them: the row
-      retires and a successor starts in its own scope. */
-  spareBackgroundCommands?: BackgroundCommandSpare | null;
+      retires and a successor starts in its own scope. A function is asked
+      once, only when the live engine has descendants or the scope is still
+      loaded, so a stop with nothing to spare reads no transcript. */
+  spareBackgroundCommands?: BackgroundCommandSpare | null | (() => Promise<BackgroundCommandSpare | null>);
   /** Every pid the recorded scope holds, read when spared commands remain. */
   scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
   /** Previously captured descendants whose root may have exited between retries. */
@@ -607,10 +609,13 @@ async function terminateStructuredHostTreeFenced(
     || !sameRecordedProcessIdentity(registryCustody.process, expected))) {
     return { ok: false, status: 409, error: "structured scope belongs to a different host", remaining: [], survivors: [], stale: true };
   }
-  const spare = dependencies.scopeMembers === "verified" ? dependencies.spareBackgroundCommands ?? null : null;
+  const spareSource = dependencies.scopeMembers === "verified" ? dependencies.spareBackgroundCommands ?? null : null;
+  let spareRead: Promise<BackgroundCommandSpare | null> | null = null;
+  const readSpare = () => spareRead ??= typeof spareSource === "function" ? spareSource() : Promise.resolve(spareSource);
   /* The scope stays loaded while spared commands run in it. It is released
      to them only when every process it still holds is one of them. */
   const onlySparedRemain = async (target: AgentScopeIdentity): Promise<boolean> => {
+    const spare = await readSpare();
     if (!spare) return false;
     const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(target);
     return spare.covers(members, ppids());
@@ -740,6 +745,7 @@ async function terminateStructuredHostTreeFenced(
   /* The agent's own running background commands leave the capture: they
      are never signalled, and the group signal is given up when one of them
      shares the engine's process group. */
+  const spare = spareSource && tree.some(candidate => candidate !== pid) ? await readSpare() : null;
   const spared = spare ? spare.spared(tree, processParents) : new Set<number>();
   spared.delete(pid);
   let groupSignalAllowed = true;

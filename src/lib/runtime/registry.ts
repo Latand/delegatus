@@ -1,7 +1,7 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { backgroundCommandSpareFor } from "./backgroundCommandSpare";
+import { backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
@@ -1091,10 +1091,14 @@ async function endRecordedStructuredTree(
   /* Background commands the agent's transcript still holds running (a
      remote test-runner client an hour into its job) outlive this stop, and the
      resumed agent reads their result. */
-  const spareBackgroundCommands = dependencies.spareBackgroundCommands !== undefined
-    ? dependencies.spareBackgroundCommands
-    : await backgroundCommandSpareFor(engine, key.sessionId,
+  let spared: BackgroundCommandSpare | null = null;
+  const spareSource = dependencies.spareBackgroundCommands !== undefined ? dependencies.spareBackgroundCommands
+    : () => backgroundCommandSpareFor(engine, key.sessionId,
       startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.artifactPath, Date.now());
+  const spareBackgroundCommands = async () => {
+    spared = typeof spareSource === "function" ? await spareSource() : spareSource;
+    return spared;
+  };
   let capture: StructuredTerminationCapture | null = null;
   const authorize = (): { status: 409; error: string } | null => {
     const current = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
@@ -1144,8 +1148,9 @@ async function endRecordedStructuredTree(
     spareBackgroundCommands,
   });
   if (outcome.ok) {
-    if (spareBackgroundCommands) console.error("[structured hosts] recovery left the agent's running background commands in place", {
-      key: sessionKeyId(key), pid: root.pid, source, tasks: spareBackgroundCommands.taskIds,
+    const left = spared as BackgroundCommandSpare | null;
+    if (left) console.error("[structured hosts] recovery left the agent's running background commands in place", {
+      key: sessionKeyId(key), pid: root.pid, source, tasks: left.taskIds,
     });
     return true;
   }
