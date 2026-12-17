@@ -77,7 +77,7 @@ function restoreStageTranscript(h: ReturnType<typeof harness>, f: Awaited<Return
   };
 }
 
-async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt) {
+async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt, surviving = false) {
   const probe = path.join(path.dirname(r.f.transcriptPath), "restore-probe.ts");
   const moduleUrl = (file: string) => new URL(file, import.meta.url).href;
   fs.writeFileSync(probe, `
@@ -85,7 +85,10 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
     import { loadPipelines } from ${JSON.stringify(moduleUrl("./store.ts"))};
     import { durableStageTurnEvidence } from ${JSON.stringify(moduleUrl("./durableEvidence.ts"))};
     import { registerPipelineTick } from ${JSON.stringify(moduleUrl("./controllerSignal.ts"))};
+    import { AgentRegistry, setAgentRegistryForTests } from ${JSON.stringify(moduleUrl("../agent/registry.ts"))};
     registerPipelineTick(async () => {});
+    const surviving = ${surviving};
+    if (surviving) setAgentRegistryForTests(new AgentRegistry(${JSON.stringify(r.f.registry.filename)}, undefined, undefined, { sqliteMode: "off" }));
     const lane = loadPipelines()[0];
     const attempt = lane.runs[0].attempts[0];
     const keys = [];
@@ -97,7 +100,7 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
       sourcePathAllowed: () => true,
       spawnReceipt: () => null, accountExhausted: () => false, allowedAccountIds: () => null,
       conversationOutOfMemory: async () => null,
-      conversationAgentActive: async () => null, conversationTurnInterrupted: async () => "idle",
+      conversationAgentActive: async () => surviving ? false : null, conversationTurnInterrupted: async () => surviving ? "dead" : "idle",
       conversationRestartCutHeld: () => false, conversationInterruption: () => null,
       conversationRestartCut: () => ({recordedAt: ${JSON.stringify(cutAt)}}),
       conversationOperatorStopped: async () => false, conversationDeliveryOutstanding: () => false,
@@ -716,6 +719,59 @@ test("a genuine running turn is never prompted or expired by restore recovery", 
   } finally { await r.f.end(); }
 });
 
+test("a surviving Claude process can report after the restart delivery deadline", async () => {
+  const r = await restoredStage();
+  try {
+    // The restart saw an open turn, then attempted delivery before the
+    // surviving process could publish another transcript record.
+    r.ports.resumeSeveredTurn = async () => false;
+    await tickPipelines([], r.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
+    const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+    const exited = new Promise(resolve => owner.once("exit", resolve));
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const oldOwner = captureProcessIdentity(owner.pid!);
+    owner.kill();
+    await exited;
+    r.f.registry.agentStateWrite(file => {
+      file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+    });
+    Object.assign(r.ports, { conversationRestartSurvivor: defaultPipelinePorts().conversationRestartSurvivor });
+    r.ports.conversationAgentActive = async () => false;
+    r.ports.conversationTurnInterrupted = async () => "dead";
+    r.advance(WAIT + 1000);
+    const restarted = await tickFromFreshController(r, r.cutAt, true);
+    expect(restarted.result).toMatchObject({ state: "running", keys: [] });
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Work and checks completed" },
+      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+    expect(report).toHaveProperty("report.verdict.status", "pass");
+    r.advance(1000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Work and checks completed." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    const [attempt] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(r.h.spawnInputs).toHaveLength(1);
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+test("the native Claude verdict settles across a restart with stale open scan and journal rows", async () => {
+  const r = await restoredStage();
+  try {
+    r.setActive();
+    r.advance(1000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: 'Committed.\n\n```json\n{"status":"pass"}\n```' }] } });
+    r.write();
+    await tickPipelines([{ ...entry(r.f.transcriptPath), activity: "live" }], r.ports);
+    const [attempt] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(r.sends).toHaveLength(0);
+  } finally { await r.f.end(); }
+});
+
 test("a scan and runtime that agree work is live retain the cheap controller path", async () => {
   const r = await restoredStage();
   try {
@@ -1032,5 +1088,100 @@ test.each(["no input", "plain", "queued", "undated"] as const)("large restore hi
     await tickPipelines([], r.ports);
     expect(r.sends).toHaveLength(shape === "no input" ? 1 : 0);
     if (shape !== "no input") expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.acceptedAt).toBeUndefined();
+  } finally { await r.f.end(); }
+});
+
+/* Recorded 2026-12-17: a Viewer restart left a fix stage's Claude engine
+   running with its owner gone. The engine had ended its turn a minute before
+   the cut to wait on its own background checks. A continuation was reserved
+   and never admitted, and the lane parked at its three minute deadline; 52 s
+   later the engine resumed on a background notification, worked on, ended its
+   turn waiting again and would have reported. */
+test("a surviving engine idle at the cut resumes after the delivery deadline and settles the same attempt", async () => {
+  const r = await restoredStage();
+  try {
+    const stamp = (offset: number) => new Date(Date.parse(r.cutAt) + offset).toISOString();
+    r.records.splice(0, r.records.length,
+      { type: "user", timestamp: stamp(-120_000), message: { role: "user", content: "Apply the review finding" } },
+      { type: "assistant", timestamp: stamp(-90_000), message: { role: "assistant", model: "claude-test", content: [
+        { type: "tool_use", id: "privacy-gate", name: "Bash", input: { command: "check", run_in_background: true } }] } },
+      { type: "user", timestamp: stamp(-89_000), message: { role: "user", content: [
+        { type: "tool_result", tool_use_id: "privacy-gate", content: "Command running in background with ID: privacy-gate." }] } },
+      { type: "assistant", timestamp: stamp(-62_000), message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
+        content: [{ type: "text", text: "Privacy gate and driver are both running; waiting." }] } });
+    r.write();
+    const refusals: string[] = [];
+    r.ports.resumeSeveredTurn = async input => {
+      if (input.continuationAllowed && !await input.continuationAllowed()) return false;
+      input.onRefused?.("automatic continuation unavailable: recipient host is hosted and has no writer claim");
+      refusals.push(input.clientMessageId);
+      return false;
+    };
+    await tickPipelines([], r.ports);
+    const reserved = loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation!;
+    // The persisted record of the incident: count 1, reserved, never accepted.
+    expect(reserved).toMatchObject({ count: 1, cutAt: r.cutAt, clientMessageId: expect.stringMatching(/^stage-restore-.+-1$/),
+      deadline: stamp(WAIT) });
+    expect(reserved).not.toHaveProperty("acceptedAt");
+    expect(refusals).toHaveLength(1);
+
+    // The restart left the engine running while its recorded owner is gone.
+    const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+    const exited = new Promise(resolve => owner.once("exit", resolve));
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const oldOwner = captureProcessIdentity(owner.pid!);
+    owner.kill();
+    await exited;
+    r.f.registry.agentStateWrite(file => {
+      file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+    });
+    Object.assign(r.ports, { conversationRestartSurvivor: defaultPipelinePorts().conversationRestartSurvivor });
+    r.ports.conversationAgentActive = async () => false;
+    r.ports.conversationTurnInterrupted = async () => "dead";
+
+    const parkedOrReplaced = () => {
+      const lane = loadPipelines()[0]!;
+      return { state: lane.state, attempts: lane.runs[0]!.attempts.length, error: lane.runs[0]!.attempts[0]!.error };
+    };
+    r.advance(WAIT + 2_000);
+    await tickPipelines([], r.ports);
+    expect(parkedOrReplaced()).toEqual({ state: "running", attempts: 1, error: null });
+
+    // 52 s after the deadline a background notification resumes the engine.
+    r.advance(52_000);
+    r.records.push({ type: "user", timestamp: r.ports.now(), origin: "task-notification", promptSource: "system", queueTranscriptOnly: true,
+      message: { role: "user", content: "<task-notification><task-id>driver</task-id><status>completed</status></task-notification>" } });
+    r.advance(1_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      content: [{ type: "text", text: "The driver has started on the runner." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    expect(parkedOrReplaced()).toEqual({ state: "running", attempts: 1, error: null });
+
+    // It ends that turn waiting on a new background check: nothing is owed now.
+    r.advance(5 * 60_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
+      content: [{ type: "text", text: "The privacy gate is running on the merged head. I'll report when it finishes." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    expect(parkedOrReplaced()).toEqual({ state: "running", attempts: 1, error: null });
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation).toBeUndefined();
+
+    r.advance(10 * 60_000);
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Fix committed and checks passed" },
+      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+    expect(report).toHaveProperty("report.verdict.status", "pass");
+    r.advance(1_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Fix committed and checks passed." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    const [attempt, ...others] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(others).toEqual([]);
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(refusals).toHaveLength(1);
+    expect(r.h.spawnInputs).toHaveLength(1);
+    expect(r.f.signals).toEqual([]);
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
   } finally { await r.f.end(); }
 });
