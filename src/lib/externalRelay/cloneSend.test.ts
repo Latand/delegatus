@@ -18,8 +18,26 @@ test.each([
     .toMatchObject({ kind: "refused", code: expected, fallback: true });
   for (const key_state of ["pending", "uncertain", "taken"])
     expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state } }), true)).toMatchObject({ kind: "uncertain" });
-  expect(classifyCloneFailure(new ExternalRelayError(code, status), true)).toBeNull();
+  // Relay puts key_state on every send error, so only a 413 can arrive bare:
+  // a front end refused the body unprocessed. Other bare answers stay unknown.
+  expect(classifyCloneFailure(new ExternalRelayError(code, status), true)).toEqual(status === 413
+    ? { kind: "refused", code: "document_too_large", fallback: true, frontEndRefused: true, keyUnreached: true } : null);
   expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { key_state: "pending" } }))).toMatchObject({ kind: "uncertain" });
+});
+
+test("an answer given before the upload body ended proves only that this request never reached Relay's ledger", () => {
+  const early = (status: number, code = "unreachable", payload?: unknown) => classifyCloneFailure(new ExternalRelayError(code, status, null, payload, true), true);
+  expect(early(400)).toEqual({ kind: "refused", code: "bad_request", fallback: true, keyUnreached: true });
+  expect(early(403, "forbidden")).toEqual({ kind: "refused", code: "chat_not_allowed", fallback: true, keyUnreached: true });
+  expect(early(413, "malformed")).toMatchObject({ kind: "refused", code: "document_too_large", keyUnreached: true });
+  expect(early(400, "malformed", { error: { code: "malformed", key_state: "unused" } })).toMatchObject({ kind: "refused", unusedKeyStatus: 400, keyUnreached: true });
+  // An earlier request's ledger state still wins over the early answer.
+  for (const key_state of ["pending", "uncertain", "taken"])
+    expect(early(409, "send_uncertain", { error: { key_state } })).toMatchObject({ kind: "uncertain" });
+  // Server errors, redirects, bare rate limits and conflicts prove nothing.
+  for (const status of [302, 409, 429, 500, 502, 504]) expect(early(status)).toBeNull();
+  // The same bare 400 after the whole body was written is not proof either.
+  expect(classifyCloneFailure(new ExternalRelayError("unreachable", 400), true)).toBeNull();
 });
 
 test("plain and HTML send preserve the contract and record both fresh and replayed references", async () => {
@@ -155,7 +173,8 @@ test.each(["unused", "pending", "absent"] as const)("marked malformed with key s
     expect((attempts[1] as CloneSendInput).client_key).not.toBe(plain.client_key);
     expect(checks).toBe(2);
   } else {
-    expect(result).toEqual({ kind: "uncertain" });
+    // A pending key names the request Celestia still holds; an absent one names nothing.
+    expect(result).toEqual(state === "pending" ? { kind: "uncertain", cause: "send_in_progress" } : { kind: "uncertain" });
     expect(attempts).toEqual([marked]);
     expect(checks).toBe(1);
   }
@@ -210,7 +229,7 @@ test("a taken or pending key overrides a nominal refusal code", () => {
     expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state: "taken" } }), true))
       .toEqual({ kind: "uncertain", cause: "idempotency_conflict" });
     expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state: "pending" } }), true))
-      .toEqual({ kind: "uncertain" });
+      .toEqual({ kind: "uncertain", cause: "send_in_progress" });
   }
 });
 test("closed port remains uncertain; oversized payloads and withdrawn authority issue no request; logs contain only fixed metadata", async () => {

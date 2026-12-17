@@ -1089,9 +1089,15 @@ nothing. The steps are the ones that set up today's server:
 4. create the bare mirror `~/mirror/delegatus.git` and the checkout `~/warm`
    with a frozen install, plus a user timer that every 5 minutes fetches the
    mirror, moves `~/warm` to `main` and installs again when `bun.lock`
-   changed;
+   changed. The refresh holds `~/.refresh-mirror.lock` for its whole run,
+   and provisioning moves `~/warm` only through that refresh. The timer
+   starts only after the first refresh has checked out `main` and installed.
+   On a host that booted more than a minute ago, starting the timer fires it
+   at once: a refresh started that way and provisioning's own checkout once
+   collided on `~/warm/.git/index.lock`. `provision.sh --warm --repository
+   <URL>` runs this step alone as the runner account;
 5. install Chromium with the lockfile's `playwright-core` from `~/warm`, and
-   its system libraries;
+   its system libraries, both under the refresh's lock;
 6. derive the concurrency settings from `nproc` and `MemTotal` (§1.3) and
    write them as `gate`:
    - `~/.gate-runner.env` with
