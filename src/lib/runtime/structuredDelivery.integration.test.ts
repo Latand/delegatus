@@ -3838,13 +3838,9 @@ test(`a published Codex successor receives its migration-held ${policy} message 
     host: observableFakeHost(new FakeEngineHost(sourceLedger)),
   }], { registry, client });
 
-  registry.commitMigrationIntent({
-    engine: "codex",
-    targetId: "target",
-    origin: "manual",
-    requestId: "publish-successor-before-drain",
-    expectedRevision: registry.engineRouting("codex").revision,
-  });
+  /* The operator names this conversation: recovery advances only a switch
+     someone asked for by conversation, never an engine-wide drain. */
+  registry.requestConversationReseat(conversation.id, "target");
   const held = registry.holdDelivery(
     conversation.id,
     "continue on the successor",
@@ -4016,13 +4012,9 @@ test("a published Claude successor receives its migration-held message once, und
     host: observableFakeHost(new FakeEngineHost(sourceLedger)),
   }], { registry, client });
 
-  registry.commitMigrationIntent({
-    engine: "claude",
-    targetId: "target",
-    origin: "manual",
-    requestId: "publish-claude-successor-before-drain",
-    expectedRevision: registry.engineRouting("claude").revision,
-  });
+  /* The operator names this conversation: recovery advances only a switch
+     someone asked for by conversation, never an engine-wide drain. */
+  registry.requestConversationReseat(conversation.id, "target");
   let migrating = registry.conversation(conversation.id)!;
   const revision = migrating.migration!.revision;
   migrating = registry.transitionConversationMigration(migrating.id, revision, ["requested"], { phase: "preparing" });
