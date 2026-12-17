@@ -62,7 +62,7 @@ test.each([
   }));
   const cli = spawnSync(process.execPath, ["--preload", preload, path.join(import.meta.dir, "verify-viewer-runtime.ts"), "--performance"], {
     cwd: root,
-    env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, LLV_STATE_DIR: path.join(root, "state") },
+    env: { PATH: process.env.PATH, NODE_ENV: "test", HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, LLV_STATE_DIR: path.join(root, "state") },
     encoding: "utf8", timeout: 8_000, killSignal: "SIGKILL",
   });
   expect(cli.error).toBeUndefined();
