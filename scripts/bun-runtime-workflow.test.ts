@@ -374,7 +374,7 @@ test("browser drivers never start on a pull request and run one named driver by 
 });
 
 test("a dispatched driver gets its base revision, the isolation smoke cell and a short Chrome temp root", () => {
-  const isolated = { HOME: "/tmp/home", TMPDIR: "/tmp/deep/isolated/tmpdir" } as NodeJS.ProcessEnv;
+  const isolated: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/tmp/home", TMPDIR: "/tmp/deep/isolated/tmpdir" };
   for (const driver of browserDrivers) {
     const env = browserDriverEnvironment(driver, "b".repeat(40), "/usr/bin/google-chrome", isolated, "/tmp/prc-AbCdEf", "/tmp/evidence");
     expect(env[driver.flag]).toBe("1");
