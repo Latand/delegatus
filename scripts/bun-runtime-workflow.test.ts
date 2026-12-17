@@ -296,13 +296,15 @@ test("PR test arguments select one shard or one browser driver", () => {
   }
 });
 
-test("a browser driver's temp root leaves room for Chrome's singleton socket", () => {
-  const root = shortBrowserTemp();
+test.skipIf(process.platform === "win32")("a browser driver's temp root leaves room for Chrome's singleton socket", () => {
+  // The hosted job leaves TMPDIR unset, so its OS temp root is /tmp. The test
+  // preload gives this process a deeper one, so name the hosted parent.
+  const root = shortBrowserTemp("/tmp");
   try {
-    expect(path.dirname(root)).toBe(os.tmpdir());
+    expect(path.dirname(root)).toBe("/tmp");
     const socket = path.join(root, "llv-test-run-AbCdEf", "delegatus-local-gate-AbCdEf", "com.google.Chrome.AbCdEf", "SingletonSocket");
     expect(Buffer.byteLength(socket) - Buffer.byteLength(root)).toBe(CHROME_SOCKET_SUFFIX_BYTES);
-    if (os.tmpdir() === "/tmp") expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(UNIX_SOCKET_PATH_BYTES);
+    expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(UNIX_SOCKET_PATH_BYTES);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
   const deep = fs.mkdtempSync(path.join(os.tmpdir(), "x".repeat(40)));
   try {
