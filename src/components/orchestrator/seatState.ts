@@ -730,6 +730,8 @@ export function deriveOrchestratorPanelState(input: {
       keeps the panel on slice A's own derivation, so the advisory never blinks
       out while the slower read catches up. */
   incumbent?: OrchestratorIncumbent | null;
+  /** A cached reading survives a Viewer restart and cannot prove an exit. */
+  incumbentFresh?: boolean;
   /** The status read AFFIRMS a live host for this seat (`incumbentHostLive`).
       Only then is an unbound panel a fault rather than a transition. */
   hostLive?: boolean;
@@ -755,9 +757,16 @@ export function deriveOrchestratorPanelState(input: {
   const failureTime = pending?.intent.error ? undefined : failure?.terminalizedAt;
 
   if (active?.conversationId) {
+    // The runtime snapshot can still say hosted after a failed resume.
+    // Correct only the badge and advisory, leaving control admission alone.
+    const { incumbent, file } = input;
+    const gone = input.incumbentFresh && incumbent?.designated && incumbent.liveness?.hostState === "gone"
+      && incumbent.conversationId === active.conversationId && file?.conversationId === active.conversationId
+      && file.path === incumbent.transcriptPath && file.proc !== "running" && !file.controlHost
+      && seatHostClaimed(input.surface);
     const liveness = input.transcriptMissing ? "missing" : seatLivenessOf({
       file: input.file,
-      surface: input.surface,
+      surface: gone ? "dead" : input.surface,
       incumbent: input.incumbent ?? null,
       hostLive: input.hostLive === true,
     });
@@ -935,6 +944,12 @@ export function deriveRotateDraftState(input: {
  * Applied to `live` only. `stalled`, `resumable` and `dead` are stronger
  * statements about the HOST, and an idle turn does not soften any of them.
  */
+/** The runtime snapshot still claims a host for the seat: the one surface a
+    fresh incumbent read reporting the engine gone may override. */
+export function seatHostClaimed(surface: StripSurface | null): boolean {
+  return surface === "structured" || surface === "unresolved";
+}
+
 export function seatLivenessOf(input: {
   file: FileEntry | null;
   surface: StripSurface | null;
