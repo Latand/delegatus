@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { act } from "react";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { Window } from "happy-dom";
@@ -42,6 +42,12 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import { startComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
 import { installConversationComposerRuntimeForTests, resetConversationComposerRuntimeForTests } from "@/test-helpers/conversationComposerRuntime";
 import { settleNativeQueueEntry } from "@/lib/runtime/nativeQueueSettlement";
+import {
+  COMPOSER_ADMISSION_DEADLINE_MS,
+  COMPOSER_RECEIPT_POLL_INTERVAL_MS,
+  COMPOSER_RECEIPT_RECONCILIATION_MS,
+  setComposerAdmissionTimingForTests,
+} from "./composerAdmissionDeadline";
 
 import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { messageRowModel } from "./conversation/messageRow";
@@ -86,6 +92,8 @@ beforeEach(() => {
 
 afterEach(() => {
   resetConversationComposerRuntimeForTests();
+  setComposerAdmissionTimingForTests(null);
+  setSystemTime();
   setLocale("en");
   globalThis.fetch = realFetch;
   document.body.replaceChildren();
@@ -325,17 +333,35 @@ for (const locale of ["en", "uk"] as const) {
     sessionStorage.setItem(`llvRecoveryReceipts:${conversationId}`, JSON.stringify([original]));
     serveOperations(async () => Response.json({ receipt: original }));
     const serve = globalThis.fetch;
-    globalThis.fetch = (async (input, init) => init?.method === method && String(input).startsWith("/api/runtime/operations/")
-      ? Response.json({ error: "delivery discard could not be recorded durably" }, { status: 503 })
-      : serve(input, init)) as typeof fetch;
+    let refusals = 0;
+    globalThis.fetch = (async (input, init) => {
+      if (init?.method !== method || !String(input).startsWith("/api/runtime/operations/")) return serve(input, init);
+      refusals += 1;
+      return Response.json({ error: "delivery discard could not be recorded durably" }, { status: 503 });
+    }) as typeof fetch;
+    /* A Discard the server cannot record is repeated after each wait, and the
+       one that still fails stays on its row. */
+    setComposerAdmissionTimingForTests({ admissionDeadlineMs: COMPOSER_ADMISSION_DEADLINE_MS,
+      receiptReconciliationMs: COMPOSER_RECEIPT_RECONCILIATION_MS, receiptPollIntervalMs: COMPOSER_RECEIPT_POLL_INTERVAL_MS,
+      discardRetryDelaysMs: [5, 5] });
     const unmount = await mountComposer(conversationId);
     try {
       await act(async () => {
         document.querySelector<HTMLButtonElement>(method === "DELETE" ? "[data-receipt-discard]" : "[data-receipt-uncertain-retry]")!.click();
         await new Promise(resolve => setTimeout(resolve, 0));
       });
+      const failedText = translate(locale, method === "DELETE" ? "composer.deliveryDiscardFailed" : "composer.deliveryRetryFailed");
+      await waitFor(() => document.body.textContent!.includes(failedText));
       expect(document.body.textContent).not.toContain("delivery discard could not be recorded durably");
-      expect(document.body.textContent).toContain(translate(locale, method === "DELETE" ? "composer.deliveryDiscardFailed" : "composer.deliveryRetryFailed"));
+      expect(document.body.textContent).toContain(failedText);
+      if (method === "DELETE") {
+        expect(refusals).toBe(3);
+        const card = document.querySelector(`[data-delivery-check-card][data-operation="${original.operationId}"]`)!;
+        expect(card.querySelector("[data-receipt-discard-failed]")?.textContent).toBe(failedText);
+        expect(card.querySelector<HTMLButtonElement>("[data-receipt-discard]")?.disabled).toBe(false);
+      } else {
+        expect(refusals).toBe(1);
+      }
     } finally { await unmount(); }
   });
 
@@ -1057,3 +1083,149 @@ for (const locale of ["en", "uk"] as const) {
     }
   });
 }
+
+/* The composer's «Unconfirmed: N» chip, the alarm's unconfirmed-delivery
+   count and the Discard control answer from one record. The reported case:
+   the recipient seat acknowledged every unconfirmed row, the alarm read 0,
+   the chip kept 6 until the tab was closed, and a Discard refused while the
+   delivery writer's lock was held left its row with no retry and no mark. */
+function unconfirmedDelivery(name: string) {
+  const delivery = admit(name);
+  const journal = new RuntimeJournal(delivery.journalFile, { structuredHosts: true });
+  journal.transitionOperation(delivery.operationId, "delivering");
+  journal.transitionOperation(delivery.operationId, "uncertain", { reason: "confirmation lost" });
+  delivery.registry.recordDeliveryOutcomeForOperation(delivery.conversationId as `conversation_${string}`,
+    delivery.operationId, "failed", "confirmation lost", "unverified");
+  const admittedAt = new Date(Date.now() - 60_000).toISOString();
+  const original = { ...journal.operationResult(delivery.operationId)!.receipt, text: delivery.text, admittedAt } as RuntimeReceipt;
+  sessionStorage.setItem(`llvRecoveryReceipts:${delivery.conversationId}`, JSON.stringify([original]));
+  return { delivery, journal, original };
+}
+
+/* The chip's words; its narrow-row count is a second span beside them. */
+const chipText = () => {
+  const chip = document.querySelector("[data-receipts-chip]");
+  return chip ? chip.querySelector("span")?.textContent ?? "" : null;
+};
+const storedOperations = (conversationId: string) =>
+  (JSON.parse(sessionStorage.getItem(`llvRecoveryReceipts:${conversationId}`) ?? "[]") as RuntimeReceipt[]).map((receipt) => receipt.operationId);
+
+for (const locale of ["en", "uk"] as const) {
+  test(`an acknowledgement on the attention path takes the row off the chip without a reload (${locale})`, async () => {
+    setLocale(locale);
+    const { delivery, journal, original } = unconfirmedDelivery(`acknowledged-${locale}`);
+    /* The session tail keeps carrying the operation's unknown receipt: the
+       acknowledgement does not change the delivery's outcome. */
+    const tail = [original];
+    installConversationComposerRuntimeForTests({ useRuntimeView: () => null, useRuntimeReceipts: () => tail });
+    const requests = serveOperations((operationId) => handleRuntimeOperationQuery(operationId, {
+      client: () => journalClient(journal), rolledBack: () => false,
+      settle: (id, client) => resolveSendReceipt(id, { registry: delivery.registry, client }),
+    }));
+    const reads = () => requests.filter((request) => request.method === "GET" && request.url.endsWith(delivery.operationId)).length;
+    let unmount = await mountComposer(delivery.conversationId);
+    try {
+      await waitFor(() => reads() === 1);
+      expect(chipText()).toBe(translate(locale, "runtime.receipt.chipUnconfirmed", { count: 1 }));
+      expect(delivery.registry.unconfirmedDeliveryOwners(delivery.conversationId as `conversation_${string}`)
+        .map((owner) => owner.command.operationId)).toEqual([delivery.operationId]);
+
+      /* The recipient seat acknowledges the row: the registry write that
+         dismiss_attention's unconfirmed-delivery target and the owner's
+         review route both make. */
+      expect(await delivery.registry.acknowledgeUnconfirmedDelivery(delivery.conversationId as `conversation_${string}`,
+        delivery.operationId, () => ({ kind: "seat", conversationId: delivery.conversationId })))
+        .toMatchObject({ changed: true });
+      expect(delivery.registry.unconfirmedDeliveryOwners(delivery.conversationId as `conversation_${string}`)).toEqual([]);
+
+      /* The next periodic read (a readable unknown answer keeps the normal
+         30-second spacing), started here by the tab becoming visible. */
+      setSystemTime(new Date(Date.now() + 31_000));
+      await act(async () => { document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event); });
+      await waitFor(() => chipText() === null);
+      expect(reads()).toBe(2);
+      expect(chipText()).toBeNull();
+      expect(document.querySelector(`[data-delivery-check-card][data-operation="${delivery.operationId}"]`)).toBeNull();
+      expect(storedOperations(delivery.conversationId)).toEqual([]);
+      // The delivery's outcome is unchanged and nothing was sent, retried or discarded.
+      expect(sendReceiptFor(delivery.registry.readOnlySnapshot(), delivery.operationId))
+        .toMatchObject({ state: "failed", resend: "verify-first", acknowledgedAt: expect.any(String) });
+      expect(touchesOperation(requests, delivery)).toEqual([]);
+
+      /* A reload keeps the answer while the tail still carries the unknown
+         receipt, and the acknowledged operation is not read again. */
+      await unmount();
+      unmount = await mountComposer(delivery.conversationId);
+      setSystemTime(new Date(Date.now() + 10 * 60_000));
+      await act(async () => { document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event); });
+      expect(chipText()).toBeNull();
+      expect(reads()).toBe(2);
+    } finally { await unmount(); journal.close(); }
+  });
+}
+
+test("a stored row the server reports delivered stops counting on its next read", async () => {
+  const { delivery, journal } = unconfirmedDelivery("settled-stored-row");
+  const requests = serveOperations((operationId) => handleRuntimeOperationQuery(operationId, {
+    client: () => journalClient(journal), rolledBack: () => false,
+    settle: (id, client) => resolveSendReceipt(id, { registry: delivery.registry, client }),
+  }));
+  const unmount = await mountComposer(delivery.conversationId);
+  try {
+    await waitFor(() => requests.some((request) => request.method === "GET"));
+    expect(chipText()).toBe(translate("en", "runtime.receipt.chipUnconfirmed", { count: 1 }));
+    /* Proof of arrival lands on the record after the first read. */
+    delivery.registry.recordDeliveryOutcomeForOperation(delivery.conversationId as `conversation_${string}`,
+      delivery.operationId, "delivered");
+    setSystemTime(new Date(Date.now() + 31_000));
+    await act(async () => { document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event); });
+    await waitFor(() => chipText() === null);
+    expect(chipText()).toBeNull();
+    const stored = JSON.parse(sessionStorage.getItem(`llvRecoveryReceipts:${delivery.conversationId}`) ?? "[]") as RuntimeReceipt[];
+    expect(stored.map((receipt) => [receipt.operationId, receipt.status])).toEqual([[delivery.operationId, "delivered"]]);
+    expect(touchesOperation(requests, delivery)).toEqual([]);
+  } finally { await unmount(); journal.close(); }
+});
+
+test("a Discard refused once while the delivery writer is busy is repeated and ends at 0", async () => {
+  const { delivery, journal } = unconfirmedDelivery("discard-busy-once");
+  const requests = serveOperations((operationId) => handleRuntimeOperationQuery(operationId, {
+    client: () => journalClient(journal), rolledBack: () => false,
+    settle: (id, client) => resolveSendReceipt(id, { registry: delivery.registry, client }),
+  }));
+  const serve = globalThis.fetch;
+  let refused = 0;
+  globalThis.fetch = (async (input, init) => {
+    if (init?.method !== "DELETE") return serve(input, init);
+    requests.push({ method: "DELETE", url: String(input), body: "" });
+    if (refused === 0) {
+      refused += 1;
+      return Response.json({ error: "the delivery record's write lock is held by another writer" }, { status: 503 });
+    }
+    return handleRuntimeDiscard(new NextRequest(`http://127.0.0.1${String(input)}`,
+      { method: "DELETE", headers: { host: "127.0.0.1" } }), delivery.operationId,
+    { enabled: () => true, client: () => journalClient(journal), registry: () => delivery.registry,
+      kick: () => { throw new Error("discard must not wake delivery"); } });
+  }) as typeof fetch;
+  setComposerAdmissionTimingForTests({ admissionDeadlineMs: COMPOSER_ADMISSION_DEADLINE_MS,
+    receiptReconciliationMs: COMPOSER_RECEIPT_RECONCILIATION_MS, receiptPollIntervalMs: COMPOSER_RECEIPT_POLL_INTERVAL_MS,
+    discardRetryDelaysMs: [5] });
+  const unmount = await mountComposer(delivery.conversationId);
+  try {
+    await waitFor(() => requests.some((request) => request.method === "GET"));
+    expect(chipText()).toBe(translate("en", "runtime.receipt.chipUnconfirmed", { count: 1 }));
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>("[data-receipt-discard]")!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => chipText() === null);
+    expect(chipText()).toBeNull();
+    expect(document.querySelector("[data-receipt-discard-failed]")).toBeNull();
+    expect(document.body.textContent).not.toContain(translate("en", "composer.deliveryDiscardFailed"));
+    expect(touchesOperation(requests, delivery)).toEqual([
+      { method: "DELETE", url: `/api/runtime/operations/${delivery.operationId}`, body: "" },
+      { method: "DELETE", url: `/api/runtime/operations/${delivery.operationId}`, body: "" },
+    ]);
+    expect(sendReceiptFor(delivery.registry.readOnlySnapshot(), delivery.operationId)?.reason).toBe("delivery-discarded");
+  } finally { await unmount(); journal.close(); }
+});

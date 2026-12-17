@@ -2499,6 +2499,34 @@ describe("readOperationShared", () => {
     expect(operationReadDue("op-unknown", at + OPERATION_RECONCILE_INTERVAL_MS)).toBe(true);
   });
 
+  test("an acknowledged unconfirmed delivery is answered in any state, with the record's acknowledgement time", async () => {
+    const acknowledgedAt = new Date(now - 5_000).toISOString();
+    const uncertain: RuntimeReceipt = { ...delivered("op-ack"), status: "uncertain" };
+    const answers: Response[] = [
+      // Before the acknowledgement: readable, unknown, nothing to settle.
+      Response.json({ receipt: uncertain, send: { operationId: "op-ack", state: "in-flight" } }),
+      Response.json({ receipt: uncertain, send: { operationId: "op-ack", state: "in-flight", acknowledgedAt } }),
+      // An acknowledgement named for another operation settles nothing here.
+      Response.json({ receipt: uncertain, send: { operationId: "op-other", acknowledgedAt } }),
+      Response.json({ receipt: uncertain, send: { operationId: "op-ack", acknowledgedAt: "not a time" } }),
+    ];
+    const { fetchImpl } = server(() => answers.shift()!);
+    const first = readOperationShared("op-ack", now, { fetchImpl })!;
+    expect(await first.result).toBeNull();
+    first.release();
+    // A readable unknown answer is not a failure: the next read is due at the normal interval.
+    expect(operationReadDue("op-ack", now + OPERATION_RECONCILE_INTERVAL_MS)).toBe(true);
+    const second = readOperationShared("op-ack", now + OPERATION_RECONCILE_INTERVAL_MS, { fetchImpl })!;
+    expect(await second.result).toEqual({ ...uncertain, acknowledgedAt });
+    second.release();
+    for (let read = 2; read <= 3; read += 1) {
+      const at = now + read * OPERATION_RECONCILE_INTERVAL_MS;
+      const shared = readOperationShared("op-ack", at, { fetchImpl })!;
+      expect(await shared.result).toBeNull();
+      shared.release();
+    }
+  });
+
   test("the last holder's release aborts the request, which is not counted as a failure", async () => {
     let signal: AbortSignal | null | undefined;
     const fetchImpl = ((_input: string, init?: RequestInit) => {
