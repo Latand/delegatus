@@ -7480,7 +7480,7 @@ describe("two-phase steering", () => {
       server.autoCompleteUserMessage = scenario === "item";
       server.persistUserMessages = scenario === "rollout";
       const origin = { kind: "agent" as const, conversationId: "conversation_sender", role: "builder" };
-      const accepted = await host.steer({ id: "supplement", text: "agent note", origin });
+      const accepted = await host.steer({ expectedTurnId: opening.turnId, id: "supplement", text: "agent note", origin });
       const request = server.requests.findLast(r => r.method === "turn/steer")!;
       const params = request.params as { clientUserMessageId: string; input: Array<{text: string}> };
       expect(params.clientUserMessageId).toBe("supplement");
@@ -7488,7 +7488,7 @@ describe("two-phase steering", () => {
       expect(decodeStoredUser(params.input[0]!.text)).toMatchObject({ deliveryDedup: deliveryDedup("supplement") });
       if (scenario === "unreadable") { fs.rmSync(server.threadPath); fs.mkdirSync(server.threadPath); }
       server.notify("turn/completed", { threadId: host.identity.threadId, turn: { id: opening.turnId, status: "completed" } });
-      expect(await accepted.observe()).toBe(scenario === "absent" ? "dropped" : scenario === "unreadable" ? "unknown" : "landed");
+      expect(await accepted.observe()).toBe(scenario === "absent" ? "dropped" : scenario === "item" ? "landed" : "unknown");
       expect((await host.health()).status).toBe("idle");
     } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
@@ -7500,7 +7500,7 @@ describe("two-phase steering", () => {
     try {
       await host.send({ id: "opening", text: "begin" });
       server.autoCompleteUserMessage = false;
-      const accepted = await host.steer({ id: "pending", text: "waiting for tools" });
+      const accepted = await host.steer({ expectedTurnId: "turn-1", id: "pending", text: "waiting for tools" });
       await new Promise(r => setTimeout(r, 35));
       expect((await host.health()).status).toBe("active");
       expect(server.signals).toEqual([]);
@@ -7520,7 +7520,7 @@ describe("two-phase steering", () => {
     try {
       await host.send({ id: "opening", text: "begin" });
       server.steerError = { code, message: "cannot steer a compact turn", data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: "compact" } } } };
-      await expect(host.steer({ id: "refused", text: "note" })).rejects.toMatchObject({ code });
+      await expect(host.steer({ expectedTurnId: "turn-1", id: "refused", text: "note" })).rejects.toMatchObject({ code });
       expect((await host.health()).status).toBe("active");
     } finally { await host.release(); }
   });
@@ -7532,7 +7532,7 @@ describe("two-phase steering", () => {
     try {
       await host.send({ id: "opening", text: "begin" });
       server.holdSteer = true;
-      await expect(host.steer({ id: "unknown", text: "note" })).rejects.toThrow();
+      await expect(host.steer({ expectedTurnId: "turn-1", id: "unknown", text: "note" })).rejects.toThrow();
       expect((await host.health()).status).toBe("dead");
     } finally { await host.release(); }
   });
@@ -7681,7 +7681,7 @@ for (const transport of ["send", "steer"] as const) {
       await host.send({ id: "initial-send", text: "Initial operator input", origin: { kind: "operator" } });
       const entry = { id: "automatic-steer", text: "Continue this turn", origin: { kind: "agent" as const, role: "pipeline" } };
       if (transport === "send") expect(await host.send(entry)).toMatchObject({ outcome: "steered", turnId: "turn-1" });
-      else expect(await (await host.steer(entry)).observe()).toBe("landed");
+      else expect(await (await host.steer({ ...entry, expectedTurnId: "turn-1" })).observe()).toBe("landed");
       expect((await durableStageTurnEvidence("codex", file))?.prompts?.map(row => row.origin)).toEqual(["external", "pipeline"]);
     } finally { await host.release(); }
   });

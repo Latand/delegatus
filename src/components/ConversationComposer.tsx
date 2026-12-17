@@ -37,6 +37,7 @@ import { getLocale, useLocale } from "@/lib/i18n";
 import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
+import { canRecoverIdleCodexSend } from "@/lib/agentState/control";
 import type { RuntimeVoiceTranscriptSegment } from "@/lib/runtime/contracts";
 import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/injectionReasons";
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
@@ -1779,6 +1780,30 @@ interface QueueHandOffSnapshot {
 }
 
 const draftKey = (id: string) => "llvDraft:" + id;
+const contextRestoreKey = (id: string) => "llvContextRestore:" + id;
+const unsavedDrafts = new Map<string, string>();
+
+function readComposerDraft(id: string): string {
+  if (unsavedDrafts.has(id)) return unsavedDrafts.get(id)!;
+  try { return sessionStorage.getItem(draftKey(id)) ?? ""; }
+  catch { return ""; }
+}
+
+function persistComposerDraft(id: string, value: string): boolean {
+  try {
+    // Every edit revokes automatic restoration, including typing then clearing.
+    if (sessionStorage.getItem(contextRestoreKey(id))) sessionStorage.removeItem(contextRestoreKey(id));
+    if (value) sessionStorage.setItem(draftKey(id), value);
+    else sessionStorage.removeItem(draftKey(id));
+    unsavedDrafts.delete(id);
+    return true;
+  } catch {
+    unsavedDrafts.set(id, value);
+    if (unsavedDrafts.size > 256) unsavedDrafts.delete(unsavedDrafts.keys().next().value!);
+    return false;
+  }
+}
+
 const COMPOSE_EVENT = "llv-compose-draft";
 
 
@@ -1796,6 +1821,10 @@ const composerOwnerKey = (path: string) => "llvComposerOwner:" + path;
     Moves each record once; an existing draft under the new identity wins.
     Document fences merge because either identity may own an unresolved request. */
 export function adoptComposerState(path: string, cardId: string): void {
+  if (path !== cardId && unsavedDrafts.has(path) && !unsavedDrafts.has(cardId)) {
+    unsavedDrafts.set(cardId, unsavedDrafts.get(path)!);
+    unsavedDrafts.delete(path);
+  }
   try {
     const previousOwner = sessionStorage.getItem(composerOwnerKey(path));
     for (const from of [previousOwner, path]) {
@@ -1812,7 +1841,7 @@ export function adoptComposerState(path: string, cardId: string): void {
         writeContextDocumentFences(cardId, merged);
         writeContextDocumentFences(from, {});
       }
-      for (const keyOf of [draftKey, draftImagesKey, draftFilesKey, pendingSendKey, sentKey, dismissedReceiptsKey, queueAdmissionKey]) {
+      for (const keyOf of [draftKey, contextRestoreKey, draftImagesKey, draftFilesKey, pendingSendKey, sentKey, dismissedReceiptsKey, queueAdmissionKey]) {
         const legacy = sessionStorage.getItem(keyOf(from));
         if (legacy === null) continue;
         if (sessionStorage.getItem(keyOf(cardId)) === null) sessionStorage.setItem(keyOf(cardId), legacy);
@@ -1919,9 +1948,7 @@ function setParallelRequestPending(id: string, pending: boolean): void {
 
 /** Settle a response for a composer that has already left this conversation. */
 function settleStoredParallelDraft(id: string, text: string, images: readonly PendingImage[], chips: ReturnType<typeof readTaskChips>, project: string | null): void {
-  const remaining = draftAfterDelivery(sessionStorage.getItem(draftKey(id)) ?? "", text);
-  if (remaining) sessionStorage.setItem(draftKey(id), remaining);
-  else sessionStorage.removeItem(draftKey(id));
+  persistComposerDraft(id, draftAfterDelivery(readComposerDraft(id), text));
   const delivered = new Set(images.map((image) => image.id));
   writeDraftImages(id, (readDraftImages(id) ?? []).filter((image) => !delivered.has(image.id)), false);
   if (project) settleTaskChips(project, chips);
@@ -1929,9 +1956,8 @@ function settleStoredParallelDraft(id: string, text: string, images: readonly Pe
 }
 
 export function appendComposerDraft(id: string, text: string) {
-  const key = draftKey(id);
-  const prev = sessionStorage.getItem(key) ?? "";
-  sessionStorage.setItem(key, prev.trim() ? prev.replace(/\s*$/, "") + "\n\n" + text : text);
+  const prev = readComposerDraft(id);
+  persistComposerDraft(id, prev.trim() ? prev.replace(/\s*$/, "") + "\n\n" + text : text);
   window.dispatchEvent(new CustomEvent(COMPOSE_EVENT, { detail: { path: id } }));
 }
 
@@ -1939,7 +1965,7 @@ export function appendComposerDraft(id: string, text: string) {
 export function restoreOutboxDraft(id: string, entry: OutboxEntry): void {
   const text = entry.idleParallelDraft ?? entry.text;
   if (!text.trim()) return;
-  const current = sessionStorage.getItem(draftKey(id)) ?? "";
+  const current = readComposerDraft(id);
   if (entry.idleParallelDraft !== undefined && !entry.idleParallelTextSettled && current.startsWith(text)) return;
   appendComposerDraft(id, text);
 }
@@ -2297,12 +2323,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
          canonical id) must find the draft persisted under the old key. */
       adoptComposerState(file.path, cardId);
       adoptOutbox(file.path, cardId);
-      return sessionStorage.getItem(draftKey(cardId)) ?? "";
+      return readComposerDraft(cardId);
     },
-    persistText: (value) => {
-      if (value) sessionStorage.setItem(draftKey(cardId), value);
-      else sessionStorage.removeItem(draftKey(cardId));
-    },
+    persistText: (value) => { persistComposerDraft(cardId, value); },
     submit: (overrideText) => submitDraft(overrideText),
     imageCapability: structuredSession ? structuredImageCapability ?? null : null,
     /* #1224: this composer delivers a general file by writing it to the
@@ -2334,15 +2357,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const parallelAsking = useSyncExternalStore(subscribeParallelRequests, () => parallelRequests.has(cardId), () => false);
   const busy = composerBusy || parallelAsking;
   /* CONTEXT MODE (docs/design/composer-context-mode.md). Offered on a Codex
-     conversation on the structured plane, where the operator's draft can be
-     added to the thread's context instead of sent as a message that interrupts
-     the running turn. Everywhere else the machine does not run. */
+     conversation on the structured plane. A named turn supports additional
+     input. An idle thread supports history placement. */
   const [injectsPending, setInjectsPending] = useState(0);
   const [reconcilingSend, setReconcilingSend] = useState(() =>
     typeof window !== "undefined" && readPendingDeliveries(cardId).some((entry) => entry.reconciling));
-  const contextEngine = structuredSession?.session.sessionKey?.engine ?? file.engine;
+  const contextEngine = deliveryRoute?.session.sessionKey?.engine ?? file.engine;
   const contextOffered = contextEngine === "codex" && (caps.surface === "structured" || caps.surface === "dead");
-  const contextSupported = Boolean(structuredSession?.session.capabilities?.inject);
+  const codexSession = contextOffered && structuredSession?.session.host === "hosted" ? structuredSession.session : undefined;
+  const clickTarget = codexSession?.turn === "idle" && codexSession.activeTurnId === null ? null
+    : codexSession?.turn === "running" && codexSession.activeTurnId?.trim() ? codexSession.activeTurnId : undefined;
+  const contextSupported = Boolean(codexSession?.capabilities?.inject && clickTarget !== undefined
+    && (clickTarget === null || codexSession.capabilities.steer));
   const contextMachine = useContextMode({
     cardId,
     active: contextOffered,
@@ -2393,7 +2419,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       if (entry.state !== "delivered" && !(entry.deliveryReceipt && receiptIsAdmitted(entry.deliveryReceipt.status))) continue;
       parallelFallbacks.current.delete(entry.id);
       updateOutbox(cardId, entry.id, { idleParallelDraft: undefined });
-      if (entry.idleParallelTextSettled) setText(sessionStorage.getItem(draftKey(cardId)) ?? "");
+      if (entry.idleParallelTextSettled) setText(readComposerDraft(cardId));
       else setText((current) => draftAfterDelivery(current, draft.text));
       attachments.settleDelivered(draft.images, draft.files);
       if (entry.idleParallelChips) settleTaskChipSnapshot(entry.idleParallelChips.project, entry.idleParallelChips.snapshot);
@@ -2656,6 +2682,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     if (receipt.conversationId !== original.conversationId || receipt.conversationId !== cardId
       || (!sameOperation && !retryLeaf)
       || (responseOperationId && responseOperationId !== receipt.operationId && !retryLeaf)) return null;
+    const row = readOutbox(cardId).find(entry => entry.id === original.idempotencyKey);
+    if (row && (row.intent === "context" || row.policy === "steer-if-active")
+      && receiptHasAbsorbingOutcome(receipt) && row.turnId && receipt.turnId !== row.turnId) return null;
     const stored = readRecoveryReceipts(cardId);
     const observed: ObservedRuntimeReceipt = { ...receipt,
       observationOrder: 1 + Math.max(0, ...[...stored, original].filter((candidate) => candidate.operationId === receipt.operationId)
@@ -3249,8 +3278,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        hijack the new message into a replay of its old bytes and, once its
        durable record went terminal, poison the conversation with reservation
        conflicts (P1: a dead conversation could not be continued). */
-    const draftNow = typeof window !== "undefined" ? sessionStorage.getItem(draftKey(cardId)) ?? "" : "";
+    const draftNow = typeof window !== "undefined" ? readComposerDraft(cardId) : "";
     const resumable = restoredPending.find((entry) => entry.payloadComplete !== false);
+    if (textRef.current !== draftNow) setTextState(draftNow);
     const draftImages = readDraftImages(cardId);
     attachmentDraftHydrated.current = false;
     attachmentDraftOwner.current = cardId;
@@ -3508,7 +3538,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     for (const key of Object.keys(injectionFencesFor(cardId))) {
       const entry = outbox.find((candidate) => candidate.id === key);
       const receipt = [...displayedRuntimeReceipts, ...(entry?.deliveryReceipt ? [entry.deliveryReceipt] : [])]
-        .filter((candidate) => candidate.conversationId === cardId && candidate.idempotencyKey === key && candidate.kind === "inject")
+        .filter((candidate) => candidate.conversationId === cardId && candidate.idempotencyKey === key && candidate.kind === "inject"
+          && (!entry?.operationId || entry.operationId === candidate.operationId)
+          && (!entry?.turnId || !receiptHasAbsorbingOutcome(candidate) || entry.turnId === candidate.turnId))
         .sort(receiptEvidenceOrder)[0];
       if (!receipt) continue;
       if (receiptHasAbsorbingOutcome(receipt)) releaseInjectionFence(cardId, key, true);
@@ -3552,14 +3584,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      persisted, and the closure must not go stale between events. */
   useEffect(() => {
     const onCompose = (event: Event) => {
-      const detail = (event as CustomEvent<{ path?: string; settledImageIds?: string[] }>).detail;
+      const detail = (event as CustomEvent<{ path?: string; settledImageIds?: string[]; restore?: boolean }>).detail;
       if (detail?.path !== cardId) return;
       if (detail.settledImageIds?.length) attachments.settleDelivered(attachments.imagesRef.current.filter((image) =>
         image.id && detail.settledImageIds!.includes(image.id)));
-      const next = sessionStorage.getItem(draftKey(cardId)) ?? "";
+      const next = readComposerDraft(cardId);
       composer.draftRevision.current += 1;
       textRef.current = next;
       setTextState(next);
+      if (detail.restore) return;
       requestAnimationFrame(() => {
         const el = inputRef.current;
         if (!el) return;
@@ -3589,7 +3622,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           if (entry.via === "pane") return file.mtime * 1000 < entry.at + 2_000 && Date.now() - entry.at < PANE_TTL_MS;
           return Date.now() - entry.at < SPAWN_TTL_MS;
         });
-        if (next.length !== prev.length) sessionStorage.setItem(sentKey(cardId), JSON.stringify(next));
+        if (next.length !== prev.length) {
+          try { sessionStorage.setItem(sentKey(cardId), JSON.stringify(next)); } catch { /* memory only */ }
+        }
         return next.length !== prev.length ? next : prev;
       });
     prune();
@@ -3637,7 +3672,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
 
   const persistSent = (next: SentEntry[]) => {
     setSent(next);
-    sessionStorage.setItem(sentKey(cardId), JSON.stringify(next));
+    try { sessionStorage.setItem(sentKey(cardId), JSON.stringify(next)); } catch { /* memory only */ }
   };
 
   /**
@@ -3663,8 +3698,32 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     return Boolean(sameImages && (entry.state !== "failed" || entry.deliveryUncertain || !draftText.trim()));
   });
 
-  const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
+  const draftStorageReady = () => {
+    try {
+      // Denial of any required storage operation must precede ownership.
+      sessionStorage.getItem(draftKey(cardId));
+      const probe = "llvComposerStorageProbe";
+      sessionStorage.setItem(probe, "1");
+      sessionStorage.removeItem(probe);
+      if (!unsavedDrafts.has(cardId) || persistComposerDraft(cardId, textRef.current)) return true;
+    } catch { /* retain the editable generation in memory */ }
+    setStatus({ kind: "err", text: t("composer.payloadStorageUnavailable") });
+    return false;
+  };
+
+  const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active" | "replace-turn"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
     if (parallelRequests.has(cardId) || composerSubmissionSaving(cardId)) return;
+    const policy = options?.policy ?? (contextOffered ? "idle-only" : "interrupt-active");
+    const recoverIdle = policy === "idle-only" && canRecoverIdleCodexSend(deliveryRoute?.session);
+    const turnId = recoverIdle ? null : contextOffered ? clickTarget : undefined;
+    if (contextOffered) {
+      if ((policy === "idle-only" ? turnId !== null : !turnId)
+        || (policy === "steer-if-active" && !codexSession?.capabilities.steer)) {
+        setStatus({ kind: "err", text: t(turnId ? "composer.context.chooseAction" : "composer.context.targetUnavailable") });
+        return;
+      }
+      if (!draftStorageReady()) return;
+    }
     const preserveDraft = options?.preserveDraft ?? false;
     /* The tray is read before a retained fallback may be retried: that retry is
        this draft's own send, and would leave without the unfinished file. A
@@ -3755,10 +3814,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
            one — `outboxFiles` is memory-only, so a replay after a reload would
            deliver the text without the file and say nothing. */
         ...(requestedFiles.length ? { files: requestedFiles.length } : {}),
-        /* #1629: the operator's explicit choice, carried on the durable entry so a
-           replay after a reload asks for the same thing rather than falling back
-           to the default interrupt. */
-        ...(options?.policy ? { policy: options.policy } : {}),
+        /* Keep the action and its original placement together across reload. */
+        ...(policy !== "interrupt-active" ? { policy, turnId } : {}),
         ...(submittedContext.state === "selected" || submittedContext.tasks ? {
           selectedContext: {
             state: submittedContext.state,
@@ -3829,12 +3886,11 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const submittedConversationId = deliveryRoute?.session.conversationId;
     const legacyResumeRuntime = spawnMode && !relayMode;
     const sendRuntime = deliveryRoute ? sendRuntimeFrom(file) : legacyResumeRuntime ? resumeProfileBody(file) : undefined;
-    const policy = options?.policy ?? "interrupt-active";
     void withComposerSubmission(cardId, async () => {
       try {
         const ref = await composerSubmissionPayloads.retain({ conversationId: cardId, key: clientMessageId }, {
           text: requestedText, images: requestedImages, files: requestedFiles, selectedContext,
-          runtime: sendRuntime as Record<string, unknown> | undefined, policy,
+          runtime: sendRuntime as Record<string, unknown> | undefined, policy, turnId,
         });
         // Independent prerequisites overlap; both still gate the sealed payload.
         const managerRead = withComposerAdmissionDeadline(
@@ -3858,7 +3914,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
            up under its original key rather than sending it a second time. */
         await composerSubmissionPayloads.seal(ref, deliveryRoute
           ? { route: "runtime", body: { ...content, conversationId: submittedConversationId,
-              policy, ...(sendRuntime ? { runtime: sendRuntime } : {}), ...wireSelectedContext(selectedContext) } }
+              policy, turnId, ...(sendRuntime ? { runtime: sendRuntime } : {}), ...wireSelectedContext(selectedContext) } }
           : { route: "legacy", body: { ...content, pid: submittedFile.pid ?? undefined, path: submittedFile.path,
               clientMessageId, origin: { kind: "operator" }, ...(legacyResumeRuntime ? sendRuntime ?? {} : {}) } });
         if (!await composerSubmissionPayloads.beginAttempt(ref)) throw new Error("Original attempt is already owned");
@@ -4217,6 +4273,16 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       settleOutbox("failed", effectiveSendBlockedReason);
       return;
     }
+    const submitted = durable?.submission ?? (outboxId ? readOutbox(cardId).find(entry => entry.id === outboxId) : undefined);
+    const submissionPolicy = submitted?.policy ?? "interrupt-active";
+    if ((contextOffered || submitted?.turnId !== undefined)
+      && (!deliveryRoute || (submissionPolicy === "idle-only" ? submitted?.turnId !== null
+        : !structuredSession || (submissionPolicy !== "steer-if-active" && submissionPolicy !== "replace-turn") || !submitted?.turnId))) {
+      const reason = t("composer.context.targetUnavailable");
+      settleOutbox("failed", reason);
+      setStatus({ kind: "err", text: reason });
+      return;
+    }
     if (deliveryRoute && sentImages.length && !attachments.validate()) return;
     setBusy(true);
     setStatus(deadHost
@@ -4242,9 +4308,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       }
     }
     const runtimeOverride = durable ? durable.submission.runtime as RuntimeProfile | undefined : runtimeSendSnapshots.current.get(clientMessageId);
-    const submissionPolicy = (outboxId
-      ? readOutbox(cardId).find((entry) => entry.id === outboxId)?.policy
-      : undefined) ?? "interrupt-active";
     /* A local pre-flight rejection (image protocol gate) never reaches the
        wire, so it must not arm a pending generation either. */
     const reachesWire = !(structuredSession && structuredImagesDisabled && sentImages.length > 0);
@@ -4404,10 +4467,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
                  because it is the same machine. */
               ...(sentFiles.length ? { files: sentFiles.map(composerFilePayload) } : {}),
               idempotencyKey: clientMessageId,
-              /* DEFAULT INTERRUPT STAYS THE DEFAULT (#1629). A submission asks
-                 for something else only when the operator chose it explicitly
-                 and the entry carries that choice. */
-              policy: submissionPolicy,
+              /* Replay the choice and turn captured at submission. */
+              policy: submissionPolicy, turnId: submitted?.turnId,
               ...(runtimeOverride ? { runtime: runtimeOverride } : {}),
               ...wireSelectedContext(selectedContext),
             }) as unknown as Parameters<typeof runtimeDependencies.sendRuntimeMessage>[0]).then((result) => ({
@@ -4699,9 +4760,21 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     return entry;
   };
 
-  const editFailedContext = (owner: string, key: string, originalText?: string): boolean => {
+  const editFailedContext = (owner: string, key: string, automatic = false): boolean => {
     const entry = readOutbox(owner).find(candidate => candidate.id === key);
     if (!entry || entry.intent !== "context" || entry.state !== "failed" || entry.deliveryUncertain) return false;
+    const here = payloadOwner.current === owner;
+    const occupied = readComposerDraft(owner) || (here && textRef.current)
+      || (chipProject && readTaskChips(chipProject).length)
+      || (here ? attachments.imagesRef.current : readDraftImages(owner))?.length
+      || (automatic && (here ? attachments.filesRef.current : readDraftFiles(owner)).some(file => !file.id || !entry.contextFileIds?.includes(file.id)));
+    if (occupied) {
+      if (here && !automatic) setStatus({ kind: "err", text: t("queue.refusedRestoreOccupied") });
+      return false;
+    }
+    try {
+      if (automatic && sessionStorage.getItem(contextRestoreKey(owner)) !== key) return false;
+    } catch { return false; }
     const tasks = entry.selectedContext?.tasks ?? [];
     if (tasks.length && (!chipProject || !restoreTaskChips(chipProject, tasks))) {
       if (payloadOwner.current === owner) setStatus({ kind: "err", text: t("taskChip.full") });
@@ -4709,8 +4782,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     }
     releaseInjectionFence(owner, key, false);
     try {
-      const words = originalText ?? entry.text;
-      if (words.trim()) appendComposerDraft(owner, words);
+      if (!persistComposerDraft(owner, entry.text)) {
+        // This was an attempted transfer from the failed row. The row still
+        // owns the words, so an invisible draft must not block a later Edit.
+        unsavedDrafts.delete(owner);
+        if (chipProject && tasks.length) settleTaskChips(chipProject, readTaskChips(chipProject));
+        throw new Error("storage unavailable");
+      }
+      window.dispatchEvent(new CustomEvent(COMPOSE_EVENT, { detail: { path: owner, restore: automatic } }));
     } catch {
       // Keep the failed row's complete words until draft storage can accept them.
       if (payloadOwner.current === owner) setStatus({ kind: "err", text: t("composer.payloadStorageUnavailable") });
@@ -4733,6 +4812,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       if (answer.outcome === "admitted") {
         const receipt = answer.receipt?.conversationId === (structuredSession?.session.conversationId ?? cardId)
           && answer.receipt.idempotencyKey === entry.id && answer.receipt.kind === "inject"
+          && (!entry.turnId || !receiptHasAbsorbingOutcome(answer.receipt) || entry.turnId === answer.receipt.turnId)
           && (!answer.operationId || answer.receipt.operationId === answer.operationId) ? answer.receipt : undefined;
         const operationId = answer.operationId ?? receipt?.operationId;
         if (!operationId || (answer.receipt && !receipt)) {
@@ -4740,7 +4820,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           return;
         }
         updateOutbox(owner, entry.id, {
-          state: "delivering", deliveryUncertain: undefined,
+          state: "delivering", deliveryUncertain: receipt ? undefined : true,
           error: undefined, settledAt: undefined,
           operationId,
           ...(receipt ? { deliveryReceipt: receipt } : {}),
@@ -4756,7 +4836,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           state: "failed", deliveryUncertain: undefined,
           settledAt: nowMs(), error: notExecutedText(t, answer),
         });
-        if (!editFailedContext(owner, entry.id)) return;
+        if (!editFailedContext(owner, entry.id, true)) return;
         if (payloadOwner.current === owner) setStatus({ kind: "err", text: notExecutedText(t, answer) });
       } else if (payloadOwner.current === owner) {
         setStatus({ kind: "err", text: t("composer.admissionLookupUnknown") });
@@ -4953,7 +5033,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         else void resolveUnknownAdmission(entry);
         return;
       }
-      startReceiptReconciliation(key);
+      if (entry?.intent !== "context") startReceiptReconciliation(key);
       void runtimeDependencies.refreshRuntime();
       /* The tail may no longer carry this row's receipt; its own record does. */
       const receipt = entry?.deliveryReceipt;
@@ -5023,11 +5103,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /**
    * Put the draft in Codex's own queue (#1629).
    *
-   * A SECOND SUBMISSION BESIDE THE DEFAULT. Enter still sends, and for Codex a
-   * send still interrupts the running turn — that is the operator's stated
-   * preference and nothing here changes it. This is the other thing they asked
-   * for: hand the message to Codex, which holds it and dispatches it when the
-   * turn it is working on ends.
+   * This explicit action lets Codex hold the message for a later turn.
    *
    * It goes to the queue route rather than through the composer's own outbox,
    * because the queue is CODEX'S: the runtime's executor is its single dispatch
@@ -5310,29 +5386,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   };
 
   /**
-   * Add to the turn already running, instead of interrupting it (#1629).
-   *
-   * REFUSED HERE WHEN IT CANNOT WORK, before anything is admitted. The broker
-   * behind a Claude conversation cannot steer at all, and a steer with nothing
-   * running is not a steer; both used to become a durable operation that failed
-   * later, which reads to the operator as the message being lost rather than
-   * never accepted.
-   */
-  /**
-   * Add the draft to the thread's context WITHOUT asking for an answer (#1560).
-   *
-   * The third thing the operator can do with a draft, beside sending it (which
-   * interrupts) and queuing it (which waits). Native `thread/inject_items`
-   * appends it to the model-visible input where the host can guarantee its
-   * placement. Idle history is supported; a host that cannot bind it to a live
-   * turn refuses it and restores the draft. No turn is interrupted or started.
-   *
-   * Refused HERE when it cannot work, before anything durable exists — a host
-   * that has not advertised the capability, and an image payload the raw
-   * Responses item form cannot carry. Both used to be the kind of thing that
-   * became an operation and failed later, which reads as a lost message rather
-   * than a refused one. There is deliberately no fallback to steering: the
-   * action's whole promise is that it does not touch the running turn.
+   * Context joins the named turn as additional input or appends to idle
+   * history. Both routes require a known placement before ownership moves.
+   * Neither can start a turn, interrupt one or fall back to another action.
    */
   const injectContext = () => {
     /* A send or queue hand-off still saving to IndexedDB holds its draft and
@@ -5346,13 +5402,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     }
     if (attachments.hasReading || attachments.hasError) {
       setStatus({ kind: "err", text: t(attachments.hasReading ? "attach.blockedReading" : "attach.blockedFailed") });
-      return;
-    }
-    if (!requestedText && !attachments.filesRef.current.length) return;
-    if (refuseWhileInjecting(attachments.filesRef.current)) return;
-    if (voiceSending || reconcilingSend) return;
-    if (effectiveSendBlockedReason) {
-      setStatus({ kind: "err", text: effectiveSendBlockedReason });
       return;
     }
     /* NAMED, NEVER DROPPED. The operator staged pictures and asked for an
@@ -5374,6 +5423,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           menu: t("composer.sendMenuTitle"),
         }),
       });
+      return;
+    }
+    if (!contextSupported || clickTarget === undefined || runtimeOffline) {
+      setStatus({ kind: "err", text: t(runtimeOffline ? "composer.context.offline" : "composer.context.blocked") });
+      return;
+    }
+    if (!draftStorageReady()) return;
+    if (!requestedText && !attachments.filesRef.current.length) return;
+    if (refuseWhileInjecting(attachments.filesRef.current)) return;
+    if (voiceSending || reconcilingSend) return;
+    if (effectiveSendBlockedReason) {
+      setStatus({ kind: "err", text: effectiveSendBlockedReason });
       return;
     }
     /* Documents DO ride along, exactly as they do on a send: the route writes
@@ -5398,7 +5459,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        the same join a send uses. */
     const contextRow = enqueueContextOutbox(cardId, {
       id: clientMessageId,
-      text: requestedText,
+      text: snapshotText,
+      turnId: clickTarget,
+      contextFileIds: requestedFiles.map(file => file.id),
       images: 0,
       ...(requestedFiles.length ? { files: requestedFiles.length } : {}),
       at: nowMs(),
@@ -5410,9 +5473,25 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       setStatus({ kind: "err", text: t("composer.outboxFull") });
       return;
     }
+    try {
+      if (!outboxStored(cardId)) throw new Error("context row unavailable");
+      sessionStorage.setItem(contextRestoreKey(cardId), clientMessageId);
+      if (requestedFiles.length) {
+        const fences = injectionFencesFor(cardId);
+        fences[clientMessageId] = requestedFiles.flatMap(file => [file.id, contextDocumentToken(file)]);
+        writeContextDocumentFences(cardId, fences);
+        if (unwrittenContextDocumentFences.has(cardId)) throw new Error("document fence unavailable");
+      }
+      sessionStorage.removeItem(draftKey(cardId));
+    } catch {
+      releaseInjectionFence(cardId, clientMessageId, false);
+      withdrawContextOutbox(cardId, clientMessageId);
+      setStatus({ kind: "err", text: t("composer.payloadStorageUnavailable") });
+      return;
+    }
     if (chipProject) settleTaskChips(chipProject, chips);
     setInjectsPending((count) => count + 1);
-    setText("");
+    setTextState("");
     /* THE STAGED DOCUMENTS STAY UNTIL DELIVERY OR REFUSAL. Clearing them now would be
        unrecoverable: the restore path rebuilds a file slot WITHOUT its bytes —
        it exists for a page reload, where the bytes are genuinely gone — so a
@@ -5420,11 +5499,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        sent. Text is different: it is a string this closure still has, so it
        clears immediately and comes back if the request is refused. Staying in
        the tray, they are fenced from every other submission until then. */
-    if (requestedFiles.length) {
-      const fences = injectionFencesFor(cardId);
-      fences[clientMessageId] = requestedFiles.flatMap(file => [file.id, contextDocumentToken(file)]);
-      writeContextDocumentFences(cardId, fences);
-    }
     /* A SUBMISSION, NOT AN OUTCOME. The request has not been answered yet, and
        even a successful answer only means the injection was admitted: it can
        still settle `uncertain` because an empty engine acknowledgement proves
@@ -5438,8 +5512,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         conversationId: structuredSession.session.conversationId,
         text: [taskReferencePrelude(reference.tasks), requestedText].filter(Boolean).join("\n"),
         idempotencyKey: clientMessageId,
-        ...(structuredSession.session.turn === "running" && structuredSession.session.activeTurnId
-          ? { turnId: structuredSession.session.activeTurnId } : {}),
+        turnId: clickTarget,
         ...(requestedFiles.length
           ? { files: requestedFiles.map(composerFilePayload) }
           : {}),
@@ -5457,6 +5530,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       const rowEntry = () => readOutbox(owner).find((candidate) => candidate.id === clientMessageId);
       const observed = rowEntry();
       if (!observed) return; // A receipt may already have settled and retired it.
+      if (observed.deliveryReceipt && (!answer.receipt || observed.deliveryReceipt.operationId !== answer.receipt.operationId
+        || receiptHasAbsorbingOutcome(observed.deliveryReceipt) || observed.deliveryReceipt.revision > answer.receipt.revision)) return;
       if (!answer.operationId && !answer.receipt && (observed.operationId || observed.deliveryReceipt)) {
         // The original receipt owns the outcome even if its POST answers later.
         if (payloadOwner.current === owner) setStatus(null);
@@ -5470,11 +5545,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         && (answer.status === 401 || PRE_ADMISSION_REFUSALS.has(answer.status ?? 0)));
       const answerLost = answer.error === "network" || answer.error === "receipt-identity-mismatch" || answer.delivery === "uncertain"
         || (!operationExists && !provenRefusal);
+      if (answer.operationId && observed.operationId && answer.operationId !== observed.operationId) return;
       if (operationExists) {
         const entry = rowEntry();
         const patch = entry && answer.receipt ? outboxReceiptPatch(entry, answer.receipt.status, answer.receipt, nowMs()) : null;
+        if (answer.receipt && !patch && receiptHasAbsorbingOutcome(answer.receipt)) {
+          updateOutbox(owner, clientMessageId, { deliveryUncertain: true });
+          return;
+        }
         updateOutbox(owner, clientMessageId, {
           ...(answer.operationId ?? answer.receipt?.operationId ? { operationId: answer.operationId ?? answer.receipt?.operationId } : {}),
+          ...(answerLost && !answer.receipt ? { deliveryUncertain: true as const } : {}),
           ...patch,
         });
       } else if (answerLost) {
@@ -5489,19 +5570,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           || answer.receipt.reason === "stale-generation");
       const restoreDraft = !answer.ok && !answerLost && (!operationExists || rejectedContext);
       const refusalKey = rejectedContext ? humanReceiptReasonKey(answer.receipt?.reason) : null;
-      const refusal = refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");
+      const refusal = (answer.receipt?.reason ?? answer.error) === "stale-turn"
+        ? t("composer.context.targetUnavailable")
+        : refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");
       if (restoreDraft) releaseInjectionFence(owner, clientMessageId, false);
       else if (answer.receipt?.kind === "inject" && receiptHasAbsorbingOutcome(answer.receipt)) releaseInjectionFence(owner, clientMessageId, true);
       if (restoreDraft) {
-        const laterWords = payloadOwner.current === owner ? textRef.current.trim() : sessionStorage.getItem(draftKey(owner))?.trim();
-        const laterChips = chipProject ? readTaskChips(chipProject) : [];
-        if (chips.length && (laterWords || laterChips.length)) {
-          updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
-          if (payloadOwner.current === owner) setStatus({ kind: "err", text: refusal });
+        updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
+        if (!editFailedContext(owner, clientMessageId, true)) {
+          if (payloadOwner.current === owner) setStatus({ kind: "err", text: t("composer.context.keptSeparate") });
           return;
         }
-        updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
-        if (!editFailedContext(owner, clientMessageId, snapshotText)) return;
       }
       /* The composer may show another conversation by now, or none. The answer
          settles the conversation that pressed it, in its stored draft, and
@@ -5611,7 +5690,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* An engine without steer that interrupts and resends instead (Copilot):
      the steer action is offered under its true name and submits as the
      default interrupt-active send (docs/design/copilot-engine.md 3.4). */
-  const steerByInterrupt = structuredSession?.session.capabilities?.steerMode === "interrupt";
+  const steerByInterrupt = !contextOffered && structuredSession?.session.capabilities?.steerMode === "interrupt";
   const steerRunningTurn = () => {
     if (!structuredSession?.session.capabilities?.steer && !steerByInterrupt) {
       setStatus({ kind: "err", text: t("queue.steerUnsupported") });
@@ -5633,7 +5712,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      own path and keep their meaning in both modes. */
   const submitDraft = (overrideText?: string) => {
     if (contextShown) {
-      if (contextBlocked) {
+      if (contextBlocked && !attachments.imagesRef.current.length) {
         setStatus({ kind: "err", text: t("composer.context.blocked") });
         return;
       }
@@ -6142,10 +6221,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           ? [{
             id: "inject",
             label: t("inject.action"),
-            description: structuredSession.session.turn === "running"
+            description: attachments.images.length ? t("inject.imagesUnsupported")
+              : !contextSupported ? t("composer.context.blocked")
+              : structuredSession.session.turn === "running"
               ? t("inject.hintActive")
               : t("inject.hintIdle"),
-            disabled: busy || voiceSending || sendBlocked || attachments.images.length > 0,
+            disabled: busy || voiceSending || sendBlocked,
             onSelect: injectContext,
           } as const]
           : []),
@@ -6157,8 +6238,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             /* Refused BEFORE anything is admitted: a steer with nothing running
                is not a steer, and a durable operation that fails later reads to
                the operator as a message lost rather than never accepted. */
-            disabled: busy || voiceSending || sendBlocked || structuredSession?.session.turn !== "running",
+            disabled: busy || voiceSending || sendBlocked || structuredSession?.session.turn !== "running"
+              || (contextOffered && (!clickTarget || runtimeOffline)),
             onSelect: steerRunningTurn,
+          } as const]
+          : []),
+        ...(contextOffered && clickTarget
+          ? [{
+            id: "replace-turn",
+            label: t("queue.interruptResendMessage"),
+            description: t("composer.context.replaceHint"),
+            disabled: busy || voiceSending || sendBlocked || runtimeOffline,
+            onSelect: () => queueSubmit(undefined, { policy: "replace-turn" }),
           } as const]
           : []),
         ...(canQuickAck
@@ -6334,6 +6425,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
               ? t("composer.context.announceOff")
               : ""}
         </span>
+      ) : null}
+      {contextOffered && contextMachine.snapshot.storageUnavailable ? (
+        <span role="status" className="text-caption text-warning">{t("composer.context.preferenceUnsaved")}</span>
       ) : null}
       {chipProject ? <TaskChipRow project={chipProject} /> : null}
       {/* Proactive hold hint: while the card is switching accounts, the next

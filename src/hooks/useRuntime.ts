@@ -303,9 +303,12 @@ async function postCommand(url: string, body: unknown): Promise<CommandResult> {
        classification at all, and reads exactly like a server that sends none. */
     const delivery = json.delivery === "refused" || json.delivery === "uncertain" || json.delivery === "accepted"
       ? json.delivery satisfies AttachmentDeliveryOutcome : undefined;
-    const request = body as { conversationId?: string; idempotencyKey?: string; operationId?: string };
+    const request = body as { conversationId?: string; idempotencyKey?: string; operationId?: string; turnId?: string | null; policy?: string };
     const operationId = typeof json.operationId === "string" ? json.operationId : receipt?.operationId;
     const contradictory = receipt && (receipt.conversationId !== request.conversationId
+      || (url === "/api/runtime/inject" && receipt.kind !== "inject")
+      || ((url === "/api/runtime/inject" || request.policy === "steer-if-active") && request.turnId
+        && receipt.status === "delivered" && receipt.turnId !== request.turnId)
       || (request.idempotencyKey !== undefined && receipt.idempotencyKey !== request.idempotencyKey)
       || (request.operationId !== undefined && receipt.operationId !== request.operationId)
       || (operationId !== undefined && receipt.operationId !== operationId));
@@ -335,7 +338,8 @@ export interface SendOptions {
   conversationId: string;
   text: string;
   idempotencyKey: string;
-  policy?: "queue" | "steer-if-active" | "interrupt-active";
+  turnId?: string | null;
+  policy?: "queue" | "steer-if-active" | "idle-only" | "replace-turn" | "interrupt-active";
   images?: { base64: string; mime: string }[];
   /** Non-image attachments (#1224): the server writes them to the
       conversation's inbox and names their paths in the delivered text, so they
@@ -355,8 +359,8 @@ export interface SendOptions {
 /**
  * This tab is about to write to (or launch) a conversation: its next answer
  * plays the reply sound (S8 of docs/design/sound-redesign.md §4.4). The turn
- * ids the session shows NOW are recorded, because the default send interrupts
- * a running turn and the answer comes in a newer one. Returns the undo.
+ * ids at submission distinguish replies to the active turn from new turns.
+ * Returns the undo.
  */
 export function awaitReply(conversationId: string, policy: ReplyPolicy): () => void {
   const session = getRuntimeBus().getState().store.sessions[conversationId];
@@ -378,6 +382,7 @@ export async function sendRuntimeMessage(options: SendOptions): Promise<CommandR
     ...(options.files?.length ? { files: options.files } : {}),
     idempotencyKey: options.idempotencyKey,
     policy,
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.runtime ? { runtime: options.runtime } : {}),
     ...(options.selectedContext ? { selectedContext: options.selectedContext } : {}),
   });
@@ -485,16 +490,14 @@ export interface InjectOptions {
   text: string;
   idempotencyKey: string;
   /** The turn fence, evaluated again at actuation. A string requires that turn
-      to still be running; `null` requires an idle thread; omitted lets the
-      journal choose the placement at admission. */
+      to still be running; `null` requires an idle thread. A missing target refuses the operation. */
   turnId?: string | null;
   files?: ComposerFilePayload[];
   selectedContext?: SelectedContextRef;
 }
 
 /**
- * Append text to a Codex thread's model-visible input without answering it
- * (#1560, native `thread/inject_items`).
+ * Add text to a named Codex turn or to verified idle history.
  *
  * Its own endpoint rather than a `policy` on `sendRuntimeMessage`, because it
  * is a different operation with a different receipt vocabulary: it starts no

@@ -786,11 +786,8 @@ async function publishHostState(
       capabilities: {
         ...runtimeSteerCapability(adopted.key.engine),
         nativeQueue: adopted.key.engine === "codex" && state.activeFlags.includes(NATIVE_QUEUE_CAPABILITY),
-        /* #1560: OBSERVED, never inferred. The flag comes from the running
-           executable's negotiated protocol, and a host that has not resolved it
-           advertises nothing — so the composer offers no injection action and
-           an admitted injection is refused, rather than either being delivered
-           as a steer. */
+        // The Codex host advertises the negotiated capability for its
+        // current placement. The writer still checks the exact target.
         inject: adopted.key.engine === "codex" && state.activeFlags.includes(NATIVE_INJECT_CAPABILITY),
         structuredAttention: true,
         imageInput: runtimeImageCapability(

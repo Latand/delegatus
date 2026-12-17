@@ -15,7 +15,8 @@ export interface ComposerSubmission {
   files: { id: string; name: string; mime: string; base64: string; upload?: ComposerUploadRef }[];
   selectedContext?: unknown;
   runtime?: Record<string, unknown>;
-  policy?: "interrupt-active" | "steer-if-active";
+  policy?: "interrupt-active" | "steer-if-active" | "idle-only" | "replace-turn";
+  turnId?: string | null;
 }
 
 export interface ComposerWireEnvelope {
@@ -131,6 +132,16 @@ function snapshot<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function checkTurnTarget(submission: ComposerSubmission, wire: ComposerWireEnvelope): void {
+  if (submission.turnId === undefined && wire.body.turnId === undefined
+    && ![submission.policy, wire.body.policy].some(policy => policy === "idle-only" || policy === "replace-turn")) return;
+  if (wire.route !== "runtime" || submission.policy !== wire.body.policy || submission.turnId !== wire.body.turnId
+    || (submission.policy === "idle-only" ? submission.turnId !== null
+      : !submission.turnId?.trim() || (submission.policy !== "replace-turn" && submission.policy !== "steer-if-active"))) {
+    throw new ComposerPayloadStorageError("The request does not match the original turn");
+  }
+}
+
 function checkedSubmission(value: unknown): ComposerSubmission {
   const item = value as ComposerSubmission | undefined;
   if (!item || typeof item.text !== "string" || !Array.isArray(item.images) || !Array.isArray(item.files)
@@ -205,6 +216,7 @@ export class ComposerSubmissionPayloads {
       const raw = await this.submissions.read(owner);
       if (!raw || raw.fingerprint !== ref.fingerprint) throw new ComposerPayloadStorageError();
       const submission = checkedSubmission(raw.payload.submission);
+      checkTurnTarget(submission, captured);
       const images = captured.body.images as { base64: string; mime: string }[] | undefined;
       const files = captured.body.files as { base64: string; name: string; upload?: ComposerUploadRef }[] | undefined;
       if ((images !== undefined && !Array.isArray(images)) || (files !== undefined && !Array.isArray(files))
@@ -231,6 +243,8 @@ export class ComposerSubmissionPayloads {
       const envelope = wire?.payload.envelope as ComposerWireEnvelope | undefined;
       if (wire && (!envelope || !["runtime", "legacy"].includes(envelope.route)
         || !envelope.body || typeof envelope.body !== "object")) throw new ComposerPayloadStorageError();
+      const submission = checkedSubmission(raw.payload.submission);
+      if (envelope) checkTurnTarget(submission, envelope);
       const history = await this.receiptHistory(owner);
       const attempts = await this.attemptRows(owner);
       const state = payloadAttemptState(owner.key, history);
@@ -240,7 +254,7 @@ export class ComposerSubmissionPayloads {
         || !boundOperationId)) throw new ComposerPayloadStorageError();
       if (state.operationId && boundOperationId && state.operationId !== boundOperationId) throw new ComposerPayloadStorageError();
       return { ref: { conversationId: raw.conversationId, key: raw.key, fingerprint: raw.fingerprint,
-        bytes: raw.bytes, savedAt: raw.savedAt }, submission: checkedSubmission(raw.payload.submission),
+        bytes: raw.bytes, savedAt: raw.savedAt }, submission,
       envelope: envelope ?? null, operationId: state.operationId ?? boundOperationId ?? null, receipt: state.current,
       retry: retryRoute(owner.key, history, attempts),
       refusal: state.current ? null : latestAttempt(attempts)?.refusal ?? null };

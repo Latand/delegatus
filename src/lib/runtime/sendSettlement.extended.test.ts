@@ -31,6 +31,7 @@ const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/re
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { StructuredDeliveryQueue } = await import("./structuredDeliveryQueue");
+const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
 const failureNotices = await import("./sendFailureNotice");
 const {
   SEND_LOST_REASON,
@@ -676,7 +677,6 @@ for (const mode of ["status", "startup", "original-key"] as const) {
       try {
         const reopened = new AgentRegistry(active.registryPath);
         if (mode === "startup") {
-          const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
           await bindStructuredDeliveryQueue([], { registry: reopened, client: active.client });
         } else if (mode === "original-key") {
           expect(await resolveOriginalSend({ conversationId: active.conversationId, clientMessageId: "race-a" }, {
@@ -701,6 +701,7 @@ for (const mode of ["status", "startup", "original-key"] as const) {
       } finally {
         confirmSpy.mockRestore();
         loadSpy.mockRestore();
+        if (mode === "startup") await bindStructuredDeliveryQueue([], { client: null });
         active.close();
       }
     });
@@ -723,7 +724,6 @@ for (const evidence of ["echo", "transcript", "startup"] as const) {
       fs.writeFileSync(active.transcriptPath, JSON.stringify({ type: "user", uuid, timestamp: new Date().toISOString(), message: { role: "user", content: text } }) + "\n");
       const reopened = new AgentRegistry(active.registryPath);
       if (evidence === "startup") {
-        const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
         await bindStructuredDeliveryQueue([], { registry: reopened, client: active.client });
         expect(sendReceiptFor(reopened.readOnlySnapshot(), operationId)?.state).toBe("delivered");
         expect(new FileClaudeDeliveryLedger().load(active.generationId).find((state) => state.entry.id === operationId))
@@ -742,13 +742,15 @@ for (const evidence of ["echo", "transcript", "startup"] as const) {
         fs.appendFileSync(active.transcriptPath, JSON.stringify({ type: "user", uuid: "canonical-user-turn-B", timestamp: new Date(Date.now() + 10).toISOString(), message: { role: "user", content: text } }) + "\n");
         expect(await resolveSendReceipt(laterOperationId, { registry: reopened, client: null }))
           .toMatchObject({ state: "delivered", resend: "not-needed" });
-        await bindStructuredDeliveryQueue([], { registry: reopened, client: null });
       }
       const answer = await resolveSendReceipt(operationId, { registry: reopened, client: active.client });
       expect(answer).toMatchObject({ state: "delivered", resend: "not-needed", duplicateRisk: false });
       expect(sendReceiptFor(reopened.readOnlySnapshot(), operationId)?.state).toBe("delivered");
       expect(active.journal.effectBatch(100)).toEqual([]);
-    } finally { active.close(); }
+    } finally {
+      if (evidence === "startup") await bindStructuredDeliveryQueue([], { client: null });
+      active.close();
+    }
   });
 }
 
@@ -1466,7 +1468,6 @@ for (const reader of ["receipt", "projection", "startup", "original-key", "retry
     const { confirmedSend } = await import("./confirmedSend");
     for (const m of members) expect(await confirmedSend(reopened.readOnlySnapshot(), m.id)).toBe(true);
     if (reader === "startup") {
-      const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
       await bindStructuredDeliveryQueue([], { registry: reopened, client: active.client });
     }
     for (const m of members) {
@@ -1491,7 +1492,11 @@ for (const reader of ["receipt", "projection", "startup", "original-key", "retry
     }
     expect(JSON.stringify(ledger.load(active.generationId))).toBe(before);
     expect(ledger.load(active.generationId)).toHaveLength(1);
-  } finally { active.close(); }
+  } finally {
+    // A surviving sweep would read the next fixture's notice store with this registry.
+    if (reader === "startup") await bindStructuredDeliveryQueue([], { client: null });
+    active.close();
+  }
 });
 
 for (const corruption of ["missing-binding", "missing-parts", "omitted-member", "part-digest", "batch-id", "no-echo", "codex"] as const) test(`seat inbox evidence refuses ${corruption}`, async () => {
@@ -2383,6 +2388,7 @@ for (const failure of ["throw", "timeout"] as const) for (const recover of [fals
       await resolveSendReceipt(operationId, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
       const original = active.journal.operationResult(operationId);
       const snapshot = active.registry.deliverySnapshotForOperation(operationId);
+      expect(readSendFailureNotice(operationId)).toMatchObject({ state: "pending" });
       const modulePath = new URL("./sendFailureNotice.ts", import.meta.url).pathname;
       const registryPath = new URL("../agent/registry.ts", import.meta.url).pathname;
       // Each failure runs in a new process against the same two durable stores.

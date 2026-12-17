@@ -4,7 +4,7 @@ import type { RuntimeReceipt, RuntimeSession } from "@/components/runtime/runtim
 
 import { awaitingReplies } from "@/lib/audio/fleetCues";
 
-import { answerRuntime, interruptRuntime, sendRuntimeMessage, sessionForConversation } from "./useRuntime";
+import { answerRuntime, interruptRuntime, injectRuntimeContext, sendRuntimeMessage, sessionForConversation } from "./useRuntime";
 
 /*
  * P1#3 (round-1 review): launch-time assistant deltas must resolve by
@@ -189,3 +189,25 @@ describe("a send this tab makes waits for its reply (sound map S8)", () => {
     expect(awaitingReplies.size()).toBe(before + 1);
   });
 });
+
+for (const kind of ["inject", "send"] as const) {
+  test(`${kind} posts the named turn and rejects a successful receipt on another turn`, async () => {
+    const original = globalThis.fetch;
+    const calls: unknown[] = [];
+    const input = { conversationId: "conversation-live", idempotencyKey: "live-input", text: "note", turnId: "turn-A" };
+    const operationId = "operation-live";
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      calls.push({ url, body: JSON.parse(String(init.body)) });
+      return Response.json({ operationId, receipt: {
+        ...input, operationId, kind, status: "delivered", turnId: "turn-B",
+        revision: 2, at: "2026-09-05T08:00:01.000Z",
+      } });
+    }) as unknown as typeof fetch;
+    try {
+      const result = await (kind === "inject" ? injectRuntimeContext(input)
+        : sendRuntimeMessage({ ...input, policy: "steer-if-active" }));
+      expect(result).toEqual({ ok: false, status: 200, error: "receipt-identity-mismatch" });
+      expect(calls).toMatchObject([{ url: `/api/runtime/${kind}`, body: input }]);
+    } finally { globalThis.fetch = original; }
+  });
+}

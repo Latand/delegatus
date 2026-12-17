@@ -195,7 +195,7 @@ test("the pristine recipient fence preserves an inject when a replacement publis
     const text = "synthetic queued context";
     const { structuredContent } = await import("@/lib/runtime/structuredContent");
     const admitted = journal.executeOperation({ kind: "inject", operationId: injectId, conversationId,
-      idempotencyKey: injectId, text, contentDigest: structuredContent(text, []).contentDigest });
+      idempotencyKey: injectId, turnId: "turn-original", text, contentDigest: structuredContent(text, []).contentDigest });
     expect(admitted.receipt.status).toBe("queued");
     journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
       conversationId, sessionKey: { engine: "codex", sessionId: "thread-recipient-fence" },

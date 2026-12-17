@@ -1,6 +1,6 @@
 # Composer context mode for Codex
 
-Status: design, ready to build. Task 95696127, pipeline bab19b14.
+Updated for explicit turn targeting and opt-in automatic switching.
 
 ## 0. The originating requirement
 
@@ -44,18 +44,53 @@ structured conversations. It is enabled when the host advertises
 `capabilities.inject` and disabled with a reason otherwise. In context mode,
 Enter, the Send button and one-tap dictation call the existing
 `injectContext`. The Send button, the placeholder and the input box change to
-the context look. By default an **auto** rule drives the mode from the host's
-turn axis. The mode enters context after 400 ms of a running turn. It leaves
+the context look. A fresh profile starts in normal mode. Opting in to **auto**
+lets the turn state drive the mode. The mode enters context after 400 ms of a running turn. It leaves
 after 2500 ms of an idle turn. It never flips while the operator is typing,
 dictating, or has a submission in flight. A manual press holds until the next
 debounced turn boundary. Every injection now writes an optimistic row into the
 conversation's existing outbox, marked `intent: "context"`. The outbox
 dispatcher never sends such a row. It settles from the inject receipts the
 composer already receives. When the transcript record arrives, the #1950
-submission join binds it to the row, so the message keeps one row. The server,
-the runtime host and the inject route stay unchanged.
+submission join binds it to the row, so the message keeps one row.
 
-## 2. What exists today (grounding)
+### Turn identity and placement
+
+The host selects the installed Codex app-server. Generate its protocol with
+`codex app-server generate-json-schema --experimental --out <directory>`.
+In CLI 0.177.1, `v2/ThreadInjectItemsParams.json` takes a thread and items.
+`v2/ThreadInjectItemsResponse.json` is empty. This method is confined to
+explicit idle history placement. A verified idle snapshot carries
+`turnId: null` all the way to the writer.
+
+For active context the host uses
+[additional input on the current turn](https://developers.openai.com/codex/app-server/#steer-an-active-turn).
+`v2/TurnSteerParams.json` requires `threadId`, `expectedTurnId` and `input`.
+The host sets `clientUserMessageId` to the journal operation ID. The receiver
+rejects a missing or different active turn. Delivery requires both the same
+turn in `v2/TurnSteerResponse.json` and the matching user message on that
+thread and turn, including `clientId` and payload
+(`v2/ItemCompletedNotification.json`). Either can arrive first. A marker
+alone cannot confirm the turn. Conflicts and missing evidence leave the
+operation unverified. Checking an operation reads its original outcome.
+
+Context keeps its own green row, receipt and text-only semantics. Documents
+are folded into the text. Photos stay in the composer with an explanation.
+The explicit Steer action can also carry supported images. Neither action
+can start a turn, interrupt one or fall through to the native queue.
+An ordinary submit, including voice, requires a verified idle snapshot.
+Only **Interrupt and send** can replace the named turn. The journal stores
+the interrupt request before resuming the send at idle. A different active
+turn stops the replacement. The separate automatic context-or-queue policy
+continues to wait for idle on this host.
+
+The composer stores the click target with the outbox entry and any sealed
+attachment request. A refusal restores the original words only while the
+submitted draft generation is empty and unchanged. Otherwise the failed row
+keeps them for Edit. A lost answer with an operation ID still offers Check
+and keeps document ownership with that operation.
+
+## 2. Historical baseline before context mode
 
 | What | Where |
 |---|---|
@@ -88,7 +123,7 @@ commits are the ancestry, and the code above is their current state.
 | Not on the structured surface (`caps.surface !== "structured"`), or not Codex (`structuredSession.session.sessionKey.engine !== "codex"`, falling back to `file.engine` while no session is known) | Hidden. The auto machine does not run and the mode is normal. |
 | Codex, structured, no runtime session yet (host unhosted or dead) | Shown, disabled, reason `composer.context.noHost`. |
 | Codex, structured, session without `capabilities.inject` | Shown, disabled, reason `inject.unsupported` (existing string). |
-| Codex, structured, `capabilities.inject === true` | Shown, enabled. |
+| Codex, structured, injection available | Enabled for verified idle or a running turn with an ID and steering support. |
 
 One exception keeps the operator's words from being sent as the wrong kind of
 message. The capability can disappear while the mode shows **context**: the
@@ -98,8 +133,8 @@ the toggle stays enabled so the operator can leave context mode, and Send is
 disabled with reason `composer.context.blocked`. Enter shows the same reason
 and keeps the draft. **A submission is never converted from context to an
 ordinary send, or the other way round, behind the operator's back.** An
-ordinary Codex send interrupts the running turn, which is the one thing
-context mode promises not to do.
+ordinary Codex send during a running turn keeps the draft and points the
+operator to the explicit choices.
 
 ### 3.2 Desktop
 
@@ -151,21 +186,19 @@ export const CONTEXT_EXIT_AFTER_MS = 2_500;  // idle must hold this long to retu
 export const CONTEXT_TYPING_QUIET_MS = 1_500; // no draft edit for this long before an automatic flip
 ```
 
-The two windows are asymmetric on purpose. Entering late only costs one
-ordinary send in the first 400 ms of a turn, which is what happens today.
-Leaving early is the expensive error. Between turns, Codex often reports a
-short idle gap: the native queue dispatches the next message, a steer lands,
-or an orchestrator follow-up arrives. A mode that dropped to normal in that gap
-would turn the operator's next Enter into an interrupt. 2.5 s covers those
-gaps and is still short enough that "the agent finished" reads as immediate.
+The short entry delay absorbs brief running states. The longer exit delay
+keeps the mode stable across idle gaps between queued turns. The actual
+submission always checks the current turn independently of the debounce.
 
 ### 4.2 Inputs, normalised on every evaluation
 
 - `reading`: `running` for `running` and `interrupt_requested` (the turn still
   exists). `idle` for `idle`. `unknown` for `unknown` or no session.
-- `supported`: `capabilities.inject === true`.
-- `autoEnabled`: `localStorage["llv_composer_context_auto"] !== "0"`, on by
-  default and shared by every conversation in this browser.
+- `supported` requires injection capability and a known placement. A running
+  turn also requires steering capability and its ID. Interrupting blocks both.
+- `autoEnabled` requires `localStorage["llv_composer_context_auto"] === "1"`.
+  All mounted cards share changes. If saving fails, the choice lasts for the
+  page and a visible warning explains that limit.
 - Guards:
   - `typing` means the last `input` or `compositionupdate` event on the
     composer form (both bubble from the textarea to the `<form>` at
@@ -242,8 +275,8 @@ boundary, in either direction, or until the operator presses the toggle or
 changes the auto setting.** Two cases show why this is the useful rule:
 
 - The agent is working, so the mode is context. The operator presses the
-  toggle to send one real message that redirects the agent. That send
-  interrupts the turn and starts a new one. The idle gap between the two is
+  toggle and explicitly chooses Interrupt and send. This action stops the
+  named turn and starts a new one. The idle gap between the two is
   far shorter than 2.5 s, so no boundary is recorded and the normal choice
   holds. When the new turn ends and has been idle for 2.5 s, the override
   clears. The next turn start brings context mode back.
@@ -416,7 +449,7 @@ New keys go in the `inject.*` block of `src/lib/i18n/en.ts:3184` and
 | `composer.context.toggle` | Context | Контекст |
 | `composer.context.toggleAria` | Context mode | Режим контексту |
 | `composer.context.hintOn` | On: Enter adds the draft to the agent's context without interrupting it. Click for a normal message. | Увімкнено: Enter додає чернетку в контекст агента, не перериваючи його. Натисніть для звичайного повідомлення. |
-| `composer.context.hintOff` | Off: Enter sends a normal message. Click to add drafts to the agent's context instead. | Вимкнено: Enter надсилає звичайне повідомлення. Натисніть, щоб додавати чернетки в контекст агента. |
+| `composer.context.hintOff` | Enter sends a normal message when idle. Click to add context. | Після завершення ходу Enter надсилає звичайне повідомлення. Натисніть, щоб додати контекст. |
 | `composer.context.autoBadge` | auto | авто |
 | `composer.context.auto` | Switch with the agent's turn | Перемикати разом із ходом агента |
 | `composer.context.autoHint` | Context while the agent works; normal once it has been idle for a few seconds. | Контекст, поки агент працює; звичайний режим, коли він кілька секунд вільний. |
@@ -549,6 +582,9 @@ Fixture additions in `issue1671Evidence.fixture.tsx`, behind `?context-mode=1`:
 - The `turn` value is read from the fixture's `evidence` object, so the driver
   flips it. This is the same mechanism `noticeOn` uses.
 - `?context-mode=noinject` serves the same session without `inject`.
+- `?context-mode=lost-answer` responds with HTTP 503 and an operation ID.
+  The original request survives a page reload in the fixture. The test
+  provides the matching receipt only when the operator checks the row.
 - `/api/runtime/inject` records the body and answers `{ ok, operationId,
   receipt: { kind: "inject", status: "delivering" } }`. The driver then
   publishes `delivered`, `uncertain` or `failed (stale-turn)` receipts through
@@ -557,11 +593,13 @@ Fixture additions in `issue1671Evidence.fixture.tsx`, behind `?context-mode=1`:
   `deliveryDedupToken(operationId)`, when the driver sets `injectEchoOn`.
 
 The driver runs viewports 390 × 844 (touch, `isMobile`) and 1440 × 900, in
-`en` and `uk`, in the dark theme, plus light at 390. It reads and fails on
-each of these:
+`en` and `uk`, with both light and dark themes at each width. It checks
+the following behavior.
 
 1. Idle, the toggle is off. `aria-pressed="false"`, and it is 44 × 44 at 390.
-2. Turn set running: the toggle is still off at +300 ms and on by +700 ms.
+2. On a clean profile a running turn stays in normal mode. Enter keeps
+   the words and makes no request. After opting in through the menu and
+   reloading, the toggle remains off at +300 ms and switches on by +700 ms.
    Send has `data-composer-mode="context"` and the input box is dashed.
 3. Turn set idle for 1 s and then running again (a flicker): the toggle stays
    on.
@@ -583,6 +621,10 @@ each of these:
     than 44 px, the pill at least 60 px wide, and no overlap between toggle,
     picker, mic and send. At 1440, the chip and pill share one line of the
     options row with no wrap.
+12. Turn off automatic switching, select normal mode and reload. The
+    running turn stays in normal mode.
+13. After a lost answer, reload and use **Check status**. Only one context
+    request was posted. The read uses the original key and operation ID.
 
 Readings go to `evidence/composer-context-mode/readings.json`. Frames go to
 `.artifacts/composer-context-mode/` and are not committed. No new driver file,
@@ -596,25 +638,17 @@ and no file named after an issue.
 | It should show as if they sent it, then render once it has appeared | The optimistic row is created before the request (§5.2). It becomes the transcript record's row in place when the record arrives (§5.4). |
 | All states correct and obvious | The §5.4 state table and the row's chip. There is one surface per injection, and uncertain and failed follow #1560's rules. |
 | Stay in the mode and keep sending context | With auto off, the manual mode persists per conversation. With auto on, a manual press holds until the next turn boundary (§4.4). |
-| When the agent finishes, back to normal; or better, follow the agent | Auto mode, on by default (§4). |
+| When the agent finishes, back to normal; or better, follow the agent | Auto mode by opt-in (§4). |
 | Debounce/throttle so states are read correctly | 400 ms to enter, 2 500 ms to leave, `unknown` holds, and typing, dictation and in-flight guards apply (§4.1-4.3). |
 
 Nothing in the design is beyond what the quote and the pinned criteria ask
 for. The fences in §5.3 are the cost of reusing the outbox, and they are what
 keep "context" from ever becoming an interrupting send.
 
-## 11. What must not be touched
+## 11. Contracts preserved across the turn-targeting change
 
-- **Server and runtime.** None of these change: `CodexAppServerHost.inject`
-  and its marker, `structuredDeliveryQueue` injection execution and
-  observation, `/api/runtime/inject`, `structuredMessageDelivery`, the
-  journal's refusal of same-key inject retries, the rollout scan, and
-  `src/components/feed/parse.ts`. This is a client-only change.
-- **`injectContext`'s refusal gates and their order**, and the absence of any
-  steering fallback. Only the row creation (§5.2) and the ambiguous-answer arm
-  (§5.4) are added.
-- **The meanings of `queueSubmit`, `steer-if-active`, Alt+Enter,
-  Ctrl/⌘+Shift+Enter, quick-ack, Stop and the native queue panel.**
+- Native queue and Stop remain separate actions. Same-key context retries
+  stay disabled. Every placement has exactly one protocol method.
 - **The #1950 binding and withholding in `LogFeed.tsx`, and the #1117
   occurrence join.** In particular, do not extend text-and-time matching to
   injected records.
