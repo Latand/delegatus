@@ -67,6 +67,7 @@ import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externa
 import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
+import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
 import { autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
@@ -6681,16 +6682,19 @@ async function sendMessageToOrchestrator(
   if (machine) {
     const link = resolveRemoteSeatMachine(machine, project, dependencies, !!bound?.target.identity?.startsWith("machine:"));
     if (link) {
+      assertLinkedSeatRecipient(args);
       try {
         const message = bound?.sendPayload ? splitRelayMessageText(bound.sendPayload.text)?.body ?? bound.sendPayload.text
           : requiredMessageText(args);
         const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
-        const response = await dispatchControl(control)("/api/orchestrator/message", {
+        const body = {
           project, machine: link.install, text: message,
           ...(bound?.target.identity?.startsWith("machine:") ? { boundMachineInstall: link.install } : {}),
           clientMessageId,
           ...(bound?.seatMessageFence ? { seatMessageFence: bound.seatMessageFence } : {}),
-        }, callerCapabilityHeaders());
+        };
+        const response = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(), headers =>
+          dispatchControl(control)("/api/orchestrator/message", body, { ...callerCapabilityHeaders(), ...headers }));
         const sender = bound?.caller.conversationId ?? attributionOf(dependencies).conversationId;
         let admitted: ReturnType<typeof recoverSeatMessage>;
         try {
@@ -9254,6 +9258,7 @@ function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependen
 
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
   requireOrchestratorRelayCaller(dependencies);
+  if (text(args.machine) && isLinkedLegatusTarget(text(args.project))) refuseLinkedLegatus();
   const message = requiredMessageText(args);
   const caller = recoveryCaller(dependencies);
   const attribution = attributionOf(dependencies);
@@ -9301,13 +9306,12 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });
   }
   const link = project && text(args.machine) ? resolveRemoteSeatMachine(text(args.machine), project, dependencies) : null;
-  // A linked installation is the same operator's: the message leaves as written.
-  const outgoing = message;
+  if (link) assertLinkedSeatRecipient(args);
   return {
     // Relay receipts belong to the exact sender, never its successor seat.
     caller: { kind: caller.kind, conversationId: caller.conversationId, project: caller.project },
     target: { project, identity: link ? `machine:${link.install}` : project ? orchestratorSeatFor(project).active?.conversationId ?? null : null },
-    sendPayload: seat ? orchestratorRelayPayload(outgoing, seat) : owner ?? {
+    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner ?? {
       text: message, origin: { kind: "agent", role: "gateway", conversationId: attribution.conversationId! },
     },
     // Separate from direct send: equal client keys on different tools are
@@ -9317,7 +9321,17 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   };
 }
 
+function refuseLinkedLegatus(): never {
+  throw new McpToolRefusal(LINKED_LEGATUS_REFUSAL.message, { code: LINKED_LEGATUS_REFUSAL.code, outcome: "not-executed" });
+}
+
+function assertLinkedSeatRecipient(args: McpToolArgs): void {
+  if (args.conversationId !== undefined)
+    throw new McpToolRefusal(LINKED_RECIPIENT_REFUSAL.message, { code: LINKED_RECIPIENT_REFUSAL.code, outcome: "not-executed" });
+}
+
 function resolveRemoteSeatMachine(machine: string, project: string, dependencies: ViewerMcpDomainDependencies, exactInstallOnly = false) {
+  if (isLinkedLegatusTarget(project)) refuseLinkedLegatus();
   const caller = attributionOf(dependencies);
   const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
     .find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);

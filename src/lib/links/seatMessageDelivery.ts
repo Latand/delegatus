@@ -3,15 +3,16 @@ import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { agentRegistry } from "@/lib/agent/registry";
 import { deliverConversationMessage } from "@/lib/delivery";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
-import { relayMessageText } from "@/lib/orchestrator/relayText";
+import { linkedSeatRelayMessageText } from "@/lib/orchestrator/relayText";
+import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
 import { enqueueStructuredMessage, type StructuredMessageRequest, type StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 
 /** A peer's legal presentation labels can exceed the durable origin grammar.
  * Freeze one marker-safe author for both the prelude and recovery binding. */
-export function linkedSeatMessageAuthor(author: string): string {
-  return author.replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ")
-    .replace(/^[/\\]+/, "").trim().slice(0, 120).trim() || "Shared project on linked machine";
+export function linkedSeatMessageLabel(label: string, fallback: string): string {
+  return label.replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ")
+    .trim().replace(/^[/\\]+/, "").trim().slice(0, 120).trim() || fallback;
 }
 
 type Enqueue = (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>;
@@ -21,11 +22,11 @@ export function setLinkedSeatEnqueueForTests(value: Enqueue | null): void { enqu
 
 /** Called only after the peer token and shared-project intersection admit the
  * wire row. Authorship is frozen by the receiving install, never by headers. */
-export async function deliverLinkedSeatMessage(project: string, text: string, sourceProject: string, clientMessageId: string, admissionGuard: () => void): Promise<{
+export async function deliverLinkedSeatMessage(project: string, text: string, author: string, linkedSeat: LinkedSeatOrigin, clientMessageId: string, admissionGuard: () => void): Promise<{
   st: "accepted" | "refused" | "retry"; code?: string; operationId?: string;
 }> {
-  const author = linkedSeatMessageAuthor(sourceProject);
-  const payload = { text: relayMessageText(text, author), origin: { kind: "agent" as const, role: "orchestrator", project: author } };
+  const payload = { text: linkedSeatRelayMessageText(text, author, linkedSeat),
+    origin: { kind: "agent" as const, role: "orchestrator", project: author, linkedSeat } };
   const admitted = resolveOrchestratorRelay(project, undefined, payload, text, clientMessageId);
   if (!admitted.ok) return { st: admitted.status >= 500 ? "retry" : "refused", code: admitted.code };
   if (admitted.terminalReceipt?.state === "failed") return { st: "refused", code: admitted.terminalReceipt.duplicateRisk ? "delivery_unverified" : "delivery_failed", operationId: admitted.operationId };
