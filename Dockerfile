@@ -22,10 +22,13 @@ COPY . .
 # image builds (a fresh `COPY . .` layer otherwise discards it), so an
 # incremental diff recompiles incrementally, and it never bloats the image.
 # Deploys serialize at the runtime host, so no two builds share it at once.
+# `next build` needs more than V8's default heap; the self-update build sets
+# the same limit (src/lib/selfUpdate/env.ts).
 RUN --mount=type=cache,target=/app/.next/cache \
     env -u __NEXT_PRIVATE_STANDALONE_CONFIG \
         -u __NEXT_PRIVATE_PREBUNDLED_REACT \
         -u __NEXT_PRIVATE_BUILD_WORKER \
+        NODE_OPTIONS=--max-old-space-size=8192 \
         bun run build
 
 # COPY preserves source file modes while resetting ownership to root:root, so a

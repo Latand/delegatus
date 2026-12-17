@@ -539,8 +539,12 @@ async function readRequiredContexts(repository: string, base: string, file: stri
 
 type RequiredPolicy = { contexts: CheckRequirement[] | null; planRestricted: boolean; baseTip: string | null; declared?: string[] | null };
 
-async function requiredPolicy(repository: string, base: string, ports: AutoMergePorts, expected?: RequiredPolicy): Promise<RequiredPolicy> {
-  const discovery = await requiredContexts(repository, base || "main", ports, Boolean(expected));
+/** `fresh` skips the cached rules read: dispatch verification, and the first
+ * read after retry-merge, which must judge the policy GitHub holds now. */
+async function requiredPolicy(
+  repository: string, base: string, ports: AutoMergePorts, expected?: RequiredPolicy, fresh = Boolean(expected),
+): Promise<RequiredPolicy> {
+  const discovery = await requiredContexts(repository, base || "main", ports, fresh);
   if (!discovery.planRestricted) return { contexts: discovery.contexts, planRestricted: false, baseTip: null };
   if (!base) return { contexts: null, planRestricted: true, baseTip: null };
   const baseTip = expected?.baseTip
@@ -728,8 +732,24 @@ function unmetChecks(view: PullRequestView, required: readonly CheckRequirement[
   return [...new Set([...missing, ...pending].map(requirementLabel))];
 }
 
-function draftCheckStop(view: PullRequestView, required: readonly CheckRequirement[] | null): string | null {
-  if (!required?.length) return `${MERGE_REASONS.draft}: ${required ? MERGE_REASONS.requiredEmpty : MERGE_REASONS.requiredUnknown}`;
+/** The operator's next step when the plan hides the base branch's rules and
+ * the base branch declares no required checks: nothing Delegatus can read
+ * says which checks must pass, so it neither merges nor waits on its own. */
+function planUnknownStep(base: string): string {
+  return `${BRANCH_PROTECTION_PLAN_REASON}: name the checks to wait for in ${REQUIRED_CHECKS_FILE} on ${base || "the base branch"}`
+    + ' (for example {"requiredChecks":["ci"]}) and retry the merge, or merge the PR by hand';
+}
+
+/** The unknown-requirements wording for a policy read: the plan step when the
+ * plan hid the rules, else the plain unknown set (a failed read). */
+function unknownRequirements(policy: RequiredPolicy | null | undefined, base: string): string {
+  return policy?.planRestricted && policy.contexts === null ? planUnknownStep(base) : MERGE_REASONS.requiredUnknown;
+}
+
+function draftCheckStop(
+  view: PullRequestView, required: readonly CheckRequirement[] | null, unknown: string = MERGE_REASONS.requiredUnknown,
+): string | null {
+  if (!required?.length) return `${MERGE_REASONS.draft}: ${required ? MERGE_REASONS.requiredEmpty : unknown}`;
   const red = blockingCheck(view, required);
   if (red) return `${MERGE_REASONS.draft}: ${checkFailedReason(red.name)}`;
   const waiting = unmetChecks(view, required);
@@ -783,9 +803,13 @@ const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
 /** Draft status is reconciled independently of auto-merge admission. A PR can
  * outlive the controller that created it, so each pass proves the current
  * published head and complete required-check rollup before marking it ready.
- * A merged PR has nothing left to reconcile, the required-check policy is
- * read once per repository and base in a pass, and a lane whose read failed
- * is skipped until its backoff ends. */
+ * Reconciliation only ever marks a draft ready: a ready PR, whoever readied
+ * it, is never turned back into a draft. Its draft stop is released to the
+ * merge step, which judges the ready PR on the same evidence. The one
+ * exception is undoing this pass's own ready when the read that confirms it
+ * no longer holds. A merged PR has nothing left to reconcile, the
+ * required-check policy is read once per repository and base in a pass, and
+ * a lane whose read failed is skipped until its backoff ends. */
 async function reconcileDraftReadiness(
   pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
 ): Promise<void> {
@@ -854,14 +878,20 @@ async function reconcileDraftReadiness(
       const targetMatches = /^[0-9a-f]{40}$/i.test(expected ?? "")
         && readiness.view.headRefOid === expected && readiness.view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === readiness.baseTip);
-      const reason = targetMatches ? draftCheckStop(readiness.view, currentPolicy?.contexts ?? null) : MERGE_REASONS.draft;
-      const makeDraft = reason !== null;
-      if (readiness.view.isDraft === makeDraft) {
+      if (!readiness.view.isDraft) {
+        // A person (or an earlier pass) readied it; the merge step judges it.
+        await reconcileDraftStop(live, expected, ports, null);
+        continue;
+      }
+      const reason = targetMatches
+        ? draftCheckStop(readiness.view, currentPolicy?.contexts ?? null, unknownRequirements(currentPolicy, observed.baseBranch))
+        : MERGE_REASONS.draft;
+      if (reason !== null) {
         await reconcileDraftStop(live, expected, ports, reason);
         continue;
       }
 
-      await setDraft(makeDraft);
+      await setDraft(false);
       const after = await readMergeReadiness(repository, number, ports.run);
       const latest = currentOwner();
       if (!latest) continue;
@@ -1593,7 +1623,10 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     if (view.state === "OPEN") {
       view.reviews = await readReviews(merge.repository, merge.prNumber, ports.run);
       try {
-        policy = await requiredPolicy(merge.repository, view.baseRefName, ports);
+        // The first read after retry-merge re-reads the rules: a retry judges
+        // the policy as it stands, never a cached answer from before it.
+        policy = await requiredPolicy(merge.repository, view.baseRefName, ports, undefined,
+          merge.attempts > 0 && merge.lastChecks === null);
         ({ contexts: required, planRestricted } = policy);
       } catch (error) {
         // Credential refusals and unavailable publisher policy remain decisive
@@ -1632,8 +1665,11 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
         decision = { kind: "block", reason: `${BRANCH_PROTECTION_PLAN_REASON}: ${decision.reason}` };
       } else if (decision.kind === "block" && required === null
         && (decision.reason === MERGE_REASONS.requiredUnknown || (red && decision.reason === failedCheckReason(red.name, null)))) {
-        const detail = `required checks could not be verified from ${REQUIRED_CHECKS_FILE} on the base branch`;
-        decision = { kind: "block", reason: `${BRANCH_PROTECTION_PLAN_REASON}: ${detail}${red ? `. ${checkFailedReason(red.name)}` : ""}` };
+        const step = planUnknownStep(view.baseRefName);
+        decision = { kind: "block", reason: `${step}${red ? `. ${checkFailedReason(red.name)}` : ""}` };
+      } else if (decision.kind === "block" && required === null
+        && decision.reason === `${MERGE_REASONS.draft}: ${MERGE_REASONS.requiredUnknown}`) {
+        decision = { kind: "block", reason: `${MERGE_REASONS.draft}: ${planUnknownStep(view.baseRefName)}` };
       } else if (decision.kind === "wait" && decision.state === "checking" && mergeWaitExpired(merge, now)) {
         decision = { kind: "block", reason: `${BRANCH_PROTECTION_PLAN_REASON}: GitHub did not confirm PR mergeability` };
       }
