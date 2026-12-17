@@ -2229,7 +2229,23 @@ async function check(
     const id = seatHostRecoveryKey(canonical, seat.seatEpoch, `host-loss:${seat.conversationId}`);
     const now = sources.now();
     const same = previous?.id === id ? previous : null;
+    /* A refusal that lasts until the machine restarts is no failure to back
+       off from: no later attempt of this boot can take the writer claim. The
+       seat is replaced now, and the rotation carries its undelivered work to
+       the successor. A rotation that did not start leaves the ordinary
+       unrevived record and its backoff. */
+    const rotateFencedSeat = async (): Promise<boolean> => {
+      const fence = resumeFenceFor(seat.conversationId);
+      if (!fence) return false;
+      const rotationId = seatHostRecoveryKey(canonical, seat.seatEpoch, seat.conversationId);
+      const before = JSON.stringify(readState(canonical).hostRecovery ?? null);
+      await rotateLostSeat(seat, null, `seat host revival impossible: ${fence}`);
+      const after = readState(canonical).hostRecovery;
+      return after?.id === rotationId && JSON.stringify(after) !== before;
+    };
     if (same?.retryAt && Date.parse(same.retryAt) > now) {
+      // A fence that appeared after the backed-off attempt is not waited out.
+      if (same.state === "unrevived" && await rotateFencedSeat()) return;
       recoveryDetail = `seat host revival: ${same.state}; next attempt ${same.retryAt}`;
       return;
     }
@@ -2274,21 +2290,7 @@ async function check(
       detail = error instanceof Error ? error.message : "host revival failed";
     }
     if (!stillDesignated()) return;
-    /* A refusal that lasts until the machine restarts is no failure to back
-       off from: no later attempt of this boot can take the writer claim. The
-       seat is replaced now, and the rotation carries its undelivered work to
-       the successor. A rotation that did not start leaves the ordinary
-       unrevived record and its backoff. */
-    if (state === "unrevived") {
-      const fence = resumeFenceFor(seat.conversationId);
-      if (fence) {
-        const rotationId = seatHostRecoveryKey(canonical, seat.seatEpoch, seat.conversationId);
-        const before = JSON.stringify(readState(canonical).hostRecovery ?? null);
-        await rotateLostSeat(seat, null, `seat host revival impossible: ${fence}`);
-        const after = readState(canonical).hostRecovery;
-        if (after?.id === rotationId && JSON.stringify(after) !== before) return;
-      }
-    }
+    if (state === "unrevived" && await rotateFencedSeat()) return;
     const at = new Date(sources.now()).toISOString();
     const record: SeatHostRecovery = { id, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, at, state,
       detail: redactMonitorText(detail).slice(0, 500), told: false, attempts, ...(lost ? { lost } : {}),

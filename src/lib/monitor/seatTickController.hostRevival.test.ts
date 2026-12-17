@@ -478,16 +478,19 @@ test("a persisted incoming delivery recovery owns a severed seat across controll
    resume keeps the writer claim until its tree is proven gone, which on the
    same boot nothing can prove, so every later resume is refused with
    "structured resume host claim is unavailable" while deliverability answers
-   reclaimed. The seat tick replaces such a seat at once. A failed resume whose
-   cleanup can be proven is reconciled and the same conversation resumed in
-   the same check; one whose root may still run keeps the ordinary backoff. */
-test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a failed resume (%s) is resumed, replaced or held by one check", async scenario => {
+   reclaimed. On 16.12 runtime evidence then settled that resume as completed
+   (route recovery) with its setup cleanup still unverified and no claim
+   epoch recorded, and the Viewer that admitted it kept the claim ("recorded").
+   Since #5133 a failed resume records the epoch it holds ("reboot-only"). The
+   seat tick replaces such a seat at once. A failed resume whose cleanup can
+   be proven is reconciled and the same conversation resumed in the same
+   check; one whose root may still run keeps the ordinary backoff until the
+   root dies, and is then replaced without waiting the backoff out. */
+type FenceScenario = "recorded" | "reboot-only" | "provable" | "live-root";
+
+async function fencedResumeFixture(scenario: FenceScenario) {
   const { spawn } = await import("node:child_process");
-  const { recoverDeadStructuredConversation } = await import("@/lib/runtime/structuredRecovery");
-  const { spawnStructuredConversation } = await import("@/lib/runtime/structuredSpawn");
-  const { captureProcessIdentity, processIdentityStatus } = await import("@/lib/processIdentity");
-  const { conversationDeliverabilityFromRecord } = await import("@/lib/conversation/deliverability");
-  const { ORPHANED_HOST_REAP } = await import("@/lib/runtime/hostExit");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
   const dir = fs.mkdtempSync(path.join(SANDBOX, `resume-fence-${scenario}-`));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd, { recursive: true });
@@ -505,11 +508,12 @@ test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a
     expectedArtifactPath: seatPath, launchProfile, spawnCapabilityDigest: "a".repeat(64) });
   registry.completeSpawn(launched.receipt.launchId, { key, artifactPath: seatPath, cwd, accountId: null, launchProfile,
     status: "dead", host: null, structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null });
-  // The reaped host leaves its released columns and no process.
-  const reaped = { pid: 2_000_000_002, startIdentity: "reaped-seat-host", bootEpoch: captureProcessIdentity(process.pid).bootEpoch };
-  registry.upsert({ ...registry.hostEntry(key)!, status: "dead", claimOwner: null, structuredHost: {
-    kind: "claude-broker", endpoint: "stdio:released", process: null, eventCursor: 7, protocolVersion: null,
-    writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+  // The reaped host leaves its released columns and no process. The recorded
+  // seat ran on an account, which route recovery checks against the resume.
+  registry.upsert({ ...registry.hostEntry(key)!, status: "dead", claimOwner: null,
+    ...(scenario === "recorded" ? { accountId: "default" } : {}), structuredHost: {
+      kind: "claude-broker", endpoint: "stdio:released", process: null, eventCursor: 7, protocolVersion: null,
+      writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
 
   // The failed resume, through the writers that recorded it.
   const owner = captureProcessIdentity(process.pid);
@@ -523,13 +527,44 @@ test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a
   const exited = new Promise(resolve => waiter.once("exit", resolve));
   const waiterIdentity = captureProcessIdentity(waiter.pid!);
   registry.recordStructuredHostSetupWaiter(failedResume, owner, waiterIdentity);
+  if (scenario === "recorded") {
+    // The 16.12 launch crossed its exec boundary before the host failed.
+    registry.recordStructuredHostSetup(failedResume, owner);
+    registry.recordStructuredHostSetup(failedResume, owner, waiterIdentity);
+  }
+  const stopWaiter = async () => { if (waiter.exitCode === null && waiter.signalCode === null) { waiter.kill("SIGKILL"); await exited; } };
+  if (scenario !== "live-root") await stopWaiter();
+  await registry.failStructuredSpawnOffLoop(failedResume, "Viewer MCP launch failed: runtime event ledger failed", {
+    releaseSetupOwner: owner, ...(scenario === "recorded" ? {} : { resumeClaimEpoch: claim.claimEpoch }),
+    setupCleanupEvidence: { cleanupIncomplete: true, cleanupUnresolvedPids: [waiter.pid!],
+      ...(scenario === "provable" ? {} : { cleanupTreeUnverified: true }) },
+  });
+  if (scenario === "recorded") {
+    const { updatedAt: _updatedAt, ...evidence } = registry.hostEntry(key)!;
+    expect(registry.recoverStructuredSpawnFromEvidence(failedResume, evidence).kind).toBe("settled");
+    // The receipt fields the live registry holds for the 16.12 resume.
+    const receipt = registry.readOnlySnapshot().receipts[failedResume]!;
+    expect(receipt).toMatchObject({ purpose: "resume-successor", state: "completed", completionMode: "route-recovered",
+      key, admissionOwner: { pid: owner.pid, startIdentity: owner.startIdentity } });
+    expect(receipt.hostSetup).toMatchObject({ phase: "executing", execPermitGranted: true, execProcessRecorded: true,
+      cleanupIncomplete: true, cleanupTreeUnverified: true, cleanupUnresolvedPids: [waiter.pid!] });
+    expect(receipt.hostSetup?.resumeClaimEpoch).toBeUndefined();
+    expect(receipt.hostSetup?.cleanupConfirmed).toBeUndefined();
+    expect(receipt.hostSetup?.cleanupScope).toBeUndefined();
+    expect(registry.hostEntry(key)?.claimOwner).toBe(claim.claimOwner);
+  }
+  return { dir, registry, key, conversation, seatPath, sessionId, cwd, launchProfile, waiterIdentity, stopWaiter };
+}
+
+test.each(["recorded", "reboot-only", "provable", "live-root"] as const)("a seat fenced by a failed resume (%s) is resumed, replaced or held by one check", async scenario => {
+  const { recoverDeadStructuredConversation } = await import("@/lib/runtime/structuredRecovery");
+  const { spawnStructuredConversation } = await import("@/lib/runtime/structuredSpawn");
+  const { captureProcessIdentity, processIdentityStatus } = await import("@/lib/processIdentity");
+  const { conversationDeliverabilityFromRecord } = await import("@/lib/conversation/deliverability");
+  const { ORPHANED_HOST_REAP } = await import("@/lib/runtime/hostExit");
+  const { dir, registry, key, conversation, seatPath, sessionId, waiterIdentity, stopWaiter } = await fencedResumeFixture(scenario);
+  const fencedUntilReboot = scenario === "recorded" || scenario === "reboot-only";
   try {
-    if (scenario !== "live-root") { waiter.kill("SIGKILL"); await exited; }
-    await registry.failStructuredSpawnOffLoop(failedResume, "Viewer MCP launch failed: runtime event ledger failed", {
-      releaseSetupOwner: owner, resumeClaimEpoch: claim.claimEpoch,
-      setupCleanupEvidence: { cleanupIncomplete: true, cleanupUnresolvedPids: [waiter.pid!],
-        ...(scenario === "provable" ? {} : { cleanupTreeUnverified: true }) },
-    });
     if (scenario !== "provable") {
       // The 16.12 signature: the claim is refused and deliverability answers reclaimed.
       await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
@@ -537,13 +572,13 @@ test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a
       expect((await conversationDeliverabilityFromRecord(registry.readOnlySnapshot(), { conversationId: conversation.id })).condition)
         .toBe("reclaimed");
     }
-    expect(!!registry.resumeFencedUntilReboot(key)).toBe(scenario === "reboot-only");
+    expect(!!registry.resumeFencedUntilReboot(key)).toBe(fencedUntilReboot);
 
     const stateFile = path.join(dir, "seat-tick.json");
     writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, ...RECENT, lastProposalAt: new Date(NOW - MINUTE).toISOString() }, stateFile);
     // 16.12 left the reaper's stop; the other cases a host fault, so the tick revives either way.
-    const stopPath = scenario === "reboot-only" ? ORPHANED_HOST_REAP : "claude-host-fault";
-    const exit: HostExitRecord = { process: reaped,
+    const stopPath = fencedUntilReboot ? ORPHANED_HOST_REAP : "claude-host-fault";
+    const exit: HostExitRecord = { process: { pid: 2_000_000_002, startIdentity: "reaped-seat-host", bootEpoch: captureProcessIdentity(process.pid).bootEpoch },
       stop: { path: stopPath, operationId: `claude:${sessionId}`, signal: "SIGKILL", at: new Date(NOW - 40 * MINUTE).toISOString() },
       exit: { at: new Date(NOW - 40 * MINUTE).toISOString(), code: null, signal: "SIGKILL" } };
     const rig = harness({ stateFile, registry, seat: { conversationId: conversation.id, seatEpoch: 7, path: seatPath },
@@ -579,14 +614,19 @@ test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a
     const row = readSeatTickState(PROJECT, stateFile);
     const hostCards = rig.cards.filter(({ card }) => card.kind === "host-recovery" && card.ref === "seat-host-recovery");
     expect(rig.sent).toEqual([]);
-    if (scenario === "reboot-only") {
-      expect(errors).toEqual(["structured resume host claim is unavailable"]);
+    const expectRotated = (current: typeof row, cards: typeof hostCards) => {
       expect(rotations).toEqual([expect.objectContaining({ project: PROJECT, expectedIncumbentSeatEpoch: 7 })]);
-      expect(row.hostRecovery).toMatchObject({ id: seatHostRecoveryKey(PROJECT, 7, conversation.id), state: "rotated" });
-      expect(row.hostRecovery?.detail).toContain("cannot be proven gone until the machine restarts");
+      expect(current.hostRecovery).toMatchObject({ id: seatHostRecoveryKey(PROJECT, 7, conversation.id), state: "rotated" });
+      expect(current.hostRecovery?.detail).toContain("cannot be proven gone until the machine restarts");
       // One status line for the operator, carrying the reason.
+      const reasoned = cards.filter(({ card }) => String(card.record).includes("cannot be proven gone until the machine restarts"));
+      expect(reasoned).toHaveLength(1);
+      expect(cards.at(-1)).toBe(reasoned[0]);
+    };
+    if (fencedUntilReboot) {
+      expect(errors).toEqual(["structured resume host claim is unavailable"]);
       expect(hostCards).toHaveLength(1);
-      expect(hostCards[0]!.card.record).toContain("cannot be proven gone until the machine restarts");
+      expectRotated(row, hostCards);
       expect(record?.detail).toContain("seat host recovery: rotated");
     } else if (scenario === "provable") {
       expect(errors).toEqual([]);
@@ -599,10 +639,44 @@ test.each(["reboot-only", "provable", "live-root"] as const)("a seat fenced by a
       expect(errors).toEqual(["structured resume host claim is unavailable"]);
       expect(rotations).toEqual([]);
       expect(row.hostRecovery).toMatchObject({ state: "unrevived", attempts: 1 });
-      expect(row.hostRecovery?.retryAt).toBe(new Date(Date.parse(row.hostRecovery!.at) + seatHostRevivalBackoffMs(1, DEFAULT_SEAT_TICK_POLICY.checkIntervalMs)).toISOString());
+      const retryAt = Date.parse(row.hostRecovery!.at) + seatHostRevivalBackoffMs(1, DEFAULT_SEAT_TICK_POLICY.checkIntervalMs);
+      expect(row.hostRecovery?.retryAt).toBe(new Date(retryAt).toISOString());
+      // The root dies inside the backoff: nothing can prove its tree gone on
+      // this boot any more, so the next check replaces the seat at once.
+      await stopWaiter();
+      expect(registry.resumeFencedUntilReboot(key)).toBeTruthy();
+      const cardsBefore = rig.cards.length;
+      expect(rig.deps.sources!.now!()).toBeLessThan(retryAt);
+      const next = await runSeatTickCheck(PROJECT, rig.deps);
+      // No second resume was attempted: the backoff held it, the fence did not wait.
+      expect(errors).toHaveLength(1);
+      expectRotated(readSeatTickState(PROJECT, stateFile),
+        rig.cards.slice(cardsBefore).filter(({ card }) => card.kind === "host-recovery" && card.ref === "seat-host-recovery"));
+      expect(next?.detail).toContain("seat host recovery: rotated");
     }
   } finally {
-    if (waiter.exitCode === null && waiter.signalCode === null) { waiter.kill("SIGKILL"); await exited; }
+    await stopWaiter();
     registry.close();
   }
 });
+
+/* Every refused resume writes a failed receipt without host setup: 72 in the
+   70 minutes of 16.12. However many accumulate, they never hide the fence. */
+test("a fence stays reported behind more than 512 refused resumes of the same transcript", async () => {
+  const { dir: _dir, registry, key, conversation, seatPath, cwd, launchProfile, stopWaiter } = await fencedResumeFixture("recorded");
+  try {
+    for (let index = 0; index < 520; index++) {
+      const refused = registry.beginSpawnRequest({ engine: "claude", cwd, transport: "structured", purpose: "resume-successor",
+        expectedArtifactPath: seatPath, conversationId: conversation.id, accountId: "default", launchProfile });
+      if (refused.kind !== "created") throw new Error("expected a refused resume");
+      registry.failStructuredSpawn(refused.receipt.launchId, "structured resume host claim is unavailable", { announce: false });
+    }
+    const failed = Object.values(registry.readOnlySnapshot().receipts)
+      .filter(receipt => receipt.artifactPath === seatPath && receipt.state === "failed" && !receipt.hostSetup);
+    expect(failed.length).toBe(520);
+    expect(registry.resumeFencedUntilReboot(key)).toContain("cannot be proven gone until the machine restarts");
+  } finally {
+    await stopWaiter();
+    registry.close();
+  }
+}, 120_000);

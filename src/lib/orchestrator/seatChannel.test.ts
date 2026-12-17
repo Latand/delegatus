@@ -2,6 +2,7 @@ import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import { startComposerPayloadRuntime, type ComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
 import { UnixRuntimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
@@ -460,6 +461,98 @@ test("a fresh Viewer admits earlier Legatus redirects before a later send to the
       .toMatchObject({ state: "delivered", redirectedTo: { conversationId: target } });
   }
 }, { sourceInitiallyUnavailable: true, pauseDeliveryQueue: true }), 20_000);
+
+/* A seat whose resume is refused until the machine restarts (16.12) is
+   replaced by the seat tick's own rotation: autonomous, bound to the lost
+   incumbent and its epoch. What was sent to it while it could not take them
+   (an operator message and two Legatus instructions, queued behind a turn the
+   seat never finished) reaches the successor once each, in admission order,
+   and nothing reaches the replaced seat. */
+test("a lost seat's queued deliveries reach the seat tick's replacement once each, in admission order", async () => fixture(async (runtime, ports) => {
+  designateLegatus();
+  designate(runtime);
+  const admit = async (clientMessageId: string, text: string, origin: MessageOrigin) => {
+    const admitted = await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
+      clientMessageId, text, images: [], origin, policy: "queue" });
+    if (!admitted?.ok) throw new Error("fixture admission failed");
+    return admitted.operationId;
+  };
+  // Legatus instructions arrive through the relay, which binds each to its sender.
+  const sources = [await admit("lost-seat-operator", "Operator instruction", { kind: "operator" }),
+    await legatusSend(runtime.conversationId, "lost-seat-legatus-first", "First Legatus instruction", "direct"),
+    await legatusSend(runtime.conversationId, "lost-seat-legatus-second", "Second Legatus instruction", "direct")];
+  // Waiting behind the unfinished turn: admitted, never dispatched.
+  for (const id of sources) expect(["queued", "pending"]).toContain(runtime.journal.operationResult(id)?.receipt.status ?? "missing");
+  expect(runtime.delivered).toEqual([]);
+  const incumbent = currentSeat("channel-project")!;
+  expect(incumbent.conversationId).toBe(runtime.conversationId);
+  const successor = runtime.successor!;
+  const { executeOrchestratorRotation } = await import("./seatCommand");
+  const spawned: Record<string, unknown>[] = [];
+  const launchId = "launch_lost_seat_successor";
+  // The tick replays the same key on its next check until the launch settles.
+  // Its own key prefix also asks for the account capacity recheck, which needs
+  // account evidence this fixture lacks; this key leaves that check out.
+  const rotate = () => executeOrchestratorRotation({ project: "channel-project", clientRequestId: "lost-seat-replacement",
+    expectedIncumbentSeatEpoch: incumbent.seatEpoch, handoffNotes: "The designated session could not publish a replacement host.",
+    // Production resolves the project's recorded folder; this fixture project has none.
+    cwd: path.dirname(runtime.artifactPath) }, {
+    resolveProject: project => ({ project, displayName: project }),
+    spawn: async body => { spawned.push(body); return { status: 200, body: { ok: true, launchId, conversationId: successor.conversationId, path: successor.artifactPath } }; },
+    deliver: async () => ({ ok: true, outcome: "delivered" }), conversationTarget: () => null,
+    summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }),
+    launchSettlement: () => spawned.length
+      ? { kind: "settled", conversationId: successor.conversationId, path: successor.artifactPath, launchId }
+      : { kind: "unknown" },
+    stampRegistryIdentity: () => {},
+    runtimeIdentity: () => ({ engine: "claude", model: "opus" }), resolvedConversation: () => null, now: () => AT,
+  // The tick's admission, bound to the lost incumbent, without the headroom
+  // recheck the quota rotation tests cover; carry-over does not depend on it.
+  }, null, { autonomous: true, seatRecovery: true, replacementHold: () => null,
+    automaticReplacement: { conversationId: incumbent.conversationId, seatEpoch: incumbent.seatEpoch } });
+  let result = await rotate();
+  if (result.body.code === "rotation_launch_pending") result = await rotate();
+  expect(result).toMatchObject({ status: 200 });
+  expect(spawned).toHaveLength(1);
+  expect(currentSeat("channel-project")?.conversationId).toBe(successor.conversationId);
+  const revoked = orchestratorRevocations().at(-1)!;
+  expect(revoked).toMatchObject({ conversationId: incumbent.conversationId, seatEpoch: incumbent.seatEpoch });
+  // Same-sender Legatus redirects settle one after another; each pass is idempotent.
+  let settled = false;
+  for (let pass = 0; pass < 4 && !settled; pass++) settled = await reconcileSeatChannel(revoked, ports);
+  expect(settled).toBe(true);
+  // Each source is redirected once, its original withdrawn from the old seat.
+  const redirected = sources.map(id => {
+    const record = seatChannelRecord(id);
+    expect(record).toMatchObject({ outcome: "redirected", toConversationId: successor.conversationId });
+    expect(runtime.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
+    const snapshot = runtime.registry.deliverySnapshotForOperation(record!.toOperationId!);
+    const owner = snapshot.deliveryOperationOwners[record!.toOperationId!]!;
+    expect(owner.conversationId).toBe(successor.conversationId);
+    return { owner, held: snapshot.heldDeliveries[owner.deliveryId]?.text };
+  });
+  // The successor is idle, so it may already have taken the first of them
+  // (a dispatched delivery's held text is cleared); the rest wait for it.
+  // Together they are the three texts, once each, in order.
+  const lastLine = (text: string) => text.split("\n").at(-1);
+  const reached = [...runtime.successor!.delivered.map(entry => lastLine(entry.text)),
+    ...redirected.flatMap(({ held }) => held ? [lastLine(held)] : [])];
+  expect(reached).toEqual(["Operator instruction", "First Legatus instruction", "Second Legatus instruction"]);
+  // Admitted to the successor in the order they were first sent.
+  const order = redirected.map(({ owner }) => owner.admissionSeq!);
+  expect(order.every(Number.isInteger)).toBe(true);
+  expect(new Set(order).size).toBe(3);
+  expect([...order].sort((left, right) => left - right)).toEqual(order);
+  const admitted = () => Object.values(runtime.registry.readOnlySnapshot().deliveryOperationOwners)
+    .filter(owner => owner.conversationId === successor.conversationId).length;
+  expect(admitted()).toBe(3);
+  // Another pass admits nothing again, and the replaced seat, finishing its
+  // turn, receives none of them.
+  expect(await reconcileSeatChannel(revoked, ports)).toBe(true);
+  expect(admitted()).toBe(3);
+  await runtime.holdTurn!(false);
+  expect(runtime.delivered).toEqual([]);
+}), 30_000);
 
 for (const [key, origin] of [
   ["composer-fixture", { kind: "operator" as const }],
