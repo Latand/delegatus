@@ -30,7 +30,9 @@
  * `--check-downloads` renders the footer's install section with the app
  * downloads at 1440, 900 and 390 wide, in both languages and colour schemes,
  * and fails unless each button and line reads whole in the page's language,
- * links to a release asset, is at least 44 px tall and reaches 4.5:1 contrast.
+ * links to a release asset, is at least 44 px tall and reaches 4.5:1 contrast,
+ * and the first-open link matches the band's terminal link in size, colour,
+ * underline and height.
  * PNGs and downloads-check.json go to LANDING_RENDER_DIR.
  *
  * `--check-conversation` opens the «A conversation» frame at 1440 in both
@@ -731,8 +733,15 @@ async function checkDownloads(): Promise<string[]> {
           const lines = [...document.querySelectorAll(".get-app-lead, .dl-needs, .get-app-note, .get-app-note a")].map((el) => ({
             text: el.textContent!.trim().replace(/\s+/g, " "), cutByWindow: outside(el, view), contrast: contrast(el),
           }));
+          /* The first-open link reads as the band's other text link. */
+          const linkLook = (el: Element) => {
+            const style = getComputedStyle(el);
+            return { fontSize: style.fontSize, color: style.color, decoration: style.textDecorationColor, offset: style.textUnderlineOffset, height: Math.round(el.getBoundingClientRect().height) };
+          };
+          const firstOpen = linkLook(document.querySelector(".get-app-note a")!);
+          const sibling = linkLook(document.querySelector(".band .legacy-link")!);
           return {
-            links, lines,
+            links, lines, firstOpen, sibling,
             expectedLines: ["app.lead", "app.macNeeds", "app.debNeeds"].map((key) => strings[lang]![key]!.replace(/\s+/g, " ")),
             overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           };
@@ -751,6 +760,9 @@ async function checkDownloads(): Promise<string[]> {
         for (const line of seen.lines) {
           if (line.cutByWindow) failures.push(`${label}: ${JSON.stringify(line.text)} runs out of the window`);
           if (line.contrast < 4.5) failures.push(`${label}: ${JSON.stringify(line.text)} has contrast ${line.contrast}`);
+        }
+        for (const key of ["fontSize", "color", "decoration", "offset", "height"] as const) {
+          if (seen.firstOpen[key] !== seen.sibling[key]) failures.push(`${label}: the first-open link's ${key} is ${seen.firstOpen[key]}, the band's terminal link's is ${seen.sibling[key]}`);
         }
         if (seen.overflowX > 0) failures.push(`${label}: the page scrolls sideways by ${seen.overflowX}px`);
         if (errors.length) failures.push(`${label}: page errors ${errors.join("; ")}`);

@@ -760,9 +760,14 @@ kbd {
 .dl-btn:active { transform: translateY(1px); }
 .dl-btn .i { width: 17px; height: 17px; }
 .dl-needs { padding-inline: 2px; font-size: 13.5px; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
-.get-app-note { margin: 18px 2px 0; font-size: 13.5px; color: var(--ink-2); }
-.get-app-note a { color: var(--ink); text-decoration: underline; text-decoration-color: color-mix(in oklab, var(--ink) 35%, transparent); text-underline-offset: 4px; }
-.get-app-note a:hover { text-decoration-color: currentColor; }
+/* The first-open link wears the band's other text link («I still use a
+   terminal»): its size, colour, underline and tap padding. */
+.get-app-note { margin: 12px 0 0; font-size: 15px; line-height: 1.5; color: var(--ink-2); }
+.get-app-note a {
+  display: inline-block; padding: 6px 2px; color: var(--ink-2);
+  text-decoration: underline; text-decoration-color: color-mix(in oklab, var(--ink) 35%, transparent); text-underline-offset: 4px;
+}
+.get-app-note a:hover { color: var(--ink); text-decoration-color: currentColor; }
 
 /* The phone visitor's action; on a computer the prompt is the action. */
 .share { display: none; }

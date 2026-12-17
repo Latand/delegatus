@@ -112,7 +112,9 @@ CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-dow
 
 renders the band at 1440, 900 and 390 wide in both languages and colour
 schemes, and fails unless every button and line reads whole in the page's
-language, links to a release asset, is at least 44 px tall and reaches 4.5:1.
+language, links to a release asset, is at least 44 px tall and reaches 4.5:1,
+and the first-open link matches the band's «I still use a terminal» link in
+size, colour, underline and height.
 
 ## Worker configuration and publication
 
