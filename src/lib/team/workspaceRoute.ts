@@ -239,12 +239,19 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
         const scope = requestWorkspaceScope(request);
         if (scope?.canReadFile(project)) projects.push(project);
         else {
-          /* Pictures in stage scratch, the temp root or an evidence folder
-             resolve to no workspace project; the task that names one does. */
+          /* Files in stage scratch, the temp root or an evidence folder
+             resolve to no workspace project; the task that shows one does. */
           const { taskFileProject } = await import("@/lib/taskAlbum/fileGrant");
-          projects.push(scope ? await taskFileProject(scope, url.searchParams.get("taskId"), requested) : null);
+          projects.push(scope ? await taskFileProject(scope, url.searchParams.get("taskId"), requested, undefined, url.searchParams.get("from")) : null);
         }
       } catch { projects.push(null); }
+      return;
+    }
+    if (key === "name" && route === "/api/inbox") {
+      /* A pasted picture is the operator's until a task shows it. */
+      const scope = requestWorkspaceScope(request);
+      const { taskInboxProject } = await import("@/lib/taskAlbum/fileGrant");
+      projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));

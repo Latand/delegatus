@@ -485,6 +485,67 @@ test("a discarded worker build cannot replace the parent's certified delta base"
   } finally { await stopTestWorker(); fs.rmSync(stateDir, { recursive: true, force: true }); }
 });
 
+/* The parent used to write its 84 MB copy of the previous body to a file for
+   every build, for the worker to read back the body it had just built. */
+test.each(["v1", "v2"] as const)("a %s build from the base this worker built names it by ETag and writes no base file", async protocol => {
+  const stateDir = scratchState();
+  const writes = spyOn(fs.promises, "writeFile");
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: "9".repeat(40),
+    ...(protocol === "v2" ? { boardEpoch: "named-base" } : {}) };
+  const apply = async (base: string, delta: string) => protocol === "v2"
+    ? (await import("@/lib/boardDelta")).applyBoardDelta(JSON.parse(base), JSON.parse(delta))
+    : applyFilesDelta(JSON.parse(base), JSON.parse(delta));
+  const baseFiles = () => writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length;
+  try {
+    const first = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir));
+    const spawns = filesResponseWorkerPoolDiagnostics().spawns;
+    let previous = first;
+    for (let round = 1; round <= 3; round++) {
+      const changed = structuredClone(scoped);
+      changed.snapshot.projectCatalog = [{ project: `round-${round}`, conversations: 0, smt: round }] as never;
+      const next = await buildFilesResponseInWorker(changed, runtimeFor(stateDir), previous);
+      expect(next.delta?.base).toBe(previous.etag);
+      expect(await apply(previous.body, next.delta!.body)).toEqual(JSON.parse(next.body));
+      previous = next;
+    }
+    expect(baseFiles()).toBe(0);
+    expect(filesResponseWorkerPoolDiagnostics().spawns).toBe(spawns);
+    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+  } finally {
+    writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a worker that no longer holds the named base refuses before building and the parent resends it in a file", async () => {
+  const stateDir = scratchState();
+  const writes = spyOn(fs.promises, "writeFile");
+  const deltaScope = "8".repeat(40);
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope };
+  try {
+    const first = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir));
+    /* Five other scopes push this one out of the worker's four kept bases,
+       while the parent still records that this worker built it. */
+    for (let other = 0; other < 5; other++) {
+      await buildFilesResponseInWorker({ ...scoped, deltaScope: String(other).repeat(40) }, runtimeFor(stateDir));
+    }
+    const builds = filesResponseWorkerPoolDiagnostics().builds;
+    const changed = structuredClone(scoped);
+    changed.snapshot.projectCatalog = [{ project: "after-eviction", conversations: 0, smt: 1 }] as never;
+    const next = await buildFilesResponseInWorker(changed, runtimeFor(stateDir), first);
+    expect(next.delta?.base).toBe(first.etag);
+    expect(applyFilesDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
+    expect(filesResponseWorkerPoolDiagnostics().builds - builds).toBe(1);
+    expect(writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length).toBe(1);
+    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+  } finally {
+    writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 /* #2072: the worker reads the persisted scan snapshot when its turn comes, and
    a later scan may have replaced the file by then. It reports the generation
    the file it read names, so the projection is dated by the rows it holds. */
@@ -537,7 +598,15 @@ test("the production worker persists only a completed operator summary", async (
     expect(next.delta?.base).toBe(encoded.etag);
     const { applyBoardDelta } = await import("@/lib/boardDelta");
     expect(applyBoardDelta(JSON.parse(encoded.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
-    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(next.etag);
+    /* The startup copy is rewritten at most once per interval per scope. */
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(encoded.etag);
+    await stopTestWorker();
+    const every = runtimeFor(stateDir, { LLV_FILES_RESPONSE_PERSIST_INTERVAL_MS: "0" });
+    const fresh = await buildFilesResponseInWorker(scoped, every);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(fresh.etag);
+    const after = await buildFilesResponseInWorker(changed, every, fresh);
+    expect(after.etag).not.toBe(fresh.etag);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(after.etag);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
