@@ -67,6 +67,15 @@ const STUB_BUN = `#!/bin/sh
 if [ "$STUB_DG_MODE" = install-fails ]; then echo "error: lockfile had changes, but lockfile is frozen" >&2; exit 1; fi
 exit 0
 `;
+// Some machines put an rm guard ahead of the real rm: a recursive delete of a
+// directory that holds $HOME is refused with a line on stderr.
+const STUB_RM = `#!/bin/sh
+for arg do
+  case "$arg" in -*) continue;; esac
+  case "$HOME/" in "$arg"/*) echo "rm-guard: refused to delete '$arg'" >&2; exit 1;; esac
+done
+exec /bin/rm "$@"
+`;
 const PRIVACY_LINE = "PRIVACY GATE: FAIL notes.md:1 transcript_content";
 const entry = (calls: string) => `import { main } from ${JSON.stringify(path.join(import.meta.dir, "dg-run-step.ts"))};
 import { appendFileSync } from "node:fs";
@@ -117,6 +126,7 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   mkdirSync(bin);
   writeFileSync(dgRun, STUB_DG_RUN); chmodSync(dgRun, 0o755);
   writeFileSync(path.join(bin, "bun"), STUB_BUN); chmodSync(path.join(bin, "bun"), 0o755);
+  writeFileSync(path.join(bin, "rm"), STUB_RM); chmodSync(path.join(bin, "rm"), 0o755);
   writeFileSync(wrapper, entry(calls));
   writeFileSync(calls, ""); writeFileSync(places, "");
   // Each check names where it ran, whether it was isolated, and which tree its

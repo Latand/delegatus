@@ -136,10 +136,14 @@ if [ -n "$base" ]; then
 fi
 scratch=$(mktemp -d)
 mkdir -p "$scratch/home" "$scratch/tmp" "$scratch/state"
-export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" XDG_CACHE_HOME="$scratch/home/.cache" XDG_STATE_HOME="$scratch/home/.local/state" XDG_DATA_HOME="$scratch/home/.local/share"
-export TMPDIR="$scratch/tmp" LLV_STATE_DIR="$scratch/state" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0
 echo "$marker started"
-"$@"; status=$?
+# Only the command gets the private directories: the scratch holds its HOME,
+# and an rm guard refuses to delete a directory that holds the caller's home.
+(
+  export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" XDG_CACHE_HOME="$scratch/home/.cache" XDG_STATE_HOME="$scratch/home/.local/state" XDG_DATA_HOME="$scratch/home/.local/share"
+  export TMPDIR="$scratch/tmp" LLV_STATE_DIR="$scratch/state" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0
+  exec "$@"
+); status=$?
 rm -rf "$scratch"
 exit $status
 `;
