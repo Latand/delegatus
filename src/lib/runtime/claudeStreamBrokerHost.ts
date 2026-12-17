@@ -1261,6 +1261,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private heldStream: HeldStream | null = null;
   /** True while a held stream's frames are written: they began during discovery and keep that origin after it. */
   private flushingHeldStream = false;
+  /** Set while a held sequence is written because its host is ending. */
+  private endingHeldStream = false;
   /** The stream a written held sequence left unfinished. Stored proof keeps applying to history that interrupts it, until its stop or a fresh result. */
   private startupStream: { messageId: string | null } | null = null;
   /** Stdout is paused because a pinned held sequence is full; only a refused release resumes it. */
@@ -2511,7 +2513,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private unavailable(capturedStream = false): boolean {
-    if (this.dead || this.releasing || this.released || !capturedStream && this.nativeWriter && (this.reaped || this.exitNoted)) return true;
+    // A held sequence a committed stop ends arrived before that stop committed, so its frames still start their turn.
+    const releasing = this.releasing && !(capturedStream && this.endingHeldStream);
+    if (this.dead || releasing || this.released || !capturedStream && this.nativeWriter && (this.reaped || this.exitNoted)) return true;
     try { return this.writerFence?.() === false; } catch { return true; }
   }
 
@@ -3608,29 +3612,39 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   /**
    * The one place a held sequence ends. "live" writes every frame in order;
-   * "replay" writes the frames that are not the replayed stream's own; "drop"
-   * writes nothing and is for a host that has ended.
+   * "replay" writes the frames that are not the replayed stream's own. "end" is
+   * for a host that is ending: the frames that arrived before the end were the
+   * child's output, so it applies the verdict a pinned frame recorded, and
+   * without one it writes every frame but the stream's own unattributed text and
+   * drops the rest of that stream. "drop" writes nothing and is for a host whose
+   * ledger failed, where no frame can be recorded.
    */
-  private settleHeldStream(decision: "live" | "replay" | "drop"): void {
+  private settleHeldStream(decision: "live" | "replay" | "end" | "drop"): void {
     const held = this.heldStream;
     if (!held) return;
     this.heldStream = null;
     if (held.timer) clearTimeout(held.timer);
     held.timer = null;
     if (decision === "drop") return this.forgetStreamTail(held);
+    const unattributed = decision === "end" && held.verdict === "open";
+    const applied = decision === "end" ? held.verdict === "live" ? "live" : "replay" : decision;
     // What is left of a replayed message's stream is the replay's too.
-    if (decision === "replay" && !held.stopped) this.assistantCandidate = "discard";
-    const wasFlushing = this.flushingHeldStream;
+    if (applied === "replay" && !unattributed && !held.stopped) this.assistantCandidate = "discard";
+    const wasFlushing = this.flushingHeldStream, wasEnding = this.endingHeldStream;
     this.flushingHeldStream = true;
+    this.endingHeldStream = decision === "end";
     try {
       for (const frame of held.frames) {
         if (this.dead || this.released) return;
-        if (decision === "replay" && frame.owned) continue;
+        if (applied === "replay" && frame.owned) continue;
         this.acceptMessage(frame.line, frame);
       }
-    } finally { this.flushingHeldStream = wasFlushing; }
+    } finally { this.flushingHeldStream = wasFlushing; this.endingHeldStream = wasEnding; }
+    if (this.dead || this.released) return;
+    // The rest of a stream nothing attributed is dropped with its start.
+    if (unattributed) return this.forgetStreamTail(held);
     // A stream the sequence left unfinished goes on after it is written, and history can still interrupt it.
-    if (decision === "live" && !this.dead && !this.released) this.startupStream = held.tail;
+    if (applied === "live") this.startupStream = held.tail;
   }
 
   /**
@@ -3650,17 +3664,21 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       && (this.replayedIdentities.has(`input:${uuid}`) || this.replaysStoredInput(uuid));
   }
 
-  /** The host ended; frames no decision attributed are never written. */
-  private discardHeldStream(): void { this.settleHeldStream("drop"); }
+  /**
+   * The host is ending: a stream's own text that no decision attributed is never
+   * written, and every other held frame is written once, in wire order, before
+   * the host's last status.
+   */
+  private endHeldStream(): void { this.settleHeldStream("end"); }
 
   /**
-   * The same discard for a committed stop: the reducers of frames already accepted
-   * run first, still pinned, so each lands in the sequence that is then dropped.
+   * The same end for a committed stop: the reducers of frames already accepted
+   * run first, still pinned, so each lands in the sequence that is then ended.
    * The release joins the queue before it finishes, so nothing outlives it.
    */
-  private discardHeldStreamBehindQueue(): void {
-    if (!this.nativeWriter || (!this.heldStream && this.unreducedFrames === 0)) return this.discardHeldStream();
-    void this.enqueueNative(async () => this.discardHeldStream(), false).catch(error => this.noteNativeFailure("reducer", error));
+  private endHeldStreamBehindQueue(): void {
+    if (!this.nativeWriter || (!this.heldStream && this.unreducedFrames === 0)) return this.endHeldStream();
+    void this.enqueueNative(async () => this.endHeldStream(), false).catch(error => this.noteNativeFailure("reducer", error));
   }
 
   /** Shutdown is being admitted and may be refused: stop the clock, keep every frame. */
@@ -3870,10 +3888,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.unpinHeldStream();
       throw new Error(CLAUDE_TREE_UNCAPTURED);
     }
-    /* The stop is committed: a released host writes none of the unattributed text.
+    /* The stop is committed: a released host writes none of the unattributed text,
+       and the held frames that are not that text are written before it ends.
        Frames already accepted from the pipe are still queued for their reducers and
-       belong to that text, so the discard waits its turn behind them. */
-    this.discardHeldStreamBehindQueue();
+       belong to the sequence, so its end waits its turn behind them. */
+    this.endHeldStreamBehindQueue();
     if (!await this.waitForReap(this.shutdownGraceMs * 2)) {
       if (!this.signalReleaseGroup("SIGKILL") && this.releaseFence) {
         this.releasing = false;
@@ -3910,7 +3929,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** Settle only the turn whose start was published. Queued inputs retain
       their existing delivery evidence; termination cannot confirm them. */
   private endActiveTurn(): void {
-    this.discardHeldStream();
+    this.endHeldStream();
     this.assistantCandidate = null;
     this.activeUserUuid = null;
     this.manualCompaction = null;
@@ -3923,6 +3942,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private finishRelease(): void {
+    if (this.released) return;
+    // A released host writes nothing more, so the held frames go first.
+    this.endHeldStream();
     if (this.released) return;
     this.released = true;
     this.releasing = false;
@@ -3954,6 +3976,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private fail(error: Error): void {
     if (this.dead || this.released) return;
     this.recordEnd("host-fault", error.message, null, null);
+    // A dead host writes nothing more, so the held frames go before the dead status.
+    this.endHeldStream();
+    if (this.dead || this.released) return;
     this.dead = true;
     this.endActiveTurn();
     this.attentions.clear();
@@ -3964,7 +3989,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private failWithoutLedger(error: Error): void {
-    this.discardHeldStream();
+    // No frame can be recorded once a ledger failed.
+    this.settleHeldStream("drop");
     this.assistantCandidate = null;
     this.activeUserUuid = null;
     this.manualCompaction = null;

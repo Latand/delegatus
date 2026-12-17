@@ -3424,7 +3424,10 @@ describe("ClaudeStreamBrokerHost", () => {
         const before = reread(home, sessionId).length;
         await host.release();
         const after = reread(home, sessionId).slice(before);
-        expect(after.filter(event => event.kind === "delta" || event.kind === "turn-started" || event.kind === "item")).toEqual([]);
+        // The stream is still unattributed: its text never appears, and the notification held behind it is written once.
+        expect(after.filter(event => event.kind === "delta" || event.kind === "turn-started" || event.kind === "item")
+          .map(event => event.kind === "item" ? `note:${(event.item as { task_id?: string }).task_id}` : event.kind)).toEqual(["note:held-note-1"]);
+        expect(after.at(-1)).toMatchObject({ kind: "session-status", status: "unhosted" });
         expect(startsOf(home, sessionId)).toEqual([fixture.ids.turnA]);
         expect(deltaText(home, sessionId)).toBe("");
       } finally { clock.restore(); unresolved = false; await fixture?.done(); }
@@ -3769,7 +3772,9 @@ describe("ClaudeStreamBrokerHost", () => {
             stop.decide(boundary === "committed");
             if (boundary === "committed") {
               expect(await stop.outcome).toBeNull();
-              expect(fixture.trail()).toEqual(["status:unhosted"]);
+              // Nothing attributed B: its text and the rest of it are dropped, and the notification held behind it is written once.
+              expect(fixture.trail()).toEqual(["note:held-note-1", "status:unhosted"]);
+              expect(deltaText(home, sessionId)).toBe("");
               return;
             }
             expect(await stop.outcome).toBeInstanceOf(Error);
@@ -3816,8 +3821,12 @@ describe("ClaudeStreamBrokerHost", () => {
             expect(before.filter(event => event.kind === "item" || event.kind === "delta")).toEqual([]);
             if (outcome === "committed") {
               expect(await stop.outcome).toBeNull();
-              expect(fixture.trail()).toEqual(["status:unhosted"]);
-              expect(reread(home, sessionId).filter(event => event.kind === "item")).toEqual([]);
+              // The fresh result decided the stream live before the stop was committed: the whole sequence is
+              // written once, in wire order, before the unhosted record.
+              expect(fixture.trail()).toEqual(["start", "delta:live", "note:held-note-1", "delta:live", "end:S", "status:unhosted"]);
+              expect(reread(home, sessionId).slice(3).flatMap(event => event.kind === "item"
+                ? [(event.item as { task_id?: string; type?: string }).task_id === "held-note-1" ? "note" : (event.item as { type?: string }).type ?? "?"] : [])).toEqual(["note", "user"]);
+              expect(deltaText(home, sessionId)).toBe("world!");
               return;
             }
             expect(await stop.outcome).toBeInstanceOf(Error);
@@ -3953,12 +3962,50 @@ describe("ClaudeStreamBrokerHost", () => {
           expect(await host.health()).toMatchObject({ status: "idle" });
         } else {
           expect(pending.settled).toEqual([null, null]);
-          // A released host writes none of the held output, and no orphan text precedes the unhosted record.
-          expect(fixture.trail()).toEqual(["status:unhosted"]);
-          expect(deltaText(home, sessionId)).toBe("");
+          const liveTurn = backgroundTurnFor(sessionId, ids.messageB);
+          // Every frame arrived before the stop was committed. The replayed stream's own frames are gone; the
+          // rest is written once, in wire order, before the unhosted record, as a refusal would have written it.
+          expect(fixture.trail()).toEqual(["note:held-note-1", "start", "delta:live", "note:held-note-2", `attention:${ids.permission}`, "delta:live", "end:S", "status:unhosted"]);
+          expect(startsOf(home, sessionId)).toEqual(["confirmed-input", liveTurn]);
+          expect(deltaText(home, sessionId)).toBe("world!");
+          expect(notesOf(home, sessionId).map(event => [(event.item as { task_id: string }).task_id, event.turnId ?? null])).toEqual([["held-note-1", null], ["held-note-2", liveTurn]]);
+          expect(assistantItems(home, sessionId)).toEqual([]);
           expect(fixture.held()).toBeNull();
         }
       } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
+    });
+
+    /* A resumed child starts an unattributed stream during discovery and reports background work behind it.
+       The host ends before anything attributes the stream: the notification was the child's output and is
+       written once before the host's last status, and the stream's own text is never written. */
+    test.each([
+      { ending: "a committed release", status: "unhosted" },
+      { ending: "the child exiting", status: "dead" },
+    ])("a notification held behind an unattributed start is written once when the host ends, without the start's text ($ending)", async ({ status }) => {
+      const fixture = await heldFixture((frames, ids) => {
+        frames.emitJson(streamStart(ids.sessionId, ids.live));
+        frames.emitJson(streamText(ids.sessionId, "world"));
+        frames.emitJson(noteFrame(ids.sessionId, "held-note-rw"));
+      }, { captureProcessTree: captureFixtureTree });
+      try {
+        const { child, host, home, sessionId } = fixture;
+        // The notification waits in the sequence the start began; nothing of it is written yet.
+        const held = () => (host as unknown as { heldStream: { frames: unknown[] } | null }).heldStream;
+        expect(held()?.frames).toHaveLength(3);
+        expect(notesOf(home, sessionId)).toEqual([]);
+        if (status === "unhosted") await host.release();
+        else {
+          child.emit("exit", 1, null);
+          child.emit("close", 1, null);
+          await until(() => reread(home, sessionId).some(event => event.kind === "session-status" && event.status === "dead"));
+        }
+        const after = reread(home, sessionId).slice(4).map(event =>
+          event.kind === "session-status" ? `status:${event.status}`
+            : event.kind === "item" ? `note:${(event.item as { task_id?: string }).task_id ?? "?"}` : event.kind);
+        expect(after).toEqual(["status:idle", "note:held-note-rw", `status:${status}`]);
+        expect(deltaText(home, sessionId)).toBe("");
+        expect(held()).toBeNull();
+      } finally { await fixture.done(); }
     });
 
     test("a refusal that follows a replay verdict keeps a permission pending and survives a second attempt", async () => {
@@ -4303,7 +4350,7 @@ describe("ClaudeStreamBrokerHost", () => {
         expect([...new Set(reread(home, sessionId).filter(event => event.kind === "delta").map(event => event.turnId))]).toEqual([liveTurn]);
         // One live start, whose whole text and result end it; the proven turn is projected once.
         const starts = reread(home, sessionId).filter(event => event.kind === "turn-started" && event.turnId !== "confirmed-input" && event.turnId !== "newer-turn");
-        expect(starts.map(event => event.turnId)).toEqual([liveTurn]);
+        expect(starts.map(event => (event as { turnId: string }).turnId)).toEqual([liveTurn]);
         const ended = terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid]);
         expect(ended.filter(([, uuid]) => uuid === ids.success)).toEqual([[liveTurn, ids.success]]);
         expect(ended.filter(([, uuid]) => uuid === ids.resultA)).toHaveLength(1);
@@ -4313,7 +4360,7 @@ describe("ClaudeStreamBrokerHost", () => {
       } finally { await fixture.done(); }
     });
 
-    /* A committed stop writes nothing of the held sequence, and a pinned verdict does not
+    /* A committed stop writes the held sequence as its pinned verdict decided, and that verdict does not
        change whose stream a queued frame belongs to: the replay that interrupted B is not B. */
     test.each([
       { order: "the permission first", permissionFirst: true, decision: "committed" as const, unfinished: false },
@@ -4363,8 +4410,11 @@ describe("ClaudeStreamBrokerHost", () => {
         stop.decide(decision === "committed");
         if (decision === "committed") {
           expect(await stop.outcome).toBeNull();
-          expect(fixture.trail()).toEqual(["status:unhosted"]);
-          expect(reread(home, sessionId).slice(before).filter(event => event.kind === "delta" || event.kind === "turn-ended")).toEqual([]);
+          // The permission decided B live before the stop was committed, so B is written whole, the replay
+          // adds nothing, and the rest of B the child writes while it is stopped stays B's.
+          expect(fixture.trail()).toEqual(["start", "delta:live", "note:held-note-1", `attention:${ids.permission}`, "delta:live", "end:S", "status:unhosted"]);
+          expect(reread(home, sessionId).slice(before).filter(event => event.kind === "turn-started").map(event => event.turnId)).toEqual([backgroundTurnFor(sessionId, ids.messageB)]);
+          expect(deltaText(home, sessionId)).toBe("world!");
           return;
         }
         expect(await stop.outcome).toBeInstanceOf(Error);
@@ -4388,7 +4438,7 @@ describe("ClaudeStreamBrokerHost", () => {
       { decision: "committed" as const, chunked: true },
       { decision: "refused" as const, chunked: false },
       { decision: "refused" as const, chunked: true },
-    ])("a stop admitted right after frames were accepted drops them all, or writes them live in order ($decision, single chunk: $chunked)", async ({ decision, chunked }) => {
+    ])("a stop admitted right after frames were accepted writes them in order without the replay, committed or refused ($decision, single chunk: $chunked)", async ({ decision, chunked }) => {
       const pending = await pendingStop();
       const { fixture } = pending;
       try {
@@ -4404,9 +4454,10 @@ describe("ClaudeStreamBrokerHost", () => {
         await Promise.all(pending.attempts);
         if (decision === "committed") {
           expect(pending.settled).toEqual([null, null]);
-          expect(fixture.trail()).toEqual(["status:unhosted"]);
-          expect(deltaText(home, sessionId)).toBe("");
-          expect(reread(home, sessionId).some(event => event.kind === "attention")).toBe(false);
+          // The reducers of the accepted frames run first, so each lands in the sequence before it is written.
+          expect(fixture.trail()).toEqual(["note:held-note-1", "start", "delta:live", "note:held-note-2", `attention:${ids.permission}`, "delta:live", "end:S", "status:unhosted"]);
+          expect(deltaText(home, sessionId)).toBe("world!");
+          expect(startsOf(home, sessionId)).toEqual(["confirmed-input", backgroundTurnFor(sessionId, ids.messageB)]);
         } else {
           expect(pending.settled.every(reason => reason instanceof Error)).toBe(true);
           await until(() => terminals(home, sessionId).some(event => event.claudeResultUuid === ids.success));
@@ -4506,9 +4557,9 @@ describe("ClaudeStreamBrokerHost", () => {
       } finally { await fixture.done(); }
     });
 
-    /* The child writes the rest of a stream while it is being stopped. When the stop is committed the
-       stream's held start is gone, so what follows it on the pipe belongs to the same discarded stream. */
-    test("the rest of a stream whose held start was discarded by a committed stop is dropped through the pipe drain and the reap", async () => {
+    /* The child writes the rest of a stream while it is being stopped. A stream that began behind a replay
+       verdict is written when the stop is committed, so what follows it on the pipe goes on in the same turn. */
+    test("the rest of a stream that began behind a replay verdict follows it through the pipe drain and the reap after a committed stop", async () => {
       const pending = await pendingStop();
       const { fixture } = pending;
       try {
@@ -4535,8 +4586,9 @@ describe("ClaudeStreamBrokerHost", () => {
         pending.decide(true);
         await Promise.all(pending.attempts);
         expect(pending.settled).toEqual([null, null]);
-        expect(fixture.trail()).toEqual(["status:unhosted"]);
-        expect(deltaText(home, sessionId)).toBe("");
+        expect(fixture.trail()).toEqual(["note:held-note-1", "start", "delta:live", "note:held-note-2", `attention:${ids.permission}`, "delta:live", "end:S", "status:unhosted"]);
+        expect(deltaText(home, sessionId)).toBe("world!");
+        expect(startsOf(home, sessionId)).toEqual(["confirmed-input", backgroundTurnFor(sessionId, ids.messageB)]);
         expect(fixture.held()).toBeNull();
       } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
     });
@@ -4655,7 +4707,8 @@ describe("ClaudeStreamBrokerHost", () => {
         pending.decide(true);
         await Promise.all(pending.attempts);
         expect(pending.settled).toEqual([null, null]);
-        expect(fixture.trail()).toEqual(["note:held-note-9", "status:unhosted"]);
+        // The notification held behind the stream is written when the stop is committed, before the one the child writes after it.
+        expect(fixture.trail()).toEqual(["note:held-note-1", "note:held-note-9", "status:unhosted"]);
         expect(deltaText(home, sessionId)).toBe("");
       } finally { pending.decide(false); fixture.host.setTerminationCapture(null); await fixture.done(); }
     });
@@ -4804,7 +4857,8 @@ describe("ClaudeStreamBrokerHost", () => {
           child.kill = signal => { setImmediate(() => { history(); setImmediate(() => close(signal)); }); return true; };
           stop.decide(true);
           expect(await stop.outcome).toBeNull();
-          expect(chronicle(fixture)).toEqual(["status:unhosted"]);
+          // Nothing attributed B: its text and its tail are dropped, and the frames held behind it are written once.
+          expect(chronicle(fixture)).toEqual(["note:held-note-1", "echo", "status:unhosted"]);
           expect(deltaText(home, sessionId)).toBe("");
           return;
         }
