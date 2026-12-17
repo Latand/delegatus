@@ -498,6 +498,7 @@ jobs:
           package() {
             set -euo pipefail
             isolate package
+            shopt -s nullglob
             tarballs=("$RUNNER_TEMP"/delegatus-cli-*.tgz)
             test "${#tarballs[@]}" -eq 1
             bash scripts/gate-slot.sh bun scripts/npm-package-smoke.mjs --mcp-assets "${tarballs[0]}"
