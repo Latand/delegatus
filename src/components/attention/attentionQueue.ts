@@ -71,15 +71,27 @@ export function buildNeedsYouQueue(
   seatDecisions: readonly PrototypeReviewNotice[] = [],
   secretRequests: readonly SecretRequestNotice[] = [],
 ): MobileAttentionEntry[] {
+  return prepareNeedsYouQueue(tasks, pipelines)(files, now, closing, decision, seatDecisions, secretRequests);
+}
+
+/** A file heartbeat changes the live reasons but leaves the task and lane
+ * indexes intact. Re-evaluate deadlines and dismissals on each reading. */
+export function prepareNeedsYouQueue(tasks: readonly BoardTask[], pipelines: readonly Pipeline[]) {
   const finished = finishedWorkIndex(tasks, pipelines);
-  const queue = buildMobileAttentionQueue(buildAttentionQueue(files.map(file => withFinishedAttention(file, now, finished)), now), overviewPipelineRows(pipelines, now, closing));
-  /* A seat's round on a task arrives both with the task and with the seat's
-     own questions: one form, one entry, one count. */
-  const forms = new Set<string>();
-  for (const notice of prototypeReviewNotices(tasks, seatDecisions)) if (!forms.has(notice.id)) { forms.add(notice.id); queue.push({ kind: "prototype", id: notice.id, notice }); }
-  for (const notice of secretRequests) queue.push({ kind: "secret-request", id: notice.id, notice });
-  if (decision) queue.push({ kind: "update", id: `auto-update:${decision.id}`, decision });
-  return queue;
+  const reviews = tasks.filter(task => task.prototypeReview || task.prototypeReviews?.length || task.prototypeReviewReplica?.summary);
+  return (
+    files: readonly FileEntry[], now: number, closing: readonly string[], decision?: AutoView["decision"],
+    seatDecisions: readonly PrototypeReviewNotice[] = [], secretRequests: readonly SecretRequestNotice[] = [],
+  ): MobileAttentionEntry[] => {
+    const queue = buildMobileAttentionQueue(buildAttentionQueue(files.map(file => withFinishedAttention(file, now, finished)), now), overviewPipelineRows(pipelines, now, closing));
+    /* A seat's round on a task arrives both with the task and with the seat's
+       own questions: one form, one entry, one count. */
+    const forms = new Set<string>();
+    for (const notice of prototypeReviewNotices(reviews, seatDecisions)) if (!forms.has(notice.id)) { forms.add(notice.id); queue.push({ kind: "prototype", id: notice.id, notice }); }
+    for (const notice of secretRequests) queue.push({ kind: "secret-request", id: notice.id, notice });
+    if (decision) queue.push({ kind: "update", id: `auto-update:${decision.id}`, decision });
+    return queue;
+  };
 }
 
 /**
