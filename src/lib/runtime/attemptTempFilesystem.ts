@@ -717,6 +717,8 @@ export function attemptProcessScanComplete(scan: ProcessScan, procRoot = "/proc"
  * Every checkout that holds a live process is read; there is no count at
  * which the check gives up and holds everything. */
 export function attemptProcessReferencesClear(original: string, current: string, scan: ProcessScan): boolean {
+  // An inventory that could not read every process proves no root free.
+  if (scan.unverified) return false;
   const roots = attemptRoots(original, current);
   const held = referencesRoot(roots);
   const referenced = (file: string, strict = false) => {
