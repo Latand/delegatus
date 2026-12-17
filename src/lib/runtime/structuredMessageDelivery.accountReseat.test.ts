@@ -359,7 +359,7 @@ async function expectWaitingTurnReseatRestart(
   synchronization: RuntimeSynchronization = "live",
 ) {
   const { registry, conversation } = registryWithConversation("seat-source", "codex", turnState);
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   const sourceGeneration = conversation.generations.at(-1)!;
   let predecessorCommands = 0;
   const runtimeTurn = turnState === "busy" ? "running" : "unknown";
@@ -370,7 +370,7 @@ async function expectWaitingTurnReseatRestart(
     runtimeTurn,
     () => { predecessorCommands += 1; },
   );
-  const clientMessageId = `${synchronization}-${turnState}-account-reseat`;
+  const clientMessageId = `${synchronization}-${turnState}-explicit-switch`;
 
   const result = await enqueueStructuredMessage({
     path: artifactPath,
@@ -480,35 +480,35 @@ async function expectWaitingTurnReseatRestart(
     .toMatchObject([{ state: "delivered", generationId: successorId, attempts: 1 }]);
 }
 
-test("a newly admitted busy-turn reseat stays held through restart and is delivered once on the successor", async () => {
+test("a send behind an explicit busy-turn switch stays held through restart and is delivered once on the successor", async () => {
   await expectWaitingTurnReseatRestart("busy");
 });
 
-test("a newly admitted unknown-turn reseat stays held through restart and is delivered once on the successor", async () => {
+test("a send behind an explicit unknown-turn switch stays held through restart and is delivered once on the successor", async () => {
   await expectWaitingTurnReseatRestart("unknown");
 });
 
-test("an absent runtime client keeps a busy-turn reseat held through restart and becomes cancelled evidence", async () => {
+test("an absent runtime client keeps a send behind an explicit busy-turn switch held through restart", async () => {
   await expectWaitingTurnReseatRestart("busy", "absent-client");
 });
 
-test("an absent runtime client keeps an unknown-turn reseat held through restart and becomes cancelled evidence", async () => {
+test("an absent runtime client keeps a send behind an explicit unknown-turn switch held through restart", async () => {
   await expectWaitingTurnReseatRestart("unknown", "absent-client");
 });
 
-test("a failed runtime snapshot keeps a busy-turn reseat held through restart and becomes cancelled evidence", async () => {
+test("a failed runtime snapshot keeps a send behind an explicit busy-turn switch held through restart", async () => {
   await expectWaitingTurnReseatRestart("busy", "snapshot-failure");
 });
 
-test("a failed runtime snapshot keeps an unknown-turn reseat held through restart and becomes cancelled evidence", async () => {
+test("a failed runtime snapshot keeps a send behind an explicit unknown-turn switch held through restart", async () => {
   await expectWaitingTurnReseatRestart("unknown", "snapshot-failure");
 });
 
-test("a missing runtime session keeps a busy-turn reseat held through restart and becomes cancelled evidence", async () => {
+test("a missing runtime session keeps a send behind an explicit busy-turn switch held through restart", async () => {
   await expectWaitingTurnReseatRestart("busy", "missing-session");
 });
 
-test("a missing runtime session keeps an unknown-turn reseat held through restart and becomes cancelled evidence", async () => {
+test("a missing runtime session keeps a send behind an explicit unknown-turn switch held through restart", async () => {
   await expectWaitingTurnReseatRestart("unknown", "missing-session");
 });
 
@@ -516,9 +516,9 @@ test("a missing runtime session keeps an unknown-turn reseat held through restar
    the switch inside its own request, and the operator's request stayed open
    for the whole fork, start and commit. Admission now answers at once and the
    coordinator carries the held message to the successor, once. */
-test("a send during a pending reseat is admitted at once with its wait reason and delivered once on the successor", async () => {
+test("a send during a pending explicit switch is admitted at once with its wait reason and delivered once on the successor", async () => {
   const { registry, conversation } = registryWithConversation();
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   const sourceGeneration = conversation.generations.at(-1)!;
   let predecessorCommands = 0;
   let drainRequests = 0;
@@ -582,9 +582,9 @@ test("a send during a pending reseat is admitted at once with its wait reason an
   expect(sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId)).toMatchObject({ state: "delivered", resend: "not-needed" });
 });
 
-test("a send held behind a busy turn's reseat names the wait for the turn on its receipt", async () => {
+test("a send held behind a busy turn's explicit switch names the wait for the turn on its receipt", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "codex", "busy");
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   const client = deliveredClient(conversation.id, () => { throw new Error("source must stay fenced"); }, "running");
   const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
     clientMessageId: "send-behind-busy-reseat", text: "after this turn" }, {
@@ -749,9 +749,9 @@ test("synchronization terminal replays leave mismatched-account migration state 
   }
 });
 
-test("a dead structured send is durable before predecessor recovery", async () => {
+test("a dead structured send behind an explicit switch is durable before predecessor recovery", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  registry.setEngineRouting("claude", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   const imageRef: StructuredImageRef = { sha256: "d".repeat(64), mime: "image/png", bytes: 67 };
   let republishes = 0;
   let recoveries = 0;
@@ -769,7 +769,7 @@ test("a dead structured send is durable before predecessor recovery", async () =
   const result = await enqueueStructuredMessage({
     path: artifactPath,
     conversationId: conversation.id,
-    clientMessageId: "dead-account-reseat",
+    clientMessageId: "dead-explicit-switch",
     text: "continue with the successor",
     images: [{ base64: PNG_BASE64, mime: "image/png" }],
   }, {
@@ -779,7 +779,7 @@ test("a dead structured send is durable before predecessor recovery", async () =
     republish: async () => { republishes += 1; return true; },
     recover: async () => {
       recoveries += 1;
-      throw new Error("predecessor recovery ran during account reseat");
+      throw new Error("predecessor recovery ran during an explicit switch");
     },
     previewImageRefs: () => [imageRef],
     storeImages: () => { storedImages += 1; return [imageRef]; },
@@ -795,22 +795,23 @@ test("a dead structured send is durable before predecessor recovery", async () =
     migrationTicks: 1,
   });
   expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{
-    clientMessageId: "dead-account-reseat",
+    clientMessageId: "dead-explicit-switch",
     payloadKind: "runtime-images",
     runtimeImages: [imageRef],
     state: "held",
   }]);
 });
 
-test("runtime synchronization without published ownership durably admits a selected-account handoff", async () => {
+test("runtime synchronization without published ownership refuses a send instead of handing it to the routed account", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
   registry.setEngineRouting("claude", "seat-active");
+  const before = registry.snapshot();
   let migrationTicks = 0;
 
   const result = await enqueueStructuredMessage({
     path: artifactPath,
     conversationId: conversation.id,
-    clientMessageId: "unpublished-account-reseat",
+    clientMessageId: "unpublished-routed-send",
     text: "continue after runtime ownership synchronizes",
   }, {
     enabled: () => true,
@@ -819,33 +820,12 @@ test("runtime synchronization without published ownership durably admits a selec
     requestMigrationTick: () => { migrationTicks += 1; },
   });
 
-  expect(result).toMatchObject({
-    ok: true,
-    structured: true,
-    target: conversation.id,
-    outcome: "held",
-  });
-  expect(migrationTicks).toBe(1);
-  expect(registry.conversation(conversation.id)).toMatchObject({
-    id: conversation.id,
-    migration: { targetId: "seat-active", phase: "requested" },
-  });
-  expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{
-    clientMessageId: "unpublished-account-reseat",
-    state: "held",
-    generationId: null,
-  }]);
-
+  expect(result).toMatchObject({ ok: false, structured: true, outcome: "failed", status: 503, admission: "refused" });
+  expect(migrationTicks).toBe(0);
+  expect(registry.snapshot()).toEqual(before);
   const restarted = new AgentRegistry(registry.filename);
-  expect(restarted.conversation(conversation.id)).toMatchObject({
-    id: conversation.id,
-    migration: { targetId: "seat-active", phase: "requested" },
-  });
-  expect(restarted.pendingDeliveries(conversation.id)).toMatchObject([{
-    clientMessageId: "unpublished-account-reseat",
-    state: "held",
-    generationId: null,
-  }]);
+  expect(restarted.conversation(conversation.id)?.migration).toBeNull();
+  expect(restarted.pendingDeliveries(conversation.id)).toEqual([]);
 });
 
 test.each(["seat-source", "other"])("routing to %s keeps direct structured delivery on the source", async route => {
@@ -869,6 +849,47 @@ test.each(["seat-source", "other"])("routing to %s keeps direct structured deliv
   expect(commands).toBe(1);
   expect(registry.conversation(conversation.id)?.migration).toBeNull();
 });
+
+/* Usage readings and routing never redirect a send: a busy turn or a runtime
+   that is still synchronizing keeps the message on the account the
+   conversation runs on, and nothing starts a switch for it. */
+test.each(["live", "absent-client", "snapshot-failure", "missing-session"] as const)(
+  "routing elsewhere starts no switch for a busy-turn send (%s runtime)", async synchronization => {
+    const { registry, conversation } = registryWithConversation("seat-source", "codex", "busy");
+    registry.setEngineRouting("codex", "seat-active");
+    const source = conversation.generations.at(-1)!;
+    if (synchronization !== "live") recordStructuredOwner(registry, conversation);
+    let commands = 0;
+    const client = synchronizationClient(synchronization, conversation.id, "running", () => { commands += 1; });
+
+    const result = await enqueueStructuredMessage({
+      path: artifactPath,
+      conversationId: conversation.id,
+      clientMessageId: `routed-busy-${synchronization}`,
+      text: "stay on the source account",
+    }, {
+      enabled: () => true,
+      client: () => client,
+      registry: () => registry,
+      kick: () => {},
+      requestMigrationTick: () => {},
+    });
+
+    expect(registry.conversation(conversation.id)).toMatchObject({
+      migration: null,
+      generations: [{ id: source.id, accountId: "seat-source" }],
+    });
+    expect(commands).toBe(synchronization === "live" ? 1 : 0);
+    if (synchronization === "missing-session") {
+      /* No session and no recovery: the send fails on its own account rather than waiting for a switch. */
+      expect(result).toMatchObject({ ok: false, structured: true, outcome: "failed", status: 503 });
+    } else expect(result).toMatchObject({ ok: true, structured: true, target: conversation.id });
+    if (synchronization === "absent-client" || synchronization === "snapshot-failure") {
+      expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{
+        clientMessageId: `routed-busy-${synchronization}`, state: "assigned", generationId: source.id,
+      }]);
+    }
+  });
 
 test("an explicit migration opt-out keeps structured delivery on the source account", async () => {
   const { registry, conversation } = registryWithConversation();
@@ -905,21 +926,19 @@ test("an explicit migration opt-out keeps structured delivery on the source acco
   });
 });
 
-test("an opted-out reseat settles its early image reservation when the source rejects images", async () => {
+test("a source that rejects images refuses the send before any reservation while routing names another account", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  const intent = registry.commitMigrationIntent({ engine: "claude", targetId: "seat-active", origin: "manual",
-    requestId: "opt-out-image", expectedRevision: registry.engineRouting("claude").revision, scope: "all" });
-  registry.setMigrationIntentState(intent.id, "stopped", intent.revision);
+  registry.setEngineRouting("claude", "seat-active");
   const client = deliveredClient(conversation.id, () => { throw new Error("rejected image reached source"); });
   client.readSession = sessionReader(async () => snapshot(conversation.id, "claude"));
   const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
-    clientMessageId: "opted-out-image", text: "source cannot accept this image",
+    clientMessageId: "routed-elsewhere-image", text: "source cannot accept this image",
     imageRefs: [{ sha256: "e".repeat(64), mime: "image/png", bytes: 67 }] },
   { enabled: () => true, client: () => client,
     registry: () => registry, kick: () => {}, progress: null });
   expect(result).toMatchObject({ ok: false, status: 409 });
-  expect(registry.pendingDeliveries(conversation.id).filter(item => ["held", "assigned", "delivery-uncertain"].includes(item.state))).toEqual([]);
-  expect(Object.values(registry.snapshot().heldDeliveries)).toMatchObject([{ state: "failed" }]);
+  expect(Object.values(registry.snapshot().heldDeliveries)).toEqual([]);
+  expect(registry.conversation(conversation.id)?.migration).toBeNull();
 });
 
 test("an explicit migration opt-out keeps a synchronization hold assigned to the source account", async () => {
@@ -975,9 +994,9 @@ test("an explicit migration opt-out keeps a synchronization hold assigned to the
   expect(sourceDeliveries).toEqual(["synchronization-opted-out-send"]);
 });
 
-test("a fresh empty-turn prompt on a draining source account is delivered once on the successor", async () => {
+test("a fresh empty-turn prompt behind an explicit switch is delivered once on the successor", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "codex", "unknown", "empty");
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   let predecessorCommands = 0;
   const result = await enqueueStructuredMessage({
     path: artifactPath,
@@ -1032,10 +1051,10 @@ test("a fresh empty-turn prompt on a draining source account is delivered once o
   expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
 });
 
-test("a post-rollback held delivery re-arms when the restored source host returns", async () => {
+test("a held delivery re-arms on the restored source host after its explicit switch rolls back", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "codex", "busy");
   recordStructuredOwner(registry, conversation);
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   const admitted = await enqueueStructuredMessage({
     path: artifactPath,
     conversationId: conversation.id,
@@ -1070,7 +1089,7 @@ test("a post-rollback held delivery re-arms when the restored source host return
   }]);
 });
 
-test("runtime synchronization preserves an already-claimed source delivery during reseat", async () => {
+test("runtime synchronization preserves an already-claimed source delivery during an explicit switch", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "codex", "busy");
   recordStructuredOwner(registry, conversation);
   const sourceGeneration = conversation.generations.at(-1)!;
@@ -1080,7 +1099,7 @@ test("runtime synchronization preserves an already-claimed source delivery durin
     "synchronization-claimed-source",
   );
   expect(registry.beginDeliveryAttempt(claimed.id, sourceGeneration.id)).toMatchObject({ state: "delivery-uncertain" });
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
 
   const result = await enqueueStructuredMessage({
     path: artifactPath,
@@ -1120,9 +1139,9 @@ test("runtime synchronization preserves an already-claimed source delivery durin
   expect(sourceReconciliations).toEqual(["synchronization-claimed-source"]);
 });
 
-test("an exact retry reuses one account migration and one held delivery", async () => {
+test("an exact retry behind an explicit switch reuses its one migration and one held delivery", async () => {
   const { registry, conversation } = registryWithConversation();
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   let commands = 0;
   let migrationTicks = 0;
   const client = {
@@ -1135,7 +1154,7 @@ test("an exact retry reuses one account migration and one held delivery", async 
   const request = {
     path: artifactPath,
     conversationId: conversation.id,
-    clientMessageId: "idempotent-account-reseat",
+    clientMessageId: "idempotent-explicit-switch",
     text: "deliver once",
   };
   const dependencies = {
@@ -1165,9 +1184,9 @@ test("an exact retry reuses one account migration and one held delivery", async 
   }]);
 });
 
-test("restart preserves one Viewer conversation and delivers its held input once on the successor", async () => {
+test("restart preserves one Viewer conversation and delivers input held by an explicit switch once on the successor", async () => {
   const { registry, conversation } = registryWithConversation();
-  registry.setEngineRouting("codex", "seat-active");
+  registry.requestConversationReseat(conversation.id, "seat-active");
   const sourceGeneration = conversation.generations.at(-1)!;
   const client = {
     readSession: sessionReader(async () => snapshot(conversation.id)),
@@ -1177,7 +1196,7 @@ test("restart preserves one Viewer conversation and delivers its held input once
   expect(await enqueueStructuredMessage({
     path: artifactPath,
     conversationId: conversation.id,
-    clientMessageId: "restart-safe-account-reseat",
+    clientMessageId: "restart-safe-explicit-switch",
     text: "deliver after adoption",
   }, {
     enabled: () => true,
@@ -1230,7 +1249,7 @@ test("restart preserves one Viewer conversation and delivers its held input once
       delivered.push(input.clientMessageId);
       expect(input).toMatchObject({
         path: successorPath,
-        clientMessageId: "restart-safe-account-reseat",
+        clientMessageId: "restart-safe-explicit-switch",
         delivery: { text: "deliver after adoption" },
       });
       return "delivered" as const;
@@ -1239,20 +1258,24 @@ test("restart preserves one Viewer conversation and delivers its held input once
   await drainHeldDeliveries(conversation.id, delivery, restarted);
   await drainHeldDeliveries(conversation.id, delivery, restarted);
 
-  expect(delivered).toEqual(["restart-safe-account-reseat"]);
+  expect(delivered).toEqual(["restart-safe-explicit-switch"]);
   expect(Object.values(restarted.snapshot().heldDeliveries)).toMatchObject([{
-    clientMessageId: "restart-safe-account-reseat",
+    clientMessageId: "restart-safe-explicit-switch",
     state: "delivered",
     generationId: successorId,
     attempts: 1,
   }]);
 });
 
-test("controller startup retry publishes one selected-account successor and delivers held input once for both engines", async () => {
+test("controller startup retry publishes one explicitly selected successor and delivers held input once for both engines", async () => {
   for (const engine of ["claude", "codex"] as const) {
     const { registry, conversation } = registryWithConversation("seat-source", engine);
-    registry.setEngineRouting(engine, "seat-active");
-    const clientMessageId = `${engine}-controller-startup-reseat`;
+    registry.requestConversationReseat(conversation.id, "seat-active");
+    const clientMessageId = `${engine}-controller-startup-switch`;
+    const client = {
+      readSession: sessionReader(async () => snapshot(conversation.id, engine)),
+      command: async () => { throw new Error("a held delivery reached the source host"); },
+    } as unknown as RuntimeHostClient;
     expect(await enqueueStructuredMessage({
       path: artifactPath,
       conversationId: conversation.id,
@@ -1260,7 +1283,7 @@ test("controller startup retry publishes one selected-account successor and deli
       text: `continue ${engine} after controller startup`,
     }, {
       enabled: () => true,
-      client: () => null,
+      client: () => client,
       registry: () => registry,
       requestMigrationTick: () => {},
     })).toMatchObject({ ok: true, outcome: "held" });
@@ -1336,31 +1359,6 @@ function sessionReader(read: () => Promise<RuntimeSnapshot>): NonNullable<Runtim
       ?? state.sessions.find(row => row.artifactPath === identity.artifactPath) ?? null;
   };
 }
-
-test("a delivered image replay racing reseat admission wins over source capability refusal", async () => {
-  const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  const intent = registry.commitMigrationIntent({ engine: "claude", targetId: "seat-active", origin: "manual",
-    requestId: "opt-out-delivered-image", expectedRevision: registry.engineRouting("claude").revision, scope: "all" });
-  registry.setMigrationIntentState(intent.id, "stopped", intent.revision);
-  const beforeIntents = registry.snapshot().migrationIntents;
-  const hold = registry.holdDeliveryOffLoop.bind(registry);
-  registry.holdDeliveryOffLoop = async (...args) => {
-    await args[8]?.();
-    const admission = args.slice(0, 8) as Parameters<typeof registry.holdDelivery>;
-    const raced = registry.holdDelivery(...admission);
-    registry.recordDeliveryOutcome(raced.id, "delivered", null, "delivered");
-    return hold(...args);
-  };
-  const client = deliveredClient(conversation.id, () => { throw new Error("delivered replay reached source"); });
-  client.readSession = sessionReader(async () => snapshot(conversation.id, "claude"));
-  const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
-    clientMessageId: "delivered-image-race", text: "Already delivered image.",
-    imageRefs: [{ sha256: "f".repeat(64), mime: "image/png", bytes: 67 }] },
-  { enabled: () => true, client: () => client, registry: () => registry, kick: () => {}, progress: null });
-  expect(result).toMatchObject({ ok: true, outcome: "delivered" });
-  expect(registry.snapshot().migrationIntents).toEqual(beforeIntents);
-  expect(Object.values(registry.snapshot().heldDeliveries)).toMatchObject([{ state: "delivered" }]);
-});
 
 /* Task d7759de2: routing a crash left on a removed account (a hidden Main or
    a retired one) names nothing, so a send never reseats its conversation onto
