@@ -437,7 +437,8 @@ export async function runClaimedRequest(
   };
   let executionScope = false;
   const loopRecord = () => ({ ...(loop ? { rounds, toolCalls: loop.records } : ownerTools?.records.length ? { toolCalls: ownerTools.records } : {}), ...(chain ? { chain } : {}) });
-  const finish = (body: ExternalRelayCompletion, authorizeFixedHandoff?: () => boolean): Promise<ExternalRelayCompletion | null> => {
+  const finish = (body: ExternalRelayCompletion, authorizeFixedHandoff?: () => boolean,
+    receiptOperationId?: string): Promise<ExternalRelayCompletion | null> => {
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
@@ -552,6 +553,8 @@ export async function runClaimedRequest(
           ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       const initiallyLate = ownerPastWindow();
+      const completionAllowed = allowOwnerReply || authorizeFixedHandoff
+        ? () => (!allowOwnerReply || allowOwnerReply()) && (!authorizeFixedHandoff || authorizeFixedHandoff()) : undefined;
       if (!initiallyLate && allowOwnerReply && recorded && body.outcome === "answered") {
         await changeRunAsync(requestId, row => ({ ...row,
           ownerTurn: { ...row.ownerTurn!, completionAttempt: { body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
@@ -562,8 +565,9 @@ export async function runClaimedRequest(
         sent = initiallyLate && body.outcome === "answered"
           ? await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!)
           : transport
-          ? await transport.complete(body, until, caps?.plainMax ?? 4000, ownerStatusReply ? "status" : failureReply ? "failure" : !!allowOwnerReply)
-          : await completeRelayRequest(relay, requestId, body, () => until, allowOwnerReply, runtime?.onUnknownFeature, caps?.plainMax,
+          ? await transport.complete(body, until, caps?.plainMax ?? 4000, ownerStatusReply ? "status" : failureReply ? "failure" : !!allowOwnerReply,
+            receiptOperationId)
+          : await completeRelayRequest(relay, requestId, body, () => until, completionAllowed, runtime?.onUnknownFeature, caps?.plainMax,
             recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; });
       } catch {
         if (allowOwnerReply && body.outcome === "answered") {
@@ -571,7 +575,7 @@ export async function runClaimedRequest(
           sent = { body, delivery: "unconfirmed" };
         } else {
           console.error("External relay helper completion unavailable; using Viewer transport");
-          sent = await completeRelayRequest(relay, requestId, body, () => until, allowOwnerReply, runtime?.onUnknownFeature, caps?.plainMax,
+          sent = await completeRelayRequest(relay, requestId, body, () => until, completionAllowed, runtime?.onUnknownFeature, caps?.plainMax,
             recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; });
         }
       } finally { completionInFlight = false; }
@@ -923,7 +927,7 @@ export async function runClaimedRequest(
         answerRoute = "owner-legatus";
         if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
         return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
-          answer: legatus.answer }, legatus.authorized);
+          answer: legatus.answer }, legatus.authorized, legatus.receiptOperationId);
       }
     }
     if (!prototype && dmTrigger) {

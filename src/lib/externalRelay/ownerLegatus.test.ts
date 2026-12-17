@@ -15,6 +15,8 @@ import type { OwnerLegatusPorts } from "./ownerLegatus";
 import { RELAY_SERVICE_STATUS, requestSchema, type ExternalRelayRequester } from "./protocol";
 import { contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
+import { LEGATUS_HANDOFF_REVOKED } from "./ownerAuthority";
+import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { readRelayStore, updateRelayStore, type PairedRelay } from "./store";
 import { answerOwnerLegatus } from "./ownerLegatus";
 import { ownerAnswerFixture, startTestRelay } from "./testRelay";
@@ -58,14 +60,20 @@ async function fixture(body: (input: {
   root: string;
   run: (request: ReturnType<typeof wire>, ports?: OwnerLegatusPorts, command?: string) => ReturnType<typeof runClaimedRequest>;
   completions: unknown[];
-}) => Promise<void>) {
+}) => Promise<void>, options: { leaseWorker?: boolean; retryCompletion?: () => void } = {}) {
   const env = { ...process.env };
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-legatus-"));
-  setSystemTime(new Date(AT));
+  if (!options.leaseWorker) setSystemTime(new Date(AT));
   let runtime: ComposerPayloadRuntime | undefined;
   const completions: unknown[] = [];
   const server = await startTestRelay((request, body) => {
-    if (request.url?.endsWith("/complete")) completions.push(body);
+    if (request.url?.endsWith("/complete")) {
+      completions.push(body);
+      if (completions.length === 1 && options.retryCompletion) {
+        options.retryCompletion();
+        return { status: 503, body: { error: "temporarily unavailable" } };
+      }
+    }
     return { body: { status: "ok" } };
   });
   try {
@@ -83,7 +91,7 @@ async function fixture(body: (input: {
     };
     updateRelayStore(store => ({ ...store, relays: [relay] }));
     const run = (request: ReturnType<typeof wire>, ports?: OwnerLegatusPorts, command?: string) => runClaimedRequest(relay, request, undefined, {
-      leaseWorker: false, ownerLegatusPorts: ports, command,
+      leaseWorker: options.leaseWorker ?? false, ownerLegatusPorts: ports ? { observationBudgetMs: 250, ...ports } : undefined, command,
       ownerPorts: { launch: async () => { throw new Error("This request must not launch an owner worker"); },
         observe: async () => ({ state: "running" }), stop: async () => {}, pollMs: 1 },
     });
@@ -107,7 +115,7 @@ test("the owner forwards the preceding text to Legatus and the completion confir
   let sends = 0;
   const ports = { structured: (message: StructuredMessageRequest) => {
     expect(message.conversationId).toBe(runtime.conversationId);
-    expect(message.origin).toEqual({ kind: "agent", role: "owner-relay" });
+    expect(message.origin).toMatchObject({ kind: "agent", role: "owner-relay" });
     sends++;
     return enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client });
   } };
@@ -132,6 +140,141 @@ test("the owner forwards the preceding text to Legatus and the completion confir
     expect(runtime.delivered).toHaveLength(1);
   } finally { setAgentRegistryForTests(runtime.registry); reopened.close(); }
 }), 30_000);
+
+test("a queued Legatus operation stays pending until its receipt settles after four seconds", async () => fixture(async ({ runtime, root, run, completions }) => {
+  await runtime.hostUp();
+  await runtime.holdTurn!(true);
+  designate(runtime);
+  let release!: Promise<void>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+  let sends = 0;
+  try {
+    const request = { ...wire("legatus-delayed-receipt", `Кинь легатусу: ${chart}`),
+      deadline_at: new Date(Date.parse(AT) + 10_000).toISOString() };
+    const completion = await run(request, {
+      observationBudgetMs: undefined,
+      structured: async message => {
+        sends++;
+        const queued = await enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client });
+        expect(queued).toMatchObject({ ok: true, outcome: "queued" });
+        release = new Promise<void>((resolve, reject) => {
+          timer = setTimeout(() => { void runtime.holdTurn!(false).then(resolve, reject); }, 4_200);
+        });
+        return queued;
+      },
+    });
+    await release;
+    expect(completion).toMatchObject({ outcome: "answered", answer: { text: confirmed } });
+    expect(completions).toEqual([completion]);
+    expect(sends).toBe(1);
+    expect(runtime.delivered).toHaveLength(1);
+    expect(await runtime.receipts()).toContainEqual(expect.objectContaining({ status: "delivered", conversationId: runtime.conversationId }));
+  } finally { clearTimeout(timer); }
+}), 20_000);
+
+function pauseRelay() {
+  updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, paused: true })) }));
+}
+
+for (const boundary of ["socket", "queued"] as const) {
+  test(`the real Legatus delivery settles a revocation at the ${boundary} boundary`, async () => fixture(async ({ runtime, root, run, completions }) => {
+    await runtime.hostUp();
+    designate(runtime);
+    if (boundary === "queued") await runtime.holdTurn!(true);
+    const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+    let operationId: string | undefined;
+    const completion = await run(wire(`legatus-revoke-${boundary}`, `Кинь легатусу: ${chart}`), {
+      structured: async message => {
+        operationId = message.operationId;
+        const result = await enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client,
+          ...(boundary === "socket" ? { authorizeBeforeWrite: pauseRelay } : {}) });
+        if (boundary === "queued") {
+          expect(result).toMatchObject({ ok: true, outcome: "queued" });
+          pauseRelay();
+          await runtime.holdTurn!(false);
+        }
+        return result;
+      },
+    });
+    expect(operationId).toBeDefined();
+    expect(completion).toMatchObject({ outcome: "failed", reason: "cancelled" });
+    expect(completions).toEqual([completion]);
+    if (boundary === "socket") {
+      expect(await client.operationStatus(operationId!)).toBeNull();
+      expect(runtime.registry.deliverySnapshotForOperation(operationId!).deliveryOperationOwners[operationId!])
+        .toMatchObject({ terminalState: "failed", terminalDisposition: "lost", terminalReason: LEGATUS_HANDOFF_REVOKED });
+    } else {
+      const cutoff = performance.now() + 3_000;
+      let result = await client.operationStatus(operationId!);
+      while (result?.receipt.status !== "failed" && performance.now() < cutoff) {
+        await Bun.sleep(30);
+        result = await client.operationStatus(operationId!);
+      }
+      expect(result?.receipt).toMatchObject({ status: "failed", reason: LEGATUS_HANDOFF_REVOKED });
+    }
+    expect(runtime.delivered).toEqual([]);
+    expect(runtime.successor!.delivered).toEqual([]);
+  }), 20_000);
+}
+
+for (const leaseWorker of [false, true]) {
+  test(`the ${leaseWorker ? "helper" : "inline"} omits a positive first completion after rotation`, async () => {
+    await fixture(async ({ runtime, root, run, completions }) => {
+      await runtime.hostUp();
+      designate(runtime);
+      const prototype = leaseWorker ? RelayLeaseTransport.prototype : InlineRelayLeaseTransport.prototype;
+      const originalComplete = prototype.complete;
+      const complete = spyOn(prototype, "complete").mockImplementation(function (this: RelayLeaseTransport | InlineRelayLeaseTransport,
+        ...args: Parameters<typeof originalComplete>) {
+        expect(args[0]).toMatchObject({ outcome: "answered", answer: { text: confirmed } });
+        designate(runtime.successor!);
+        return originalComplete.apply(this, args);
+      });
+      try {
+        const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+        const completion = await run(wire("legatus-before-complete", `Кинь легатусу: ${chart}`), {
+          observationBudgetMs: 3_000,
+          structured: message => enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client }),
+        });
+        expect(complete).toHaveBeenCalledTimes(1);
+        expect(completion).toMatchObject({ outcome: "failed", reason: "cancelled" });
+        expect(completions).toEqual([completion]);
+        expect(runtime.delivered).toHaveLength(1);
+        expect(runtime.successor!.delivered).toEqual([]);
+      } finally { complete.mockRestore(); }
+    }, { leaseWorker });
+  }, 20_000);
+
+  for (const change of ["current", "rotate", "revoke"] as const) {
+    test(`the ${leaseWorker ? "helper" : "inline"} receipt retry rechecks ${change} authority`, async () => {
+      let atRetry!: () => void;
+      await fixture(async ({ runtime, root, run, completions }) => {
+        await runtime.hostUp();
+        designate(runtime);
+        atRetry = () => {
+          if (change === "rotate") designate(runtime.successor!);
+          if (change === "revoke") {
+            updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay,
+              targets: relay.targets.map(target => ({ ...target, ownerTier: false })) })) }));
+          }
+        };
+        const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+        const completion = await run(wire(`legatus-retry-${change}`, `Кинь легатусу: ${chart}`), {
+          observationBudgetMs: 3_000,
+          structured: message => enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client }),
+        });
+        expect(completions).toHaveLength(2);
+        expect(completions[0]).toMatchObject({ outcome: "answered", answer: { text: confirmed } });
+        expect(completions[1]).toEqual(completion);
+        expect(completion).toMatchObject(change === "current" ? { outcome: "answered", answer: { text: confirmed } }
+          : { outcome: "failed", reason: "cancelled" });
+        expect(runtime.delivered).toHaveLength(1);
+        expect(runtime.successor!.delivered).toEqual([]);
+      }, { leaseWorker, retryCompletion: () => atRetry() });
+    }, 20_000);
+  }
+}
 
 for (const scenario of ["queued", "wrong-recipient", "refused", "transport-error", "no-seat", "missing-text"] as const) {
   test(`Legatus reports ${scenario} without a delivery confirmation`, async () => fixture(async ({ runtime, run }) => {
@@ -169,7 +312,7 @@ for (const change of ["rotate", "revoke"] as const) {
       structured: async message => {
         await Promise.resolve();
         if (change === "rotate") designate(runtime.successor!);
-        else updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, paused: true })) }));
+        else pauseRelay();
         expect(() => message.admissionGuard?.()).toThrow(DeliveryAdmissionRefusedError);
         expect(() => message.recoveryAuthorityGuard?.()).toThrow(DeliveryAdmissionRefusedError);
         refused++;

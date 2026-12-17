@@ -1794,7 +1794,7 @@ async function projectCurrentSend(
   const client = ports.client === undefined ? runtimeHostClient() : ports.client;
   if (!client) return { readable: true, value: { ...projected, evidence: "delivery-record" } };
   const journal = await readEvidence(
-    () => client.operationStatus(operationId, { currentRetryLeaf: true }),
+    () => client.operationStatus(operationId, { currentRetryLeaf: true, ...(ports.readMs !== undefined ? { timeoutMs: ports.readMs } : {}) }),
     "runtime host is unavailable",
   );
   if (!journal.readable) return journal;
