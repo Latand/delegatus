@@ -1400,6 +1400,17 @@ test("resolve-decision preserves a parent content refusal through a same-tree sq
     await tick();
     expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: corrected,
       stateDetail: expect.stringContaining("dropped the attempt's starting history") });
+    // Both skip forms the seat tried on 15.12 refuse before any remote action,
+    // name the action that accepts the rewrite and leave its park intact.
+    const custodyPark = h.current().stateDetail;
+    for (const acceptedSha of [undefined, rewritten]) {
+      expect(await patchPipeline(parked.id, { action: "skip-stage", expectedStageId: "build", expectedAttempt: 2,
+        ...(acceptedSha ? { acceptedSha } : {}) }, ports)).toMatchObject({ status: 409,
+        error: expect.stringContaining("use publish with acceptedSha") });
+      await tick();
+      expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: corrected, stateDetail: custodyPark });
+      expect(h.current().remoteAction).toBeUndefined();
+    }
     const publish = { action: "publish", acceptedSha: rewritten } as const;
     expect(await patchPipeline(parked.id, publish, ports, { kind: "agent", role: "worker", conversationId: "other-lane" }))
       .toMatchObject({ status: 403 });
@@ -1551,6 +1562,11 @@ test.each([
     expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({
       status: 409, error: expect.stringContaining("use publish with acceptedSha"),
     });
+    const beforeSkip = h.current();
+    expect(await patchPipeline(h.lane.id, { action: "skip-stage", expectedStageId: "build", expectedAttempt: attempt.n }, ports))
+      .toMatchObject({ status: 409, error: expect.stringContaining("use publish with acceptedSha") });
+    expect(h.current()).toMatchObject({ stateDetail: beforeSkip.stateDetail, lastPassedCommit: refused });
+    expect(h.current().remoteAction).toEqual(beforeSkip.remoteAction);
     const outsider = { kind: "agent", role: "worker", conversationId: "conversation_other" } as const;
     expect(await patchPipeline(h.lane.id, publish, { ...ports, exec: async () => { throw new Error("unauthorized Git read"); } }, outsider))
       .toMatchObject({ status: 403 });

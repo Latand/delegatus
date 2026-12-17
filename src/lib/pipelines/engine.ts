@@ -19815,6 +19815,11 @@ async function applyPipelinePatch(
       if (survivorRefusal) return survivorRefusal;
       if (pipeline.state !== "needs_decision" || !stage || !attempt) return { error: "pipeline does not have a stage attempt awaiting a decision", status: 409 };
       if (!pipeline.lastPassedCommit) return { error: "pipeline worktree has not been provisioned", status: 409 };
+      // Any head a skip accepts still carries the privacy-refused commit, and a
+      // failed skip would overwrite the park that publish with acceptedSha reads.
+      if (publicationRewriteSha(pipeline)) {
+        return { error: `skip-stage cannot accept a privacy-refused commit or a rewrite of it. ${PUBLICATION_REWRITE_ACTION}`, status: 409 };
+      }
       if (pipeline.remoteAction?.state === "pending") {
         if (pipeline.remoteAction.action !== "skip-stage" || pipeline.remoteAction.acceptedSha !== acceptedSha
           || JSON.stringify(pipeline.remoteAction.actor) !== JSON.stringify(actor)) {
