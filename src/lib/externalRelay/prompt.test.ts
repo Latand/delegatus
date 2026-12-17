@@ -323,7 +323,7 @@ test("every legacy request retains its conversation and search guidance section"
   for (const item of cases) {
     const request = requestSchema.parse(item.request);
     const prompt = answerPrompt(request);
-    expect(section(prompt, "conversation")).toEqual(request.input.conversation.map(promptConversationMessage));
+    expect(section(prompt, "conversation")).toEqual(request.input.conversation.map(message => promptConversationMessage(message)));
     expect(prompt.match(/<search_guidance>\n[\s\S]+?\n<\/search_guidance>/g)).toHaveLength(1);
   }
 });

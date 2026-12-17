@@ -834,6 +834,7 @@ for (const tier of ["owner", "member"]) for (const mode of ["disconnect", "crash
   test(`uncertain Cloud custody fences redelivery across process restart: ${tier}, ${mode}`, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-custody-"));
     const env = isolatedEnvironment(root, checkEnvironment(process.env));
+    const lostOwnerLease = tier === "owner" && mode === "refused";
     const children: ReturnType<typeof spawn>[] = [];
     const start = (operation: string) => {
       const child = spawn(process.execPath, [path.join(import.meta.dir, "cloudCustody.fixture.ts"), operation, tier], {
@@ -847,6 +848,7 @@ for (const tier of ["owner", "member"]) for (const mode of ["disconnect", "crash
       return { child, exit, output: () => output, errors: () => errors };
     };
     try {
+      let terminalReceipt: unknown;
       const first = start(mode);
       if (mode === "crash" || mode === "completed") {
         await new Promise<void>((resolve, reject) => {
@@ -857,13 +859,24 @@ for (const tier of ["owner", "member"]) for (const mode of ["disconnect", "crash
         first.child.kill("SIGKILL"); await first.exit;
       } else {
         expect(await first.exit, first.errors()).toBe(0);
-        expect(JSON.parse(first.output().trim().split("\n").at(-1)!)).toMatchObject({ result: mode === "refused" ? { outcome: "answered" } : null, second: null, cloud: 1, local: 0, stops: 0,
-          rows: [{ requestId: "uncertain_custody", cloudExecution: mode === "refused" ? "completed" : "uncertain" }] });
+        const { receipt, ...initial } = JSON.parse(first.output().trim().split("\n").at(-1)!);
+        expect(initial).toEqual({
+          result: mode === "refused" && !lostOwnerLease ? expect.objectContaining({ outcome: "answered" }) : null,
+          second: null, cloud: 1, local: 0, stops: 0,
+          deliveries: mode === "refused" ? ["complete"] : [],
+          rows: lostOwnerLease ? [] : [{ requestId: "uncertain_custody", cloudExecution: mode === "refused" ? "completed" : "uncertain" }],
+        });
+        if (lostOwnerLease) {
+          expect(receipt).toEqual({ state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
+          terminalReceipt = receipt;
+        }
       }
       const next = start("redeliver");
       expect(await next.exit, next.errors()).toBe(0);
-      expect(JSON.parse(next.output().trim().split("\n").at(-1)!)).toEqual({ result: null, second: null, cloud: 0, local: 0, stops: 0,
-        rows: [{ requestId: "uncertain_custody", cloudExecution: mode === "completed" || mode === "refused" ? "completed" : "uncertain" }] });
+      const { receipt, ...replay } = JSON.parse(next.output().trim().split("\n").at(-1)!);
+      expect(replay).toEqual({ result: null, second: null, cloud: 0, local: 0, stops: 0, deliveries: [],
+        rows: lostOwnerLease ? [] : [{ requestId: "uncertain_custody", cloudExecution: mode === "completed" || mode === "refused" ? "completed" : "uncertain" }] });
+      if (lostOwnerLease) expect(receipt).toEqual(terminalReceipt);
     } finally {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await new Promise(resolve => child.once("close", resolve)); }
       fs.rmSync(root, { recursive: true, force: true });
