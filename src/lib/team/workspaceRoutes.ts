@@ -107,6 +107,7 @@ export const WORKSPACE_ROUTES = {
   "/api/memory-profile": "owner",
   "/api/memory-profile/export": "owner",
   "/api/memory-profile/history": "owner",
+  "/api/memory-profile/publication": "owner",
   "/api/memory-profile/rules": "owner",
   "/api/memory/history-rows": "owner",
   "/api/memory/inject": "owner",
