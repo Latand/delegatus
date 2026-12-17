@@ -836,6 +836,73 @@ test("a same-size rewrite that shares its timestamps with the last append fails 
   } finally { fs.closeSync(writer); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+/** Bytes read through descriptors while `run` executes: the cost of the proofs it makes. */
+function bytesRead(run: () => void): number {
+  const original = fs.readSync;
+  let total = 0;
+  const spy = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+    const read = (original as (...inner: unknown[]) => number)(...args);
+    total += read;
+    return read;
+  }) as typeof fs.readSync);
+  try { run(); } finally { spy.mockRestore(); }
+  return total;
+}
+
+/** A ledger of `count` records written in one piece, much longer than the two ends an append reads back. */
+function longPinFixture(count: number, age = false) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pinned-long-events-"));
+  const threadId = "thread-long";
+  const store = new FileRuntimeEventStore(directory);
+  const file = store.ledgerPath(threadId);
+  fs.writeFileSync(file, Array.from({ length: count }, (_, index) => `${JSON.stringify(idle(index + 1))}\n`).join(""), { mode: 0o600 });
+  if (age) { const old = new Date(Date.now() - 60_000); fs.utimesSync(file, old, old); }
+  return { directory, threadId, store, file };
+}
+const PROBE_READ_LIMIT = 2 * 64 * 1024;
+
+test("pinned appends after the first digest the prefix again only at the settle proof", () => {
+  const { directory, threadId, store, file } = longPinFixture(40_000);
+  try {
+    const prefix = fs.statSync(file).size;
+    expect(prefix).toBeGreaterThan(8 * PROBE_READ_LIMIT);
+    store.loadPinned(threadId);
+    let seq = 40_000;
+    // The file was just written, so the first append proves the whole prefix from its bytes.
+    expect(bytesRead(() => store.append(threadId, idle(++seq)))).toBeGreaterThanOrEqual(prefix);
+    // Every later append follows this store's own, and reads back only the ends of the prefix.
+    for (let write = 0; write < 20; write++) {
+      expect(bytesRead(() => store.append(threadId, idle(++seq)))).toBeLessThanOrEqual(PROBE_READ_LIMIT);
+    }
+    expect(bytesRead(() => store.appendPinnedBatch(threadId, [idle(++seq), idle(++seq)]))).toBeLessThanOrEqual(PROBE_READ_LIMIT);
+    // The settle proof is the one full pass.
+    expect(bytesRead(() => store.verifyPinned(threadId))).toBeGreaterThanOrEqual(prefix);
+    expect(new FileRuntimeEventStore(directory).load(threadId).map(event => event.seq)).toEqual(Array.from({ length: seq }, (_, index) => index + 1));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a same-size rewrite in the middle of a long prefix that shares the last append's timestamps fails the settle proof", () => {
+  const { directory, threadId, store, file } = longPinFixture(40_000);
+  const writer = fs.openSync(file, "r+");
+  try {
+    store.loadPinned(threadId);
+    store.append(threadId, idle(40_001));
+    const stat = freezeTimestamps(file);
+    try {
+      const original = fs.readFileSync(file);
+      const middle = Math.floor(original.length / 2);
+      const at = original.indexOf("idle", middle);
+      expect(at).toBeGreaterThan(64 * 1024);
+      expect(at).toBeLessThan(original.length - 64 * 1024);
+      fs.writeSync(writer, Buffer.from("dead"), 0, 4, at);
+      expect(fs.readFileSync(file).length).toBe(original.length);
+      // Between full proofs an append reads back the ends only; the rewritten bytes are refused no later than the settle proof.
+      expect(() => store.append(threadId, idle(40_002))).not.toThrow();
+      expect(() => store.verifyPinned(threadId)).toThrow("lost the records pinned through sequence 40000");
+    } finally { stat.mockRestore(); }
+  } finally { fs.closeSync(writer); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("a pinned batch checks every sequence before writing and survives reopen", () => {
   const { directory, threadId, store, file } = pinFixture(1, false);
   try {

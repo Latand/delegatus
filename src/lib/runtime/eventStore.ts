@@ -848,6 +848,8 @@ type LedgerPin = {
   lastSeq: number;
   prefixBytes: number;
   prefixDigest: string;
+  /** Digest of the first and last bytes of the prefix: what an append reads back between full proofs. */
+  prefixProbe: string;
   appendedBytes: number;
   /** Running digest of the lines appended since the pin; never finalized, only copied. */
   appended: Hash;
@@ -864,15 +866,49 @@ type LedgerTail = {
    * bytes before it unchanged. Only meaningful while the ledger is pinned.
    */
   racy?: boolean;
+  /**
+   * This store's own pinned append recorded the identity, starting from a prefix
+   * that was proven. A later append then reads back the prefix's probe and the
+   * size instead of digesting the whole prefix again; the digest is taken when
+   * the pin is settled, and by any append that finds the identity changed.
+   */
+  own?: boolean;
 };
 
 /** A file modified this recently may share its timestamps with a later rewrite. */
 const PINNED_RACY_MS = 100;
 const DIGEST_CHUNK_BYTES = 1024 * 1024;
+const PROBE_BYTES = 64 * 1024;
+/* The pin detects a ledger another writer rewrote or extended, not a forged one: it hashes
+   the whole prefix at the pin and again at the settle, and a startup reads a ledger that can
+   hold hundreds of megabytes on the shared event loop. SHA-1 does that in a third of
+   the time SHA-256 takes here, and collision resistance protects nothing in this proof. */
+const pinHash = () => createHash("sha1");
+
+/** The ranges an append reads back from a prefix: its first and its last bytes. */
+function probeRanges(length: number): Array<[number, number]> {
+  if (length <= 0) return [];
+  const probe = Math.min(PROBE_BYTES, length);
+  return length <= 2 * probe ? [[0, length]] : [[0, probe], [length - probe, probe]];
+}
+
+function probeOfBytes(bytes: Buffer): string {
+  return probeRanges(bytes.length).map(([start, length]) => pinHash().update(bytes.subarray(start, start + length)).digest("hex")).join(":");
+}
+
+function probeOfFile(fd: number, length: number): string | null {
+  const digests: string[] = [];
+  for (const [start, size] of probeRanges(length)) {
+    const digest = digestRange(fd, start, size);
+    if (digest === null) return null;
+    digests.push(digest);
+  }
+  return digests.join(":");
+}
 
 /** Digest of `length` bytes from `start`, or null when the file ends sooner. */
 function digestRange(fd: number, start: number, length: number): string | null {
-  const hash = createHash("sha256");
+  const hash = pinHash();
   const chunk = Buffer.allocUnsafe(Math.max(1, Math.min(length, DIGEST_CHUNK_BYTES)));
   for (let done = 0; done < length;) {
     const read = fs.readSync(fd, chunk, 0, Math.min(chunk.length, length - done), start + done);
@@ -934,8 +970,8 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     this.tails.delete(threadId);
     const filename = this.filename(threadId);
     forgetLedger(filename);
-    const emptyPin = (): LedgerPin => ({ tailSeq: 0, lastSeq: 0, prefixBytes: 0, prefixDigest: createHash("sha256").digest("hex"),
-      appendedBytes: 0, appended: createHash("sha256") });
+    const emptyPin = (): LedgerPin => ({ tailSeq: 0, lastSeq: 0, prefixBytes: 0, prefixDigest: pinHash().digest("hex"),
+      prefixProbe: "", appendedBytes: 0, appended: pinHash() });
     for (let attempt = 0; attempt < 3; attempt++) {
       let identity: LedgerIdentity;
       let bytes: Buffer;
@@ -955,7 +991,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const events = parseLedgerContents(bytes.toString("utf8"));
       const tailSeq = events.at(-1)?.seq ?? 0;
       this.pins.set(threadId, { ...emptyPin(), tailSeq, lastSeq: tailSeq, prefixBytes: bytes.length,
-        prefixDigest: createHash("sha256").update(bytes).digest("hex") });
+        prefixDigest: pinHash().update(bytes).digest("hex"), prefixProbe: probeOfBytes(bytes) });
       const terminated = bytes.length > 0 && bytes[bytes.length - 1] === 0x0a;
       // An unterminated final record is repaired by the first append's replay.
       if (terminated && observedAt - identity.mtimeMs >= PINNED_RACY_MS) {
@@ -1122,7 +1158,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const beforeStat = fs.fstatSync(fd);
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
-      if (!tail || pin && tail.racy || !sameLedgerIdentity(tail.identity, beforeIdentity)) {
+      if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity) || pin && tail.racy && !this.ownTailHolds(fd, pin, tail, beforeStat)) {
         tail = pin ? this.reconcilePinnedTail(threadId, filename, fd, pin) : this.reconcileTail(threadId, filename, fd);
         beforeIdentity = tail.identity;
       }
@@ -1149,7 +1185,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const current = fs.fstatSync(fd);
       const nextIdentity = ledgerIdentity(current);
       // The write itself cannot certify the prefix against a concurrent rewrite.
-      const nextTail: LedgerTail = { lastSeq, bytes: current.size, identity: nextIdentity, racy: !!pin };
+      const nextTail: LedgerTail = { lastSeq, bytes: current.size, identity: nextIdentity, racy: !!pin, own: !!pin };
       this.tails.set(threadId, nextTail);
       const cached = ledgerCache().get(filename);
       if (cached && sameLedgerIdentity(cached.identity, beforeIdentity) && (cached.events.at(-1)?.seq ?? 0) === tail.lastSeq) {
@@ -1219,12 +1255,22 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const size = fs.fstatSync(fd).size;
       pin.prefixBytes = size;
       pin.prefixDigest = digestRange(fd, 0, size) ?? pin.prefixDigest;
+      pin.prefixProbe = probeOfFile(fd, size) ?? pin.prefixProbe;
       pin.lastSeq = repaired.lastSeq;
       return repaired;
     }
     const tail: LedgerTail = { lastSeq: pin.lastSeq, bytes: stats.size, identity: ledgerIdentity(stats), racy: Date.now() - stats.mtimeMs < PINNED_RACY_MS };
     this.tails.set(threadId, tail);
     return tail;
+  }
+
+  /* An append that follows this store's own append finds the identity it left, but
+     a rewrite within the same clock tick shares it. The size must still match and
+     the first and last bytes of the prefix must still read back as pinned; the
+     digest of everything between waits for the settle proof, so a startup that
+     writes many times digests a long ledger twice, not once per write. */
+  private ownTailHolds(fd: number, pin: LedgerPin, tail: LedgerTail, stats: fs.Stats): boolean {
+    return tail.own === true && stats.size === pin.prefixBytes + pin.appendedBytes && probeOfFile(fd, pin.prefixBytes) === pin.prefixProbe;
   }
 
   private filename(threadId: string): string {

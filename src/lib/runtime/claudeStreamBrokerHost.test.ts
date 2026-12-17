@@ -2442,6 +2442,168 @@ describe("ClaudeStreamBrokerHost", () => {
   const deltaText = (home: string, sessionId: string) =>
     reread(home, sessionId).filter(event => event.kind === "delta").map(event => event.text).join("");
 
+  /* The completed turn of an earlier generation that stored no input proof: only its
+     result UUID is known, and the resumed CLI replays its answer with the input it
+     answered, so the result is the one frame that names the replay's owner. */
+  describe.each([
+    { writer: "a resumed CLI with no native writer", native: false },
+    { writer: "a bound native writer", native: true },
+  ])("the replay of a proofless completed turn ends with its own result ($writer)", ({ native }) => {
+    const version = native ? "2.1.325" : "2.1.197";
+    type Ids = { sessionId: string; message: string; input: string; result: string };
+    const ids = (): Ids => ({ sessionId: crypto.randomUUID(), message: crypto.randomUUID(), input: crypto.randomUUID(), result: crypto.randomUUID() });
+    const seedProofless = (events: RuntimeEventStore, { sessionId, result }: Ids) => {
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      events.append(sessionId, { kind: "turn-started", turnId: "legacy-input", seq: 2 });
+      events.append(sessionId, { kind: "turn-ended", turnId: "legacy-input", status: "completed", claudeResultUuid: result, seq: 3 });
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 4 });
+    };
+    const answer = (frames: FakeClaude, { sessionId, message, input }: Ids, form: "assistant" | "stream") => {
+      if (form === "stream") {
+        frames.emitJson(streamStart(sessionId, message));
+        frames.emitJson(streamText(sessionId, "replayed"));
+        frames.emitJson(streamStop(sessionId));
+      }
+      frames.emitJson(assistantFrame(sessionId, message, input, "replayed"));
+    };
+    const closing = (frames: FakeClaude, { sessionId, result, input }: Ids) =>
+      frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: result, user_message_uuid: input, result: "done" });
+    const ends = (home: string, sessionId: string) => terminals(home, sessionId).map(event => [event.turnId, event.claudeResultUuid ?? null]);
+    /** Runs `scenario` against a ledger seeded with the proofless turn; every case ends on a fresh result that must still close a live turn. */
+    async function replayCase(scenario: (context: { frames: FakeClaude; ids: Ids; during: boolean }) => void, when: "discovery" | "after",
+      check: (context: { home: string; ids: Ids; child: FakeClaude; host: ClaudeStreamBrokerHost }) => Promise<void>,
+      extra: Partial<ClaudeStreamBrokerHostOptions> = {}, marker = true) {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-proofless-replay-"));
+      const known = ids();
+      const events = new FileRuntimeEventStore(path.join(home, "events"));
+      const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+      const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+      let host: ClaudeStreamBrokerHost | undefined;
+      try {
+        seedProofless(events, known);
+        const { child, adopting } = await adoptWithEarlyFrames(home, known.sessionId, events, 4, frames => {
+          replyOnImmediate(frames);
+          if (when === "discovery") scenario({ frames, ids: known, during: true });
+        }, { ...nativeExtra(deliveries, version), heldStreamMs: 60_000, ...extra }, native);
+        host = await adopting;
+        if (when === "after") scenario({ frames: child, ids: known, during: false });
+        // A marker is itself held behind a message that awaits its result, so a case that never settles it reads no marker.
+        if (marker) await handledThroughMarker(child, home, known.sessionId);
+        await check({ home, ids: known, child, host });
+        expect(killSpy).not.toHaveBeenCalled();
+      } finally {
+        killSpy.mockRestore();
+        await host?.release();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    }
+    /** A new turn on an input of its own still starts and ends with its own result. */
+    const liveTurnCloses = async ({ home, ids: known, child, host }: { home: string; ids: Ids; child: FakeClaude; host: ClaudeStreamBrokerHost }) => {
+      child.emitJson(assistantFrame(known.sessionId, crypto.randomUUID(), crypto.randomUUID(), "live work"));
+      await until(() => reread(home, known.sessionId).some(event => event.kind === "delta" && event.text === "live work"));
+      expect(await host.health()).toMatchObject({ status: "active" });
+      await freshResultClosesTurn(child, home, known.sessionId, host);
+    };
+    const idleAndOnlyThePriorTurn = async ({ home, ids: known, host }: { home: string; ids: Ids; host: ClaudeStreamBrokerHost }) => {
+      expect(await host.health()).toMatchObject({ status: "idle" });
+      expect(startsOf(home, known.sessionId)).toEqual(["legacy-input"]);
+      expect(ends(home, known.sessionId)).toEqual([["legacy-input", known.result]]);
+      expect(deltaText(home, known.sessionId)).toBe("");
+    };
+
+    test.each(["assistant", "stream"] as const)("a %s replay answered by that result during discovery opens no turn and writes no text", async form => {
+      await replayCase(({ frames, ids: known }) => { answer(frames, known, form); closing(frames, known); }, "discovery", async context => {
+        await idleAndOnlyThePriorTurn(context);
+        await liveTurnCloses(context);
+      });
+    });
+
+    test.each(["assistant", "stream"] as const)("the result ahead of its %s replay during discovery names the replay's input", async form => {
+      await replayCase(({ frames, ids: known }) => { closing(frames, known); answer(frames, known, form); }, "discovery", async context => {
+        await idleAndOnlyThePriorTurn(context);
+      });
+    });
+
+    test.each(["assistant", "stream"] as const)("a %s replay answered by that result after adoption ends the turn it opened and leaves the host idle", async form => {
+      await replayCase(({ frames, ids: known }) => { answer(frames, known, form); closing(frames, known); }, "after", async ({ home, ids: known, child, host }) => {
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        const opened = startsOf(home, known.sessionId);
+        expect(opened).toHaveLength(2);
+        expect(opened[0]).toBe("legacy-input");
+        // The proven result stays with the turn it proved; the replay's turn is closed without claiming it.
+        expect(ends(home, known.sessionId)).toEqual([["legacy-input", known.result], [opened[1]!, null]]);
+        expect(terminals(home, known.sessionId).at(-1)).toMatchObject({ status: "completed" });
+        // A repeat of the result and of the answer starts nothing new.
+        closing(child, known);
+        child.emitJson(assistantFrame(known.sessionId, known.message, known.input, "replayed"));
+        await handledThroughMarker(child, home, known.sessionId);
+        expect(startsOf(home, known.sessionId)).toEqual(opened);
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        await liveTurnCloses({ home, ids: known, child, host });
+      });
+    });
+
+    test("a replayed result does not end a live turn that answers a different input", async () => {
+      await replayCase(({ frames, ids: known }) => {
+        const own = { ...known, message: crypto.randomUUID(), input: crypto.randomUUID() };
+        frames.emitJson(assistantFrame(known.sessionId, own.message, own.input, "live work"));
+        // The replay of the earlier turn's result names the earlier input, not this turn's.
+        closing(frames, known);
+      }, "after", async ({ home, ids: known, child, host }) => {
+        expect(await host.health()).toMatchObject({ status: "active" });
+        expect(ends(home, known.sessionId)).toEqual([["legacy-input", known.result]]);
+        await freshResultClosesTurn(child, home, known.sessionId, host);
+      });
+    });
+
+    test("a held assistant message that no result attributes is written live at its bound and a fresh result closes it", async () => {
+      const clock = deadlineClock(40);
+      try {
+        await replayCase(({ frames, ids: known }) => frames.emitJson(assistantFrame(known.sessionId, known.message, crypto.randomUUID(), "unattributed")),
+          "discovery", async ({ home, ids: known, child, host }) => {
+            expect(deltaText(home, known.sessionId)).toBe("");
+            expect(clock.armed.map(timer => timer.delay)).toEqual([40]);
+            setSystemTime(new Date(clock.origin + 40));
+            clock.armed[0]!.fire();
+            await handledThroughMarker(child, home, known.sessionId);
+            // The decoder keeps the last character of a chunk until more follows.
+            expect(deltaText(home, known.sessionId)).toContain("unattribut");
+            expect(startsOf(home, known.sessionId)).toEqual(["legacy-input", backgroundTurnFor(known.sessionId, known.message)]);
+            await freshResultClosesTurn(child, home, known.sessionId, host);
+          }, { heldStreamMs: 40 }, false);
+      } finally { clock.restore(); }
+    });
+
+    test("a fresh result right behind a held assistant message releases it live and closes it once", async () => {
+      await replayCase(({ frames, ids: known }) => {
+        frames.emitJson(assistantFrame(known.sessionId, known.message, known.input, "new work"));
+        frames.emitJson({ type: "result", subtype: "success", session_id: known.sessionId, uuid: crypto.randomUUID(), user_message_uuid: known.input, result: "done" });
+      }, "discovery", async ({ home, ids: known, host }) => {
+        expect(await host.health()).toMatchObject({ status: "idle" });
+        expect(startsOf(home, known.sessionId)).toEqual(["legacy-input", backgroundTurnFor(known.sessionId, known.message)]);
+        expect(deltaText(home, known.sessionId)).toBe("new work");
+        expect(terminals(home, known.sessionId)).toHaveLength(2);
+      });
+    });
+
+    /** The held sequence's one clock runs on a delay no other timer uses, so a test fires it itself. */
+    function deadlineClock(heldStreamMs: number) {
+      const origin = new Date("2026-12-17T00:00:00.000Z").getTime();
+      const schedule = globalThis.setTimeout;
+      const armed: Array<{ fire: () => void; delay: number }> = [];
+      const spy = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0, ...rest: unknown[]) => {
+        if (delay === heldStreamMs) {
+          const handle = schedule(run, 600_000);
+          armed.push({ fire: () => { clearTimeout(handle); run(); }, delay });
+          return handle;
+        }
+        return (schedule as unknown as (...args: unknown[]) => ReturnType<typeof setTimeout>)(run, delay, ...rest);
+      }) as typeof setTimeout);
+      setSystemTime(new Date(origin));
+      return { origin, armed, restore() { spy.mockRestore(); setSystemTime(); } };
+    }
+  });
+
   describe.each([
     { writer: "a resumed CLI with no native writer", native: false },
     { writer: "a bound native writer", native: true },
