@@ -24,11 +24,59 @@ export function validatePackage(value: unknown, version: string, revision: strin
     || (integrity && integrity !== entry.dist?.integrity)) throw new Error("Registry package identity or integrity differs from the release");
   return { version, tarball: entry.dist.tarball, integrity: entry.dist.integrity!, gitHead: revision };
 }
-async function download(url: string): Promise<Uint8Array> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
-  if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
+const REQUEST_TIMEOUT_MS = 120_000;
+const TARBALL_RETRY_MS = 15 * 60_000;
+
+async function download(url: string, retryWindowMs = 0): Promise<Uint8Array> {
+  const deadline = retryWindowMs ? performance.now() + retryWindowMs : Infinity;
+  let delay = 5_000;
+  let lastStatus: number | undefined;
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+
+    const signal = AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, Math.ceil(remaining)));
+    let response: Response;
+    try {
+      response = await fetch(url, { signal });
+      lastStatus = response.status;
+      if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      if (remaining <= REQUEST_TIMEOUT_MS && signal.aborted) break;
+      throw error;
+    }
+
+    const { status } = response;
+    await response.body?.cancel().catch(() => {});
+    if (!retryWindowMs || (status !== 404 && (status < 500 || status >= 600))) {
+      throw new Error(`Download failed: HTTP ${status}`);
+    }
+    await Bun.sleep(Math.min(delay, Math.max(0, deadline - performance.now())));
+    delay = Math.min(delay * 2, 60_000);
+  }
+  const status = lastStatus === undefined ? "No HTTP status was received." : `Last status was HTTP ${lastStatus}.`;
+  throw new Error(`Tarball download retry window (${retryWindowMs / 60_000} minutes) exhausted. ${status}`);
 }
+
+async function releaseMetadata(version: string, revision: string, integrity?: string) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const value = JSON.parse(new TextDecoder().decode(await download(`https://registry.npmjs.org/delegatus-cli/${version}`)));
+      return validatePackage(value, version, revision, integrity);
+    } catch (error) {
+      if (attempt === 60) throw error;
+      await Bun.sleep(10_000);
+    }
+  }
+}
+
+export async function releasePackage(version: string, revision: string, integrity?: string) {
+  const entry = await releaseMetadata(version, revision, integrity);
+  const bytes = await download(entry.tarball, TARBALL_RETRY_MS);
+  if (`sha512-${digest(bytes, "sha512")}` !== entry.integrity) throw new Error("Registry tarball checksum mismatch");
+  return { ...entry, bytes: bytes.length };
+}
+
 async function main() {
   const [mode, output, target] = process.argv.slice(2);
   if (!output || !["pr", "release"].includes(mode!)) throw new Error("Usage: manifest.ts pr|release OUTPUT [TARBALL]");
@@ -54,17 +102,7 @@ async function main() {
     if (packed.name !== "delegatus-cli" || packed.version !== version || packed.gitHead !== revision) throw new Error("Checkout tarball identity differs from this revision");
     delegatus = { version, tarball: "bundle:delegatus.tgz", integrity: `sha512-${digest(bytes, "sha512")}`, gitHead: revision, bytes: bytes.length };
   } else {
-    let last: unknown;
-    for (let attempt = 0; attempt < 60; attempt++) {
-      try {
-        const value = JSON.parse(new TextDecoder().decode(await download(`https://registry.npmjs.org/delegatus-cli/${version}`)));
-        const entry = validatePackage(value, version, revision, process.env.EXPECTED_INTEGRITY);
-        const bytes = await download(entry.tarball);
-        if (`sha512-${digest(bytes, "sha512")}` !== entry.integrity) throw new Error("Registry tarball checksum mismatch");
-        delegatus = { ...entry, bytes: bytes.length }; break;
-      } catch (error) { last = error; if (attempt < 59) await new Promise(resolve => setTimeout(resolve, 10_000)); }
-    }
-    if (!delegatus) throw last;
+    delegatus = await releasePackage(version, revision, process.env.EXPECTED_INTEGRITY);
   }
   await writeFile(output, JSON.stringify({ mode, platform, port: 8898, bun, delegatus }, null, 2) + "\n");
 }

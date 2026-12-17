@@ -55,10 +55,14 @@ function isPageRead(request: ExemptRequest): boolean {
   return (request.method === "GET" || request.method === "HEAD") && !carriesServerAction(request);
 }
 
+export function isNativeFormMediaRead(request: ExemptRequest): boolean {
+  return isPageRead(request) && request.nextUrl.pathname === "/api/prototype-reviews/media";
+}
+
 export function isGateExempt(request: ExemptRequest): boolean {
   const pathname = request.nextUrl.pathname;
   if (carriesServerAction(request)) return false;
-  if (SIGN_IN_ENDPOINTS.test(pathname) || pathname.startsWith(FRAME_ENDPOINT_PREFIX)) return true;
+  if (isNativeFormMediaRead(request) || SIGN_IN_ENDPOINTS.test(pathname) || pathname.startsWith(FRAME_ENDPOINT_PREFIX)) return true;
   return isPageRead(request) && (EXEMPT_EXACT.has(pathname) || EXEMPT_PAGE_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(prefix)));
 }
 

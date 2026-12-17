@@ -1,11 +1,9 @@
 "use client";
 
-import { TelegramFileConfirmation } from "@/components/telegram/TelegramFileConfirmation";
 import { StagePlaceholderPane } from "@/components/pipelines/StagePlaceholderPane";
 import { MobilePipelineScreen } from "@/components/mobile/MobilePipelineScreen";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { StageSlot } from "@/components/scheme/layout";
-import type { FileConfirmationView } from "@/lib/telegram/bot/fileConfirmationContract";
 
 
 import { DeputyBlock } from "./DeputyBlock";
@@ -80,6 +78,7 @@ import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
 import { OWN_STEPS_TOTAL, ownStepsArrival, ownStepsTranscript, type OwnStepsArrival } from "./fixtures/ownMessageStepsTranscript";
 import { readStepState } from "./OwnMessageSteps";
 import { LiveTurnRows } from "./LiveTurnRows";
+import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
   enqueueOutbox,
@@ -124,11 +123,11 @@ const MANDATE = [
 const ECHO = `You are the Orchestrator. Drive work through the production Viewer MCP tools.\n\n${MANDATE}\n\n## Handoff\nSupersedes the predecessor seat.`;
 
 export type ConversationWindowCase =
+  | "operator-delivery"
   | "dictation-status"
   | "document-links"
   | "project-setup"
   | "retired-orchestrator"
-  | "file-confirmation"
   | "seat-inbox"
   | "parallel-failure"
   | "attention-answer"
@@ -2451,7 +2450,6 @@ if (root && requested === "memory-cap") {
   </main>);
 }
 else if (root && requested === "dictation-status") createRoot(root).render(<DictationStatusFixture />);
-else if (root && requested === "file-confirmation") mountFileConfirmation(root);
 else if (root && requested === "member-accounts") mountMemberAccounts(root);
 else if (root && requested === "project-setup") {
   /* The running setup started 42 s before this clock. */
@@ -2513,6 +2511,37 @@ else if (root && requested === "lifecycle") mountLifecycle(root);
 else if (root && requested === "payload-notice") mountPayloadNotice(root);
 else if (root && (requested === "long-history" || requested === "codex-history")) mountLongHistory(root);
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
+else if (root && requested === "operator-delivery") {
+  const conversationId = "conversation_evidence";
+  const records = [
+    { state: "accepted", wait: "awaiting-turn" }, { state: "confirmed", proof: "claude-input" },
+    { state: "unknown" }, { state: "lost", proof: "journal-fence" },
+  ];
+  const transport = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    const keys = url.searchParams.getAll("submissionId");
+    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout" };
+    root.dataset.method = init?.method ?? "GET";
+    return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId, submissionId,
+      operationId: url.searchParams.getAll("operationId")[i],
+      ...records[Number(submissionId.slice(5))] })) });
+  }) as typeof fetch;
+  const texts = params.get("lang") === "uk"
+    ? ["Перевір чергу", "Покажи звіт", "Підсумуй зміни", "Перевір збірку"]
+    : ["Check the queue", "Show the report", "Summarize changes", "Check the build"];
+  createRoot(root).render(<main className="flex min-h-dvh flex-col gap-4 bg-canvas p-4 text-primary">
+    {texts.map((text, index) => {
+      const id = "item-" + index;
+      return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
+        entry={index === 1 ? null : { id, text, at: 1, images: 0, operationId: id, state: index === 3 ? "failed" : "delivered",
+          deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
+            revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
+        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {} }} />;
+    })}
+  </main>);
+}
 else if (root && requested === "delivery-stalled") {
   const startedAt = Date.now();
   installStalledProgress(startedAt);
@@ -2642,88 +2671,19 @@ function mountMemberAccounts(root: HTMLElement) {
   );
 }
 
-function mountFileConfirmation(root: HTMLElement) {
-  Date.now = () => Date.parse("2026-10-22T12:00:00Z");
-  const state = params.get("state") ?? "pending";
-  /* `gap-<step>`: the browser is refused for that missing step, as the confirmation route says it. */
-  const gap = state.startsWith("gap-") ? state.slice(4) : null;
-  /* `step=<stage>` (with a telegram gap): the Telegram step the page offers is driven to that stage, and the bot's answers are the fixture's. */
-  const step = params.get("step");
-  /* The step opens a bot link in another tab and polls every few seconds; here it opens nothing and polls at once. */
-  if (step) {
-    (window as unknown as { open: unknown }).open = () => null;
-    const realSetTimeout = window.setTimeout.bind(window);
-    window.setTimeout = ((callback: TimerHandler, delay?: number, ...rest: unknown[]) => realSetTimeout(callback, delay !== undefined && delay >= 1_000 && delay <= 5_000 ? 40 : delay, ...rest)) as typeof window.setTimeout;
-  }
-  /* `data=media` sends two images from outside the roots; `data=long` gives the file and the chat 70-character names. */
-  const data = params.get("data");
-  const long = data === "long";
-  const filename = long ? `quarterly-${"revenue-".repeat(5)}export-final-v2.json` : "weekly-report.json";
-  const chatTitle = long ? "Fixture reports for the regional and international operations office" : "Fixture reports";
-  const decided = state === "sent" || state === "rejected" || state === "failed" || state === "uncertain" ? { decidedAt: "2026-10-22T12:03:00.000Z", decidedBy: "owner" as const } : {};
-  const images = [{ path: "/sandbox/shots/board-before.png", caption: "Before / До" }, { path: "/sandbox/shots/board-after.png", caption: "After / Після" }];
-  const view: FileConfirmationView = data === "media" ? {
-    id: "fixture-confirmation", digest: "a".repeat(64), kind: "media", chatId: "-1000000000101", chatTitle, topicId: null,
-    options: { conversationId: "conversation_fixture", clientRequestId: "fixture", chat: "-1000000000101", topicId: null, replyToMessageId: null, format: "plain", silent: false, images },
-    files: images.map((image, index) => ({ path: image.path, resolvedPath: image.path, filename: image.path.split("/").pop()!, sha256: String(index + 1).repeat(64), bytes: 48_213 + index })),
-    reasons: images.map(image => ({ code: "document_outside_roots" as const, path: image.path, roots: ["/sandbox/handoff"], reason: `${image.path} is outside the allowed document roots (/sandbox/handoff).` })),
-    createdAt: "2026-10-22T12:00:00.000Z", expiresAt: "2026-10-22T12:10:00.000Z", state: state === "owner" || gap ? "pending" : state as FileConfirmationView["state"], ...decided,
-  } : {
-    id: "fixture-confirmation", digest: "a".repeat(64), kind: "document", chatId: "-1000000000101", chatTitle, topicId: 7,
-    options: { conversationId: "conversation_fixture", clientRequestId: "fixture", chat: "-1000000000101", topicId: 7, replyToMessageId: 42, format: "html", silent: true,
-      document: { path: `/sandbox/handoff/${filename}`, filename, caption: "Requested file / Запитаний файл" } },
-    files: [{ path: `/sandbox/handoff/${filename}`, resolvedPath: "/sandbox/.codex/auth.json", filename, sha256: "b".repeat(64), bytes: 2458 }],
-    reasons: [{ code: "document_forbidden_path", path: "/sandbox/.codex/auth.json", segment: ".codex", reason: "/sandbox/.codex/auth.json passes through dot-directory .codex." }, { code: "document_outside_roots", path: "/sandbox/.codex/auth.json", roots: ["/sandbox/handoff"], reason: "/sandbox/.codex/auth.json is outside the allowed document roots (/sandbox/handoff)." }, { code: "document_secret", reason: "The file contains what looks like a secret (private_key, line 1).", secretClass: "private_key", line: 1 }],
-    createdAt: "2026-10-22T12:00:00.000Z", expiresAt: "2026-10-22T12:10:00.000Z", state: state === "owner" || gap ? "pending" : state as FileConfirmationView["state"], ...decided,
-  };
-  let sends = 0;
-  const posts: unknown[] = [];
-  /* `post=hold` keeps every decision unanswered until the driver releases it, so the sending state can be framed. */
-  let release: () => void = () => {};
-  const held = params.get("post") === "hold" ? new Promise<void>(resolve => { release = resolve; }) : null;
-  Object.assign(window, { fileConfirmationSends: () => sends, fileConfirmationPosts: () => structuredClone(posts), releaseFileConfirmation: () => release() });
-  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(String(input), location.origin);
-    if (url.pathname === "/api/team/session/telegram" && init?.method === "POST") {
-      return step === "unavailable" ? Response.json({ error: "no Telegram bot is connected", code: "telegram_unavailable" }, { status: 409 })
-        : Response.json({ id: "tg-1", proof: "proof-1", url: "https://t.me/fixture_bot?start=one-time", expiresAt: "2026-10-22T12:10:00.000Z" });
-    }
-    if (url.pathname === "/api/team/session/telegram/tg-1" && init?.method === "POST") {
-      const body = JSON.parse(String(init.body));
-      /* The beat after the name shows never ends, so the confirmed stage stays on screen to be framed. */
-      if (body.action === "complete") return new Promise<Response>(() => {});
-      if (body.action === "not-me") return Response.json({ state: "denied" });
-      if (body.action === "confirm") {
-        return Response.json(step === "notLinked" ? { state: "needs_approval", firstName: "Stranger", ownerName: "Owner" }
-          : step === "taken" ? { state: "taken" } : step === "expired" ? { state: "expired" }
-            : step === "confirmed" ? { state: "confirmed", name: "Owner" } : { state: "linked", name: "Owner" });
-      }
-      /* A poll hears nothing until the stage asks for the code. */
-      return Response.json({ state: step === "waiting" ? "waiting" : "code_sent" });
-    }
-    if (url.pathname !== "/api/telegram/bot/confirmation") return Response.json({});
-    if (state === "owner") return Response.json({ code: "OPERATOR_REQUIRED" }, { status: 401 });
-    if (gap) return Response.json({ code: "OPERATOR_REQUIRED", missing: gap }, { status: 401 });
-    if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body));
-      posts.push(body);
-      if (held) await held;
-      if (body.approve) sends++;
-      return Response.json(body.approve ? { messageIds: [100] } : { rejected: true });
-    }
-    return Response.json(view);
-  }) as typeof window.fetch;
-  createRoot(root).render(<TelegramFileConfirmation />);
-}
-
-
-/** Existing composer error surface with the preserved draft, in both failure outcomes. */
+/** Existing composer error surface with the preserved draft, in each failure outcome, and the
+    recording that keeps running while its connection is re-established. */
 function DictationStatusFixture() {
   const { t } = useLocale();
   const composer = useComposer({ initialText: () => "Confirmed opening words remain in the draft.", persistText() {}, submit() {} });
-  const status = { kind: "err" as const, text: t(params.get("issue") === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
+  const issue = params.get("issue");
+  const reconnecting = issue === "reconnecting";
+  const status = reconnecting ? composer.status : { kind: "err" as const, text: issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: 90 })
+    : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: 90 })
+      : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
+  const dictation = reconnecting ? { ...composer.dictation, phase: "rec" as const, reconnecting: true, elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
-    <ComposerBar composer={{ ...composer, status }} placeholder={t("composer.placeholderSend")}
+    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: reconnecting || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
       textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
       leftSlot={null} sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
       sendLabelIdle={t("composer.sendToAgent")} sendLabelRecording={t("composer.sendToAgent")}

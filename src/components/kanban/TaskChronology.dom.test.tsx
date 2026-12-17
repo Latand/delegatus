@@ -118,3 +118,24 @@ test("the link opens the fold over its target, brings it to the middle, focuses 
     expect(review.classList.contains("landed")).toBe(false);
   } finally { dom.HTMLElement.prototype.scrollIntoView = original; }
 });
+
+test("only the merge detail already on the card is shortened, keeping both stop menus", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  mounted = createRoot(host);
+  const stops = PIPELINES.map(({ id }) => ({
+    kind: "merge-stopped" as const, key: id, atMs: T0, pipelineId: id, stageId: null, attempt: null, stop: true as const,
+    mergeReason: `the PR is a draft: waiting for check-${id}`,
+  }));
+  const show = (checkLane?: string) => flushSync(() => mounted!.render(
+    <TaskChronology entries={stops} pipelines={PIPELINES} checkLane={checkLane} nowMs={T0}
+      onOpen={() => undefined} onStopMenu={() => undefined} />,
+  ));
+  show("a");
+  expect(entry(host, "a")!.textContent).not.toContain("check-a");
+  expect(entry(host, "a")!.textContent).toContain("merge stopped");
+  expect(entry(host, "b")!.textContent).toContain("check-b");
+  expect(host.querySelectorAll("[data-chronology-stop-menu]")).toHaveLength(2);
+  show();
+  expect(entry(host, "a")!.textContent).toContain("check-a");
+});

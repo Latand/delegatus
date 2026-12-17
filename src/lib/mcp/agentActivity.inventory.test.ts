@@ -7,7 +7,7 @@ import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { systemScheduler } from "@/lib/deadline";
 import { productionLivenessSources } from "@/lib/lifecycle/liveness";
-import { historyHeadlessFlows, installHistoryProjection, readHistoryProjection } from "@/lib/state/historyProjection";
+import { installHistoryProjection, readHistoryHeadlessFlows } from "@/lib/state/historyProjection";
 import type { FileEntry } from "@/lib/types";
 import { fleetRegistry, fleetRow, FLEET_NOW } from "./agentFleet.fixture";
 import { viewerMcpBindings, type ViewerMcpDomainDependencies } from "./bindings";
@@ -15,11 +15,12 @@ import { viewerMcpBindings, type ViewerMcpDomainDependencies } from "./bindings"
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const dispose of cleanup.splice(0).reverse()) dispose(); });
 
-function fixture() {
+function fixture({ headlessOnly = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "activity-inventory-"));
   cleanup.push(() => fs.rmSync(directory, { recursive: true, force: true }));
   const row = fleetRow("inventory");
   const initial = fleetRegistry([row]);
+  if (headlessOnly) initial.entries = {};
   initial.version = 2;
   initial.conversations[row.conversationId!] = {
     id: row.conversationId!, engine: row.engine, projectOwnership: { project: row.project }, continuityPaths: [], abandonedContinuityPaths: [],
@@ -36,6 +37,7 @@ function fixture() {
   const filename = path.join(directory, "state.sqlite");
   const db = new Database(filename);
   cleanup.push(() => db.close());
+  db.exec("PRAGMA journal_mode=WAL");
   db.exec("CREATE TABLE state_rows(collection TEXT,row_key TEXT,value_json TEXT,row_order INTEGER,PRIMARY KEY(collection,row_key))");
   db.exec("BEGIN IMMEDIATE");
   installHistoryProjection(db, directory);
@@ -53,11 +55,11 @@ function fixture() {
   sources.probe = { now: () => FLEET_NOW, pidAlive: () => true, processIdentity: () => "fixture-start" };
   sources.pipelines = () => [];
   let projected = 0;
-  sources.flows = Object.assign(() => [], { forLiveness: options => readHistoryProjection(connection => {
-    const flows = historyHeadlessFlows(connection);
-    projected += flows.length;
+  sources.flows = Object.assign(() => [], { forLiveness: async options => {
+    const flows = await readHistoryHeadlessFlows({ ...options, filename });
+    if (Array.isArray(flows)) projected += flows.length;
     return flows;
-  }, { ...options, filename, collections: ["flows"] }) } satisfies Pick<NonNullable<typeof sources.flows>, "forLiveness">);
+  } } satisfies Pick<NonNullable<typeof sources.flows>, "forLiveness">);
   const file = { path: row.transcriptPath, conversationId: row.conversationId, project: row.project, title: row.title,
     engine: row.engine, kind: "session", mtime: FLEET_NOW / 1000, size: 100 } as FileEntry;
   sources.selectInventory = async () => ({ entries: [file], scanned: 1, matched: 1, hostedSeen: new Set([file.path]), generation: 1,
@@ -76,7 +78,7 @@ function fixture() {
   let elapsed = 0;
   const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
   cleanup.push(() => clock.mockRestore());
-  return { registry, sources, bindings, pending, putFlow, projected: () => projected, journaled: () => journaled,
+  return { db, row, registry, sources, bindings, pending, putFlow, projected: () => projected, journaled: () => journaled,
     advance: (ms: number) => { elapsed += ms; } };
 }
 
@@ -98,7 +100,7 @@ for (const args of [{}, { compact: true }, { full: true, liveOnly: true }, { com
   });
 }
 
-test("compact cold registry exhaustion preserves pending history and refuses the read", async () => {
+test("compact inventory without liveOnly still requires prepared history", async () => {
   const f = fixture();
   const original = f.registry.readOnlySnapshot.bind(f.registry);
   const snapshot = spyOn(f.registry, "readOnlySnapshot").mockImplementation(() => { f.advance(1_200); return original(); });
@@ -106,6 +108,65 @@ test("compact cold registry exhaustion preserves pending history and refuses the
   await expect(f.bindings.agent_activity({})).rejects.toThrow("history projection preparation exceeded its deadline");
   expect(f.pending()).toBe(1);
   expect(f.journaled()).toBe(0);
+});
+
+for (const barrier of ["cold registry", "held writer"] as const) {
+  test(`compact liveOnly reports pending flow evidence and verifies the same row after ${barrier}`, async () => {
+    const f = fixture({ headlessOnly: true });
+    const snapshot = f.registry.readOnlySnapshot.bind(f.registry);
+    const cold = spyOn(f.registry, "readOnlySnapshot");
+    const select = f.sources.selectInventory!;
+    f.sources.selectInventory = async () => ({
+      entries: [], scanned: 0, matched: 0, hostedSeen: new Set(), generation: null,
+      cacheStatus: "pending", freshScan: false, selectionMs: 0,
+    });
+    cleanup.push(() => cold.mockRestore());
+    if (barrier === "cold registry") cold.mockImplementation(() => { f.advance(820); return snapshot(); });
+    const describe = f.sources.describeTranscript;
+    f.sources.describeTranscript = async () => { throw new Error("transcript description unavailable during preparation"); };
+    const args = { compact: true, liveOnly: true };
+    expect(f.pending()).toBe(1);
+    if (barrier === "held writer") f.db.exec("BEGIN IMMEDIATE");
+    try {
+      const first = await f.bindings.agent_activity(args);
+      expect(first).toMatchObject({ count: 1, catalog: "pending", evidence: "pending", unverifiedCount: 1,
+        conversations: [{ conversationId: f.row.conversationId, verified: false }] });
+      expect(f.pending()).toBe(1);
+      expect(f.projected()).toBe(0);
+    } finally {
+      if (barrier === "held writer") f.db.exec("ROLLBACK");
+    }
+    cold.mockImplementation(snapshot);
+    f.sources.describeTranscript = describe;
+    f.sources.selectInventory = select;
+    const next = await f.bindings.agent_activity(args);
+    expect(next).toMatchObject({ count: 1, conversations: [{ conversationId: f.row.conversationId, verified: true }] });
+    expect(next).not.toHaveProperty("evidence");
+    expect(f.pending()).toBe(0);
+    expect(f.projected()).toBe(1);
+  });
+}
+
+test("compact liveOnly propagates cancellation at the pending flow read", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const flows = f.sources.flows!;
+  const prepare = flows.forLiveness!;
+  flows.forLiveness = async options => {
+    const pending = await prepare(options);
+    expect(pending).toMatchObject({ pending: true });
+    controller.abort(new DOMException("caller left during flow preparation", "AbortError"));
+    return pending;
+  };
+  f.db.exec("BEGIN IMMEDIATE");
+  try {
+    await expect(f.bindings.agent_activity({ compact: true, liveOnly: true }, { signal: controller.signal }))
+      .rejects.toThrow("caller left during flow preparation");
+    expect(f.pending()).toBe(1);
+    expect(f.journaled()).toBe(0);
+  } finally {
+    f.db.exec("ROLLBACK");
+  }
 });
 
 for (const target of [{ conversationId: "conversation_inventory" }, { transcriptPath: "/sessions/inventory.jsonl" }, { path: "/sessions/inventory.jsonl" }]) {
