@@ -2097,7 +2097,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (message.parent_tool_use_id != null || message.agent_id != null) return;
     const prior = this.deliveries.map(state => state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary).find(proof => proof?.resultUuid === message.uuid);
     if (prior) {
-      if ("inputUuids" in prior && JSON.stringify(prior.inputUuids) !== JSON.stringify(message.user_message_uuids)) this.nativeUncertain = this.nativeProtocolUncertain = true;
+      if ("inputUuids" in prior && JSON.stringify(prior.inputUuids) !== JSON.stringify(message.user_message_uuids)) {
+        this.nativeUncertain = this.nativeProtocolUncertain = true;
+        return;
+      }
+      // A proven result replayed after adoption is history in either writer mode: it names the inputs it
+      // answered and ends a background turn opened on one of them, as acceptResult does without a writer.
+      this.attributeHistoricalResult(message);
+      this.endReplayedTurn(message);
       return;
     }
     // An incomplete incumbent boundary leaves written followers unowned,

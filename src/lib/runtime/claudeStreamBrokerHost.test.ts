@@ -2372,6 +2372,57 @@ describe("ClaudeStreamBrokerHost", () => {
     }
   });
 
+  test.each([
+    { native: false, started: true, order: "answer first" },
+    { native: false, started: false, order: "answer first" },
+    { native: true, started: true, order: "answer first" },
+    { native: true, started: false, order: "answer first" },
+    { native: false, started: true, order: "result first" },
+    { native: true, started: true, order: "result first" },
+  ])("a stored-proof replay after adoption ends once and leaves the host idle (native writer: $native, stored start: $started, $order)", async ({ native, started, order }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-proof-replay-after-"));
+    const sessionId = crypto.randomUUID();
+    const events = new FileRuntimeEventStore(path.join(home, "events"));
+    const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
+    const killSpy = spyOn(process, "kill").mockImplementation(() => true);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const turnId = "confirmed-input";
+      const proof = await seedConfirmedResult(deliveries, sessionId, turnId);
+      events.append(sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      if (started) events.append(sessionId, { kind: "turn-started", turnId, seq: 2 });
+      const { child, adopting } = await adoptWithEarlyFrames(home, sessionId, events, started ? 2 : 1, () => {},
+        nativeExtra(deliveries, native ? "2.1.325" : "2.1.197"), native);
+      host = await adopting;
+      const provenBefore = terminals(home, sessionId).filter(event => event.claudeResultUuid === proof.resultUuid).length;
+      const replayed = crypto.randomUUID();
+      const closing = () => child.emitJson({ type: "result", subtype: "success", session_id: sessionId, uuid: proof.resultUuid,
+        user_message_uuids: [proof.inputUuid], result: "done" });
+      if (order === "result first") closing();
+      child.emitJson(assistantFrame(sessionId, replayed, proof.inputUuid, "replayed"));
+      if (order === "answer first") closing();
+      await handledThroughMarker(child, home, sessionId);
+      expect(await host.health()).toMatchObject({ status: "idle" });
+      const opened = reread(home, sessionId).filter(event => event.kind === "turn-started" && event.turnId !== turnId)
+        .map(event => (event as { turnId: string }).turnId);
+      // Every turn the replay opened ends exactly once, and the proven result stays with the turn that earned it.
+      for (const id of new Set(opened)) expect(terminals(home, sessionId).filter(event => event.turnId === id)).toHaveLength(1);
+      expect(terminals(home, sessionId).filter(event => event.claudeResultUuid === proof.resultUuid)).toHaveLength(provenBefore);
+      expect(killSpy).not.toHaveBeenCalled();
+      // Repeating the replay starts nothing.
+      const before = reread(home, sessionId).filter(event => event.kind === "turn-started").length;
+      child.emitJson(assistantFrame(sessionId, replayed, proof.inputUuid, "replayed"));
+      closing();
+      await handledThroughMarker(child, home, sessionId);
+      expect(reread(home, sessionId).filter(event => event.kind === "turn-started")).toHaveLength(before);
+      expect(await host.health()).toMatchObject({ status: "idle" });
+    } finally {
+      await host?.release();
+      killSpy.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test.each([false, true])("a replay of the last completed assistant and result opens no second turn (native writer: %p)", async native => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-pair-"));
     const sessionId = crypto.randomUUID();
