@@ -3,6 +3,7 @@ import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import fs from "node:fs";
 import path from "node:path";
 import { outboundState } from "./outbound";
+import { relayAnswerSender } from "./relayAnswers";
 
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 
@@ -241,6 +242,7 @@ type SqlMessage = {
   from_name: string | null; from_username: string | null; kind: string; text: string | null;
   reply_to_message_id: number | null; topic_id: number | null; sent_by_conversation_id: string | null; sent_by_unidentified: number;
   file_name: string | null;
+  sent_by_relay?: string | null;
 };
 
 function chatFromSql(row: SqlChat): ChatRow {
@@ -358,6 +360,9 @@ export class TelegramBotStore {
          documents gain the column empty. */
       const messageColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(messages)").all().map((column) => column.name));
       if (!messageColumns.has("file_name")) db.exec("ALTER TABLE messages ADD COLUMN file_name TEXT");
+      /* A relay answer the relay service posted for this installation
+         (`relayAnswers.ts`); null on every other row. */
+      if (!messageColumns.has("sent_by_relay")) db.exec("ALTER TABLE messages ADD COLUMN sent_by_relay TEXT");
       db.exec("CREATE TABLE IF NOT EXISTS sending_bots (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT, connected_at TEXT NOT NULL, token_state TEXT NOT NULL DEFAULT 'ok')");
       db.exec("CREATE TABLE IF NOT EXISTS chat_bots (chat_id TEXT NOT NULL, bot_id TEXT NOT NULL, value_json TEXT NOT NULL, PRIMARY KEY (chat_id, bot_id))");
       for (const [table, column, definition] of [
@@ -831,11 +836,14 @@ export class TelegramBotStore {
     return {
       messages: page.map((row) => {
         const text = row.text === null ? null : row.text.length > options.maxChars ? row.text.slice(0, options.maxChars) : row.text;
+        const relayAnswer = row.direction === "out" ? relayAnswerSender(row.sent_by_relay) : null;
         const sentBy: TelegramBotAttribution | null = row.direction !== "out"
           ? null
-          : row.sent_by_conversation_id ? { conversationId: row.sent_by_conversation_id } : { unidentified: true };
+          : row.sent_by_conversation_id
+            ? { conversationId: row.sent_by_conversation_id, ...(relayAnswer ? { relayAnswer } : {}) }
+            : { unidentified: true, ...(relayAnswer ? { relayAnswer } : {}) };
         return {
-          messageId: row.message_id,
+          messageId: relayAnswer && row.message_id < 0 ? null : row.message_id,
           date: iso(row.date),
           editedAt: row.edited_at === null ? null : iso(row.edited_at),
           direction: row.direction,
