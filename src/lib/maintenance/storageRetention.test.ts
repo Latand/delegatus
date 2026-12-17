@@ -343,9 +343,11 @@ test("an installation-sized tree finishes over successive passes in a child proc
   }
   // The pass runs as the sweep helper runs it: its own process, the real
   // removal, and a clock that moves in real time from the fixture's day. Each
-  // next pass starts when the last one said it may.
+  // next pass starts when the last one said it may. The peak is the child's
+  // own VmHWM: getrusage keeps a forked parent's peak across exec.
   const script = path.join(h.root, "passes.ts");
-  fs.writeFileSync(script, `import { retainStorage } from ${JSON.stringify(path.join(import.meta.dir, "storageRetention.ts"))};
+  fs.writeFileSync(script, `import fs from "node:fs";
+    import { retainStorage } from ${JSON.stringify(path.join(import.meta.dir, "storageRetention.ts"))};
     const [file, roots, base] = process.argv.slice(2);
     const started = Date.now();
     let skipped = 0, passes = 0, removed = 0, last = null;
@@ -357,7 +359,7 @@ test("an installation-sized tree finishes over successive passes in a child proc
       if (last.state === "complete") break;
       skipped += Math.max(0, last.notBefore - now());
     }
-    console.log(JSON.stringify({ passes: passes + 1, removed, state: last.state, errors: last.errors, peakRss: process.resourceUsage().maxRSS * 1024 }));`);
+    console.log(JSON.stringify({ passes: passes + 1, removed, state: last.state, errors: last.errors, peakRss: Number(/^VmHWM:\\s+(\\d+) kB/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? process.resourceUsage().maxRSS) * 1024 }));`);
   const child = Bun.spawn([process.execPath, script, h.file, JSON.stringify(h.storage), String(NOW)], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
   const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect(await child.exited, error).toBe(0);

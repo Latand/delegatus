@@ -4333,7 +4333,8 @@ test("an installation-sized backlog of merged lanes drains over successive slice
   }
   // The helper replaces itself after a reply once its RSS passes the recycle
   // mark, and the next process resumes from the recorded report; this does
-  // the same, so the peak is what one helper process reaches.
+  // the same, so the peak is what one helper process reaches: its own VmHWM,
+  // since getrusage keeps a forked parent's peak across exec.
   const script = path.join(caseDir, "slices.ts"), input = path.join(caseDir, "input.json"), saved = path.join(caseDir, "previous.json");
   fs.writeFileSync(input, JSON.stringify({ pipelines: [...removable, ...open], prs, repository: REPOSITORY }));
   fs.writeFileSync(script, `import fs from "node:fs";
@@ -4360,7 +4361,7 @@ test("an installation-sized backlog of merged lanes drains over successive slice
       rss.push(Math.round(process.memoryUsage.rss() / 1048576));
       if (process.memoryUsage.rss() >= Number(recycleAt)) break;
     }
-    console.log(JSON.stringify({ slices, removed, done, rss, peakRss: process.resourceUsage().maxRSS * 1024 }));`);
+    console.log(JSON.stringify({ slices, removed, done, rss, peakRss: Number(/^VmHWM:\\s+(\\d+) kB/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? process.resourceUsage().maxRSS) * 1024 }));`);
   const helpers: { slices: number; removed: number; done: boolean; rss: number[]; peakRss: number }[] = [];
   for (let helper = 0; helper < 30 && !helpers.at(-1)?.done; helper++) {
     const child = Bun.spawn([process.execPath, script, input, saved, String(SWEEP_RECYCLE_RSS_BYTES)], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });

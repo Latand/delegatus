@@ -2450,7 +2450,7 @@ test("an installation-sized temp sweep over hundreds of hard-linked retained che
       // Directory change times cannot be set back; the sweep reads them three days on.
       now: () => Date.now() + 3 * 86_400_000 });
     console.log(JSON.stringify({ removed: report.removed.length, kept: report.kept, held: (report.held ?? []).slice(0, 3).map(row => row.reason),
-      errors: report.errors, peakRss: process.resourceUsage().maxRSS * 1024 }));`);
+      errors: report.errors, peakRss: Number(/^VmHWM:\\s+(\\d+) kB/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? process.resourceUsage().maxRSS) * 1024 }));`);
   const slices: { removed: number; kept: { deferred: number }; errors: string[]; peakRss: number }[] = [];
   for (let slice = 0; slice < 10; slice++) {
     const child = Bun.spawn([process.execPath, script, root, list], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
