@@ -358,6 +358,9 @@ export interface HeldForRetry {
   cause: string;
   /** What the send waits on meanwhile, for its progress record. */
   waitReason?: DeliveryWaitReason;
+  /** The wait is an orphaned host's grace or held stop, which carries its own
+      deadline: the drain gives the attempt back instead of spending it. */
+  orphanStop?: true;
 }
 
 /** A payload the host the drain reached cannot take (Note 2): never
@@ -1335,7 +1338,14 @@ async function deliverHeldAttempt(
         if (authority !== undefined) return authority;
         return journal ? "delivery-uncertain" : { outcome: "rejected", cause: error.refusal };
       }
-      return heldForRetry(`${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`);
+      const failure = `${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`;
+      /* An orphan with work in flight is stopped when its grace ends, and a
+         refused stop holds the send to its own bound. Nothing was dispatched;
+         the send waits for that stop instead of spending its attempts. */
+      if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding) {
+        return { ...heldForRetry(failure, "recovering-host"), orphanStop: true };
+      }
+      return heldForRetry(failure);
     }
   }
   try {

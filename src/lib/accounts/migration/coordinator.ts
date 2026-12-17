@@ -80,6 +80,9 @@ export interface MigrationPreview {
 export interface HeldDeliveryDeferral {
   outcome: "held";
   cause: string;
+  /** Waiting for an orphaned host's stop, whose grace and refused-stop hold
+      bound it: the attempt claimed for this pass is given back. */
+  orphanStop?: true;
 }
 
 /** A payload the host cannot take, refused before any command (Note 2). */
@@ -1503,7 +1506,15 @@ export async function drainHeldDeliveries(
             /* Either write refused for the lock leaves the send claimed and
                `delivery-uncertain`, reconciled under its original key (Note 1). */
             if (failure) await offLoop(registry, "delivery.settle", operationId, () => registry.recordDeliveryOutcome(settled.id, "failed", failure, "lost"));
-            else await offLoop(registry, "delivery.requeue", operationId, () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined));
+            else {
+              /* The orphan's grace (three minutes) outlasts twelve back-to-back
+                 passes: counting each against the attempt limit failed sends
+                 before the orphan could be stopped. The settlement window above
+                 still bounds the wait. */
+              const refund = typeof outcome === "object" && outcome.orphanStop === true;
+              await offLoop(registry, "delivery.requeue", operationId,
+                () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined, refund));
+            }
           }
         }
         else await offLoop(registry, "delivery.settle", operationId,
