@@ -395,6 +395,33 @@ in this horizontal form only.
   kanban board driver's "wide card" block reads it over `?scenario=stage-chain`
   and records `evidence/stage-chain-branch/`.
 
+## The wide chain owns its line
+
+Visual critic, 2026-12-17 (the next-model mark on stage pills): on the 1440 px
+open card in uk, two next marks made the three-stage chain a few pixels too
+wide to share its row with the age and the way into the stages (the graph
+toggle beside the age keeps its 26 px while it is invisible), so the last
+stage moved to a second line that started with an arrow.
+
+- From 380px `.pb-chain` wraps as a row. `.pb-pills` takes the line first, so a
+  chain whose stages fit the row stays on one line and the work links, the
+  age and the chevron move under it, right-aligned by `.pb-tail`'s
+  `margin-left: auto`. A chain longer than the row takes the full row and
+  wraps inside it; the items after it stand on the line below.
+- No wrapped line starts with an arrow. Units wrap whole, so an arrow stays
+  with the stage it points to. Every arrow is 12px with its 4px margin. The
+  row starts 16px early (`margin-inline-start: -16px`), the first unit (which
+  has no arrow) gives those 16px back, and `.pb-pills` clips everything left of
+  the lane's edge with a `clip-path`, which is exactly the arrow of each unit
+  that starts a line. The clip leaves 3px for a focus ring and the shadow of a
+  selected pill. `wideStageChainFailures` subtracts the first unit's margin
+  from the row's room.
+- The narrow form, the card and screen densities and the pill are unchanged.
+- The kanban board driver's engine-next case reads each pass stage's line and
+  whether the arrow before it is drawn (hit-tested, so a clipped arrow reads
+  as not drawn) on the open card at 1440 and 1000, over a three-stage and a
+  six-stage lane, and records `evidence/engine-next/readings.json`.
+
 ## Deferred — not currently justified
 
 - **The phone board card** (`card` density, `CardLine`). It is one measured
