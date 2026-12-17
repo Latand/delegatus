@@ -18,6 +18,7 @@ import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
 import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
+import { passState, type PassState } from "./maintenance/passLedger";
 import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 
 /**
@@ -1763,15 +1764,30 @@ function readTempSweepReport(): TempSweepReport | null {
   catch { return null; }
 }
 
-/** The minute attempt worker writes its own counters and time, independently
- * of the stray sweep. Older reports may predate these counters. */
-export function attemptTempSweepStatus(): { at: string; removed: number; held: number; deferred: number } | null {
+/** A killed helper cannot write its own failure. A later supervisor stop
+ * or admission refusal supersedes every counter and forecast in that file. */
+export function attemptTempInterruption(at: unknown, state: PassState) {
+  const time = typeof at === "string" && Number.isFinite(Date.parse(at)) ? Date.parse(at) : -Infinity;
+  const { last, waiting } = state;
+  if (waiting && Date.parse(waiting.at) >= time && (!last || Date.parse(waiting.at) >= Date.parse(last.at)))
+    return { at: waiting.at, status: waiting.reason };
+  if (last && last.outcome !== "done" && Date.parse(last.at) >= time)
+    return { at: last.at, status: last.outcome };
+  return null;
+}
+
+export function attemptTempSweepStatus(): { at: string; status?: string; removed?: number; held?: number; deferred?: number } | null {
+  const state = passState("attempt-temp");
   try {
-    const { at, stageScratch } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
-    if (typeof at === "string" && Number.isFinite(Date.parse(at)) && stageScratch
-      && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
-      return { at, removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
-  } catch { /* A missing or unreadable report has no counts for the wake. */ }
+    const { at, stageScratch, status } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    const interrupted = attemptTempInterruption(at, state);
+    if (interrupted) return interrupted;
+    if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return null;
+    if (!stageScratch && (status === "blocked" || status === "failed")) return { at, status };
+    if (stageScratch && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
+      return { at, ...(status === "partial" || status === "failed" ? { status } : {}),
+        removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
+  } catch { return attemptTempInterruption(null, state); }
   return null;
 }
 

@@ -196,6 +196,36 @@ interface LockOwner {
   startIdentity: string | null;
   token: string;
   role?: string;
+  sweepFence?: string;
+}
+
+// The sweep journal is shared by the helper and recorded-check writers,
+// sometimes in different PID namespaces. Its FIFO ticket and lock are hard
+// links to the same inode. Publish only after locking that inode and keep
+// the descriptor through release. A dead process drops both claims together.
+async function recoverSweepTicket(file: string) {
+  const { tryLockFenceExclusive } = await import("../../runtime-host/fenceLock");
+  try {
+    const before = await fsp.lstat(file, { bigint: true });
+    if (!before.isFile() || before.size > BigInt(4096)) return;
+    const handle = await fsp.open(file, "r+");
+    try {
+      const lease = tryLockFenceExclusive({ fd: handle.fd, filename: file });
+      if (!lease) return;
+      try {
+        const stat = await handle.stat({ bigint: true });
+        if (before.dev !== stat.dev || before.ino !== stat.ino) return;
+        const owner = JSON.parse(await handle.readFile("utf8")) as LockOwner;
+        // A legacy or damaged claim carries no kernel ownership evidence.
+        if (owner?.sweepFence !== `kernel-v1:${stat.dev}:${stat.ino}` || typeof owner.token !== "string"
+          || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(owner.token)
+          || !(owner.startIdentity === null || typeof owner.startIdentity === "string")
+          || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return;
+        const current = await fsp.lstat(file, { bigint: true });
+        if (current.isFile() && current.dev === stat.dev && current.ino === stat.ino) await fsp.unlink(file);
+      } finally { lease.release(); }
+    } finally { await handle.close(); }
+  } catch { /* Missing, unreadable and replaced names give no authority. */ }
 }
 
 interface LockTicket {
@@ -290,6 +320,7 @@ function ownerFileStale(mtimeMs: number): boolean {
 function ownerIsStale(ownerPath: string, creator: number | null = null): boolean {
   try {
     const previous = JSON.parse(fs.readFileSync(ownerPath, "utf8")) as { pid?: unknown; startIdentity?: unknown };
+    if (previous && typeof previous === "object" && "sweepFence" in previous) return false;
     if (typeof previous.pid === "number" && Number.isInteger(previous.pid) && previous.pid > 0) {
       const identity = typeof previous.startIdentity === "string" ? previous.startIdentity : null;
       if (!procBackend.pidAlive(previous.pid)) return true;
@@ -508,7 +539,7 @@ export async function withFileTransaction<T>(filePath: string, busyMessage: stri
 
 /** Async filesystem admission for paths whose publication must not perform
  * synchronous filesystem work on the Viewer loop. */
-export async function withFileTransactionAsync<T>(filePath: string, busyMessage: string, operation: () => Promise<T> | T, options: { waitMs?: number; label?: string; signal?: AbortSignal } = {}): Promise<T> {
+export async function withFileTransactionAsync<T>(filePath: string, busyMessage: string, operation: () => Promise<T> | T, options: { waitMs?: number; label?: string; signal?: AbortSignal; sweep?: true } = {}): Promise<T> {
   options.signal?.throwIfAborted();
   const startedAt = performance.now();
   let waited = false;
@@ -517,6 +548,8 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
   const inProcessPath = transactionPath(filePath);
   const inProcessActive = activeAsyncTransactions.get(inProcessPath) ?? 0;
   let callSiteStack: string | undefined = inProcessActive > 0 ? new Error().stack : undefined;
+  let sweepHandle: import("node:fs/promises").FileHandle | undefined;
+  let fence: import("../../runtime-host/fenceLock").HeldFenceLock | undefined;
   activeAsyncTransactions.set(inProcessPath, inProcessActive + 1);
   try {
   const lockPath = `${filePath}.write-lock`;
@@ -526,16 +559,27 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
   const owner: LockOwner = { pid: process.pid, startIdentity: await processIdentityAsync(process.pid), token: crypto.randomUUID(), role: normalizeBlockingWaitHolderKind(blockingWaitRole(), "unowned") };
   const ticketPath = path.join(queuePath, `${String(fileTransactionClock()).padStart(16, "0")}-${process.pid}-${crypto.randomUUID()}.json`);
   const ticket = { lockPath, queuePath, owner, ticketPath };
-  const handle = await fsp.open(ticketPath, "wx", 0o600);
+  const sweep = path.basename(filePath) === "attempt-temp.sqlite.sweep" || options.sweep === true;
+  const draft = sweep ? ticketPath + ".pending" : ticketPath;
+  const handle = await fsp.open(draft, "wx", 0o600);
   try {
     try {
+      if (sweep) {
+        sweepHandle = handle;
+        const { tryLockFenceExclusive } = await import("../../runtime-host/fenceLock");
+        fence = tryLockFenceExclusive({ fd: handle.fd, filename: draft }) ?? undefined;
+        if (!fence) throw new FileTransactionBusyError(busyMessage);
+        const stat = await handle.stat({ bigint: true });
+        owner.sweepFence = `kernel-v1:${stat.dev}:${stat.ino}`;
+      }
       await handle.writeFile(JSON.stringify(owner));
       await handle.sync();
+      if (sweep) await fsp.rename(draft, ticketPath);
     } finally {
-      await handle.close();
+      if (!sweep) await handle.close();
     }
   } catch (error) {
-    await fsp.rm(ticketPath, { force: true });
+    await fsp.rm(draft, { force: true });
     throw error;
   }
 
@@ -560,12 +604,24 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
   const removeOwnedAsync = async (ownerPath: string, token: string) => {
     try {
       const value = JSON.parse(await fsp.readFile(ownerPath, "utf8")) as { token?: unknown };
+      if (sweep) {
+        const stat = await fsp.lstat(ownerPath, { bigint: true });
+        if (!stat.isFile() || owner.sweepFence !== `kernel-v1:${stat.dev}:${stat.ino}`) return;
+      }
       if (value.token === token) await fsp.rm(ownerPath, { force: true });
     } catch { /* The owner exited or another contender recovered its stale record. */ }
   };
   const firstLiveTicketAsync = async (): Promise<string | null> => {
     for (const entry of (await fsp.readdir(queuePath)).filter(name => name.endsWith(".json")).sort()) {
       const candidate = path.join(queuePath, entry);
+      if (sweep) {
+        if (performance.now() >= deadline || options.signal?.aborted) return null;
+        if (candidate === ticketPath) return candidate;
+        await recoverSweepTicket(candidate);
+        try { await fsp.lstat(candidate); return candidate; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        continue;
+      }
       const creator = ticketCreator(candidate);
       if (await ownerIsStaleAsync(candidate, creator)) await fsp.rm(candidate, { force: true });
       else {
@@ -579,10 +635,15 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
     if (await firstLiveTicketAsync() !== ticketPath) return false;
     try {
       await fsp.link(ticketPath, lockPath);
+      if (sweep) {
+        const stat = await fsp.lstat(lockPath, { bigint: true });
+        if (!stat.isFile() || owner.sweepFence !== `kernel-v1:${stat.dev}:${stat.ino}`) throw new FileTransactionBusyError(busyMessage);
+      }
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (await ownerIsStaleAsync(lockPath)) await fsp.rm(lockPath, { force: true });
+      if (sweep) await recoverSweepTicket(lockPath);
+      else if (await ownerIsStaleAsync(lockPath)) await fsp.rm(lockPath, { force: true });
       return false;
     }
   };
@@ -645,5 +706,8 @@ export async function withFileTransactionAsync<T>(filePath: string, busyMessage:
     const remaining = (activeAsyncTransactions.get(inProcessPath) ?? 1) - 1;
     if (remaining > 0) activeAsyncTransactions.set(inProcessPath, remaining);
     else activeAsyncTransactions.delete(inProcessPath);
+    if (sweepHandle) {
+      try { fence?.release(); } finally { await sweepHandle.close(); }
+    }
   }
 }

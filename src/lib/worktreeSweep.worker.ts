@@ -119,7 +119,9 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     return runApprovedAttemptTempSweep(request.approval, { scan: directories => scanProcesses("/proc", directories) });
   }
   if (request.kind === "attempt-temp") {
-    return runAttemptTempSweep({ scan: directories => scanProcesses("/proc", directories) });
+    const report = await runAttemptTempSweep({ scan: directories => scanProcesses("/proc", directories) });
+    if (!report && tempSweepMode()) throw new SweepWalkDeferred(pause() ? "memory" : "busy");
+    return report;
   }
   if (request.kind === "temp") {
     // This sweep keeps no cursor, so it pauses for the machine's memory alone:

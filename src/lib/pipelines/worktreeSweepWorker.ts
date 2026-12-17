@@ -422,7 +422,7 @@ const shared = globalThis as typeof globalThis & {
 };
 function worker() { return shared.__delegatusWorktreeSweepWorker ??= new WorktreeSweepWorker(); }
 
-type Tally = Pick<PassResult, "removed" | "errors" | "deferred" | "termination">;
+type Tally = Pick<PassResult, "removed" | "errors" | "deferred" | "termination"> & { observationErrors?: number };
 /**
  * The scheduled sweeps. A job waiting out its back-off is not started; a pass
  * that removed nothing and failed, or was ended at a cap, starts the next
@@ -447,9 +447,14 @@ export async function scheduledSweep<T>(kind: MaintenancePassKind, run: () => Pr
   const startedAt = now();
   const record = (tally: Tally, outcome: PassResult["outcome"]) => {
     const peak = ports.peak?.() ?? null;
-    recordPass(kind, { at: new Date(now()).toISOString(), outcome, ...tally,
+    // Surface incomplete observations without treating a safety hold as a
+    // failed removal. The next page must still get its ordinary turn.
+    const { observationErrors = 0, ...counts } = tally;
+    recordPass(kind, { at: new Date(now()).toISOString(), outcome, ...counts,
+      errors: counts.errors + observationErrors,
       durationMs: Math.round(ports.walked?.() ?? Math.max(0, now() - startedAt)),
-      ...(peak === null ? {} : { peakRssBytes: peak }) });
+      ...(peak === null ? {} : { peakRssBytes: peak }) },
+      { backoff: outcome !== "done" || tally.errors > 0 });
   };
   let report: T;
   try { report = await run(); }
@@ -502,9 +507,10 @@ export function runAttemptTempSweepOffThread() {
 }
 export function attemptTempTally(report: SweepResult): Tally | null {
   if (!report) return null;
-  const tick = report as { removed: number; errors?: number; copies?: { removed: number; errors: number };
+  const tick = report as { removed: number; mode?: string; errors?: number; observationErrors?: number; copies?: { removed: number; errors: number };
     unregistered?: { removed: number; finishedInterrupted: number } | null };
-  return { removed: tick.removed + (tick.copies?.removed ?? 0) + (tick.unregistered?.removed ?? 0) + (tick.unregistered?.finishedInterrupted ?? 0),
+  return { removed: tick.mode === "dry-run" ? 0 : tick.removed + (tick.copies?.removed ?? 0) + (tick.unregistered?.removed ?? 0) + (tick.unregistered?.finishedInterrupted ?? 0),
+    ...(tick.observationErrors ? { observationErrors: tick.observationErrors } : {}),
     errors: (tick.errors ?? 0) + (tick.copies?.errors ?? 0) };
 }
 export function runTemporaryDataMaintenanceOffThread() {

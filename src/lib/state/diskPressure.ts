@@ -7,7 +7,8 @@ import { createHash } from "node:crypto";
 
 import { stateDir, statePath } from "@/lib/configDir";
 // eslint-disable-next-line no-restricted-imports -- The leased disk-pressure helper scans processes; injected ports keep direct test reads available.
-import { isOwnedTempConsumerName, ownTempRoots, discoverSweepRoots, type TempSweepRoot } from "@/lib/tempSweep";
+import { attemptTempInterruption, isOwnedTempConsumerName, ownTempRoots, discoverSweepRoots, type TempSweepRoot } from "@/lib/tempSweep";
+import { readPassState } from "@/lib/maintenance/passLedger";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { attemptTempConfigParent } from "@/lib/runtime/attemptTempPaths";
@@ -550,9 +551,15 @@ export async function readDiskPressureInHelper(ports: {
         if (target.pressure.episode !== episode) return;
         let ledgerBytes = 0, attemptCategory = "Тимчасові дані агентів";
         try {
+          const lastPass = await readPassState("attempt-temp");
           const attempt = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
-          ledgerBytes = attempt.bytes || 0; attemptCategory = attemptRetentionCategory(attempt.retention);
+          if (!attemptTempInterruption(attempt.at, lastPass)
+            && Number.isFinite(attempt.bytes) && attempt.bytes >= 0) {
+            ledgerBytes = attempt.bytes;
+            attemptCategory = attemptRetentionCategory(attempt.retention);
+          }
         } catch { /* No measured ledger yet. */ }
+        if (target.pressure.episode !== episode) return;
         const kept = readWorktreeSweepReport()?.kept ?? [];
         const worktreeKinds = new Map<string, number>();
         for (const row of kept) worktreeKinds.set(row.reason, (worktreeKinds.get(row.reason) ?? 0) + (row.bytes ?? 0));

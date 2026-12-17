@@ -1,0 +1,369 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { statePath } from "@/lib/configDir";
+import { passState, recordPass, recordWaiting, resetPassLedgerForTests } from "@/lib/maintenance/passLedger";
+import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
+import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
+import { attemptTempTally, scheduledSweep } from "@/lib/pipelines/worktreeSweepWorker";
+import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
+import { FileTransactionBusyError, withFileTransactionAsync } from "@/lib/state/fileTransaction";
+import { attemptTempSweepStatus } from "@/lib/tempSweep";
+import { attemptTempRemaining, ATTEMPT_TEMP_REPLY_MARGIN_MS, sweepMonotonicNow, withAttemptTempDeadline } from "./attemptTempDeadline";
+import * as filesystem from "./attemptTempFilesystem";
+import { ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS } from "./attemptScratchPolicy";
+import { attemptTempConfigParent } from "./attemptTempPaths";
+import { runAttemptTempSweep } from "./attemptTempProduction";
+import { AttemptTempStore, scheduledRootWindow } from "./attemptTempRetention";
+import { finishedLane } from "./attemptTempRetention.testSupport";
+import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
+
+const NOW = Date.UTC(2035, 0, 15), DAY = 86_400_000;
+const env = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" } as const;
+const ports = { availableBytes: () => 400e9, scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true };
+const prior = { HOME: process.env.HOME, LLV_STATE_DIR: process.env.LLV_STATE_DIR };
+let root: string, now: number;
+const restore: (() => void)[] = [];
+beforeEach(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "scratch-progress-")));
+  process.env.HOME = root;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  fs.mkdirSync(statePath(), { recursive: true });
+  now = NOW;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  restore.push(() => clock.mockRestore());
+});
+afterEach(() => {
+  for (const reset of restore.splice(0).reverse()) reset();
+  removeKeepMarkers();
+  closeAgentRegistryForTests();
+  resetPassLedgerForTests();
+  for (const [key, value] of Object.entries(prior)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+const report = () => JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+function register(store: AttemptTempStore, names: string[], expired = true) {
+  const directories = names.map(name => path.join(attemptTempConfigParent(), "llv-stage-config-" + name.padStart(6, "0")));
+  for (const directory of directories) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  store.register(...directories.map(directory => ({ directory, launchId: path.basename(directory),
+    pipelineId: "retention-lane", retainUntilClose: true, createdAt: NOW - 5 * DAY })));
+  if (expired) for (const directory of directories) {
+    store.retainRoot(directory, NOW - 3 * DAY + ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
+    store.measure(directory, 4096, now);
+  }
+  return directories;
+}
+
+test("the production allocation worker gets one bounded page and rotates past an empty reply under churn", async () => {
+  const lane = finishedLane(root, new Date(NOW - DAY).toISOString());
+  lane.state = "running";
+  savePipelines([lane]);
+  const store = new AttemptTempStore();
+  const pages: string[][] = [];
+  const sample = spyOn(filesystem, "measureAttemptAllocations").mockImplementation(async directories => {
+    pages.push([...directories]);
+    if (pages.length === 1) return new Map();
+    return new Map(directories.map(directory => [directory, { identity: store.owner(directory)!.identity, bytes: 8192, links: [] }]));
+  });
+  try {
+    const directories = register(store, Array.from({ length: 2048 }, (_, i) => String(i)), false);
+    await runAttemptTempSweep(ports, env);
+    expect(pages[0]).toEqual(directories.slice(0, 64));
+    expect(store.owner(directories[0]!)).toMatchObject({ measuredAt: 0, allocationAttemptAt: NOW });
+    expect(store.owner(directories[1]!)!.allocationAttemptAt).toBe(0);
+    for (let tick = 1; tick <= 32; tick++) {
+      now += 61_000;
+      const [arrival] = register(store, ["x" + tick], false);
+      store.forget(arrival!);
+      const result = await runAttemptTempSweep(ports, env);
+      expect(result?.removed).toBe(0);
+      expect(pages[tick]!.length).toBeLessThanOrEqual(64);
+    }
+    expect(pages.slice(1).flat()).toEqual(directories.slice(1));
+    expect(store.owner(directories.at(-1)!)!.bytes).toBe(8192);
+    expect(directories.every(directory => fs.existsSync(directory))).toBeTrue();
+  } finally { sample.mockRestore(); store.close(); }
+}, 120_000);
+
+test("a bounded expiry round wraps to a newly due earlier root despite later arrivals across a helper restart", async () => {
+  const lane = finishedLane(root, new Date(NOW - 3 * DAY).toISOString());
+  savePipelines([lane]);
+  const store = new AttemptTempStore();
+  let target: string, prefix: string;
+  try {
+    store.upgradeScratchRetention();
+    [target, prefix] = register(store, ["000001", "000002"]) as [string, string];
+    store.defer(target, NOW + 60_000);
+    const first = store.routineDue(now, 1)[0]!;
+    expect(first.directory).toBe(prefix);
+    store.checkpointRoutine(first);
+    store.checkpointOverCap(store.overCapPage(now, 1)[0]!);
+    plantKeepMarker(path.join(prefix, ".delegatus-keep"));
+    const arrivals = register(store, Array.from({ length: 48 }, (_, i) => String(i + 10)));
+    for (const directory of arrivals) plantKeepMarker(path.join(directory, ".delegatus-keep"));
+    now += 61_000;
+    expect(store.overCapPage(now, 1)).toEqual([]);
+  } finally { store.close(); }
+  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
+    "--production-report", String(now), "--fixture-container-inventory"], { stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(code, err).toBe(0);
+  const tick = JSON.parse(out.trim().split("\n").at(-1)!);
+  expect(tick.outcomes[0]).toMatchObject({ directory: target, reasonCode: "retired" });
+  expect(tick).toMatchObject({ checked: 32, removed: 1, status: "partial" });
+  expect(fs.existsSync(target)).toBeFalse();
+  expect(fs.existsSync(prefix)).toBeTrue();
+  expect(fs.readdirSync(attemptTempConfigParent()).filter(name => name.startsWith("llv-stage-config-"))).toHaveLength(49);
+}, 45_000);
+
+test("expensive unknown roots spend their windows once before a safe suffix gets its turn", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  store.upgradeScratchRetention();
+  const [first, second, safe, active, pinned] = register(store, ["1", "2", "3", "4", "5"]) as [string, string, string, string, string];
+  for (const directory of [first, second]) store.measure(directory, 0, now);
+  plantKeepMarker(path.join(pinned, ".delegatus-keep"));
+  let elapsed = 0;
+  const clock = spyOn(process.hrtime, "bigint").mockImplementation(() => BigInt(elapsed) * BigInt(1_000_000));
+  const visits: string[] = [];
+  const sample = spyOn(filesystem, "measureAttemptAllocations").mockResolvedValue(new Map());
+  const measure = spyOn(filesystem, "measureAttemptAllocation").mockImplementation(async directory => {
+    visits.push(directory);
+    if (directory === first || directory === second) {
+      elapsed += Math.ceil(attemptTempRemaining());
+      return { bytes: 0, unreadable: true };
+    }
+    return { bytes: 4096, unreadable: false };
+  });
+  try {
+    const tick = () => runAttemptTempSweep({ ...ports,
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [active] }] }),
+      references: async original => original !== active,
+    }, env);
+    expect(await tick()).toMatchObject({ durationMs: 30_000, removed: 0, status: "partial" });
+    expect(visits).toEqual([first]);
+    now += 61_000;
+    expect(await tick()).toMatchObject({ durationMs: 30_000, removed: 1, status: "partial" });
+    expect(visits.slice(0, 3)).toEqual([first, second, safe]);
+    expect(fs.existsSync(safe)).toBeFalse();
+    expect([first, second, active, pinned].every(directory => fs.existsSync(directory))).toBeTrue();
+    expect(report().stageScratch).toEqual({ removed: 1, held: 2, deferred: 1 });
+  } finally { measure.mockRestore(); sample.mockRestore(); clock.mockRestore(); store.close(); }
+}, 30_000);
+
+test("a changed release binding during the reference read prevents dispatch", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  let changed = false;
+  try {
+    const result = await runAttemptTempSweep({ ...ports, references: async () => {
+      if (!changed) { changed = true; store.release(directory); }
+      return true;
+    } }, env);
+    expect(changed).toBeTrue();
+    expect(result?.removed).toBe(0);
+    expect(fs.existsSync(directory)).toBeTrue();
+    expect(store.owner(directory)?.released).toBe(1);
+  } finally { store.close(); }
+});
+
+test("unverified allocation and process reads keep both roots and publish current failures without delaying the next page", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [opaque, uncertain] = register(store, ["000001", "000002"]) as [string, string];
+  const measure = spyOn(filesystem, "measureAttemptAllocation").mockImplementation(async directory =>
+    ({ bytes: 4096, unreadable: directory === opaque }));
+  let references = 0;
+  try {
+    const run = () => runAttemptTempSweep({ ...ports, scan: () => ({ ...ports.scan(), unverified: true }),
+      references: async () => { references++; return true; } }, { ...env, LLV_ATTEMPT_TEMP_CAP_BYTES: "1" });
+    await scheduledSweep("attempt-temp", run, { now: () => now, tally: attemptTempTally, waiting: () => null });
+    expect(report()).toMatchObject({ status: "partial", condition: { overCap: true, failing: true }, observationErrors: 2,
+      stageScratch: { held: 2, removed: 0 }, reclaimedBytes: 0 });
+    expect(report().outcomes.map((row: { reasonCode: string }) => row.reasonCode)).toEqual(["allocation_incomplete", "process_scan_unverified"]);
+    expect(passState("attempt-temp")).toMatchObject({ notBefore: null, last: { errors: 2, removed: 0 } });
+    expect(references).toBe(0);
+    expect([opaque, uncertain].every(directory => fs.existsSync(directory))).toBeTrue();
+    now += 31 * 60_000;
+    expect(scheduledRootWindow(store.due(now, 1, true)[0]!)).toBe(30_000);
+    measure.mockRestore();
+    const completed = await runAttemptTempSweep(ports, env);
+    expect(completed).toMatchObject({ status: "completed", removed: 2 });
+    expect(report()).toMatchObject({ at: new Date(now).toISOString(), condition: { failing: false }, observationErrors: 0 });
+    expect(attemptTempSweepStatus()).toMatchObject({ removed: 2, held: 0, deferred: 0 });
+  } finally { measure.mockRestore(); store.close(); }
+}, 30_000);
+
+test("an expired tick, a failed open and a later supervisor stop never replay old success counters", async () => {
+  const file = statePath("attempt-temp-report.json");
+  fs.writeFileSync(file, JSON.stringify({ at: new Date(NOW - DAY).toISOString(), stageScratch: { removed: 42, held: 0, deferred: 0 } }));
+  const monotonic = spyOn(process.hrtime, "bigint").mockReturnValue(BigInt(0));
+  restore.push(() => monotonic.mockRestore());
+  let scans = 0;
+  expect(await withAttemptTempDeadline(ATTEMPT_TEMP_REPLY_MARGIN_MS, () => runAttemptTempSweep({
+    ...ports, scan: () => { scans++; return ports.scan(); },
+  }, env))).toBeNull();
+  expect(scans).toBe(0);
+  expect(report()).toMatchObject({ at: new Date(now).toISOString(), status: "blocked", durationMs: 0, reason: "budget" });
+  expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "blocked" });
+  now += 60_000;
+  fs.mkdirSync(statePath("attempt-temp.sqlite"));
+  await expect(runAttemptTempSweep(ports, env)).rejects.toThrow();
+  expect(report()).toMatchObject({ at: new Date(now).toISOString(), status: "failed", condition: { failing: true } });
+  fs.rmdirSync(statePath("attempt-temp.sqlite"));
+  now += 60_000;
+  await runAttemptTempSweep(ports, env);
+  expect(report().status).toBe("completed");
+  now += 60_000;
+  recordPass("attempt-temp", { at: new Date(now).toISOString(), removed: 0, errors: 1, outcome: "memory-cap" });
+  expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "memory-cap" });
+  now += 60_000;
+  recordWaiting("attempt-temp", "busy", new Date(now).toISOString());
+  expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "busy" });
+});
+
+test("busy admission replaces previous counts and a preview records no physical removal", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  const monotonic = spyOn(process.hrtime, "bigint").mockReturnValue(BigInt(0));
+  let scans = 0;
+  try {
+    fs.writeFileSync(statePath("attempt-temp-report.json"), JSON.stringify({
+      at: new Date(NOW - DAY).toISOString(), stageScratch: { removed: 99, held: 0, deferred: 0 } }));
+    await withFileTransactionAsync(store.filename + ".sweep", "recorded-check handoff", async () => {
+      const result = await withAttemptTempDeadline(ATTEMPT_TEMP_REPLY_MARGIN_MS + 150, () =>
+        runAttemptTempSweep({ ...ports, scan: () => { scans++; return ports.scan(); } }, env));
+      expect(result).toBeNull();
+      expect(scans).toBe(0);
+      expect(report()).toMatchObject({ status: "blocked", reason: "busy", condition: { overCap: null } });
+      expect(attemptTempSweepStatus()).toEqual({ at: new Date(now).toISOString(), status: "blocked" });
+    });
+    now += 60_000;
+    const preview = await runAttemptTempSweep(ports, { ...env, LLV_TEMP_SWEEP: "dry-run" });
+    expect(preview).toMatchObject({ mode: "dry-run", removed: 1, stageScratch: { removed: 0 } });
+    expect(attemptTempTally(preview)?.removed).toBe(0);
+    expect(fs.existsSync(directory)).toBeTrue();
+    expect(store.owner(directory)).not.toBeNull();
+  } finally { monotonic.mockRestore(); store.close(); }
+}, 15_000);
+
+test("the sweep lock survives a conflicting PID identity and serializes recorded custody", async () => {
+  const file = statePath("attempt-temp.sqlite.sweep"), lock = file + ".write-lock";
+  let calls = 0;
+  await withFileTransactionAsync(file, "attempt-temp sweep admission", async () => {
+    const owner = JSON.parse(fs.readFileSync(lock, "utf8"));
+    fs.writeFileSync(lock, JSON.stringify({ ...owner, startIdentity: "another-namespace" }));
+    await expect(withFileTransactionAsync(file, "recorded-check handoff", () => calls++, { waitMs: 150 }))
+      .rejects.toBeInstanceOf(FileTransactionBusyError);
+    expect(JSON.parse(fs.readFileSync(lock, "utf8")).token).toBe(owner.token);
+  });
+  expect(calls).toBe(0);
+  await withFileTransactionAsync(file, "recorded-check acknowledgement", () => calls++);
+  expect(calls).toBe(1);
+});
+
+test("legacy, malformed and copied claims without kernel proof remain untouched", async () => {
+  const file = statePath("attempt-temp.sqlite.sweep"), lock = file + ".write-lock";
+  for (const raw of ["{", JSON.stringify({ pid: 2147483646, startIdentity: null, token: "old" }),
+    JSON.stringify({ pid: 2147483646, sweepFence: "kernel-v1:1:1", token: "0".repeat(36) })]) {
+    fs.writeFileSync(lock, raw);
+    fs.utimesSync(lock, 1, 1);
+    await expect(withFileTransactionAsync(file, "attempt-temp sweep admission", () => true, { waitMs: 150 }))
+      .rejects.toBeInstanceOf(FileTransactionBusyError);
+    expect(fs.readFileSync(lock, "utf8")).toBe(raw);
+  }
+});
+
+test("two successors recover the same ended writer once despite PID reuse", async () => {
+  const file = statePath("attempt-temp.sqlite.sweep"), lock = file + ".write-lock";
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { withFileTransactionAsync } from ${JSON.stringify(path.join(import.meta.dir, "../state/fileTransaction.ts"))};
+    await withFileTransactionAsync(${JSON.stringify(file)}, "recorded-check handoff", () => process.exit(17));
+  `], { stdout: "ignore", stderr: "pipe" });
+  expect(await child.exited, await new Response(child.stderr).text()).toBe(17);
+  const owner = JSON.parse(fs.readFileSync(lock, "utf8"));
+  fs.writeFileSync(lock, JSON.stringify({ ...owner, pid: process.pid, startIdentity: null }));
+  let active = 0, peak = 0, writes = 0;
+  const enter = () => withFileTransactionAsync(file, "attempt-temp sweep admission", async () => {
+    peak = Math.max(peak, ++active);
+    try { await fs.promises.stat(lock); writes++; } finally { active--; }
+  }, { waitMs: 1500 });
+  const results = await Promise.allSettled([enter(), enter()]);
+  expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled"]);
+  expect([peak, writes]).toEqual([1, 2]);
+  expect(fs.existsSync(lock)).toBeFalse();
+  expect(fs.readdirSync(file + ".write-locks")).toEqual([]);
+}, 10_000);
+
+test("a large ledger finishes over bounded ticks when every helper reaches its memory yield mark mid-page", async () => {
+  // Every root is in the ledger; one in 25 belongs to the finished lane and
+  // is due, the rest to an open lane whose checkout was never established.
+  const lane = finishedLane(root, new Date(NOW - 3 * DAY).toISOString()), openRepo = path.join(root, "open-repo");
+  fs.mkdirSync(openRepo);
+  savePipelines([lane, { ...lane, ...pipelineIdentity("open-lane", lane.task, openRepo), id: "open-lane", repoDir: openRepo,
+    state: "running", closedAt: null }]);
+  const store = new AttemptTempStore();
+  store.upgradeScratchRetention();
+  const names = Array.from({ length: 1200 }, (_, i) => String(i));
+  const due = register(store, names.filter((_, i) => i % 25 === 3));
+  const open = names.filter((_, i) => i % 25 !== 3).map(name => path.join(attemptTempConfigParent(), "llv-stage-config-" + name.padStart(6, "0")));
+  for (const directory of open) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  store.register(...open.map(directory => ({ directory, launchId: path.basename(directory), pipelineId: "open-lane",
+    retainUntilClose: true, createdAt: NOW - 5 * DAY })));
+  for (const directory of open) store.measure(directory, 4096, now);
+  const pinned = new Set(due.filter((_, i) => i % 13 === 5));
+  const active = new Set(due.filter((_, i) => i % 17 === 7));
+  for (const directory of pinned) plantKeepMarker(path.join(directory, ".delegatus-keep"));
+  const eligible = due.filter(directory => !pinned.has(directory) && !active.has(directory));
+  // A deterministic helper: its clock moves only with the work it does, and
+  // its resident size grows with every reference proof until the production
+  // checkpoint (the same constant the walk uses) asks the tick to stop.
+  let elapsed = 0, rss = 0, yields = 0;
+  const clock = spyOn(process.hrtime, "bigint").mockImplementation(() => BigInt(elapsed) * BigInt(1_000_000));
+  const calm = (file: string) => file.endsWith("meminfo") ? "MemTotal: 67108864 kB\nMemAvailable: 60000000 kB\n"
+    : "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+  const MiB = 1024 ** 2, perProof = 6 * MiB, baseline = 300 * MiB;
+  const removedPerTick: number[] = [], tickMs: number[] = [], removedWhenYielded: number[] = [];
+  try {
+    for (let tick = 0; tick < 400 && eligible.some(directory => fs.existsSync(directory)); tick++) {
+      now += 61_000;
+      rss = baseline; // A recycled helper starts below the yield mark.
+      const checkpoint = sweepPressureCheckpoint(true, calm, sweepMonotonicNow, () => rss);
+      let yielded = false;
+      const pause = (at: number) => { const stop = checkpoint(at); if (stop && !yielded) { yielded = true; yields++; } return stop; };
+      const before = eligible.filter(directory => fs.existsSync(directory)).length, wall = performance.now();
+      // A root the mark interrupted mid-visit waits out its proof retry window.
+      const dueBefore = eligible.filter(directory => fs.existsSync(directory) && store.owner(directory)!.checkedAt <= now).length;
+      const result = await withAttemptTempDeadline(sweepMonotonicNow() + 60_000, () => runAttemptTempSweep({ ...ports,
+        scan: () => ({ ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [...active] }] }),
+        references: async original => { elapsed += 300; rss += perProof; return !active.has(original); },
+      }, env), pause);
+      const after = eligible.filter(directory => fs.existsSync(directory)).length;
+      removedPerTick.push(before - after); tickMs.push(Math.round(performance.now() - wall));
+      if (yielded) removedWhenYielded.push(before - after);
+      // No tick that had a due eligible root is wasted, yielded or not.
+      if (dueBefore > 0) expect(before - after).toBeGreaterThan(0);
+      if (tick % 3 === 0) console.error(`[large ledger] tick ${tick}: ${after} eligible left, ${removedPerTick.at(-1)} removed in ${tickMs.at(-1)} ms`);
+      // The helper stops at its mark and records honest, partial counters.
+      expect(rss).toBeLessThan(SWEEP_YIELD_RSS_BYTES + 2 * perProof);
+      if (result) expect(result.removed).toBe(before - after);
+    }
+    console.error(`[large ledger] ${removedPerTick.length} ticks, ${yields} yields, slowest tick ${Math.max(...tickMs)} ms`);
+    expect(eligible.filter(directory => fs.existsSync(directory))).toEqual([]);
+    expect([...pinned, ...active].every(directory => fs.existsSync(directory))).toBeTrue();
+    expect(open.every(directory => fs.existsSync(directory) && store.owner(directory) !== null)).toBeTrue();
+    // The mark stopped many ticks mid-page, and none of those ticks was wasted.
+    expect(yields).toBeGreaterThanOrEqual(5);
+    expect(removedWhenYielded.every(count => count > 0)).toBeTrue();
+    // Bounded: pages of the due set plus one proof retry window for interrupted roots.
+    expect(removedPerTick.length).toBeLessThanOrEqual(Math.ceil(eligible.length / 4) + 20);
+    expect(store.owner(eligible[0]!)).toBeNull();
+  } finally { clock.mockRestore(); store.close(); }
+}, 240_000);

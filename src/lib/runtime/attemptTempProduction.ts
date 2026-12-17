@@ -2,7 +2,7 @@ import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { reclaimOverCapScratch, type OverCapReport } from "./attemptTempOverCap";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
-import { attemptTempEffectiveCapBytes, AttemptTempStore, sweepAttemptTemps,
+import { attemptTempEffectiveCapBytes, AttemptTempStore, skippedExpiryPage, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
 import { loadPipelinesForList, pipelineChangeSource, pipelineRecordReader } from "@/lib/pipelines/store";
 import { laneFinish, FINISHED_LANE_RETENTION_MS } from "@/lib/pipelines/laneFinish";
@@ -127,9 +127,11 @@ export function attemptScratchAuthority(owner: AttemptTempOwner, inventory = new
 export function recordingAttemptTempState(store: AttemptTempStore,
   authority: (owner: AttemptTempOwner, inventory: RepositoryLinkInventory) => Promise<AttemptTempAuthority> = attemptScratchAuthority) {
   return async (owner: AttemptTempOwner, inventory = new RepositoryLinkInventory()): Promise<AttemptTempState> => {
+    const before = store.owner(owner.directory);
     const observed = await authority(owner, inventory);
     const current = store.owner(owner.directory);
-    if (observed.isCurrent() && current?.pipelineId === owner.pipelineId && current.launchId === owner.launchId
+    if (observed.isCurrent() && before && current?.identity === before.identity && current.released === before.released
+      && current.pipelineId === owner.pipelineId && current.launchId === owner.launchId
       && current.createdAt === owner.createdAt && !!current.retainUntilClose === !!owner.retainUntilClose) {
       if (observed.state === "closed" || observed.state === "expired") store.noteRetentionEnd(owner.directory, observed);
       else { store.retainRoot(owner.directory, null); store.rootEligible(owner.directory, false); }
@@ -157,7 +159,7 @@ export async function backfillAttemptTempRetention(store: AttemptTempStore, opti
         const observed = await (options.authority ?? attemptScratchAuthority)(owner);
         // The owner or its ledger binding may have changed while awaiting a read.
         const current = store.owner(owner.directory);
-        if (observed.isCurrent() && current?.identity === owner.identity && (options.audit || current.released)
+        if (observed.isCurrent() && current?.identity === owner.identity && current.released === owner.released && (options.audit || current.released)
           && current.pipelineId === owner.pipelineId && current.launchId === owner.launchId
           && current.createdAt === owner.createdAt && current.retainUntilClose === owner.retainUntilClose) {
           if (observed.state === "closed" || observed.state === "expired") {
@@ -231,8 +233,9 @@ function recordedReport(file: string, mode: TickCondition["mode"]): { condition:
     const report = JSON.parse(fs.readFileSync(file, "utf8")), condition = report?.condition;
     return { condition: condition && typeof condition.overCap === "boolean" && typeof condition.failing === "boolean"
       ? condition : quiet(mode), retention: report?.retention,
-      ...(report?.overCap?.checked === 0 && report.overCap.ended === "budget" && Number.isFinite(report.overCap.capBytes)
-        ? { starvedCap: report.overCap.capBytes } : {}) };
+      ...(Number.isFinite(report?.retryCap) ? { starvedCap: report.retryCap }
+        : !report?.ledReclaim && report?.overCap?.checked === 0 && report.overCap.ended === "budget" && Number.isFinite(report.overCap.capBytes)
+          ? { starvedCap: report.overCap.capBytes } : {}) };
   } catch { /* A missing or unreadable report counts as the quiet condition. */ }
   return { condition: quiet(mode) };
 }
@@ -241,13 +244,25 @@ function recordedReport(file: string, mode: TickCondition["mode"]): { condition:
  * limited to removals, holds, failures and changed forecasts. */
 export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "scan" | "references" | "availableBytes">, env: NodeJS.ProcessEnv = process.env) {
   const mode = tempSweepMode(env);
-  if (!mode || attemptTempRemaining() <= 0) return null;
+  if (!mode) return null;
+  const started = sweepMonotonicNow(), file = statePath("attempt-temp-report.json");
+  const duration = () => Math.max(0, Math.round(sweepMonotonicNow() - started));
+  const previous = recordedReport(file, mode);
+  const progress = { checked: 0, removed: 0, reclaimedBytes: 0 };
+  const interrupt = (reason: "budget" | "busy" | "failed") => {
+    writeJsonDurably(file, { at: new Date(Date.now()).toISOString(), durationMs: duration(),
+      status: reason === "failed" ? "failed" : "blocked", reason, confirmed: progress,
+      condition: { mode, overCap: null, failing: true }, summary: `Attempt scratch sweep interrupted (${reason}).`,
+      retryCap: previous.starvedCap });
+    return null;
+  };
+  if (attemptTempRemaining() <= 0) return interrupt("budget");
   const cpuStarted = process.cpuUsage();
   let store: AttemptTempStore;
   try { store = new AttemptTempStore(); }
   catch (error) {
-    if (!stateDatabaseBusy(error)) throw error;
-    console.error("[attempt temp] deferred: ledger database is locked; retry next tick"); return null;
+    if (!stateDatabaseBusy(error)) { interrupt("failed"); throw error; }
+    return interrupt("busy");
   }
   try {
     let backfill: Awaited<ReturnType<typeof backfillAttemptTempRetention>> = { checked: 0, updated: 0 };
@@ -257,13 +272,21 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     // Unattributed scratch goes before legacy discovery, which can add an
     // ownership marker to a root. Reserve time for registered expiry/reclaim.
     let unregistered: UnregisteredScratchReport | null = null;
+    const incomplete = new Set<string>();
+    let phaseErrors = 0;
     try {
       const budgetMs = attemptTempRemaining() - ROOT_BUDGET_MS;
       if (budgetMs > 0) unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references,
         availableBytes: ports.availableBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
-    } catch (error) { console.error("[attempt temp] unregistered scratch pass failed", attemptTempFailureDetail(error)); }
-    const file = statePath("attempt-temp-report.json");
-    const previous = recordedReport(file, mode);
+      if (!unregistered) incomplete.add(budgetMs > 0 ? "unregistered_busy" : "unregistered_budget");
+      else {
+        progress.removed += unregistered.removed + unregistered.finishedInterrupted;
+        if (unregistered.deferred || unregistered.deferredRoots) incomplete.add("unregistered_deferred");
+      }
+    } catch (error) {
+      phaseErrors++;
+      console.error("[attempt temp] unregistered scratch pass failed", attemptTempFailureDetail(error));
+    }
     const configuredCapBytes = setting(env.LLV_ATTEMPT_TEMP_CAP_BYTES, 100 * 1024 ** 3);
     const rootsStarted = sweepMonotonicNow();
     const options: AttemptTempSweepOptions = {
@@ -274,17 +297,20 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       accountCpuSeconds,
       prepare: async rootRemaining => {
         store.upgradeScratchRetention();
-        const end = sweepMonotonicNow() + Math.min(ALLOCATION_WINDOW_MS, rootRemaining());
+        // Even a shortened tick must reach a registered root. Keep the
+        // normal allocation window for a full tick.
+        const end = sweepMonotonicNow() + Math.min(ALLOCATION_WINDOW_MS, rootRemaining() / 2);
         const feedEnd = Math.min(end, sweepMonotonicNow() + 250);
         scheduleAttemptTempChanges(store, () => feedEnd - sweepMonotonicNow());
         if (attemptScratchAuditDue(store.schedulePosition().auditAfter, Date.now())) {
           const auditEnd = Math.min(end, sweepMonotonicNow() + 350);
           backfill = await backfillAttemptTempRetention(store, { audit: true, remaining: () => auditEnd - sweepMonotonicNow() });
         }
-        const remaining = () => end - sweepMonotonicNow();
-        const due = store.allocationDue(Date.now(), 64), measurable: typeof due = [];
+        const remaining = () => Math.min(rootRemaining(), end - sweepMonotonicNow());
+        if (remaining() <= 0) { incomplete.add("allocation_budget"); return; }
+        const due = store.allocationPage(Date.now(), 64), measurable: typeof due = [];
         for (const [index, owner] of due.entries()) {
-          if (remaining() <= 0) break;
+          if (remaining() <= 0) { incomplete.add("allocation_budget"); break; }
           if (mode === "on" && store.rebindRenumberedRoot(owner)) continue;
           try {
             const before = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
@@ -295,24 +321,27 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
             else store.recordAllocation(owner, null, Date.now() + index, false);
           } catch { store.recordAllocation(owner, null, Date.now() + index, false); }
         }
-        if (measurable.length && remaining() > 0) {
+        if (measurable.length && remaining() <= 0) {
+          // A slow preflight must not pin the same unmeasured prefix.
+          store.recordAllocation(measurable[0]!, null, Date.now(), false);
+          incomplete.add("allocation_budget");
+        } else if (measurable.length) {
           // The worker reports one complete inode sample per operand. Keep
           // samples across timeouts, including links into roots it cannot read.
-          const observed = store.allocationObservationRoots().filter(owner => {
-            try {
-              const current = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
-              return current?.isDirectory() && `${current.dev}:${current.ino}` === owner.identity;
-            } catch { return false; } // Keep the last sample for an unavailable path.
-          });
-          // Only started operands move back. An interrupted root cannot keep
-          // the same unvisited suffix behind it on the next tick.
-          const ordered = observed.sort((a, b) =>
+          const ordered = measurable.sort((a, b) =>
             (a.allocationAttemptAt ?? 0) - (b.allocationAttemptAt ?? 0) || a.directory.localeCompare(b.directory));
           const attemptedAt = Date.now();
           try {
             const observations = await attemptTempFilesystem.measureAttemptAllocations(ordered.map(owner => owner.directory), { budgetMs: Math.max(1, remaining()) });
-            store.recordAllocationPage(ordered, observations, attemptedAt);
+            if (observations.size < ordered.length) incomplete.add("allocation_budget");
+            if (!observations.size || [...observations.values()].includes(null)) incomplete.add("allocation_partial");
+            if (!observations.size) {
+              // No start marker (e.g. spawn or output failure). Rotate one
+              // operand without certifying a sample or skipping its suffix.
+              store.recordAllocation(ordered[0]!, null, attemptedAt, false);
+            } else store.recordAllocationPage(ordered, observations, attemptedAt);
           } catch {
+            incomplete.add("allocation_partial");
             // The attempt time is separate from the last successful sample.
             // Stagger equal-time failures so one oversized root cannot pin the
             // head of the next page indefinitely.
@@ -344,7 +373,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
           onRetired: (count, bytes) => console.log(`[attempt temp] over-cap reclaim retired ${count} directories, ${bytes} attributed bytes`) });
       } catch (error) {
         if (!(error instanceof FileTransactionBusyError) && !stateDatabaseBusy(error)) throw error;
-        console.error("[attempt temp] over-cap reclaim deferred: shared retention ledger is busy; durable position retained");
+        incomplete.add("over_cap_busy");
         return null;
       }
     };
@@ -364,12 +393,38 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       } catch { /* Match the regular sweep: unavailable space uses the configured cap. */ }
       return attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes);
     })(), true) : null;
-    const roots = await sweepAttemptTemps(store, { ...options, runBudgetMs: rootTimeLeft() });
+    const count = (phase: typeof progress) => {
+      progress.checked += phase.checked;
+      if (mode === "on") progress.removed += phase.removed;
+      progress.reclaimedBytes += phase.reclaimedBytes;
+    };
+    if (led) count(led);
+    const expiryBudget = rootTimeLeft();
+    if (expiryBudget <= 0) incomplete.add("expiry_budget");
+    const roots = expiryBudget <= 0 ? skippedExpiryPage(store, options)
+      : await sweepAttemptTemps(store, { ...options, runBudgetMs: expiryBudget }).catch(error => {
+        if (!(error instanceof FileTransactionBusyError) || !led) throw error;
+        incomplete.add("expiry_busy");
+        return skippedExpiryPage(store, options);
+      });
+    count(roots);
+    if (rootTimeLeft() <= 0 || roots.checked >= (roots.rootPageLimit ?? Infinity)) incomplete.add("expiry_budget");
     // A tick that ran the ledger's own pressure pass has already served the cap.
     const followed = !leading && !roots.pressure && roots.bytes > roots.capBytes ? await reclaim(roots.capBytes, false) : null;
-    if (roots.bytes <= roots.capBytes) store.resetOverCap();
+    if (expiryBudget > 0 && !incomplete.has("expiry_busy") && roots.bytes <= roots.capBytes) store.resetOverCap();
     const overCap = led ?? followed;
-    const copies = await sweepEvidenceCopies(store, { ...options, authority: attemptTempAuthority }, { agentCopiesManagedSeparately: true });
+    if (followed) count(followed);
+    if (overCap?.blocked) incomplete.add("over_cap_busy");
+    else if (overCap?.ended === "budget") incomplete.add("over_cap_budget");
+    if (attemptTempRemaining() <= 0) incomplete.add("copies_budget");
+    const copies = await sweepEvidenceCopies(store, { ...options, authority: attemptTempAuthority }, { agentCopiesManagedSeparately: true })
+      .catch(error => {
+        if (error instanceof FileTransactionBusyError || stateDatabaseBusy(error)) incomplete.add("copies_busy");
+        else { incomplete.add("copies_failed"); phaseErrors++; }
+        return { adopted: 0, sourceAttributed: 0, checked: 0, inspected: 0, removed: 0, removedBytes: 0,
+          errors: 0, unattributed: store.unattributedCopies() };
+      });
+    if (mode === "on") progress.removed += copies.removed;
     copies.sourceAttributed += sourceAttributedBeforeRetirement;
     const cpu = process.cpuUsage(cpuStarted);
     const cleanup = store.cleanupMetrics(Date.now(), roots.reclaimedBytes + (overCap?.reclaimedBytes ?? 0),
@@ -391,7 +446,27 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + (unregistered?.held ?? 0),
       deferred: registered.filter(row => row.disposition === "deferred").length + (unregistered?.deferredRoots ?? 0),
     };
-    const report = { ...roots, stageScratch, errors: roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0), copies, backfill,
+    const totals = (kind: typeof registered[number]["disposition"]) => {
+      const rows = registered.filter(row => row.disposition === kind);
+      return { count: rows.length, bytes: rows.reduce((sum, row) => sum + row.bytes, 0) };
+    };
+    const live = totals("live"), evidence = totals("evidence"), operator = totals("operator"), other = totals("held");
+    const deferred = totals("deferred"), failed = totals("failed");
+    const uncertain = new Set(["allocation_incomplete", "process_scan_unverified", "checkout_unreadable", "operator_permissions",
+      "proof_unavailable", "recovery_owner_unknown"]);
+    const observationErrors = registered.filter(row => uncertain.has(row.reasonCode)).length
+      + (unregistered?.kept.process_scan_unverified ?? 0) + Number(roots.spaceError !== null)
+      + Number(incomplete.has("allocation_partial"));
+    if (deferred.count || backfill.deferred) incomplete.add("deferred");
+    if (observationErrors) incomplete.add("unverified");
+    const errors = phaseErrors + roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0);
+    const status = errors || copies.errors ? "failed" : incomplete.size ? "partial" : "completed";
+    const report = { ...roots, stageScratch, errors, observationErrors, copies, backfill, status, mode, ledReclaim: leading,
+      incomplete: [...incomplete], durationMs: duration(), outcomes: registered, blocked: store.blockedRoots(),
+      held: live.count + evidence.count + operator.count + other.count, otherHeldBytes: other.bytes,
+      liveHeld: live.count, liveHeldBytes: live.bytes, operatorHeld: operator.count, operatorHeldBytes: operator.bytes,
+      evidenceHeld: evidence.count, evidenceHeldBytes: evidence.bytes, failedBytes: failed.bytes,
+      deferred: deferred.count, deferredBytes: deferred.bytes,
       checked: roots.checked + (overCap?.checked ?? 0),
       removed: roots.removed + (overCap?.removed ?? 0), removedBytes: roots.removedBytes + (overCap?.removedBytes ?? 0),
       reclaimedBytes: roots.reclaimedBytes + (overCap?.reclaimedBytes ?? 0), rebound: roots.rebound + (overCap?.rebound ?? 0),
@@ -401,7 +476,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       retention: { ...store.retention(Date.now(), options.retentionMs), scratchPeriodDays: ATTEMPT_SCRATCH_RETENTION_MS / 86400000,
         evidencePeriodDays: FINISHED_LANE_RETENTION_MS / 86400000 } };
     const condition: TickCondition = { mode, overCap: report.overCapBytes > 0, ...(report.lowSpace ? { lowSpace: true } : {}),
-      failing: report.errors > 0 || copies.errors > 0 || report.spaceError !== null };
+      failing: status === "failed" || observationErrors > 0 };
     const changed = JSON.stringify(previous.condition) !== JSON.stringify(condition);
     const forecastChanged = previous.retention !== undefined && JSON.stringify(previous.retention) !== JSON.stringify(report.retention);
     const noteworthy = overCap || report.rebound || unregistered?.removed || unregistered?.finishedInterrupted || unregistered?.errors || unregistered?.trigger || unregistered?.deferred
@@ -422,8 +497,8 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + (full && last?.ended !== "complete" ? `Last full pass completed in ${minutes(full.durationMs)} over ${full.ticks} ticks. ` : "");
       const kept = Object.entries(overCap?.held ?? {}).sort((a, b) => b[1].bytes - a[1].bytes || a[0].localeCompare(b[0]))
         .map(([code, row]) => `${row.count} ${code} (${gb(row.bytes)})`).join(", ");
-      const overCapState = !overCap ? "" : overCap.ended === "cleared" ? "the ledger is back under its cap"
-        : overCap.ended === "budget" ? "the next tick continues from here" : "every finished root has been visited";
+      const overCapState = !overCap ? "" : overCap.ended === "cleared" ? (mode === "dry-run" ? "the preview reached the cap" : "reclaim reached its target")
+        : overCap.ended === "budget" ? "the next tick continues from here" : "the scheduled round ended";
       const overCapText = !overCap ? "" : `Over-cap reclaim started ${gb(overCap.startBytes)} against a cap of ${gb(overCap.capBytes)}, visited ${overCap.checked} roots oldest finish first and `
         + `${mode === "dry-run" ? "would remove" : "removed"} ${overCap.removed} (${gb(overCap.removedBytes)}); ${overCapState}`
         + `${report.overCapBytes ? `; still over by ${gb(report.overCapBytes)}` : ""}`
@@ -432,7 +507,8 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       const pathText = `expiry page ${roots.removed} roots (${gb(roots.removedBytes)}), over-cap reclaim ${overCap?.removed ?? 0} roots (${gb(overCap?.removedBytes ?? 0)})`;
       const u = report.unregistered;
       const unregisteredText = u ? unregisteredScratchSummary(u, mode, gb) : "";
-      const summary = passText + overCapText + unregisteredText + `${report.lowSpace ? "Scratch free space is below the working reserve. " : ""}`
+      const summary = `Attempt scratch tick ${status} in ${report.durationMs} ms. ${observationErrors} incomplete observations. `
+        + passText + overCapText + unregisteredText + `${report.lowSpace ? "Scratch free space is below the working reserve. " : ""}`
         + `${report.spaceError ? `Scratch free-space observation failed: ${report.spaceError}. ` : ""}`
         + `This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
         + `budget deferred ${gb(report.deferredBytes)}; held live ${gb(report.liveHeldBytes)}; held by evidence ${gb(report.evidenceHeldBytes)}; `
@@ -441,8 +517,8 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + `automatic copies reclaimed ${gb(copies.removedBytes)}; unattributed copies retained ${gb(copies.unattributed.bytes)}; `
         + `${copies.sourceAttributed} legacy copies matched registered scratch this tick. `
         + "Hold categories describe this page; unexamined allocation still needs classification.";
-      writeJsonDurably(file, { at: new Date().toISOString(), condition, summary, ...report });
-      if (noteworthy) console.log(`[attempt temp] ${mode === "dry-run" ? "would remove" : "removed"} ${report.removed} directories, ${report.removedBytes} bytes `
+      writeJsonDurably(file, { at: new Date(Date.now()).toISOString(), condition, summary, ...report });
+      if (noteworthy) console.log(`[attempt temp] ${status}, ${observationErrors} incomplete observations, ${mode === "dry-run" ? "would remove" : "removed"} ${report.removed} directories, ${report.removedBytes} bytes `
         + `(expiry page ${roots.removed} directories, ${roots.removedBytes} bytes; over-cap reclaim ${overCap?.removed ?? 0} directories, ${overCap?.removedBytes ?? 0} bytes${overCap ? `, ${overCap.checked} visited, ${overCap.ended}${kept ? `, kept ${kept}` : ""}` : ""}); `
         + (report.rebound ? `${report.rebound} roots bound again after a device renumber; ` : "")
         + `${report.deferred} budget deferred (${report.deferredBytes} bytes); ${report.liveHeld} held live (${report.liveHeldBytes} bytes); `
@@ -457,11 +533,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     }
     return report;
   } catch (error) {
-    // Admission can consume the last of the tick before a root was visited.
-    if (error instanceof FileTransactionBusyError && attemptTempRemaining() <= 0) return null;
-    if (stateDatabaseBusy(error)) {
-      console.error("[attempt temp] deferred: shared retention ledger is busy; durable cursor retained"); return null;
-    }
+    if (error instanceof FileTransactionBusyError || stateDatabaseBusy(error))
+      return interrupt(attemptTempRemaining() <= 0 ? "budget" : "busy");
+    interrupt("failed");
     throw error;
   } finally { store.close(); }
 }
