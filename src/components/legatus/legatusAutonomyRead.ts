@@ -17,7 +17,8 @@ import { LEGATUS_LOG_LIMIT, LEGATUS_LOG_MAX_AGE_MS } from "@/lib/prototypeReview
  *    only), the log of answers whose author is Legatus. It pages at most 100
  *    rows, keeps the newest 2,000 rows of the last 90 days and gives no total,
  *    so the count is the pages walked to the end: at most 20 requests, sent
- *    one after the other, and only while the block is open.
+ *    one after the other, and only while the block is open. The answers
+ *    themselves are listed under the block, in «Answered for you».
  *
  * A read that fails is never drawn as «off» or as «zero answers»: each reader
  * has its own «unread» face, and an answer log the caller may not read (403)
@@ -26,19 +27,6 @@ import { LEGATUS_LOG_LIMIT, LEGATUS_LOG_MAX_AGE_MS } from "@/lib/prototypeReview
 
 export type SwitchReading = "on" | "off" | "unread";
 export type PolicyReading = "on" | "off" | "unread";
-
-export interface LegatusAnswerRow {
-  id: string;
-  /** ISO time of the answer. */
-  at: string;
-  /** Canonical project key. */
-  project: string;
-  /** The first question of the form and what Legatus chose for it. */
-  question: string;
-  choice: string;
-  /** How many further questions the same form held. */
-  more: number;
-}
 
 export type AnswerLog =
   | { state: "hidden" }
@@ -52,14 +40,12 @@ export type AnswerLog =
      * dropped) or the walk stopped at its page bound before the log ended.
      */
     atLeast: boolean;
-    latest: readonly LegatusAnswerRow[];
   };
 
 /** The most rows the log answers in one page. */
 export const ANSWER_PAGE = 100;
 /** The log holds at most `LEGATUS_LOG_LIMIT` rows, so this many pages reach its end. */
 export const ANSWER_PAGES = Math.ceil(LEGATUS_LOG_LIMIT / ANSWER_PAGE);
-export const LATEST_SHOWN = 5;
 /** The read window of the log, in days. */
 export const ANSWER_WINDOW_DAYS = Math.round(LEGATUS_LOG_MAX_AGE_MS / 86_400_000);
 export { LEGATUS_LOG_LIMIT };
@@ -99,7 +85,6 @@ export async function readIssueReportPolicy(signal: AbortSignal): Promise<Policy
 }
 
 interface AnswerPage {
-  rows: LegatusAnswerRow[];
   /** Rows authored by Legatus on this page. */
   authored: number;
   next: string | null;
@@ -107,32 +92,20 @@ interface AnswerPage {
 
 function parsePage(body: unknown): AnswerPage | null {
   if (!isRecord(body) || !Array.isArray(body.decisions) || !(body.nextBefore === null || typeof body.nextBefore === "string")) return null;
-  const rows: LegatusAnswerRow[] = [];
   let authored = 0;
   for (const entry of body.decisions as unknown[]) {
     if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.at !== "string" || typeof entry.project !== "string"
       || !Array.isArray(entry.chosen)) return null;
     /* The log holds Legatus's own answers; the author is checked anyway, so a row of another kind is never counted as one. */
-    if (!isRecord(entry.decidedBy) || entry.decidedBy.kind !== "legatus") continue;
-    authored += 1;
-    /* A logged form always has a question; one without is still an answer, drawn under the form's title. */
-    const first: unknown = entry.chosen[0];
-    if (first === undefined) {
-      rows.push({ id: entry.id, at: entry.at, project: entry.project, question: typeof entry.subject === "string" ? entry.subject : "", choice: "", more: 0 });
-      continue;
-    }
-    if (!isRecord(first) || typeof first.question !== "string" || !Array.isArray(first.labels)
-      || !first.labels.every((label): label is string => typeof label === "string")) return null;
-    rows.push({ id: entry.id, at: entry.at, project: entry.project, question: first.question, choice: first.labels.join(", "), more: entry.chosen.length - 1 });
+    if (isRecord(entry.decidedBy) && entry.decidedBy.kind === "legatus") authored += 1;
   }
-  return { rows, authored, next: body.nextBefore };
+  return { authored, next: body.nextBefore };
 }
 
-/** Walk the log from its newest row to its end: the count and the latest answers. */
+/** Walk the log from its newest row to its end: the count of Legatus's answers. */
 export async function readAnswerLog(signal: AbortSignal): Promise<AnswerLog> {
   let before: string | null = null;
   let count = 0;
-  const latest: LegatusAnswerRow[] = [];
   for (let page = 0; page < ANSWER_PAGES; page += 1) {
     const url: string = `/api/legatus/decisions?limit=${ANSWER_PAGE}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
     const answer = await readJson(url, signal);
@@ -140,12 +113,11 @@ export async function readAnswerLog(signal: AbortSignal): Promise<AnswerLog> {
     const parsed = answer && answer.status === 200 ? parsePage(answer.body) : null;
     if (!parsed) return { state: "unread" };
     count += parsed.authored;
-    if (latest.length < LATEST_SHOWN) latest.push(...parsed.rows.slice(0, LATEST_SHOWN - latest.length));
-    if (parsed.next === null) return { state: "read", count, atLeast: count >= LEGATUS_LOG_LIMIT, latest };
+    if (parsed.next === null) return { state: "read", count, atLeast: count >= LEGATUS_LOG_LIMIT };
     before = parsed.next;
   }
   /* The walk ended before the log did: the count is a floor, drawn as «at least». */
-  return { state: "read", count, atLeast: true, latest };
+  return { state: "read", count, atLeast: true };
 }
 
 export interface LegatusAutonomyReading {

@@ -10,8 +10,9 @@ import { installActEnv } from "@/test-helpers/actEnv";
  * installation can be in. Off says so and where the switch is; on with a seat
  * explains the answers and what stays with the operator; on with no seat says
  * both facts and leaves «Start Legatus» in place; a failed read is never drawn
- * as off. The count and the latest answers come from the answer log. Every
- * form is synthetic.
+ * as off. The count comes from the answer log; the answers themselves are
+ * listed in «Answered for you» under the block, never inside it. Every form
+ * is synthetic.
  */
 
 const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
@@ -217,7 +218,7 @@ test("a switch that cannot be read is neither off nor on, and says where it is",
   expect(calls.some((call) => call.url.startsWith("/api/operator/settings/issue-report-policy"))).toBe(false);
 });
 
-test("the answer count and the latest answers come from the log, with time, project, question and choice, whatever the switch says", async () => {
+test("the answer count comes from the log whatever the switch says, and the block lists none of the answers", async () => {
   for (const legatus of [{ enabled: true }, null] as const) {
     installation = { legatus, policy: null, answers: 250 };
     const host = await render(withOrigin(<LegatusAutonomy seat />));
@@ -226,14 +227,13 @@ test("the answer count and the latest answers come from the log, with time, proj
     await until(() => host.querySelector("[data-legatus-answers-count]") !== null);
     expect(host.querySelector("[data-legatus-answers-count]")!.getAttribute("data-legatus-answers-count")).toBe("250");
     expect(host.querySelector("[data-legatus-answers-count]")!.textContent).toBe(translate("en", "legatus.autonomy.answers.count", { count: 250, days: 90 }));
-    const answers = [...host.querySelectorAll("[data-legatus-answer]")];
-    expect(answers.map((answer) => answer.getAttribute("data-legatus-answer"))).toEqual([0, 1, 2, 3, 4].map(hex));
-    const first = answers[0]!.textContent!;
-    expect(first).toContain(originOf("synthetic-shop"));
-    expect(first).toContain(FORMS[0]!.question);
-    expect(first).toContain(translate("en", "legatus.autonomy.answers.chose", { choice: "Redis" }));
-    /* A time, shown as day, month and clock. */
-    expect(first).toMatch(/\d{1,2}\s\w+,?\s\d{2}:\d{2}/);
+    /* «Answered for you» lists the answers under the block; the block itself names no project, question or choice of them. */
+    const text = block(host).textContent!;
+    for (const form of FORMS) {
+      expect(text).not.toContain(form.question);
+      expect(text).not.toContain(originOf(form.project));
+      for (const option of form.options) expect(text).not.toContain(option);
+    }
     await unmount();
   }
 });

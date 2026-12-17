@@ -3,7 +3,6 @@
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { useDecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { ChevronRight } from "@/components/icons";
 import { seatTickReading } from "@/components/orchestrator/seatTickView";
 import { useSeatTickSettings } from "@/components/orchestrator/useSeatTickSettings";
@@ -132,17 +131,9 @@ const SWITCH_WORD: Record<SwitchReading, MessageKey> = {
   unread: "legatus.autonomy.mode.unread",
 };
 
-/** An answer's time: day, month and clock in the operator's language and zone. */
-function answerTime(iso: string, locale: string): string {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return iso;
-  return at.toLocaleString(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-}
-
-/** The count of answers and how far it reaches, then the latest few. */
+/** The count of answers and how far it reaches; the answers themselves are in «Answered for you» below. */
 function LegatusAnswers({ answers }: { answers: AnswerLog | null }) {
-  const { t, locale } = useLocale();
-  const origin = useDecisionOrigin();
+  const { t } = useLocale();
   if (answers === null) return <p data-legatus-answers-state="reading" className="m-0">{t("legatus.autonomy.answers.reading")}</p>;
   /* The log is the owner's: a caller it refuses sees nothing of it. */
   if (answers.state === "hidden") return null;
@@ -156,22 +147,6 @@ function LegatusAnswers({ answers }: { answers: AnswerLog | null }) {
     <>
       <p data-legatus-answers-count={answers.count} className="m-0 font-semibold text-secondary">{count}</p>
       <p className="m-0">{t("legatus.autonomy.answers.basis")}</p>
-      {answers.latest.length ? (
-        <ol data-legatus-answers="" aria-label={t("legatus.autonomy.answers.latest")} className="m-0 flex list-none flex-col gap-2 p-0">
-          {answers.latest.map((row) => (
-            <li key={row.id} data-legatus-answer={row.id} className="flex min-w-0 flex-col">
-              <span className="break-words text-label tabular-nums">{answerTime(row.at, locale)} · {origin?.projectName(row.project) ?? row.project}</span>
-              <span className="break-words text-secondary">{row.question}</span>
-              {row.choice ? (
-                <span className="break-words font-semibold text-primary">
-                  {t("legatus.autonomy.answers.chose", { choice: row.choice })}
-                  {row.more > 0 ? ` ${t("legatus.autonomy.answers.more", { count: row.more })}` : ""}
-                </span>
-              ) : null}
-            </li>
-          ))}
-        </ol>
-      ) : null}
     </>
   );
 }
@@ -179,9 +154,10 @@ function LegatusAnswers({ answers }: { answers: AnswerLog | null }) {
 /**
  * «How far Legatus decides alone». The summary names the mode the installation
  * switch is in; the body says what that means now (switch off, on with a seat,
- * on with no seat running), what stays with the operator, how many answers
- * Legatus has given and the latest of them. With no seat the block opens by
- * itself, beside «Start Legatus», so both facts are on the first screen.
+ * on with no seat running), what stays with the operator and how many answers
+ * Legatus has given; the answers themselves are listed in «Answered for you»
+ * under it. With no seat the block opens by itself, beside «Start Legatus», so
+ * both facts are on the first screen.
  */
 export function LegatusAutonomy({ seat }: { seat: boolean }) {
   const { t } = useLocale();

@@ -629,12 +629,13 @@ it remains the operator's action.
   of privacy hints; reports for any other repository stay with the operator.
   Opened, it counts the log's rows whose author is Legatus (the last 90 days,
   newest 2,000 rows; the count is the log walked to its end in pages of 100,
-  and a count cut at the log's limit or at the 20-page bound is drawn as «at least N») and lists the latest five with
-  time, project, first question and choice. The log is the owner's: a
+  and a count cut at the log's limit or at the 20-page bound is drawn as
+  «at least N»). The block lists none of the answers: slice 8's «Answered
+  for you» shows them under it, and with no seat a list in the block pushed
+  «Needs you» out of the fixed-height placeholder. The log is the owner's: a
   refused read leaves the count out. Stopped agents, redelivery, open
   questions and the operator's own answers add nothing to the count; an
-  answer the operator changed afterwards still counts. Slice 8's list
-  replaces the latest-five list.
+  answer the operator changed afterwards still counts.
 
 **Tests.** Prove the default and operator-only switch, each refusal, the
 operator-first race, delivery to the seat and an independently retained log

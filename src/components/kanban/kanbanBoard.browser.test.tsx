@@ -42694,12 +42694,19 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    *
    *  - off:          `legatus=normal&autonomy=off`
    *  - on, a seat:   `legatus=normal&autonomy=on&issuePolicy=on` (the #4739 exception named)
-   *  - on, no seat:  `legatus=not-started&autonomy=on` (open on arrival, beside «Start Legatus»)
+   *  - on, no seat:  `legatus=not-started&autonomy=on&issuePolicy=on` (open on
+   *                  arrival, beside «Start Legatus», with the #4739 exception's
+   *                  three lines)
    *
-   * At 390, 820 and 1440 px, en and uk, light and dark. Each frame is read
-   * before it is shot: the mode in the summary, the lines the state allows and
-   * no others, the answer count and five latest answers, every text range
-   * inside the block and the window, and no sideways scroll.
+   * At 390, 820, 1100 and 1440 px, en and uk, light and dark, over a log whose
+   * questions wrap. Each frame is read before it is shot: the mode in the
+   * summary, the lines the state allows and no others, the answer count and no
+   * answer of the log inside the block (they are listed in «Answered for
+   * you»), every text range inside the block and the window, and no sideways
+   * scroll. With no seat, «Start Legatus» (its box and its text range) and the
+   * first waiting form of «Needs you» lie wholly inside their section: inside
+   * every box between them and the section that clips, the section's own
+   * included, so a fixed-height placeholder that pushes either out fails.
    *
    *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
@@ -42711,11 +42718,11 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
   const STATES = [
     { name: "off", query: "legatus=normal&autonomy=off", mode: "off", lines: ["off"], seat: "running" },
     { name: "on-seat", query: "legatus=normal&autonomy=on&issuePolicy=on", mode: "on", lines: ["on", "stays", "reports-on"], seat: "running" },
-    { name: "on-no-seat", query: "legatus=not-started&autonomy=on", mode: "on", lines: ["on-no-seat", "stays"], seat: "none" },
+    { name: "on-no-seat", query: "legatus=not-started&autonomy=on&issuePolicy=on", mode: "on", lines: ["on-no-seat", "stays", "reports-on"], seat: "none" },
   ] as const;
-  const WIDTHS = [{ width: 390, height: 844 }, { width: 820, height: 900 }, { width: 1440, height: 900 }] as const;
+  const WIDTHS = [{ width: 390, height: 844 }, { width: 820, height: 900 }, { width: 1100, height: 900 }, { width: 1440, height: 900 }] as const;
 
-  browserTest("each state says its mode, its lines, its count and its latest answers, whole, at three widths, both languages and themes", async () => {
+  browserTest("each state says its mode, its lines and its count, whole, and with no seat leaves «Start Legatus» and the first waiting form inside their section, at four widths, both languages and themes", async () => {
     const work = path.resolve(".artifacts/legatus-autonomy-bundle");
     fs.mkdirSync(work, { recursive: true });
     fs.mkdirSync(OUT, { recursive: true });
@@ -42747,6 +42754,7 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           if (!(await block.evaluate((node) => (node as HTMLDetailsElement).open))) await page.locator("[data-legatus-autonomy] summary").click();
           await page.waitForSelector("[data-legatus-answers-count]", { timeout: 10_000 });
           await page.waitForFunction((count) => document.querySelectorAll("[data-legatus-autonomy-line]").length === count, state.lines.length, { timeout: 10_000 });
+          await page.waitForSelector("[data-legatus-column] [data-decision-row]", { timeout: 10_000 });
           await block.scrollIntoViewIfNeeded();
           await page.waitForTimeout(300);
           const reading = await page.evaluate(() => {
@@ -42762,7 +42770,40 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               const box = range.getBoundingClientRect();
               if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
             }
+            /*
+             * Vertical fit: the part of a box its section lets show is the
+             * section's box cut by every box between them that clips. A box
+             * height above zero proves nothing; a button pushed under the
+             * placeholder's lower edge still has its height.
+             */
+            const clips = (node: Element) => { const style = getComputedStyle(node); return style.overflowY !== "visible" || style.overflowX !== "visible"; };
+            const shown = (node: Element) => {
+              const section = node.closest("section");
+              if (!section) return null;
+              let top = -Infinity;
+              let bottom = Infinity;
+              for (let at: Element | null = node.parentElement; at; at = at.parentElement) {
+                if (at === section || clips(at)) { const box = at.getBoundingClientRect(); top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+                if (at === section) break;
+              }
+              return { section: section.getAttribute("aria-label") ?? section.className.split(" ")[0] ?? "", top, bottom };
+            };
+            const fit = (node: Element | null, text = false) => {
+              if (!node) return null;
+              const frame = shown(node);
+              const box = node.getBoundingClientRect();
+              let textBox: DOMRect | null = null;
+              if (text) { const range = document.createRange(); range.selectNodeContents(node); textBox = range.getBoundingClientRect(); }
+              const inside = (rect: DOMRect) => !!frame && rect.height > 0 && rect.top >= frame.top - 0.5 && rect.bottom <= frame.bottom + 0.5;
+              return {
+                section: frame?.section ?? null,
+                top: Math.round(box.top), bottom: Math.round(box.bottom),
+                shownTop: frame ? Math.round(frame.top) : null, shownBottom: frame ? Math.round(frame.bottom) : null,
+                whole: inside(box) && (!textBox || inside(textBox)),
+              };
+            };
             const start = document.querySelector<HTMLButtonElement>("[data-legatus-start]");
+            const firstForm = document.querySelector("[data-legatus-column] [data-decision-row]");
             return {
               mode: root.getAttribute("data-legatus-autonomy"),
               seat: root.getAttribute("data-legatus-autonomy-seat"),
@@ -42774,7 +42815,8 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               cut,
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
-              start: start ? { visible: start.getBoundingClientRect().height > 0, enabled: !start.disabled } : null,
+              start: start ? { ...fit(start, true), enabled: !start.disabled } : null,
+              firstForm: fit(firstForm),
             };
           });
           readings[tag] = { ...reading, pageErrors: opened.pageErrors };
@@ -42783,10 +42825,11 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           if (reading.seat !== state.seat) fail(`seat ${reading.seat}`);
           if (reading.summary !== translate(lang, "legatus.autonomy.summaryMode", { mode: translate(lang, state.mode === "on" ? "legatus.autonomy.mode.on" : "legatus.autonomy.mode.off") })) fail(`summary «${reading.summary}»`);
           if (JSON.stringify(reading.lines) !== JSON.stringify(state.lines)) fail(`lines ${JSON.stringify(reading.lines)}`);
-          if (reading.count !== "7" || reading.answers !== 5) fail(`count ${reading.count}, answers ${reading.answers}`);
+          if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
           if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
           if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
-          if (state.seat === "none" && !(reading.start?.visible && reading.start.enabled)) fail(`the start action ${JSON.stringify(reading.start)}`);
+          if (state.seat === "none" && !(reading.start?.whole && reading.start.enabled)) fail(`the start action is not whole inside its section ${JSON.stringify(reading.start)}`);
+          if (state.seat === "none" && !reading.firstForm?.whole) fail(`the first waiting form is not whole inside its section ${JSON.stringify(reading.firstForm)}`);
           if (state.seat === "running" && reading.start) fail("a running seat still offers the start action");
           await page.screenshot({ path: path.join(OUT, `${tag}.png`) });
           await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });

@@ -957,6 +957,10 @@ const ANSWER_FORMS = [
   { project: KEYS.shop, uk: "Який кеш обрати для каталогу?", en: "Which cache should the catalog use?", options: [["Redis", "Redis"], ["У пам’яті", "In memory"]] },
   { project: D, uk: "Злити лейни підряд чи по одному?", en: "Merge the lanes in a row or one at a time?", options: [["По одному", "One at a time"], ["Підряд", "In a row"]] },
   { project: KEYS.bot, uk: "Повторити невдалу розсилку зараз чи вранці?", en: "Retry the failed broadcast now or in the morning?", options: [["Зараз", "Now"], ["Вранці", "In the morning"]] },
+  /* A question that wraps over several lines wherever it is drawn. */
+  { project: KEYS.shop, uk: "Перенести нічне перевбудовування пошукового індексу каталогу на ранок, коли навантаження нижче, чи лишити його вночі разом із резервними копіями й розсилкою дайджесту?",
+    en: "Move the nightly rebuild of the catalog's search index to the morning, when the load is lower, or keep it at night together with the backups and the digest broadcast?",
+    options: [["На ранок", "To the morning"], ["Лишити вночі", "Keep it at night"]] },
 ] as const;
 const answerRow = (index: number) => {
   const form = ANSWER_FORMS[index % ANSWER_FORMS.length]!;

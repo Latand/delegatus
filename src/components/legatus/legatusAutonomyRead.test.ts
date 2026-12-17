@@ -4,7 +4,6 @@ import {
   ANSWER_PAGE,
   ANSWER_PAGES,
   ANSWER_WINDOW_DAYS,
-  LATEST_SHOWN,
   LEGATUS_LOG_LIMIT,
   readAnswerLog,
   readIssueReportPolicy,
@@ -75,14 +74,10 @@ test("the issue-report policy: no policy reads off, an enabled one on, a refusal
   expect(await answer({ policy: { enabled: true } }, 500)).toBe("unread");
 });
 
-test("the answer count walks every page to the log's end, newest first, and keeps only the latest few", async () => {
+test("the answer count walks every page to the log's end, newest first, and carries no answers of its own", async () => {
   const urls = stub(logOf(250));
-  const log = await readAnswerLog(signal());
-  expect(log).toMatchObject({ state: "read", count: 250, atLeast: false });
-  if (log.state !== "read") throw new Error("unreachable");
-  expect(log.latest.map((entry) => entry.id)).toEqual([0, 1, 2, 3, 4].map(hex));
-  expect(log.latest).toHaveLength(LATEST_SHOWN);
-  expect(log.latest[0]).toEqual({ id: hex(0), at: at(0), project: "synthetic-project", question: "Question 0?", choice: "Option 0", more: 0 });
+  /* The answers are listed in «Answered for you»; the block's reading is the count and its bound alone. */
+  expect(await readAnswerLog(signal())).toEqual({ state: "read", count: 250, atLeast: false });
   /* Three pages: the first without a cursor, the next two with the previous page's last row. */
   expect(urls).toHaveLength(3);
   expect(urls[0]).toBe(`/api/legatus/decisions?limit=${ANSWER_PAGE}`);
@@ -92,7 +87,7 @@ test("the answer count walks every page to the log's end, newest first, and keep
 
 test("an empty log is a count of zero, a page that ends exactly full is not another request, and a short log is exact", async () => {
   let urls = stub(logOf(0));
-  expect(await readAnswerLog(signal())).toEqual({ state: "read", count: 0, atLeast: false, latest: [] });
+  expect(await readAnswerLog(signal())).toEqual({ state: "read", count: 0, atLeast: false });
   expect(urls).toHaveLength(1);
   urls = stub(logOf(ANSWER_PAGE));
   expect(await readAnswerLog(signal())).toMatchObject({ state: "read", count: ANSWER_PAGE, atLeast: false });
@@ -115,13 +110,10 @@ test("the log's own limit is drawn as a limit: a log at its limit and a walk cut
 
 test("only rows authored by Legatus are counted; an operator or an agent author adds nothing", async () => {
   stub(logOf(10, (index) => row(index, index % 2 ? { decidedBy: { kind: "operator" } } : {})));
-  const log = await readAnswerLog(signal());
-  expect(log).toMatchObject({ state: "read", count: 5 });
-  if (log.state !== "read") throw new Error("unreachable");
-  expect(log.latest.map((entry) => entry.id)).toEqual([0, 2, 4, 6, 8].map(hex));
+  expect(await readAnswerLog(signal())).toEqual({ state: "read", count: 5, atLeast: false });
 });
 
-test("a form with several questions names the first and counts the rest; a row with none is still an answer under the form's title", async () => {
+test("a form counts once however many questions it held, and a row with none is still an answer", async () => {
   stub(logOf(2, (index) => index === 0
     ? row(0, { chosen: [
       { questionId: "q1", question: "First?", labels: ["A", "B"] },
@@ -129,11 +121,7 @@ test("a form with several questions names the first and counts the rest; a row w
       { questionId: "q3", question: "Third?", labels: ["D"] },
     ] })
     : row(1, { chosen: [], subject: "Only a title" })));
-  const log = await readAnswerLog(signal());
-  if (log.state !== "read") throw new Error("unreadable");
-  expect(log.count).toBe(2);
-  expect(log.latest[0]).toMatchObject({ question: "First?", choice: "A, B", more: 2 });
-  expect(log.latest[1]).toMatchObject({ question: "Only a title", choice: "", more: 0 });
+  expect(await readAnswerLog(signal())).toEqual({ state: "read", count: 2, atLeast: false });
 });
 
 test("the owner's log refused is hidden, and a failed or malformed read is unread, never zero", async () => {
