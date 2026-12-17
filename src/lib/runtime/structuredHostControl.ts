@@ -2,7 +2,7 @@ import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
-import { differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
+import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { recordHostStop, withHostStopOrigin, type HostStopOrigin } from "./hostExit";
 import fs from "node:fs";
 import { recordedOwnerHeld } from "@/lib/recordedChecks/store";
@@ -349,6 +349,11 @@ export type StructuredHostTerminationOutcome =
       stale?: true;
     };
 
+/** A `verified` termination found processes outside the captured tree still
+    in the recorded scope. Nothing was signalled there; the row keeps its scope
+    and refuses a successor until systemd collects it. */
+export const VERIFIED_SCOPE_STILL_LOADED = "the agent scope still holds processes outside the recorded host tree; they were left running and the scope is retired once systemd collects it";
+
 export interface StructuredHostTerminationDependencies {
   stopOrigin?: HostStopOrigin;
   /** Time left to acquire the recorded-check host fence. */
@@ -383,6 +388,18 @@ export interface StructuredHostTerminationDependencies {
   registryCustody?: StructuredHostCustody | null;
   scope?: AgentScopeIdentity | null;
   stopScope?: typeof stopAgentScope;
+  /** Which members of the recorded agent scope this termination may signal.
+      `all` (the default, for an explicit stop) kills every process in the
+      cgroup once the captured tree is gone. `verified` signals only the
+      identities captured from the recorded root's tree and retained
+      survivors: whatever else the scope still holds was started there but
+      can no longer be proven part of this host (a detached test run outlives
+      its exited engine for hours), so the scope is left to finish and the
+      row is retired only once systemd has collected it. Automatic recovery
+      uses `verified`. */
+  scopeMembers?: "all" | "verified";
+  /** systemd LoadState of the recorded scope, read by `verified`. */
+  scopeLoadState?(scope: AgentScopeIdentity): Promise<string>;
   /** Previously captured descendants whose root may have exited between retries. */
   retainedSurvivors?: readonly ProcessIdentity[];
   protectedPids?(): Set<number>;
@@ -588,6 +605,26 @@ async function terminateStructuredHostTreeFenced(
     try {
       const denied = await dependencies.authorizeAsync?.();
       if (denied) throw new Error(denied.error);
+      if (dependencies.scopeMembers === "verified") {
+        // Observe collection; never signal the cgroup. Members outside the
+        // captured tree are not proven to be this host's.
+        const refusal = dependencies.authorize?.();
+        if (refusal) throw new Error(refusal.error);
+        const current = bootEpoch();
+        if (!scope.bootEpoch) throw new Error("agent scope boot identity changed");
+        // A previous kernel cannot retain its transient unit, and a current
+        // unit reusing its name is unrelated: it receives no query either.
+        if (!differentKernelBoot(scope.bootEpoch, current)) {
+          if (scope.bootEpoch !== current) throw new Error("agent scope boot identity changed");
+          const state = await (dependencies.scopeLoadState
+            ?? ((target: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", target.unit])))(scope);
+          if (state !== "not-found") throw new Error(VERIFIED_SCOPE_STILL_LOADED);
+        }
+        const deniedAfter = await dependencies.authorizeAsync?.() ?? dependencies.authorize?.();
+        if (deniedAfter) throw new Error(deniedAfter.error);
+        scopeEnded = true;
+        return null;
+      }
       await (dependencies.stopScope ?? stopAgentScope)(scope, { bootEpoch, authorizeAsync: async () => {
         const denied = await dependencies.authorizeAsync?.();
         if (denied) throw new Error(denied.error);

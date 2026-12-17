@@ -165,7 +165,8 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
       return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn, { ledger, states }) ? { source: "canonical", turnId: null } : null;
     } catch { return null; }
   }
-  return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn) ? { source: "canonical", turnId: null } : null;
+  return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn)
+    ? { source: "canonical", turnId: null, sessionId: generation.id } : null;
 }
 
 /** Compatibility for arrival-only observers. This never admits a send. */
