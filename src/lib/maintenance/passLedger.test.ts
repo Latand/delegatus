@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_STEPS_MS, SCAN_CAP_RETRY_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
+import { BACKOFF_STEPS_MS, CAPPED_RETRY_MS, SCAN_CAP_RETRY_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
   resetPassLedgerForTests, type PassResult } from "./passLedger";
 
 const NOW = Date.UTC(2026, 10, 30, 14);
@@ -33,6 +33,28 @@ test("failed passes that removed nothing wait 1 h, 4 h, 16 h, then a day", () =>
     expect(passState("worktrees").failures).toBe(index + 1);
   }
   expect(backoffUntil("worktrees", NOW + 4 + 24 * HOUR)).toBeNull();
+});
+
+test("a pass ended at its memory or time cap, or by the kernel, waits one interval however often it repeats", () => {
+  expect(CAPPED_RETRY_MS).toBe(HOUR);
+  const capped: Partial<PassResult>[] = [{ outcome: "memory-cap" }, { outcome: "time-cap" }, { outcome: "failed", termination: "SIGKILL" }];
+  for (const fields of capped) {
+    resetPassLedgerForTests(); fs.rmSync(path.join(state, "maintenance"), { recursive: true, force: true });
+    for (let index = 0; index < 6; index++) {
+      const at = index * HOUR;
+      recordPass("worktrees", pass(at, { errors: 1, ...fields }));
+      expect(passState("worktrees").failures).toBe(index + 1);
+      expect(backoffUntil("worktrees", NOW + at)).toBe(NOW + at + HOUR);
+    }
+    // A restarted Viewer reads the same one-interval wait.
+    resetPassLedgerForTests();
+    expect(backoffUntil("worktrees", NOW + 5 * HOUR)).toBe(NOW + 6 * HOUR);
+  }
+  // Other failures still grow.
+  resetPassLedgerForTests(); fs.rmSync(path.join(state, "maintenance"), { recursive: true, force: true });
+  recordPass("temp", pass(0, { outcome: "failed" }));
+  recordPass("temp", pass(HOUR, { outcome: "failed" }));
+  expect(backoffUntil("temp", NOW + HOUR)).toBe(NOW + HOUR + 4 * HOUR);
 });
 
 test("a removal, a clean pass and every failure outcome are told apart", () => {
