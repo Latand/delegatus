@@ -1727,3 +1727,161 @@ one remote dispatch, local fallback, private-tree refusal, lost verdicts
 and cancellation with a held descendant lock. Existing receipt tests cover
 the publication's reuse rules. Cancellation fixtures run the mock SSH session
 in its own scope so it can observe the local transport closing.
+
+### 8.15 Publication checks on the test machine through dg-run (2026-12-16)
+
+The Codex Cloud change of 2026-10-25 retired the SSH runner and had the
+pre-push parent send its admitted half to `gate-slot.sh` with
+`LLV_GATE_RUNNER=off`. That pin outlived the runner's return, so no
+publication check reached a remote machine and each publication spent 20–35
+CPU-minutes here. The SSH client's own path for other commands falls back to
+this machine whenever it cannot run, for example when its privacy scan runs
+out of time (the decision log recorded two such fallbacks on 2026-12-16).
+
+The operator's order of 2026-12-16 sends every compatible phase of the
+publication to the test machine through `dg-run`, with no fallback here. The
+parent still pins its admitted half here. The caller's choice travels in the
+plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `off` keeps
+every step here, as it does for any gate-slot command, and a test run
+(`NODE_ENV=test`) or a non-Linux host sends `off`. Cloud and a direct
+`--admitted` entry carry no envelope and never route.
+
+**Enabling.** The gate runner's configuration file (`LLV_GATE_RUNNER_CONFIG`,
+else `~/.config/delegatus/gate-runner.json` under the passwd home) takes a
+`"dgRun": {"project": "<prefix>"}` key (`true` means the prefix
+`delegatus-gate`). Without the key nothing changes. dg-run is found on the
+caller's `PATH`, else in `~/.local/bin` under the passwd home.
+
+**Where each step runs** (`STEP_PLACES` in `scripts/local-gate.ts`):
+
+| Step | Place | Slot / reason |
+|---|---|---|
+| `types` | test machine | regular slot |
+| `eslint` | test machine | light slot; carries the base |
+| `touched tests` | test machine | light slot for up to three files, else regular; carries the base |
+| `Linux tests` | test machine | the same comparator and base as touched tests; light slot for up to three files, else regular |
+| `Linux backend` | test machine | light slot; the process backend of a Linux host, which the test machine is |
+| `audit retry tests` | test machine | light slot (two files) |
+| `privacy` | here | decides what may leave this machine; reads this checkout's commits |
+| `staged whitespace` | here | reads this checkout's Git index |
+| `publication whitespace` | here | reads the pushed commits in this checkout's object store |
+| `frozen install` | here | installs into this checkout's `node_modules`, which the steps that stay here use |
+| `supply chain` | here | verifies the packages installed in this checkout's `node_modules` |
+| `runtime verdict tests` | here | runs under the Dockerfile's pinned Bun, which `pinnedRuntime` installs into this machine's gate cache; the test machine has only its own Bun |
+| `Viewer build` | here | writes this machine's runtime check tree, which the next four steps read here, under that pinned Bun |
+| `MCP size budgets`, `Viewer runtime`, `runtime host`, `runtime negative controls` | here | read the Viewer build in this machine's runtime check tree, under that pinned Bun |
+| `native Codex <version>` | here | starts the Codex executable of that version that `codexFixture` installs into this machine's gate cache, under that pinned Bun |
+| `native Codex shared contracts` | here | runs under that pinned Bun |
+
+A step the plan can produce has an entry in that table; a test enumerates
+the plan's steps and refuses one without a place. With dg-run enabled the
+hook prints `pre-push: <step>: runs on the test machine through dg-run (no
+local fallback)` or `pre-push: <step>: stays on this machine: <reason>` for
+each admitted step, so no test file a change selects runs here.
+
+Git login and remote access (fetch, push) and the git hooks stay here
+unchanged, and so does the privacy-publication gate.
+
+**A routed step.** `scripts/dg-run-step.ts` wraps the step's command:
+
+1. **Privacy first.** It captures the working tree (`ship` in
+   `scripts/gate-runner/client.ts`) and runs that client's privacy scan on
+   the capture, with its cache and single flight shared by the three steps
+   (PR 5137). A refusal fails the step with exit 1 and the gate's line, and
+   nothing is listed or sent. An unfinished scan ends without a verdict.
+2. **An isolated copy.** It compares `dg-run --tracked-only --list` with `git
+   ls-files` and refuses to send any untracked path. The copy is a
+   repository whose objects are the capture's and whose index is the scanned
+   tree less the paths dg-run leaves out. Its files are copies of the
+   checkout's, and every one is hashed to prove the copy holds exactly the
+   scanned tree. They are never hard links: the three steps prepare their
+   copies from one checkout at the same time, a new link moves the ctime of
+   the shared inode, and dg-run refuses a file whose ctime moved while it
+   hashed it ("source changed during snapshot"). For eslint and touched tests the copy also carries
+   `.delegatus-gate/base.patch`, a binary diff from the base tree (less the
+   same paths) to that tree. The base is public main content; a step gets it
+   only when its command names the base. Before sending,
+   `dg-run -C <copy> --tracked-only --list` must list exactly those files.
+   dg-run leaves some tracked paths out (directories such as `build/`,
+   `dist/` or `coverage/`, files such as `*.log`, `*.db` or `*.env`, and
+   anything it takes for private material), so the test machine would check
+   a smaller tree than the one scanned. Every left-out path is written into
+   the receipt (`leftOut`) and counted in the hook's receipt line. When one
+   could be an input of the check (`.js`/`.ts` family or `.json` source, a
+   test snapshot, `bun.lock`, a path the command names, lies under, or sits
+   beside), the step ends with `remote-runner-unavailable` naming it and
+   nothing is sent: a check of a different tree is never a pass.
+3. **On the machine** (`-p <prefix>-<branch>-<step>`, `--net --cache
+   node_modules`), the script rebuilds a repository: the shipped files are
+   the head tree and the reversed patch gives the base tree. Both ids must
+   equal the ones computed here. The base becomes `origin/main`, the head
+   its child on a branch. Then `bun install --frozen-lockfile` runs, the base
+   argument of the command is replaced by the rebuilt base, and the
+   unchanged command runs under:
+   - a private HOME, XDG directories, TMPDIR and `LLV_STATE_DIR`;
+   - `LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1`, `LLV_GATE_RUNNER=off` and
+     `NODE_ENV=test`, as the isolated step here has;
+   - the step's `NODE_OPTIONS` and `LLV_GATE_TEST_RUNNERS`. Without that heap
+     limit the full compile aborts at Node's default heap (exit 134).
+   The comparator runs its owned runners in their portable mode there (the
+   machine has no user systemd manager). That only withholds head
+   checkpoints; the verdict is the same.
+4. **Budgets.** Every launch passes dg-run an explicit `--queue-timeout`
+   (slot and cache wait) and `--timeout` (execution), so dg-run's three-hour
+   queue default never applies. With a publication deadline both come from
+   what is left of it, less a finish margin of up to 15 seconds: the
+   execution timeout is all of that, and the queue timeout leaves room for
+   the step's execution reserve (types 8 minutes, touched tests and Linux
+   tests 6, eslint 2, Linux backend and audit retry tests 1, at most half). Queue wait plus execution therefore ends before the
+   controller's deadline, and the wrapper stops dg-run at that point if it
+   is still running. The queue wait is not credited to the CPU wait ledger;
+   the deadline stays where the publisher set it. Without a deadline the
+   budgets are 20 minutes of queue and 60 of execution. When too little is
+   left to queue and run, nothing is launched.
+5. **The verdict.** The exit status is the command's own, taken from dg-run's
+   result record and only after the remote side said the command started.
+   The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
+   queued <n>s, exit <n>, status <line>`. The queued seconds come from the
+   receipt's `queue_seconds`.
+6. **No verdict.** A transport failure (125, or a dropped connection with no
+   result record, such as an `interrupted` attempt) reads `dg-run -p NAME
+   status` and retries twice, after 10 and 30 seconds, while the deadline
+   leaves room. A failed rebuild or install, an unfinished scan or a missing
+   dg-run is not retried. Without a verdict the step prints `gate-runner: no
+   verdict: <kind>: <cause>`, with the runner's status in the cause. The
+   kinds are:
+   - `remote-runner-queue-timeout`: dg-run's queue timeout ended the job
+     before it started; the cause is `waited <queue_seconds>s for a slot
+     (queue budget <n>s)`;
+   - `remote-runner-deadline`: the publication deadline left too little to
+     launch, or arrived while the job queued or ran;
+   - `remote-runner-unavailable`: everything else.
+   The hook ends with `gate-runner: no verdict: <kind>: "<step>": <cause>;
+   nothing was judged` and exit 75. The publication retries that as an interruption and parks after its
+   retries, with the cause on the first line. The step never runs here
+   instead.
+
+No gate-slot name, slot, owned-runner unit or cgroup layout changes, and no
+variable is exported beyond the envelope's new field.
+
+Tests: `scripts/local-gate.runner.test.ts` drives the real wrapper and its
+remote script against a stub dg-run on a fixture repository. It covers:
+
+- verdict identity here and on the test machine for a pass, a failure and an
+  owned-process cleanup refusal;
+- the rebuilt base that eslint and touched tests see;
+- four unavailable causes (interrupted, refused transport, failed install,
+  missing dg-run), with their retries and status reads;
+- the budgets: a queue timeout, a job still running at the deadline and a
+  deadline too close to launch, each a named verdict that ends before the
+  deadline, and the budget arithmetic itself. The wrapper's clock is injected
+  so each launch sits a fixed time before the deadline, and the capture and
+  scan before it take five seconds;
+- a privacy refusal and an unfinished scan, both of which send nothing;
+- a left-out source file under `build/` (no verdict naming it) and a
+  left-out log (listed in the receipt, the check runs);
+- the place of every step the plan can produce, with each local reason;
+- Linux tests on the test machine with the same verdict as here.
+
+None of those cases passes, none of the no-verdict cases is a refusal, and
+none runs the step here.

@@ -4,7 +4,7 @@ import { AppServerCloudTransport, cloudCheckInputs, cloudRefusalLine, runCloudCh
 import { cloudCheckConfig } from "./cloud-check-config";
 import { checkExecutionSettings } from "./cloud-check-settings";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { procBackend } from "../src/lib/proc";
 import { captureProcessIdentity, processIdentityMayOwn, processIdentityMayRun, type ProcessIdentity } from "../src/lib/processIdentity";
 import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -17,9 +17,10 @@ import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicati
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
-import { ciPublicationPlan, gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { machineHome } from "../src/lib/runtime/cpuAdmission";
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
 
@@ -372,7 +373,7 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
 }
 
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
-interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean }
+interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: string }
 /** The step supervisor can disappear while its command remains an orphan.
  * Callers holding disposable inputs must keep them when this verdict is lost. */
 export class UnconfirmedStepExit extends Error {
@@ -432,7 +433,124 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
   }
 }
 
-export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string; cleanup?: () => void; completionReceipt?: { path: string; token: string }; requireCompletionReceipt?: true }
+export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string; cleanup?: () => void; completionReceipt?: { path: string; token: string }; requireCompletionReceipt?: true;
+  /** The step runs on the test machine through dg-run (scripts/dg-run-step.ts),
+   * which writes its receipt here. */
+  remote?: { report: string } }
+
+/** Where each admitted publication step runs when dg-run is configured
+ * (docs/design/remote-gate-runner.md §8.15). "test machine" steps run only
+ * there: without a remote verdict the hook ends with no verdict and never runs
+ * the step here instead. Every other step stays on this machine, and its entry
+ * names the state it needs here. A step the plan can produce and this table
+ * does not name has no place; local-gate.runner.test.ts refuses that. */
+export const TEST_MACHINE = "test machine";
+const PINNED_BUN = "the Dockerfile's pinned Bun, which pinnedRuntime installs into this machine's gate cache (the test machine has only its own Bun)";
+const RUNTIME_TREE = `reads the Viewer build that "Viewer build" wrote into this machine's runtime check tree, and runs under ${PINNED_BUN}`;
+export const STEP_PLACES: Readonly<Record<string, string>> = {
+  types: TEST_MACHINE,
+  eslint: TEST_MACHINE,
+  "touched tests": TEST_MACHINE,
+  // The same comparator and base as touched tests.
+  "Linux tests": TEST_MACHINE,
+  "Linux backend": TEST_MACHINE,
+  "audit retry tests": TEST_MACHINE,
+  privacy: "decides what may leave this machine, so it reads this checkout's commits and runs before anything is sent",
+  "staged whitespace": "reads this checkout's Git index",
+  "publication whitespace": "reads the pushed commits in this checkout's Git object store",
+  "frozen install": "installs into this checkout's node_modules, which the steps that stay here use",
+  "supply chain": "verifies the packages installed in this checkout's node_modules",
+  "runtime verdict tests": `runs under ${PINNED_BUN}`,
+  "Viewer build": `writes this machine's runtime check tree, which the next four runtime steps read here, under ${PINNED_BUN}`,
+  "MCP size budgets": RUNTIME_TREE,
+  "Viewer runtime": RUNTIME_TREE,
+  "runtime host": RUNTIME_TREE,
+  "runtime negative controls": RUNTIME_TREE,
+  "native Codex shared contracts": `runs under ${PINNED_BUN}`,
+};
+const NATIVE_CODEX = `starts the Codex executable of its version that codexFixture installs into this machine's gate cache, under ${PINNED_BUN}`;
+/** The step's place, or undefined for a step this table does not know. */
+export const stepPlace = (step: string): string | undefined => STEP_PLACES[step] ?? (step.startsWith(`${NATIVE_GROUP} `) ? NATIVE_CODEX : undefined);
+/** What a routed command receives from the step's environment besides its
+ * private directories: the heap limit (tsc needs more than Node's default) and
+ * the comparator's runner cap. */
+const FORWARDED = ["NODE_OPTIONS", "LLV_GATE_TEST_RUNNERS"] as const;
+/** Execution time each routed step keeps back from its queue budget (at most
+ * half of what is left of the deadline): the full compile took about five
+ * minutes there, one comparator file has five, and lint a minute or two. */
+export const EXECUTION_RESERVE_MS: Readonly<Record<string, number>> = { types: 8 * 60_000, "touched tests": 6 * 60_000, "Linux tests": 6 * 60_000,
+  eslint: 2 * 60_000, "Linux backend": 60_000, "audit retry tests": 60_000 };
+
+/** The caller's runner choice for the admitted half. The parent hands the half
+ * to gate-slot with LLV_GATE_RUNNER=off so the half itself stays here; this
+ * value travels in the plan envelope instead. "off" keeps every step here, as
+ * it does for any gate-slot command. A test run or a non-Linux host never
+ * routes, as gate-slot does not. */
+export function runnerPreference(env: Partial<NodeJS.ProcessEnv>, platform: NodeJS.Platform = process.platform): string {
+  if (env.NODE_ENV === "test" || platform !== "linux") return "off";
+  return env.LLV_GATE_RUNNER?.trim() ?? "";
+}
+
+/** The dg-run setting of the gate runner's configuration file:
+ * `"dgRun": {"project": "<prefix>"}` (or `true` for the prefix `delegatus-gate`).
+ * Absent, every step stays here as before. */
+export function dgRunSetting(configText: string | undefined): { prefix: string } | undefined {
+  if (configText === undefined) return;
+  let value: unknown;
+  try { value = JSON.parse(configText); } catch { return; }
+  const setting = (value as { dgRun?: unknown } | null)?.dgRun;
+  if (setting === true) return { prefix: "delegatus-gate" };
+  const prefix = (setting as { project?: unknown } | null | undefined)?.project;
+  if (typeof prefix === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(prefix)) return { prefix };
+}
+
+/** dg-run's stable cache name for one lane's step: jobs that share a name run
+ * one after another, so each branch and step gets its own. */
+export function dgRunProject(prefix: string, branch: string, step: string): string {
+  const slug = (text: string) => text.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-._]+|[-._]+$/g, "");
+  let lane = slug(branch) || "detached";
+  const tail = `-${slug(step)}`;
+  const room = 81 - prefix.length - 1 - tail.length;
+  if (lane.length > room) lane = `${lane.slice(0, Math.max(1, room - 9))}-${createHash("sha256").update(branch).digest("hex").slice(0, 8)}`;
+  return `${prefix}-${lane}${tail}`;
+}
+
+/** The dg-run invocation for one step, or undefined when it stays here. The
+ * wrapper runs in the caller's environment, which holds dg-run's SSH settings;
+ * only its scratch and the CPU wait ledger come from the step. */
+export function dgRunRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
+  route: { runner: string | undefined; setting: { prefix: string } | undefined; branch: string; dgRun: string | undefined; report: string; base?: string; deadline?: number },
+  wrapper: string, execPath = process.execPath): { command: string[]; env: NodeJS.ProcessEnv; remote: { report: string } } | undefined {
+  if (route.runner === undefined || route.runner === "off" || !route.setting || stepPlace(step) !== TEST_MACHINE) return;
+  const env: Record<string, string | undefined> = { ...callerEnv, TMPDIR: stepEnv.TMPDIR, LLV_CPU_WAIT_ROOTS: stepEnv.LLV_CPU_WAIT_ROOTS };
+  delete env.NODE_ENV;
+  delete env.LLV_GATE_PLAN_HANDOFF;
+  // The machine gives the command its own private directories.
+  const forwarded = FORWARDED.flatMap(name => stepEnv[name] ? [`${name}=${stepEnv[name]}`] : []);
+  // Lint, the backend probe and a few test files fit a light slot; the
+  // compiler and larger test selections take a regular one.
+  const light = step === "eslint" || step === "Linux backend" || step !== "types" && command.filter(isTest).length <= 3;
+  return { command: [execPath, wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting.prefix, route.branch, step),
+    ...(light ? ["--light"] : []),
+    // Only a command that names the base gets it rebuilt there.
+    ...(route.base && command.includes(route.base) ? ["--base", route.base] : []),
+    // The step's own deadline bounds dg-run's queue and execution budgets.
+    ...(route.deadline !== undefined && Number.isFinite(route.deadline) ? ["--deadline", String(Math.floor(route.deadline)), "--reserve", String(EXECUTION_RESERVE_MS[step] ?? 0)] : []),
+    "--report", route.report, "--", ...(forwarded.length ? ["env", ...forwarded] : []), ...command], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };
+}
+
+/** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
+ * marked with its cause; it is never a pass and never a refusal of the change. */
+function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void): Outcome {
+  let receipt: { job?: string; exit?: number; status?: string; queueSeconds?: number; kind?: string; cause?: string; privacy?: string; leftOut?: string[] } | undefined;
+  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* no receipt: the wrapper was stopped */ }
+  if (receipt?.privacy) say(`pre-push: ${step}: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}`);
+  const left = receipt?.leftOut;
+  const leftOut = Array.isArray(left) && left.length ? `; left out ${left.length} tracked ${left.length === 1 ? "path" : "paths"} no check reads, first ${left[0]}` : "";
+  if (receipt?.job) say(`pre-push: ${step}: test machine receipt: dg-run job ${receipt.job}, queued ${receipt.queueSeconds ?? 0}s, exit ${receipt.exit ?? "none"}, status ${receipt.status ?? "none"}${leftOut}`);
+  if (receipt?.cause && outcome.code === 75 && !outcome.stopped && !outcome.leaked) return { ...outcome, runnerNoVerdict: `${receipt.kind ?? "remote-runner-unavailable"}: "${step}": ${receipt.cause}` };
+  return outcome;
+}
 
 /** Only a complete comparator verdict can authorize a flaky phase retry.
  * New assertions, broken runners and failed cleanup remain decisive. */
@@ -601,7 +719,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
       let cleanupSafe = false;
       const run = async (destination: string | undefined) => {
         cleanupSafe = false;
-        const outcome = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const executed = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say) : executed;
         const receipt = ready.completionReceipt;
         let completionConfirmed = !ready.requireCompletionReceipt && !receipt;
         if (receipt) {
@@ -610,6 +729,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         }
         cleanupSafe = completionConfirmed && !outcome.leaked && outcome.code !== 137 && outcome.code !== 255 && !outcome.signal;
         if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
+        if (outcome.runnerNoVerdict) return outcome;
         // A runner's deadline cannot erase a refusal it already printed. Use
         // the same full-output veto as publication, before logs are truncated.
         const output = (outcome.stopped || comparableStep(step)) && destination && existsSync(destination)
@@ -681,6 +801,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
           if (outcome.leaked) throw new ContainmentFailed(`"${step.name}"`, outcome.leaked, true);
           return deferred;
         }
+        if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(outcome.runnerNoVerdict);
         if (!settle(step, outcome)) {
           if (outcome.code === 137 || outcome.code === 255 || outcome.signal)
             throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
@@ -717,6 +838,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             const started = Date.now();
             const ready = await prepared(prepare, member, until, cancel.signal, budget.env);
             const outcome = isOutcome(ready) ? ready : await runPrepared(member, ready, log, cancel.signal);
+            if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(outcome.runnerNoVerdict);
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
             const showOutput = ["touched tests", "Linux tests", "eslint"].includes(member.name);
             const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
@@ -737,20 +859,21 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (outcome?.leaked) throw new ContainmentFailed(`"${members[at]!.member.name}"`, outcome.leaked, outcome.cancelled);
       }
       if (errors.size) {
-        const [first, error] = [...errors].find(([, error]) => !(error instanceof NoVerdict)) ?? [...errors][0]!, culprit = members[first]!.member.name;
+        const unjudged = (error: unknown) => error instanceof NoVerdict || error instanceof RunnerNoVerdict;
+        const [first, error] = [...errors].find(([, error]) => !unjudged(error)) ?? [...errors][0]!, culprit = members[first]!.member.name;
         const reason = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof NoVerdict)) say(`${mode}: ${culprit}: failed (${reason})`);
+        if (!unjudged(error)) say(`${mode}: ${culprit}: failed (${reason})`);
         if (existsSync(members[first]!.log)) say(readFileSync(members[first]!.log, "utf8").trimEnd());
         let leak: ContainmentFailed | undefined;
         members.forEach(({ member }, at) => {
           const outcome = outcomes[at], other = errors.get(at);
           if (at !== first && other instanceof ContainmentFailed) leak ??= other;
           if (outcome?.leaked) leak ??= new ContainmentFailed(`"${member.name}"`, outcome.leaked, outcome.cancelled);
-          if (outcome?.cancelled) say(`${mode}: ${member.name}: stopped when "${culprit}" failed; nothing was judged`);
+          if (outcome?.cancelled) say(`${mode}: ${member.name}: stopped when "${culprit}" ${error instanceof RunnerNoVerdict ? "had no verdict" : "failed"}; nothing was judged`);
         });
         if (leak) throw leak;
         if (error instanceof ContainmentFailed) throw error;
-        if (error instanceof NoVerdict) throw error;
+        if (unjudged(error)) throw error;
         throw new Error(`"${culprit}" failed: ${reason}`);
       }
     }
@@ -772,6 +895,12 @@ export function endingOf(mode: Mode, error: unknown): { line: string; code: numb
 /** Exits at once: a stopped step's survivor must not hold the push open. */
 class AdmittedGateFailed extends Error {
   constructor(readonly code: number, reason?: string) { super(reason ?? `admitted checks exited ${code}`); }
+}
+/** A step routed to the test machine that returned no verdict. The hook exits
+    75, which the publication retries as an interruption and parks after its
+    retries; the step never runs here in its place. */
+export class RunnerNoVerdict extends AdmittedGateFailed {
+  constructor(verdict: string) { super(75, `gate-runner: no verdict: ${verdict}; nothing was judged`); }
 }
 
 /** One ledger spans the slot handoff. Nested supervisors may create their
@@ -857,13 +986,14 @@ function publicationPrivacyFiles(env: NodeJS.ProcessEnv): Record<string, string>
 
 const independentSteps = ["types", "eslint", "touched tests", "Linux backend", "Linux tests"];
 
-function readGatePlanHandoff(serialized: string | undefined): { planId: string; steps: string[] } | undefined {
+function readGatePlanHandoff(serialized: string | undefined): { planId: string; steps: string[]; runner?: string } | undefined {
   // Direct --admitted entry (including Cloud) can plan without a local parent.
   if (serialized === undefined) return;
   try {
     const value = JSON.parse(serialized);
     if (value.version === 1 && typeof value.planId === "string" && /^[a-f0-9]{64}$/.test(value.planId) &&
-      Array.isArray(value.steps) && value.steps.every((step: unknown) => typeof step === "string")) return value;
+      Array.isArray(value.steps) && value.steps.every((step: unknown) => typeof step === "string") &&
+      (value.runner === undefined || typeof value.runner === "string")) return value;
   } catch { /* Refuse a damaged launch envelope before any member starts. */ }
   throw new Error("invalid admitted publication plan envelope");
 }
@@ -942,7 +1072,13 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   if (handoff && (handoff.steps.length !== workerSteps.length || handoff.steps.some((name, index) => name !== workerSteps[index]))) {
     throw new Error("admitted selection is outside the current publication plan; retry from the parent");
   }
-  const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps });
+  const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps, runner: runnerPreference(process.env) });
+  // The test machine takes the steps STEP_PLACES names when the gate runner's
+  // configuration enables dg-run and the caller did not turn the runner off.
+  const dgRun = admitted && handoff?.runner !== undefined && handoff.runner !== "off" ? dgRunSetting((() => {
+    try { return readFileSync(workerEnv.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8"); }
+    catch { return undefined; }
+  })()) : undefined;
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
   if (mode === "pre-push" && !deadline) {
     const startedAt = Date.now();
@@ -1024,6 +1160,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       delete env.LLV_GATE_FULL_TYPES;
       if (step.name === "privacy") Object.assign(env, privacyEnv);
       delete env.LLV_GATE_PLAN_HANDOFF;
+      // Installs use the npm the caller's PATH names, as the pinned Bun's own
+      // install does. The pinned Bun's directory can hold another npm (a
+      // system Bun in /usr/local/bin sits beside the image's npm).
+      const installEnv = { ...env };
       if (step.pinned) {
         runtime ??= pinnedRuntime(root, cache, until, cancel, env);
         command[0] = await runtime;
@@ -1032,7 +1172,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       if (step.name === "runtime host") command.push("--runtime", command[0]!);
       if (step.codex) {
         // Members of one group share a version's install instead of racing on its prefix.
-        if (!fixtures.has(step.codex)) fixtures.set(step.codex, codexFixture(root, cache, step.codex, until, env, cancel));
+        if (!fixtures.has(step.codex)) fixtures.set(step.codex, codexFixture(root, cache, step.codex, until, installEnv, cancel));
         command.push(await fixtures.get(step.codex)!);
       }
       if (step.selection) command.push(step.selection);
@@ -1059,8 +1199,15 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         env.LLV_OWNED_RUN_COMPLETION_TOKEN = completionReceipt.token;
       }
       const effectiveCommand = step.capped ? ["bash", slotScript, ...command] : command;
-      return { command: runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
-        env, ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
+      // Only the admitted half routes; its parent keeps privacy here.
+      const routed = admitted ? dgRunRoute(step.name, command, env, workerEnv, { runner: handoff?.runner, setting: dgRun,
+        branch: spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim(),
+        dgRun: Bun.which("dg-run", { PATH: workerEnv.PATH ?? "" }) ?? [path.join(machineHome(), ".local", "bin", "dg-run")].find(file => existsSync(file)), report: path.join(sandbox, `dg-run-${randomUUID()}.json`), base, deadline: until },
+      path.join(import.meta.dir, "dg-run-step.ts")) : undefined;
+      if (routed) console.error(`pre-push: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
+      else if (dgRun && handoff?.runner !== undefined && handoff.runner !== "off") console.error(`pre-push: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
+      return { command: routed ? routed.command : runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
+        env: routed ? routed.env : env, ...(routed ? { remote: routed.remote } : {}), ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
         // This is the last consumer of the shared build. Release its source
         // and generated output before unrelated lanes finish their checks.
         ...(step.name === "runtime negative controls" ? { cleanup: () => {
