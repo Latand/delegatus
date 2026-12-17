@@ -310,12 +310,15 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 913 files: 645 with asynchronous primitives and
+The recorded census contains 914 files: 646 with asynchronous primitives and
 268 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
 Reconciliation on 2026-12-17: the census had drifted to 714 unrecorded launch
-files and 12 rows for files that were deleted or no longer launch anything. The
+files and 11 rows for files that were deleted or no longer launch anything; those
+rows were removed. `scripts/privacy-test-process.ts` keeps its row: it still
+launches, but the discovery scan misses it because its four privacy tests import
+it without the file extension, so the scan cannot force that row. The
 pre-push hook runs this audit only when the audit file changes, so new launch
 sites were never checked against the census. The rows added then carry the
 disposition the shared mechanism gives each kind of file. A test file's
@@ -373,6 +376,7 @@ repeated for this inventory correction.
 | `scripts/owned-runner.integration.test.ts` | 56, 59, 64, 106, 108 | owned |
 | `scripts/owned-runner.ts` | 33, 59, 64, 106, 131, 141, 159, 169 | contained helper; immediate original handles, private service capability, finite command and service deadlines, two-second cgroup TERM/KILL bound; portable limitations stated below |
 | `scripts/privacy-publication-gate.test.ts` | 448, 955, 2175, 2282, 2559, 2572, 2587, 2608, 2682, 2970, 3603, 3778, 3822, 3872, 3922, 3971, 4018, 4065, 4112, 4158, 4203, 4745 | owned |
+| `scripts/privacy-test-process.ts` | 51; synchronous `getconf` probe at 14 | owned helper; existing 20-second deadline and finally join retained |
 | `scripts/probe-realtime-v3.ts` | 230, 276 | contained helper |
 | `scripts/rebuild.test.ts` | 104 | owned |
 | `scripts/runtime-host-viewer-adapter.test.ts` | 105, 256, 518, 596, 698, 976, 1049, 1261, 1338 | owned |
