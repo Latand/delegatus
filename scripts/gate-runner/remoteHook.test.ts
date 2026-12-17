@@ -5,9 +5,14 @@
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
+import { effectiveTestRunnerCap } from "../gate-test-slots";
 import { git, makeHarness, testFile, type Harness } from "./harness.fixture";
 
-const linux = process.platform === "linux";
+// Each case runs a whole pre-push hook, which starts its own test runner. Inside
+// a publication hook this file holds the only runner slot reserved for it, so
+// the cases run in direct file checks and nightly CI, like other process
+// fixtures that need an additional runner.
+const canRunHook = process.platform === "linux" && effectiveTestRunnerCap(process.env) > 0;
 const E2E_TIMEOUT = 240_000;
 const harnesses: Harness[] = [];
 afterEach(() => { for (const h of harnesses.splice(0)) h.cleanup(); });
@@ -18,7 +23,7 @@ for (const argv of [
   ["bun", "scripts/local-gate.ts", "pre-push"],
   ["bash", ".githooks/pre-push"],
   ["./.githooks/pre-push"],
-]) for (const reachable of [true, false]) test.if(linux)(`a pre-push hook keeps its checks off the SSH runner ${reachable ? "it can reach" : "it cannot reach"}: ${argv.join(" ")}`, () => {
+]) for (const reachable of [true, false]) test.if(canRunHook)(`a pre-push hook keeps its checks off the SSH runner ${reachable ? "it can reach" : "it cannot reach"}: ${argv.join(" ")}`, () => {
   const h = harness();
   if (!reachable) h.settings({ failProbe: true });
   const file = testFile(h, "parent.test.ts", `test("one", () => expect(1).toBe(1));`);
