@@ -44,6 +44,9 @@ export type PassWaiting = "memory" | "busy";
 
 /** 1 h, then 4 h, then 16 h, then once a day. */
 export const BACKOFF_STEPS_MS = [3_600_000, 4 * 3_600_000, 16 * 3_600_000, 24 * 3_600_000] as const;
+/** A cleanup pass ended at its memory or time cap bounds its own working set
+ * and resumes from its cursor; its wait stays one interval and never grows. */
+export const CAPPED_RETRY_MS = BACKOFF_STEPS_MS[0];
 
 const SCAN_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 600_000] as const;
 
@@ -147,9 +150,10 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
     const steps = kind === "file-scan" ? SCAN_STEPS_MS : BACKOFF_STEPS_MS;
     const disk = failed && kind !== "file-scan" ? options.disk ?? shared.__delegatusDiskObservation : undefined;
+    const atCap = result.outcome === "memory-cap" || result.outcome === "time-cap" || result.termination !== undefined;
     const state: PassState = {
       last: result, failures,
-      notBefore: failed ? Date.parse(result.at) + steps[Math.min(failures, steps.length) - 1]!
+      notBefore: failed ? Date.parse(result.at) + (atCap ? CAPPED_RETRY_MS : steps[Math.min(failures, steps.length) - 1]!)
         : capped && options.backoff !== false ? capRetryAt(result) : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(disk ? { disk } : {}),

@@ -25,7 +25,7 @@ const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
 const { recordProjectRemote } = await import("@/lib/projects/aliases");
 const { atomicWrite, linkFile, readPeers, setShared, writePeers } = await import("@/lib/links/state");
 const { updateRemoteProjects, recordSeatMessages } = await import("@/lib/links/boardLinks");
-const { queueSeatMessage, resolveSeatMessageMachine, recoverSeatMessage, seatMessageRetryFence, drainSeatMessages } = await import("@/lib/links/seatMessages");
+const { queueSeatMessage, resolveSeatMessageMachine, recoverSeatMessage, seatMessageRetryFence, drainSeatMessages, seatMessagesPart, acceptSeatMessages } = await import("@/lib/links/seatMessages");
 const { acceptAgents, dropAgents } = await import("@/lib/links/agentFeed");
 const { viewerMcpBindings, viewerMcpRecoverableTools } = await import("./bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, FileMcpReceiptStore, SqliteMcpReceiptStore, McpDispatchUncertainError } = await import("./server");
@@ -100,8 +100,56 @@ test("remote orchestrator recovery reads the queued outbound row after a lost re
   const recovered = await create().callTool("send_message_to_orchestrator", args);
   expect(posts).toHaveLength(1);
   expect(posts[0]!.machine).toBe(install);
-  expect(recovered).toMatchObject({ outcome: "accepted", state: "queued" });
+  expect(recovered).toMatchObject({ outcome: "accepted", state: "queued", recipient: "remote-project-seat" });
   expect((await create().callTool("send_message_to_orchestrator", { ...args, text: "Different words" })).code).toBe("idempotency_conflict");
+});
+
+test("linked sends and receipts name the remote project seat through acceptance and replay", async () => {
+  const control = { post: async (_path: string, body: Record<string, unknown>) => {
+    const link = resolveSeatMessageMachine(String(body.machine), String(body.project))!;
+    return queueSeatMessage(link, String(body.project), String(body.text), caller, String(body.clientMessageId));
+  } };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = createMcpToolService(viewerMcpBindings(undefined, control, domain), receipts, undefined, { recovery: viewerMcpRecoverableTools(domain) });
+  const args = { project: project.project, machine: install, clientRequestId: "linked-receipt-scope", text: "Acknowledged." };
+  const sent = await service.callTool("send_message_to_orchestrator", args);
+  expect(sent).toMatchObject({ ok: true, state: "queued", recipient: "remote-project-seat" });
+  if (!sent.ok) throw new Error(sent.error);
+  const operationId = String(sent.operationId);
+  expect(sent.deliveryNote).toContain("It never delivers to Legatus.");
+  expect(sent.deliveryNote).toContain("To reach Legatus, use the local Legatus channel.");
+  const link = resolveSeatMessageMachine(install, project.project)!;
+  expect((seatMessagesPart(link).sm.out ?? []).some(row => `seatmsg_${row.id}` === operationId)).toBe(true);
+  acceptSeatMessages(link, { v: 1, ack: [{ id: operationId.slice("seatmsg_".length), st: "accepted" }] });
+  const accepted = await service.callTool("message_receipt", { operationId });
+  expect(accepted).toMatchObject({ ok: true, operationId, state: "accepted", recipient: "remote-project-seat",
+    deliveryNote: sent.deliveryNote });
+  const replay = await service.callTool("send_message_to_orchestrator", { ...args, recoveryOnly: true });
+  expect(replay).toMatchObject({ ok: true, operationId, state: "accepted", recipient: "remote-project-seat",
+    deliveryNote: sent.deliveryNote });
+});
+
+test("linked Legatus or explicit conversation destinations are refused before dispatch or claim", async () => {
+  const posts: string[] = [];
+  const control = { post: async (route: string) => { posts.push(route); throw new Error("Unexpected dispatch"); } };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = createMcpToolService(viewerMcpBindings(undefined, control, domain), receipts, undefined, { recovery: viewerMcpRecoverableTools(domain) });
+  const cases = [
+    { destination: { project: "Legatus" }, code: "linked_legatus_unreachable" },
+    { destination: { project: `legatus:${install}` }, code: "linked_legatus_unreachable" },
+    { destination: { project: project.project, conversationId: "conversation_fixture" }, code: "linked_recipient_unsupported" },
+  ];
+  for (const [index, { destination, code }] of cases.entries()) {
+    const clientRequestId = `unsupported-linked-recipient-${index}`;
+    const answer = await service.callTool("send_message_to_orchestrator", {
+      ...destination, machine: install, text: "A receipt for the named recipient.", clientRequestId,
+    });
+    expect(answer).toMatchObject({ ok: false, code, details: { outcome: "not-executed" } });
+    if (answer.ok) throw new Error("Expected a refusal");
+    expect(answer.error).toContain("local Legatus channel");
+    expect(receipts.lookup(`send_message_to_orchestrator:${clientRequestId}`)).toBeNull();
+  }
+  expect(posts).toEqual([]);
 });
 
 test("a linked-seat relay queues stored rules verbatim and replays the same operation", async () => {

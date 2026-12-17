@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isolatedEnvironment } from "../../../scripts/local-gate";
-import { DISK_CLEANER_COOLDOWN_MS, diskCleanerThreshold, measureCleanerSpace } from "./diskController";
+import { DISK_CLEANER_COOLDOWN_MS, diskCleanerFreeShare, diskCleanerThreshold, measureCleanerSpace, needsCleaning } from "./diskController";
 
 const NOW = Date.UTC(2031, 10, 23, 18);
 const PROJECT = "repo-cleaner-fixture";
@@ -13,6 +13,28 @@ test("the cleaner threshold is configurable in decimal GB", () => {
   expect(diskCleanerThreshold({})).toBe(150e9);
   expect(diskCleanerThreshold({ LLV_CLEANER_FREE_GB: "12.5" })).toBe(12.5e9);
   expect(diskCleanerThreshold({ LLV_CLEANER_FREE_GB: "-1" })).toBe(150e9);
+});
+
+test("a pass starts while a large disk still has a fifth free; the warning level stays the emergency tier", () => {
+  const TB = 1e12, GB = 1e9;
+  const volume = (freeBytes: number, level: "ok" | "warning" = "ok", totalBytes: number | null = 1.87 * TB) =>
+    ({ at: new Date(NOW).toISOString(), episode: null, volumes: [{ volume: "root", roles: ["state"], freeBytes, totalBytes: totalBytes ?? undefined, level }],
+      consumers: [], warningBytes: 100 * 1024 ** 3, criticalBytes: 10 * 1024 ** 3 });
+  const threshold = diskCleanerThreshold({}), share = diskCleanerFreeShare({});
+  expect(share).toBe(0.2);
+  // 190 GB of 1.87 TB is above the absolute 150 GB and below a fifth of the disk.
+  expect(needsCleaning(volume(190 * GB), threshold, [], share)).toBeTrue();
+  expect(needsCleaning(volume(684 * GB), threshold, [], share)).toBeFalse();
+  // A reading of the same volume is judged against the size pressure reported.
+  expect(needsCleaning(volume(684 * GB), threshold, [{ volume: "root", roles: ["state"], freeBytes: 300 * GB }], share)).toBeTrue();
+  // Without a known size only the absolute floor applies.
+  expect(needsCleaning(volume(190 * GB, "ok", null), threshold, [], share)).toBeFalse();
+  expect(needsCleaning(volume(140 * GB, "ok", null), threshold, [], share)).toBeTrue();
+  // Turning the tier off keeps the absolute floor and the warning level.
+  expect(diskCleanerFreeShare({ LLV_CLEANER_FREE_PERCENT: "0" })).toBe(0);
+  expect(needsCleaning(volume(190 * GB), threshold, [], 0)).toBeFalse();
+  expect(needsCleaning(volume(684 * GB, "warning"), threshold, [], 0)).toBeTrue();
+  expect(diskCleanerFreeShare({ LLV_CLEANER_FREE_PERCENT: "120" })).toBe(0.2);
 });
 
 test("a pressure reading through a host-only view is retained before and becomes unknown when its view disappears", () => {
