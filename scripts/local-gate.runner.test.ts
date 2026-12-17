@@ -18,12 +18,13 @@
 // for a slow capture or scan.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { dgRunProject, dgRunRoute, dgRunSetting, plan, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, STEP_PLACES, TEST_MACHINE, type PushDeadline, type Prepared, type Step, type StepPasses } from "./local-gate";
+import { dgRunProject, dgRunRoute, dgRunSetting, plan, REMOTE_BUN, REMOTE_CODEX, REMOTE_ROOT, routes, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, STEP_PLACES, TEST_MACHINE, type PushDeadline, type Prepared, type RemoteNeeds, type Step, type StepPasses } from "./local-gate";
 import { decisiveRefusal, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
-import { checkInputsLeftOut, launchBudgets, prepareCopy } from "./dg-run-step";
+import { BUN_ARG, checkInputsLeftOut, CODEX_ARG, launchBudgets, prepareCopy, ROOT_ARG } from "./dg-run-step";
 import { findTree, ship } from "./gate-runner/client";
 
 const roots: string[] = [];
@@ -222,7 +223,7 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   const callerEnv: Record<string, string> = { HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: "{}", NODE_ENV: "production" };
   const base = "b".repeat(40);
   const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json", base };
-  for (const step of ["privacy", "frozen install", "Viewer build", "native Codex 0.1.0"]) expect(dgRunRoute(step, ["x"], stepEnv, callerEnv, route, "/w.ts", "/bun")).toBeUndefined();
+  for (const step of ["privacy", "frozen install", "staged whitespace", "supply chain"]) expect(dgRunRoute(step, ["x"], stepEnv, callerEnv, route, "/w.ts", "/bun")).toBeUndefined();
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, runner: "off" }, "/w.ts", "/bun")).toBeUndefined();
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, runner: undefined }, "/w.ts", "/bun")).toBeUndefined();
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, setting: undefined }, "/w.ts", "/bun")).toBeUndefined();
@@ -236,6 +237,8 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   const tests = (count: number) => ["bun", "scripts/local-gate-tests.ts", "--base", base, ...Array.from({ length: count }, (_, at) => `src/t${at}.test.ts`)];
   expect(dgRunRoute("touched tests", tests(3), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).toContain("--light");
   expect(dgRunRoute("touched tests", tests(4), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).not.toContain("--light");
+  // Lint takes a light slot whatever it lints, test files included.
+  expect(dgRunRoute("eslint", [...lint, ...Array.from({ length: 6 }, (_, at) => `src/t${at}.test.ts`)], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).toContain("--light");
   // Platform tests run the same comparator against the same base; the backend
   // probe and the audit tests name no base and get none.
   const linux = dgRunRoute("Linux tests", tests(18), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
@@ -408,23 +411,14 @@ test("every step the publication plan can produce has a place: the test machine,
   for (const name of names) expect(stepPlace(name)).toBeString();
   expect(Object.keys(STEP_PLACES).filter(name => !names.has(name))).toEqual([]);
   expect(stepPlace("a step nobody planned")).toBeUndefined();
-  // Every step that runs tests on a file the change selected runs there.
-  for (const name of ["types", "eslint", "touched tests", "Linux tests", "Linux backend", "audit retry tests"]) expect(stepPlace(name)).toBe(TEST_MACHINE);
-  const pinned = "the Dockerfile's pinned Bun, which pinnedRuntime installs into this machine's gate cache (the test machine has only its own Bun)";
-  const built = `reads the Viewer build that "Viewer build" wrote into this machine's runtime check tree, and runs under ${pinned}`;
+  // Every step that runs a test file or a build runs there; what stays here
+  // reads this checkout's own state and runs no test file and no build.
+  for (const name of ["types", "eslint", "touched tests", "Linux tests", "Linux backend", "audit retry tests", "runtime verdict tests", "Viewer build", "MCP size budgets",
+    "Viewer runtime", "runtime host", "runtime negative controls", "native Codex 0.1.0", "native Codex 0.2.0", "native Codex shared contracts"]) expect(stepPlace(name)).toBe(TEST_MACHINE);
   expect(Object.fromEntries([...names].filter(name => stepPlace(name) !== TEST_MACHINE).sort().map(name => [name, stepPlace(name)]))).toEqual({
-    "MCP size budgets": built,
-    "Viewer build": `writes this machine's runtime check tree, which the next four runtime steps read here, under ${pinned}`,
-    "Viewer runtime": built,
     "frozen install": "installs into this checkout's node_modules, which the steps that stay here use",
-    "native Codex 0.1.0": `starts the Codex executable of its version that codexFixture installs into this machine's gate cache, under ${pinned}`,
-    "native Codex 0.2.0": `starts the Codex executable of its version that codexFixture installs into this machine's gate cache, under ${pinned}`,
-    "native Codex shared contracts": `runs under ${pinned}`,
     privacy: "decides what may leave this machine, so it reads this checkout's commits and runs before anything is sent",
     "publication whitespace": "reads the pushed commits in this checkout's Git object store",
-    "runtime host": built,
-    "runtime negative controls": built,
-    "runtime verdict tests": `runs under ${pinned}`,
     "staged whitespace": "reads this checkout's Git index",
     "supply chain": "verifies the packages installed in this checkout's node_modules",
   });
@@ -465,3 +459,164 @@ test("a routed step's copy holds the scanned tree and leaves the checkout's file
   const again = path.join(dir, "again"); mkdirSync(again);
   expect(() => prepareCopy(repo, again, ship(tree, again, undefined), [...files, "missing.txt"], files, base, process.env)).toThrow(/copying missing\.txt failed/);
 });
+
+// remote-gate-runner.md §8.16: the runtime and native steps.
+test("runtime and native steps take their tools, slots, projects and build hand-off to the test machine", () => {
+  const stepEnv: Record<string, string> = { NODE_ENV: "test", TMPDIR: "/sandbox/tmp", LLV_CPU_WAIT_ROOTS: '["/sandbox/wait"]', NODE_OPTIONS: "--max-old-space-size=11264" };
+  const callerEnv: Record<string, string> = { HOME: "/caller/home" };
+  const base = "b".repeat(40);
+  const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json", base };
+  const flags = (routed: { command: string[] } | undefined) => routed!.command.slice(2, routed!.command.indexOf("--report"));
+  const tail = (routed: { command: string[] } | undefined) => routed!.command.slice(routed!.command.indexOf("--") + 1);
+  const token = "0123456789abcdef";
+  // The build gets its production settings and names its own copy for the
+  // whole-program check; the test machine resolves the pinned Bun.
+  const buildEnv = { ...stepEnv, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", NEXT_PUBLIC_RUNTIME_UI: "1", LLV_GATE_MEM: "14G", LLV_GATE_FULL_TYPES: REMOTE_ROOT };
+  const build = dgRunRoute("Viewer build", [REMOTE_BUN, "run", "build"], buildEnv, callerEnv, route, "/w.ts", "/bun", { bun: "1.4.0", build: { mode: "save", token } });
+  expect(flags(build)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-runtime-build", "--bun", "1.4.0", "--build", `save:${token}`]);
+  expect(tail(build)).toEqual(["env", "NODE_OPTIONS=--max-old-space-size=11264", "NODE_ENV=production", "NEXT_TELEMETRY_DISABLED=1", "NEXT_PUBLIC_RUNTIME_UI=1",
+    `LLV_GATE_FULL_TYPES=${REMOTE_ROOT}`, REMOTE_BUN, "run", "build"]);
+  // Its consumers share its project, so their jobs follow it on one cache.
+  const mcp = dgRunRoute("MCP size budgets", [REMOTE_BUN, "test", "./src/lib/mcp/answerSizes.test.ts"], stepEnv, callerEnv, route, "/w.ts", "/bun", { bun: "1.4.0", build: { mode: "use", token } });
+  expect(flags(mcp)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-runtime-build", "--light", "--bun", "1.4.0", "--build", `use:${token}`]);
+  const host = dgRunRoute("runtime host", [REMOTE_BUN, "scripts/verify-runtime-host.ts", "--runtime", REMOTE_BUN], stepEnv, callerEnv, route, "/w.ts", "/bun", { bun: "1.4.0", build: { mode: "use", token } });
+  expect(flags(host)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-runtime-build", "--bun", "1.4.0", "--build", `use:${token}`]);
+  expect(tail(host)).toEqual(["env", "NODE_OPTIONS=--max-old-space-size=11264", REMOTE_BUN, "scripts/verify-runtime-host.ts", "--runtime", REMOTE_BUN]);
+  const last = dgRunRoute("runtime negative controls", [REMOTE_BUN, "scripts/verify-bun-runtime-controls.ts"], stepEnv, callerEnv, { ...route, deadline: 1_000_000 }, "/w.ts", "/bun", { bun: "1.4.0", build: { mode: "last", token } });
+  expect(flags(last)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-runtime-build", "--bun", "1.4.0", "--build", `last:${token}`, "--deadline", "1000000", "--reserve", String(2 * 60_000)]);
+  const verdicts = dgRunRoute("runtime verdict tests", [REMOTE_BUN, "test", "./src/runtime.test.ts"], stepEnv, callerEnv, route, "/w.ts", "/bun", { bun: "1.4.0" });
+  expect(flags(verdicts)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-runtime-verdict-tests", "--light", "--bun", "1.4.0"]);
+  // Each Codex version is its own job with its own executable.
+  const engine = dgRunRoute("native Codex 0.1.0", [REMOTE_BUN, "scripts/verify-native-codex-runtime.ts", REMOTE_CODEX, "--engine-only"], stepEnv, callerEnv, { ...route, deadline: 1_000_000 }, "/w.ts", "/bun", { bun: "1.4.0", codex: "0.1.0" });
+  expect(flags(engine)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-native-Codex-0.1.0", "--light", "--bun", "1.4.0", "--codex", "0.1.0", "--deadline", "1000000", "--reserve", String(4 * 60_000)]);
+  // The shared contracts compare against the base, which the job rebuilds.
+  const shared = dgRunRoute("native Codex shared contracts", [REMOTE_BUN, "scripts/verify-native-codex-runtime.ts", "--shared-only"], { ...stepEnv, LLV_GATE_COMPARE_BASE: base }, callerEnv, route, "/w.ts", "/bun", { bun: "1.4.0" });
+  expect(flags(shared)).toEqual(["--dg-run", "/bin/dg-run", "--project", "gate-lane-native-Codex-shared-contracts", "--base", base, "--bun", "1.4.0"]);
+  expect(tail(shared)).toContain(`LLV_GATE_COMPARE_BASE=${base}`);
+  for (const step of ["privacy", "frozen install"]) expect(routes(step, route)).toBeFalse();
+  expect(routes("Viewer build", route)).toBeTrue();
+  expect(routes("Viewer build", { ...route, runner: "off" })).toBeFalse();
+  expect(routes("native Codex 0.3.0", { ...route, setting: undefined })).toBeFalse();
+});
+
+test("a command that names the Viewer's own copy of a gate tool names the checkout's copy on the test machine", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-tools-")); roots.push(dir);
+  mkdirSync(path.join(dir, "scripts"));
+  writeFileSync(path.join(dir, "scripts", "local-gate-tests.ts"), "// the lane's comparator\n");
+  const tools = path.resolve(import.meta.dir, "..");
+  const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/r.json", base: "b".repeat(40), root: dir };
+  const command = ["bun", path.join(tools, "scripts", "local-gate-tests.ts"), "--base", "b".repeat(40), "./a.test.ts"];
+  const tail = (routed: { command: string[] } | undefined) => routed!.command.slice(routed!.command.indexOf("--") + 1);
+  expect(tail(dgRunRoute("touched tests", command, {}, {}, route, "/w.ts", "/bun"))).toEqual(["bun", "scripts/local-gate-tests.ts", "--base", "b".repeat(40), "./a.test.ts"]);
+  // A file the checkout lacks keeps its name; the checkout's own run of its own tools is unchanged.
+  expect(tail(dgRunRoute("touched tests", [...command.slice(0, 1), path.join(tools, "scripts", "absent.ts")], {}, {}, route, "/w.ts", "/bun"))).toEqual(["bun", path.join(tools, "scripts", "absent.ts")]);
+  expect(tail(dgRunRoute("touched tests", command, {}, {}, { ...route, root: tools }, "/w.ts", "/bun"))).toEqual(command);
+});
+
+/** Runs one routed step through the real wrapper and its remote script
+ * against the stub dg-run, with a persistent project cache under `store`. */
+function remoteStep(dir: string, repo: string, step: string, command: string[], needs: RemoteNeeds, calls: string, store: string) {
+  const report = path.join(dir, `report-${randomBytes(4).toString("hex")}.json`);
+  const routed = dgRunRoute(step, command, { TMPDIR: dir }, { ...process.env, STUB_DG_CALLS: calls, STUB_DG_MODE: "remote", STUB_REMOTE_BIN: path.join(dir, "remote-bin"),
+    STUB_PRIVACY: "pass", DG_RUN_GATE_STORE: store, LLV_VIEWER_CONTROL_URL: undefined },
+  { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: path.join(dir, "dg-run"), report, root: repo }, path.join(dir, "entry.ts"), process.execPath, needs)!;
+  const result = spawnSync(routed.command[0]!, [...routed.command.slice(1, 2), "--pauses", "0,0", ...routed.command.slice(2)], { cwd: repo, env: routed.env, encoding: "utf8", timeout: 60_000 });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, receipt: JSON.parse(readFileSync(report, "utf8")) as { exit?: number; kind?: string; cause?: string } };
+}
+const STUB_NPM = `#!/bin/sh
+prefix= spec=
+while [ $# -gt 0 ]; do case "$1" in --prefix) prefix=$2; shift 2;; -*) shift;; *) spec=$1; shift;; esac; done
+echo "npm $spec" >> "$STUB_DG_CALLS"
+case "$spec" in
+  bun@*) mkdir -p "$prefix/node_modules/.bin"; printf '#!/bin/sh\\n[ "$1" = --version ] && echo %s && exit 0\\nexec /bin/sh "$@"\\n' "\${spec#bun@}" > "$prefix/node_modules/.bin/bun"; chmod +x "$prefix/node_modules/.bin/bun";;
+  @openai/codex@*) case "$(uname -m)" in x86_64) cpu=x64 triple=x86_64;; *) cpu=arm64 triple=aarch64;; esac
+    bin="$prefix/node_modules/@openai/codex-linux-$cpu/vendor/$triple-unknown-linux-musl/bin"; mkdir -p "$bin"; printf '#!/bin/sh\\necho codex %s\\n' "\${spec##*@}" > "$bin/codex"; chmod +x "$bin/codex";;
+esac
+`;
+function remoteFixture() {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-runtime-")); roots.push(dir);
+  const { repo } = fixture(dir);
+  const bin = path.join(dir, "remote-bin"), calls = path.join(dir, "calls.log"), store = path.join(dir, "cache", "delegatus-gate");
+  mkdirSync(bin);
+  writeFileSync(path.join(dir, "dg-run"), STUB_DG_RUN); chmodSync(path.join(dir, "dg-run"), 0o755);
+  // The machine's own Bun reports no version, so the pinned one is installed.
+  writeFileSync(path.join(bin, "bun"), STUB_BUN); chmodSync(path.join(bin, "bun"), 0o755);
+  writeFileSync(path.join(bin, "npm"), STUB_NPM); chmodSync(path.join(bin, "npm"), 0o755);
+  writeFileSync(path.join(dir, "entry.ts"), entry(calls));
+  writeFileSync(calls, "");
+  return { dir, repo, calls, store, npm: () => readFileSync(calls, "utf8").split("\n").filter(line => line.startsWith("npm ")) };
+}
+
+test("the test machine installs the pinned Bun and the Codex version once into the project cache and names them in the command", () => {
+  const { dir, repo, calls, store, npm } = remoteFixture();
+  const command = ["/bin/sh", "-c", 'echo "bun=$("$1" --version) codex=$("$2") path=$(command -v bun) git=${GIT_AUTHOR_EMAIL-unset}/${GIT_COMMITTER_DATE-unset}/${GIT_CONFIG_GLOBAL-unset}"', "probe", REMOTE_BUN, REMOTE_CODEX];
+  const first = remoteStep(dir, repo, "native Codex 0.9.1", command, { bun: "9.8.7", codex: "0.9.1" }, calls, store);
+  expect(first.status).toBe(0);
+  // The rebuild's own Git identity, dates and configuration never reach the
+  // command: fixture commits keep the identities their tests give them.
+  expect(first.stdout).toContain(`bun=9.8.7 codex=codex 0.9.1 path=${store}/bun-9.8.7/node_modules/.bin/bun git=unset/unset/unset`);
+  expect(npm()).toEqual(["npm bun@9.8.7", "npm @openai/codex@0.9.1"]);
+  // A second job of the project reads them from its cache.
+  expect(remoteStep(dir, repo, "native Codex 0.9.1", command, { bun: "9.8.7", codex: "0.9.1" }, calls, store).status).toBe(0);
+  expect(npm()).toHaveLength(2);
+  // A failed install is no verdict, and the command never starts.
+  writeFileSync(path.join(dir, "remote-bin", "npm"), "#!/bin/sh\necho 'npm error 404 Not Found' >&2\nexit 1\n");
+  const failed = remoteStep(dir, repo, "native Codex 0.9.2", command, { bun: "9.8.7", codex: "0.9.2" }, calls, store);
+  expect(failed.status).toBe(75);
+  expect(failed.receipt).toMatchObject({ kind: "remote-runner-unavailable", cause: expect.stringContaining("installing @openai/codex@0.9.2 failed") });
+  expect(failed.stdout).not.toContain("bun=");
+}, 120_000);
+
+test("the Viewer build hands its output to its consumers through the project cache; a consumer without that build has no verdict", () => {
+  const { dir, repo, calls, store } = remoteFixture();
+  const token = "feedfacecafebeef", other = "0000000011111111";
+  const build = (code: number) => ["/bin/sh", "-c", `mkdir -p .next && echo "$1" > .next/BUILD_ID && echo built > a.txt && exit ${code}`, "build", token];
+  const read = ["/bin/sh", "-c", 'echo "id=$(cat .next/BUILD_ID) a=$(cat a.txt)"'];
+  expect(remoteStep(dir, repo, "Viewer build", build(0), { build: { mode: "save", token } }, calls, store).status).toBe(0);
+  // Each consumer gets a fresh copy of the checkout, then the build's
+  // additions and changes on top of it.
+  for (const [step, mode] of [["MCP size budgets", "use"], ["Viewer runtime", "use"], ["runtime negative controls", "last"]] as const) {
+    const consumer = remoteStep(dir, repo, step, read, { build: { mode, token } }, calls, store);
+    expect(consumer.status).toBe(0);
+    expect(consumer.stdout).toContain(`id=${token} a=built`);
+  }
+  // The last consumer removed it.
+  const late = remoteStep(dir, repo, "runtime host", read, { build: { mode: "use", token } }, calls, store);
+  expect(late.status).toBe(75);
+  expect(late.receipt).toMatchObject({ kind: "remote-runner-unavailable", cause: expect.stringContaining("the Viewer build of this publication is not in the project cache") });
+  expect(late.stdout).not.toContain("id=");
+  // A failed build keeps nothing, and another publication's token finds nothing.
+  expect(remoteStep(dir, repo, "Viewer build", build(1), { build: { mode: "save", token: other } }, calls, store).status).toBe(1);
+  expect(remoteStep(dir, repo, "MCP size budgets", read, { build: { mode: "use", token: other } }, calls, store).status).toBe(75);
+  expect(remoteStep(dir, repo, "Viewer build", build(0), { build: { mode: "save", token } }, calls, store).status).toBe(0);
+  expect(remoteStep(dir, repo, "MCP size budgets", read, { build: { mode: "use", token: other } }, calls, store).status).toBe(75);
+}, 180_000);
+
+test("the gate and the wrapper name the test machine's arguments alike", () => {
+  expect([REMOTE_BUN, REMOTE_CODEX, REMOTE_ROOT]).toEqual([BUN_ARG, CODEX_ARG, ROOT_ARG]);
+});
+
+// A routed step's runners are the test machine's: the local runner slots that
+// keep this machine's test processes in check never hold it back. Here the
+// comparator waits for the runtime lane's mark, so the two must overlap.
+test("steps the test machine runs take no local test runner slot, so a routed comparator never holds back a routed runtime lane", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-slots-")); roots.push(dir);
+  const mark = path.join(dir, "runtime-ran");
+  const steps: Step[] = [
+    { name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", "b", "./a.test.ts"], group: "push checks", lane: "tests" },
+    { name: "runtime verdict tests", command: ["bun", "test", "./r.test.ts"], group: "push checks", lane: "runtime" },
+  ];
+  const judgeSlots = (routed: boolean) => {
+    rmSync(mark, { force: true });
+    const passed: string[] = [];
+    return runSteps("pre-push", steps, { root: dir, deadline: null, logDir: dir, runnerCap: 1, say: () => {},
+      passes: { reused: () => false, passed: step => { passed.push(step.name); } },
+      ...(routed ? { routed: () => true } : {}),
+      prepare: (step): Prepared => ({ env: { ...process.env, MARK: mark }, command: step.name === "runtime verdict tests" ? ["/bin/sh", "-c", 'touch "$MARK"']
+        : ["/bin/sh", "-c", 'for i in $(seq 60); do [ -f "$MARK" ] && echo "touched-tests: 0 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky" && exit 0; sleep 0.05; done; exit 1'] }),
+    }).then(() => passed.sort(), (error: unknown) => error);
+  };
+  expect(await judgeSlots(true)).toEqual(["runtime verdict tests", "touched tests"]);
+  // Run here, the same two share the one local slot and the comparator gives up.
+  expect(await judgeSlots(false)).toBeInstanceOf(Error);
+}, 60_000);

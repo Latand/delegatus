@@ -215,9 +215,16 @@ ends before it. Without a remote verdict a step ends with `gate-runner: no
 verdict: <kind>: <cause>` and exit 75, the kind being
 `remote-runner-queue-timeout`, `remote-runner-deadline` or
 `remote-runner-unavailable`; a tracked path dg-run leaves out that the check
-could read is one. Privacy, whitespace, install, supply-chain, runtime and
-native Codex steps stay here for the local state `STEP_PLACES` in
-`scripts/local-gate.ts` names for each.
+could read is one. The runtime steps (verdict tests, the Viewer build and its
+four consumers) and the native Codex steps go there too: the job installs the
+pinned Bun and the Codex version into its cache, and the build hands its
+output to its consumers through their shared project's cache (§8.16). Only
+privacy, whitespace, install and supply-chain steps stay here, for the local
+state `STEP_PLACES` in `scripts/local-gate.ts` names for each. The pre-commit
+eslint takes the same route. With `"remoteOnly": true` the SSH client ends a
+command the runner takes but cannot run with exit 75, never a local run. A lane
+whose `scripts/local-gate-capabilities.json` lacks `publicationRunnerRoute`
+publishes through the Viewer's own gate, so its old gate never runs here.
 
 # Two ways to do real damage here (both happened, 2026-07-24)
 

@@ -1767,14 +1767,16 @@ caller's `PATH`, else in `~/.local/bin` under the passwd home.
 | `publication whitespace` | here | reads the pushed commits in this checkout's object store |
 | `frozen install` | here | installs into this checkout's `node_modules`, which the steps that stay here use |
 | `supply chain` | here | verifies the packages installed in this checkout's `node_modules` |
-| `runtime verdict tests` | here | runs under the Dockerfile's pinned Bun, which `pinnedRuntime` installs into this machine's gate cache; the test machine has only its own Bun |
-| `Viewer build` | here | writes this machine's runtime check tree, which the next four steps read here, under that pinned Bun |
-| `MCP size budgets`, `Viewer runtime`, `runtime host`, `runtime negative controls` | here | read the Viewer build in this machine's runtime check tree, under that pinned Bun |
-| `native Codex <version>` | here | starts the Codex executable of that version that `codexFixture` installs into this machine's gate cache, under that pinned Bun |
-| `native Codex shared contracts` | here | runs under that pinned Bun |
+| `runtime verdict tests` | test machine | light slot for up to three files; under the Dockerfile's pinned Bun, judged per file against the merge base (§8.16) |
+| `Viewer build` | test machine | regular slot; shares one project with the next four steps and leaves its output in that project's cache for them (§8.16) |
+| `MCP size budgets` | test machine | light slot; restores the build |
+| `Viewer runtime`, `runtime host`, `runtime negative controls` | test machine | regular slot; restore the build; the last one removes it |
+| `native Codex <version>` | test machine | light slot; the job installs that Codex version into its cache (§8.16) |
+| `native Codex shared contracts` | test machine | regular slot; carries the base for its comparator |
 
 A step the plan can produce has an entry in that table; a test enumerates
-the plan's steps and refuses one without a place. With dg-run enabled the
+the plan's steps and refuses one without a place. No step that stays here
+runs a test file or a build. With dg-run enabled the
 hook prints `pre-push: <step>: runs on the test machine through dg-run (no
 local fallback)` or `pre-push: <step>: stays on this machine: <reason>` for
 each admitted step, so no test file a change selects runs here.
@@ -1821,8 +1823,11 @@ unchanged, and so does the privacy-publication gate.
    - a private HOME, XDG directories, TMPDIR and `LLV_STATE_DIR`;
    - `LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1`, `LLV_GATE_RUNNER=off` and
      `NODE_ENV=test`, as the isolated step here has;
-   - the step's `NODE_OPTIONS` and `LLV_GATE_TEST_RUNNERS`. Without that heap
-     limit the full compile aborts at Node's default heap (exit 134).
+   - the step's `NODE_OPTIONS`, `LLV_GATE_TEST_RUNNERS` and
+     `LLV_GATE_COMPARE_BASE`. Without that heap limit the full compile aborts
+     at Node's default heap (exit 134). The Viewer build also gets its
+     production settings (`NODE_ENV=production`, `NEXT_PUBLIC_RUNTIME_UI`,
+     `NEXT_TELEMETRY_DISABLED`, and `LLV_GATE_FULL_TYPES` naming the copy).
    The comparator runs its owned runners in their portable mode there (the
    machine has no user systemd manager). That only withholds head
    checkpoints; the verdict is the same.
@@ -1885,3 +1890,117 @@ remote script against a stub dg-run on a fixture repository. It covers:
 
 None of those cases passes, none of the no-verdict cases is a refusal, and
 none runs the step here.
+
+### 8.16 Runtime and native steps, `remoteOnly`, the commit hook and older lanes (2026-12-17)
+
+On 2026-12-17 the operator ordered that every test runs on the test machine
+and nothing heavy runs here, proven by a process audit during a real
+publication. After §8.15 the runtime and native Codex steps still ran here,
+the configuration's `remoteOnly` key was read by no code, the commit hook
+linted here, and a lane whose base predated §8.15 ran its own old gate, which
+pinned every step here (one lane ran about 170 test files here on
+2026-12-17).
+
+**Runtime and native steps.** `dg-run-step.ts` takes three more options. The
+remote script resolves each one before the command starts, and a failure is
+`setup-failed`, so it has no verdict.
+
+- `--bun VERSION`: the Dockerfile's pinned Bun. The job uses the machine's
+  Bun when it reports that version, else installs `bun@VERSION` with npm into
+  `/cache/delegatus-gate/bun-VERSION`. `/cache` is the project's package
+  cache, which dg-run mounts in every job of the project. The routed command
+  names the pinned Bun by the argument `@DG_RUN_BUN@`. `runtime host` passes
+  it as `--runtime`, and the job puts its directory first on `PATH`.
+- `--codex VERSION`: `@openai/codex@VERSION` is installed the same way, with
+  `--ignore-scripts`. `@DG_RUN_CODEX@` names the musl executable for the
+  machine's architecture.
+- `--build save|use|last:TOKEN`: the Viewer build and the four steps that
+  read it share one project, `<prefix>-<branch>-runtime-build`. dg-run runs
+  the jobs of one project one after another, so the four consumers see the
+  same cache. After a passing build, `save` archives what the build added or
+  changed (Git's untracked and modified paths, less `node_modules`) into
+  `/cache/delegatus-gate/build/TOKEN`. `use` restores it before the command,
+  and `last` restores it and removes it after. The token is new for each gate
+  invocation, so a consumer never reads another publication's build. A
+  consumer that finds no build under its token has no verdict. A save also
+  removes builds older than three hours, left by publications that stopped
+  between the build and its last consumer.
+
+The remote script's own Git identity, fixed dates and `GIT_CONFIG_*`
+settings, which it needs to rebuild the base and the head, are unset before
+the command starts. Until 2026-12-17 they reached the command. Every commit a
+test fixture made then carried the rebuild's address, which the publication
+identity rule refuses, so `src/lib/pipelines/git.test.ts` failed 64 cases
+there and `scripts/privacy-publication-gate.test.ts` 358, on the base and the
+head alike.
+
+The job runs as root inside its container, with no capabilities and no
+way to map another user. The native signal boundary is off for root by
+design, so the two `codexSocketTransport.native.test.ts` cases that drive a
+refusing signal launcher skip there. Every other native engine file passed
+as root on 2026-12-17, and the hosted native runs keep both cases.
+
+No job there has a systemd user manager. The four
+`scripts/verify-viewer-runtime.test.ts` cases that stop the served unit
+through `systemctl --user` or expect the systemd cleanup path skip without
+one, probed as `scripts/owned-runner.ts` probes it. Before that they threw
+before their cleanup and left processes behind, which the owned runner
+refuses. Because the test machine is a different host, a routed run of the
+runtime verdict tests is judged like the Linux tests: the same comparator,
+per file against the merge base, under the pinned Bun. A failure the base
+shares there is pre-existing, and a new one refuses.
+
+No local runtime check tree, completion receipt, pinned Bun or Codex fixture
+is prepared for a routed step, and a routed step takes none of this machine's
+test runner slots. Those slots limit the test processes running here; a
+routed runtime lane that waited on them sat behind the touched-tests
+comparator and spent its publication budget idle. The publication preparer installs neither for
+steps its admitted half will route.
+
+When the publication runs the Viewer's own copy of the gate
+(`LLV_GATE_CANONICAL_TOOLS`), the comparator is named by its absolute path in
+that copy. The test machine receives only the checkout, so a routed command
+names the checkout's own copy of such a file instead.
+
+**`remoteOnly`.** With `"remoteOnly": true` in the configuration file, the
+SSH client (`scripts/gate-runner/client.ts`) never answers "running here" for
+a command shape the runner takes. Several things send that command back: an
+unhealthy runner, a saturated one, a failed capture, an unfinished or refused
+privacy scan, a failed upload or session, or an argument it cannot map. Each
+now ends with `gate-runner: no verdict: remote-runner-unavailable: <reason>;
+remoteOnly keeps it off this machine` and exit 75. `gate-slot.sh` then exits
+75 too. This covers direct `gate-slot.sh` calls, `--record` runs and the
+comparator's top-level call. The decision log records `no-verdict`. Commands
+the runner never takes (installs, builds, other programs), test runs
+(`NODE_ENV=test`) and an explicit `LLV_GATE_RUNNER=off` behave as before.
+
+**The commit hook.** The pre-commit `eslint` step goes through the same
+`dgRunRoute` as pre-push, whatever its file count. The caller's runner choice
+travels in the plan envelope from the hook's parent to its owned child. With
+dg-run configured, the hook prints `pre-commit: eslint: runs on the test
+machine through dg-run (no local fallback)`. Without a remote verdict it
+exits 75 and the commit is not made. Staged whitespace stays here.
+
+**Lanes whose base predates the route.** `scripts/local-gate-capabilities.json`
+carries `"publicationRunnerRoute": 1`. The publisher runs the Viewer's own gate
+(`LLV_GATE_CANONICAL_TOOLS`, the existing mechanism for older candidates)
+for any lane whose checkout lacks the key. This means every lane created
+before this change. The lane's own `scripts/local-gate.ts`, and the
+`LLV_GATE_RUNNER=off` pin in it, then never run at its publication. The
+Viewer's gate plans the lane's tree and routes its steps. On the test
+machine, the comparator is the lane's own copy, which runs in the lane's tree.
+
+A clean merge of `origin/main` before the gate was considered and rejected.
+It changes the head the stages accepted, a conflict needs a producer turn,
+and the stage Git guard refuses a merge in the lane's worktree. Selecting the
+gate by capability changes no commit.
+
+Tests: `scripts/local-gate.runner.test.ts` drives the wrapper's remote script
+against the stub dg-run for the pinned Bun, the Codex executable and the
+build hand-off. Covered: a consumer with no build has no verdict, and a
+failed build saves nothing. It also checks the place and slot of every
+runtime and native step, and that a routed comparator holding every local
+slot never delays a routed runtime lane. `scripts/gate-runner/client.test.ts` covers the
+`remoteOnly` refusal. `scripts/local-gate.lint.test.ts` covers the commit
+hook's route. `src/lib/pipelines/git.test.ts` covers the canonical gate for a
+lane without the capability.

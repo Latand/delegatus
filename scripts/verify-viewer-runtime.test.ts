@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
@@ -322,7 +322,15 @@ test("private release fixture supervisor interruption rejects before a late perm
 
 // Leave room for the verifier's TERM/KILL waits and the fixture's reaping
 // checks when other publication checks share the runner.
-test.skipIf(process.platform !== "linux").each(["normal", "slow stop", "failed stop", "direct CLI", "portable CLI", "delayed exit", "delayed portable exit", "delayed failed stop", "missing exit"])("verification with %s reaps its served process and detached worker before reporting success", async mode => {
+// These modes stop the served unit through `systemctl --user` or expect the
+// systemd cleanup path, so they need a reachable user manager. The test
+// machine's jobs have none and take the portable fallback, as owned-runner.ts
+// decides with the same probe.
+const USER_MANAGER_MODES = ["slow stop", "failed stop", "delayed exit", "delayed failed stop"];
+const userManager = process.platform === "linux" && !!Bun.which("systemd-run")
+  && spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 5_000 }).status === 0;
+const VERIFICATION_REAPS = "verification with %s reaps its served process and detached worker before reporting success";
+async function verificationReaps(mode: string) {
   const root = fixtureRoot([
     "package.json", "node_modules/next/dist/server/node-environment.js",
     path.join(COMPILED_SERVER_DIR, REQUIRED_SERVER_RUNTIME),
@@ -446,4 +454,6 @@ test.skipIf(process.platform !== "linux").each(["normal", "slow stop", "failed s
     if (worker) expect(processIdentityStatus(worker)).toBe("dead");
     expect(processIdentityStatus(other)).toBe("dead");
   }
-}, 60_000);
+}
+test.skipIf(process.platform !== "linux").each(["normal", "direct CLI", "portable CLI", "delayed portable exit", "missing exit"])(VERIFICATION_REAPS, verificationReaps, 60_000);
+test.skipIf(!userManager).each(USER_MANAGER_MODES)(VERIFICATION_REAPS, verificationReaps, 60_000);

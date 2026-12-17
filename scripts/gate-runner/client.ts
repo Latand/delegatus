@@ -51,6 +51,15 @@ export function resolveTarget(env: Env): Target {
   return { off: `${file} does not name an SSH alias` };
 }
 const validAlias = (alias: string) => /^[A-Za-z0-9][A-Za-z0-9._@-]{0,99}$/.test(alias);
+/** `"remoteOnly": true` in the configuration file: a command the runner takes
+ * never runs on this machine. When the runner cannot take it, the command ends
+ * without a verdict (exit 75) instead of running here. */
+export function remoteOnly(env: Env): boolean {
+  try { return (JSON.parse(fs.readFileSync(configFile(env), "utf8")) as { remoteOnly?: unknown })?.remoteOnly === true; }
+  catch { return false; }
+}
+/** The exit status of a command that got no verdict. */
+export const NO_VERDICT_EXIT = 75;
 
 export function cacheDirectory(env: Env): string {
   return env.LLV_GATE_RUNNER_CACHE || path.join(machineHome(), ".cache", "delegatus-gate");
@@ -989,7 +998,7 @@ export function cancellationReason(signal: NodeJS.Signals, step: string, scan: S
   return `${signal} reached this command during ${step}${progress}; ${due ? `the ${due.label} deadline had come` : "no caller's deadline had come"} (callers: ${describe(chain)})`;
 }
 
-export function logDecision(env: Env, decision: "remote" | "here" | "ineligible" | "cancelled", reason: string, shape: string, kind: string, now = new Date()): void {
+export function logDecision(env: Env, decision: "remote" | "here" | "ineligible" | "cancelled" | "no-verdict", reason: string, shape: string, kind: string, now = new Date()): void {
   try {
     const dir = cacheDirectory(env);
     fs.mkdirSync(dir, { recursive: true });
@@ -1053,8 +1062,15 @@ async function main(argv: string[]): Promise<number> {
   const env = process.env;
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
-  let shapeName = "-", kind = "-";
+  let shapeName = "-", kind = "-", routable = false;
   const here = (reason: string | null, decision: "here" | "ineligible"): number => {
+    // Once the command is one the runner takes, remoteOnly keeps it off this
+    // machine: the runner's refusal is no verdict, never a local run.
+    if (routable && remoteOnly(env)) {
+      logDecision(env, "no-verdict", reason ?? "", shapeName, kind);
+      say(`gate-runner: no verdict: remote-runner-unavailable: ${redact(reason ?? "the runner did not take the command")}; remoteOnly keeps it off this machine`);
+      return NO_VERDICT_EXIT;
+    }
     logDecision(env, decision, reason ?? "", shapeName, kind);
     if (reason && decision === "here") say(`gate-runner: running here: ${redact(reason)}`);
     if (env.LLV_GATE_RUNNER_DECISION) { fs.writeFileSync(env.LLV_GATE_RUNNER_DECISION, "here\n"); return 0; }
@@ -1071,7 +1087,7 @@ async function main(argv: string[]): Promise<number> {
   kind = tree.kind;
   const shape = shapeOf(argv, tree, cwd);
   if (refused(shape)) return here(shape.reason, "ineligible");
-  shapeName = shape.name;
+  shapeName = shape.name; routable = true;
   const mapped = mapArguments(argv, tree.root, cwd);
   if (refused(mapped)) return here(mapped.reason, "ineligible");
   const remoteEnv = remoteEnvironment(env, tree.root, cwd);

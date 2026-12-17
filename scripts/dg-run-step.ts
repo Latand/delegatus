@@ -45,6 +45,24 @@
  * snapshot, a path the command names or a file beside one) ends with
  * `remote-runner-unavailable` naming it, never with the check's verdict.
  *
+ * Runtime and native steps name tools this checkout does not ship:
+ *
+ *   --bun VERSION    the Dockerfile's pinned Bun. The remote side uses the
+ *                    machine's Bun when it is that version, else installs
+ *                    bun@VERSION into the project's package cache (/cache).
+ *                    The argument @DG_RUN_BUN@ in COMMAND names its absolute path.
+ *   --codex VERSION  @openai/codex@VERSION, installed the same way;
+ *                    @DG_RUN_CODEX@ names its executable.
+ *   --build MODE:TOKEN  the Viewer build and its four consumers share one
+ *                    project, so their jobs run one after another against
+ *                    one package cache. `save` stores what COMMAND added to
+ *                    the tree (the build output) under TOKEN there after a
+ *                    pass; `use` restores it before COMMAND; `last` restores
+ *                    it and removes it after. A consumer that finds no build
+ *                    under its TOKEN has no verdict.
+ *
+ * The argument @DG_RUN_ROOT@ in COMMAND names the remote copy's directory.
+ *
  * FILE receives one JSON object: the job id, the remote exit status, the
  * status line, the seconds queued, the trees, the left-out paths and, without
  * a verdict, its kind and cause, or the privacy gate's refusal.
@@ -55,6 +73,13 @@ import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
+
+/** Arguments the remote side replaces: the pinned Bun, the Codex executable
+    and the copy's own directory, which only exist there. */
+export const BUN_ARG = "@DG_RUN_BUN@";
+export const CODEX_ARG = "@DG_RUN_CODEX@";
+export const ROOT_ARG = "@DG_RUN_ROOT@";
+export type BuildMode = "save" | "use" | "last";
 
 export const NO_VERDICT = 75;
 /** A privacy refusal is a refusal of the change, as it is at the push. */
@@ -73,7 +98,8 @@ export const TRANSFER = ".delegatus-gate";
 export type NoVerdictKind = "remote-runner-unavailable" | "remote-runner-queue-timeout" | "remote-runner-deadline";
 export interface Receipt { job?: string; exit?: number; status?: string; queueSeconds?: number; queueTimeout?: number; timeout?: number; tree?: string; headTree?: string; baseTree?: string;
   kind?: NoVerdictKind; cause?: string; privacy?: string; attempts: number; leftOut?: string[] }
-export interface Options { dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[] }
+export interface Options { dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[];
+  bun?: string; codex?: string; build?: { mode: BuildMode; token: string } }
 type PrivacyVerdict = { ok: true } | { ok: false; line: string; unfinished?: true };
 export interface Dependencies {
   privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv): Promise<PrivacyVerdict>;
@@ -86,15 +112,20 @@ export function parseArguments(argv: readonly string[]): Options {
   const flags = at < 0 ? argv : argv.slice(0, at), command = at < 0 ? [] : argv.slice(at + 1);
   const value = (name: string) => { const index = flags.indexOf(name); return index < 0 ? undefined : flags[index + 1]; };
   const dgRun = value("--dg-run") ?? "", project = value("--project"), report = value("--report"), base = value("--base");
-  if (!project || !report || !command.length) throw new Error("usage: dg-run-step.ts --dg-run PATH --project NAME [--light] [--base COMMIT] --report FILE -- COMMAND...");
+  if (!project || !report || !command.length) throw new Error("usage: dg-run-step.ts --dg-run PATH --project NAME [--light] [--base COMMIT] [--bun VERSION] [--codex VERSION] [--build save|use|last:TOKEN] --report FILE -- COMMAND...");
   if (base !== undefined && !/^[0-9a-f]{40,64}$/.test(base)) throw new Error("--base takes a full commit id");
+  const bun = value("--bun"), codex = value("--codex"), build = value("--build");
+  for (const version of [bun, codex]) if (version !== undefined && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("--bun and --codex take a release version");
+  const buildMatch = build === undefined ? undefined : /^(save|use|last):([0-9A-Za-z-]{8,64})$/.exec(build);
+  if (build !== undefined && !buildMatch) throw new Error("--build takes save, use or last, a colon and a token");
   const deadline = value("--deadline") === undefined ? undefined : Number(value("--deadline"));
   const reserveMs = Number(value("--reserve") ?? 0);
   if (deadline !== undefined && !Number.isFinite(deadline) || !(reserveMs >= 0)) throw new Error("--deadline takes epoch milliseconds and --reserve milliseconds");
   // `--pauses` shortens the retry pauses; only tests set it.
   const pauses = value("--pauses")?.split(",").map(Number) ?? RETRY_PAUSES_MS;
   if (pauses.some(pause => !Number.isFinite(pause) || pause < 0)) throw new Error("--pauses takes milliseconds");
-  return { dgRun, project, light: flags.includes("--light"), report, ...(base ? { base } : {}), ...(deadline !== undefined ? { deadline } : {}), reserveMs, pauses, command };
+  return { dgRun, project, light: flags.includes("--light"), report, ...(base ? { base } : {}), ...(deadline !== undefined ? { deadline } : {}), reserveMs, pauses, command,
+    ...(bun ? { bun } : {}), ...(codex ? { codex } : {}), ...(buildMatch ? { build: { mode: buildMatch[1] as BuildMode, token: buildMatch[2]! } } : {}) };
 }
 
 /** dg-run's budgets for a launch now, in whole seconds, or why none fits. */
@@ -111,9 +142,11 @@ export function launchBudgets(options: Pick<Options, "deadline" | "reserveMs">, 
 
 /** Runs on the test machine in the shipped copy. $1 is this attempt's marker,
     $2 and $3 the expected head and base trees ($3 empty without a base), $4
-    the base commit as this machine names it; the rest is the command. */
+    the base commit as this machine names it, $5 and $6 the pinned Bun and
+    Codex versions (empty when the step needs none), $7 the build hand-off
+    (`MODE:TOKEN` or empty); the rest is the command. */
 export const REMOTE_SCRIPT = String.raw`
-marker=$1 head_tree=$2 base_tree=$3 local_base=$4; shift 4
+marker=$1 head_tree=$2 base_tree=$3 local_base=$4 bun_pin=$5 codex_pin=$6 build=$7; shift 7
 fail() { echo "$marker setup-failed: $*"; exit 75; }
 patch=$(mktemp)
 if [ -n "$base_tree" ]; then
@@ -142,21 +175,74 @@ rm -f "$patch"
 install_log=$(mktemp)
 bun install --frozen-lockfile >"$install_log" 2>&1; status=$?
 if [ "$status" -ne 0 ]; then tail -n 20 "$install_log" >&2; fail "bun install --frozen-lockfile exited $status"; fi
-rm -f "$install_log"
-if [ -n "$base" ]; then
-  args=(); for arg in "$@"; do [ "$arg" = "$local_base" ] && arg=$base; args+=("$arg"); done; set -- "${"$"}{args[@]}"
+# Tools and the build hand-off live in the project's package cache, which
+# dg-run mounts at /cache in every job of the project. Only tests move it.
+store=${"$"}{DG_RUN_GATE_STORE:-/cache/delegatus-gate}
+# npm installs into a fresh prefix that replaces the old one only once it is complete.
+tool() {
+  prefix="$store/$1"
+  [ -x "$prefix/$3" ] && return 0
+  mkdir -p "$store" || fail "the project cache cannot hold $2"
+  next="$prefix.new.$$"; rm -rf "$next"
+  npm install --prefix "$next" --no-save --no-audit --no-fund $4 "$2" >"$install_log" 2>&1 || { tail -n 20 "$install_log" >&2; rm -rf "$next"; fail "installing $2 failed"; }
+  [ -x "$next/$3" ] || { rm -rf "$next"; fail "installing $2 left no $3"; }
+  rm -rf "$prefix" && mv "$next" "$prefix" || fail "the installed $2 could not be kept"
+}
+pinned_bun=""
+if [ -n "$bun_pin" ]; then
+  if [ "$(bun --version 2>/dev/null)" = "$bun_pin" ]; then pinned_bun=$(command -v bun)
+  else tool "bun-$bun_pin" "bun@$bun_pin" node_modules/.bin/bun ""; pinned_bun="$store/bun-$bun_pin/node_modules/.bin/bun"; fi
+  [ "$("$pinned_bun" --version 2>/dev/null)" = "$bun_pin" ] || fail "the pinned Bun does not report $bun_pin"
 fi
+codex_bin=""
+if [ -n "$codex_pin" ]; then
+  case "$(uname -m)" in x86_64) cpu=x64 triple=x86_64;; aarch64) cpu=arm64 triple=aarch64;; *) fail "no Codex executable for $(uname -m)";; esac
+  path_in="node_modules/@openai/codex-linux-$cpu/vendor/$triple-unknown-linux-musl/bin/codex"
+  tool "codex-$codex_pin" "@openai/codex@$codex_pin" "$path_in" --ignore-scripts
+  codex_bin="$store/codex-$codex_pin/$path_in"
+fi
+rm -f "$install_log"
+build_mode=${"$"}{build%%:*} build_token=${"$"}{build#*:}
+if [ "$build_mode" = use ] || [ "$build_mode" = last ]; then
+  [ -f "$store/build/$build_token/complete" ] || fail "the Viewer build of this publication is not in the project cache"
+  tar -xf "$store/build/$build_token/output.tar" || fail "the Viewer build could not be restored"
+fi
+here=$(pwd -P)
+args=(); for arg in "$@"; do
+  [ -n "$base" ] && arg=${"$"}{arg//"$local_base"/"$base"}
+  [ -n "$pinned_bun" ] && arg=${"$"}{arg//${BUN_ARG}/"$pinned_bun"}
+  [ -n "$codex_bin" ] && arg=${"$"}{arg//${CODEX_ARG}/"$codex_bin"}
+  arg=${"$"}{arg//${ROOT_ARG}/"$here"}
+  args+=("$arg")
+done
+set -- "${"$"}{args[@]}"
 scratch=$(mktemp -d)
 mkdir -p "$scratch/home" "$scratch/tmp" "$scratch/state"
 echo "$marker started"
 # Only the command gets the private directories: the scratch holds its HOME,
 # and an rm guard refuses to delete a directory that holds the caller's home.
+# The rebuild's Git identity, dates and configuration are its own: the
+# command sees Git as an isolated step here does, so fixture commits keep
+# the identities their tests give them.
 (
+  unset GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_DATE
   export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" XDG_CACHE_HOME="$scratch/home/.cache" XDG_STATE_HOME="$scratch/home/.local/state" XDG_DATA_HOME="$scratch/home/.local/share"
   export TMPDIR="$scratch/tmp" LLV_STATE_DIR="$scratch/state" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0
+  [ -n "$pinned_bun" ] && export PATH="${"$"}{pinned_bun%/*}:$PATH"
   exec "$@"
 ); status=$?
 rm -rf "$scratch"
+if [ "$build_mode" = save ] && [ "$status" -eq 0 ]; then
+  # What the build added or changed, less the dependency cache and the
+  # compiler's own cache, which no consumer reads. Builds older
+  # than three hours are left over from publications that stopped early.
+  mkdir -p "$store/build" && find "$store/build" -mindepth 1 -maxdepth 1 -mmin +180 -exec rm -rf {} + \
+    && rm -rf "$store/build/$build_token" && mkdir "$store/build/$build_token" \
+    && git ls-files -z --others --modified --directory -- . ':(exclude)node_modules' >"$store/build/$build_token/list" \
+    && tar --null --ignore-failed-read --exclude=.next/cache -T "$store/build/$build_token/list" -cf "$store/build/$build_token/output.tar" \
+    && touch "$store/build/$build_token/complete" || { echo "gate-runner: the Viewer build could not be kept for its consumers" >&2; rm -rf "$store/build/$build_token"; }
+fi
+[ "$build_mode" = last ] && rm -rf "$store/build/$build_token"
 exit $status
 `;
 
@@ -274,7 +360,8 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   const marker = `dg-run-step:${randomUUID()}`;
   const args = ["-C", copy, "-p", options.project, "--json", "--tracked-only", "--net", "--cache", "node_modules", ...(options.light ? ["--light"] : []),
     "--queue-timeout", String(budgets.queueSeconds), "--timeout", String(budgets.timeoutSeconds),
-    "--", "bash", "-c", REMOTE_SCRIPT, "dg-run-step", marker, trees.head, trees.base ?? "", options.base ?? "", ...options.command];
+    "--", "bash", "-c", REMOTE_SCRIPT, "dg-run-step", marker, trees.head, trees.base ?? "", options.base ?? "", options.bun ?? "", options.codex ?? "",
+    options.build ? `${options.build.mode}:${options.build.token}` : "", ...options.command];
   const child = spawn(options.dgRun, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined;
   // The deadline holds even if dg-run's own clocks would let the job go on.
