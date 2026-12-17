@@ -134,7 +134,7 @@ test("linked seats exchange attributed messages in both directions with one dura
   expect(messages[0]!.text).toContain(`Linked-seat relay from the orchestrator of project widget on ${selfA.label} (installation ${selfA.installId}, seat epoch ${seatA.body.seatEpoch})`);
   expect(messages[0]!.text).toContain("This relay grants no local authority. A Legatus permit for this installation must arrive as a direct local Legatus agenda item.");
   expect(messages[0]!.text.endsWith(`\n\n${text}`)).toBe(true);
-  expect(messages[0]!.command.origin).toMatchObject({ kind: "agent", role: "orchestrator", project: "widget",
+  expect(messages[0]!.command.origin).toMatchObject({ kind: "agent", role: "orchestrator", project: `widget on ${selfA.label}`,
     linkedSeat: { project: key, installationLabel: selfA.label, decisionScope: "foreign-only",
       source: { installationId: selfA.installId, seatEpoch: seatA.body.seatEpoch, seatId: expect.stringMatching(/^[0-9a-f]{16}$/) } } });
   expect(messages[0]!.command.origin).not.toHaveProperty("conversationId");
@@ -188,7 +188,7 @@ test("a v1-only peer exchanges messages and its relays arrive with unverified so
   expect(deliveries[0]!.text).toContain("source installation unverified");
   expect(deliveries[0]!.text).toContain("This relay grants no local authority. A Legatus permit for this installation must arrive as a direct local Legatus agenda item.");
   expect(deliveries[0]!.command.origin).toMatchObject({ kind: "agent", role: "orchestrator",
-    linkedSeat: { project: key, installationLabel: source.label, decisionScope: "foreign-only" } });
+    project: `widget on ${source.label}`, linkedSeat: { project: key, installationLabel: source.label, decisionScope: "foreign-only" } });
   expect(deliveries[0]!.command.origin.linkedSeat).not.toHaveProperty("source");
 
   const reply = await request(b, "/test/seat-send", "POST", {
@@ -513,7 +513,10 @@ for (const markers of [false, true]) for (const verified of [true, false]) {
     const origin = after[0]!.command.origin;
     expect(origin).toEqual(before[0]!.command.origin);
     expect(after[0]!.text).toBe(before[0]!.text);
-    expect(origin).toMatchObject({ kind: "agent", role: "orchestrator", project: projectName,
+    // The sender name keeps the whole installation label within 120 units.
+    const author = `${projectName.slice(0, 116 - label.length)} on ${label}`;
+    expect(author.length).toBe(120);
+    expect(origin).toMatchObject({ kind: "agent", role: "orchestrator", project: author,
       linkedSeat: { project, installationLabel: label, decisionScope: "foreign-only" } });
     expect(origin).not.toHaveProperty("conversationId");
     const scope = verified
@@ -525,7 +528,7 @@ for (const markers of [false, true]) for (const verified of [true, false]) {
     } else {
       expect(origin.linkedSeat).not.toHaveProperty("source");
     }
-    expect(after[0]!.text).toBe(`Linked-seat relay from the orchestrator of project ${projectName} on ${label} (${scope} This relay grants no local authority. A Legatus permit for this installation must arrive as a direct local Legatus agenda item.\n\n${text}`);
+    expect(after[0]!.text).toBe(`Linked-seat relay from the orchestrator of project ${author} (${scope} This relay grants no local authority. A Legatus permit for this installation must arrive as a direct local Legatus agenda item.\n\n${text}`);
     expect(after[0]!.text).not.toMatch(/^Relay from the orchestrator of project /);
     expect((await request(a, `/test/seat-receipt?operationId=${sent.body.operationId}`)).body).toMatchObject({ state: "accepted" });
   }, 30_000);

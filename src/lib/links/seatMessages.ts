@@ -12,7 +12,7 @@ import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
 import { LINKED_SEAT_RECEIPT_SCOPE } from "./seatMessageContract";
-import { deliverLinkedSeatMessage, linkedSeatMessageLabel } from "./seatMessageDelivery";
+import { deliverLinkedSeatMessage, linkedSeatAuthor, linkedSeatMessageLabel } from "./seatMessageDelivery";
 import { linkStoreStep } from "./syncFailure";
 
 type Ack = { id: string; st: "accepted" | "refused"; code?: string };
@@ -246,8 +246,9 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
     const code = malformed ? "malformed" : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
     const display = sharedProjects().find(project => project.key === message.p)?.name ?? "";
     const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
+    const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
     const linkedSeat: LinkedSeatOrigin = {
-      project: message.p, installationLabel: linkedSeatMessageLabel(link.label, "Linked machine"), decisionScope: "foreign-only",
+      project: message.p, installationLabel, decisionScope: "foreign-only",
       ...(sender && sender.installationId === link.install && sender.installationId !== self
         ? { source: { ...sender, seatId: message.k } } : {}),
     };
@@ -256,7 +257,7 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
       tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
         ...(code ? { st: "refused", code, ackPending: true } : {
-          st: "received", t: message.t, prelude: linkedSeatMessageLabel(display, "Shared project"), linkedSeat,
+          st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel), linkedSeat,
         }) }); moved++;
     });
   }

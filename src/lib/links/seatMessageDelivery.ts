@@ -15,6 +15,15 @@ export function linkedSeatMessageLabel(label: string, fallback: string): string 
     .trim().replace(/^[/\\]+/, "").trim().slice(0, 120).trim() || fallback;
 }
 
+/** The sender name every consumer reads (origin.project, the feed chip) must
+ * name the source installation. Keep the label whole within the 120-unit
+ * origin grammar by shortening the project display name first. */
+export function linkedSeatAuthor(display: string, installationLabel: string): string {
+  const suffix = ` on ${installationLabel}`;
+  const project = linkedSeatMessageLabel(display, "Shared project").slice(0, Math.max(1, 120 - suffix.length)).trim() || "Shared project";
+  return linkedSeatMessageLabel(`${project}${suffix}`, "Shared project on linked machine");
+}
+
 type Enqueue = (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>;
 let enqueue: Enqueue = enqueueStructuredMessage;
 /** Harness replaces the runtime transport, retaining real registry admission. */

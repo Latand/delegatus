@@ -6,6 +6,8 @@ import { afterAll, beforeEach, expect, test } from "bun:test";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-seat-message-bounds-"));
 const previous = { ...process.env };
 process.env.HOME = path.join(root, "home"); process.env.TMPDIR = root; process.env.LLV_STATE_DIR = path.join(root, "state"); process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
+const { linkedSeatAuthor } = await import("./seatMessageDelivery");
+const { messageOriginProject } = await import("@/lib/runtime/messageOrigin");
 const { queueSeatMessage, seatMessagesPart, acceptSeatMessages, validSeatMessagePart, seatMessageReceipt, messagesPending, resolveSeatMessageMachine, seatMessageMachineAddress, SeatMessageRefusal } = await import("./seatMessages");
 const { recordSeatMessages, updateRemoteProjects } = await import("./boardLinks");
 const { atomicWrite, linkFile, setShared, readPeers, writePeers } = await import("./state");
@@ -186,4 +188,15 @@ test("an idle install without message storage reuses its absence until the datab
   expect(reads).toBe(0);
   queueSeatMessage(link, project.project, "A newly queued message.", "fixture-seat", "after-idle");
   expect(seatMessagesPart(link).sm.out).toHaveLength(1);
+});
+
+test("a linked sender name always ends with the whole source installation label within the origin grammar", () => {
+  expect(linkedSeatAuthor("widget", "Machine A")).toBe("widget on Machine A");
+  expect(linkedSeatAuthor("", "Machine A")).toBe("Shared project on Machine A");
+  const long = linkedSeatAuthor("p".repeat(120), "M".repeat(100));
+  expect(long).toBe(`${"p".repeat(16)} on ${"M".repeat(100)}`);
+  expect(messageOriginProject(long)).toBe(long);
+  const marked = linkedSeatAuthor("<b>widget</b>", "Machine\nA");
+  expect(marked).toBe("b widget /b on Machine A");
+  expect(messageOriginProject(marked)).toBe(marked);
 });

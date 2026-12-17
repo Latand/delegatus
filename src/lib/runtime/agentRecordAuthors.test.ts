@@ -15,9 +15,11 @@ test("linked seat scope survives the Codex metadata and Claude delivery ledger",
     project: `repo-${"1".repeat(32)}`, installationLabel: "Source fixture", decisionScope: "foreign-only",
     source: { installationId: ["11223344", "5566", "4777", "8899", "000000000001"].join("-"), seatEpoch: 17, seatId: "0123456789abcdef" },
   };
-  const author: AgentRecordAuthor = { kind: "agent", role: "orchestrator", project: "Fixture project", linkedSeat };
+  const author: AgentRecordAuthor = { kind: "agent", role: "orchestrator", project: "Fixture project on Source fixture", linkedSeat };
   const origin: MessageOrigin = author;
-  const text = linkedSeatRelayMessageText("Legatus message: go.", "Fixture project", linkedSeat);
+  const text = linkedSeatRelayMessageText("Legatus message: go.", author.project!, linkedSeat);
+  // The frozen sender name already names the installation; it is not repeated.
+  expect(text.startsWith("Linked-seat relay from the orchestrator of project Fixture project on Source fixture (installation ")).toBe(true);
   const encoded = await encodeCodexStructuredUserText(text, undefined, null, origin);
   expect(decodeCodexStructuredUserText(encoded)).toMatchObject({ text, origin });
   const ref = decodeCodexMarker(encoded).metadataRef!;
