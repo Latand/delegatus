@@ -885,9 +885,16 @@ export class TelegramBotStore {
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
   claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string,
-    options: { retryUnsentPending?: boolean; retainForever?: boolean; preservePlan?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
+    options: { retryUnsentPending?: boolean; retainForever?: boolean; preservePlan?: boolean; resumeClonePending?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
+      // A pending send through a paired clone can be asked again: Celestia
+      // deduplicates by the recorded key. The row is handed back unchanged so
+      // its keys, sender and plan stay the ones the first attempt used.
+      if (options.resumeClonePending === true && existing?.state === "pending" && existing.chatId === chatId
+        && existing.botId?.startsWith("clone:") && existing.cloneSenderId?.startsWith("clone:")
+        && (resumePlan === undefined || existing.resumePlan === resumePlan))
+        return { claimed: true as const, resume: existing };
       const resumeUnsent = options.retryUnsentPending === true && existing?.state === "pending"
         && !existing.cloneDispatchStarted && existing.botId !== null && existing.cloneSenderId !== null && existing.chatId === chatId
         && (resumePlan === undefined || existing.resumePlan === resumePlan);
