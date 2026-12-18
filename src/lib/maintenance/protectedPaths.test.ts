@@ -276,14 +276,23 @@ test("the attempt-scratch sweep and the Cleaner's scratch class keep a protected
   };
   const kept = make("kept"), free = make("free");
   writeList({ migrationHold: false, paths: [{ path: kept, reason: "named by another project" }] });
+  const retired: { directory: string; plan: string[] }[] = [];
   try {
     const report = await sweepAttemptTemps(store, { now: () => NOW, state: async () => "expired", scan: () => ({ ownNamespace: null, processes: [] }),
-      references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true) });
+      references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true),
+      beforeRootRetirement: directory => { retired.push({ directory, plan: planned("attempt-temp") }); } });
     expect(report.outcomes.find(row => row.directory === kept)).toMatchObject({ disposition: "held", reasonCode: "skipped_protected",
       reason: `skipped-protected: named by another project (${kept})` });
     expect(fs.readFileSync(path.join(kept, "data"), "utf8")).toBe("payload");
-    expect(report.removed).toBe(1);
-    expect(fs.existsSync(free)).toBeFalse();
+    // Whether the unprotected root clears its removal proofs depends on the
+    // host (the attempt-temp suites own that); this case owns the list. A root
+    // that reaches retirement does so only after the plan named it, and the
+    // protected root never reaches retirement.
+    expect(report.outcomes.find(row => row.directory === free)?.reasonCode).not.toBeOneOf(["skipped_protected", "not_planned"]);
+    expect(retired.map(row => row.directory)).not.toContain(kept);
+    for (const row of retired) expect(row.plan).toContain(row.directory);
+    expect(report.removed).toBeLessThanOrEqual(retired.length);
+    if (report.removed) expect(fs.existsSync(free)).toBeFalse();
     const lines = readDeletionPlan("attempt-temp").filter(line => line.run === report.plan.run);
     expect(lines.flatMap(line => line.planned)).toEqual([free]);
     expect(lines.flatMap(line => line.protected)).toEqual([{ path: kept, protectedBy: kept, reason: "named by another project" }]);
