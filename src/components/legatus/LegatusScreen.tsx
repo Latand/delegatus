@@ -28,7 +28,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { FileEntry, ResourcesSystem } from "@/lib/types";
 
 import { LegatusIncident } from "./LegatusIncident";
-import { LegatusSeatLines } from "./LegatusSeatLines";
+import { LegatusAutonomy, LegatusSeatLines } from "./LegatusSeatLines";
 import { OrchestratorGrid } from "./OrchestratorGrid";
 import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
 
@@ -102,13 +102,15 @@ function ReportsNone({ touch }: { touch: boolean }) {
   return <p data-legatus-reports-none="" className={`m-0 text-body text-muted ${touch ? "px-4 py-3" : "p-4"}`}>{t("legatus.reportsNone")}</p>;
 }
 
-/** The not-started face: what Legatus is, «Start Legatus», and why a start failed. */
+/** The not-started face: what Legatus is, what its switch says, «Start Legatus», and why a start failed. */
 function NotStarted({ starting, onStart, error }: { starting: boolean; onStart: () => void; error: string | null }) {
   const { t } = useLocale();
   return (
     <div data-legatus-not-started="" className="flex min-w-0 flex-col gap-2 px-3 py-3">
       <p className="m-0 text-body font-semibold text-primary">{t("legatus.notStarted.title")}</p>
-      <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.body")}</p>
+      <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.lead")}</p>
+      {/* The switch's mode beside the missing seat: both facts, then the start. */}
+      <div className="max-w-[640px]"><LegatusAutonomy seat={false} /></div>
       <button
         type="button"
         data-legatus-start=""

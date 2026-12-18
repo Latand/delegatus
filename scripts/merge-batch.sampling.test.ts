@@ -282,8 +282,9 @@ test.each([1, 75])("selected compiler diagnostic or infrastructure exit %i", asy
   await f.batch.select();
   await f.batch.build("--selected");
   if (code === 75) {
-    await expect(f.batch.gate()).rejects.toThrow("cannot run");
+    await expect(f.batch.gate()).rejects.toThrow("tsc gate temporarily unavailable (exit 75, retryable)");
     expect(f.batch.read().handoffs).toEqual([]);
+    expect(f.batch.read().attributionLog).toEqual([]);
   } else {
     const red = await f.batch.gate();
     expect(red.handoffs).toMatchObject([{ number: 12, action: "fix", diagnostic: expect.stringContaining("TS1234") }]);
