@@ -6,13 +6,16 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
 import { GlyphIcon, Trash2 } from "../icons";
+import { useFileGrant } from "./fileGrant";
 import { Lightbox } from "./Lightbox";
 import { ownPictureMeasure } from "./measure";
 
 type View = "chip" | "thumb" | "full";
 type Gone = "deleted" | "missing";
 
-export const inboxImageSrc = (name: string) => `/api/inbox?name=${encodeURIComponent(name)}`;
+/** A workspace member reads a pasted picture for the task that shows it. */
+export const inboxImageSrc = (name: string, taskId: string | null = null) =>
+  `/api/inbox?name=${encodeURIComponent(name)}${taskId ? `&taskId=${encodeURIComponent(taskId)}` : ""}`;
 
 /**
  * Attachment card for an image the composer stored in the viewer inbox dir
@@ -37,13 +40,13 @@ export function InboxImageCard({ name, path }: { name: string; path: string }) {
     return () => window.clearTimeout(timer);
   }, [confirming]);
 
-  const src = inboxImageSrc(name);
+  const src = inboxImageSrc(name, useFileGrant()?.taskId ?? null);
 
   const remove = async () => {
     setDeleting(true);
     setError("");
     try {
-      const res = await fetch(src, { method: "DELETE" });
+      const res = await fetch(inboxImageSrc(name), { method: "DELETE" });
       const json = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok || !json.ok) {
         setError(json.error ?? t("common.failedDelete"));

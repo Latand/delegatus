@@ -142,6 +142,37 @@ const boardDelta = (from: Json, to: Json, base: string, etag: string) => () => n
     headers: { ETag: etag, "x-llv-files-delta-base": base, "x-llv-board-protocol": "2" },
   });
 
+test("file deltas and unchanged responses leave the shared launch route table unread", async () => {
+  const one = { ...representation("one"), boardProtocol: 2, launchRoutes: { "spawn:x": "first" } };
+  const two = { ...one, ...representation("two") };
+  const moved = { ...two, launchRoutes: { "spawn:x": "second" } };
+  const { fetcher } = scripted([
+    boardFull(one, "b1"), boardFull(one, "b2"),
+    boardDelta(one, two, "b2", "b3"),
+    () => new Response(null, { status: 304 }),
+    boardDelta(two, moved, "b3", "b4"),
+  ]);
+  const cache = createFilesClientCache(fetcher);
+  const unsubscribe = cache.subscribe(() => {});
+  try {
+    await cache.revalidate();
+    const routes = cache.read().launchRoutes;
+    await cache.revalidate();
+    expect(cache.read().launchRoutes).toBe(routes);
+    let reads = 0;
+    Object.defineProperty(routes, "spawn:x", { enumerable: true, get() { reads++; return "first"; } });
+    await cache.revalidate();
+    await cache.revalidate();
+    expect(cache.read().launchRoutes).toBe(routes);
+    expect(reads).toBe(0);
+    await cache.revalidate();
+    expect(cache.read().launchRoutes).toEqual({ "spawn:x": "second" });
+  } finally {
+    unsubscribe();
+    cache.dispose();
+  }
+});
+
 test("v2 multi-link reconstruction equals the full-summary client state, retaining every consumer field", async () => {
   const one: Json = { ...representation("one"), boardProtocol: 2, boardScope: "epoch.scope",
     tasks: [{ id: "t1", text: "Task", details: "complete editor text", assignments: [], prototypeReview: { status: "waiting", rounds: [1] } }],

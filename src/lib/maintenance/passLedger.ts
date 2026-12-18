@@ -44,6 +44,9 @@ export type PassWaiting = "memory" | "busy";
 
 /** 1 h, then 4 h, then 16 h, then once a day. */
 export const BACKOFF_STEPS_MS = [3_600_000, 4 * 3_600_000, 16 * 3_600_000, 24 * 3_600_000] as const;
+/** A cleanup pass ended at its memory or time cap bounds its own working set
+ * and resumes from its cursor; its wait stays one interval and never grows. */
+export const CAPPED_RETRY_MS = BACKOFF_STEPS_MS[0];
 
 const SCAN_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 600_000] as const;
 
@@ -57,13 +60,28 @@ const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<s
 const cache = () => shared.__delegatusPassLedger ??= new Map();
 const ledgerFile = (kind: MaintenancePassKind) => statePath("maintenance", `${kind}.json`);
 
-function decode(raw: string): PassState {
+/** One short pause after a capped file scan, the same for every caller. It
+ * never grows: the last completed catalog keeps serving while it runs, and the
+ * first generation after it is the one retry. A success clears it. */
+export const SCAN_CAP_RETRY_MS = 30_000;
+
+function scanCap(kind: MaintenancePassKind, outcome: PassOutcome | undefined): boolean {
+  return kind === "file-scan" && (outcome === "memory-cap" || outcome === "time-cap");
+}
+
+// A wait saved by an older Viewer grew up to ten minutes; shorten it to this pause.
+const capRetryAt = (last: Pick<PassResult, "at">): number => Date.parse(last.at) + SCAN_CAP_RETRY_MS;
+
+function decode(kind: MaintenancePassKind, raw: string): PassState {
   try {
     const value = JSON.parse(raw) as Partial<PassState>;
     const last = value.last as Partial<PassResult> | null | undefined;
     const valid = !!last && typeof last.at === "string" && Number.isFinite(Date.parse(last.at))
       && (PASS_OUTCOMES as readonly string[]).includes(last.outcome as string)
       && Number.isFinite(last.removed) && Number.isFinite(last.errors);
+    if (valid && scanCap(kind, last.outcome)) {
+      return { ...empty(), last: last as PassResult, notBefore: capRetryAt(last as PassResult) };
+    }
     return {
       last: valid ? last as PassResult : null,
       failures: Number.isSafeInteger(value.failures) && value.failures! >= 0 ? value.failures! : 0,
@@ -79,7 +97,7 @@ export function passState(kind: MaintenancePassKind): PassState {
   const file = ledgerFile(kind);
   let state = cache().get(file);
   if (!state) {
-    try { state = decode(fs.readFileSync(file, "utf8")); }
+    try { state = decode(kind, fs.readFileSync(file, "utf8")); }
     catch { state = empty(); }
     cache().set(file, state);
   }
@@ -92,7 +110,7 @@ export async function readPassState(kind: MaintenancePassKind): Promise<PassStat
   const file = ledgerFile(kind);
   const own = cache().get(file);
   try {
-    const stored = decode(await fs.promises.readFile(file, "utf8"));
+    const stored = decode(kind, await fs.promises.readFile(file, "utf8"));
     if (own?.last && !(stored.last && Date.parse(stored.last.at) > Date.parse(own.last.at))) return own;
     return { ...stored, ...(own?.waiting ? { waiting: own.waiting } : {}) };
   } catch { return own ?? empty(); }
@@ -126,14 +144,17 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
 } = {}): void {
   try {
     const previous = passState(kind);
-    const failed = options.backoff !== false && passBacksOff(result);
+    const capped = scanCap(kind, result.outcome);
+    const failed = options.backoff !== false && !capped && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
     const steps = kind === "file-scan" ? SCAN_STEPS_MS : BACKOFF_STEPS_MS;
     const disk = failed && kind !== "file-scan" ? options.disk ?? shared.__delegatusDiskObservation : undefined;
+    const atCap = result.outcome === "memory-cap" || result.outcome === "time-cap" || result.termination !== undefined;
     const state: PassState = {
       last: result, failures,
-      notBefore: failed ? Date.parse(result.at) + steps[Math.min(failures, steps.length) - 1]! : null,
+      notBefore: failed ? Date.parse(result.at) + (atCap ? CAPPED_RETRY_MS : steps[Math.min(failures, steps.length) - 1]!)
+        : capped && options.backoff !== false ? capRetryAt(result) : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(disk ? { disk } : {}),
     };

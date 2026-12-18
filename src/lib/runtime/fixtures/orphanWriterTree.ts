@@ -21,8 +21,13 @@ const LIFETIME = path.resolve(import.meta.dir, "../../testing/fixtureLifetime.ts
  * its own process group as a spawned engine does, keeps its standard streams
  * piped, and answers the first line it reads with output that is not stream
  * JSON, which is the stream fault that ends a host on its own.
+ *
+ * `backgroundTaskOutput` points the tool's standard output at that file, as
+ * Claude does for a command it runs in the background
+ * (`…/<session id>/tasks/<task id>.output`), and the tool also writes ticks
+ * there.
  */
-export async function orphanWriterTree(options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; stream?: boolean } = {}) {
+export async function orphanWriterTree(options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; stream?: boolean; backgroundTaskOutput?: string } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-orphan-writer-"));
   const written = path.join(directory, "worktree-file.txt");
   fs.writeFileSync(written, "");
@@ -33,12 +38,16 @@ export async function orphanWriterTree(options: { engineIgnoresTerm?: boolean; t
     options.toolIgnoresTerm ? "process.on('SIGTERM', () => {});" : "",
     `const fs = await import("node:fs");`,
     `setInterval(() => fs.appendFileSync(${JSON.stringify(written)}, "x"), 20);`,
+    options.backgroundTaskOutput ? `setInterval(() => process.stdout.write("tick\\n"), 20);` : "",
   ].join(" ");
   const engine = [
     `await import(${JSON.stringify(LIFETIME)});`,
     options.engineIgnoresTerm ? "process.on('SIGTERM', () => {});" : "",
     `const { spawn } = await import("node:child_process");`,
-    `const tool = spawn(process.execPath, ["-e", ${JSON.stringify(tool)}], { detached: true, stdio: "ignore" });`,
+    options.backgroundTaskOutput
+      ? `const fs = await import("node:fs"); const output = fs.openSync(${JSON.stringify(options.backgroundTaskOutput)}, "a");`
+        + ` const tool = spawn(process.execPath, ["-e", ${JSON.stringify(tool)}], { detached: true, stdio: ["ignore", output, "ignore"] });`
+      : `const tool = spawn(process.execPath, ["-e", ${JSON.stringify(tool)}], { detached: true, stdio: "ignore" });`,
     "tool.unref();",
     options.stream
       ? "process.stderr.write(`${tool.pid}\\n`); process.stdin.once('data', () => process.stdout.write('not json\\n'));"

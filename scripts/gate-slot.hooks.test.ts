@@ -9,7 +9,7 @@ import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox
 import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CPU_QUEUE_STALE_GRACE_MS } from "../src/lib/runtime/cpuAdmission";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { realExec } from "../src/lib/workflows/provision";
-import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
+import { admittedChecksLog, fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
 import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
 import { createPublicationFixtures, stubOlderPublicationChecks } from "./publicationHook.fixture";
 
@@ -608,7 +608,7 @@ test.skipIf(!hasUserManager).each([false, true])("the real publication preparer 
     `);
     const env: NodeJS.ProcessEnv = { ...hook.env, ...f.env, PATH: hook.env.PATH,
       LLV_GATE_BUN: process.execPath, LLV_GATE_SLOTS: "1", LLV_GATE_RUNNER: "off", LLV_GATE_SANDBOX_RECORD: undefined,
-      LLV_GATE_PUSH_DEADLINE: undefined, BUN_OPTIONS: `--preload=${preload}`, CPU_SLOT_STDERR: stderr };
+      LLV_GATE_PUSH_DEADLINE: undefined, BUN_OPTIONS: `--preload=${preload}`, CPU_SLOT_STDERR: stderr, TMPDIR: hook.tempRoot };
     withoutInheritedGate(env, { keepSandbox: true });
     f.db.query("UPDATE admission SET last = ?").run(Date.now() - CPU_QUEUE_SPACING_MS);
     pending = realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "fixture", process.execPath,
@@ -617,7 +617,7 @@ test.skipIf(!hasUserManager).each([false, true])("the real publication preparer 
     expect(JSON.parse(fs.readFileSync(proofPath, "utf8"))).toEqual({ equal: true });
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     if (mismatch) {
-      await until(() => fs.readFileSync(stderr, "utf8").includes("legacy heavy commands to drain"), 8_000);
+      await until(() => admittedChecksLog(hook.tempRoot).includes("legacy heavy commands to drain"), 8_000);
       expect(fs.existsSync(hook.receipt)).toBe(false);
     } else {
       const result = await pending;

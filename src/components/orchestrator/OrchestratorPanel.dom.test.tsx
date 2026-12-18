@@ -2866,6 +2866,53 @@ test("a recovered session with unconfirmed messages shows the count, and Review 
   unconfirmedAnswer = null;
 });
 
+test.each([
+  ["en", "Reviewed messages · Unconfirmed in this list (2)", {
+    accepted: "Accepted · Waiting for the current turn to finish", agent: "from: Reviewer · the attempt ended without confirmation",
+    unknown: "Delivery unconfirmed", confirmed: "Delivered · Codex recorded this queued input", lost: "Not delivered · Rejected before dispatch",
+  }],
+  ["uk", "Перегляд повідомлень · Без підтвердження в списку (2)", {
+    accepted: "Прийнято · Очікує завершення поточного ходу", agent: "від: Рев'юер · спроба завершилась без підтвердження",
+    unknown: "Доставку не підтверджено", confirmed: "Доставлено · Codex отримав це повідомлення з черги", lost: "Не доставлено · Відхилено до відправлення",
+  }],
+] as const)("the %s seat review counts only unconfirmed rows and names each operator row's delivery and evidence", async (locale, title, labels) => {
+  setLocale(locale);
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
+  }) } as SeatFile;
+  const admitted = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const operator = (operationId: string, minutes: number, delivery: object) =>
+    ({ operationId, admittedAt: admitted(minutes), sender: { kind: "operator" }, text: operationId, images: 0, settled: true, delivery });
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, notListed: 0, notKept: 0, unconfirmedListed: 2, rows: [
+    operator("op_accepted", 40, { state: "accepted", wait: "awaiting-turn" }),
+    { operationId: "op_agent", admittedAt: admitted(35), sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "op_agent", images: 0, settled: true },
+    operator("op_unknown", 30, { state: "unknown" }),
+    operator("op_confirmed", 25, { state: "confirmed", proof: "codex-queue" }),
+    operator("op_lost", 20, { state: "lost", proof: "rejected" }),
+  ] };
+  incumbentStatus = incumbent();
+  try {
+    const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+    await settle();
+    flushSync(() => undefined);
+    const alarm = host.querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]')!;
+    flushSync(() => alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
+    await settle();
+    flushSync(() => undefined);
+    const review = alarm.querySelector("[data-seat-unconfirmed-review]")!;
+    expect(review.querySelector("strong")!.textContent).toBe(title);
+    const rows = Object.fromEntries([...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")].map(row =>
+      [row.getAttribute("data-seat-unconfirmed-row"), row.querySelector(".text-label")!.textContent!]));
+    expect(Object.keys(rows)).toEqual(["op_accepted", "op_agent", "op_unknown", "op_confirmed", "op_lost"]);
+    const you = locale === "en" ? "from you" : "від вас";
+    for (const [id, label] of Object.entries(labels))
+      expect(rows["op_" + id]).toEndWith(" · " + (id === "agent" ? label : you + " · " + label));
+    expect(rows.op_unknown).not.toContain(" · Delivery unconfirmed · ");
+    expect(rotatePosts).toEqual([]);
+    expect(seatPosts).toEqual([]);
+  } finally { unconfirmedAnswer = null; }
+});
+
 test("the review keeps a refused acknowledgement and removes the alarm after a successful retry", async () => {
   setLocale("en");
   seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", unconfirmed: 1 }) } as SeatFile;
