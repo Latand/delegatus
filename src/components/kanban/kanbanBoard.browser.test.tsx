@@ -56000,6 +56000,35 @@ describe("a lane's question is answered from its card (#5088)", () => {
     const lane = card("t-lane-question");
     const failures: string[] = [];
     const readings: unknown[] = [];
+    /* A button as drawn: its own fill, border and padding, and its words' contrast on that fill (WCAG 2 ratio). */
+    const drawn = (page: Page, selector: string) => page.locator(selector).evaluate((button) => {
+      const rgb = (value: string) => {
+        const parts = value.match(/[\d.]+/g)?.map(Number) ?? [];
+        return parts.length >= 3 ? { r: parts[0]!, g: parts[1]!, b: parts[2]!, a: parts[3] ?? 1 } : null;
+      };
+      const luminance = (c: { r: number; g: number; b: number }) => [c.r, c.g, c.b]
+        .map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+      const style = getComputedStyle(button);
+      const fill = rgb(style.backgroundColor);
+      const ink = rgb(style.color);
+      /* What the button stands on: its nearest ancestor with a fill of its own. */
+      let holder = button.parentElement;
+      while (holder && (rgb(getComputedStyle(holder).backgroundColor)?.a ?? 0) === 0) holder = holder.parentElement;
+      const card = holder ? rgb(getComputedStyle(holder).backgroundColor) : null;
+      const edge = rgb(style.borderTopColor);
+      const ratio = fill && ink ? (Math.max(luminance(fill), luminance(ink)) + 0.05) / (Math.min(luminance(fill), luminance(ink)) + 0.05) : 0;
+      return {
+        fill: style.backgroundColor, ink: style.color, opacity: style.opacity,
+        filled: Boolean(fill && fill.a === 1 && card && (fill.r !== card.r || fill.g !== card.g || fill.b !== card.b)),
+        border: parseFloat(style.borderTopWidth),
+        /* An outlined button's edge shows against what it stands on. */
+        edgeShows: Boolean(edge && card && (edge.r !== card.r || edge.g !== card.g || edge.b !== card.b)),
+        paddingX: parseFloat(style.paddingLeft), height: button.getBoundingClientRect().height,
+        ratio: Math.round(ratio * 100) / 100,
+        disabled: (button as HTMLButtonElement).disabled,
+      };
+    });
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
         const key = `${lang}-${theme}-${width}`;
@@ -56019,8 +56048,13 @@ describe("a lane's question is answered from its card (#5088)", () => {
               inside: box.left >= holder.left - 0.5 && box.right <= holder.right + 0.5 && box.right <= innerWidth,
               textWhole: text.scrollHeight <= text.clientHeight + 0.5 && text.scrollWidth <= text.clientWidth + 0.5,
               send: (element.querySelector("[data-lane-question-send]") as HTMLButtonElement).disabled,
+              /* One line states the stop in the answer panel: the form's, above the question. */
+              statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+              statusFirst: Boolean(status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
             };
           });
+          if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+          if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
           if (!asked.status.startsWith(translate(lang, "laneQuestion.status", { stage: "\u0000" }).split("\u0000")[0]!)) failures.push(`${key} status «${asked.status}»`);
           if (asked.statusTitle !== translate(lang, "laneQuestion.tooltip", { id: "implement", attempt: 1 })) failures.push(`${key} status tooltip «${asked.statusTitle}»`);
           if (asked.text.length < 100) failures.push(`${key} question text «${asked.text}»`);
@@ -56029,9 +56063,14 @@ describe("a lane's question is answered from its card (#5088)", () => {
           if (!asked.send) failures.push(`${key} an empty answer can be sent`);
           await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
           await form.screenshot({ path: path.join(out, `${key}-1-question-form.png`) });
+          const words = lang === "uk" ? "Так, випускайте без підпису." : "Yes, ship it unsigned.";
+          /* The enabled Answer button is a filled button whose words read on its fill. */
+          await form.locator("[data-lane-question-field]").fill(words);
+          const answer = await drawn(page, `${lane} [data-lane-question-send]`);
+          if (answer.disabled || !answer.filled || answer.paddingX < 8 || answer.height < 30 || answer.ratio < 4.5 || answer.opacity !== "1") failures.push(`${key} Answer drawn ${JSON.stringify(answer)}`);
+          await form.screenshot({ path: path.join(out, `${key}-1b-answer-enabled.png`) });
 
           /* Another write lands between the card's read and the answer: refused, with a refresh that keeps the words. */
-          const words = lang === "uk" ? "Так, випускайте без підпису." : "Yes, ship it unsigned.";
           await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-question"; });
           await form.locator("[data-lane-question-field]").fill(words);
           await form.locator("[data-lane-question-send]").click();
@@ -56039,6 +56078,8 @@ describe("a lane's question is answered from its card (#5088)", () => {
           const staleNote = await form.locator("[data-lane-question-note]").innerText();
           if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
           if (await form.locator("[data-lane-question-refresh]").count() !== 1) failures.push(`${key} no refresh beside the refusal`);
+          const refresh = await drawn(page, `${lane} [data-lane-question-refresh]`);
+          if (refresh.border < 1 || !refresh.edgeShows || refresh.paddingX < 8 || refresh.height < 28 || refresh.ratio < 4.5) failures.push(`${key} Refresh drawn ${JSON.stringify(refresh)}`);
           await form.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
           await form.locator("[data-lane-question-refresh]").click();
           await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
@@ -56061,8 +56102,10 @@ describe("a lane's question is answered from its card (#5088)", () => {
           const deliveryTitle = await delivery.getAttribute("title");
           if (deliveryTitle !== translate(lang, "laneQuestion.delivery.tooltip", { id: String(patches[1]?.clientRequestId), attempt: 2 })) failures.push(`${key} delivery tooltip «${deliveryTitle}»`);
           if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+          /* The question it answered is past: the card no longer reports it under the delivery. */
+          if (await page.locator(`${lane} [data-stage-report-status="needs_decision"]`).count() !== 0) failures.push(`${key} the past question's report stays under the delivery`);
           await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
-          readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: patches.length });
+          readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: patches.length, answer, refresh });
           if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
         } finally { await context.close(); }
       }

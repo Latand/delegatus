@@ -158,7 +158,9 @@ test("a write with no answer is resent with the same request id and fences, even
   await mount(port);
   await type("Так.");
   await press("[data-lane-question-send]");
-  expect(note()!.textContent).toBe(translate("uk", "laneQuestion.unknown", { error: "network down" }));
+  expect(note()!.textContent).toBe("Невідомо, чи відповідь дійшла · відповіді не надійшло. Повторне надсилання не створить другої відповіді.");
+  /* The transport's own English words stay in the tooltip. */
+  expect(note()!.getAttribute("title")).toBe("network down");
   expect($<HTMLTextAreaElement>("[data-lane-question-field]")!.disabled).toBe(true);
   await press("[data-lane-question-resend]");
   /* The card closes and opens again: the pending request survives it. */
@@ -166,6 +168,7 @@ test("a write with no answer is resent with the same request id and fences, even
   root = null;
   await mount(port);
   expect(note()!.textContent).toBe(translate("uk", "laneQuestion.unknownEarlier"));
+  expect(note()!.hasAttribute("title")).toBe(false);
   await press("[data-lane-question-resend]");
   expect(port.patches).toHaveLength(3);
   expect(new Set(port.patches.map((patch) => JSON.stringify(patch))).size).toBe(1);
@@ -180,7 +183,9 @@ test("an explained refusal says why and lets the operator send again", async () 
   await mount(port);
   await type("Ні.");
   await press("[data-lane-question-send]");
-  expect(note()!.textContent).toBe("Відповідь не прийнято · the original stage activation is still reconciling");
+  /* The line stays Ukrainian; the engine's English reason is its tooltip. */
+  expect(note()!.textContent).toBe("Відповідь не прийнято · лінія її відхилила, причина в підказці");
+  expect(note()!.getAttribute("title")).toBe("the original stage activation is still reconciling");
   expect(sendButton().disabled).toBe(false);
   await press("[data-lane-question-send]");
   expect(port.patches).toHaveLength(2);

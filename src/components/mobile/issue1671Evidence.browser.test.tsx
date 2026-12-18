@@ -17034,16 +17034,21 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
         const form = page.locator(`${lane} [data-lane-question]`);
         await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
         await form.scrollIntoViewIfNeeded();
-        /* The stage's question stands above the form once; the form leads with its status and fits the screen. */
+        /* One status line states the stop, then the stage's question once, in the form; the form fits the screen. */
         const asked = await form.evaluate((element) => {
           const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+          const text = element.querySelector<HTMLElement>("[data-lane-question-text]");
           const box = element.getBoundingClientRect();
           const send = element.querySelector<HTMLElement>("[data-lane-question-send]")!.getBoundingClientRect();
-          return { status: status.innerText, title: status.title, repeated: element.querySelector("[data-lane-question-text]") !== null,
+          return { status: status.innerText, title: status.title,
+            statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+            statusFirst: Boolean(text && status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
             inside: box.left >= -0.5 && box.right <= innerWidth + 0.5, sendHeight: Math.round(send.height) };
         });
-        if (await page.locator(`${lane} [data-stage-question="design"]`).count() !== 1) failures.push(`${key} the stage's question is not shown above the form`);
-        if (asked.repeated) failures.push(`${key} the form repeats the question`);
+        const questions = page.locator(`${lane} [data-stage-question="design"]`);
+        if (await questions.count() !== 1 || await form.locator('[data-stage-question="design"]').count() !== 1) failures.push(`${key} the stage's question is not shown once, in the form`);
+        if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+        if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
         if (asked.title !== translate(lang, "laneQuestion.tooltip", { id: "design", attempt: 2 })) failures.push(`${key} tooltip «${asked.title}»`);
         if (!asked.inside) failures.push(`${key} the form leaves the screen`);
         if (asked.sendHeight < 44) failures.push(`${key} the answer button is ${asked.sendHeight} px tall`);
@@ -17072,8 +17077,16 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
           if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "design" || body.expectedAttempt !== 2 || body.expectedRevision !== revision(index + 1)) failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
         }
         if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+        /* While the answer waits for its launch, nothing beside it says the stage runs: the row reads waiting and the line sits in its body. */
+        const stageRow = await page.locator(`${lane} li[data-stage="design"]`).evaluate((row, words) => ({
+          state: row.getAttribute("data-stage-state"), text: (row as HTMLElement).innerText,
+          running: (row as HTMLElement).innerText.toLocaleLowerCase().includes(words.toLocaleLowerCase()),
+          deliveryInside: row.querySelector('[data-lane-answer-delivery="waiting"]') !== null,
+        }), translate(lang, "kanban.graphState.running"));
+        if (stageRow.state !== "pending" || stageRow.running || !stageRow.deliveryInside) failures.push(`${key} the waiting stage reads ${JSON.stringify(stageRow)}`);
+        if (await page.locator(`${lane} [data-lane-answer-delivery]`).count() !== 1) failures.push(`${key} the delivery is said more than once`);
         await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
-        readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: writes.length });
+        readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: writes.length, stageRow });
         if (errors.length) failures.push(`${key} page errors: ${errors.join("; ")}`);
       } finally { await context.close(); }
     }

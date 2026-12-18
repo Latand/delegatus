@@ -3,7 +3,7 @@
 import { Loader2, RotateCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { DECISION_PRIMARY_BUTTON } from "@/components/decisions/DecisionCard";
+import { DECISION_BRAND_BUTTON, DECISION_SECONDARY_BUTTON } from "@/components/decisions/DecisionCard";
 import { browserPipelinePorts, isStageChanged, type PipelinePorts } from "@/components/kanban/pipelinePorts";
 import { useLocale } from "@/lib/i18n";
 import { MAX_DECISION_ANSWER_CHARS, type Pipeline } from "@/lib/pipelines/types";
@@ -23,10 +23,17 @@ import { laneAnswerDelivery, laneQuestion, type LaneQuestion } from "./laneQuest
  * offers Refresh, which reads the lane again and keeps the typed answer. A
  * write with no answer is resent only with the same request id and the same
  * fences, which the engine replays instead of answering twice.
+ *
+ * The form is the Viewer's decision form, drawn by its own utilities wherever
+ * it stands, so on the board its root is a `.kb-viewer` region: the board's
+ * reset of bare buttons (kanbanBoard.css) would otherwise strip the Answer
+ * and Refresh buttons to text.
+ *
+ * Its first line is the panel's one status line for the stop, and it carries
+ * the question beneath it; the panel around it draws no second one.
  */
 
 const FIELD = "min-h-16 w-full min-w-0 resize-y rounded-control border border-border bg-canvas px-2.5 py-1.5 text-body text-primary outline-none placeholder:text-muted focus:border-accent/60 [@media(pointer:coarse)]:min-h-20";
-const SECONDARY = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 self-start rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11";
 
 /** The typed answer and its in-flight request survive the form unmounting
     (a fold, the card closing, the Stages sheet opening over it), per question. */
@@ -143,8 +150,9 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
   const status = (() => {
     if (phase.kind === "sent") return { tone: "text-success", line: t("laneQuestion.sent", { stage: stageName }) };
     if (phase.kind === "stale") return { tone: "text-danger", line: t("laneQuestion.stale") };
-    if (phase.kind === "refused") return { tone: "text-danger", line: t("laneQuestion.refused", { error: phase.error }) };
-    if (phase.kind === "unknown") return { tone: "text-warning", line: phase.error ? t("laneQuestion.unknown", { error: phase.error }) : t("laneQuestion.unknownEarlier") };
+    /* The engine's own words stay in the tooltip: they are English and name ids. */
+    if (phase.kind === "refused") return { tone: "text-danger", line: t("laneQuestion.refused"), title: phase.error };
+    if (phase.kind === "unknown") return { tone: "text-warning", line: phase.error ? t("laneQuestion.unknown") : t("laneQuestion.unknownEarlier"), title: phase.error || undefined };
     if (read.kind === "moved") return { tone: "text-secondary", line: t("laneQuestion.moved") };
     if (read.kind === "unread") return { tone: "text-danger", line: t("laneQuestion.unread") };
     return null;
@@ -157,13 +165,13 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
       data-lane-question-phase={phase.kind}
       data-lane-question-read={read.kind}
       aria-label={t("laneQuestion.aria", { stage: stageName })}
-      className="flex min-w-0 flex-col gap-1.5"
+      className="kb-viewer flex min-w-0 flex-col gap-1.5"
       onClick={(event) => event.stopPropagation()}
     >
       <p data-lane-question-status="" title={tooltip} className="m-0 min-w-0 text-label font-semibold text-warning [overflow-wrap:anywhere]">
         {t("laneQuestion.status", { stage: stageName })}
       </p>
-      {showText ? <p data-lane-question-text="" className="m-0 max-h-48 min-w-0 overflow-y-auto whitespace-pre-wrap rounded-control border border-border bg-sunken px-2.5 py-1.5 text-ui text-primary [overflow-wrap:anywhere]">
+      {showText ? <p data-lane-question-text="" data-stage-question={question.stage.id} tabIndex={0} className="m-0 max-h-48 min-w-0 overflow-y-auto whitespace-pre-wrap rounded-control border border-border bg-sunken px-2.5 py-1.5 text-ui text-primary [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
         {question.text}
       </p> : null}
       {phase.kind === "sent" ? null : (
@@ -182,21 +190,21 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
           }}
         />
       )}
-      {status ? <p role={status.tone === "text-danger" ? "alert" : "status"} data-lane-question-note={phase.kind === "idle" ? read.kind : phase.kind} className={`m-0 min-w-0 text-label font-semibold ${status.tone} [overflow-wrap:anywhere]`}>{status.line}</p> : null}
+      {status ? <p role={status.tone === "text-danger" ? "alert" : "status"} data-lane-question-note={phase.kind === "idle" ? read.kind : phase.kind} title={"title" in status ? status.title : undefined} className={`m-0 min-w-0 text-label font-semibold ${status.tone} [overflow-wrap:anywhere]`}>{status.line}</p> : null}
       {phase.kind === "sent" ? null : (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {resend ? (
-            <button type="button" data-lane-question-resend="" className={DECISION_PRIMARY_BUTTON} onClick={() => void send()}>
+            <button type="button" data-lane-question-resend="" className={DECISION_BRAND_BUTTON} onClick={() => void send()}>
               <RotateCw className="h-3.5 w-3.5" aria-hidden />{t("laneQuestion.resend")}
             </button>
           ) : (
-            <button type="button" data-lane-question-send="" className={DECISION_PRIMARY_BUTTON} disabled={!ready || !valid} onClick={() => void send()}>
+            <button type="button" data-lane-question-send="" className={DECISION_BRAND_BUTTON} disabled={!ready || !valid} onClick={() => void send()}>
               {sending || read.kind === "reading" ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
               {t(sending ? "laneQuestion.sending" : "proto.answer")}
             </button>
           )}
           {phase.kind === "stale" || read.kind === "moved" || read.kind === "unread" ? (
-            <button type="button" data-lane-question-refresh="" className={SECONDARY} onClick={refresh}>
+            <button type="button" data-lane-question-refresh="" className={DECISION_SECONDARY_BUTTON} onClick={refresh}>
               <RotateCw className="h-3.5 w-3.5" aria-hidden />{t("laneQuestion.refresh")}
             </button>
           ) : null}

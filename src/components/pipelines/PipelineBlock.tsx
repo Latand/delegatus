@@ -44,7 +44,7 @@ import {
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { PipelinePorts } from "@/components/kanban/pipelinePorts";
-import { laneQuestion } from "./laneQuestion";
+import { laneAnswerDelivery, laneQuestion } from "./laneQuestion";
 import { LaneAnswerDeliveryLine, LaneQuestionForm } from "./LaneQuestionForm";
 import { laneState } from "@/components/kanban/cardState";
 import { attachPipelineCreationLink, dismissPipelineCreation, retryPipelineCreationRead, type CreationCard } from "@/hooks/useFiles";
@@ -432,7 +432,11 @@ export function AnswerReport({ pipeline, answers, names, nameOf, reason = true, 
   const question = laneQuestion(pipeline);
   return (
     <>
-      <DecisionReport pipeline={pipeline} stage={answers.stage} names={names} nameOf={nameOf} reason={reason} />
+      {/* The form's first line states the stop, so the stage's generic report
+          line would say it twice: only the findings stay. */}
+      {question
+        ? <FindingList findings={stageFindings(pipeline, question.stage.id)} shown={ANSWER_FINDINGS} />
+        : <DecisionReport pipeline={pipeline} stage={answers.stage} names={names} nameOf={nameOf} reason={reason} />}
       {question ? <LaneQuestionForm key={`${question.pipelineId}:${question.stage.id}:${question.attempt}`} question={question} stageName={nameOf(question.stage)} showText={!questionShown} {...(ports ? { ports } : {})} /> : null}
     </>
   );
@@ -749,7 +753,8 @@ export function PipelineBlock(props: PipelineBlockProps) {
      side by side cut the lane's title at 1440 in uk. */
   const age = moved === null || laneMergeWord(pipeline) ? null : fmtAge(moved / 1000);
   const managed = props.managedOn ?? null;
-  const report = !managed && !needs && pipeline.stageReports?.length ? pipeline.stageReports.at(-1)! : null;
+  /* An answer on its way says where it stands; the question it answers is past. */
+  const report = !managed && !needs && !laneAnswerDelivery(pipeline) && pipeline.stageReports?.length ? pipeline.stageReports.at(-1)! : null;
   const openerBody = (
     <>
       {showTitle ? <span className="pb-title" data-pipeline-title={pipeline.id}>{title}</span> : null}
@@ -941,6 +946,12 @@ function ScreenBlock(props: PipelineBlockProps & {
   const stopOwner = laneState(pipeline).owner;
   const parked = parkedStage(pipeline);
   const currentId = screenCurrentStageId(summary);
+  /* An accepted answer waiting on the current stage is said in that stage's
+     body, in place of its running line; elsewhere it stays under the head. */
+  const delivery = laneAnswerDelivery(pipeline);
+  const deliveryHere = Boolean(delivery && currentId && delivery.answer.stageId === currentId);
+  /* The stage that asked: its question stands in the answer form, under the form's status line. */
+  const askedId = answers ? laneQuestion(pipeline)?.stage.id ?? null : null;
   const currentIndex = currentId ? chips.findIndex((chip) => chip.stage.id === currentId) : -1;
   const before = currentIndex > 0 ? chips.slice(0, currentIndex).filter((chip) => !chip.branch) : [];
   /* A passed stage whose conversation works again (#1744) is live work, so it
@@ -1013,7 +1024,10 @@ function ScreenBlock(props: PipelineBlockProps & {
        amber and its state word; its mark keeps the stage's own shape. */
     const waitsOnYou = needs && stage.id === parked?.id;
     const isHeld = held(chip);
-    const shown: StageChipState = isHeld ? "pending" : chip.state;
+    /* An accepted answer whose continuation has not launched (#5088): nothing
+       runs on the stage yet, so its row reads waiting beside the delivery line. */
+    const awaitsLaunch = isCurrent && deliveryHere && delivery?.state === "waiting";
+    const shown: StageChipState = isHeld || awaitsLaunch ? "pending" : chip.state;
     /* Amber only where the operator answers; the orchestrator's stop takes its tone. */
     const tone = waitsOnYou ? (stopOwner === "seat" ? "seat" : stopOwner === "you" ? "needs" : STAGE_TONE[shown]) : STAGE_TONE[shown];
     const state = waitsOnYou || isHeld ? pipelineStateLabel(t, pipeline.state) : graphStateWord(t, shown);
@@ -1078,7 +1092,7 @@ function ScreenBlock(props: PipelineBlockProps & {
         key={stage.id}
         className={`pb-stage tone-${tone}${isCurrent ? " current" : ""}`}
         data-stage={stage.id}
-        data-stage-state={chip.state}
+        data-stage-state={awaitsLaunch ? "pending" : chip.state}
         data-stage-held={isHeld ? "1" : undefined}
         data-stage-rework={chip.rework ? "1" : undefined}
         data-stage-current={isCurrent ? "1" : undefined}
@@ -1087,16 +1101,16 @@ function ScreenBlock(props: PipelineBlockProps & {
         <AgentMemoryCapNote cap={latestAttempt(pipeline, stage.id)?.memoryCap} />
         {isCurrent || agent.target || cloudUrl || agent.earlier.length ? (
           <div className="pb-stage-body">
-            {agent.question ? <p className="pb-latest whitespace-pre-wrap" data-stage-question={stage.id}>{agent.question}</p> : null}
+            {agent.question && !(isCurrent && askedId === stage.id) ? <p className="pb-latest whitespace-pre-wrap" data-stage-question={stage.id}>{agent.question}</p> : null}
             {isCurrent && answers ? (
               <div className="pb-answer" data-answer={answers.kind}>
-                <AnswerReport pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} questionShown={Boolean(agent.question)} ports={ports} />
+                <AnswerReport pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} questionShown={Boolean(agent.question) && askedId !== stage.id} ports={ports} />
                 {edges.map((edge) => <p key={edge.id} className="pb-edge" data-stage-edge={edge.id}>{`↺ ${edge.text}`}</p>)}
                 {answers.kind === "review" && answers.stage && !answers.stop ? <FindingList findings={stageFindings(pipeline, answers.stage.id)} shown={ANSWER_FINDINGS} /> : null}
               </div>
             ) : isCurrent ? (
               <>
-                {stageNow(chip)}
+                {deliveryHere ? <LaneAnswerDeliveryLine pipeline={pipeline} nameOf={(id) => names.get(id) ?? id} /> : stageNow(chip)}
                 {latest ? <p className="pb-latest" data-stage-latest={stage.id}>{t("pipelineBlock.latest", { text: latest })}</p> : null}
                 {edges.map((edge) => <p key={edge.id} className="pb-edge" data-stage-edge={edge.id}>{`↺ ${edge.text}`}</p>)}
               </>
@@ -1150,7 +1164,7 @@ function ScreenBlock(props: PipelineBlockProps & {
           {hasLinks ? <WorkLinkRow resolved={links} showNoPr className="pb-links" testId={pipeline.id} /> : null}
         </div>
       ) : null}
-      {answers ? null : <LaneAnswerDeliveryLine pipeline={pipeline} nameOf={(id) => names.get(id) ?? id} />}
+      {answers || deliveryHere ? null : <LaneAnswerDeliveryLine pipeline={pipeline} nameOf={(id) => names.get(id) ?? id} />}
       <FinishWaitNote pipeline={pipeline} taskId={props.taskId} />
       <UnreviewedNote pipeline={pipeline} />
       <MergeNote pipeline={pipeline} />
