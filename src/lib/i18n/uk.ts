@@ -4346,6 +4346,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "worktrees.reason.retention": "Строк зберігання",
   "worktrees.reason.local-only-commits": "Коміти існують лише локально",
   "worktrees.reason.self-update-release": "Версія збережена механізмом оновлення",
+  "worktrees.reason.skipped-protected": "Захищений шлях",
   "worktrees.reason.recent-writes": "Нещодавні зміни файлів",
   "worktrees.reason.mount-boundary": "Містить змонтовану файлову систему",
   "worktrees.reason.entry-limit": "Досягнуто ліміту перевірених файлів",
