@@ -9,7 +9,7 @@ import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { SpawnReceipt } from "@/lib/agent/registry";
 import { expect, test, path, fs, harness, create, REMOTE_BRANCH, engineModule, patchPipeline, tickPipelines,
-  loadPipelines, AgentRegistry, setAgentRegistryForTests, defaultPipelinePorts } from "./engine.fixture";
+  loadPipelines, AgentRegistry, setAgentRegistryForTests, defaultPipelinePorts, type AgentRegistryType } from "./engine.fixture";
 
 /* A stage launch whose first message the delivery queue left "unverified"
    (an earlier executor wrote the delivering fence and nobody learned the
@@ -42,7 +42,7 @@ function claudePrompt(transcript: string, sessionId: string, cwd: string) {
     timestamp: "2026-12-18T08:31:56.000Z", message: { role: "user", content: "Build the fixture" } })}\n`);
 }
 
-interface Launch { registry: AgentRegistry; journal: RuntimeJournal; client: RuntimeHostClient; root: string;
+interface Launch { registry: AgentRegistryType; journal: RuntimeJournal; client: RuntimeHostClient; root: string;
   claudeHome: string; live: Bun.Subprocess | null; close(): Promise<void> }
 
 function environment(): Launch {
