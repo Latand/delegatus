@@ -1024,6 +1024,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       delete env.LLV_GATE_FULL_TYPES;
       if (step.name === "privacy") Object.assign(env, privacyEnv);
       delete env.LLV_GATE_PLAN_HANDOFF;
+      // Installs use the npm the caller's PATH names, as the pinned Bun's own
+      // install does. The pinned Bun's directory can hold another npm (a
+      // system Bun in /usr/local/bin sits beside the image's npm).
+      const installEnv = { ...env };
       if (step.pinned) {
         runtime ??= pinnedRuntime(root, cache, until, cancel, env);
         command[0] = await runtime;
@@ -1032,7 +1036,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       if (step.name === "runtime host") command.push("--runtime", command[0]!);
       if (step.codex) {
         // Members of one group share a version's install instead of racing on its prefix.
-        if (!fixtures.has(step.codex)) fixtures.set(step.codex, codexFixture(root, cache, step.codex, until, env, cancel));
+        if (!fixtures.has(step.codex)) fixtures.set(step.codex, codexFixture(root, cache, step.codex, until, installEnv, cancel));
         command.push(await fixtures.get(step.codex)!);
       }
       if (step.selection) command.push(step.selection);
