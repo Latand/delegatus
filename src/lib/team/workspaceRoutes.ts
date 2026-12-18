@@ -104,6 +104,8 @@ export const WORKSPACE_ROUTES = {
   "/api/logs": "project",
   "/api/logs/stream": "project",
   "/api/mcp": "capability",
+  // An OAuth access token for the read-only observer tools; no cookie, key or other route accepts it.
+  "/api/observer/mcp": "oauth-bearer",
   "/api/memory-profile": "owner",
   "/api/memory-profile/export": "owner",
   "/api/memory-profile/history": "owner",
@@ -238,6 +240,7 @@ export const WORKSPACE_ROUTES = {
   "/api/team/join-requests/[id]": "team",
   "/api/team/join/[code]": "team",
   "/api/team/members/[id]": "team",
+  "/api/team/oauth-grants": "team",
   "/api/team/passkeys": "team",
   "/api/team/project-accounts": "team",
   "/api/team/public": "team",
