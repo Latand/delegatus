@@ -17005,3 +17005,189 @@ describe("a closed conversation does not come back through Forward or a reload o
     } finally { await browser.close(); stop(); }
   }, 240_000);
 });
+
+describe("the sidebar group under Overview on the phone (docs/design/quick-agent-launch.md, B2)", () => {
+  /*
+   * The projects sheet's three rows and the line that ends them, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&scenario=forms&forms=2&longName=1`
+   * (invented data), at 390 and 600 px, uk and en, light and dark, with a project open, the
+   * Overview, and the Legatus screen. The desktop rail at 768, 1100 and 1440 px is drawn by the
+   * board driver (`src/components/kanban/kanbanBoard.browser.test.tsx`, «sidebar group under Overview»).
+   *
+   * Each frame is read before it is shot, from text ranges and boxes: Overview, Legatus and New agent
+   * are 44 px or taller, one height, with their icons and labels on one left edge and every label whole;
+   * the line is 1 px, drawn in a colour other than the sheet's, and stands 6 px under the rows and 6 px
+   * above what follows; `aria-current` is on Overview, or on Legatus, or on neither, and never on New
+   * agent; the sheet stays inside the screen and does not scroll sideways.
+   *
+   *     LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "sidebar group under Overview on the phone"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/sidebar-group/phone/` (else `.artifacts/sidebar-group/phone/`)
+   * with `readings-phone.json`.
+   */
+  browserTest("the sheet's group and its line at 390 and 600 px, uk and en, light and dark, with a long project name", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "sidebar-group", "phone");
+    const bundle = path.resolve(".artifacts/sidebar-group-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 600] as const) for (const state of ["project", "overview", "legatus"] as const) {
+        const base = `${width}-${lang}-${theme}-${state}`;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-GB" });
+        try {
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.goto(`${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&longName=1${state === "overview" ? "&overview=1" : ""}`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForTimeout(700);
+          const openSheet = async () => {
+            await page.click('[data-mobile2-open="projects"]');
+            await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+            await page.waitForSelector("[data-mobile2-legatus] [data-rail-needs]", { timeout: 10_000 });
+            await page.waitForTimeout(400);
+          };
+          if (state === "legatus") {
+            await openSheet();
+            await page.click("[data-mobile2-legatus]");
+            await page.waitForSelector("[data-legatus-screen]", { timeout: 20_000 });
+            await page.waitForFunction(() => !document.querySelector('[data-mobile2-sheet="projects"]'), undefined, { timeout: 10_000 });
+          }
+          await openSheet();
+          const reading = await page.evaluate(() => {
+            const round = (value: number) => Math.round(value * 10) / 10;
+            const box = (element: Element | null) => {
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              return { left: round(rect.left), right: round(rect.right), top: round(rect.top), bottom: round(rect.bottom), width: round(rect.width), height: round(rect.height) };
+            };
+            const row = (selector: string) => {
+              const element = document.querySelector(selector);
+              const label = element?.querySelector("span.truncate") ?? null;
+              const range = document.createRange();
+              if (label) range.selectNodeContents(label);
+              const rects = label ? [...range.getClientRects()] : [];
+              const mark = element?.querySelector("svg, img") ?? null;
+              /* The icon is read only from a measured box, so its edges are numbers. */
+              const markBox = box(mark);
+              return {
+                box: box(element), current: element?.getAttribute("aria-current") ?? null,
+                label: label ? {
+                  text: label.textContent ?? "",
+                  textLeft: round(Math.min(...rects.map((rect) => rect.left))),
+                  cut: round(Math.max(...rects.map((rect) => rect.right)) - label.getBoundingClientRect().right),
+                } : null,
+                icon: mark && markBox ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...markBox } : null,
+                number: element?.querySelector("[data-rail-needs]")?.textContent?.replace(/\D+/g, "") ?? null,
+              };
+            };
+            const sheet = document.querySelector('[data-mobile2-sheet="projects"]');
+            const body = document.querySelector('[data-mobile2-sheet="projects"] [data-mobile2-sheet-body]');
+            const add = document.querySelector("[data-mobile2-new-agent]");
+            const line = add?.nextElementSibling ?? null;
+            const after = line?.nextElementSibling ?? null;
+            const lineStyle = line ? getComputedStyle(line) : null;
+            /* The long name's row: its label gives way with an ellipsis and the trailing words keep their size,
+               so the label, the trailing words' own text and the row are read apart. */
+            const longRow = document.querySelector('[data-mobile2-project="shop-web"]');
+            const longLabel = longRow?.querySelector("span.truncate") ?? null;
+            const longTrailing = longLabel?.nextElementSibling ?? null;
+            const trailingText = (() => {
+              if (!longTrailing) return null;
+              const range = document.createRange();
+              range.selectNodeContents(longTrailing);
+              const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+              return rects.length ? { left: round(Math.min(...rects.map((rect) => rect.left))), right: round(Math.max(...rects.map((rect) => rect.right))) } : null;
+            })();
+            const longRowBox = box(longRow);
+            const longLabelBox = box(longLabel);
+            return {
+              longRow: longRow && longLabel && longRowBox && longLabelBox ? {
+                row: longRowBox, label: longLabelBox, trailing: box(longTrailing), trailingText,
+                text: longLabel.textContent ?? "", ariaLabel: longRow.getAttribute("aria-label"),
+                truncated: longLabel.scrollWidth > longLabel.clientWidth,
+              } : null,
+              overview: row('[data-mobile2-project="__overview__"]'),
+              legatus: row("[data-mobile2-legatus]"),
+              newAgent: row("[data-mobile2-new-agent]"),
+              line: {
+                box: box(line), isLine: Boolean(line?.classList.contains("h-px")), ariaHidden: line?.getAttribute("aria-hidden") ?? null,
+                background: lineStyle?.backgroundColor ?? null,
+                sheetBackground: sheet ? getComputedStyle(sheet).backgroundColor : null,
+                gapAbove: add && line ? round(line.getBoundingClientRect().top - add.getBoundingClientRect().bottom) : null,
+                gapBelow: line && after ? round(after.getBoundingClientRect().top - line.getBoundingClientRect().bottom) : null,
+              },
+              sheet: box(sheet),
+              sheetBody: box(body),
+              sheetSideways: body ? round(body.scrollWidth - body.clientWidth) : null,
+              longName: (body?.textContent ?? "").includes("shop-web-storefront"),
+              sideways: document.documentElement.scrollWidth - innerWidth,
+              viewport: { width: innerWidth, height: innerHeight },
+            };
+          });
+          readings[base] = { ...reading, pageErrors };
+          const fail = (what: string) => failures.push(`${base}: ${what}`);
+          if (pageErrors.length) fail(`page errors ${pageErrors.join("; ")}`);
+          const rows = [reading.overview, reading.legatus, reading.newAgent];
+          if (rows.some((entry) => !entry.box || !entry.label)) fail(`a row is missing ${JSON.stringify(rows.map((entry) => entry.box))}`);
+          else {
+            const spread = (values: number[]) => Math.max(...values) - Math.min(...values);
+            for (const entry of rows) if (entry.box!.height < 44) fail(`a row is ${entry.box!.height} px tall`);
+            if (spread(rows.map((entry) => entry.box!.height)) > 0.5) fail(`the rows stand ${JSON.stringify(rows.map((entry) => entry.box!.height))} px tall`);
+            if (spread(rows.map((entry) => entry.box!.left)) > 0.5) fail(`the rows start at ${JSON.stringify(rows.map((entry) => entry.box!.left))}`);
+            if (spread(rows.map((entry) => entry.label!.textLeft)) > 0.5) fail(`the labels start at ${JSON.stringify(rows.map((entry) => entry.label!.textLeft))}`);
+            const iconLefts = rows.flatMap((entry) => entry.icon ? [entry.icon.left] : []);
+            if (iconLefts.length !== rows.length || spread(iconLefts) > 0.5) fail(`the icons stand at ${JSON.stringify(rows.map((entry) => entry.icon?.left ?? null))}`);
+            for (const entry of rows) if (entry.label!.cut > 0.5) fail(`«${entry.label!.text}» runs ${entry.label!.cut} px past its box`);
+          }
+          if (reading.legatus.label?.text !== translate(lang, "legatus.rail.row") || reading.newAgent.label?.text !== translate(lang, "legatus.rail.newAgent")) fail(`the labels read «${reading.legatus.label?.text}» and «${reading.newAgent.label?.text}»`);
+          if (!reading.legatus.number || Number(reading.legatus.number) < 1) fail(`Legatus says «${reading.legatus.number}»`);
+          /* The line: 1 px, a colour other than the sheet's, 6 px from the rows and from what follows. */
+          if (!reading.line.isLine || !reading.line.box) fail(`no line follows New agent ${JSON.stringify(reading.line)}`);
+          else {
+            if (Math.abs(reading.line.box.height - 1) > 0.1) fail(`the line is ${reading.line.box.height} px tall`);
+            if (reading.line.ariaHidden !== "true") fail("the line is not hidden from assistive technology");
+            if (!reading.line.background || reading.line.background === "rgba(0, 0, 0, 0)" || reading.line.background === reading.line.sheetBackground) fail(`the line is drawn ${reading.line.background} on ${reading.line.sheetBackground}`);
+            if (reading.line.gapAbove === null || Math.abs(reading.line.gapAbove - 6) > 1 || reading.line.gapBelow === null || Math.abs(reading.line.gapBelow - 6) > 1) fail(`the line stands ${reading.line.gapAbove} px under the rows and ${reading.line.gapBelow} px over what follows`);
+          }
+          /* The current page: the phone's rows say "true" where the desktop's say "page". */
+          const current = { overview: reading.overview.current, legatus: reading.legatus.current, newAgent: reading.newAgent.current };
+          const expected = { overview: state === "overview" ? "true" : null, legatus: state === "legatus" ? "true" : null, newAgent: null };
+          if (JSON.stringify(current) !== JSON.stringify(expected)) fail(`aria-current ${JSON.stringify(current)}, expected ${JSON.stringify(expected)}`);
+          if (!reading.longName || !reading.longRow) fail("the long project name is not in the sheet");
+          else {
+            /* The label stays inside its row and ends before the trailing words, whose text stays whole on the screen;
+               the row's accessible name carries the whole project name whether or not the label gave way. */
+            const long = reading.longRow;
+            const fullName = "shop-web-storefront-checkout-and-fulfilment-service";
+            if (long.text !== fullName) fail(`the long row's label reads «${long.text}»`);
+            if (long.label.left < long.row.left - 0.5 || long.label.right > long.row.right + 0.5) fail(`the long label ${JSON.stringify(long.label)} leaves its row ${JSON.stringify(long.row)}`);
+            if (!long.trailing || !long.trailingText) fail("the long row has no trailing words");
+            else {
+              if (long.label.right > long.trailing.left + 0.5) fail(`the long label ends at ${long.label.right}, over the trailing words at ${long.trailing.left}`);
+              if (long.trailingText.right > long.row.right + 0.5 || long.trailingText.right > reading.viewport.width + 0.5) fail(`the trailing words run to ${long.trailingText.right} in a row ending at ${long.row.right}`);
+            }
+            if (!long.ariaLabel?.includes(fullName)) fail(`the long row is announced «${long.ariaLabel}»`);
+          }
+          if (!reading.sheet || reading.sheet.left < -0.5 || reading.sheet.right > reading.viewport.width + 0.5 || reading.sheet.bottom > reading.viewport.height + 0.5) fail(`the sheet stands ${JSON.stringify(reading.sheet)} in ${JSON.stringify(reading.viewport)}`);
+          if ((reading.sheetSideways ?? 0) > 0.5 || reading.sideways > 0) fail(`scrolls sideways: sheet ${reading.sheetSideways} px, page ${reading.sideways} px`);
+          await page.screenshot({ path: path.join(out, `${base}.png`) });
+          /* Where the long name's row stands below the sheet's fold, a second frame shows it whole. */
+          if (reading.longRow && reading.sheetBody && reading.longRow.row.bottom > reading.sheetBody.bottom + 0.5) {
+            await page.locator('[data-mobile2-project="shop-web"]').scrollIntoViewIfNeeded();
+            await page.screenshot({ path: path.join(out, `${base}-long-name.png`) });
+          }
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 900_000);
+});

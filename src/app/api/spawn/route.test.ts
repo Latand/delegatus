@@ -39,6 +39,7 @@ import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { mintSession } from "@/lib/team/sessions";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
+import { projectIdentityFromDirectory } from "@/lib/projects/identity";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
 const routeSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-spawn-route-tests-"));
@@ -197,6 +198,92 @@ test("an admitted operator launch survives an agenda write failure and wakes Leg
     else process.env.LLV_STATE_DIR = previous;
   }
 }, 25_000);
+
+/* The sidebar's quick launch sends no project and `cwd: "~"` (docs/design/quick-agent-launch.md, B4).
+   The operator's own launch reserves one wake that names the home folder's directory project,
+   and the same request under a parent reserves none. Each case has its own registry.
+   The home folder is the one this process started with: Bun reads HOME once at startup, so
+   `os.homedir()` keeps that value when `process.env.HOME` changes later, and the route expands
+   "~" through it. Test runs here start under an isolated HOME (AGENTS.md), and the cases below
+   name that folder explicitly. */
+const startupFixtureHome = path.resolve(os.homedir());
+
+async function withQuickLaunch<T>(
+  name: string,
+  run: (launch: {
+    cwd: string;
+    store: AgentRegistry;
+    post: (body: Record<string, unknown>) => Promise<{ status: number; body: { conversationId: string } }>;
+  }) => Promise<T>,
+): Promise<T> {
+  const cwd = fs.mkdtempSync(path.join(routeSandbox, `${name}-`));
+  const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const overrides: Record<string, string> = {
+    LLV_SPAWN_TRANSPORT: "structured",
+    LLV_STRUCTURED_HOSTS: "1",
+    LLV_RUNTIME_EVENTS: "1",
+    LLV_RUNTIME_HOST_SOCKET: path.join(cwd, "runtime.sock"),
+    NEXT_PUBLIC_RUNTIME_UI: "1",
+  };
+  const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, overrides);
+  const dependencies = { ...structuredRouteDependencies(cwd), registry: () => store, defer: () => {} };
+  const post = async (body: Record<string, unknown>) => {
+    const response = await POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+      method: "POST",
+      headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin",
+        "content-type": "application/json", "user-agent": "Mozilla/5.0", cookie: `llv_operator=${soloBrowserSession()}` },
+      body: JSON.stringify({ engine: "claude", cwd: "~", prompt: "Look at the failing nightly job", ...body }),
+    }), dependencies);
+    return { status: response.status, body: await response.json() };
+  };
+  try { return await run({ cwd, store, post }); }
+  finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test("a quick launch with no project starts in the home folder and reserves one operator-launch wake for its directory project", () => withQuickLaunch("quick-launch-home", async ({ store, post }) => {
+  /* The project the launch must land in comes from the directory itself, not from the route's own resolver. */
+  const homeProject = projectIdentityFromDirectory(startupFixtureHome)!.project;
+  expect(homeProject).toMatch(/^dir-[0-9a-f]{32}$/);
+
+  const first = await post({ clientAttemptId: "quick-launch-home-fixture" });
+  expect(first.status).toBe(202);
+  const receipt = store.spawnReceiptForClientAttempt("quick-launch-home-fixture")!;
+  expect(receipt).toMatchObject({
+    conversationId: first.body.conversationId,
+    cwd: startupFixtureHome,
+    operatorLaunchWake: { project: homeProject, state: "pending" },
+  });
+  expect(store.pendingOperatorLaunchWakes(50)).toEqual([{ launchId: receipt.launchId, conversationId: first.body.conversationId, project: homeProject }]);
+
+  /* A second quick launch is a wake of its own, never a copy of the first. */
+  const second = await post({ clientAttemptId: "quick-launch-home-fixture-two" });
+  expect(second.status).toBe(202);
+  expect(second.body.conversationId).not.toBe(first.body.conversationId);
+  expect(store.pendingOperatorLaunchWakes(50).map((wake) => [wake.conversationId, wake.project]).sort())
+    .toEqual([[first.body.conversationId, homeProject], [second.body.conversationId, homeProject]].sort());
+
+  /* Replaying the first request answers from its receipt and reserves nothing more. */
+  const replay = await post({ clientAttemptId: "quick-launch-home-fixture" });
+  expect(replay.status).toBe(202);
+  expect(replay.body.conversationId).toBe(first.body.conversationId);
+  expect(store.pendingOperatorLaunchWakes(50)).toHaveLength(2);
+}), 25_000);
+
+test("the same quick launch under a parent conversation reserves no operator-launch wake", () => withQuickLaunch("quick-launch-parent", async ({ cwd, store, post }) => {
+  const parent = store.ensureConversation("claude", path.join(cwd, `${crypto.randomUUID()}.jsonl`), "parent-account");
+  const launched = await post({ parentConversationId: parent.id, clientAttemptId: "quick-launch-parent-fixture" });
+  expect(launched.status).toBe(202);
+  const receipt = store.spawnReceiptForClientAttempt("quick-launch-parent-fixture")!;
+  expect(receipt).toMatchObject({ conversationId: launched.body.conversationId, parentConversationId: parent.id, cwd: startupFixtureHome });
+  expect(receipt.operatorLaunchWake).toBeUndefined();
+  expect(store.pendingOperatorLaunchWakes(50)).toEqual([]);
+}), 25_000);
 
 test("a pinned preflight waits out a short foreign holder and keeps a 2 s timeout replayable without a failed receipt", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "pinned-contention-"));
