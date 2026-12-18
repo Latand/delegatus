@@ -637,6 +637,9 @@ export class ClaudeLoginSupervisor {
         if (timer) this.ports.clearTimeout(timer);
         this.timers.delete(id);
         if (current.accountId) {
+          /* A hidden account signed in from the «Неактивні» group returns to work at once. */
+          const { showAccountAfterSignIn } = await import("./inactiveAccounts");
+          await showAccountAfterSignIn("claude", current.accountId);
           try { await this.ports.observeSignedIn(current.accountId); }
           catch { console.warn("Claude login completed, but its account observation failed"); }
         }

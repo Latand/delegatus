@@ -507,6 +507,9 @@ const REVIEW_SPENT = SCENARIO === "issue1938" || FLAT;
    fixing, a reviewer that failed again after its last fix round, and an older
    review loop at its round limit — with the words at their longest. */
 const REVIEW_STOPS = SCENARIO === "review-stops";
+/* A stage pinned to an account the operator hid: the lane parks with the
+   status-first reason as its task note and waits to be reassigned. */
+const ACCOUNT_HIDDEN = SCENARIO === "account-hidden";
 /* #2187 §4.6, §6: a completed lane in each state of its automatic merge —
    waiting for checks, updating from main, merge stopped with its two answers,
    merged by Delegatus — and the project's merge setting in the board's ⋯,
@@ -1434,6 +1437,12 @@ const reviewSpentPipelines: Pipeline[] = REVIEW_SPENT ? (() => {
     })];
 })() : [];
 
+const accountHiddenPipelines: Pipeline[] = ACCOUNT_HIDDEN ? [pipeline("p-account-hidden", L("Keep the filter after a reload", "Зберегти фільтр після перезавантаження"), "t-account-hidden", "needs_decision",
+  [stage("build", "builder", "review", { account: "account-b" }), stage("review", "reviewer", null)],
+  [{ stageId: "build", attempts: [attempt(1, "needs_decision", null, { startedAt: iso(14 * MIN), completedAt: iso(14 * MIN) })] }],
+  { stageId: "build", state: "needs_decision", input: null, activatedBy: null },
+  { stateDetail: "account hidden: claude account account-b is hidden by the operator; reassign the stage or show the account again" })] : [];
+
 const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
   const readOnly = { ...role("reviewer", "codex"), access: "read-only" };
   const reviewer = (next: string | null, onFail: Record<string, unknown> | null, over: Record<string, unknown> = {}) =>
@@ -2038,6 +2047,7 @@ const pipelines: Pipeline[] = [
   ...flatPipelines,
   ...reviewSpentPipelines,
   ...reviewStopPipelines,
+  ...accountHiddenPipelines,
   ...mergeStatePipelines,
   ...soundCaptionPipelines,
   ...engineNextPipelines,
@@ -2401,6 +2411,9 @@ const tasks: BoardTask[] = [
       ] as unknown as BoardTask["assignments"],
     } as Partial<BoardTask>),
   ] : []),
+  ...(ACCOUNT_HIDDEN ? [task("t-account-hidden", "assigned", L("Keep the filter after a reload", "Зберегти фільтр після перезавантаження"), "", 14 * MIN, [], { note: {
+    text: L("Account hidden — reassign the stage.", "Акаунт схований — перепризначте етап."), author: { kind: "orchestrator" }, updatedAt: iso(14 * MIN),
+  } })] : []),
   ...(REVIEW_STOPS ? [
     task("t-stop-fix", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), L("At 390 px the model and effort pills drift apart. The operator wants to look before the merge.", "На 390 px кнопки моделі й зусилля розʼїжджаються. Оператор хоче подивитися перед мерджем."), 12 * MIN),
     task("t-stop-park", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "", 6 * MIN),
