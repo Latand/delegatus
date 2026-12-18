@@ -6,11 +6,13 @@ import os from "node:os";
 import path from "node:path";
 
 import { procBackend } from "@/lib/proc";
-import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { descendantPids } from "@/lib/proc/memory";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 import { AgentInstaller, downloadScript, InstallCanceled, InstallError, type AgentInstallPorts, type InstallJobRecord } from "./job";
 import { installFixturePorts, scriptSources, VIEWER_ONLY, type InstallFixtureClock } from "./job.fixture";
+import { signalRecordedGroup } from "./runner";
 import type { InstallJobView } from "./sources";
 
 /* The job against a stub server on a port the system assigns. Every home is a fresh folder under the temp root, and no
@@ -56,21 +58,45 @@ function work(routes: Record<string, Served>, overrides: Partial<AgentInstallPor
   const ports = installFixturePorts(root, base, clock, overrides);
   const installer = new AgentInstaller(ports);
   /* Only what this test started is stopped: each pid its own installer script writes down is recorded with its
-     start identity as soon as it appears, and only that recorded identity is ever signalled. */
+     start identity as soon as it appears, and only that recorded identity is ever signalled. The runner leaves a
+     guard in each installer's group, which outlives a leader that was ended alone by up to a second, so every
+     process descending from a leader recorded alive is recorded as well, and each recorded group is ended whole. */
   const reported = new Map<number, ProcessIdentity>();
+  const leaders: ProcessIdentity[] = [];
+  const members = new Map<string, ProcessIdentity>();
   const recordReported = () => {
     for (const name of ["leader.pid", "child.pid"]) {
       const pid = pidAt(path.join(ports.home, name));
-      if (pid && !reported.has(pid)) reported.set(pid, captureProcessIdentity(pid));
+      if (!pid || reported.has(pid)) continue;
+      const identity = captureProcessIdentity(pid);
+      reported.set(pid, identity);
+      if (name === "leader.pid") leaders.push(identity);
+    }
+    const live = leaders.filter((leader) => identityRuns(leader));
+    if (!live.length) return;
+    const parents = procBackend.ppidMap();
+    for (const leader of live) {
+      for (const pid of descendantPids(leader.pid, parents)) {
+        const identity = captureProcessIdentity(pid);
+        /* Recorded only while the leader that started it still runs, so the edge is the installer's own. */
+        if (identity.startIdentity && identityRuns(leader)) members.set(`${pid}:${identity.startIdentity}`, identity);
+      }
     }
   };
-  const recording = setInterval(recordReported, 5);
+  const recording = setInterval(recordReported, 20);
   const reportedIdentity = (pid: number) => { recordReported(); return reported.get(pid); };
   cleanups.push(async () => {
     clearInterval(recording);
-    for (const identity of reported.values()) signalFixtureIdentity(identity, "SIGKILL");
-    await server.stop(true);
-    fs.rmSync(root, { recursive: true, force: true });
+    recordReported();
+    try {
+      for (const leader of leaders) signalRecordedGroup(leader, "SIGKILL");
+      const owned = [...reported.values(), ...members.values()];
+      for (const identity of owned) signalFixtureIdentity(identity, "SIGKILL");
+      await until(() => !owned.some((identity) => identityRuns(identity)), "the recorded installer processes to end", 5_000);
+    } finally {
+      await server.stop(true);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
   const record = (operationId: string) => JSON.parse(fs.readFileSync(path.join(ports.directory, operationId, "job.json"), "utf8")) as InstallJobRecord;
   const settle = async (view: InstallJobView) => { await installer.settled(view.operationId); return installer.get(view.operationId, true)!; };
@@ -79,6 +105,8 @@ function work(routes: Record<string, Served>, overrides: Partial<AgentInstallPor
 
 const pidAt = (file: string): number | null => { try { return Number(fs.readFileSync(file, "utf8").trim()) || null; } catch { return null; } };
 const running = (pid: number) => procBackend.pidAlive(pid) && !procBackend.processExited(pid);
+/* A recorded process still runs: the same start identity, and not yet a zombie. */
+const identityRuns = (identity: ProcessIdentity) => processIdentityStatus(identity) === "alive" && !procBackend.processExited(identity.pid);
 async function until(condition: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!condition()) {
@@ -89,7 +117,8 @@ async function until(condition: () => boolean, what: string, timeoutMs = 10_000)
 /* A process the job never started, in its own group: a stop that reached further than the job's own group would end it. */
 function bystander(): ChildProcess {
   const child = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
-  cleanups.push(() => { child.kill("SIGKILL"); });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  cleanups.push(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; });
   return child;
 }
 
