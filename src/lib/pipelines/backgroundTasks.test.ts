@@ -324,6 +324,18 @@ test("a continuation that names the work a restart killed ends that work and no 
   expect(runningBackgroundTasks([bashStart(T0, "bq1"), quoted], "claude", T0 + 120_000).map((task) => task.id)).toEqual(["bq1"]);
 });
 
+test("a continuation written before recovery spared running commands still ends the work it names", () => {
+  /* The sentence earlier Viewers wrote into transcripts, verbatim. */
+  const told = "Your turn had ended while background work you started was still running (background task bq1, a scheduled wakeup)."
+    + " The restart stopped it with your previous process, so its completion notice will not arrive: read its output, and re-run it if it did not finish.";
+  const records = [
+    bashStart(T0, "bq1"),
+    bashStart(T0 + 1_000, "bq2"),
+    { type: "user", timestamp: iso(T0 + 60_000), message: { role: "user", content: told } },
+  ];
+  expect(runningBackgroundTasks(records, "claude", T0 + 120_000).map((task) => task.id)).toEqual(["bq2"]);
+});
+
 test("the verified reading names pending work, and reads a repaired transcript as repaired", async () => {
   const file = path.join(ROOT, "verified.jsonl");
   const lines = [bashStart(T0, "bq1"), bashStart(T0 + 1_000, "bq2"), delivered(T0 + 2_000, "bq1", "completed")].map((record) => JSON.stringify(record));

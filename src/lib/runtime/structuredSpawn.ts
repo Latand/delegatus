@@ -3764,6 +3764,17 @@ export async function spawnStructuredConversation(
         assertResumeSurvivorsRetired();
         adoptionClaim = await claimResume();
       }
+      /* An earlier resume of this row by this same Viewer whose setup died
+         unstaged can leave its claim behind with no engine and no open
+         launch; nothing would ever release it while this Viewer lives. */
+      if (!adoptionClaim?.claimOwner && claimDecision.refusal === "writer-owned"
+        && await input.registry.deliveryWriteOrBusy({ label: "registry.resume-abandoned-claim" }, () => {
+          input.resumeAdmission?.beforeClaim();
+          return input.registry.releaseAbandonedResumeSetupClaim(resumeKey, processIdentity(), operationId);
+        })) {
+        console.error("[structured spawn] released an abandoned resume setup claim", { key: sessionKeyId(resumeKey), launchId: operationId });
+        adoptionClaim = await claimResume();
+      }
       if (!adoptionClaim?.claimOwner) {
         adoptionClaimContended = true;
         throw new Error("structured resume host claim is unavailable");
