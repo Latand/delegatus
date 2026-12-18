@@ -1050,6 +1050,12 @@ async function remoteRun(alias: string, env: Env, id: string, treeId: string, on
     if (!record) return;
     if (record.kind === "started" && !session.started) {
       session.started = true; session.startedAt = Date.now();
+      // Only the authenticated start transitions a recorded wait to running.
+      // Keep reading through the end record even if the marker is unavailable.
+      if (env.LLV_GATE_WAIT_STARTED) {
+        try { fs.writeFileSync(env.LLV_GATE_WAIT_STARTED, "running\n", { flag: "wx" }); }
+        catch { say("gate-runner: could not mark the recording as running"); }
+      }
       say(`gate-runner: running on the gate runner (run ${id}, tree ${treeId.slice(0, 12)})`);
       for (const bytes of held.splice(0)) write(1, bytes);
     } else if (record.kind === "setup-failed" && !session.started) setup = record;
@@ -1090,7 +1096,7 @@ async function main(argv: string[]): Promise<number> {
     return result.status ?? 128 + 15;
   };
   if (!argv.length) return here(null, "ineligible");
-  if (env.NODE_ENV === "test") return here("inside a test run", "ineligible");
+  if (env.NODE_ENV === "test" && !env.LLV_GATE_WAIT_STARTED) return here("inside a test run", "ineligible");
   const target = resolveTarget(env);
   if (!target) return here("no runner configured", "ineligible");
   if ("off" in target) return here(target.off, "ineligible");
