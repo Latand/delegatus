@@ -1837,6 +1837,12 @@ unchanged, and so does the privacy-publication gate.
    - a private HOME, XDG directories, TMPDIR and `LLV_STATE_DIR`;
    - `LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1`, `LLV_GATE_RUNNER=off` and
      `NODE_ENV=test`, as the isolated step here has;
+   - a Git identity from the private HOME's configuration (`gate-run`, a
+     no-reply address) and the current time. The fixed identity and epoch
+     date the rebuild commits under stay out of the command's environment:
+     exported, they override the identity a test gives its own commits with
+     `git -c user.email=…`, and 144 cases of
+     `scripts/privacy-publication-gate.test.ts` failed there and passed here;
    - the step's `NODE_OPTIONS` and `LLV_GATE_TEST_RUNNERS`. Without that heap
      limit the full compile aborts at Node's default heap (exit 134).
    The comparator runs its owned runners in their portable mode there (the
