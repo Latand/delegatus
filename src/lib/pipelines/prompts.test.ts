@@ -354,36 +354,45 @@ test("stage input supplies the same correction duty with or without a role scaff
     const withoutPreset = withPreset.replace(/\nRole preset:[^\n]+\n\nRole prompt scaffold:\n/u, "\n");
     expect(withoutPreset).not.toBe(withPreset);
     expect(await assemble(unassigned)).toBe(withoutPreset);
+    expect((await assemble(unassigned)).split(OPERATOR_CORRECTION_RULE)).toHaveLength(2);
     expect(await assemble({ ...named, promptScaffold: "" })).toBe(withPreset);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("stage delivery deduplicates an orchestrator override and its retained snapshot", async () => {
+test("stage delivery carries one correction duty for default, overridden, retained and role-less stages", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-orchestrator-correction-"));
   const state = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = root;
   try {
-    const role = { roleId: "orchestrator" as const };
-    const resolve = () => resolvePipelineRole({ role }, "run", pipelineRoleLookup, "fixture").role!;
-    const definition = (effectiveRole: PipelineStage["effectiveRole"]) => buildPipeline({ id: "orchestrator-correction",
-      task: "Review assignments", project: "fixture", repoDir: root, srcPath: null, srcConversationId: null,
-      now: "2026-11-30T12:00:00.000Z", stages: [{ id: "work", kind: "run", prompt: "Check the result", next: null, role, effectiveRole }] });
+    const copies = (text: string) => text.split(OPERATOR_CORRECTION_RULE).length - 1;
+    const definition = (roleId?: "orchestrator" | "builder") => {
+      const role = roleId ? { roleId } : undefined;
+      const effectiveRole = resolvePipelineRole(role ? { role } : {}, "run", pipelineRoleLookup, "fixture").role!;
+      return buildPipeline({ id: "stage-correction-copies", task: "Review assignments", project: "fixture", repoDir: root,
+        srcPath: null, srcConversationId: null, now: "2026-11-30T12:00:00.000Z",
+        stages: [{ id: "work", kind: "run", prompt: "Check the result", next: null, ...(role ? { role } : {}), effectiveRole }] });
+    };
     const deliver = (pipeline: ReturnType<typeof definition>) => {
       const stage = pipeline.stages[0];
       return composeStageInput(pipeline, stage, stage.effectiveRole, "", root);
     };
-    expect((await deliver(definition(resolve()))).split(OPERATOR_CORRECTION_RULE)).toHaveLength(2);
+    for (const roleId of ["orchestrator", "builder", undefined] as const) {
+      expect({ roleId, copies: copies(await deliver(definition(roleId))) }).toEqual({ roleId, copies: 1 });
+    }
 
     const custom = "Review the outstanding assignments.";
     saveRoleOverrides({ orchestrator: { promptScaffold: `${custom}\n\n${OPERATOR_CORRECTION_RULE}` } });
-    const snapshot = definition(resolve());
-    const delivered = await deliver(snapshot);
+    const snapshot = definition("orchestrator");
     clearRoleOverrides();
+    // The override and the working rules appended after it each carry the duty.
+    expect(copies(snapshot.stages[0].effectiveRole.promptScaffold ?? "")).toBe(2);
+    const delivered = await deliver(snapshot);
     const retained: ReturnType<typeof definition> = JSON.parse(JSON.stringify(snapshot));
     expect(await deliver(retained)).toBe(delivered);
     expect(delivered).toContain(custom);
-    expect(delivered.split(OPERATOR_CORRECTION_RULE)).toHaveLength(2);
+    expect(copies(delivered)).toBe(1);
   } finally {
+    clearRoleOverrides();
     if (state === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = state;
     fs.rmSync(root, { recursive: true, force: true });
