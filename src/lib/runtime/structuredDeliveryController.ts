@@ -1579,7 +1579,7 @@ export async function bindStructuredDeliveryQueue(
         if (!onlyIfIdle) return true;
         if (stopped || state.activeQueue !== queue) return false;
         const snapshot = registry.readOnlySnapshot();
-        if (Object.values(snapshot.heldDeliveries).some(delivery => delivery.conversationId === conversationId
+        if (registryRowsMatching(snapshot, "heldDeliveries", "conversationId", conversationId).some(delivery => delivery.conversationId === conversationId
           && ["held", "assigned", "delivery-uncertain"].includes(delivery.state))) return false;
         try {
           if (handoffQueue().rows().some(row => (row.conversationId === conversationId

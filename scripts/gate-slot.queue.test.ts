@@ -26,7 +26,7 @@ test("an expired publication ticket releases the queue before launching a check"
   } finally { f.close(); }
 });
 
-function publicationQueueFixture() {
+function publicationQueueFixture(lockTimeoutMs?: number) {
   const f = fixture(), minute = 60_000, start = Date.UTC(2030, 0, 1);
   const clock = path.join(f.dir, "clock"), preload = path.join(f.dir, "clock.ts"), bun = path.join(f.dir, "gate-bun");
   const advance = (minutes: number) => {
@@ -48,7 +48,7 @@ function publicationQueueFixture() {
   const head = "a".repeat(40), lane = "waiting-lane";
   const launch = (deadline: number, acceptedHead = head, waitingLane = lane) => realExec("bash", f.command("admitted").slice(1), process.cwd(), {
     ...f.env, ...cpuPriorityEnv(low), DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1",
-    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: "250", LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
+    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: lockTimeoutMs?.toString(), LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
     LLV_GATE_LANE_ID: waitingLane, LLV_GATE_PUSH_HEAD: acceptedHead, LLV_GATE_PUBLICATION_ADMIT_BY: String(start + deadline * minute),
   }, { timeoutMs: 30_000, signal: AbortSignal.any([control.signal, AbortSignal.timeout(30_000)]) });
   const ticket = () => f.db.query<{ since: number; fifo_seq: number }, []>(
@@ -59,7 +59,7 @@ function publicationQueueFixture() {
 }
 
 test.skipIf(process.platform === "win32")("a publication keeps its FIFO age through a writer lock timeout and two hook expiries", async () => {
-  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture();
+  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture(250);
   let running: ReturnType<typeof launch> | undefined;
   try {
     peer("initial");
@@ -133,9 +133,16 @@ test.skipIf(process.platform !== "linux")("a legacy holder timeout preserves the
     await until(() => !!ticket(), 10_000);
     const first = ticket();
     expect(first?.since).toBe(start);
+    // Registration commits before the legacy holder probe. Let the wrapper
+    // finish a wait cycle with the holder live before expiring its ticket.
+    advance(1);
+    await until(() => !!f.db.query("SELECT 1 FROM tickets WHERE fifo_seq = ? AND polled > ?").get(first!.fifo_seq, start), 10_000);
+    expect(saved()).toEqual(first);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
     advance(12);
     const expired = await running;
     expect(expired.code, expired.stderr).toBe(75);
+    expect(expired.stderr).toContain("Waiting for legacy heavy commands to drain");
     expect(expired.stderr).toContain("legacy heavy-command ownership is unverified");
     expect(ticket()).toBeNull();
     expect(saved()).toEqual(first);

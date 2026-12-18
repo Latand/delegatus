@@ -1370,7 +1370,37 @@ export class TelegramBotService {
     return this.#exclusiveSend("text", input.conversationId, input.clientRequestId, () => this.sendText(input));
   }
 
-  private async sendText(input: TelegramTextSendInput): Promise<TelegramBotSendAnswer> {
+  /**
+   * The alert route's send (`POST /api/telegram/bot/notify`): plain text to
+   * the one configured chat, under the alert key's own caller key
+   * (`alert:<key id>`), so its request ids never meet an agent's. A key opens
+   * at most `limit` send rows per rolling `windowMs`, counted from the stored
+   * rows so a restart does not reset the bound. A request id the store
+   * already settled answers its receipt without counting again. The count and
+   * the claim run in one synchronous stretch, so no other request of this
+   * process lands between them.
+   */
+  async sendAlert(input: { alertKeyId: string; chat: string; clientRequestId: string; text: string; limit: number; windowMs: number }): Promise<TelegramBotSendAnswer> {
+    const callerKey = `alert:${input.alertKeyId}`;
+    return this.#exclusiveSend("text", callerKey, input.clientRequestId, () => {
+      const store = this.store();
+      const sendKey = `text:${callerKey}`;
+      const existing = store.sendRow(sendKey, input.clientRequestId);
+      const reclaims = !existing || (existing.state === "failed" && existing.messageIds.length === 0);
+      if (reclaims) {
+        const now = this.deps.now().getTime();
+        const recent = store.sendsSince(sendKey, new Date(now - input.windowMs));
+        if (recent.count >= input.limit) {
+          const freesAt = recent.earliest ? Date.parse(recent.earliest) + input.windowMs : now + input.windowMs;
+          const retryAfterSeconds = Math.max(1, Math.ceil((freesAt - now) / 1000));
+          throw new TelegramBotError("rate_limited", `this alert key already sent ${input.limit} alerts in the last hour; retry later`, { retryAfterSeconds });
+        }
+      }
+      return this.sendText({ conversationId: null, clientRequestId: input.clientRequestId, chat: input.chat, text: input.text, format: "plain" }, callerKey);
+    });
+  }
+
+  private async sendText(input: TelegramTextSendInput, alertCallerKey?: string): Promise<TelegramBotSendAnswer> {
     const connected = this.storedBotId() !== null;
     const store = this.store();
     if (!connected && (typeof input.chat !== "string" || !store.resolveChat(input.chat))) {
@@ -1388,9 +1418,9 @@ export class TelegramBotService {
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const callerKey = input.conversationId ?? "unidentified";
+    const callerKey = alertCallerKey ?? input.conversationId ?? "unidentified";
     const clientRequestId = input.clientRequestId.trim();
-    const legacyRow = store.sendRow(callerKey, clientRequestId);
+    const legacyRow = alertCallerKey ? null : store.sendRow(callerKey, clientRequestId);
     const legacyKind = legacyRow ? store.sendKind(callerKey, clientRequestId) : null;
     const sendCallerKey = legacyRow && legacyKind !== "photo" ? callerKey : `text:${callerKey}`;
 
