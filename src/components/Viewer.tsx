@@ -45,7 +45,7 @@ import { AttentionToast } from "./attention/AttentionToast";
 import { SoundCaptions } from "./SoundCaptions";
 import type { CaptionTarget } from "@/lib/audio/captions";
 import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNavigation";
-import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
+import { attentionEntryProject, prepareNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
 import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
 import { orchestratorCardState } from "./legatus/OrchestratorGrid";
@@ -1130,9 +1130,10 @@ function ViewerApp() {
   }, [updateBlockers, updateDecision, wantedNames, allFiles, tasks, projectDisplayNames]);
   /* Everything the board's cards mark as waiting on the operator: the N key
      and the «show only who waits» filter walk it. */
+  const readBoardWaits = useMemo(() => prepareNeedsYouQueue(tasks, pipelines), [tasks, pipelines]);
   const boardWaits = useMemo(
-    () => buildNeedsYouQueue(files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices),
-    [files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices],
+    () => readBoardWaits(files, clock, closingPipelines, updateDecision, seatDecisions, secretRequestNotices),
+    [readBoardWaits, files, clock, closingPipelines, updateDecision, seatDecisions, secretRequestNotices],
   );
   /* «Needs you» (operator, 2026-12-04): only the forms that wait for the
      operator's answer (`needsYouHolds`). A stopped lane or agent wakes its
