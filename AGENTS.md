@@ -209,9 +209,11 @@ hook's `types`, `eslint`, `touched tests`, `Linux tests`, `Linux backend` and
 `audit retry tests` steps run on the test machine through `dg-run`
 (`scripts/dg-run-step.ts`, §8.15) and never fall back here.
 The privacy scan of the SSH client runs on the capture first, and its refusal
-sends nothing. Each launch passes dg-run an explicit `--queue-timeout` and
-`--timeout` taken from the publication deadline, so queue wait plus execution
-ends before it. Without a remote verdict a step ends with `gate-runner: no
+sends nothing. Each launch passes dg-run an explicit `--queue-timeout` sized
+from the runner's reported queue depth (10 to 45 minutes) and a `--timeout`
+from what is left of the publication deadline. The queue wait is credited to
+the CPU wait ledgers like a CPU admission wait, so it never shortens the run.
+Without a remote verdict a step ends with `gate-runner: no
 verdict: <kind>: <cause>` and exit 75, the kind being
 `remote-runner-queue-timeout`, `remote-runner-deadline` or
 `remote-runner-unavailable`; a tracked path dg-run leaves out that the check
