@@ -98,7 +98,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, setupTreeProvenGone, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -1354,6 +1354,104 @@ function provesNoNativeStageTurn(evidence: Awaited<ReturnType<typeof durableStag
     && (evidence.prompts?.length ?? 0) === 0);
 }
 
+/** The transcript a staged Claude session would write, under every Claude
+ * root. Claude names it from its working directory and the pinned session id,
+ * so a session started under another account's root lands at the same
+ * relative path. Null when the staged path sits under no known root. */
+function claudeStagedTranscriptCandidates(artifactPath: string, sessionId: string): string[] | null {
+  if (path.basename(artifactPath) !== `${sessionId}.jsonl`) return null;
+  const roots = claudeProjectRoots().map(root => path.resolve(root));
+  const resolved = path.resolve(artifactPath);
+  const home = roots.find(root => resolved.startsWith(root + path.sep));
+  if (!home) return null;
+  const relative = path.relative(home, resolved);
+  return [...new Set([resolved, ...roots.map(root => path.join(root, relative))])];
+}
+
+/**
+ * Recipient-side proof that a staged Claude launch whose first message ended
+ * "unverified" never produced a turn and never can. Its journal operation
+ * settled uncertain, so the journal's own non-execution fence never comes.
+ * What remains provable is the recipient: every recorded process of the host
+ * and its setup tree is gone, nothing holds the writer claim, the journal saw
+ * no native turn and holds the message in a terminal non-delivered state, the
+ * registry delivery is terminal, and no transcript exists for the pinned
+ * session under any Claude root (or the one that exists records no prompt and
+ * no agent work). Any positive evidence of a started turn refuses.
+ */
+async function unverifiedFirstMessageNeverStarted(
+  registry: ReturnType<typeof agentRegistry>,
+  client: RuntimeHostClient,
+  before: NonNullable<ReturnType<ReturnType<typeof agentRegistry>["spawnReceipt"]>>,
+  signal: AbortSignal,
+  current: () => boolean,
+): Promise<boolean> {
+  const launchId = before.launchId;
+  const messageId = `spawn_message_${launchId}`;
+  const key = before.key;
+  if (before.engine !== "claude" || before.purpose !== "launch" || before.transport !== "structured"
+    || key?.engine !== "claude" || !before.artifactPath || before.pane
+    || before.admissionOwner && processIdentityMayRun(before.admissionOwner)
+    || before.hostSetup && !setupTreeProvenGone(before, before.hostSetup)
+    || !client.launchDispatchEvidence) return false;
+  const candidates = claudeStagedTranscriptCandidates(before.artifactPath, key.sessionId);
+  if (!candidates) return false;
+  const hostGone = () => {
+    const entry = registry.readOnlySnapshot().entries[sessionKeyId(key)];
+    if (!entry) return true;
+    const processes = [entry.structuredHost?.process, entry.hostExitProcess, entry.paneAgent,
+      ...(entry.pendingHostExits ?? []).map(exit => exit.process), ...(entry.structuredTerminationSurvivors ?? [])];
+    return entry.claimOwner === null && entry.pendingAction === null
+      && !processes.some(identity => identity && processIdentityMayRun(identity));
+  };
+  const journalSilent = async () => {
+    const [operation, evidence] = await Promise.all([
+      client.operationStatus(messageId, { currentRetryLeaf: true }),
+      client.launchDispatchEvidence!(before.conversationId, launchId, messageId, { signal }),
+    ]);
+    const receipt = operation?.receipt;
+    return !signal.aborted && !!operation && !!receipt && operation.operationId === messageId
+      && receipt.operationId === messageId && receipt.kind === "send" && receipt.conversationId === before.conversationId
+      && receipt.idempotencyKey === `spawn_${launchId}` && !receipt.redirectedTo && !receipt.retryOfOperationId
+      && (receipt.status === "uncertain" || receipt.status === "failed") && !receipt.turnId
+      && evidence.complete && !evidence.nativeTurnSeen && evidence.sessionHost !== "hosted"
+      ? `${receipt.status}:${evidence.admissionSeq}` : null;
+  };
+  const stamps = () => JSON.stringify(candidates.map(candidate => stageArtifactStamp(candidate) ?? null));
+  const transcriptsSilent = async () => {
+    for (const candidate of candidates) {
+      const stamp = stageArtifactStamp(candidate);
+      if (stamp === undefined) return false;
+      if (stamp === null) {
+        if (!absentStagedTranscriptAllowed(candidate)) return false;
+        continue;
+      }
+      if (!transcriptAllowed(candidate)) return false;
+      const evidence = await durableStageTurnEvidence("claude", candidate);
+      if (!provesNoNativeStageTurn(evidence) || stageArtifactStamp(candidate) !== stamp) return false;
+    }
+    return true;
+  };
+  const deliveryTerminal = () => {
+    const file = registry.deliverySnapshotForOperation(messageId, { recipientEvidence: true });
+    const owner = file.deliveryOperationOwners[messageId];
+    return (!owner || owner.terminalState === "failed")
+      && Object.values(file.heldDeliveries).every(delivery => delivery.command.operationId !== messageId
+        || delivery.state === "failed" && delivery.deliveredAt === null);
+  };
+  try {
+    if (!current() || !hostGone()) return false;
+    const journal = await journalSilent();
+    const artifacts = stamps();
+    if (!journal || !current() || !await transcriptsSilent() || !current() || !hostGone() || !deliveryTerminal()) return false;
+    // Read the journal again after the transcript reads: a turn that began in
+    // between shows up in one or the other.
+    return await journalSilent() === journal && stamps() === artifacts && current() && hostGone() && deliveryTerminal();
+  } catch {
+    return false;
+  }
+}
+
 async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostProbe | null> {
   const registry = agentRegistry();
   /* applyConversationAction resolves by id or by path; residency must too, or a
@@ -2551,7 +2649,10 @@ export function defaultPipelinePorts(
           && unstartedStageLaunchRefusal(registry.readOnlySnapshot(), before, failure) === null;
       }
       if (isUnverifiedDeliverySpawnFailure(before.error ?? "")) {
-        return fencedFirstMessageRetrySafe(client, launchId, before.conversationId, current);
+        if (await fencedFirstMessageRetrySafe(client, launchId, before.conversationId, current)) return true;
+        // The journal recorded this first message as uncertain, so it will never
+        // write the lost fence. The recipient side can still prove no turn began.
+        return await unverifiedFirstMessageNeverStarted(registry, client, before, signal, current);
       }
       // Original ids, without retry-leaf lookup. A failed receipt alone says
       // nothing about whether its first message reached the native host.
