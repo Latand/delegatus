@@ -1,6 +1,10 @@
 export const COMPOSER_ADMISSION_DEADLINE_MS = 15_000;
 export const COMPOSER_RECEIPT_RECONCILIATION_MS = 30_000;
 export const COMPOSER_RECEIPT_POLL_INTERVAL_MS = 1_000;
+/** The waits before each repeat of a Discard the server could not record
+    (a busy delivery writer, an unreachable host). A repeated discard converges
+    on the first one the journal recorded, so repeating it is safe. */
+export const COMPOSER_DISCARD_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
 
 export interface ComposerAdmissionTiming {
   /** Original-key observation continues after the short snapshot window. */
@@ -8,6 +12,8 @@ export interface ComposerAdmissionTiming {
   admissionDeadlineMs: number;
   receiptReconciliationMs: number;
   receiptPollIntervalMs: number;
+  /** Overrides {@link COMPOSER_DISCARD_RETRY_DELAYS_MS}. */
+  discardRetryDelaysMs?: readonly number[];
 }
 
 const PRODUCTION_TIMING: ComposerAdmissionTiming = {
