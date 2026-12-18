@@ -66,12 +66,13 @@ test("a test's sandbox state without a list holds nothing; any other process hol
   expect(readProtectedPaths()).toMatchObject({ migrationHold: false, entries: [], unreadable: null });
   expect(protectedPathHold(statePath("evidence", "lane"))).toBeNull();
   expect(missingFileHolds({ ...process.env, NODE_ENV: "production" })).toBeTrue();
-  const environment = process.env.NODE_ENV;
-  process.env.NODE_ENV = "production";
+  const env = process.env as Record<string, string | undefined>;
+  const environment = env.NODE_ENV;
+  env.NODE_ENV = "production";
   try {
     expect(readProtectedPaths().migrationHold).toBeTrue();
     expect(protectedPathHold(statePath("evidence", "lane"))).toEqual({ path: statePath("evidence"), reason: MIGRATION_HOLD_REASON, source: "migration-hold" });
-  } finally { process.env.NODE_ENV = environment; }
+  } finally { env.NODE_ENV = environment; }
 });
 
 test("the migration hold protects state evidence, the handoff folder and private projects at, under and above them", () => {
