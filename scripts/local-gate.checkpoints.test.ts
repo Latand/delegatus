@@ -14,7 +14,7 @@ test("shared comparator inputs retain every split test group in publication sele
   const checkpointFiles = ["scripts/local-gate.checkpoints.test.ts", "scripts/local-gate.checkpoints.environment.test.ts",
     "scripts/local-gate.checkpoints.refusal.test.ts", "scripts/local-gate.checkpoints.retry.test.ts",
     "scripts/local-gate.checkpoints.hook.test.ts", "scripts/local-gate.checkpoints.stepPasses.test.ts"];
-  const publication = ["scripts/local-gate.runtime.test.ts", "scripts/local-gate.execution.test.ts", "scripts/local-gate.groups.test.ts", "scripts/local-gate.invalidation.test.ts", "scripts/local-gate.git.test.ts", "scripts/local-gate.lint.test.ts", "scripts/local-gate.native.test.ts", "scripts/local-gate.binding.test.ts", "scripts/local-gate.hooks.test.ts", "scripts/local-gate.publication.test.ts", "scripts/local-gate.transport.test.ts", "scripts/local-gate.transport.native.test.ts", "scripts/local-gate.transport.budget.test.ts", "scripts/local-gate.transport.custody.test.ts"];
+  const publication = ["scripts/local-gate.runtime.test.ts", "scripts/local-gate.execution.test.ts", "scripts/local-gate.groups.test.ts", "scripts/local-gate.invalidation.test.ts", "scripts/local-gate.git.test.ts", "scripts/local-gate.lint.test.ts", "scripts/local-gate.lint.merge.test.ts", "scripts/local-gate.native.test.ts", "scripts/local-gate.native.cold.test.ts", "scripts/local-gate.binding.test.ts", "scripts/local-gate.binding.operation.test.ts", "scripts/local-gate.hooks.test.ts", "scripts/local-gate.publication.test.ts", "scripts/local-gate.transport.test.ts", "scripts/local-gate.transport.native.test.ts", "scripts/local-gate.transport.budget.test.ts", "scripts/local-gate.transport.custody.test.ts"];
   const context: PlanEnvironment = { base: "base", existing: new Set(["scripts/local-gate-tests.fixture.ts", "scripts/local-gate-tests.ts", "scripts/gate-cache.ts"]),
     tests: [...groups, ...publication, ...checkpointFiles, "scripts/unrelated.test.ts"],
     linux: false, runtime: false, native: false, linuxTests: [], runtimeTests: [], codexVersions: [] };
@@ -42,6 +42,13 @@ test("shared compiler fixtures retain every owned launch matrix in publication s
   const groups = ["scripts/compiler-admission.test.ts", "scripts/compiler-admission.portable.test.ts", "scripts/compiler-admission.service.test.ts", "scripts/compiler-admission.budget.test.ts"];
   const context: PlanEnvironment = { base: "base", existing: new Set(["scripts/compiler-admission.fixture.ts"]), tests: [...groups, "scripts/unrelated.test.ts"], linux: false, runtime: false, native: false, linuxTests: [], runtimeTests: [], codexVersions: [] };
   const selected = plan("pre-push", ["scripts/compiler-admission.fixture.ts"], context).find(step => step.name === "touched tests")!.command.slice(4).sort();
+  expect(selected).toEqual(groups.map(file => `./${file}`).sort());
+});
+
+test("the shared binding fixture selects both prepared-operation binding groups", () => {
+  const groups = ["scripts/local-gate.binding.test.ts", "scripts/local-gate.binding.operation.test.ts"];
+  const context: PlanEnvironment = { base: "base", existing: new Set(["scripts/local-gate.binding.fixture.ts"]), tests: [...groups, "scripts/local-gate.lint.test.ts", "scripts/unrelated.test.ts"], linux: false, runtime: false, native: false, linuxTests: [], runtimeTests: [], codexVersions: [] };
+  const selected = plan("pre-push", ["scripts/local-gate.binding.fixture.ts"], context).find(step => step.name === "touched tests")!.command.slice(4).sort();
   expect(selected).toEqual(groups.map(file => `./${file}`).sort());
 });
 

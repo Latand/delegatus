@@ -78,7 +78,8 @@ import { viewerRepositoryProjects } from "@/lib/projects/viewerRepository";
 import viewerPackageManifest from "../../../package.json";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
 import { orchestratorMandateCarriesTickContract } from "@/lib/orchestrator/prompt";
-import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSeatFor, orchestratorSeatRevocationSource } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSeatFor, orchestratorSeatRevocationSource, rotationRecordOrUnknown } from "@/lib/orchestrator/seats";
+import type { RotationRecord } from "@/lib/orchestrator/authority";
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
 import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
@@ -582,6 +583,9 @@ export interface SeatTickSources {
   attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
+  /** The rotation record the seat's rotated-out predecessors are read from,
+      to close their day-old unconfirmed deliveries. Absent: nothing closes. */
+  rotationRecord?: (resolve: (conversationId: string) => string) => RotationRecord | null;
   /** Whether an orchestrator ever held the project (#2170). Absent: assumed,
       so a missing seat is reported as it always was. */
   seatEverHeld?: (project: string) => boolean;
@@ -839,6 +843,7 @@ export function defaultSeatTickSources(): SeatTickSources {
       await reconcileOperatorLaunchAgenda(admission.registry(), limit);
     },
     acknowledgeAgenda: acknowledgeSeatAgenda,
+    rotationRecord: rotationRecordOrUnknown,
     prepareMemoryProblems,
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {
       await loadPipelinesForListAsync();

@@ -51,8 +51,12 @@ export interface StageIdentityView extends StageRunValues {
   next: StageRunValues | null;
 }
 
-/** An attempt that was bound but never left the queue carries no launched truth. */
-const LAUNCHED = (attempt: PipelineStageAttempt) => attempt.state !== "pending";
+/** An attempt that was bound but never left the queue carries no launched
+    truth, and neither does a skip that never started an agent: both keep the
+    values of the moment they were recorded, so drawing them would show an
+    engine the stage never ran on and hide the one it runs on next. */
+const LAUNCHED = (attempt: PipelineStageAttempt) => attempt.state !== "pending"
+  && !(attempt.state === "skipped" && !attempt.conversationId && !attempt.agentPath && !attempt.launchId);
 
 function shortLabel(engine: string, model: string): string {
   const catalogue = engine === "claude" || engine === "codex" ? ENGINE_MODELS[engine] : [];

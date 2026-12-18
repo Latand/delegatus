@@ -22,6 +22,9 @@ export type DiskCleanerPass = {
   /** Walking time spent across deferred and resumed invocations. */
   activeMs?: number;
   kept?: CleanerHold[];
+  /** Candidates the protected-path list held, by class, across the pass. Each
+   * one and its reason is in that class's deletion plan ledger. */
+  skippedProtected?: Partial<Record<"release" | "evidence" | "attempt-temp", number>>;
   errors?: number;
   errorFallback?: CleanerErrorFallback[];
   journalUnavailable?: true;
