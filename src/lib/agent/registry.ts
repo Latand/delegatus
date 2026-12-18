@@ -1035,8 +1035,15 @@ export interface DeliveryOperationOwner {
 
 export interface DeliveryUncertaintyAcknowledgement {
   at: string;
-  by: { kind: "operator" | "seat"; conversationId: string | null };
+  /** `rotation`: closed with the outcome «superseded by rotation» because the
+      recipient was a seat conversation a rotation replaced over a day before;
+      `conversationId` names the successor seat. Never a delivery. */
+  by: { kind: "operator" | "seat" | "rotation"; conversationId: string | null };
 }
+
+/** How long a send to a rotated-out seat conversation keeps its uncertainty
+    open before it closes as superseded by rotation. */
+export const ROTATED_UNCONFIRMED_DELIVERY_TTL_MS = 24 * 60 * 60_000;
 
 type UnconfirmedTranscriptProof = { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number };
 type UnconfirmedDeliveryOutcome = Omit<Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number], "conversationId">;
@@ -1061,7 +1068,7 @@ function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUn
   if (!value || typeof value !== "object") return;
   const { at, by } = value as Partial<DeliveryUncertaintyAcknowledgement>;
   if (typeof at !== "string" || !Number.isFinite(Date.parse(at))
-    || (by?.kind !== "operator" && by?.kind !== "seat")
+    || (by?.kind !== "operator" && by?.kind !== "seat" && by?.kind !== "rotation")
     || (typeof by.conversationId !== "string" && (by.kind !== "operator" || by.conversationId !== null))) return;
   return { at, by: { kind: by.kind, conversationId: by.conversationId } };
 }
@@ -6369,6 +6376,10 @@ export class AgentRegistry {
       onRowPayloadRead: storage.onSqliteRowPayloadRead,
       onRowPayloadParse: storage.onSqliteRowPayloadParse,
       onRevisionQuery: storage.onSqliteRevisionQuery,
+      /* The files projection worker reads the registry once per build and
+         replays the journal between builds; retaining a parse of every hot
+         row was the largest part of its resident memory. */
+      retainRowParses: process.env.LLV_FILES_RESPONSE_WORKER !== "1" && process.env.LLV_FILE_SCANNER_WORKER !== "1",
     });
     if (probeReader && backend.pendingJsonImport) {
       throw new RegistryReadError("the registry is waiting for the serving Viewer to import it");
@@ -6651,6 +6662,13 @@ export class AgentRegistry {
       return revision;
     }
     return sqliteMirrorRevision(this.filename);
+  }
+
+  /** The journal position of the newest change to any of `collections`, or
+      null when this registry keeps no journal (JSON mode). */
+  latestChangeIn(collections: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeIn(collections) ?? null; }
+    catch { return null; }
   }
 
   storageDiagnostics(): AgentRegistryStorageDiagnostics {
@@ -7510,6 +7528,15 @@ export class AgentRegistry {
       }) : reader(this.readOnlySnapshot()), true);
   }
 
+  /** The one-shot scanner only needs paths, project attribution and parentage.
+   * Project these synchronously inside a read transaction. No lazy row or
+   * lookup may escape. In-process scans keep sharing the Viewer's snapshot. */
+  readForFileScan<T>(project: (file: RegistryFile) => T): T {
+    return process.env.LLV_FILE_SCANNER_WORKER === "1"
+      ? this.readKeyed(project, { skipColdKeyInitialization: true })
+      : project(this.readOnlySnapshot());
+  }
+
   /** Ordered controller discovery, with predicates applied before payloads are
       decoded. Terminal delivery history stays available for keyed receipts. */
   migrationWorkPage<C extends "heldDeliveries" | "conversations" | "pendingSuccessorCleanups" | "migrationIntents">(
@@ -7938,6 +7965,45 @@ export class AgentRegistry {
         delete owner.incomingUncertaintyObserved;
         conversation!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
         return { changed: true, acknowledgement: clone(acknowledgement) };
+      }, { deliveryOnly: true }));
+  }
+
+  /** Close the unconfirmed deliveries of a seat conversation a rotation
+      replaced, admitted before `before` (16.12). Nobody reads that
+      conversation again, so its alarm is closed with the outcome «superseded
+      by rotation», attributed to the successor. Like an acknowledgement it
+      keeps the transport outcome and replay fences: such a send is never
+      reported as delivered. `authorize` is rechecked inside the write.
+      Answers the operation ids it closed. */
+  async closeUnconfirmedDeliveriesSupersededByRotation(
+    conversationId: ViewerConversationId,
+    successorConversationId: string,
+    before: number,
+    authorize: () => boolean,
+  ): Promise<string[]> {
+    const candidates = this.unconfirmedDeliveryOwners(conversationId)
+      .filter(owner => Date.parse(owner.createdAt) < before).map(owner => owner.command.operationId);
+    if (!candidates.length || !authorize()) return [];
+    return this.withUnconfirmedDeliveryWriter({ label: "delivery.supersede-by-rotation" }, () =>
+      this.mutate(file => {
+        if (!authorize()) return [];
+        const id = resolveConversationAlias(file, conversationId);
+        const conversation = file.conversations[id];
+        if (!conversation) return [];
+        const at = new Date(this.now()).toISOString();
+        const closed: string[] = [];
+        for (const operationId of candidates) {
+          const owner = file.deliveryOperationOwners[operationId];
+          if (!owner?.incomingUncertaintyObserved || owner.incomingUncertaintyAcknowledgement
+            || resolveConversationAlias(file, owner.conversationId) !== id || !(Date.parse(owner.createdAt) < before)) continue;
+          const health = incomingHealthWithAdoptedOwners(file, conversation);
+          if (!health) continue;
+          owner.incomingUncertaintyAcknowledgement = { at, by: { kind: "rotation", conversationId: successorConversationId } };
+          delete owner.incomingUncertaintyObserved;
+          conversation.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+          closed.push(operationId);
+        }
+        return closed;
       }, { deliveryOnly: true }));
   }
 
@@ -11960,6 +12026,39 @@ export class AgentRegistry {
         || entry.claimOwner !== owner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
+      entry.claimOwner = null;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
+  /**
+   * Releases a resume setup claim that nothing can still finish.
+   *
+   * A resume claims the row for this process with pending host columns
+   * (`stdio:pending`, no process) before it starts the engine. When that
+   * setup died before staging its identity, the receipt was failed later by
+   * the setup census and the claim stayed on the row, owned by this very
+   * Viewer, which is alive: every later resume of the conversation was
+   * refused as writer-owned until the Viewer restarted. Released only when
+   * the claim is this process's own, the row records no engine and no
+   * adoption cleanup, and no open launch other than `exceptLaunchId` names
+   * this row. The claim epoch stays, so a late step of the abandoned setup is
+   * fenced off by its epoch. True when released.
+   */
+  releaseAbandonedResumeSetupClaim(key: SessionKey, owner: ProcessIdentity, exceptLaunchId: string): boolean {
+    invalidateAgentState(this.filename, key);
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.claimOwner !== structuredClaimOwner(owner)
+        || host.process !== null || host.endpoint !== "stdio:pending" || host.writerClaimEpoch !== entry.claimEpoch
+        || (entry.structuredTerminationSurvivors?.length ?? 0) > 0 || recordedAgentScope(host)
+        || unfinishedStructuredAdoption(file, key)) return false;
+      const open = (receipt: SpawnReceipt) => receipt.launchId !== exceptLaunchId
+        && CLAIMABLE_RECEIPT_STATES.has(receipt.state);
+      if (registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(open)
+        || registryRowsMatching(file, "receipts", "artifactPath", entry.artifactPath).some(open)) return false;
       entry.claimOwner = null;
       entry.updatedAt = now();
       return true;
