@@ -165,9 +165,18 @@ const sharingMemo = sharedLinkState("state.sharing", () => ({
   held: null as { settings: Shared; stamp: string; sources: string; sharing: Sharing } | null,
 }));
 
-function sharingStamp(directory: string, database: LinkDatabaseObservation): string {
-  return JSON.stringify([directory, database.stamp,
-    fileRevision(path.join(directory, "project-remotes.json")), fileRevision(path.join(directory, "project-aliases.json"))]);
+// File names under one state directory, derived from the directory string alone.
+type SharingFiles = { directory: string; shared: string; database: string; remotes: string; aliases: string };
+let sharingFiles: SharingFiles | null = null;
+function sharingFilesIn(directory: string): SharingFiles {
+  if (sharingFiles?.directory !== directory) sharingFiles = { directory, shared: path.join(directory, "links/shared.json"),
+    database: path.join(directory, "state.sqlite"), remotes: path.join(directory, "project-remotes.json"), aliases: path.join(directory, "project-aliases.json") };
+  return sharingFiles;
+}
+
+// Paths cannot contain NUL, so the joined stamp stays unambiguous.
+function sharingStamp(files: SharingFiles, database: LinkDatabaseObservation): string {
+  return `${files.directory}\0${database.stamp}\0${fileRevision(files.remotes)}\0${fileRevision(files.aliases)}`;
 }
 
 function buildSharing(settings: Shared): Sharing {
@@ -183,12 +192,13 @@ function buildSharing(settings: Shared): Sharing {
  * revisions keep unrelated SQLite writes off the projection path. */
 export function sharedProjectSelection(): Pick<Sharing, "projects" | "digest"> & { database?: LinkDatabaseObservation } {
   const directory = stateDir();
-  const settings = currentShared.read(path.join(directory, "links/shared.json"));
+  const files = sharingFilesIn(directory);
+  const settings = currentShared.read(files.shared);
   if (!settings || !settings.all && !settings.projects.length) return emptySharing;
-  const file = path.join(directory, "state.sqlite");
+  const file = files.database;
   const database = observeLinkDatabase(file);
   const scoped = scopedProjectAliasSnapshot();
-  const stamp = scoped ? null : sharingStamp(directory, database);
+  const stamp = scoped ? null : sharingStamp(files, database);
   const held = sharingMemo.held;
   let sharing: Sharing;
   if (stamp !== null && held?.settings === settings && held.stamp === stamp) sharing = held.sharing;
@@ -197,7 +207,7 @@ export function sharedProjectSelection(): Pick<Sharing, "projects" | "digest"> &
       projectStoreSignature("project-aliases.json", directory), readStateCollectionRevision(file, WORKTREE_RECOVERY_COLLECTION),
       databaseFileIdentity(file)]);
     sharing = sources !== null && held?.settings === settings && held.sources === sources ? held.sharing : buildSharing(settings);
-    if (stamp !== null && sources !== null && sharingStamp(directory, observeLinkDatabase(file)) === stamp) {
+    if (stamp !== null && sources !== null && sharingStamp(files, observeLinkDatabase(file)) === stamp) {
       sharingMemo.held = { settings, stamp, sources, sharing };
     }
   }

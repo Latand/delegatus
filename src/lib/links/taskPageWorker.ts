@@ -53,8 +53,8 @@ function idleLogRevision(directory: string): string | null {
     // replacement. Before import, aliases and seats can change outside SQLite.
     const state = stateEvidenceVersion(path.join(directory, "state.sqlite"));
     if (state === "missing") return null;
-    return JSON.stringify([directory, state, fileRevision(path.join(directory, "project-aliases.json")),
-      fileRevision(orchestratorSeatsLegacyPath())]);
+    // Paths cannot contain NUL, so the joined key stays unambiguous.
+    return `${directory}\0${state}\0${fileRevision(path.join(directory, "project-aliases.json"))}\0${fileRevision(orchestratorSeatsLegacyPath())}`;
   } catch { return null; } // Let the worker classify an unavailable store.
 }
 

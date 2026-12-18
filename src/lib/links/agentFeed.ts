@@ -363,9 +363,9 @@ function observedAgentSources(database?: LinkDatabaseObservation): string | null
   try {
     const file = path.join(directory, "state.sqlite");
     const revision = database?.file === file ? database.stamp : observeLinkDatabase(file).stamp;
-    return JSON.stringify([directory, revision, fileRevision(TASKS_FILE),
-      fileRevision(path.join(directory, "pipelines.json")), fileRevision(path.join(directory, "project-aliases.json")),
-      fileRevision(path.join(directory, ORCHESTRATOR_SEATS_FILE_NAME))]);
+    // Paths cannot contain NUL, so the joined key stays unambiguous.
+    return `${directory}\0${revision}\0${fileRevision(TASKS_FILE)}\0${fileRevision(path.join(directory, "pipelines.json"))}`
+      + `\0${fileRevision(path.join(directory, "project-aliases.json"))}\0${fileRevision(path.join(directory, ORCHESTRATOR_SEATS_FILE_NAME))}`;
   } catch { return null; }
 }
 
