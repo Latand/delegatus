@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { captureProcessIdentity, type ProcessIdentity } from "../processIdentity";
-import { cpuAdmissionFile, CpuAdmissionQueue, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CPU_QUEUE_UNPOLLED_MS,
+import { configuredGateLockDirectory, cpuAdmissionFile, CpuAdmissionQueue, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CPU_QUEUE_UNPOLLED_MS,
   PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "./cpuAdmission";
 import { cpuOwnerExited, cpuOwnerStatus } from "./signalSandboxContext";
 
@@ -23,16 +23,13 @@ export function newPublicationLaunchProof(): string {
   return randomBytes(32).toString("base64url");
 }
 
-/** The queue file the preparer's own gate helpers open. They resolve
- * LLV_GATE_LOCK_DIR against their working directory, the directory the
- * preparer starts in (scripts/cpu-admission.ts), so a relative value is
- * resolved against that directory here too. */
-export function publicationLaunchQueueFile(env: Readonly<Partial<NodeJS.ProcessEnv>>, cwd: string): string {
-  if (!env.LLV_GATE_LOCK_DIR) return cpuAdmissionFile();
-  const directory = path.resolve(cwd, env.LLV_GATE_LOCK_DIR);
+/** The queue file the preparer's own gate helpers open. */
+export function publicationLaunchQueueFile(env: Readonly<Partial<NodeJS.ProcessEnv>>): string {
+  const directory = configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR);
+  if (!directory) return cpuAdmissionFile(undefined, { ...process.env, LLV_GATE_LOCK_DIR: undefined });
   let canonical = directory;
   try { canonical = fs.realpathSync(directory); } catch { /* the gate creates it on first use */ }
-  return path.join(canonical, "admission.sqlite");
+  return `${canonical}${path.sep}admission.sqlite`;
 }
 
 const busy = (error: unknown) => {
@@ -72,15 +69,15 @@ const failureClass = (error: unknown) => {
 };
 
 /**
- * Records a publication preparer the Viewer has just spawned in `cwd` with
- * `env`, so the machine's CPU queue can recognise its cleanup runner as
+ * Records a publication preparer the Viewer has just spawned with `env`,
+ * so the machine's CPU queue can recognise its cleanup runner as
  * unadmitted whatever version of scripts/local-gate.ts the lane's checkout
  * carries. The launch execs in place (systemd-run --scope, the Bun shims), so
  * the spawned PID and kernel start time are the preparer's own, and the proof
  * in `env` is in its exec environment. Without a proof nothing is recorded.
  */
 export function stampPublicationPreparer(pid: number, operation: string | undefined, env: Readonly<Partial<NodeJS.ProcessEnv>>,
-  cwd: string, lockMs = LAUNCH_RECORD_LOCK_MS): PublicationPreparerStamp {
+  lockMs = LAUNCH_RECORD_LOCK_MS): PublicationPreparerStamp {
   const proof = env[PUBLICATION_LAUNCH_PROOF_ENV];
   // Only the Linux classifier distinguishes legacy holders.
   if (process.platform !== "linux" || !operation || !proof) return { recorded: Promise.resolve(), release: () => Promise.resolve() };
@@ -89,7 +86,7 @@ export function stampPublicationPreparer(pid: number, operation: string | undefi
   let released = false;
   let wake: (() => void) | undefined;
   const recorded = (async () => {
-    file = publicationLaunchQueueFile(env, cwd);
+    file = publicationLaunchQueueFile(env);
     const captured = captureProcessIdentity(pid);
     // A child that already ended has nothing left to recognise.
     if (!captured.startIdentity || !captured.bootEpoch) return;

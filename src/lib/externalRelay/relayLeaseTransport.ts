@@ -9,7 +9,7 @@ import type { PairedRelay } from "./store";
 import { ExternalRelayError, relayCall } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
 import type { AnswerCapabilities } from "./answerV2";
-import { ownerRelayAuthorized, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized } from "./ownerAuthority";
+import { ownerRelayAuthorized, ownerRelayFailureReplyAuthorized, ownerLegatusCompletionAuthorized, ownerRelayStatusReplyAuthorized } from "./ownerAuthority";
 import { endRequesterLease, requesterLeaseWriter, type RequesterLease } from "./requesterLease";
 
 export type TransportResult = Awaited<ReturnType<typeof completeRelayRequest>>;
@@ -100,10 +100,10 @@ export class RelayLeaseTransport {
   progress(progress: ExternalRelayProgress | null) { this.send({ type: "progress", progress }); }
 
   complete(body: ExternalRelayCompletion, until: number, plainMax: number, ownerAuthorization: boolean | "status" | "failure" = false,
-    formatContext?: AnswerCapabilities): Promise<TransportResult> {
+    formatContext?: AnswerCapabilities, receiptOperationId?: string): Promise<TransportResult> {
     if (this.completePromise) return this.completePromise;
     this.completePromise = new Promise((resolve, reject) => { this.completeResolve = resolve; this.completeReject = reject; });
-    this.send({ type: "complete", body, until, plainMax, ownerAuthorization, formatContext });
+    this.send({ type: "complete", body, until, plainMax, ownerAuthorization, formatContext, receiptOperationId });
     return this.completePromise;
   }
 
@@ -219,12 +219,16 @@ export class InlineRelayLeaseTransport {
   }
 
   async complete(body: ExternalRelayCompletion, until: number, plainMax: number, ownerAuthorization: boolean | "status" | "failure" = false,
-    formatContext?: AnswerCapabilities): Promise<TransportResult> {
+    formatContext?: AnswerCapabilities, receiptOperationId?: string): Promise<TransportResult> {
     this.completing = true;
+    const ownerGuard = ownerAuthorization ? () => ownerAuthorization === "status"
+      ? ownerRelayStatusReplyAuthorized(this.relay.id, this.targetId, this.requestId, body, plainMax)
+      : (ownerAuthorization === "failure" ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(this.relay.id, this.targetId, this.requestId) : undefined;
+    const fixedGuard = receiptOperationId ? () => ownerLegatusCompletionAuthorized(this.relay, this.targetId,
+      this.requestId, receiptOperationId, until) : undefined;
+    const authorize = ownerGuard || fixedGuard ? () => (!ownerGuard || ownerGuard()) && (!fixedGuard || fixedGuard()) : undefined;
     const result = await completeRelayRequest(this.relay, this.requestId, body, () => until,
-      ownerAuthorization ? () => ownerAuthorization === "status"
-        ? ownerRelayStatusReplyAuthorized(this.relay.id, this.targetId, this.requestId, body, plainMax)
-        : (ownerAuthorization === "failure" ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(this.relay.id, this.targetId, this.requestId) : undefined,
+      authorize,
       async () => { this.onRefreshFeatures?.(); }, plainMax, this.onRefusal, undefined, this.onDowngrade, formatContext, () => !this.leaseLoss);
     this.stopped = true;
     clearTimeout(this.timer);

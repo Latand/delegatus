@@ -2,14 +2,14 @@ import { createInterface } from "node:readline";
 import { completeRelayRequest } from "./relayCompletion";
 import type { AnswerCapabilities } from "./answerV2";
 import { ExternalRelayError, relayCall } from "./client";
-import { ownerRelayAuthorized, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized } from "./ownerAuthority";
+import { ownerRelayAuthorized, ownerRelayFailureReplyAuthorized, ownerLegatusCompletionAuthorized, ownerRelayStatusReplyAuthorized } from "./ownerAuthority";
 import type { PairedRelay } from "./store";
 import type { ExternalRelayCompletion, ExternalRelayProgress } from "./protocol";
 import { requesterLeaseWriter, type RequesterLease } from "./requesterLease";
 
 type Start = { type: "start"; relay: PairedRelay; requestId: string; targetId: string; leaseId: string; intervalMs: number; progress: ExternalRelayProgress | null; requesterLease?: RequesterLease };
 type Command = { type: "progress"; progress: ExternalRelayProgress | null }
-  | { type: "complete"; body: ExternalRelayCompletion; until: number; plainMax: number; ownerAuthorization: boolean | "status" | "failure"; formatContext?: AnswerCapabilities }
+  | { type: "complete"; body: ExternalRelayCompletion; until: number; plainMax: number; ownerAuthorization: boolean | "status" | "failure"; formatContext?: AnswerCapabilities; receiptOperationId?: string }
   | { type: "stop" };
 let start: Start | undefined;
 let requesterLease: ReturnType<typeof requesterLeaseWriter> | undefined;
@@ -88,10 +88,15 @@ input.on("line", line => {
   if (command.type === "complete") {
     const body = command.body;
     completionInFlight = true;
-    void completeRelayRequest(start.relay, start.requestId, body, () => command.until,
-      command.ownerAuthorization ? () => command.ownerAuthorization === "status"
+    const ownerGuard = command.ownerAuthorization ? () => command.ownerAuthorization === "status"
         ? ownerRelayStatusReplyAuthorized(start!.relay.id, start!.targetId, start!.requestId, body, command.plainMax)
-        : (command.ownerAuthorization === "failure" ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(start!.relay.id, start!.targetId, start!.requestId) : undefined,
+        : (command.ownerAuthorization === "failure" ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(start!.relay.id, start!.targetId, start!.requestId) : undefined;
+    const { relay, requestId, targetId, leaseId } = start;
+    const { receiptOperationId, until } = command;
+    const fixedGuard = receiptOperationId ? () => !stopped && !completionLeaseLost && body.lease_id === leaseId
+      && ownerLegatusCompletionAuthorized(relay, targetId, requestId, receiptOperationId, until) : undefined;
+    const authorize = ownerGuard || fixedGuard ? () => (!ownerGuard || ownerGuard()) && (!fixedGuard || fixedGuard()) : undefined;
+    void completeRelayRequest(start.relay, start.requestId, body, () => command.until, authorize,
       async () => { send({ type: "refresh_features" }); }, command.plainMax,
       refusal => send({ type: "refusal", refusal }), record => send({ type: "http_refusal", record }),
       refusal => send({ type: "downgrade", refusal }), command.formatContext, () => !completionLeaseLost)
