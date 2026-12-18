@@ -11986,6 +11986,39 @@ export class AgentRegistry {
     });
   }
 
+  /**
+   * Releases a resume setup claim that nothing can still finish.
+   *
+   * A resume claims the row for this process with pending host columns
+   * (`stdio:pending`, no process) before it starts the engine. When that
+   * setup died before staging its identity, the receipt was failed later by
+   * the setup census and the claim stayed on the row, owned by this very
+   * Viewer, which is alive: every later resume of the conversation was
+   * refused as writer-owned until the Viewer restarted. Released only when
+   * the claim is this process's own, the row records no engine and no
+   * adoption cleanup, and no open launch other than `exceptLaunchId` names
+   * this row. The claim epoch stays, so a late step of the abandoned setup is
+   * fenced off by its epoch. True when released.
+   */
+  releaseAbandonedResumeSetupClaim(key: SessionKey, owner: ProcessIdentity, exceptLaunchId: string): boolean {
+    invalidateAgentState(this.filename, key);
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.claimOwner !== structuredClaimOwner(owner)
+        || host.process !== null || host.endpoint !== "stdio:pending" || host.writerClaimEpoch !== entry.claimEpoch
+        || (entry.structuredTerminationSurvivors?.length ?? 0) > 0 || recordedAgentScope(host)
+        || unfinishedStructuredAdoption(file, key)) return false;
+      const open = (receipt: SpawnReceipt) => receipt.launchId !== exceptLaunchId
+        && CLAIMABLE_RECEIPT_STATES.has(receipt.state);
+      if (registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(open)
+        || registryRowsMatching(file, "receipts", "artifactPath", entry.artifactPath).some(open)) return false;
+      entry.claimOwner = null;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
   /** Cross-process operation lock. Stale owners include their process start
       identity and may be recovered by an explicit caller after verification. */
   async withOperationLock<T>(key: SessionKey, owner: ProcessIdentity, fn: () => Promise<T>, options?: { waitMs: number }): Promise<T> {
