@@ -3239,7 +3239,7 @@ const LIVE_CHILD_RECEIPT_STATES = new Set<SpawnReceipt["state"]>([
   "prompt-delivered",
   "path-pending",
 ]);
-const LIVE_CHILD_HOST_STATES = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
+export const LIVE_CHILD_HOST_STATES: ReadonlySet<AgentHostStatus> = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
 export const SPAWN_STARTING_ADMISSION_LEASE_MS = 2 * 60_000;
 
 function childEntries(
