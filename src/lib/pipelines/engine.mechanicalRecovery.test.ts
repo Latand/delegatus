@@ -221,6 +221,13 @@ test.each(["automatic", "legacy-running", "retry-stage", "publish", "publish-hea
   if (action.startsWith("custody")) {
     parked.stateDetail = "settling the stage push: stage custody requires reconciliation";
     parked.runs[0]!.attempts[0]!.state = "needs_decision";
+    if (action === "custody-head") {
+      const provenance = parked.runs[0]!.attempts[0]!.report!.provenance;
+      provenance.state = "unknown";
+      provenance.head = parked.lastPassedCommit;
+      provenance.uncommitted = [];
+      provenance.pullRequestState = "unknown";
+    }
   }
   savePipelines([parked]);
   const oldReport = parked.runs[0]!.attempts[0]!.report;

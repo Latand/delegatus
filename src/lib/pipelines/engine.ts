@@ -154,7 +154,7 @@ import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCa
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, checkStageCommitMailboxes, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, isPublicationMailboxRefusal, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -5671,7 +5671,21 @@ function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAt
         || detail?.startsWith("the accepted head cannot be verified before completion:") === true)));
 }
 
-const CUSTODY_ACCEPTANCE_RECOVERY = "To accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
+const CUSTODY_ACCEPTANCE_RECOVERY = "The lane's creator, its project's seat or the operator can review the clean lane HEAD and call pipeline_action publish with acceptedSha set to it. Acceptance requires the same tree as the recorded stage or review head and must preserve published history. Use resolve-decision for a fresh attempt if that head is missing or the tree changed.";
+const MAILBOX_ACCEPTANCE_RECOVERY = "Use the operator's Git environment in the lane worktree to correct the author and committer of the unpublished commits. Preserve the reviewed tree and published history, then call pipeline_action publish with acceptedSha set to the repaired clean lane HEAD.";
+
+function stageMailboxRefusedHead(detail: string | null): string | undefined {
+  const match = /^settling the stage push: stage head ([0-9a-f]{40}): ([^\n]+)/.exec(detail ?? "");
+  return match && isPublicationMailboxRefusal(match[2]!) ? match[1] : undefined;
+}
+
+function custodyReviewedHead(pipeline: Pipeline, attempt: PipelineStageAttempt | null): string | undefined {
+  if (attempt?.custodyRefusedHead === null) return undefined;
+  const report = attempt?.report;
+  const observed = report?.verdict.status === "pass" && report.provenance.state !== "pending"
+    && report.provenance.uncommitted?.length === 0 ? report.provenance.head : null;
+  return attempt?.reviewHeadSha ?? attempt?.custodyRefusedHead ?? stageMailboxRefusedHead(pipeline.stateDetail) ?? observed ?? undefined;
+}
 
 /** Custody can refuse a pass before its head is accepted or completedAt is
  * recorded. A guarded answer may retire that attempt for a fresh repair, or
@@ -5732,7 +5746,7 @@ function restoreParkedPublishedPass(pipeline: Pipeline): boolean {
 function passedPublicationEvidence(pipeline: Pipeline): string {
   const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
   return JSON.stringify([attempt?.verdict, attempt?.reviewHeadSha, attempt?.expectedReviewHeadSha,
-    attempt?.publicationIntegration, attempt?.reviewFlowSync?.generation]);
+    attempt?.publicationIntegration, attempt?.reviewFlowSync?.generation, { custodyRefusedHead: attempt?.custodyRefusedHead }]);
 }
 
 function stageHeadAccepted(attempt: PipelineStageAttempt | null): boolean {
@@ -5750,6 +5764,13 @@ function settledPublicationRefusal(pipeline: Pipeline): RefusedPublication | nul
   if (!result.ok) return supersededAdmission(operation) ? { ...result, outcome: "superseded" } : result;
   return result.remote === "unreachable" && !result.uncertain
     ? { ok: false, error: result.detail, remote: "unreachable" } : null;
+}
+
+function acceptedHeadMailboxRefused(pipeline: Pipeline): boolean {
+  const operation = pipeline.delivery?.operation;
+  if (!operation || operation.sha !== pipeline.lastPassedCommit || operation.epoch !== pipeline.delivery?.epoch) return false;
+  const refusal = settledPublicationRefusal(pipeline);
+  return !!refusal && refusal.outcome !== "superseded" && isPublicationMailboxRefusal(refusal.error);
 }
 
 function refusedPassedPublicationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
@@ -5775,7 +5796,9 @@ async function movedRefusedPublicationHead(pipeline: Pipeline, ports: PipelinePo
 
 async function parkMovedPassedPublication(pipeline: Pipeline, attempt: PipelineStageAttempt, head: string, ports: PipelinePorts): Promise<void> {
   const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
-  const detail = afterCommitRepair(attempt, `the worktree moved to ${shortId(head)} after accepting ${shortId(pipeline.lastPassedCommit)}. Use publish acceptedSha=${head} to accept a verified clean integration of origin/${base}. Other changes require a fresh review.`);
+  const recovery = acceptedHeadMailboxRefused(pipeline) ? MAILBOX_ACCEPTANCE_RECOVERY
+    : `Use publish acceptedSha=${head} to accept a verified clean integration of origin/${base}. Other changes require a fresh review.`;
+  const detail = afterCommitRepair(attempt, `the worktree moved to ${shortId(head)} after accepting ${shortId(pipeline.lastPassedCommit)}. ${recovery}`);
   recordSettledPublicationFailure(pipeline, attempt, ports);
   attempt.error = detail;
   await park(pipeline, detail);
@@ -5810,7 +5833,7 @@ function passedPublicationParkDetail(attempt: PipelineStageAttempt, published: R
   if (publicationNotLanded(published)) {
     return `publishing the passed stage: ${publicationInterruptionCause(failure)}${retried}. Nothing on this branch caused it: check that the hook can finish on this machine (time limit, memory, a stopped Viewer), then retry-stage.\n${published.error}`;
   }
-  if (!failure) return `publishing the passed stage: ${published.error}`;
+  if (!failure) return `publishing the passed stage: ${published.error}${isPublicationMailboxRefusal(published.error) ? `\n${MAILBOX_ACCEPTANCE_RECOVERY}` : ""}`;
   if (publicationRemoteRefusal(failure)) {
     return `publishing the passed stage: ${publicationFailureCause(failure)}. The remote cause is unknown; the accepted head is preserved. Inspect the remote refusal before using publish to try again.\n${published.error}`;
   }
@@ -7311,10 +7334,24 @@ async function commitPassedStage(
   if (!(await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist))) return;
   /* Every park after a requested repair keeps the refusal it was about. A
      custody refusal also names its in-place recovery. */
-  const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
-    /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
+  const parkStage = (reason: string, custodyRefusedHead?: string | null) => {
+    if (custodyRefusedHead === undefined) delete attempt.custodyRefusedHead;
+    else attempt.custodyRefusedHead = custodyRefusedHead;
+    const recovery = custodyRefusedHead === null
+      ? "Preserve the worktree and use resolve-decision for a fresh attempt and review."
+      : stageMailboxRefusedHead(reason) ? MAILBOX_ACCEPTANCE_RECOVERY
+        : /^(?:settling the stage push:|stage push refused:)/.test(reason) ? CUSTODY_ACCEPTANCE_RECOVERY : null;
+    return park(pipeline, afterCommitRepair(attempt, recovery ? `${reason}\n${recovery}` : reason), attempt);
+  };
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
-  if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
+  if (pushRefusal !== null) {
+    const head = await currentPipelineBranchHead(pipeline, ports.exec);
+    const clean = head.ok && /^[0-9a-f]{40}$/.test(head.sha)
+      ? await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv())
+      : null;
+    await parkStage(pushRefusal, head.ok && clean?.code === 0 && !clean.stdout.trim() ? head.sha : null);
+    return;
+  }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
   const repair = attempt.commitRepair;
@@ -7363,9 +7400,10 @@ async function commitPassedStage(
       attempt.commitRepair.outcome = { status: "rejected", reason: afterCommitRepair(attempt, result.error) };
       await persist();
     }
-    await parkStage(result.error);
+    await parkStage(result.error, result.custodyRefusedHead);
     return;
   }
+  delete attempt.custodyRefusedHead;
   if (attempt.stageCommitWait) {
     if (pipeline.stateDetail === attempt.stageCommitWait.detail) pipeline.stateDetail = null;
     delete attempt.stageCommitWait;
@@ -14886,8 +14924,9 @@ function resumeLegacyCapacityPark(pipeline: Pipeline): boolean {
     || pipeline.cursor?.state !== "committing" || attempt?.verdict?.status !== "pass"
     || attempt.settlementAdmissionRetry?.failures !== 3 || pipeline.remoteAction?.state === "pending"
     || (operation && (operation.state !== "settled" || operation.epoch !== pipeline.delivery?.epoch))) return false;
+  // Retained controllers appended different operator instructions to this reason.
   const custody = attempt.state === "needs_decision" && pipeline.stateDetail === attempt.error
-    && attempt.error === `settling the stage push: ${legacyCapacityPark}\n${CUSTODY_ACCEPTANCE_RECOVERY}`;
+    && attempt.error?.split("\n", 1)[0] === `settling the stage push: ${legacyCapacityPark}`;
   if (!custody && !(attempt.state === "passed" && pipeline.stateDetail === `publishing the passed stage: ${legacyCapacityPark}`)) return false;
   if (operation && supersededAdmission(operation)) operation.result!.outcome = "superseded";
   attempt.state = custody ? "committing" : "passed";
@@ -18272,29 +18311,59 @@ async function applyPipelinePatch(
     // lane's decisions accepts its clean head after reviewing it, in place.
     // A refused push can park a lane whose HEAD is still the passed commit;
     // naming that head accepts it the same way.
+    const parkedAttempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
     const custodyAcceptance = req.acceptedSha !== undefined && pipeline.state === "needs_decision"
-      && passedStageCustodyPark(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null);
+      && passedStageCustodyPark(pipeline, parkedAttempt);
+    const refusedStageHead = custodyAcceptance ? stageMailboxRefusedHead(pipeline.stateDetail) : undefined;
+    const custodyHead = custodyAcceptance ? custodyReviewedHead(pipeline, parkedAttempt) : undefined;
+    const mailboxAcceptance = moved && pipeline.state === "needs_decision" && passedStagePublicationPark(pipeline, parkedAttempt)
+      && acceptedHeadMailboxRefused(pipeline);
+    const sameTreeRequired = custodyAcceptance || mailboxAcceptance;
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
         return { error: "accepting a moved head requires a parked passed stage in committing", status: 409 };
       }
-      if (custodyAcceptance && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
-        return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
+      if ((custodyAcceptance || mailboxAcceptance) && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+        return { error: `only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose ${custodyAcceptance ? "commit custody" : "commit identity"} was refused`, status: 403 };
       }
       if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
       if (!head.ok) return { error: head.error, status: 409 };
       if (head.sha !== accepted) return { error: `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}`, status: 409 };
-      const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
-      if (ancestor.code !== 0) return { error: ancestor.code === 1
-        ? "the previously passed commit is not an ancestor of acceptedSha"
-        : "could not verify the previously passed commit is an ancestor of acceptedSha", status: 409 };
-      if (custodyAcceptance) {
-        // The stage committer never ran; nothing uncommitted may be left behind.
-        const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      const literal = pipelineLiteralGitEnv();
+      if (!sameTreeRequired) {
+        const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, accepted], pipeline.worktreeDir, literal);
+        if (ancestor.code !== 0) return { error: ancestor.code === 1
+          ? "the previously passed commit is not an ancestor of acceptedSha"
+          : "could not verify the previously passed commit is an ancestor of acceptedSha", status: 409 };
+      }
+      if (sameTreeRequired) {
+        const reviewed = custodyAcceptance ? custodyHead : pipeline.lastPassedCommit;
+        if (!reviewed || !/^[0-9a-f]{40}$/i.test(reviewed)) {
+          return { error: "the reviewed stage head has no exact SHA; use resolve-decision for a fresh attempt and review", status: 409 };
+        }
+        if (reviewed !== accepted) {
+          const trees = await ports.exec("git", ["rev-parse", `${reviewed}^{tree}`, `${accepted}^{tree}`], pipeline.worktreeDir, literal);
+          const [before, after, extra] = trees.stdout.trim().split("\n");
+          if (trees.code !== 0 || extra !== undefined || !/^[0-9a-f]{40}$/.test(before ?? "") || !/^[0-9a-f]{40}$/.test(after ?? "")) {
+            return { error: "could not verify the reviewed and accepted commit trees; a fresh review is required", status: 409 };
+          }
+          if (before !== after) return { error: "acceptedSha changes the reviewed tree; a fresh review is required", status: 409 };
+        }
+        if (pipeline.publishedCommit && (await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.publishedCommit, accepted],
+          pipeline.worktreeDir, literal)).code !== 0) return { error: "acceptedSha does not preserve the published commit", status: 409 };
+        if (refusedStageHead) {
+          const refusal = await checkStageCommitMailboxes(pipeline, accepted, ports.exec);
+          if (refusal.status !== "clear") return { error: refusal.error, status: 409 };
+        }
+        // The explicitly accepted commit must include all worktree changes.
+        const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, literal);
         if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
           ? "the lane worktree has uncommitted changes; commit or remove them before accepting its head"
           : "could not verify the lane worktree is clean", status: 409 };
+        const current = await currentPipelineBranchHead(pipeline, ports.exec);
+        if (!current.ok) return { error: current.error, status: 409 };
+        if (current.sha !== accepted) return { error: "worktree HEAD changed during acceptance", status: 409 };
       }
     }
     if (moved && !custodyAcceptance) {
@@ -18305,9 +18374,11 @@ async function applyPipelinePatch(
         && (!attempt.reviewHeadSha || attempt.expectedReviewHeadSha !== attempt.reviewHeadSha || attempt.reviewHeadSha !== boundary)) {
         return { error: "the approved review envelope does not match the passed head; a fresh review is required", status: 409 };
       }
-      const verified = await verifyPassedHeadIntegration(pipeline, boundary, accepted, ports.exec);
-      if (!verified.ok) return { error: verified.error, status: 409 };
-      integration = { passedSha: verified.passedSha, acceptedSha: verified.acceptedSha, mainSha: verified.mainSha };
+      if (!mailboxAcceptance) {
+        const verified = await verifyPassedHeadIntegration(pipeline, boundary, accepted, ports.exec);
+        if (!verified.ok) return { error: verified.error, status: 409 };
+        integration = { passedSha: verified.passedSha, acceptedSha: verified.acceptedSha, mainSha: verified.mainSha };
+      }
     }
     return scopedMutation(async (pipelines, persist) => {
       const current = pipelines.find((item) => item.id === id);
@@ -18360,7 +18431,14 @@ async function applyPipelinePatch(
         await persist(); requestPipelineTick();
         return { pipeline: current };
       }
-      if (custodyAcceptance && !(current.state === "needs_decision" && passedStageCustodyPark(current, attempt))) {
+      if (sameTreeRequired && current.publishedCommit !== pipeline.publishedCommit) {
+        return { error: "published history changed during accepted-head verification; read the lane again", status: 409 };
+      }
+      if (custodyAcceptance && !(current.state === "needs_decision" && passedStageCustodyPark(current, attempt)
+        && current.stateDetail === pipeline.stateDetail)) {
+        return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
+      }
+      if (mailboxAcceptance && !acceptedHeadMailboxRefused(current)) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
       }
       if (moved && attempt?.publicationRepair && publicationRepairPreservesTree(current, attempt)
@@ -18373,8 +18451,13 @@ async function applyPipelinePatch(
         if (custodyAcceptance) {
           // Custody parks before completedAt; the acceptance completes the pass.
           acceptedAttempt.completedAt ??= ports.now();
+          delete acceptedAttempt.custodyRefusedHead;
           if (current.delivery) deliveryJournal(current, "recovery", `accepted reviewed head ${accepted} after commit custody was refused: ${
             redactBounded((current.stateDetail ?? "").split("\n")[0]!, 300)}`, actor?.kind === "agent" ? actor.conversationId : null);
+        } else if (mailboxAcceptance) {
+          delete acceptedAttempt.publicationIntegration;
+          if (current.delivery) deliveryJournal(current, "recovery", `accepted same-tree commit identity repair at ${accepted}`,
+            actor?.kind === "agent" ? actor.conversationId : null);
         } else acceptedAttempt.publicationIntegration = integration;
       }
       const resumesPass = moved || custodyAcceptance || resumablePassedPublication(current);

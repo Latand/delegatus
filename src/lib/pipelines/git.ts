@@ -55,6 +55,8 @@ export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } 
   /** A bounded privacy metadata rewrite was proven from the published ancestor. */
   metadataRewrite?: true;
   preservedLocalRef?: PreservedProvisionRef;
+  /** Clean owned HEAD at custody refusal, or null if settlement could not verify it. */
+  custodyRefusedHead?: string | null;
   /** The controller must retry this committing attempt after collecting fresh evidence. */
   deferred?: true;
   /** The controller deadline expired before Git could commit; no file refusal. */
@@ -71,7 +73,7 @@ export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } 
 export type StageCommitRefusal = { paths: string[] };
 /** A spent commit retry may recover existing work, but cannot write another
     commit. The intent is flushed immediately before the hook can run. */
-export type StageCommitControl = { recoveryHead?: string; beforeCommit: (head: string) => void | Promise<void> };
+export type StageCommitControl = { recoveryHead?: string; expectedBranch?: string; beforeCommit?: (head: string) => void | Promise<void> };
 /** Repository hooks may take longer than ordinary Git probes. Expiry is
     retried by the controller while retaining the passed verdict and index. */
 export const STAGE_COMMIT_TIMEOUT_MS = 15 * 60_000;
@@ -999,11 +1001,12 @@ function dependencyEnvironmentError(error: unknown): string {
     commit against the validated parent and tree before accepting it. A raced
     commit is rolled back by CAS, retaining the index and worktree for repair. */
 async function commitStageTree(pipeline: Pipeline, parent: string, tree: string, messages: string[], exec: ExecPort,
-  outputPaths?: readonly string[], beforeCommit?: () => void | Promise<void>): Promise<PipelineGitResult> {
+  outputPaths?: readonly string[], control?: StageCommitControl): Promise<PipelineGitResult> {
   const cwd = pipeline.worktreeDir;
   const changed = (): PipelineGitResult => ({ ok: false, deferred: true, error: "stage index custody changed during validation; retrying with fresh evidence" });
   const branch = await exec("git", ["symbolic-ref", "HEAD"], cwd);
   if (branch.code !== 0 || !branch.stdout.trim().startsWith("refs/heads/")) return failure("pinning the stage commit branch", branch);
+  if (control?.expectedBranch && branch.stdout.trim() !== `refs/heads/${control.expectedBranch}`) return changed();
   const locations = await exec("git", ["rev-parse", "--path-format=absolute", "--git-path", "index"], cwd);
   if (locations.code !== 0 || !path.isAbsolute(locations.stdout.trim())) return failure("locating stage index custody", locations);
   // An observed foreign claim is never ours to remove or to spend a retry on.
@@ -1021,7 +1024,7 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const markerKey = identity.policy === "repository" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
   const marker = `${markerKey}: ${crypto.randomUUID()}`;
-  await beforeCommit?.();
+  await control?.beforeCommit?.(parent);
   const commit = await exec("git", ["commit", ...[...messages, marker, ...(identity.coauthor ? [identity.coauthor] : [])].flatMap(message => ["-m", message])], cwd,
     pipelineLiteralGitEnv({ ...identity.env, ...cpuPriorityEnv(instanceCpuPrioritySource(pipeline.taskIds)) }), { timeoutMs: STAGE_COMMIT_TIMEOUT_MS });
   if (commit.code !== 0) {
@@ -1181,8 +1184,7 @@ export async function commitPipelineStage(
     return { ok: false, error: `committing the passed stage: preparing repository hook toolchain: ${error instanceof Error ? error.message : "unknown failure"}` };
   }
   const commit = await commitStageTree(pipeline, sha, custodyTree, [`pipeline(${pipeline.id}): complete ${stageId}`,
-      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths,
-      () => control?.beforeCommit(sha));
+      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths, control);
   if (!commit.ok) {
     if (commit.deferred) return commit;
     return { ...commit,
@@ -2719,22 +2721,14 @@ function publicationPhaseDetail(timing: PipelinePublishResult["phaseTimings"]): 
   return `; phases preparation=${timing.preparationMs}ms checks=${timing.checksMs}ms transport=${timing.transportMs}ms${peak}`;
 }
 
-async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
-  baseSha: string, baseRemote: string | undefined, exec: ExecPort): Promise<string | null> {
-  const cwd = pipeline.worktreeDir;
-  if (!await resolveForgeCommitAccount({ forceRefresh: true })) return COMMIT_ACCOUNT_REFUSAL;
-  const unreadable = "publication refused because new commit identities could not be verified (values withheld)";
-  const git = withLiteralGitObjects(exec);
-  // The publication probe reports the base alongside the destination. The
-  // original lane base is already local. A moved remote base may need fetching.
-  if (baseSha && baseSha !== pipeline.baseRef && baseSha !== remoteSha
-    && (await git("git", ["cat-file", "-e", `${baseSha}^{commit}`], cwd)).code !== 0) {
-    const remote = baseRemote || pipeline.delivery?.target.remote || "origin";
-    const fetched = await git("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, baseSha], cwd,
-      undefined, { timeoutMs: 10_000 });
-    if (fetched.code !== 0) return unreadable;
-  }
-  const excluded = [...new Set([remoteSha, baseSha].filter(Boolean))];
+const UNREADABLE_COMMIT_MAILBOXES = "publication refused because new commit identities could not be verified (values withheld)";
+
+export function isPublicationMailboxRefusal(reason: string): boolean {
+  return /^publication refused for [0-9a-f]+ (author|committer) identity\. New commits require a noreply mailbox \(values withheld\)$/.test(reason);
+}
+
+async function checkCommitMailboxes(cwd: string, acceptedSha: string, excluded: string[], git: ExecPort): Promise<string | null> {
+  const unreadable = UNREADABLE_COMMIT_MAILBOXES;
   const history = await git("git", ["log", "-z", "--no-use-mailmap", "--no-show-signature",
     "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", acceptedSha, "--not", ...excluded, "--"], cwd,
   undefined, { timeoutMs: 10_000 });
@@ -2754,6 +2748,69 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
     }
   }
   return null;
+}
+
+export type StageMailboxCheck = { status: "clear" } | { status: "refused"; error: string } | { status: "deferred"; error: string };
+
+export async function checkStageCommitMailboxes(pipeline: Pipeline, head: string, exec: ExecPort): Promise<StageMailboxCheck> {
+  if (head === pipeline.lastPassedCommit || head === pipeline.publishedCommit) return { status: "clear" };
+  const cwd = pipeline.worktreeDir;
+  const git = withLiteralGitObjects(exec);
+  const excluded = [...new Set([pipeline.lastPassedCommit, pipeline.publishedCommit, pipeline.baseRef]
+    .filter((sha): sha is string => !!sha && /^[0-9a-f]{40}$/i.test(sha)))];
+  const refusal = await checkCommitMailboxes(cwd, head, excluded, git);
+  if (!refusal) return { status: "clear" };
+  if (!isPublicationMailboxRefusal(refusal)) return { status: "refused", error: refusal };
+  const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
+  if (!validBaseBranch(base)) return { status: "refused", error: refusal };
+  // Only a refusal needs a remote read. A merged base can contain older public
+  // commits with different attribution. Editable tracking refs prove nothing.
+  const baseRemote = publicationBaseRemote(pipeline);
+  if (baseRemote === null) return { status: "refused", error: refusal };
+  const probe = await readRemotePipelineBranch(pipeline, git, "checking published history for stage settlement", `refs/heads/${base}`, baseRemote);
+  if (!probe.ok) return { status: "deferred", error: "the remote history needed to verify commit identities is unavailable; retry stage settlement" };
+  const destination = pipeline.delivery?.target.remote || "origin";
+  const published = new Set(excluded);
+  for (const [sha, remote] of [[probe.sha, destination], [probe.baseSha, baseRemote ?? destination]] as const) {
+    if (!sha || published.has(sha)) continue;
+    if (!await resolveMailboxExclusion(cwd, sha, remote, git)) {
+      return { status: "deferred", error: "the remote commit needed to verify commit identities could not be fetched; retry stage settlement" };
+    }
+    published.add(sha);
+  }
+  if (published.size === excluded.length) return { status: "refused", error: refusal };
+  const checked = await checkCommitMailboxes(cwd, head, [...published], git);
+  if (checked === UNREADABLE_COMMIT_MAILBOXES) return { status: "refused", error: refusal };
+  return checked ? { status: "refused", error: checked } : { status: "clear" };
+}
+
+async function resolveMailboxExclusion(cwd: string, sha: string, remote: string, git: ExecPort): Promise<boolean> {
+  if ((await git("git", ["cat-file", "-e", `${sha}^{commit}`], cwd)).code === 0) return true;
+  // Fetch only the tip observed by ls-remote and leave tracking refs alone.
+  const fetched = await git("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, sha], cwd,
+    undefined, { timeoutMs: 10_000 });
+  return fetched.code === 0;
+}
+
+function publicationBaseRemote(pipeline: Pipeline): string | undefined | null {
+  const target = pipeline.delivery?.target;
+  const baseRepository = target?.prRepository;
+  if (!baseRepository || baseRepository.toLowerCase() === target?.repository.toLowerCase()) return undefined;
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(baseRepository) ? `https://github.com/${baseRepository}.git` : null;
+}
+
+async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
+  baseSha: string, baseRemote: string | undefined, exec: ExecPort): Promise<string | null> {
+  const cwd = pipeline.worktreeDir;
+  if (!await resolveForgeCommitAccount({ forceRefresh: true })) return COMMIT_ACCOUNT_REFUSAL;
+  const git = withLiteralGitObjects(exec);
+  // The publication probe reports the base alongside the destination. The
+  // original lane base is already local. A moved remote base may need fetching.
+  if (baseSha && baseSha !== pipeline.baseRef && baseSha !== remoteSha) {
+    const remote = baseRemote || pipeline.delivery?.target.remote || "origin";
+    if (!await resolveMailboxExclusion(cwd, baseSha, remote, git)) return UNREADABLE_COMMIT_MAILBOXES;
+  }
+  return checkCommitMailboxes(cwd, acceptedSha, [...new Set([remoteSha, baseSha].filter(Boolean))], git);
 }
 
 async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
@@ -2781,13 +2838,10 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
 
   const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
   if (!validBaseBranch(base)) return { ok: false, error: INVALID_BASE_BRANCH };
-  const target = pipeline.delivery?.target;
-  const baseRepository = target?.prRepository;
-  const isForkPullRequest = !!baseRepository && baseRepository.toLowerCase() !== target?.repository.toLowerCase();
-  if (isForkPullRequest && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(baseRepository!)) {
+  const baseRemote = publicationBaseRemote(pipeline);
+  if (baseRemote === null) {
     return { ok: false, error: "publication refused because the verified pull request base repository is invalid" };
   }
-  const baseRemote = isForkPullRequest ? `https://github.com/${baseRepository}.git` : undefined;
   const probe = await readRemotePipelineBranch(pipeline, exec, "checking the remote pipeline branch", `refs/heads/${base}`, baseRemote);
   if (!probe.ok) return { ok: true, sha: acceptedSha, remote: "unreachable", detail: probe.error };
   const remoteSha = probe.sha;
