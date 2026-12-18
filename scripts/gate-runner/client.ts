@@ -51,6 +51,15 @@ export function resolveTarget(env: Env): Target {
   return { off: `${file} does not name an SSH alias` };
 }
 const validAlias = (alias: string) => /^[A-Za-z0-9][A-Za-z0-9._@-]{0,99}$/.test(alias);
+/** `"remoteOnly": true` in the configuration file: a command the runner takes
+ * never runs on this machine. When the runner cannot take it, the command ends
+ * without a verdict (exit 75) instead of running here. */
+export function remoteOnly(env: Env): boolean {
+  try { return (JSON.parse(fs.readFileSync(configFile(env), "utf8")) as { remoteOnly?: unknown })?.remoteOnly === true; }
+  catch { return false; }
+}
+/** The exit status of a command that got no verdict. */
+export const NO_VERDICT_EXIT = 75;
 
 export function cacheDirectory(env: Env): string {
   return env.LLV_GATE_RUNNER_CACHE || path.join(machineHome(), ".cache", "delegatus-gate");
@@ -413,7 +422,7 @@ function scanBase(tree: Tree, shipment: Shipment): string | null {
  * out: what they exclude from the bundle is public, and a push whose phases
  * fetch main in between asks about the same tree. */
 function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
-  return privacyKey(["v2", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env)]);
+  return privacyKey(["v3", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env)]);
 }
 
 /** Files the tree's own gate reads to reach a verdict besides its subject:
@@ -520,8 +529,10 @@ export function noteClientStop(signal: NodeJS.Signals): void { clientStop ??= si
  * Its subject is the shipment, never the live checkout: the captured tree is
  * checked out from the capture's objects into scratch, the gate there is the
  * captured tree's own, and in a git work tree the scan's `HEAD` is the head
- * the bundle carries. Every blob the bundle carries outside that scan (an
- * earlier version a later commit replaced or deleted) and every path name it
+ * the bundle carries. In a git work tree the lane's commits are read as the
+ * pre-push gate reads them (`--added-lines --check-commits`), which covers
+ * every version a commit brought, and files changed on top of the head are
+ * read whole. Every other blob the bundle carries and every path name it
  * carries are scanned as well. The cache key names only object ids, so an
  * edit made after capture can neither change the subject nor seed an entry. */
 export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?: AbortSignal, progress: ScanProgress = {}): Promise<{ ok: true } | { ok: false; line: string; unfinished?: true }> {
@@ -647,7 +658,8 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
 
     // 1. The captured tree, checked out from the capture's objects.
     const scan = path.join(scratch, "tree");
-    let gateArgs: string[];
+    /** Gate runs, in order; the first refusal ends the scan. */
+    const runs: string[][] = [];
     let subject: string[];
     if (tree.kind === "git") {
       if (!git(["init", "--quiet", scan], { env: base }).ok) return { ok: false, line: "the capture could not be checked out for the scan", cacheable: false };
@@ -656,28 +668,28 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
       if (!scanGit(["update-ref", "--no-deref", "HEAD", shipment.head!]).ok || !scanGit(["read-tree", "--reset", "-u", shipment.tree]).ok) {
         return { ok: false, line: "the capture could not be checked out for the scan", cacheable: false };
       }
-      // The gate's own selection: what the lane's commits changed and what
-      // the captured tree changes on top of its head.
-      const committed = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", from, shipment.head!]);
+      // The lane's commits, as the pre-push gate reads them for publication:
+      // every commit from the merge base to the head, its message, its
+      // identities and the lines it adds (a whole blob when it is binary),
+      // merges through their combined diff. What a lane file shares with
+      // its merge base is main's, and public. Reading every file a lane
+      // touches whole re-read main's large shared files and each earlier
+      // version of them, and ran past its budget on a merge of main.
+      runs.push(["--repository", scan, "--base", from, "--check-commits", "--require-known-values", "--added-lines"]);
+      // What the captured tree changes on top of its head has no commit to
+      // read: those files are read whole.
       const uncommitted = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", shipment.head!, shipment.tree]);
-      if (!committed.ok || !uncommitted.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
-      subject = [...new Set([...committed.out.split("\0"), ...uncommitted.out.split("\0")].filter(Boolean))];
+      if (!uncommitted.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
+      subject = uncommitted.out.split("\0").filter(Boolean);
       const unread = subject.filter(name => !passed.has(`${entries.get(name)?.blob}\t${name}`));
-      if (!passed.size) gateArgs = ["--repository", scan, "--base", from, "--check-commits", "--require-known-values"];
-      else {
-        // Every commit's message and identity are read again; only files
-        // whose blob already passed under this name are left out.
-        const placeholder = path.join(scratch, "no-unread-file.txt");
-        fs.writeFileSync(placeholder, "");
-        gateArgs = ["--repository", scan, "--base", from, "--check-commits", "--require-known-values", "--paths", ...(unread.length ? unread.map(name => path.join(scan, name)) : [placeholder])];
-      }
+      if (unread.length) runs.push(["--repository", scan, "--base", from, "--require-known-values", "--paths", ...unread.map(name => path.join(scan, name))]);
     } else {
       fs.mkdirSync(scan);
       const checkout = captured(["read-tree", "--reset", "-u", shipment.tree], { env: { GIT_WORK_TREE: scan, GIT_INDEX_FILE: path.join(scratch, "index") } });
       if (!checkout.ok) return { ok: false, line: "the capture could not be checked out for the scan", cacheable: false };
       subject = shipment.changed;
       const unread = subject.filter(name => !passed.has(`${entries.get(name)?.blob}\t${name}`));
-      gateArgs = unread.length ? ["--repository", scan, "--require-known-values", "--paths", ...unread] : [];
+      if (unread.length) runs.push(["--repository", scan, "--require-known-values", "--paths", ...unread]);
     }
     const unfinished = (): ScanVerdict => ({ ok: false, line: `it did not finish within ${Math.round(budget.ms / 1000)} s (${budget.source})`, cacheable: false, unfinished: true });
     const gate = async (args: string[]): Promise<ScanVerdict> => {
@@ -693,8 +705,8 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
       if (ended.code === 75 || line === PRIVACY_SLOT_UNAVAILABLE) return { ok: false, line: line.slice(0, 200), cacheable: false, unfinished: true };
       return { ok: false, line: line.slice(0, 200), cacheable: ended.code === 1 && !/configuration_error/.test(ended.output) };
     };
-    if (gateArgs.length) {
-      const verdict = await gate(gateArgs);
+    for (const args of runs) {
+      const verdict = await gate(args);
       if (!verdict.ok) return verdict;
     }
     for (const name of subject) {
@@ -709,6 +721,15 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
     for (const name of changed.out.split("\0").filter(Boolean)) {
       const entry = entries.get(name);
       if (entry) scanned.add(entry.blob);
+    }
+    if (tree.kind === "git") {
+      // Every blob a lane commit brings was read by the commit walk above:
+      // the lines it adds over its first parent, and the rest is a parent's,
+      // read in its own commit or public in main. A version a later commit
+      // replaced or deleted is among them.
+      const committed = captured(["rev-list", "--objects", "refs/gate/head", "--not", shipment.prerequisite, "refs/gate/base"]);
+      if (!committed.ok) return { ok: false, line: "the bundle's objects are unreadable", cacheable: false };
+      for (const line of committed.out.split("\n")) if (line) scanned.add(line.split(" ")[0]!);
     }
     const tips = tree.kind === "git" ? ["refs/gate/tree", "refs/gate/head"] : ["refs/gate/tree"];
     const objects = captured(["rev-list", "--objects", ...tips, "--not", shipment.prerequisite, ...(tree.kind === "git" ? ["refs/gate/base"] : [])]);
@@ -989,7 +1010,7 @@ export function cancellationReason(signal: NodeJS.Signals, step: string, scan: S
   return `${signal} reached this command during ${step}${progress}; ${due ? `the ${due.label} deadline had come` : "no caller's deadline had come"} (callers: ${describe(chain)})`;
 }
 
-export function logDecision(env: Env, decision: "remote" | "here" | "ineligible" | "cancelled", reason: string, shape: string, kind: string, now = new Date()): void {
+export function logDecision(env: Env, decision: "remote" | "here" | "ineligible" | "cancelled" | "no-verdict", reason: string, shape: string, kind: string, now = new Date()): void {
   try {
     const dir = cacheDirectory(env);
     fs.mkdirSync(dir, { recursive: true });
@@ -1029,6 +1050,12 @@ async function remoteRun(alias: string, env: Env, id: string, treeId: string, on
     if (!record) return;
     if (record.kind === "started" && !session.started) {
       session.started = true; session.startedAt = Date.now();
+      // Only the authenticated start transitions a recorded wait to running.
+      // Keep reading through the end record even if the marker is unavailable.
+      if (env.LLV_GATE_WAIT_STARTED) {
+        try { fs.writeFileSync(env.LLV_GATE_WAIT_STARTED, "running\n", { flag: "wx" }); }
+        catch { say("gate-runner: could not mark the recording as running"); }
+      }
       say(`gate-runner: running on the gate runner (run ${id}, tree ${treeId.slice(0, 12)})`);
       for (const bytes of held.splice(0)) write(1, bytes);
     } else if (record.kind === "setup-failed" && !session.started) setup = record;
@@ -1053,8 +1080,15 @@ async function main(argv: string[]): Promise<number> {
   const env = process.env;
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
-  let shapeName = "-", kind = "-";
+  let shapeName = "-", kind = "-", routable = false;
   const here = (reason: string | null, decision: "here" | "ineligible"): number => {
+    // Once the command is one the runner takes, remoteOnly keeps it off this
+    // machine: the runner's refusal is no verdict, never a local run.
+    if (routable && remoteOnly(env)) {
+      logDecision(env, "no-verdict", reason ?? "", shapeName, kind);
+      say(`gate-runner: no verdict: remote-runner-unavailable: ${redact(reason ?? "the runner did not take the command")}; remoteOnly keeps it off this machine`);
+      return NO_VERDICT_EXIT;
+    }
     logDecision(env, decision, reason ?? "", shapeName, kind);
     if (reason && decision === "here") say(`gate-runner: running here: ${redact(reason)}`);
     if (env.LLV_GATE_RUNNER_DECISION) { fs.writeFileSync(env.LLV_GATE_RUNNER_DECISION, "here\n"); return 0; }
@@ -1062,7 +1096,7 @@ async function main(argv: string[]): Promise<number> {
     return result.status ?? 128 + 15;
   };
   if (!argv.length) return here(null, "ineligible");
-  if (env.NODE_ENV === "test") return here("inside a test run", "ineligible");
+  if (env.NODE_ENV === "test" && !env.LLV_GATE_WAIT_STARTED) return here("inside a test run", "ineligible");
   const target = resolveTarget(env);
   if (!target) return here("no runner configured", "ineligible");
   if ("off" in target) return here(target.off, "ineligible");
@@ -1071,7 +1105,7 @@ async function main(argv: string[]): Promise<number> {
   kind = tree.kind;
   const shape = shapeOf(argv, tree, cwd);
   if (refused(shape)) return here(shape.reason, "ineligible");
-  shapeName = shape.name;
+  shapeName = shape.name; routable = true;
   const mapped = mapArguments(argv, tree.root, cwd);
   if (refused(mapped)) return here(mapped.reason, "ineligible");
   const remoteEnv = remoteEnvironment(env, tree.root, cwd);

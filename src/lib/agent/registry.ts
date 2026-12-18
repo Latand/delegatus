@@ -6376,6 +6376,10 @@ export class AgentRegistry {
       onRowPayloadRead: storage.onSqliteRowPayloadRead,
       onRowPayloadParse: storage.onSqliteRowPayloadParse,
       onRevisionQuery: storage.onSqliteRevisionQuery,
+      /* The files projection worker reads the registry once per build and
+         replays the journal between builds; retaining a parse of every hot
+         row was the largest part of its resident memory. */
+      retainRowParses: process.env.LLV_FILES_RESPONSE_WORKER !== "1" && process.env.LLV_FILE_SCANNER_WORKER !== "1",
     });
     if (probeReader && backend.pendingJsonImport) {
       throw new RegistryReadError("the registry is waiting for the serving Viewer to import it");
@@ -6658,6 +6662,13 @@ export class AgentRegistry {
       return revision;
     }
     return sqliteMirrorRevision(this.filename);
+  }
+
+  /** The journal position of the newest change to any of `collections`, or
+      null when this registry keeps no journal (JSON mode). */
+  latestChangeIn(collections: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeIn(collections) ?? null; }
+    catch { return null; }
   }
 
   storageDiagnostics(): AgentRegistryStorageDiagnostics {
@@ -7515,6 +7526,15 @@ export class AgentRegistry {
       ? this.sqliteStore.read(reader, {
         skipColdKeyInitialization: options.skipColdKeyInitialization ?? process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1",
       }) : reader(this.readOnlySnapshot()), true);
+  }
+
+  /** The one-shot scanner only needs paths, project attribution and parentage.
+   * Project these synchronously inside a read transaction. No lazy row or
+   * lookup may escape. In-process scans keep sharing the Viewer's snapshot. */
+  readForFileScan<T>(project: (file: RegistryFile) => T): T {
+    return process.env.LLV_FILE_SCANNER_WORKER === "1"
+      ? this.readKeyed(project, { skipColdKeyInitialization: true })
+      : project(this.readOnlySnapshot());
   }
 
   /** Ordered controller discovery, with predicates applied before payloads are
@@ -12006,6 +12026,39 @@ export class AgentRegistry {
         || entry.claimOwner !== owner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
+      entry.claimOwner = null;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
+  /**
+   * Releases a resume setup claim that nothing can still finish.
+   *
+   * A resume claims the row for this process with pending host columns
+   * (`stdio:pending`, no process) before it starts the engine. When that
+   * setup died before staging its identity, the receipt was failed later by
+   * the setup census and the claim stayed on the row, owned by this very
+   * Viewer, which is alive: every later resume of the conversation was
+   * refused as writer-owned until the Viewer restarted. Released only when
+   * the claim is this process's own, the row records no engine and no
+   * adoption cleanup, and no open launch other than `exceptLaunchId` names
+   * this row. The claim epoch stays, so a late step of the abandoned setup is
+   * fenced off by its epoch. True when released.
+   */
+  releaseAbandonedResumeSetupClaim(key: SessionKey, owner: ProcessIdentity, exceptLaunchId: string): boolean {
+    invalidateAgentState(this.filename, key);
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.claimOwner !== structuredClaimOwner(owner)
+        || host.process !== null || host.endpoint !== "stdio:pending" || host.writerClaimEpoch !== entry.claimEpoch
+        || (entry.structuredTerminationSurvivors?.length ?? 0) > 0 || recordedAgentScope(host)
+        || unfinishedStructuredAdoption(file, key)) return false;
+      const open = (receipt: SpawnReceipt) => receipt.launchId !== exceptLaunchId
+        && CLAIMABLE_RECEIPT_STATES.has(receipt.state);
+      if (registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(open)
+        || registryRowsMatching(file, "receipts", "artifactPath", entry.artifactPath).some(open)) return false;
       entry.claimOwner = null;
       entry.updatedAt = now();
       return true;

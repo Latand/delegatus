@@ -262,6 +262,8 @@ export const WORKSPACE_ROUTES = {
   "/api/telegram": "owner",
   "/api/telegram/bot": "owner",
   "/api/telegram/bot/agent": "owner",
+  // A host's alert key only (src/lib/telegram/bot/alertRoute.ts); the proxy passes exactly this POST to the handler's own guard.
+  "/api/telegram/bot/notify": "alert-key",
   "/api/telegram/reports": "owner",
   "/api/telemetry": "owner",
   "/api/timeline": "project",
