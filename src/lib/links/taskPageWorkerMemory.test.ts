@@ -9,6 +9,7 @@ const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
 const { TaskPageWorker } = await import("./taskPageWorker");
 const { captureProcessIdentity, processIdentityMayRun } = await import("@/lib/processIdentity");
 const { signalFixtureIdentity } = await import("@/lib/testing/fixtureProcess");
+const { privacyFailureOf } = await import("@/lib/memory/privacyFailure");
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const LESSON = "Keep the amber ledger readable for every later reader of the fixture";
@@ -101,5 +102,36 @@ test.skipIf(process.platform !== "linux")("shutdown waits for a guardian stalled
   } finally {
     if (guardian) signalFixtureIdentity(guardian, "SIGCONT");
     await worker.shutdown();
+  }
+}, 60_000);
+
+/** task-export guardians this test process started, by verified identity. */
+const taskExportGuardians = () => childPids(process.pid).filter(pid => {
+  try {
+    const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+    return argv.some(arg => arg.endsWith("helper-lease.mjs")) && argv.includes("task-export");
+  } catch { return false; }
+}).map(pid => captureProcessIdentity(pid));
+
+test.skipIf(process.platform !== "linux")("a privacy request that arrives while the shared worker shuts down is refused and leaves no helper process behind", async () => {
+  const { runPrivacyWork, shutdownTaskPageWorker } = await import("./taskPageWorker");
+  const before = taskExportGuardians();
+  const startedHere = () => taskExportGuardians().filter(identity => !before.some(known => known.pid === identity.pid));
+  try {
+    expect((await runPrivacyWork({ kind: "filter", value: `warm: ${LESSON}` })).value).toBe("warm: [learned rule]");
+    expect(taskExportGuardians()).toHaveLength(before.length + 1);
+    // A suite's teardown stops the shared worker while work it started is still
+    // running. That work reaches the pool during the wait for the old guardian.
+    const stopping = shutdownTaskPageWorker();
+    const late = runPrivacyWork({ kind: "filter", value: `late: ${LESSON}` }).then(() => "answered", error => privacyFailureOf(error));
+    await stopping;
+    expect(await late).toBe("worker-shutdown");
+    expect(startedHere()).toEqual([]);
+  } finally {
+    // Only on a regression: end the guardians this case started; each ends its worker's group.
+    const leaked = startedHere();
+    for (const identity of leaked) signalFixtureIdentity(identity, "SIGTERM");
+    for (const deadline = Date.now() + 10_000; leaked.some(identity => processIdentityMayRun(identity)) && Date.now() < deadline;) await Bun.sleep(50);
+    await shutdownTaskPageWorker();
   }
 }, 60_000);

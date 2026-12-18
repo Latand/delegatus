@@ -177,6 +177,7 @@ export function heldDeliveryOccurrences(
       ...(origin.channel ? { channel: origin.channel } : {}),
       ...(origin.kind === "agent" && origin.role ? { senderRole: origin.role } : {}),
       ...(origin.kind === "agent" && origin.project ? { senderProject: origin.project } : {}),
+      ...(origin.linkedSeat ? { linkedSeat: origin.linkedSeat } : {}),
       ...(origin.kind === "agent" && origin.conversationId ? { senderConversationId: origin.conversationId } : {}),
       ...(mandate ? { mandate } : {}),
       ...(delivery.clientMessageId ? { clientMessageId: delivery.clientMessageId } : {}),
@@ -187,7 +188,7 @@ export function heldDeliveryOccurrences(
 
 /** The wire shape of one occurrence: the join identity has done its work. */
 function wireOccurrence(occurrence: DeliveredMessageOccurrence): DeliveredMessageOccurrence {
-  const { textDigest, deliveredAt, origin, senderRole, senderProject, senderConversationId, selectedContext, mandate, channel } = occurrence;
+  const { textDigest, deliveredAt, origin, senderRole, senderProject, senderConversationId, linkedSeat, selectedContext, mandate, channel } = occurrence;
   return {
     textDigest,
     deliveredAt,
@@ -195,6 +196,7 @@ function wireOccurrence(occurrence: DeliveredMessageOccurrence): DeliveredMessag
     ...(channel ? { channel } : {}),
     ...(senderRole ? { senderRole } : {}),
     ...(senderProject ? { senderProject } : {}),
+    ...(linkedSeat ? { linkedSeat } : {}),
     ...(senderConversationId ? { senderConversationId } : {}),
     ...(selectedContext ? { selectedContext } : {}),
     ...(mandate ? { mandate } : {}),

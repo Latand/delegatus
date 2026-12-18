@@ -724,7 +724,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     if (process.platform === "linux") env.LLV_TEST_STARTUP_HOME = env.HOME;
     // The outer heavy gate retains its shared machine admission. Synthetic
     // stage tickets created inside a test belong only to that test's sandbox.
-    env.LLV_GATE_LOCK_DIR = path.join(privateRoot, "cpu-gate");
+    env.LLV_GATE_LOCK_DIR = path.resolve(privateRoot, "cpu-gate");
     mkdirSync(env.LLV_GATE_LOCK_DIR, { recursive: true });
     env.PATH = fileRunnerPath(env);
     env.NO_COLOR = "1"; env.FORCE_COLOR = "0";
