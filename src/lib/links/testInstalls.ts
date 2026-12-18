@@ -110,18 +110,35 @@ export function createLinkTestInstalls() {
   const captured = async (base: string, reset = true) => (await request(base, `/test/captured${reset ? "?reset=1" : ""}`)).body as unknown as Captured[];
 
   /** Execute the actual stage decoder/routes, with no branch or live install. */
-  function oldSource(): string {
-    const source = path.join(root, "source-c18ab355");
+  function oldSource(revision = "c18ab355"): string {
+    const source = path.join(root, `source-${revision}`);
     if (fs.existsSync(source)) return source;
+    const archivePath = `${source}.tar`;
     fs.mkdirSync(source);
-    // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness exporting a historical source revision.
-    const archive = spawnSync("git", ["archive", "c18ab355", "src", "bin", "tsconfig.json", "package.json"], { maxBuffer: 64 * 1024 * 1024 });
-    if (archive.status !== 0) throw new Error(`old source archive failed: ${archive.stderr.toString()}`);
-    // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness unpacking its isolated historical source.
-    const unpack = spawnSync("tar", ["-x", "-C", source], { input: archive.stdout });
-    if (unpack.status !== 0) throw new Error(`old source extraction failed: ${unpack.stderr.toString()}`);
-    fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(source, "node_modules"), "dir");
-    return source;
+    try {
+      const archivePaths = ["src", "bin", "tsconfig.json", "package.json"];
+      const fingerprints = "scripts/privacy-known-value-fingerprints.json";
+      // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness checking the historical tree for an import dependency.
+      const entry = spawnSync("git", ["ls-tree", "--name-only", revision, "--", fingerprints], { encoding: "utf8" });
+      if (entry.error) throw entry.error;
+      if (entry.status !== 0) throw new Error(`old source tree lookup failed: ${entry.stderr}`);
+      if (entry.stdout.trim() === fingerprints) archivePaths.push(fingerprints);
+      // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness exporting a historical source revision.
+      const archive = spawnSync("git", ["archive", `--output=${archivePath}`, revision, "--", ...archivePaths], { encoding: "utf8" });
+      if (archive.error) throw archive.error;
+      if (archive.status !== 0) throw new Error(`old source archive failed: ${archive.stderr}`);
+      // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness unpacking its isolated historical source.
+      const unpack = spawnSync("tar", ["-xf", archivePath, "-C", source], { encoding: "utf8" });
+      if (unpack.error) throw unpack.error;
+      if (unpack.status !== 0) throw new Error(`old source extraction failed: ${unpack.stderr}`);
+      fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(source, "node_modules"), "dir");
+      return source;
+    } catch (error) {
+      fs.rmSync(source, { recursive: true, force: true });
+      throw error;
+    } finally {
+      fs.rmSync(archivePath, { force: true });
+    }
   }
 
   /** A Claude transcript on A whose first prompt carries a canary, in a checkout of the linked repository. */

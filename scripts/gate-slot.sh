@@ -4,6 +4,17 @@
 # (docs/design/cpu-placement.md). The slot lock files are the ones the installed
 # /var/tmp/llv-gate uses, so both gates count against one set of slots.
 set -euo pipefail
+# Reject an ambiguous pool before recording, routing or taking a slot.
+if [[ ${1:-} != --wait && -n ${LLV_GATE_LOCK_DIR:-} ]]; then
+  absolute='^/'
+  if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
+    absolute='^([a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+([\\/]|$))'
+  fi
+  if [[ ! $LLV_GATE_LOCK_DIR =~ $absolute ]]; then
+    echo "gate-slot: LLV_GATE_LOCK_DIR must be an absolute path" >&2
+    exit 2
+  fi
+fi
 gate_bun=${LLV_GATE_BUN:-bun}
 if [[ -z ${LLV_GATE_BUN:-} && -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   gate_bun=/usr/local/bin/bun-container
@@ -118,6 +129,8 @@ run() {
     printf 'running\n' > "$LLV_GATE_WAIT_STARTED"
     unset LLV_GATE_WAIT_STARTED
   fi
+  # A nested worker has already passed this publication admission.
+  unset LLV_GATE_PUBLICATION_ADMIT_BY
   if [[ -n ${LLV_SIGNAL_SANDBOX:-} ]] && ! user_manager; then
     echo "gate-slot: no reachable systemd user manager, so no gate service with MemoryMax=${LLV_GATE_MEM:-14G}; running in a bounded leaf of this agent's own scope instead, under the agent's memory cap" >&2
     exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --namespace "$@"
@@ -172,7 +185,7 @@ if [[ $reuse_code != 75 ]]; then exit "$reuse_code"; fi
 # is then admitted and run on this machine as before. A saturation decision
 # is advisory: it skips no pressure, queue, slot or containment checks below.
 runner_client="$(dirname "${BASH_SOURCE[0]}")/gate-runner/client.ts"
-if [[ ${LLV_GATE_RUNNER:-} != off && ${NODE_ENV:-} != test && -f $runner_client && $(uname -s 2>/dev/null) == Linux ]] \
+if [[ ${LLV_GATE_RUNNER:-} != off && ( ${NODE_ENV:-} != test || -n ${LLV_GATE_WAIT_STARTED:-} ) && -f $runner_client && $(uname -s 2>/dev/null) == Linux ]] \
   && [[ -n ${LLV_GATE_RUNNER:-} || -n ${LLV_GATE_RUNNER_CONFIG:-} || -f "$(getent passwd "$(id -u)" | cut -d: -f6)/.config/delegatus/gate-runner.json" ]]; then
   runner_decision=$(mktemp "${TMPDIR:-/tmp}/gate-runner-decision.XXXXXXXX")
   # The client runs as a job so a TERM or INT sent to this shell reaches it:

@@ -104,6 +104,8 @@ export type SendRow = {
   parts: number;
   sentAt: string | null;
   errorCode: string | null;
+  cloneDispatchStarted: boolean;
+  cloneKeys: Record<string, string>;
 };
 
 /** Private durable inbound obligation. Completed rows remain as dedup tombstones. */
@@ -141,6 +143,47 @@ export type ApplyResult = {
   maxUpdateId: number | null;
   lastUpdateAt: string | null;
 };
+
+/** One group's opt-in and progress, in `settings` under `group_intake:<chat id>`. */
+export type GroupIntakeState = {
+  v?: 1;
+  enabled: boolean;
+  /** The newest message id stored from this group's history; the tail reads after it. */
+  cursor: number | null;
+  /** Epoch ms of the last tail read and of the last finished 24 h re-read. */
+  polledAt: number | null;
+  sweptAt: number | null;
+  /** A 24 h re-read in progress: its lower bound and the relay's next page. */
+  sweep: { since: string; startedAt: number; page: string | null } | null;
+  /** The earliest the next read of this group may start, after a refusal. */
+  notBefore: number | null;
+  /** The last refusal's reason code; never content. */
+  reason: string | null;
+};
+export const EMPTY_GROUP_INTAKE: GroupIntakeState = { enabled: false, cursor: null, polledAt: null, sweptAt: null, sweep: null, notBefore: null, reason: null };
+export type GroupIntakePacing = { notBefore: number; strikes: number; sweepRequests: number[]; lastRequestAt: number };
+/** One owner-history message in store units (seconds). */
+export type GroupHistoryMessage = {
+  messageId: number; date: number; editedAt: number | null; fromName: string | null; fromUsername: string | null;
+  kind: string; text: string | null; replyToMessageId: number | null; topicId: number | null; fileName: string | null;
+};
+export type GroupHistoryApplied = { inserted: number; updated: number; keptSent: number; maxMessageId: number | null };
+const GROUP_INTAKE_PREFIX = "group_intake:";
+const GROUP_INTAKE_PACING = "group_intake_pacing";
+const optionalInt = (value: unknown) => Number.isSafeInteger(value) ? value as number : null;
+function parseGroupIntake(raw: string): GroupIntakeState | null {
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    if (value?.v !== 1 || typeof value.enabled !== "boolean") return null;
+    const sweep = value.sweep as Record<string, unknown> | null | undefined;
+    return {
+      enabled: value.enabled, cursor: optionalInt(value.cursor), polledAt: optionalInt(value.polledAt), sweptAt: optionalInt(value.sweptAt),
+      sweep: sweep && typeof sweep.since === "string" && Number.isSafeInteger(sweep.startedAt) && (sweep.page === null || typeof sweep.page === "string")
+        ? { since: sweep.since, startedAt: sweep.startedAt as number, page: sweep.page as string | null } : null,
+      notBefore: optionalInt(value.notBefore), reason: typeof value.reason === "string" ? value.reason : null,
+    };
+  } catch { return null; }
+}
 
 const MEMBER_STATUSES: ReadonlySet<string> = new Set(["creator", "administrator", "member", "restricted", "left", "kicked"]);
 const CHAT_TYPES: ReadonlySet<string> = new Set(["private", "group", "supergroup", "channel"]);
@@ -322,6 +365,7 @@ export class TelegramBotStore {
         ["chats", "assigned_bot", "TEXT"], ["chats", "last_delivery", "TEXT"],
         ["sends", "bot_id", "TEXT"], ["sends", "bot_identity", "TEXT"], ["sends", "clone_sender_id", "TEXT"],
         ["sends", "resume_plan", "TEXT"], ["sends", "attempts", "TEXT NOT NULL DEFAULT '[]'"], ["sends", "clone_keys", "TEXT NOT NULL DEFAULT '{}'"],
+        ["sends", "clone_dispatch_started", "INTEGER NOT NULL DEFAULT 0"], ["sends", "retain_forever", "INTEGER NOT NULL DEFAULT 0"],
       ]) {
         const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
         if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -435,6 +479,128 @@ export class TelegramBotStore {
   setDocumentRoots(roots: readonly string[] | null): void {
     if (roots === null) this.db.query("DELETE FROM settings WHERE key = ?1").run("document_roots");
     else this.db.query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run("document_roots", JSON.stringify(roots));
+  }
+
+  /* ---- group intake through a paired clone's owner history --------------- */
+
+  /** Every group whose opt-in row exists, on or off, in chat id order. */
+  groupIntakes(): Array<{ chatId: string; state: GroupIntakeState }> {
+    return this.db.query<{ key: string; value: string }, [string]>("SELECT key, value FROM settings WHERE key LIKE ?1 ORDER BY key")
+      .all(`${GROUP_INTAKE_PREFIX}%`)
+      .flatMap((row) => {
+        const state = parseGroupIntake(row.value);
+        return state ? [{ chatId: row.key.slice(GROUP_INTAKE_PREFIX.length), state }] : [];
+      });
+  }
+
+  groupIntake(chatId: string): GroupIntakeState | null {
+    const row = this.db.query<{ value: string }, [string]>("SELECT value FROM settings WHERE key = ?1").get(GROUP_INTAKE_PREFIX + chatId);
+    return row ? parseGroupIntake(row.value) : null;
+  }
+
+  /** The operator's switch. Turning it off keeps the cursor, so turning it
+      on again resumes after the last stored message; a pass in flight sees
+      the switch inside its own write and drops its page. */
+  setGroupIntakeEnabled(chatId: string, enabled: boolean): GroupIntakeState {
+    return this.transaction(() => {
+      const next: GroupIntakeState = { ...(this.groupIntake(chatId) ?? EMPTY_GROUP_INTAKE), enabled };
+      if (!enabled) next.sweep = null;
+      this.writeGroupIntake(chatId, next);
+      return next;
+    });
+  }
+
+  /** Progress that changes no message, such as a refusal or a finished
+      empty page. Refused when the switch went off meanwhile. */
+  updateGroupIntake(chatId: string, patch: Partial<Omit<GroupIntakeState, "enabled" | "v">>): boolean {
+    return this.transaction(() => {
+      const current = this.groupIntake(chatId);
+      if (!current?.enabled) return false;
+      this.writeGroupIntake(chatId, { ...current, ...patch });
+      return true;
+    });
+  }
+
+  /**
+   * Stores one owner-history page as received messages, with its progress,
+   * in one transaction: a crash leaves both or neither. A row this
+   * installation already holds as sent (`out`) is never touched; a received
+   * row takes the newer text and edit time. Nothing is written when the
+   * group's switch went off while the page was in flight.
+   */
+  applyGroupHistory(chatId: string, messages: readonly GroupHistoryMessage[], patch: Partial<Omit<GroupIntakeState, "enabled" | "v">>, now: Date): GroupHistoryApplied | null {
+    return this.transaction(() => {
+      const current = this.groupIntake(chatId);
+      if (!current?.enabled) return null;
+      const counts: GroupHistoryApplied = { inserted: 0, updated: 0, keptSent: 0, maxMessageId: null };
+      const existing = this.db.query<{ direction: string; edited_at: number | null; text: string | null }, [string, number]>(
+        "SELECT direction, edited_at, text FROM messages WHERE chat_id = ?1 AND message_id = ?2");
+      const insert = this.db.query(`
+        INSERT INTO messages (chat_id, message_id, direction, date, edited_at, from_name, from_username, kind, text, reply_to_message_id, topic_id, file_name)
+        VALUES (?1, ?2, 'in', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`);
+      const update = this.db.query(`
+        UPDATE messages SET edited_at = ?3, text = ?4, kind = ?5, file_name = ?6
+        WHERE chat_id = ?1 AND message_id = ?2 AND direction = 'in'`);
+      let newest: number | null = null;
+      for (const message of messages) {
+        counts.maxMessageId = Math.max(counts.maxMessageId ?? message.messageId, message.messageId);
+        const held = existing.get(chatId, message.messageId);
+        if (held?.direction === "out") { counts.keptSent++; continue; }
+        const replyTo = message.replyToMessageId !== null && message.replyToMessageId === message.topicId ? null : message.replyToMessageId;
+        if (!held) {
+          insert.run(chatId, message.messageId, message.date, message.editedAt, message.fromName, message.fromUsername,
+            message.kind, message.text, replyTo, message.topicId, message.fileName);
+          counts.inserted++;
+          newest = Math.max(newest ?? message.date, message.date);
+        } else if (message.editedAt !== null && held.edited_at !== message.editedAt) {
+          update.run(chatId, message.messageId, message.editedAt, message.text, message.kind, message.fileName);
+          counts.updated++;
+        }
+      }
+      if (newest !== null) {
+        this.db.query(`UPDATE chats SET last_message_at = ?2 WHERE chat_id = ?1 AND (last_message_at IS NULL OR last_message_at < ?2)`)
+          .run(chatId, iso(newest));
+      }
+      this.writeGroupIntake(chatId, { ...current, ...patch });
+      if (counts.inserted) this.retainReceived(chatId, now);
+      return counts;
+    });
+  }
+
+  /** The received rows of one chat keep the store's bounds. Sent rows are
+      left as they are: this path never removes what an agent posted. */
+  private retainReceived(chatId: string, now: Date): void {
+    const cutoff = Math.floor(now.getTime() / 1000) - RETAIN_DAYS * 86_400;
+    this.db.query(`
+      DELETE FROM messages WHERE chat_id = ?1 AND direction = 'in' AND (date < ?2 OR message_id NOT IN (
+        SELECT message_id FROM messages WHERE chat_id = ?1 AND direction = 'in' ORDER BY date DESC, message_id DESC LIMIT ?3
+      ))
+    `).run(chatId, cutoff, RETAIN_MESSAGES);
+  }
+
+  /** Global pacing shared by every group: the persisted 429 wait and the
+      sweep request times, so a restart keeps both. */
+  groupIntakePacing(): GroupIntakePacing {
+    const row = this.db.query<{ value: string }, [string]>("SELECT value FROM settings WHERE key = ?1").get(GROUP_INTAKE_PACING);
+    try {
+      const value = row ? JSON.parse(row.value) as Partial<GroupIntakePacing> : {};
+      return {
+        notBefore: Number.isSafeInteger(value.notBefore) ? value.notBefore! : 0,
+        strikes: Number.isSafeInteger(value.strikes) ? value.strikes! : 0,
+        sweepRequests: Array.isArray(value.sweepRequests) ? value.sweepRequests.filter(Number.isSafeInteger) : [],
+        lastRequestAt: Number.isSafeInteger(value.lastRequestAt) ? value.lastRequestAt! : 0,
+      };
+    } catch { return { notBefore: 0, strikes: 0, sweepRequests: [], lastRequestAt: 0 }; }
+  }
+
+  setGroupIntakePacing(pacing: GroupIntakePacing): void {
+    this.db.query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(GROUP_INTAKE_PACING, JSON.stringify(pacing));
+  }
+
+  private writeGroupIntake(chatId: string, state: GroupIntakeState): void {
+    this.db.query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(GROUP_INTAKE_PREFIX + chatId, JSON.stringify({ ...state, v: 1 }));
   }
 
   /* ---- intake ----------------------------------------------------------- */
@@ -582,6 +748,12 @@ export class TelegramBotStore {
     this.db.query("UPDATE sends SET chat_id = ?2 WHERE chat_id = ?1").run(fromChatId, toChatId);
     this.db.query("INSERT OR IGNORE INTO chat_bots(chat_id, bot_id, value_json) SELECT ?2, bot_id, value_json FROM chat_bots WHERE chat_id=?1").run(fromChatId, toChatId);
     this.db.query("DELETE FROM chat_bots WHERE chat_id=?").run(fromChatId);
+    /* The opt-in follows the group; message ids restart, so its progress does not. */
+    const intake = this.groupIntake(fromChatId);
+    if (intake) {
+      this.db.query("DELETE FROM settings WHERE key = ?1").run(GROUP_INTAKE_PREFIX + fromChatId);
+      if (!this.groupIntake(toChatId)) this.writeGroupIntake(toChatId, { ...EMPTY_GROUP_INTAKE, enabled: intake.enabled });
+    }
   }
 
   /** Keeps the newest {@link RETAIN_MESSAGES} of each chat and nothing older
@@ -595,7 +767,7 @@ export class TelegramBotStore {
         ))
       `);
       for (const chatId of chatIds) prune.run(chatId, cutoff, bounds.messages);
-      this.db.query("DELETE FROM sends WHERE created_at < ?1").run(new Date(cutoff * 1000).toISOString());
+      this.db.query("DELETE FROM sends WHERE created_at < ?1 AND retain_forever = 0").run(new Date(cutoff * 1000).toISOString());
     });
   }
 
@@ -603,6 +775,10 @@ export class TelegramBotStore {
 
   chats(): ChatRow[] {
     return this.db.query<SqlChat, []>(`${CHAT_SELECT} ORDER BY COALESCE(c.last_message_at, c.last_post_at, c.first_seen_at) DESC, c.chat_id`).all().map(chatFromSql);
+  }
+
+  assignedBot(chatId: string): string | null {
+    return this.db.query<{ assigned_bot: string | null }, [string]>("SELECT assigned_bot FROM chats WHERE chat_id=?").get(chatId)?.assigned_bot ?? null;
   }
 
   chat(chatId: string): ChatRow | null {
@@ -681,19 +857,67 @@ export class TelegramBotStore {
 
   /* ---- sends ------------------------------------------------------------ */
 
+  /** Retired approvals recorded the original key but dispatched under a separate one.
+      Only the current caller and destination may recover the confirmed receipt. */
+  retiredDocumentReceipt(conversationId: string | null, clientRequestId: string, chatId: string): SendRow | "uncertain" | null {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_send_confirmations'").get()) return null;
+    const approvals = this.db.query<{ id: string; chat_id: string }, [string | null, string]>(`
+      SELECT id, json_extract(value_json, '$.chatId') AS chat_id FROM file_send_confirmations
+      WHERE json_extract(value_json, '$.kind') = 'document'
+        AND json_extract(value_json, '$.options.conversationId') IS ?1
+        AND json_extract(value_json, '$.options.clientRequestId') = ?2
+        AND json_extract(value_json, '$.state') IN ('approved', 'sent', 'uncertain')
+      LIMIT 2
+    `).all(conversationId, clientRequestId);
+    if (approvals.length === 0) return null;
+    const caller = conversationId ?? "unidentified";
+    const original = this.sendRow(`document:${caller}`, clientRequestId);
+    if (original?.state === "sent" && original.chatId === chatId) return original;
+    const [approval] = approvals;
+    if (!approval || approvals.length !== 1 || approval.chat_id !== chatId) return "uncertain";
+    const receipt = this.sendRow(`confirmed-document:${caller}`, `file-confirmation:${approval.id}`);
+    if (receipt?.state !== "sent" || receipt.chatId !== chatId || !receipt.sentAt
+      || receipt.parts !== 1 || receipt.messageIds.length !== 1 || (receipt.messageIds[0] ?? 0) <= 0) return "uncertain";
+    return receipt;
+  }
+
   /** Claims a send key. A new key, or one whose earlier attempt failed with
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
-  claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
+  claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string,
+    options: { retryUnsentPending?: boolean; retainForever?: boolean; preservePlan?: boolean; resumeClonePending?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
+      // A pending send through a paired clone can be asked again: Celestia
+      // deduplicates by the recorded key. The row is handed back unchanged so
+      // its keys, sender and plan stay the ones the first attempt used.
+      if (options.resumeClonePending === true && existing?.state === "pending" && existing.chatId === chatId
+        && existing.botId?.startsWith("clone:") && existing.cloneSenderId?.startsWith("clone:")
+        && (resumePlan === undefined || existing.resumePlan === resumePlan))
+        return { claimed: true as const, resume: existing };
+      const resumeUnsent = options.retryUnsentPending === true && existing?.state === "pending"
+        && !existing.cloneDispatchStarted && existing.botId !== null && existing.cloneSenderId !== null && existing.chatId === chatId
+        && (resumePlan === undefined || existing.resumePlan === resumePlan);
+      const restartUnselected = options.retryUnsentPending === true && existing?.state === "pending"
+        && !existing.cloneDispatchStarted && existing.botId === null && existing.cloneSenderId === null && existing.chatId === chatId
+        && (resumePlan === undefined || existing.resumePlan === resumePlan);
       const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
         && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
+      // Another writer may have picked a plan and recorded a refusal while
+      // this caller was rendering. A retry of that key keeps the first plan.
+      if (options.preservePlan && existing?.state === "failed" && existing.resumePlan !== null
+        && (existing.chatId !== chatId || existing.resumePlan !== resumePlan))
+        return { claimed: false as const, row: existing };
       if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
         return { claimed: false as const, row: existing! };
-      if (existing && !resume && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
+      if (existing && !resume && !resumeUnsent && !restartUnselected && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
+      if (resumeUnsent) {
+        this.db.query("UPDATE sends SET retain_forever = MAX(retain_forever, ?3) WHERE caller_key=?1 AND client_request_id=?2")
+          .run(callerKey, clientRequestId, options.retainForever ? 1 : 0);
+        return { claimed: true as const, resume: existing! };
+      }
       this.db.query(`
-        INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at, resume_plan) VALUES (?1, ?2, 'pending', ?3, ?4, ?5)
+        INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at, resume_plan, retain_forever) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)
         ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state = 'pending', chat_id = ?3, error_code = NULL,
           message_ids = CASE WHEN sends.error_code = 'rate_limited' THEN sends.message_ids ELSE '[]' END,
           parts = CASE WHEN sends.error_code = 'rate_limited' THEN sends.parts ELSE 0 END,
@@ -702,8 +926,9 @@ export class TelegramBotStore {
           clone_sender_id = CASE WHEN sends.error_code = 'rate_limited' THEN sends.clone_sender_id ELSE NULL END,
           attempts = CASE WHEN sends.error_code = 'rate_limited' THEN sends.attempts ELSE '[]' END,
           clone_keys = CASE WHEN sends.error_code = 'rate_limited' THEN sends.clone_keys ELSE '{}' END,
-          resume_plan = CASE WHEN sends.error_code = 'rate_limited' THEN sends.resume_plan ELSE excluded.resume_plan END
-      `).run(callerKey, clientRequestId, chatId, now.toISOString(), resumePlan ?? null);
+          resume_plan = CASE WHEN sends.error_code = 'rate_limited' THEN sends.resume_plan ELSE excluded.resume_plan END,
+          clone_dispatch_started = 0, retain_forever = MAX(sends.retain_forever, excluded.retain_forever)
+      `).run(callerKey, clientRequestId, chatId, now.toISOString(), resumePlan ?? null, options.retainForever ? 1 : 0);
       return { claimed: true as const, ...(resume ? { resume } : {}) };
     });
   }
@@ -735,16 +960,30 @@ export class TelegramBotStore {
     }
   }
 
+  /** How many send rows one caller key opened after `since`, and the earliest
+      of them: the alert route's rate bound, which a restart cannot reset. */
+  sendsSince(callerKey: string, since: Date): { count: number; earliest: string | null } {
+    const row = this.db.query<{ count: number; earliest: string | null }, [string, string]>(
+      "SELECT COUNT(*) AS count, MIN(created_at) AS earliest FROM sends WHERE caller_key = ?1 AND created_at > ?2",
+    ).get(callerKey, since.toISOString());
+    return { count: row?.count ?? 0, earliest: row?.earliest ?? null };
+  }
+
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
-    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string }, [string, string]>(
-      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
+    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number; clone_keys: string }, [string, string]>(
+      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started, clone_keys FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
     ).get(callerKey, clientRequestId);
     if (!row) return null;
     let messageIds: number[] = [];
     try { messageIds = (parseSqliteJson(row.message_ids, this.db) as unknown[]).filter((value): value is number => Number.isSafeInteger(value)); } catch { /* none */ }
     return { botId: row.bot_id, botIdentity: row.bot_identity ? parseSqliteJson(row.bot_identity, this.db) as SendRow["botIdentity"] : null,
       cloneSenderId: row.clone_sender_id, resumePlan: row.resume_plan, attempts: parseSqliteJson(row.attempts, this.db) as SendRow["attempts"],
-      state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code };
+      state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code,
+      cloneDispatchStarted: row.clone_dispatch_started !== 0, cloneKeys: parseSqliteJson(row.clone_keys, this.db) as Record<string, string> };
+  }
+
+  retainSendForever(callerKey: string, clientRequestId: string): void {
+    this.db.query("UPDATE sends SET retain_forever=1 WHERE caller_key=?1 AND client_request_id=?2").run(callerKey, clientRequestId);
   }
 
   /** Identifies settled legacy receipts so callers can preserve them while

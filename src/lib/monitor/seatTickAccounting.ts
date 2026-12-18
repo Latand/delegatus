@@ -104,6 +104,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
         && (!string(state.lastTaskWakeAt) || !Number.isFinite(Date.parse(state.lastTaskWakeAt)))) return null;
       if (state.wakeDecidedSince !== undefined && state.wakeDecidedSince !== null
         && (typeof state.wakeDecidedSince !== "string" || !Number.isFinite(Date.parse(state.wakeDecidedSince)))) return null;
+      if (state.quotaAlarmPending !== undefined && typeof state.quotaAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmPending !== undefined && typeof state.checkErrorAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmVersion !== undefined && (!Number.isSafeInteger(state.checkErrorAlarmVersion) || state.checkErrorAlarmVersion < 0)) return null;
       if (state.catchUpProgress !== undefined && state.catchUpProgress !== null) {
@@ -146,6 +147,9 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
             && (!Array.isArray(wake.commit.acknowledgmentLines) || !wake.commit.acknowledgmentLines.every(item => item && string(item.key) && string(item.line))))
           || (wake.commit.itemLines !== undefined
             && (!Array.isArray(wake.commit.itemLines) || !wake.commit.itemLines.every(item => item && string(item.version) && string(item.line))))
+          || (wake.commit.urgentLegatus !== undefined
+            && (!string(wake.commit.urgentLegatus?.project) || !string(wake.commit.urgentLegatus?.conversationId)
+              || (wake.commit.urgentLegatus.senderEpoch !== undefined && !integer(wake.commit.urgentLegatus.senderEpoch))))
           || (wake.commit.formPage !== undefined && !validFormPage(wake.commit.formPage))
           || (wake.commit.itemsShown !== undefined
             && (!Array.isArray(wake.commit.itemsShown) || !wake.commit.itemsShown.every(string)))
@@ -788,7 +792,7 @@ export class SeatTickAccounting {
       let evicted: string | null = null;
       if (retired.length >= SEAT_TICK_RETIRED_WAKE_LIMIT) {
         const index = retired.findIndex((entry) => {
-          if (entry.wake.dispatch?.state === "active") return false;
+          if (entry.wake.dispatch?.state === "active" || entry.wake.commit.urgentLegatus) return false;
           const prepared = Date.parse(entry.wake.preparedAt ?? entry.retiredAt);
           return Number.isFinite(prepared) && evictPreparedAtOrBefore !== undefined && prepared <= evictPreparedAtOrBefore;
         });

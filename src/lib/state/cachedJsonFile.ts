@@ -21,7 +21,7 @@ export function fileRevision(file: string): string | null {
   return token;
 }
 
-function fileToken(file: string, strict: boolean): string | null {
+export function fileToken(file: string, strict = false): string | null {
   try {
     const revision = fileRevision(file);
     return revision === null ? null : `${file}\0${revision}`;

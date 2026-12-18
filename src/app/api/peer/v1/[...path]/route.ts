@@ -143,9 +143,9 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         let waited = false;
         const seatStep = result.agreed ? linkStoreStep("seat-part", () => {
           const live = waited ? linkedPeer("grant", current.id) : freshLink;
-          return live && live.install === freshLink.install ? seatMessagesPart(live) : { v: 1 as const };
-        }, () => { waited = true; }) : { v: 1 as const };
-        (result.body as Record<string, unknown>).sm = seatStep instanceof Promise ? await seatStep : seatStep;
+          return seatMessagesPart(live && live.install === freshLink.install ? live : null);
+        }, () => { waited = true; }) : { sm: { v: 1 as const } };
+        Object.assign(result.body, seatStep instanceof Promise ? await seatStep : seatStep);
         // A wait for the store yields: the answer leaves only while the grant
         // and the sharing it was built under still hold.
         if (waited) {

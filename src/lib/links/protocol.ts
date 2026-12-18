@@ -283,7 +283,7 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{
   const messages = wire.sm as import("./seatMessages").SeatMessagePart | undefined;
   const messageMoved = agreed && messages && (messages.out?.length || messages.ack?.length) ? await linkStoreStep("seat-messages", () => {
     const messageLink = linkedPeer("grant", grant.id);
-    return messageLink ? acceptSeatMessages(messageLink, messages) : 0;
+    return messageLink ? acceptSeatMessages(messageLink, messages, wire.smAuthors) : 0;
   }) : 0;
   let agentAck: string | null | undefined;
   if (agreed && pushAgents !== undefined) {

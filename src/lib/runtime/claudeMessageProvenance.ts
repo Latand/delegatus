@@ -85,6 +85,7 @@ function entryProvenance(
       ...(entry.origin.kind === "operator" && messageChannel(entry.origin.channel) ? { channel: entry.origin.channel } : {}),
       ...(role ? { senderRole: role } : {}),
       ...(entry.origin.kind === "agent" && entry.origin.project ? { senderProject: entry.origin.project } : {}),
+      ...(entry.origin.linkedSeat ? { linkedSeat: entry.origin.linkedSeat } : {}),
       ...(entry.origin.kind === "agent" && entry.origin.conversationId ? { senderConversationId: entry.origin.conversationId } : {}),
       ...(entry.origin.kind === "operator" && entry.selectedContext ? { selectedContext: entry.selectedContext } : {}),
       ...(submissionId ? { submissionId } : {}),

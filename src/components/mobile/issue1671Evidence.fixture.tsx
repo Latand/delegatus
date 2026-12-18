@@ -16,7 +16,7 @@ import { setLogFeedDependenciesForTests } from "@/components/logFeedDependencies
 import type { LogTailState } from "@/hooks/useLogTail";
 import { createRoot } from "react-dom/client";
 
-import { asksYouFixtureLines, asksYouFixtureSetting, reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
+import { reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
 import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
@@ -720,8 +720,6 @@ const ICONS_SCENE = new URLSearchParams(location.search).has("icons");
    operator (one in English, one in Ukrainian) and their lines in the seat's
    report log. Every other scene answers the switch off. */
 const ASKS_SCENE = new URLSearchParams(location.search).has("asks");
-const asksSetting = { enabled: ASKS_SCENE };
-const asksLines: Array<{ conversationId: string; path: string; role: string | null; title: string; gist: string; minutesAgo: number }> = [];
 const STAGE_AGENT = new URLSearchParams(location.search).get("stage-agent");
 /* `?stage-place=1`: «lane-decision» ran «implement» in the cloud, and «review» moved to this machine with its cause. */
 const STAGE_PLACE = new URLSearchParams(location.search).has("stage-place");
@@ -996,7 +994,6 @@ if (KANBAN) {
         operatorAsk: { id: `ask:${conversationId}:fixture`, messageAt, gist },
         durableLineage: { kind: "spawn", role, parentConversationId: null, reviewsConversationId: null, memberships: [] },
       });
-      asksLines.push({ conversationId, path, role, title, gist, minutesAgo });
       return path;
     };
     const cache = asked("Choose the cache eviction policy", "builder", "Evict by size or by age? Say which and I finish the migration.", 4);
@@ -1032,6 +1029,17 @@ if (KANBAN) {
       kanbanTask("t-owed", "assigned", "Tell the reviewer the flake is fixed", { assignments: [kanbanAssign(owed)] }),
       kanbanTask("t-cleared", "assigned", "Pick the log retention for the stage box", { assignments: [kanbanAssign(cleared)] }),
     );
+    /* The cleared card carries a lane with a PR link, and a plain working card
+       carries the same lane shape with no Dismiss or Undo: the pair that shows
+       whether the Undo takes width from the lines above it. */
+    const plain = reason("Keep the stage box logs tidy", {});
+    kanbanTasks.push(kanbanTask("t-plain", "assigned", "Keep the stage box logs tidy", { assignments: [kanbanAssign(plain)] }));
+    for (const [id, task, pr] of [["lane-cleared", "t-cleared", 4225], ["lane-plain", "t-plain", 4226]] as const) {
+      kanbanPipelines.push(kanbanLane(id, task === "t-cleared" ? "Test processes never stay orphaned" : "Keep the stage box logs tidy", [task], "running", [
+        { id: "implement", state: "passed", ago: 3_000 }, { id: "review", state: "running", ago: 420, role: "reviewer" },
+      ]));
+      kanbanLinks.pipelines[id] = prLinks(pr);
+    }
     /* At its account's limit: it keeps its words and asks nothing. */
     const walled = kanbanConversation("Summarize the week's review findings", "working", 1_200);
     Object.assign(kanbanFiles.find((entry) => entry.path === walled)!, { rateLimit: { source: "account", accountId: "main", window: "session", resetAt: now + 40 * 60 } });
@@ -1281,6 +1289,10 @@ if (ROTATION && fm.confirmed) {
   kanbanFiles.push(fmTarget); fmApply();
 }
 const WALK_MARKER = new URLSearchParams(location.search).has("walk");
+/* `?roles=1` (docs/design/onboarding-v2.md §12.5): the setup guide's Roles step on the phone. `/api/roles` is the
+   driver's own server, the real route over a private state directory, so Continue writes a real mapping. The fixture's
+   accounts stand as they are: Claude signed in, Codex with no account. */
+const ROLES_SCENE = new URLSearchParams(location.search).has("roles");
 
 /* The Overview's projects: keys the way a repository resolves (opaque, read by
    nobody; assembled so no hex run sits in the source), and the names the rail
@@ -1727,20 +1739,18 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(kanbanTasks as Array<{ id: string }>).map((task) => [task.id, "task"] as const),
       ...kanbanPipelines.map((pipeline) => [pipeline.id, "pipeline"] as const),
     ]);
-    return json(reportLogFixturePage(url, { project: PROJECT, github: "example/atlas", enabled: bridgeSetting.enabled, knownCards: known, asks: asksYouFixtureLines(now * 1_000, asksLines) }));
-  }
-  /* "Asks you": the installation's switch and this month's spend. */
-  if (url.pathname === "/api/asks-you") {
-    if (method === "PUT") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { enabled?: unknown };
-      if (typeof body.enabled === "boolean") asksSetting.enabled = body.enabled;
-    }
-    return json({ ok: true, ...asksYouFixtureSetting(asksSetting.enabled) });
+    return json(reportLogFixturePage(url, { project: PROJECT, github: "example/atlas", enabled: bridgeSetting.enabled, knownCards: known }));
   }
   if (KANBAN && url.pathname === "/api/tasks" && method === "GET") return json({ tasks: kanbanTasks });
   /* #2166 §3.8 (`&walk=1`): an install whose onboarding marker has never run
      the interface walk. What the walk writes is kept in sessionStorage, so a
      reload reads it back as the server would. */
+  if (ROLES_SCENE && url.pathname === "/api/roles") return serverFetch(url.pathname, init);
+  /* A guide already closed once, with Accounts settled: it opens only when the driver asks, and keeps every step it is told. */
+  if (ROLES_SCENE && url.pathname === "/api/onboarding") {
+    const marker = { schemaVersion: 1, completedAt: null, dismissedAt: iso(600), reason: null, steps: { engines: "done" }, lastHealth: null, walk: "done" };
+    return json(method === "PUT" ? { marker } : { marker, legacyState: false, seatTickCheckMinutes: 5, hostPlatform: "linux" });
+  }
   if (WALK_MARKER && url.pathname === "/api/onboarding") {
     const stored = sessionStorage.getItem("evidence-walk");
     const marker = { schemaVersion: 1, completedAt: iso(120), dismissedAt: null, reason: null, steps: {}, lastHealth: null, walk: stored === "done" || stored === "skipped" ? stored : null };

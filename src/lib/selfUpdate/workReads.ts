@@ -89,7 +89,11 @@ function parseReads(output: string): ObservedReads {
  * The worker reads the state the Viewer already migrated and never migrates
  * it itself, so it does not inherit an owner that holds the release fence.
  */
-export async function readWorkOffThread(options: { launch?: WorkReadsLaunch; timeoutMs?: number } = {}): Promise<ObservedReads> {
+export function readWorkOffThread(options: { launch?: WorkReadsLaunch; timeoutMs?: number } = {}): Promise<ObservedReads> {
+  return runWorkReader(options, parseReads);
+}
+
+export async function runWorkReader<T>(options: { launch?: WorkReadsLaunch; timeoutMs?: number }, parse: (output: string) => T): Promise<T> {
   const launch = options.launch ?? workReadsWorkerLaunch();
   const timeoutMs = options.timeoutMs ?? WORK_READS_TIMEOUT_MS;
   /* Leased: the worker ends with this Viewer however it exits, and a
@@ -100,7 +104,7 @@ export async function readWorkOffThread(options: { launch?: WorkReadsLaunch; tim
     env: { ...process.env, ...(process.env[STATE_OWNER_ENV] ? { [STATE_OWNER_ENV]: "tool" } : {}) },
   }, undefined, { stdout: "pipe", stderr: "inherit", followRelease: false });
   const stdout = child.stdout!;
-  return new Promise<ObservedReads>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     let output = "";
     const timeout = setTimeout(() => {
       endLeasedHelper(child);
@@ -117,7 +121,7 @@ export async function readWorkOffThread(options: { launch?: WorkReadsLaunch; tim
       clearTimeout(timeout);
       try {
         if (code !== 0) throw new Error(`the work reads worker exited with ${code ?? signal}`);
-        resolve(parseReads(output));
+        resolve(parse(output));
       } catch (error) {
         reject(error);
       }

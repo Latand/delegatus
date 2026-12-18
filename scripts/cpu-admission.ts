@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { cpuPressurePolicy } from "../src/lib/runtime/cpuPressure";
 import { GateCpuPressure } from "../src/lib/runtime/gateCpuPressure";
-import { ACTIVE_GATE_PREFIX, cgroupScopeContainsUnit, inheritedCpuSlot, cpuAdmissionFile, CpuAdmissionQueue, CPU_QUEUE_SPACING_MS, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_STALE_GRACE_MS, CPU_QUEUE_UNPOLLED_MS, PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../src/lib/runtime/cpuAdmission";
+import { ACTIVE_GATE_PREFIX, cgroupScopeContainsUnit, configuredGateLockDirectory, DEFAULT_GATE_LOCK_DIRECTORY, inheritedCpuSlot, cpuAdmissionFile, CpuAdmissionQueue, CPU_QUEUE_SPACING_MS, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_STALE_GRACE_MS, CPU_QUEUE_UNPOLLED_MS, PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../src/lib/runtime/cpuAdmission";
 import { reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuQueueDetail, ordinal } from "../src/lib/runtime/cpuQueueText";
 import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited, signalSandboxContext } from "../src/lib/runtime/signalSandboxContext";
@@ -16,6 +16,7 @@ import type { ProcessIdentity } from "../src/lib/processIdentity";
 const policy = cpuPressurePolicy();
 const pressure = new GateCpuPressure(policy ? { ...policy, releaseAfterMs: Number(process.env.LLV_GATE_PSI_RELEASE_SECONDS ?? 10) * 1000 } : null);
 const [mode, key, pid, extra] = process.argv.slice(2);
+const dir = configuredGateLockDirectory(process.env.LLV_GATE_LOCK_DIR) ?? DEFAULT_GATE_LOCK_DIRECTORY;
 // Only a claim names a slot. Wrappers from #3353 up to #4174 pass their queue
 // start (epoch seconds) after `--wait key pid`; managed callers route those
 // wrappers to this helper, so a wait ignores the argument.
@@ -104,7 +105,6 @@ if (claimSlot && (portable ? claimSlot !== "portable" : !/^[1-9]\d*$/.test(claim
   throw new Error("invalid heavy command slot");
 }
 const flock = Bun.which("flock");
-const dir = process.env.LLV_GATE_LOCK_DIR ?? "/var/tmp";
 const capLock = (slot: number, cap: number) => `llv-heavy-gate.slot${slot}.cap${cap}.lock`;
 const transitionedGatePrefix = ACTIVE_GATE_PREFIX + "command:bounded:drained:";
 // Byte identities of the unmarked launch paths supported at cutover.
@@ -122,7 +122,7 @@ const historicalHookWrappers = new Set([
 let lockFd: ReturnType<typeof nativeSlotLock> | undefined;
 let clockTicks: number | undefined;
 function locked(file: string): boolean {
-  const filename = path.join(dir, file);
+  const filename = `${dir}/${file}`;
   // Observers share the lock. Only an exclusive holder counts as ownership,
   // even if a wait probe overlaps the final claim's capacity check.
   if (flock) {
@@ -286,8 +286,11 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
     }
     return !retirements.has(`${path.basename(launcher)}:${born}`);
   };
-  const samePool = (candidate: string | undefined, cwd: string): boolean => {
-    try { return fs.realpathSync(path.resolve(cwd, candidate || "/var/tmp")) === pool; }
+  const samePool = (candidate: string | undefined, uncertain = false): boolean => {
+    // A legacy relative value proves neither membership nor exemption.
+    // Count it conservatively when looking for possible occupied slots.
+    if (candidate && !path.isAbsolute(candidate)) return uncertain;
+    try { return fs.realpathSync(candidate || DEFAULT_GATE_LOCK_DIRECTORY) === pool; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
@@ -308,9 +311,9 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       ? command.slice(2) : command;
     if (!isBun(hookCommand[0]) || !isHookParent(hookCommand, readCwd(hook)) ||
       readStat(hook)[1] !== path.basename(parent) || fs.readFileSync(path.join(hook, "cgroup"), "utf8") !== membership) return undefined;
-    const cwd = readCwd(hook)();
     const env = readEnvironment(hook);
-    if (!samePool(env("LLV_GATE_LOCK_DIR"), cwd) || env("LLV_GATE_SLOT_LEASE") !== undefined) return undefined;
+    if (!samePool(env("LLV_GATE_LOCK_DIR")) || env("LLV_GATE_SLOT_LEASE") !== undefined) return undefined;
+    const cwd = readCwd(hook)();
     const script = fs.realpathSync(path.resolve(cwd, hookCommand[1]!));
     for (const pid of childrenOf(hook)) {
       const gate = path.join(proc, pid);
@@ -360,7 +363,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       const recordedArgs = argv[4] === "--manifest" && argv[6] === "--" ? argv.slice(7) : argv.slice(4);
       const hook = command[2] === "--in-cpu-scope" && path.basename(command[1] ?? "") === "gate-slot.sh" ? command.slice(3) : command;
       if (JSON.stringify(recordedArgs) !== JSON.stringify(hook) || JSON.stringify(hook) !== JSON.stringify(phase.command) ||
-        !isHookParent(hook, readCwd(base)) || !samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"), readCwd(base)())) return false;
+        !isHookParent(hook, readCwd(base)) || !samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"))) return false;
       if (!epoch || (history ??= queue.legacyGateHistory(epoch)).retirements.has(phase.wrapper.startIdentity)) return false;
       return { runId: phase.runId, proofFile: file, wrapper: phase.wrapper, recorder: phase.recorder, scope: phase.scope };
     } catch { return false; }
@@ -403,7 +406,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
     const cwd = readCwd(base);
     const hook = isHookParent(command, cwd);
     if (!hook && !hookBootstrap(command, cwd)) return false;
-    if (!samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"), cwd())) return false;
+    if (!samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"))) return false;
     const runner = fs.realpathSync(path.resolve(cwd(), argv[1]!));
     const explicitlyBypassed = Boolean(hook && wrapperBypassed(base));
     // A recorder-backed wrapper must prove its own waiter. Nested runners
@@ -462,7 +465,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       if (env("LLV_OWNED_TEST_RUN_CGROUP") !== group) return true;
       const membership = fs.readFileSync(path.join(member, "cgroup"), "utf8").split("\n");
       if (!membership.includes(`0::${group}`) && !membership.includes(`0::${group}/entry-${child}`)) return true;
-      return samePool(env("LLV_GATE_LOCK_DIR"), readCwd(member)());
+      return samePool(env("LLV_GATE_LOCK_DIR"), true);
     });
   };
   const readCandidate = (entry: string, services: string[], inspectService = false) => {
@@ -475,7 +478,6 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       if (["Z", "X", "x"].includes(fields[0]!)) return false;
       const identity = `${entry}:${fields[19]}`;
       if (waiting.has(identity) || (script === "gate-slot.sh" && argv[2] !== "--in-cpu-scope" && owner.startIdentity === identity)) return false;
-      const cwd = readCwd(base);
       if (script === "owned-runner.ts" && argv[2] === "--service") {
         if (!inspectService) { services.push(entry); return false; }
         // The user manager's supervisor has a clean environment. Its private
@@ -484,7 +486,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
         try {
           const launch = JSON.parse(fs.readFileSync(path.join(base, "root", argv[3]!), "utf8"));
           if (!serviceCouldUsePool(base, argv[1]!, argv[3]!)) return false;
-          return samePool(launch.env.LLV_GATE_LOCK_DIR, launch.cwd);
+          return samePool(launch.env.LLV_GATE_LOCK_DIR, true);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           return serviceCouldUsePool(base, argv[1]!, argv[3]!);
@@ -500,8 +502,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
             isHookRunner(launch, runnerBase)) return false;
         }
       }
-      const candidate = readEnvironment(base)("LLV_GATE_LOCK_DIR");
-      return samePool(candidate, candidate && !path.isAbsolute(candidate) ? cwd() : "/");
+      return samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"), true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true;
       // A live supervisor whose metadata cannot be read is uncertain.
@@ -579,15 +580,31 @@ const checkOwner = () => {
   if (cpuOwnerStatus(owner) === "dead" || cpuOwnerExited(owner)) cancel();
 };
 process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
+class PublicationAdmissionExpired extends Error {}
 const parentGuard = setInterval(checkOwner, 100);
 async function serveQueue(queue: CpuAdmissionQueue) {
   if (mode === "--release-slot") {
     await lockWait(() => queue.releaseGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, JSON.stringify(owner)));
     return;
   }
+  const admitBy = Number(process.env.LLV_GATE_PUBLICATION_ADMIT_BY ?? Infinity);
+  if (process.env.LLV_GATE_PUBLICATION_ADMIT_BY !== undefined && (!Number.isSafeInteger(admitBy) || admitBy <= 0)) {
+    throw new Error("publication CPU admission deadline must be a positive Unix timestamp in milliseconds");
+  }
+  const lane = process.env.LLV_GATE_LANE_ID, head = process.env.LLV_GATE_PUSH_HEAD;
+  const publication = Number.isFinite(admitBy) && lane && head && /^[a-f0-9]{40}$/i.test(head)
+    ? JSON.stringify([lane, head.toLowerCase()]) : undefined;
+  const checkDeadline = () => {
+    if (Date.now() >= admitBy) {
+      queue.cancelWaitingCommand(key!, owner);
+      throw new PublicationAdmissionExpired();
+    }
+  };
   const check = async () => {
+    checkDeadline();
     checkOwner();
     const reason = await pressure.check();
+    checkDeadline();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
     if (mode === "--claim" && !claimSlot) {
@@ -604,10 +621,11 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     if (mode === "--claim" && (full || legacyBlocks())) return { reason, wait: null, slotBlocked: true };
     checkOwner();
     const gate = {
-      lastBeforeProbe, cap: configuredSlots, occupiedSlots: full ? undefined : capacity.busy,
+      lastBeforeProbe, cap: configuredSlots, publication, occupiedSlots: full ? undefined : capacity.busy,
       firstSlotOnly, firstSlotBusy: capacity.firstSlotBusy,
       slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
     };
+    checkDeadline();
     const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gate);
     if (mode === "--wait" && process.env.LLV_GATE_RECORD_WAIT_ONLY &&
       queue.waitingGateTickets().some(ticket => ticket.key === key)) {
@@ -655,7 +673,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
         if (cap === undefined) break;
         const { waitedMs, stalledMs } = queue.slotWait(key!);
         if (cap === "legacy-drain" && waitedMs > CPU_QUEUE_MAX_WAIT_MS + CPU_QUEUE_STALE_GRACE_MS) {
-          await lockWait(() => queue.cancel(key!));
+          await lockWait(() => queue.cancelWaitingCommand(key!, owner));
           console.error("gate-slot: no verdict: legacy heavy-command ownership is unverified; retry after the older gate drains or upgrade its wrapper. This check did not start.");
           process.exitCode = 75;
           return;
@@ -677,6 +695,11 @@ try {
   });
   await serveQueue(queue);
 } catch (error) {
-  console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
-  process.exitCode = 1;
+  if (error instanceof PublicationAdmissionExpired) {
+    console.error("gate-slot: publication CPU admission expired before checks started");
+    process.exitCode = 76;
+  } else {
+    console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
+    process.exitCode = 1;
+  }
 } finally { clearInterval(parentGuard); endWait(); queue?.close(); }

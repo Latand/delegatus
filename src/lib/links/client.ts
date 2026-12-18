@@ -252,13 +252,14 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       const ownStore = storeStep instanceof Promise ? await storeStep : storeStep;
       const seatStep = messagesAgreed && !send && remoteTotal === null
         ? linkStoreStep("seat-part", () => { ensureSharing(); return seatMessagesPart(linkedPeer("peer", id)); }) : undefined;
-      const sm = (seatStep instanceof Promise ? await seatStep : seatStep) ?? { v: 1 as const };
+      const seatExchange: ReturnType<typeof seatMessagesPart> = (seatStep instanceof Promise ? await seatStep : seatStep) ?? { sm: { v: 1 } };
+      const { sm } = seatExchange;
       // These parts contain data selected before a state wait.
       if (storeStep instanceof Promise || seatStep instanceof Promise) ensureSharing();
       else if (!(taskStep instanceof Promise)) stillLinked();
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
-      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, sm, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
+      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
         ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
@@ -310,7 +311,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
           messageMoved += await linkStoreStep("seat-messages", () => {
             stillLinked();
             const link = linkedPeer("peer", id);
-            return link ? acceptSeatMessages(link, messages) : 0;
+            return link ? acceptSeatMessages(link, messages, answer.body.smAuthors) : 0;
           });
           stillLinked();
         }

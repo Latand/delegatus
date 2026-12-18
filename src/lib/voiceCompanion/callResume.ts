@@ -95,7 +95,7 @@ export function resumeNotices(segments: readonly CallSegment[]): ResumePoint[] {
   });
 }
 /** A cursor is checked against its original part even when a lease followed a newer, unheard part. */
-export function resolveResume(segments: readonly CallSegment[], part: string, supplied: ResumeCursor | undefined, backend: "api" | "codex"):
+export function resolveResume(segments: readonly CallSegment[], part: string, supplied: ResumeCursor | undefined, backend: "api" | "codex", unknownItem?: string):
   { cursor?: ResumeCursor; adjusted: boolean; point?: ResumePoint } {
   const segment = segments.find(row => row.id === part);
   if (!segment) return { adjusted: !!supplied };
@@ -119,9 +119,22 @@ export function resolveResume(segments: readonly CallSegment[], part: string, su
     if (rows.some(row => row.kind === "utterance" && row.id === supplied.operatorOpen)) cursor!.operatorOpen = supplied.operatorOpen;
     else adjusted = true;
   }
+  if (supplied?.uncertain) cursor!.uncertain = true;
   const all = segments.flatMap(segment => safeRows(segment).map(row => ({ part: segment.id, row })));
   const alreadySaid = (item: string) => resumeWasSaid(segments, { part, item });
+  const openOperator = cursor?.operatorOpen && rows.find(row => row.kind === "utterance" && row.id === cursor.operatorOpen);
+  if (openOperator && !alreadySaid(openOperator.id)) {
+    const index = all.findIndex(entry => entry.part === part && entry.row.id === openOperator.id);
+    if (!all.slice(index + 1).some(({ row }) => row.kind === "reply" && textOf(row).trim()))
+      return { cursor, adjusted, point: { kind: "operator", resumeOf: { part, item: openOperator.id }, offset: textOf(openOperator).length,
+        heard: textOf(openOperator), remaining: "", cut: true } };
+  }
   let reply = cursor?.heard ? replies.find(row => row.id === cursor.heard!.itemId) : undefined;
+  if (cursor?.uncertain) {
+    const item = unknownItem ?? (cursor.heard ? reply?.id : replies.at(-1)?.id);
+    if (item) return { cursor, adjusted, point: { kind: "reply", resumeOf: { part, item }, offset: 0,
+      heard: "", remaining: "", status: "unknown" } };
+  }
   let offset = 0;
   if (reply && cursor?.heard) {
     const text = textOf(reply);
@@ -169,6 +182,9 @@ export function resumeSpeech(point: ResumePoint, locale: "en" | "uk"): string {
   const quote = tail(point.heard) || Array.from(point.remaining.replace(/\s+/gu, " ").trim()).slice(0, 80).join("");
   if (point.kind === "confirmation") return locale === "uk" ? `Надіслати це оркестратору: „${quote}“?` : `Shall I send this to the orchestrator: «${quote}»?`;
   if (point.kind === "action") return locale === "uk" ? `Результат ${quote ? `дії „${quote}“` : "дії інструмента"} невідомий. Автоматично її не повторюватиму.` : `The outcome of ${quote ? `«${quote}»` : "the tool action"} is unknown. It will not be run again automatically.`;
+  if (point.status === "unknown") return locale === "uk"
+    ? "Зʼєднання обірвалося, і місце зупинки невідоме. Продовжити?"
+    : "The connection dropped at an unknown point. Shall I go on?";
   if (point.kind === "reply") return locale === "uk" ? `Зʼєднання обірвалося на словах „${quote}“. Продовжити?` : `The connection dropped at «${quote}». Shall I go on?`;
   if (point.kind === "operator") return !point.cut ? "" : locale === "uk" ? `Зʼєднання обірвалося після „${quote}“. Продовжуйте.` : `The connection dropped after «${quote}». Go on.`;
   return locale === "uk" ? `Стан запиту „${quote}“: ${point.status}.` : `The request «${quote}» is ${point.status}.`;
@@ -200,7 +216,7 @@ function lines(segment: CallSegment, clock: VoiceClock, now: number, point?: Res
     const data = row.data;
     const at = `[${clock.when(segment.createdAt + row.atMs, now)}] `;
     if ((row.kind === "utterance" || row.kind === "reply") && data.final === true && typeof data.text === "string" && data.text.trim()) {
-      const cut = point?.resumeOf.part === segment.id && point.resumeOf.item === row.id;
+      const cut = point?.status !== "unknown" && point?.resumeOf.part === segment.id && point.resumeOf.item === row.id;
       const speaker = row.kind === "utterance" ? cursor?.operatorOpen === row.id ? "operator (cut off, unanswered)" : cut ? "operator (unanswered)" : "operator"
         : cut ? `voice (cut; the operator heard up to «${short(point.heard)}»)` : cursor?.unplayed?.includes(row.id) ? "voice (unheard)" : "voice";
       return [{ text: `${at}${speaker}: ${short(cut && point.kind === "reply" ? point.remaining : data.text)}`, required: cut || cursor?.operatorOpen === row.id }];
@@ -212,7 +228,10 @@ function lines(segment: CallSegment, clock: VoiceClock, now: number, point?: Res
     if (row.kind === "report" && typeof data.text === "string") return [{ text: `${at}orchestrator report (${String(data.status)}): ${short(data.text)}` }];
     return [];
   });
-  return history >= 0 ? [...said, { text: PRIVATE_MARKER }] : said;
+  const withUnknown = point?.status === "unknown" && point.resumeOf.part === segment.id
+    ? [...said, { text: "The voice stopped at an unknown point in this reply." }]
+    : said;
+  return history >= 0 ? [...withUnknown, { text: PRIVATE_MARKER }] : withUnknown;
 }
 
 /** What a reconnected provider session starts with: the conversation so far, newest lines kept, inside the

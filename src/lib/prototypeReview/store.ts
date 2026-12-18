@@ -1,3 +1,4 @@
+import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
@@ -72,8 +73,8 @@ export function roundMedia(round: PrototypeReviewRound): PrototypeMedia[] {
 }
 /** One round's read-modify-write. A null task names the seat's own round,
     which has no task to hand the change (docs/design/operator-decision-forms.md §2.2). */
-export function mutatePrototypeRound<T>(taskId: string | null, reviewId: string, change: (round: PrototypeReviewRound, task: BoardTask | null) => T): T {
-  if (taskId === null) return mutateSeatRound(reviewId, round => change(round, null));
+export function mutatePrototypeRound<T>(taskId: string | null, reviewId: string, change: (round: PrototypeReviewRound, task: BoardTask | null) => T, recordConsent = false): T {
+  if (taskId === null) return mutateSeatRound(reviewId, round => change(round, null), recordConsent);
   return mutateTaskPrototypeRound(taskId, reviewId, (round, task) => {
     if (!round || !task) throw new PrototypeError("review not found", 404);
     return change(round, task);
@@ -224,6 +225,8 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
         return { tasks, result: undefined };
       }));
       committed = true;
+      try { notifyLegatus(); }
+      catch { console.error("[seat tick] form wake notification deferred"); }
       for (const old of removed) await fs.rm(roundDirectory(old),{ recursive: true, force: true });
       return round;
     } finally {

@@ -1,0 +1,402 @@
+{
+  "desktop-1440-en-light": {
+    "before": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": "Couldn't save the discard. Your message is preserved. Try Discard again when the server is available.",
+      "failedRole": "alert",
+      "failedColor": "rgb(198, 40, 40)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Unconfirmed: 11",
+      "chipLabel": "Messages with unconfirmed delivery: 1. Show them",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "desktop-1440-en-dark": {
+    "before": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": "Couldn't save the discard. Your message is preserved. Try Discard again when the server is available.",
+      "failedRole": "alert",
+      "failedColor": "rgb(240, 113, 113)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Unconfirmed: 11",
+      "chipLabel": "Messages with unconfirmed delivery: 1. Show them",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "desktop-1440-uk-light": {
+    "before": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": "Не вдалося зберегти відкидання. Повідомлення збережено. Спробуйте відкинути ще раз, коли сервер буде доступний.",
+      "failedRole": "alert",
+      "failedColor": "rgb(198, 40, 40)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Не підтверджено: 11",
+      "chipLabel": "Повідомлень без підтвердження доставки: 1. Показати їх",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "desktop-1440-uk-dark": {
+    "before": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": "Не вдалося зберегти відкидання. Повідомлення збережено. Спробуйте відкинути ще раз, коли сервер буде доступний.",
+      "failedRole": "alert",
+      "failedColor": "rgb(240, 113, 113)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Не підтверджено: 11",
+      "chipLabel": "Повідомлень без підтвердження доставки: 1. Показати їх",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "phone-390-en-light": {
+    "before": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": "Couldn't save the discard. Your message is preserved. Try Discard again when the server is available.",
+      "failedRole": "alert",
+      "failedColor": "rgb(198, 40, 40)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Unconfirmed: 11",
+      "chipLabel": "Messages with unconfirmed delivery: 1. Show them",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "phone-390-en-dark": {
+    "before": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Unconfirmed: 22",
+      "chipLabel": "Messages with unconfirmed delivery: 2. Show them",
+      "cards": 2,
+      "failedText": "Couldn't save the discard. Your message is preserved. Try Discard again when the server is available.",
+      "failedRole": "alert",
+      "failedColor": "rgb(240, 113, 113)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Unconfirmed: 11",
+      "chipLabel": "Messages with unconfirmed delivery: 1. Show them",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "phone-390-uk-light": {
+    "before": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": "Не вдалося зберегти відкидання. Повідомлення збережено. Спробуйте відкинути ще раз, коли сервер буде доступний.",
+      "failedRole": "alert",
+      "failedColor": "rgb(198, 40, 40)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Не підтверджено: 11",
+      "chipLabel": "Повідомлень без підтвердження доставки: 1. Показати їх",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  },
+  "phone-390-uk-dark": {
+    "before": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "failed": {
+      "chip": "Не підтверджено: 22",
+      "chipLabel": "Повідомлень без підтвердження доставки: 2. Показати їх",
+      "cards": 2,
+      "failedText": "Не вдалося зберегти відкидання. Повідомлення збережено. Спробуйте відкинути ще раз, коли сервер буде доступний.",
+      "failedRole": "alert",
+      "failedColor": "rgb(240, 113, 113)",
+      "failedInView": true,
+      "discardEnabled": true,
+      "discardInView": true,
+      "overflowX": 0
+    },
+    "one": {
+      "chip": "Не підтверджено: 11",
+      "chipLabel": "Повідомлень без підтвердження доставки: 1. Показати їх",
+      "cards": 1,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    },
+    "after": {
+      "chip": null,
+      "chipLabel": null,
+      "cards": 0,
+      "failedText": null,
+      "failedRole": null,
+      "failedColor": null,
+      "failedInView": null,
+      "discardEnabled": null,
+      "discardInView": null,
+      "overflowX": 0
+    }
+  }
+}

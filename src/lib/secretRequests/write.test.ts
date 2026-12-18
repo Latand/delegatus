@@ -5,6 +5,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { SecretDestinationOutsideRoots } from "./destination";
 import { createSecretRequest } from "./store";
 import { operatorSecretRequests } from "./operatorRead";
 import { SecretRequestError, type SecretDestination } from "./types";
@@ -48,6 +49,48 @@ afterEach(() => {
 function create(destination: SecretDestination, clientRequestId = "request") {
   return createSecretRequest(caller, { clientRequestId, purpose: "Fixture entry", destination }, NOW);
 }
+
+async function suggestedFile(clientRequestId: string): Promise<string> {
+  try {
+    await create({ kind: "file", path: path.join(root, "outside") }, clientRequestId);
+  } catch (error) {
+    if (!(error instanceof SecretDestinationOutsideRoots)) throw error;
+    const match = /Use destination\.path ("(?:[^"\\]|\\.)*")/.exec(await error.retryMessage());
+    if (!match) throw new Error("expected a quoted retry path");
+    return JSON.parse(match[1]);
+  }
+  throw new Error("expected an outside-roots refusal");
+}
+
+test("two file requests can use their suggested paths before either card is saved", async () => {
+  const first = await suggestedFile("first-refusal");
+  const second = await suggestedFile("second-refusal");
+  expect(second).not.toBe(first);
+  const a = await create({ kind: "file", path: first }, "first-retry");
+  const b = await create({ kind: "file", path: second }, "second-retry");
+  expect(a.state).toBe("pending");
+  expect(b.state).toBe("pending");
+  await writeSecretRequest(a.id, a.destinationRevision, Buffer.from("first"), fixedClock);
+  await writeSecretRequest(b.id, b.destinationRevision, Buffer.from("second"), fixedClock);
+  expect(fs.readFileSync(first, "utf8")).toBe("first\n");
+  expect(fs.readFileSync(second, "utf8")).toBe("second\n");
+});
+
+// A privileged process can write to a mode-0555 directory.
+test.skipIf(process.geteuid?.() === 0)("the example skips a read-only root and supports an operator save", async () => {
+  const writable = path.join(root, "writable");
+  fs.mkdirSync(writable);
+  process.env.LLV_SECRET_ROOTS = [project, writable].join(":");
+  fs.chmodSync(project, 0o555);
+  try {
+    const filename = await suggestedFile("readonly-refusal");
+    expect(path.dirname(filename)).toBe(writable);
+    const record = await create({ kind: "file", path: filename }, "writable-retry");
+    const saved = await writeSecretRequest(record.id, record.destinationRevision, Buffer.from("fixture"), fixedClock);
+    expect(saved.state).toBe("entered");
+    expect(fs.readFileSync(filename, "utf8")).toBe("fixture\n");
+  } finally { fs.chmodSync(project, 0o755); }
+});
 
 test("create re-dispatch converges across concurrent calls and refuses a changed argument", async () => {
   const destination = { kind: "file", path: path.join(project, "entry") } as const;

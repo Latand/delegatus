@@ -207,6 +207,43 @@ test("retention keeps the newest messages per chat and nothing older than the ho
   expect(store.chat(String(PRIVATE.id))!.storedMessages).toBe(0);
 });
 
+test("seat notice receipts survive send-history expiry while ordinary receipts are pruned", () => {
+  const created = new Date(NOW.getTime() - 40 * 86_400_000);
+  store.claimSend("prototype-review", "old-seat-notice", String(PRIVATE.id), created, "notice", { retainForever: true });
+  store.completeSend({ callerKey: "prototype-review", clientRequestId: "old-seat-notice", chatId: String(PRIVATE.id),
+    conversationId: null, sent: [{ messageId: 91, date: T0, text: "notice", replyToMessageId: null, topicId: null }], now: created });
+  store.claimSend("prototype-review", "old-review", String(PRIVATE.id), created, "review");
+  store.completeSend({ callerKey: "prototype-review", clientRequestId: "old-review", chatId: String(PRIVATE.id),
+    conversationId: null, sent: [{ messageId: 92, date: T0 + 1, text: "review", replyToMessageId: null, topicId: null }], now: created });
+
+  store.retain([], NOW, { messages: 10, days: 30 });
+
+  expect(store.sendRow("prototype-review", "old-seat-notice")).toMatchObject({ state: "sent", messageIds: [91] });
+  expect(store.sendRow("prototype-review", "old-review")).toBeNull();
+});
+
+test("a clone claim retries after restart only when dispatch never began", () => {
+  store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.postingState(db => db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=?")
+    .run("prototype-review", "pre-dispatch"));
+  expect(store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: false, row: { cloneDispatchStarted: true } });
+
+  store.claimSend("prototype-review", "unselected", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.close();
+  store = new TelegramBotStore(filename);
+  expect(store.claimSend("prototype-review", "unselected", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toEqual({ claimed: true });
+  expect(store.sendRow("prototype-review", "unselected")).toMatchObject({ state: "pending", botId: null,
+    cloneSenderId: null, cloneDispatchStarted: false });
+
+  store.claimSend("prototype-review", "selected-before-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.postingState(db => db.query("UPDATE sends SET bot_id='clone:relay:target', clone_sender_id='sender' WHERE caller_key=? AND client_request_id=?")
+    .run("prototype-review", "selected-before-dispatch"));
+  expect(store.claimSend("prototype-review", "selected-before-dispatch", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: true, resume: { cloneDispatchStarted: false, botId: "clone:relay:target" } });
+});
+
 test("paging is newest first, and the cursor stays stable while new messages arrive", () => {
   store.applyUpdates([1, 2, 3, 4, 5].map((id) => update({ message: message(TEAM, id, T0 + id) })), NOW);
   const first = store.messagesPage(String(TEAM.id), { limit: 2, maxChars: 1000 });

@@ -745,7 +745,7 @@ function unixTimestamp(value: unknown): number | null {
 
 function messageFromRecord(
   parsed: Record<string, unknown>,
-  source: TranscriptIndexSource,
+  source: Pick<TranscriptIndexSource, "engine">,
   byteOffset: number,
   lineNumber: number,
 ): (ParsedTranscriptMessage & { representation: "claude" | "response" | "event" | "copilot" | "antigravity" }) | null {
@@ -789,6 +789,20 @@ function messageFromRecord(
     lineNumber,
     representation,
   };
+}
+
+/** Recheck a projected excerpt against the exact indexed record in a pinned
+ * transcript. An oversized, moved or rewritten record proves nothing. */
+export function readIndexedMessageAt(descriptor: number, size: number, engine: TranscriptIndexSource["engine"], byteOffset: number) {
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= size) return null;
+  const buffer = Buffer.allocUnsafe(Math.min(size - byteOffset, 128 * 1024));
+  const read = fs.readSync(descriptor, buffer, 0, buffer.length, byteOffset);
+  const newline = buffer.subarray(0, read).indexOf(10);
+  if (!read || newline < 0 && byteOffset + read !== size) return null;
+  try {
+    const parsed = record(JSON.parse(buffer.toString("utf8", 0, newline < 0 ? read : newline)));
+    return parsed ? messageFromRecord(parsed, { engine }, byteOffset, 0) : null;
+  } catch { return null; }
 }
 
 async function* transcriptLines(

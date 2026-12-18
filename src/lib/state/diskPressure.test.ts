@@ -18,13 +18,142 @@ import {
   observeDiskPressure,
   observeDiskPressureReport,
   probeDisk,
+  provisioningReads,
   readDiskPressure,
+  readDiskPressureInHelper,
+  refreshDiskPressureInHelper,
   worktreeDiskWait,
   type DiskProbe,
 } from "./diskPressure";
+import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
 
 /* Every volume here is a fake probe answer: nothing reads a real disk. */
 const GiB = 1024 ** 3;
+
+test("a vanished representative reselects the surviving pressured checkout during a walk and a poll", async () => {
+  const old = process.env.LLV_STATE_DIR;
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "disk-volume-handoff-"));
+  process.env.LLV_STATE_DIR = fixture;
+  try {
+    const target = path.join(fixture, "secondary");
+    fs.mkdirSync(target);
+    const checkouts = ["first", "second"].map(name => path.join(fixture, name));
+    for (const checkout of checkouts) fs.symlinkSync(target, checkout, "dir");
+    let at = Date.UTC(2030, 0, 1);
+    let freeBytes = 5 * GiB;
+    const probe: DiskProbe = directory => checkouts.includes(directory) && fs.existsSync(directory)
+      ? { volume: "secondary", freeBytes, totalBytes: 100 * GiB }
+      : { volume: "parent", freeBytes: 200 * GiB, totalBytes: 500 * GiB };
+    const ports = { now: () => at, worktrees: checkouts, tempRoots: [], probe, caches: new Map(), probeOnly: true };
+    expect((await readDiskPressureInHelper(ports)).volumes.find(row => row.volume === "secondary")).toMatchObject({ level: "warning" });
+    fs.unlinkSync(checkouts[0]!);
+    freeBytes = 0.5 * GiB;
+    at += 31_000;
+    expect(refreshDiskPressureInHelper(ports)?.volumes.find(row => row.volume === "secondary"))
+      .toMatchObject({ level: "critical", freeBytes });
+    // Recreate the first path and then remove the second, exercising the full poll.
+    fs.symlinkSync(target, checkouts[0]!, "dir");
+    fs.unlinkSync(checkouts[1]!);
+    at += 31_000;
+    expect((await readDiskPressureInHelper(ports)).volumes.find(row => row.volume === "secondary")).toMatchObject({ level: "critical", freeBytes });
+  } finally {
+    if (old === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = old;
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+test("the leased pressure probe performs no consumer walk even during a disk episode", async () => {
+  const old = process.env.LLV_STATE_DIR;
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "disk-probe-"));
+  process.env.LLV_STATE_DIR = fixture;
+  const now = Date.UTC(2030, 0, 1);
+  const data = path.join(fixture, "payload");
+  fs.writeFileSync(data, Buffer.alloc(8192, 1));
+  const options = { now: () => now, roots: [{ directory: fixture, role: "state" }],
+    probe: () => ({ volume: "fixture", freeBytes: GiB }), caches: new Map(), dockerUsage: async () => [] };
+  const readdir = spyOn(fs.promises, "readdir");
+  const opendir = spyOn(fs.promises, "opendir");
+  // The consumer walk yields under memory pressure; the host's own never decides this.
+  const read = fs.readFileSync.bind(fs);
+  const memory = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) =>
+    file === "/proc/meminfo" ? "MemTotal: 32768000 kB\nMemAvailable: 16384000 kB\n"
+      : file === "/proc/pressure/memory" ? "some avg10=0.00\nfull avg10=0.00\n"
+        : (read as (...input: unknown[]) => unknown)(file, ...args)) as typeof fs.readFileSync);
+  try {
+    // Past any reading the admission cache took from the host.
+    await Bun.sleep(260);
+    const pressure = await readDiskPressureInHelper({ ...options, probeOnly: true });
+    expect(pressure.episode).toBe(new Date(now).toISOString());
+    expect(pressure.consumers).toEqual([]);
+    expect(readdir).not.toHaveBeenCalled();
+    expect(opendir).not.toHaveBeenCalled();
+    const measured = await readDiskPressureInHelper({ ...options, measureOnly: true });
+    expect(opendir).toHaveBeenCalled();
+    expect(measured.consumers.find(row => row.kind === "state")?.bytes).toBeGreaterThanOrEqual(8192);
+  } finally {
+    memory.mockRestore();
+    readdir.mockRestore();
+    opendir.mockRestore();
+    if (old === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = old;
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+test("the idle probe reads the changed registry rows and one checkout per volume, across revisions", async () => {
+  const old = process.env.LLV_STATE_DIR;
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "disk-probe-registry-"));
+  process.env.LLV_STATE_DIR = fixture;
+  const lane = (index: number, repository: string) => {
+    const built = buildPipeline({ id: `probe-lane-${index}`, task: `Lane ${index}`, project: "fixture", repoDir: `${repository}/repo`,
+      stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+        effectiveRole: { roleId: null, engine: index % 7 ? "codex" : "claude", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now: "2026-10-01T00:00:00Z" });
+    return { ...built, state: "completed" as const, cursor: null };
+  };
+  try {
+    const lanes = Array.from({ length: 1_500 }, (_, i) => lane(i, i % 2 ? "/fixture/first" : "/fixture/second"));
+    savePipelines(lanes);
+    const probed: string[] = [];
+    const volumeOf: DiskProbe = directory => {
+      probed.push(directory);
+      return { volume: /^\/fixture\/(first|second|third)\//.exec(directory)?.[1] ?? "state", freeBytes: 500 * GiB, totalBytes: 1000 * GiB };
+    };
+    const caches = new Map();
+    let at = Date.UTC(2030, 0, 1);
+    const poll = async () => {
+      const before = { ...provisioningReads, probes: probed.length };
+      at += 31_000;
+      const pressure = await readDiskPressureInHelper({ now: () => at, probeOnly: true, probe: volumeOf, caches, tempRoots: [], dockerUsage: async () => [] });
+      return { full: provisioningReads.full - before.full, rows: provisioningReads.rows - before.rows, probes: probed.length - before.probes,
+        volumes: pressure.volumes.map(row => row.volume).sort() };
+    };
+    const first = await poll();
+    expect(first).toMatchObject({ full: 1, rows: 1_500, volumes: ["first", "second", "state"] });
+    expect(first.probes).toBeGreaterThanOrEqual(1_500);
+    // An idle registry: nothing is read from it, and a few volume inputs are.
+    const idle = await poll();
+    expect(idle).toMatchObject({ full: 0, rows: 0, volumes: first.volumes });
+    expect(idle.probes).toBeLessThanOrEqual(8);
+    // A steady writer: each revision costs its changed rows and nothing per checkout.
+    for (let revision = 1; revision <= 5; revision++) {
+      for (let i = 0; i < 3; i++) lanes[revision * 10 + i] = { ...lanes[revision * 10 + i]!, stateDetail: `revision ${revision}` };
+      savePipelines(lanes);
+      expect(await poll()).toEqual({ full: 0, rows: 3, probes: idle.probes, volumes: first.volumes });
+    }
+    // A checkout on a new volume is read once; a removed row leaves with it.
+    lanes.pop();
+    lanes.push(lane(2_000, "/fixture/third"));
+    savePipelines(lanes);
+    const grown = await poll();
+    expect(grown).toMatchObject({ full: 0, rows: 2, volumes: ["first", "second", "state", "third"] });
+    expect(grown.probes).toBeLessThanOrEqual(idle.probes + 2);
+    lanes.pop();
+    savePipelines(lanes);
+    expect(await poll()).toMatchObject({ full: 0, rows: 1, volumes: first.volumes });
+  } finally {
+    if (old === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = old;
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test("retention category names reclaimable allocation and its deadline", () => {
   const text = attemptRetentionCategory({ periodDays: 7, dueBytes: 2 * GiB, upcomingBytes: GiB, until: Date.parse("2026-11-08T12:00:00Z") });
   expect(text).toContain("7 днів"); expect(text).toContain("2.00 GiB найближчими проходами");

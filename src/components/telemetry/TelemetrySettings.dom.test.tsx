@@ -134,6 +134,8 @@ function serveGuide(stored: { enabled: boolean; locked: boolean; noticeDismissed
     if (url.includes("/api/telegram/bot")) return Response.json({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });
     if (url.includes("/api/roles")) return Response.json({ schemaVersion: 2, roles: [] });
     if (url.includes("/api/accounts/copilot")) return Response.json({ cli: { present: false, reason: null }, active: "", accounts: [] });
+    /* No agent program on this machine: `agy` is missing too, which an answer that names nothing of it would leave unknown. */
+    if (url.includes("/api/accounts/antigravity")) return Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
     return Response.json({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] } });
   }) as typeof fetch;
   return server;
@@ -179,7 +181,8 @@ test("inside the open guide the notice is the guide's line above its footer with
   /* This machine has no agent program, so the Accounts step's button says what continuing means. */
   expect(footer.querySelector("[data-onboarding-primary]")!.textContent).toBe(translate("en", "onboarding.continueNoAgent"));
   await act(async () => { footer.querySelector<HTMLElement>("[data-onboarding-primary]")!.click(); });
-  expect(document.querySelector("[data-onboarding-dialog]")!.getAttribute("data-onboarding-current")).toBe("project");
+  /* The step after Accounts is Roles (stored id `agents`). */
+  expect(document.querySelector("[data-onboarding-dialog]")!.getAttribute("data-onboarding-current")).toBe("agents");
   expect(guideNotice()).not.toBeNull();
   await closeGuide();
   expect(document.querySelector("[data-onboarding-dialog]")).toBeNull();

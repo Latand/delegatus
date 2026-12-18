@@ -112,6 +112,27 @@ esac
   expect(fs.readFileSync(path.join(root, "calls"), "utf8").match(/^daemon-reload$/gm)).toHaveLength(2);
 });
 
+test.skipIf(process.platform !== "linux").each(["yes", "no"])("a custom service without launcher ownership receives no priority files (transient=%s)", transient => {
+  const root = sandbox();
+  const calls = path.join(root, "calls");
+  const memberships = path.join(root, "memberships");
+  fs.writeFileSync(memberships, "0::/user.slice/user-501.slice/user@501.service/app.slice/other.service\n");
+  fs.writeFileSync(path.join(root, "systemctl"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$FIXTURE_CALLS"
+printf 'Transient=%s\\nWorkingDirectory=/fixture\\nMainPID=0\\n' "$FIXTURE_TRANSIENT"
+`, { mode: 0o700 });
+  const module = path.join(import.meta.dir, "install-cpu-placement.mjs");
+  const result = spawnSync(process.execPath, ["-e", `import { refreshLauncherCpuPlacement } from ${JSON.stringify(module)}; await refreshLauncherCpuPlacement("/fixture")`], {
+    encoding: "utf8", env: { NODE_ENV: "test", HOME: root, PATH: root, XDG_CONFIG_HOME: root, FIXTURE_CALLS: calls,
+      FIXTURE_TRANSIENT: transient, LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS: memberships, LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT: root },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual([
+    "--user show other.service -p Transient -p ExecStart -p WorkingDirectory -p MainPID",
+  ]);
+  expect(fs.existsSync(path.join(root, "systemd"))).toBe(false);
+});
+
 test.skipIf(process.platform !== "linux")("the command writes under XDG_CONFIG_HOME and only prints the activation steps", () => {
   const config = sandbox();
   const result = spawnSync(process.execPath, [path.join(import.meta.dir, "install-cpu-placement.mjs")], { encoding: "utf8",

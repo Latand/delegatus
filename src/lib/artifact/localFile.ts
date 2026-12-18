@@ -439,8 +439,9 @@ export function streamWindow(
   end: number,
   signal: AbortSignal,
   timeBudgetMs: number,
+  assertAccess?: () => void,
 ): ReadableStream<Uint8Array> {
-  return streamWindowUntil(handle, start, end, signal, Date.now() + timeBudgetMs);
+  return streamWindowUntil(handle, start, end, signal, Date.now() + timeBudgetMs, assertAccess);
 }
 
 /**
@@ -454,6 +455,7 @@ export function streamWindowUntil(
   end: number,
   signal: AbortSignal,
   deadline: number,
+  assertAccess?: () => void,
 ): ReadableStream<Uint8Array> {
   let position = start;
   let done = false;
@@ -483,6 +485,7 @@ export function streamWindowUntil(
         const { bytesRead } = await handle.read(buffer, 0, want, position);
         const expired = boundaryError();
         if (expired) throw expired;
+        assertAccess?.();
         if (bytesRead <= 0) {
           /* The pinned inode ended early (truncated in place): end the body
              rather than hang — the client's validator round-trip reports it. */

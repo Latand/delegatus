@@ -217,6 +217,7 @@ function questionFrom(value: unknown): RuntimeAttentionRequest["question"] | nul
 
 /** Host keys are `sessionKeyId`s: `<engine>:<session id>`. */
 function engineForHostKey(hostKey: string): RuntimeEngine {
+  if (hostKey.startsWith("antigravity:")) return "antigravity";
   return hostKey.startsWith("codex:") ? "codex" : hostKey.startsWith("copilot:") ? "copilot" : "claude";
 }
 
@@ -461,11 +462,11 @@ export function projectEngineHostEvent(
   hostKey: string,
   event: CoalescedEngineEvent,
 ): RuntimeEventInput | null {
+  const engine = engineForHostKey(hostKey);
   const base = {
     scope: { type: "session" as const, id: conversationId },
-    producer: { kind: runtimeHostKindForEngine(engineForHostKey(hostKey)), eventKey: `engine-host:${hostKey}:${event.seq}` },
+    producer: { kind: runtimeHostKindForEngine(engine), eventKey: `engine-host:${hostKey}:${event.seq}` },
   };
-  const engine = engineForHostKey(hostKey);
   if (event.kind === "turn-started") {
     return { ...base, kind: "turn-started", payload: { conversationId, turnId: event.turnId } };
   }
@@ -581,6 +582,7 @@ export function projectEngineHostEvent(
       payload: {
         conversationId,
         deliveryId: event.deliveryId,
+        digest: event.digest,
         responseIndex: event.responseIndex,
         offset: event.offset,
       },
@@ -590,7 +592,7 @@ export function projectEngineHostEvent(
     return {
       ...base,
       kind: "voice-delivery-acknowledged",
-      payload: { conversationId, deliveryId: event.deliveryId },
+      payload: { conversationId, deliveryId: event.deliveryId, digest: event.digest },
     };
   }
   return null;
