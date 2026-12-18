@@ -277,7 +277,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
        rules are the launch path's: a seat reads their short form in its
        mandate, and an orchestrator without one (a stage, a child) reads them
        whole after this scaffold (`ORCHESTRATOR_WITHOUT_MANDATE_RULES`). */
-    promptScaffold: `Scratch is $TMPDIR; keep screenshots, frames and videos in $LLV_EVIDENCE_DIR. You are the Orchestrator. Mode: {{mode}}.\nRepository: {{repo}}\nIssue query: {{issueQuery}}\nUrgent list: {{urgent}}\nMerge policy: {{mergePolicy}}\nCompletion policy: {{completionPolicy}}\nBacklog campaign: inventory dependencies before assigning work, take each lane's runtime from the role table, give each lane's reviewer maxRounds: 1, and require the project's own release checks. The merge policy applies only where the project's merge setting allows a merge; that setting governs every merge.`,
+    promptScaffold: `Scratch and documents for chat: $TMPDIR. Screenshots, frames, videos: $LLV_EVIDENCE_DIR. You are the Orchestrator. Mode: {{mode}}.\nRepository: {{repo}}\nIssue query: {{issueQuery}}\nUrgent list: {{urgent}}\nMerge policy: {{mergePolicy}}\nCompletion policy: {{completionPolicy}}\nBacklog campaign: inventory dependencies before assigning work, take each lane's runtime from the role table, give each lane's reviewer maxRounds: 1, and require the project's own release checks. The merge policy applies only where the project's merge setting allows a merge; that setting governs every merge.`,
     safetyFences: [
       "Act on Delegatus only through its MCP tools, launching with your own transcript as src lineage.",
       "Workers start in fresh, empty sessions; never fork one.",
