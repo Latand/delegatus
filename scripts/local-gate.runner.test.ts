@@ -132,9 +132,11 @@ function fixture(dir: string, extra: Record<string, string> = {}) {
 
 /** Runs one push-checks group whose steps print `output` and exit `code`,
  * with dg-run behaving as `route` and the privacy gate answering `privacy`. */
-interface Setting { privacy?: "pass" | "refuse" | "unfinished"; deadlineMs?: number; leftAtLaunchMs?: number; privacyDelayMs?: number; extra?: Record<string, string> }
+interface Setting { privacy?: "pass" | "refuse" | "unfinished"; deadlineMs?: number; leftAtLaunchMs?: number; privacyDelayMs?: number; extra?: Record<string, string>;
+  /** A shell command each check also runs; its output lands in `placed` as `probe <step> <output>`. */
+  probe?: string }
 async function judge(route: Route, steps: Step[], check: { output: string; code: number }, setting: Setting = {}) {
-  const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra } = setting;
+  const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra, probe } = setting;
   const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-route-")); roots.push(dir);
   const { repo, base, baseTree } = fixture(dir, extra);
   const bin = path.join(dir, "remote-bin"), dgRun = path.join(dir, "dg-run"), calls = path.join(dir, "calls.log"), places = path.join(dir, "places.log");
@@ -147,10 +149,13 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   writeFileSync(calls, ""); writeFileSync(places, "");
   // Each check names where it ran, whether it was isolated, and which tree its
   // base argument names in the repository it sees.
-  const script = `printf '%s %s %s %s\\n' "$1" "\${CHECK_PLACE:-here}" "\${LLV_VIEWER_CONTROL_URL:-unset}" "$(git rev-parse -q --verify "$2^{tree}" 2>/dev/null || echo no-base)" >> ${JSON.stringify(places)}; printf '%s\\n' ${JSON.stringify(check.output)}; exit ${check.code}`;
+  const script = `printf '%s %s %s %s\\n' "$1" "\${CHECK_PLACE:-here}" "\${LLV_VIEWER_CONTROL_URL:-unset}" "$(git rev-parse -q --verify "$2^{tree}" 2>/dev/null || echo no-base)" >> ${JSON.stringify(places)}; ${probe ? `printf 'probe %s %s\\n' "$1" "$(${probe})" >> ${JSON.stringify(places)}; ` : ""}printf '%s\\n' ${JSON.stringify(check.output)}; exit ${check.code}`;
   const lines: string[] = [], passed: string[] = [];
   const passes: StepPasses = { reused: () => false, passed: step => { passed.push(step.name); } };
-  const caller: Record<string, string | undefined> = { ...process.env, LLV_VIEWER_CONTROL_URL: undefined, STUB_DG_MODE: route, STUB_DG_CALLS: calls,
+  // The caller's own Git identity and dates stay out of both places, so a
+  // probe sees only what each place gives a check.
+  const gitIdentity = Object.fromEntries(["NAME", "EMAIL", "DATE"].flatMap(field => [`GIT_AUTHOR_${field}`, `GIT_COMMITTER_${field}`]).map(name => [name, undefined]));
+  const caller: Record<string, string | undefined> = { ...process.env, ...gitIdentity, LLV_VIEWER_CONTROL_URL: undefined, STUB_DG_MODE: route, STUB_DG_CALLS: calls,
     STUB_REMOTE_BIN: bin, STUB_PRIVACY: privacy, STUB_LEFT_AT_LAUNCH: leftAtLaunchMs === undefined ? undefined : String(leftAtLaunchMs),
     STUB_PRIVACY_DELAY_MS: privacyDelayMs === undefined ? undefined : String(privacyDelayMs), LLV_GATE_RUNNER: "off" };
   let reports = 0;
@@ -162,6 +167,7 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
       const command = ["/bin/sh", "-c", script, "check", step.name, ...(step.name === "types" ? [] : [base])];
       const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "test", TMPDIR: dir };
       delete env.LLV_VIEWER_CONTROL_URL;
+      for (const name of Object.keys(gitIdentity)) delete env[name];
       const routed = route === "local" ? undefined : dgRunRoute(step.name, command, env, caller,
         { runner: "", setting: { prefix: "gate" }, branch: "pipeline/task-x", dgRun: route === "missing" ? undefined : dgRun, report: path.join(dir, `report-${++reports}.json`), base, deadline: until },
         wrapper);
@@ -430,6 +436,25 @@ test("Linux tests run on the test machine with the same verdict as here", async 
   for (const result of [local, remote]) { expect(result.error).toBeNull(); expect(result.passed.sort()).toEqual(["Linux tests", "touched tests"]); }
   expect(remote.verdict).toEqual(local.verdict);
   expect(remote.placed.sort()).toEqual([`Linux tests runner http://127.0.0.1:1 ${remote.baseTree}`, `touched tests runner http://127.0.0.1:1 ${remote.baseTree}`]);
+}, 120_000);
+
+// The base and head are rebuilt on the test machine under a fixed Git
+// identity and the epoch as their date. The privacy gate's own tests commit
+// under the identities they examine; with the rebuild's identity and dates
+// still exported to the check, 144 of them failed there and passed here.
+test("a check on the test machine commits under the Git identity it names and the current time, as it does here", async () => {
+  const output = "touched-tests: 0 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky";
+  const commit = (identity: string) => `d=$(mktemp -d) && git -C "$d" init -q && git -C "$d" ${identity} commit -q --allow-empty -m probe && git -C "$d" log -1 --format='%an <%ae> %cn <%ce> %at %ct'; rm -rf "$d"`;
+  // Its own identity, then none: a test that names none gets a no-reply one there.
+  const probe = `echo "$(${commit("-c user.name=Fixture -c user.email=fixture@example.invalid")}) | $(${commit("")} 2>/dev/null)"`;
+  const [local, remote] = await Promise.all((["local", "remote"] as const).map(route => judge(route, group("touched tests"), { output, code: 0 }, { probe })));
+  const own = /^probe touched tests Fixture <fixture@example\.invalid> Fixture <fixture@example\.invalid> [1-9]\d* [1-9]\d* \| /;
+  for (const result of [local, remote]) {
+    expect(result.error).toBeNull();
+    expect(result.placed.find(entry => entry.startsWith("probe "))).toMatch(own);
+  }
+  expect(remote.placed.find(entry => entry.startsWith("probe "))).toMatch(/ \| gate-run <noreply@example\.invalid> gate-run <noreply@example\.invalid> [1-9]\d* [1-9]\d*$/);
+  expect(remote.placed).toContain(`touched tests runner http://127.0.0.1:1 ${remote.baseTree}`);
 }, 120_000);
 
 // The steps of one publication prepare their copies from the same checkout at

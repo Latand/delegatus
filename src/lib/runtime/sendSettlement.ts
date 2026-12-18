@@ -28,7 +28,7 @@ import {
 } from "@/lib/agent/registry";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
+import { registryHotKeysMatching } from "@/lib/agent/sqliteRegistryStore";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirmedSend";
@@ -777,6 +777,22 @@ const SETTLEABLE_DELIVERY_STATES: ReadonlySet<HeldDelivery["state"]> = new Set<H
   "held",
 ]);
 
+/** Index candidates come from the same pinned view as the normalized rows.
+ * An invalid command can turn a stored reservation into a terminal failure. */
+export function* openReservations(file: RegistryFile) {
+  for (const id of registryHotKeysMatching(file, "heldDeliveries", "state", [...SETTLEABLE_DELIVERY_STATES])) {
+    const delivery = file.heldDeliveries[id];
+    if (delivery && SETTLEABLE_DELIVERY_STATES.has(delivery.state)) yield delivery;
+  }
+}
+
+export function* openSettlementOwners(file: RegistryFile) {
+  for (const id of registryHotKeysMatching(file, "deliveryOperationOwners", "custodyState", "pending")) {
+    const owner = file.deliveryOperationOwners[id];
+    if (owner && ownsItsSettlement(owner) && owner.terminalState === null) yield [id, owner] as const;
+  }
+}
+
 /** Older held rows can still carry an assignment from before the switch. */
 function pristineReservation(delivery: HeldDelivery): boolean {
   return delivery.attempts === 0
@@ -979,14 +995,13 @@ export async function settleDueSends(
     };
     const operations = new Set<string>();
     /* Open sends are never archived: only hot rows can be due (#2761). */
-    for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
+    for (const delivery of openReservations(file)) {
       await selectionTurn(); checkSelection();
-      if (!SETTLEABLE_DELIVERY_STATES.has(delivery.state) || !delivery.command.operationId) continue;
-      operations.add(delivery.command.operationId);
+      if (delivery.command.operationId) operations.add(delivery.command.operationId);
     }
-    for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
+    for (const [operationId] of openSettlementOwners(file)) {
       await selectionTurn(); checkSelection();
-      if (ownsItsSettlement(owner) && owner.terminalState === null) operations.add(operationId);
+      operations.add(operationId);
     }
     const result: SettlementSweepResult = { examined: 0, settled: [] };
     const running = ports.running ?? new Set<string>();

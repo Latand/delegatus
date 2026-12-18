@@ -218,6 +218,7 @@ done
 set -- "${"$"}{args[@]}"
 scratch=$(mktemp -d)
 mkdir -p "$scratch/home" "$scratch/tmp" "$scratch/state"
+printf '[user]\n\tname = gate-run\n\temail = noreply@example.invalid\n' > "$scratch/home/.gitconfig" || fail "the command's Git configuration could not be written"
 echo "$marker started"
 # Only the command gets the private directories: the scratch holds its HOME,
 # and an rm guard refuses to delete a directory that holds the caller's home.
@@ -225,6 +226,12 @@ echo "$marker started"
 # command sees Git as an isolated step here does, so fixture commits keep
 # the identities their tests give them.
 (
+  # The fixed identity and dates above only rebuild the base and the head.
+  # Exported, they override the identity a test gives its own commits with
+  # "git -c user.email=..." and date every commit at the epoch. The command
+  # gets its identity from the private HOME's Git configuration instead,
+  # which a test's own identity overrides, and the current time; a test that
+  # commits without one still gets a no-reply address.
   unset GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_DATE
   export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" XDG_CACHE_HOME="$scratch/home/.cache" XDG_STATE_HOME="$scratch/home/.local/state" XDG_DATA_HOME="$scratch/home/.local/share"
   export TMPDIR="$scratch/tmp" LLV_STATE_DIR="$scratch/state" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0
