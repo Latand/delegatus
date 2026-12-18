@@ -8,12 +8,11 @@ import type { BoardTask } from "@/lib/tasks/types";
    paths in its brief. Everything is read once per pass and matched on path
    and name boundaries, never as a bare substring. */
 
-/** Every string in a record, in one text, one per line. */
-function texts(value: unknown, out: string[] = [], depth = 0): string[] {
-  if (typeof value === "string") out.push(value);
-  else if (depth < 32 && Array.isArray(value)) for (const item of value) texts(item, out, depth + 1);
-  else if (depth < 32 && value && typeof value === "object") for (const item of Object.values(value)) texts(item, out, depth + 1);
-  return out;
+/** Every string in a record, each passed to `read` as it is found. */
+function eachText(value: unknown, read: (text: string) => void, depth = 0): void {
+  if (typeof value === "string") read(value);
+  else if (depth < 32 && Array.isArray(value)) for (const item of value) eachText(item, read, depth + 1);
+  else if (depth < 32 && value && typeof value === "object") for (const item of Object.values(value)) eachText(item, read, depth + 1);
 }
 
 /** `~/`, `$HOME/` and `${HOME}/` written as the home directory. */
@@ -24,21 +23,32 @@ export function expandHome(text: string, home: string): string {
 
 const resolved = (file: string) => { try { return resolveReferencedPath(file); } catch { return file; } };
 const within = (parent: string) => (file: string) => file === parent || file.startsWith(parent + path.sep);
-/** Names a reference is made of, split at path and quoting boundaries. */
-const NAME_BOUNDARY = /[\s"'`<>()[\]{},;:|/\\]+/;
+/** Names a reference is made of: runs between path and quoting boundaries. */
+const NAME = /[^\s"'`<>()[\]{},;:|/\\]+/g;
 
 type OpenText = { paths: string[]; names: Set<string> };
-function readText(text: string, home: string): OpenText {
-  const expanded = expandHome(text, home);
+/** Reads every string of a record one at a time into shared sets. Every
+ * boundary here also ends at a line break, so this finds what reading the
+ * strings joined one per line would, without holding the joined text, its
+ * expansion and every word of it at once: on a production-sized board that
+ * garbage alone took the storage pass's peak most of the way to half the cap. */
+function readTexts(values: readonly unknown[], home: string): OpenText {
+  const targets = new Set<string>(), names = new Set<string>();
+  const read = (text: string) => {
+    const expanded = expandHome(text, home);
+    for (const target of evidenceTargets(expanded)) targets.add(path.normalize(target));
+    // A name that ends a sentence keeps its own name too.
+    for (const [name] of expanded.matchAll(NAME)) {
+      if (name.length < 8) continue;
+      names.add(name);
+      const bare = name.replace(/[.!?]+$/, "");
+      if (bare.length >= 8) names.add(bare);
+    }
+  };
+  for (const value of values) eachText(value, read);
   const paths = new Set<string>();
-  for (const target of evidenceTargets(expanded)) {
-    const normal = path.normalize(target);
-    paths.add(normal);
-    paths.add(resolved(normal));
-  }
-  // A name that ends a sentence keeps its own name too.
-  const names = expanded.split(NAME_BOUNDARY).flatMap(name => [name, name.replace(/[.!?]+$/, "")]);
-  return { paths: [...paths], names: new Set(names.filter(name => name.length >= 8)) };
+  for (const target of targets) { paths.add(target); paths.add(resolved(target)); }
+  return { paths: [...paths], names };
 }
 
 /** What this test reads of a lane: a whole record, or the retention facts the
@@ -64,9 +74,9 @@ function openLane(lane: ReferencingLane): boolean {
 export function storageReferences(input: { tasks: () => readonly BoardTask[]; lanes: () => readonly ReferencingLane[]; home: string }): (target: string) => boolean {
   let tasks: OpenText, lanes: { id: string; worktree: string | null; text: OpenText }[];
   try {
-    tasks = readText(input.tasks().filter(task => task.status !== "done").flatMap(task => texts(task)).join("\n"), input.home);
+    tasks = readTexts(input.tasks().filter(task => task.status !== "done"), input.home);
     lanes = input.lanes().filter(openLane).map(lane => ({ id: lane.id, worktree: lane.worktreeDir ? path.normalize(lane.worktreeDir) : null,
-      text: readText(texts([lane.task, lane.spec, lane.inputContext, lane.stages?.map(stage => stage.prompt)]).join("\n"), input.home) }));
+      text: readTexts([lane.task, lane.spec, lane.inputContext, lane.stages?.map(stage => stage.prompt)], input.home) }));
   } catch { return () => true; }
   return target => {
     const name = path.basename(target), entries = [...new Set([path.normalize(target), resolved(path.normalize(target))])];
