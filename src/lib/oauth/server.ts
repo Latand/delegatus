@@ -11,7 +11,7 @@ import { existingTeamStore, type TeamStore } from "@/lib/team/store";
 import { OAuthClientError, registerClient, resolveClient, storedClient } from "./clients";
 import {
   ACCESS_TOKEN_MS, AUTHORIZATION_CODE_MS, GRANT_ABSOLUTE_MS, OAUTH_AUTHORIZE_PATH, OAUTH_REGISTER_PATH, OAUTH_REVOKE_PATH, OAUTH_TOKEN_PATH,
-  OBSERVER_SCOPE, REFRESH_IDLE_MS, SUPPORTED_SCOPES, grantedScope, oauthNotFound, oauthOrigin, observerResource, protectedResourceMetadataUrl,
+  OBSERVER_SCOPE, REFRESH_IDLE_MS, SUPPORTED_SCOPES, grantedScope, matchingRedirectUri, oauthNotFound, oauthOrigin, observerResource, protectedResourceMetadataUrl,
   withOAuthCors,
 } from "./config";
 import { CONSENT_HEADERS, consentLocale, consentPage, errorPage, type ConsentLocale } from "./consentPage";
@@ -160,7 +160,7 @@ async function checkAuthorization(records: OAuthRecords, params: URLSearchParams
     return { kind: "page", status: 400, message: error instanceof OAuthClientError ? error.message : "the client could not be identified" };
   }
   const redirectUri = value(params, "redirect_uri");
-  if (!redirectUri || !client.redirectUris.includes(redirectUri)) {
+  if (!redirectUri || !matchingRedirectUri(client.redirectUris, redirectUri)) {
     return { kind: "page", status: 400, message: "redirect_uri is missing or is not one this client registered" };
   }
   const state = value(params, "state");

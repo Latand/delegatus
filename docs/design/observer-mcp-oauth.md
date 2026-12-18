@@ -32,10 +32,16 @@ a server and a transport for itself and answers in JSON
 Without a token the endpoint answers 401 with
 `WWW-Authenticate: Bearer resource_metadata="…", scope="delegatus.read"`.
 
-Redirect URIs are compared exactly against an allowlist: Claude's hosted
+A client may register only redirect URIs from an allowlist: Claude's hosted
 callback (`https://claude.ai/api/mcp/auth_callback`) and a loopback callback,
 `http://localhost` or `http://127.0.0.1` on any port, path `/callback` (or
-`/oauth/callback`, the MCP Inspector's).
+`/oauth/callback`, the MCP Inspector's). At authorization an https redirect
+must equal a registered one exactly. A loopback http redirect matches a
+registered one with the same scheme, host and path on any port (RFC 8252
+§7.3): Claude Code's published document registers `http://localhost/callback`
+and `http://127.0.0.1/callback` and listens on an ephemeral port. The code is
+bound to the exact redirect used at authorization, and the token request must
+repeat it.
 
 Tokens are opaque random values; the team store keeps only their sha256. An
 access token lives one hour. A refresh token lives 30 days from its issue and
@@ -133,9 +139,9 @@ https-адреса) і ключ доступу; ви ввійшли в Delegatus
 
 **Шлях A — опублікована особа Claude (CIMD, рекомендовано)**
 
-1. Claude → Settings → Connectors → «Add custom connector».
-2. Name: Delegatus. URL: `<публічна адреса>/api/observer/mcp`. Advanced settings
-   залиште порожніми.
+1. Claude → Customize → Connectors → Add → «Add custom connector».
+2. Name: Delegatus. URL: `<публічна адреса>/api/observer/mcp`. OAuth client:
+   «Use Claude's published identity».
 3. Add, потім Connect. Claude відкриє сторінку «Підключення застосунку» на вашому
    Delegatus; якщо ви не ввійшли, спершу буде сторінка входу, а після неї
    повернення сюди.
@@ -146,16 +152,11 @@ https-адреса) і ключ доступу; ви ввійшли в Delegatus
 
 **Шлях B — динамічна реєстрація (DCR)**
 
-1. Якщо Claude сам обирає DCR, кроки ті самі, що в A; на сторінці згоди буде
-   «Цю назву застосунок дав собі сам».
-2. Щоб перевірити DCR примусово, зареєструйте клієнта: `POST <публічна
-   адреса>/oauth/register` з JSON
-   `{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`.
-   У відповіді буде `client_id`, що починається з `dcr_`.
-3. У «Add custom connector» відкрийте Advanced settings, вставте цей `client_id` у
-   «OAuth Client ID», Client Secret залиште порожнім, далі Add → Connect →
-   «Дозволити читання».
-4. Реєстрація без згоди зникає за добу.
+1. Кроки ті самі, що в A, але в пункті 2 оберіть OAuth client «Register
+   automatically»: Claude зареєструється сам через `/oauth/register`.
+2. На сторінці згоди буде «Цю назву застосунок дав собі сам»; далі «Дозволити
+   читання».
+3. Реєстрація без згоди зникає за добу.
 
 **Що вміє конектор (лише читання):** `list_projects`, `list_cards`, `get_card`,
 `list_waiting_on_owner`, `legatus_decisions`, `legatus_status`,

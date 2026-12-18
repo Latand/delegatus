@@ -1522,7 +1522,9 @@ export function interruptionContinuationText(obligation: InterruptionObligation,
     ...waiting,
     "Inspect your transcript and your preserved work (files, worktree status, commits) to find where the turn stopped.",
     "Re-run any interrupted operation whose result you do not have; background or external work may or may not have survived, so check it before relying on it.",
-    "Run long commands in the foreground.",
+    obligation.engine === "claude"
+      ? "Run a long command in the background with its output in a log file: automatic recovery leaves such a command running across a restart."
+      : "Run long commands in the foreground.",
     "If you own a pipeline stage, finish it through stage_report.",
   ].join(" ");
 }
