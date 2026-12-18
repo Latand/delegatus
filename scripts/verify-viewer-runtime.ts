@@ -66,6 +66,11 @@ const START_POLL_MS = 250;
 const LOG_LINES = 40;
 /** Byte bound of the unbroken output a check may search, whatever the line count. */
 const SEARCH_BYTES = 128_000;
+/** Frames a check looks for, kept outside that window. Held-reply lanes print
+ * a scheduler frame every few milliseconds, about 128 KB in ten seconds, so
+ * an earlier lane's ready frame can leave the window before the check reads it. */
+const KEPT_FRAME = /"phase":"toolchain-ready"/;
+const KEPT_FRAMES = 64;
 
 /** A synthetic lifecycle shim may contain route.js without a completed build. */
 export function hasBuiltPipelineRoute(root: string): boolean {
@@ -193,14 +198,24 @@ export function sandboxEnvironment(sandbox: string): NodeJS.ProcessEnv {
   };
 }
 
-/** The tail kept with a failure, plus `search()` over a byte-bounded window of everything printed. */
+/** The tail kept with a failure, plus `search()` over a byte-bounded window of
+ * everything printed and the last ready frames, wherever they were printed. */
 type OutputLog = (() => string[]) & { search: () => string[] };
 
 export function collector(child: ChildProcess, label: string): OutputLog {
   const lines: string[] = [];
-  let raw = "";
+  const kept: string[] = [];
+  let raw = "", partial = "";
   const collect = (chunk: unknown) => {
     raw = (raw + String(chunk)).slice(-SEARCH_BYTES);
+    // Whole lines only: a frame can arrive split across chunks.
+    const parts = (partial + String(chunk)).split("\n");
+    partial = parts.pop()!.slice(-SEARCH_BYTES);
+    for (const part of parts) {
+      if (!KEPT_FRAME.test(part)) continue;
+      kept.push(part.slice(0, 4_096));
+      if (kept.length > KEPT_FRAMES) kept.shift();
+    }
     for (const line of String(chunk).split("\n")) {
       if (!line.trim()) continue;
       lines.push(`${label}: ${line}`);
@@ -210,7 +225,7 @@ export function collector(child: ChildProcess, label: string): OutputLog {
   child.stdout?.on("data", collect);
   child.stderr?.on("data", collect);
   child.on("error", (error) => collect(`failed to start: ${error.message}`));
-  return Object.assign(() => [...lines], { search: () => raw.split("\n") });
+  return Object.assign(() => [...lines], { search: () => [...kept, ...raw.split("\n")] });
 }
 
 /**
