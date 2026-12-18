@@ -60,7 +60,8 @@ type ProjectionResult = {
   /** `coalesced`: the scope's body answers inside its registry rebuild floor.
       Every input but the registry's own counter matches it. */
   cacheStatus: "hit" | "joined" | "miss" | "stale" | "coalesced";
-  /** Joined a build started for other inputs than this caller asked about. */
+  /** Joined a build started for other inputs than this caller asked about;
+      registry churn alone does not count, as for `coalesced`. */
   behind?: true;
 };
 type CachedProjection = {
@@ -97,7 +98,8 @@ const projectionCacheStore = globalThis as typeof globalThis & {
   __llvBoardHistory?: BoardHistory;
   __llvBoardEncoder?: BoardEncoder;
   __llvFilesProjectionInflight?: Map<string, Promise<ProjectionRepresentation>>;
-  /** The input key each in-flight build was started for; goes with the build. */
+  /** The inputs each in-flight build was started for (the key without the
+      registry counter that coalesces); goes with the build. */
   __llvFilesProjectionInflightKeys?: WeakMap<Promise<ProjectionRepresentation>, string>;
   __llvFilesProjectionPersistenceTail?: Promise<void>;
   __llvFilesPersistedProjectionChecked?: boolean;
@@ -527,7 +529,7 @@ async function projectionFor(
       return { representation: cached.representation, cacheStatus: "stale" };
     }
     return { representation: await current, cacheStatus: "joined",
-      ...(projectionInflightKeys().get(current) === key ? {} : { behind: true as const }) };
+      ...(projectionInflightKeys().get(current) === inputs ? {} : { behind: true as const }) };
   }
 
   const promise = (async () => {
@@ -639,7 +641,7 @@ async function projectionFor(
     return representation;
   })();
   projectionInflight().set(scopeKey, promise);
-  projectionInflightKeys().set(promise, key);
+  projectionInflightKeys().set(promise, inputs);
   void promise.catch(() => undefined).finally(() => {
     if (projectionInflight().get(scopeKey) === promise) projectionInflight().delete(scopeKey);
   });
