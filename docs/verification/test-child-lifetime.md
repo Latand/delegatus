@@ -629,7 +629,7 @@ repeated for this inventory correction.
 | `src/lib/cleaner/run.test.ts` | 59, 69 | owned |
 | `src/lib/codexUpdate/request.test.ts` | 38 | owned |
 | `src/lib/codexUpdate/scheduler.test.ts` | 171, 180 | owned |
-| `src/lib/codexUpdate/update.test.ts` | 83, 112, 149, 195, 395, 418, 447, 458, 485 | owned |
+| `src/lib/codexUpdate/update.test.ts` | 84, 113, 150, 196, 396, 419, 454, 465, 492 | owned |
 | `src/lib/composerUploads.test.ts` | 132 | owned |
 | `src/lib/conversation/deliverability.test.ts` | 21 | owned |
 | `src/lib/cooperative.test.ts` | 187 | owned |

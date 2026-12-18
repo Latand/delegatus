@@ -7,6 +7,7 @@ import { codexFirstInstallBinary, installedTarget, updateDirectory, waitForCodex
 import { codexProcessesPresent, runUpdateCommand } from "./production";
 import { isTerminalHighSignalEvent } from "@/lib/lifecycle/vocabulary";
 import { runHeadlessCodexOnce } from "@/lib/agent/headless";
+import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 import { headlessFixtureTransport, setHeadlessSpawnForTests } from "@/lib/runtime/agentSignalSandbox";
 import { spawn } from "node:child_process";
 import { procBackend } from "@/lib/proc";
@@ -416,6 +417,11 @@ describe("Codex CLI automatic updates", () => {
     const work = fixture(), started = path.join(work.root, "started"), release = path.join(work.root, "release");
     fs.writeFileSync(work.old, `#!${process.execPath}\nconst fs=require('node:fs');const a=process.argv;fs.writeFileSync(${JSON.stringify(started)},'started');while(!fs.existsSync(${JSON.stringify(release)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);fs.writeFileSync(a[a.indexOf('--output-last-message')+1],'ready');\n`, { mode: 0o700 });
     const previousTransport = headlessFixtureTransport(); setHeadlessSpawnForTests(spawn);
+    // This case grades switch admission. The fixture binary does not speak the
+    // app-server protocol, so the publication shell-policy read gets an empty
+    // policy here, as in the headless launch tests; otherwise that read would run
+    // the fixture itself before admission and touch the "started" marker.
+    const restorePolicyReader = setCodexShellPolicyReaderForTest(() => ({}));
     const launch = () => runHeadlessCodexOnce({ key: `headless-${path.basename(work.root)}`, cwd: path.join(work.root, "cwd"), prompt: "fixture", model: null, effort: null, account: null,
       artifactDir: path.join(work.root, "artifacts"), timeoutMs: 10_000, sandbox: "read-only", runtime: { command: work.binary } });
     let running!: Promise<Awaited<ReturnType<typeof launch>>>;
@@ -438,7 +444,8 @@ describe("Codex CLI automatic updates", () => {
       expect(installedTarget(work.binary)).toBe(work.candidate);
     } finally {
       fs.writeFileSync(release, "go"); setHeadlessSpawnForTests(previousTransport);
-      if (running) await running;
+      if (running) await running.catch(() => undefined);
+      restorePolicyReader();
     }
   });
   test("daily budget and pending candidate survive real process replacement", async () => {

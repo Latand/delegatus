@@ -76,14 +76,24 @@ test.each([{}, { version: 2, tools: [] }, { version: 1, tools: "deployment_statu
 
 /* Every probe reads its own port-0 control stub. A missing control endpoint
    is rejected before spawning the runtime. */
-function candidateControl() {
+/* A stdio MCP server that the runtime host did not admit forwards every call
+   to the Viewer's `/api/mcp` (src/lib/mcp/server.ts, createProductionViewerMcpService),
+   so this control stub answers those calls and records each forwarded tool. An
+   admitted health probe keeps its local service and reads deployments here. */
+function candidateControl(forwarded: string[] = []) {
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
-      return new URL(request.url).pathname === "/api/runtime/deployments"
-        ? Response.json({ count: 0, deployments: [] })
-        : Response.json({ error: "not found" }, { status: 404 });
+    async fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/api/runtime/deployments") return Response.json({ count: 0, deployments: [] });
+      if (pathname === "/api/mcp" && request.method === "POST") {
+        const call = await request.json() as { id: string; params: { name: string; arguments?: { clientRequestId?: string } } };
+        forwarded.push(call.params.name);
+        const structuredContent = { ok: true, toolName: call.params.name, clientRequestId: call.params.arguments?.clientRequestId ?? null, replayed: false };
+        return Response.json({ jsonrpc: "2.0", id: call.id, result: { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent } });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
     },
   });
 }
@@ -183,7 +193,8 @@ async function healthPolicyCalls(
         await Bun.sleep(20);
       }
       expect(result).toBeDefined();
-      expect(result!.isError).not.toBe(true);
+      // The refusal text names why a read failed, so a red run is diagnosable from its log.
+      expect(result!.isError, `${name}: ${JSON.stringify(result!.structuredContent ?? result!.content).slice(0, 600)}`).not.toBe(true);
       expect(result!.structuredContent).toMatchObject({ ok: true });
     }
     return await client.callTool({ name: "list_tasks", arguments: { limit: 1 } }, undefined, { timeout: 2_000 });
@@ -455,7 +466,8 @@ test("only an admitted health probe is limited to the two health reads", async (
   environment.LLV_AGENT_REGISTRY_SQLITE = "off";
   environment.LLV_CODEX_HOME = path.join(sandbox, "codex");
   environment.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
-  const control = candidateControl();
+  const forwarded: string[] = [];
+  const control = candidateControl(forwarded);
   environment[VIEWER_CONTROL_URL_ENV] = control.url.origin;
   const run = async (healthProbeCapability?: string) => {
     return healthPolicyCalls(environment, healthProbeCapability, admissions);
@@ -463,17 +475,23 @@ test("only an admitted health probe is limited to the two health reads", async (
 
   try {
     expect((await run()).structuredContent).toMatchObject({ ok: true });
+    expect(forwarded.splice(0)).toEqual(["deployment_status", "board_snapshot", "list_tasks"]);
     expect((await run("A".repeat(43))).structuredContent).toMatchObject({ ok: true });
+    expect(forwarded.splice(0)).toEqual(["deployment_status", "board_snapshot", "list_tasks"]);
 
     const expired = admissions.issue();
     now = 110;
     expect((await run(expired)).structuredContent).toMatchObject({ ok: true });
 
     const legitimate = admissions.issue();
+    forwarded.splice(0);
     const bounded = await run(legitimate);
     expect(bounded.isError).toBe(true);
     expect(bounded.structuredContent).toMatchObject({ ok: false, code: "tool_not_permitted" });
+    // The admitted probe answered its reads and its refusal locally.
+    expect(forwarded).toEqual([]);
     expect((await run(legitimate)).structuredContent).toMatchObject({ ok: true });
+    expect(forwarded.splice(0)).toEqual(["deployment_status", "board_snapshot", "list_tasks"]);
   } finally {
     control.stop(true);
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -507,13 +525,16 @@ test("a caller-selected runtime socket cannot impose the health-probe identity",
   environment.LLV_AGENT_REGISTRY_SQLITE = "off";
   environment.LLV_CODEX_HOME = path.join(sandbox, "codex");
   environment.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
-  const control = candidateControl();
+  const forwarded: string[] = [];
+  const control = candidateControl(forwarded);
   environment[VIEWER_CONTROL_URL_ENV] = control.url.origin;
 
   try {
     const tasks = await healthPolicyCalls(environment, "A".repeat(43));
     expect(tasks.structuredContent).toMatchObject({ ok: true });
     expect(admissionRequests).toBe(0);
+    // Without host admission the server keeps no local service: every call went to the Viewer.
+    expect(forwarded).toEqual(["deployment_status", "board_snapshot", "list_tasks"]);
   } finally {
     control.stop(true);
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -653,7 +674,11 @@ test("a refusal naming a home path is redacted and clamped before it is recorded
 
   expect(failure!.error).not.toContain(["", "home", "someone"].join("/"));
   expect(failure!.error).toContain("Module not found");
-  expect(failure!.error).toContain("fileScanner.worker.ts");
+  // A home path is redacted whole, its trailing components included, because a
+  // home path may contain spaces (src/lib/monitor/redact.ts, HOME_PATH).
+  expect(failure!.error).toContain("Module not found [redacted-path]");
+  expect(failure!.error).not.toContain("checkout");
+  expect(failure!.error).not.toContain("fileScanner.worker.ts");
   expect(failure!.error).not.toContain("\n");
   expect(failure!.error.endsWith("...")).toBe(true);
   expect(failure!.error.length).toBeLessThan(refusal.length / 2);
