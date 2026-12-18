@@ -960,6 +960,15 @@ export class TelegramBotStore {
     }
   }
 
+  /** How many send rows one caller key opened after `since`, and the earliest
+      of them: the alert route's rate bound, which a restart cannot reset. */
+  sendsSince(callerKey: string, since: Date): { count: number; earliest: string | null } {
+    const row = this.db.query<{ count: number; earliest: string | null }, [string, string]>(
+      "SELECT COUNT(*) AS count, MIN(created_at) AS earliest FROM sends WHERE caller_key = ?1 AND created_at > ?2",
+    ).get(callerKey, since.toISOString());
+    return { count: row?.count ?? 0, earliest: row?.earliest ?? null };
+  }
+
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
     const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number; clone_keys: string }, [string, string]>(
       "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started, clone_keys FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
