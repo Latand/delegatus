@@ -5,5 +5,6 @@
   "publicationQueueResume": 1,
   "publicationQueueRegistration": 1,
   "interimPrivacy": 1,
-  "publicationPrivacyAdmission": 1
+  "publicationPrivacyAdmission": 1,
+  "publicationRunnerRoute": 1
 }

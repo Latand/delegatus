@@ -40,8 +40,10 @@ export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefin
 
 /** Preparation and per-file checkpointing shipped in different revisions.
  * An older candidate can create a publication receipt while still deferring
- * every comparator write until final completion. */
-export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission" | "interimPrivacy"): boolean {
+ * every comparator write until final completion. `publicationRunnerRoute`
+ * marks a gate that sends its test and build steps to the test machine
+ * (docs/design/remote-gate-runner.md §8.16). */
+export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission" | "publicationRunnerRoute" | "interimPrivacy"): boolean {
   try {
     const file = path.join(root, "scripts/local-gate-capabilities.json");
     const stat = fs.lstatSync(file);

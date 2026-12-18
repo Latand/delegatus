@@ -154,6 +154,7 @@ type PendingBuild = {
   id: string;
   resolve: (value: FilesResponseWorkerWireRepresentation) => void;
   reject: (error: Error) => void;
+  rejectResponse: (code: unknown, description: string) => void;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -331,9 +332,7 @@ function answer(worker: ResidentWorker, frame: string): void {
   if (parsed.ok !== true) {
     const message = typeof parsed.error === "string" ? parsed.error : "files response worker failed";
     const description = `${message}${detail ? `: ${detail}` : ""}`;
-    pending.reject(parsed.errorCode === "STATE_ADMISSION_BUSY" ? new StateLockDeferredError(description)
-      : parsed.errorCode === "DEADLINE_EXCEEDED" ? new DeadlineExceededError(description, 0)
-        : parsed.errorCode === "DELTA_BASE_MISSING" ? new FilesDeltaBaseMissingError(description) : new Error(description));
+    pending.rejectResponse(parsed.errorCode, description);
     return;
   }
   const result = representation(parsed.result);
@@ -465,10 +464,19 @@ function askWorker(
       timer.unref?.();
       reject(new DeadlineExceededError("seat source worker deadline exceeded", callerDeadlineMs));
     }, callerDeadlineMs) : undefined;
+    const fail = (error: Error) => { clearTimeout(callerTimer); reject(error); };
     worker.pending = {
       id, timer,
       resolve: value => { clearTimeout(callerTimer); resolve(value); },
-      reject: error => { clearTimeout(callerTimer); reject(error); },
+      reject: fail,
+      // The worker's stdout listener belongs to the bundle that launched it.
+      // Construct errors in the requesting bundle so its instanceof guards
+      // recognize the reply even when another route warmed the shared pool.
+      rejectResponse: (code, description) => fail(
+        code === "STATE_ADMISSION_BUSY" ? new StateLockDeferredError(description)
+          : code === "DEADLINE_EXCEEDED" ? new DeadlineExceededError(description, 0)
+            : code === "DELTA_BASE_MISSING" ? new FilesDeltaBaseMissingError(description) : new Error(description),
+      ),
     };
     try {
       worker.child.stdin!.write(`${JSON.stringify({ id, request })}\n`);
@@ -516,9 +524,9 @@ async function dispatch(
     try {
       result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
     } catch (error) {
-      if (!(error instanceof FilesDeltaBaseMissingError) || previousFile || worker.retired) throw error;
+      if (!(error instanceof FilesDeltaBaseMissingError) || !previous || !deltaScope || previousFile || worker.retired) throw error;
       /* It refused before building: ask once more with the base in a file. */
-      worker.deltaBases.delete(deltaScope!);
+      worker.deltaBases.delete(deltaScope);
       request = await withBaseFile();
       result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
     }

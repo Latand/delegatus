@@ -2481,7 +2481,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0, publicationRunnerRoute: 1 }));
     fs.writeFileSync(path.join(box.subject.worktreeDir, "package.json"), "{}\n");
     fs.writeFileSync(path.join(box.subject.worktreeDir, "bun.lock"), "{}\n");
     const head = await box.commit("change.txt", "accepted work\n");
@@ -2564,7 +2564,7 @@ test.skipIf(process.platform !== "linux")("the Viewer records the publication pr
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1, publicationRunnerRoute: 1 }));
     const head = await box.commit("change.txt", "accepted work\n");
     const barrier = path.join(lockDir, "release");
     const observed: { pid?: number; rows?: { identity: string; operation: string; proof: string }[]; operation?: string; proof?: string } = {};
@@ -2789,6 +2789,10 @@ test.each([
   { refused: false, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
   { refused: true, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
   { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationQueueResume: 1 } },
+  // A gate from before the test machine route (remote-gate-runner.md §8.16)
+  // would run its tests here; the Viewer's own gate routes them.
+  { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: 1 } },
+  { refused: true, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: 1 } },
 ])("a historical candidate uses canonical preparation ($capabilities, refusal=$refused)", async ({ refused, capabilities }) => {
   const box = await publishSandbox();
   try {

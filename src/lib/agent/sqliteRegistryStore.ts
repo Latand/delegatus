@@ -1028,8 +1028,12 @@ export function registryKeysMatching<C extends RowCollection>(file: Pick<Registr
   return keyedReaders.get(file)?.(collection, field, value) ?? Object.entries(file[collection] ?? {}).filter(([, row]) => (typeof value === "string" ? [value] : value).includes(lookupValue(row, field) as string)).map(([key]) => key);
 }
 
-/** Indexed kind selection against the hot rows of this immutable view. */
-export function registryHotKeysMatching(file: RegistryFile, collection: "entries", field: "structuredHost.kind", value: LookupValue): string[] {
+/** Indexed selection against the hot rows of this immutable view. */
+export function registryHotKeysMatching(file: RegistryFile, ...[collection, field, value]:
+  | ["entries", "structuredHost.kind", LookupValue]
+  | ["heldDeliveries", "state", LookupValue]
+  | ["deliveryOperationOwners", "custodyState", "pending"]
+): string[] {
   const cold = coldKeyReaders.get(file)?.(collection);
   const indexed = coldKeyReaders.has(file) ? keyedReaders.get(file)?.(collection, field, value, true) : undefined;
   return (indexed ?? registryKeysMatching(file, collection, field, value)).filter(key => !cold?.has(key));
@@ -5377,11 +5381,13 @@ export class SqliteAgentRegistryStore {
       }
       if (collection === "heldDeliveries" && (field === "conversationId" || field === "clientMessageId" || field === "state")) {
         const holds = (delivery: RegistryFile["heldDeliveries"][string]) => values.includes(lookupValue(delivery, field) as string);
-        return pinnedDeliveries ? pinnedDeliveries(indexed, holds) : Object.keys(file.heldDeliveries).filter(key => holds(file.heldDeliveries[key]!));
+        const cold = hotOnly ? coldKeys.get("heldDeliveries") : undefined;
+        return pinnedDeliveries ? pinnedDeliveries(indexed, holds, cold) : Object.keys(file.heldDeliveries).filter(key => !cold?.has(key) && holds(file.heldDeliveries[key]!));
       }
       if (collection === "deliveryOperationOwners" && (field === "conversationId" || field === "clientMessageId" || field === "custodyState")) {
         const holds = (owner: RegistryFile["deliveryOperationOwners"][string]) => values.includes(lookupValue(owner, field) as string);
-        return pinnedOwners ? pinnedOwners(indexed, holds) : Object.keys(file.deliveryOperationOwners).filter(key => holds(file.deliveryOperationOwners[key]!));
+        const cold = hotOnly ? coldKeys.get("deliveryOperationOwners") : undefined;
+        return pinnedOwners ? pinnedOwners(indexed, holds, cold) : Object.keys(file.deliveryOperationOwners).filter(key => !cold?.has(key) && holds(file.deliveryOperationOwners[key]!));
       }
       return indexed();
     });
@@ -5693,6 +5699,15 @@ export class SqliteAgentRegistryStore {
         return exactSpawnAttempt ? `${extracted} = ${parameter}` : `${extracted} IN (${parameter})`;
       };
       if (hotOnly && this.changesReady) {
+        // Legacy reservations without a state normalize to held. A separate
+        // null seek keeps the state index usable for each branch.
+        if (collection === "heldDeliveries" && field === "state" && value === "held") {
+          return this.db.query<{ row_key: string; row_order: number }, []>(
+            `SELECT row_key,row_order FROM registry_hot_rows WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state')='held'
+             UNION ALL SELECT row_key,row_order FROM registry_hot_rows WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state') IS NULL
+             ORDER BY row_order`,
+          ).all();
+        }
         return this.db.query<{ row_key: string; row_order: number }, string[]>(
           `SELECT row_key,row_order FROM registry_hot_rows WHERE collection='${collection}' AND ${match("value_json")} ORDER BY row_order`,
         ).all(...bindings);

@@ -2944,7 +2944,10 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
     && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
   const needsLightGate = light && hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "interimPrivacy");
-  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsLightGate) && fs.existsSync(canonicalGate);
+  // A gate older than the test machine route runs its tests and builds on this
+  // machine; the Viewer's own gate routes them (remote-gate-runner.md §8.16).
+  const needsRunnerRoute = hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "publicationRunnerRoute");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsLightGate || needsRunnerRoute) && fs.existsSync(canonicalGate);
   if (needsLightGate && !canonicalTools) return { ok: false, error: "interim privacy gate unavailable" };
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
