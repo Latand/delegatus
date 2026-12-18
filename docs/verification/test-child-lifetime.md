@@ -310,8 +310,8 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 914 files: 646 with asynchronous primitives and
-268 with only synchronous primitives. These dispositions describe the verified
+The recorded census contains 919 files: 648 with asynchronous primitives and
+271 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
 Reconciliation on 2026-12-17: the census had drifted to 714 unrecorded launch
@@ -505,6 +505,7 @@ repeated for this inventory correction.
 | `src/lib/telegram/connector.test.ts` | 241, 609 | owned |
 | `src/lib/telemetry/sender.test.ts` | 67, 96, 119, 158, 235, 239 | owned |
 | `src/lib/tempSweep.test.ts` | 100, 101, 102, 213 | owned |
+| `src/lib/toolCacheRetention.test.ts` | 58 | owned; the restarted prune process's original handle is read and its exit awaited in each iteration |
 | `src/lib/testing/fixtureProcess.test.ts` | Node spawn and private-namespace spawnSync | owned; original-handle, start/boot, real PID reuse, descendant and stalled-report regressions preserve same-argv bystanders within three/seven-second deadlines |
 | `src/lib/testing/testChildren.test.ts` | 11, 12, 13, 42, 44 | owned |
 | `src/lib/testing/testHomeIsolation.test.ts` | 48; synchronous launches at 149 | owned; preload records original handles, supervisor TERM/KILL cases await child shutdown, and synchronous isolated runners are awaited |
@@ -686,6 +687,7 @@ repeated for this inventory correction.
 | `src/lib/maintenance/backgroundPriority.test.ts` | 121, 150, 178, 219 | owned |
 | `src/lib/maintenance/passLedger.test.ts` | 91 | owned |
 | `src/lib/maintenance/processUsage.test.ts` | 11 | owned |
+| `src/lib/maintenance/storageRetention.test.ts` | 308, 363 | owned; each restarted retention run's original handle is read to its end and its exit awaited before the assertions |
 | `src/lib/mcp/agentBrowserAccess.integration.test.ts` | 200 | owned |
 | `src/lib/mcp/agentFleet.binding.test.ts` | 135 | owned |
 | `src/lib/mcp/bindings.deploy.replay.test.ts` | 83, 92 | owned |
@@ -1018,6 +1020,7 @@ repeated for this inventory correction.
 | `scripts/package-revision.mjs` | 17 | synchronous; finite Git HEAD probe used by package verification; the calling test service supplies interruption and the outer deadline |
 | `scripts/privacy-media-workflow.test.ts` | 46, 77 | synchronous |
 | `scripts/publish-workflow.test.ts` | 189, 328 | synchronous |
+| `scripts/publication-memory.test.ts` | 57 | synchronous |
 | `scripts/setup-whisper.test.ts` | 18, 62 | synchronous; original Python probe and setup-command results are consumed before afterEach removes the private fixture root; the setup command has a 30-second deadline, and the runner service contains interrupted installer and transcription descendants |
 | `scripts/supply-chain-check.test.ts` | 14 | synchronous |
 | `scripts/verify-bun-runtime-controls.ts` | 14 | synchronous; negative-control launches remain contained, synthetic build links verifier dependencies |
@@ -1113,10 +1116,12 @@ repeated for this inventory correction.
 | `scripts/local-gate.git.test.ts` | 18, 24, 36, 37, 38, 40, 50, 51, 54, 65, 75, 76, 81, 82, 83, 84, 86, 112, 114, 118, 127, 130 | synchronous |
 | `scripts/local-gate.invalidation.test.ts` | 22 | synchronous |
 | `scripts/local-gate.lint.test.ts` | 21, 25, 56, 64, 80 | synchronous |
+| `scripts/local-gate.lint.merge.test.ts` | 30, 38, 54 | synchronous |
 | `scripts/local-gate.native.test.ts` | 96, 142 | synchronous |
 | `scripts/local-gate.publication.test.ts` | 90, 204, 213 | synchronous |
 | `scripts/local-gate.receipts.test.ts` | 23, 50, 74, 119, 122, 184, 216 | synchronous |
 | `scripts/local-gate.runtime.test.ts` | 27, 152, 219, 229 | synchronous |
+| `scripts/local-gate.runner.test.ts` | 106, 548 | synchronous; the routed step has a 60-second timeout |
 | `scripts/local-gate.transport.budget.test.ts` | 73 | synchronous |
 | `scripts/local-gate.transport.native.test.ts` | 42, 61, 171 | synchronous |
 | `scripts/local-gate.transport.test.ts` | 137, 156, 252, 310, 313, 371 | synchronous |
@@ -1306,8 +1311,10 @@ this disposition does not change their production process contract.
 | `bin/tailscale.mjs` | Operator tunnel utility; test queries contained, live networking outside the fixture audit |
 | `bin/windows-process-identity.mjs` | Production kernel identity probes; bounded synchronous PowerShell commands, native execution outside this Linux run |
 | `scripts/bootstrap-runtime-host.ts` | Operator bootstrap command; real test invocation contained by runner, deployment is outside fixture cleanup |
+| `scripts/check-worker-broker.ts` | Publication CPU admission broker; its bounded process queries run inside the owning gate or test service |
 | `scripts/ci-platform-scope.ts` | CI scope query; synchronous Git calls exercised by tests in their service |
 | `scripts/cutover-shared-claude-projects.ts` | Operator cutover command referenced in tests; live migration outside the fixture audit |
+| `scripts/dg-run-step.ts` | Publication step client for the test machine; its dg-run child and bounded synchronous probes run inside the owning gate service |
 | `scripts/docker-image-scope.cjs` | CI image scope query; synchronous Git commands contained when called by tests |
 | `scripts/eslint-changes.ts` | Publication lint tool; original bounded process handles inside gate service |
 | `scripts/local-gate.ts` | Publication entry point; launches the shared gate-slot runner, isolated per-file tests and bounded checks |
@@ -1318,6 +1325,7 @@ this disposition does not change their production process contract.
 | `scripts/runtime-host-viewer-adapter.ts` | Production deployment adapter; real regression invocation contained by runner, live deployment outside fixture cleanup |
 | `scripts/supply-chain-check.ts` | Publication dependency checks; synchronous bounded audit commands inside gate service |
 | `src/lib/accounts/claudeCredentials.ts` | Product credential helpers exercised by tests; actual process primitive calls contained by preload/service |
+| `src/lib/toolCacheRetention.ts` | Product tool-cache maintenance; its prune commands carry timeouts and refuse the real runner under test |
 | `src/lib/agent/cli.ts` | Product CLI queries exercised by tests; bounded calls contained by preload/service |
 | `src/lib/proc/windows.ts` | Product process backend; bounded synchronous probes, native Windows execution outside this Linux run |
 | `src/lib/pipelines/worktreeSweep.ts` | Product worktree-maintenance Git port; awaited commands have a 120-second timeout and test executions stay in the owning service; live worktree maintenance is outside fixture cleanup |
@@ -1510,3 +1518,12 @@ results before fixture cleanup and caps the setup command at 30 seconds.
 Its mocked installer and transcription helpers inherit the enclosing runner's
 containment. The additional synchronous census row keeps the current-tree
 audit complete with the same rejection rules.
+
+The merge of current main on 2026-12-18 adds eight launch files. The test
+files follow the same classification as the 2026-12-17 reconciliation:
+`storageRetention.test.ts` and `toolCacheRetention.test.ts` own their restarted
+Bun handles and await each exit. `local-gate.lint.merge.test.ts`,
+`local-gate.runner.test.ts` and `publication-memory.test.ts` launch only
+synchronously. `check-worker-broker.ts`, `dg-run-step.ts` and
+`toolCacheRetention.ts` are publication or product modules that tests name, so
+they join the exclusion table. The audit rules are unchanged.
