@@ -518,6 +518,34 @@ test.each(["v1", "v2"] as const)("a %s build from the base this worker built nam
   }
 });
 
+test("a second route bundle recovers an evicted board base in the shared worker", async () => {
+  const stateDir = scratchState();
+  const modulePath = path.resolve(import.meta.dir, "filesResponseWorker.ts");
+  const route = await import(`${modulePath}?board-route`) as typeof import("./filesResponseWorker");
+  const { applyBoardDelta } = await import("@/lib/boardDelta");
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: "a".repeat(40), boardEpoch: "shared" };
+  const runtime = runtimeFor(stateDir);
+  try {
+    expect(route.buildFilesResponseInWorker).not.toBe(buildFilesResponseInWorker);
+    const first = await buildFilesResponseInWorker(scoped, runtime);
+    const started = filesResponseWorkerPoolDiagnostics().spawns;
+    for (let i = 0; i < 5; i++) {
+      await buildFilesResponseInWorker({ ...scoped, deltaScope: String(i).repeat(40) }, runtime);
+    }
+    const builds = filesResponseWorkerPoolDiagnostics().builds;
+    const next = await route.buildFilesResponseInWorker({
+      ...scoped, snapshot: { ...request.snapshot, projectCatalog: [{ project: "updated", conversations: 0, smt: 1 }] },
+    }, runtime, first);
+    expect(next.delta?.base).toBe(first.etag);
+    expect(applyBoardDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
+    expect(filesResponseWorkerPoolDiagnostics()).toMatchObject({ spawns: started, builds: builds + 1 });
+    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => name.endsWith(".base.json"))).toEqual([]);
+  } finally {
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("a worker that no longer holds the named base refuses before building and the parent resends it in a file", async () => {
   const stateDir = scratchState();
   const writes = spyOn(fs.promises, "writeFile");
