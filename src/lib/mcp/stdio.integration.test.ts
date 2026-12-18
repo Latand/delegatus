@@ -473,7 +473,21 @@ test("the packaged stdio host publishes and invokes the expanded read surface", 
   }
 });
 
+const VIEWER_RESTART_TEST_TIMEOUT_MS = 40_000;
+
 test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answers unknown and nothing is re-POSTed", async () => {
+  /* Every wait below ends inside this test's own timeout, with room left for
+     the bounded cleanup in `finally`. A fixed wait that outlived the timeout
+     rejected after the test had ended, and a slow cold start then reported it
+     as an error between tests, after this test's own timeout failure. */
+  const waitDeadline = Date.now() + VIEWER_RESTART_TEST_TIMEOUT_MS - 5_000;
+  const withinTest = <T,>(work: Promise<T>, capMs: number, failure: () => string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(failure())), Math.max(0, Math.min(capMs, waitDeadline - Date.now())));
+    });
+    return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+  };
   /* #1490: this used to be the reconnect-and-repeat test. A spawn whose
      response is lost after the Viewer may hold the request is now reported as
      `unknown` with the original key as the only permitted next step, and the
@@ -508,7 +522,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       .toMatchObject({ ok: true, conversationId: "conversation_before_restart" });
 
     const inFlight = callSpawn(session.client, "restart-during");
-    await blockedRequestReached;
+    await withinTest(blockedRequestReached, 15_000, () => `the held spawn request never reached the first Viewer\n${session.stderr()}`);
     void firstViewer.stop(false);
     restartedViewer = Bun.serve({
       hostname: "127.0.0.1",
@@ -534,10 +548,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
     });
     expect(restartedViewer.port).toBe(viewerPort);
 
-    const lost = await Promise.race([
-      inFlight,
-      Bun.sleep(15_000).then(() => { throw new Error(`MCP call did not settle after the Viewer restart\n${session.stderr()}`); }),
-    ]);
+    const lost = await withinTest(inFlight, 15_000, () => `MCP call did not settle after the Viewer restart\n${session.stderr()}`);
     expect(lost.isError).toBe(true);
     expect(lost.structuredContent).toMatchObject({
       ok: false,
@@ -597,7 +608,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       Bun.sleep(1_500),
     ]);
   }
-}, 25_000);
+}, VIEWER_RESTART_TEST_TIMEOUT_MS);
 
 test("a packaged MCP tool falls back from a retired launch port to the stable Viewer resolver", async () => {
   const sandbox = sandboxDir("llv-mcp-dead-launch-port-");
