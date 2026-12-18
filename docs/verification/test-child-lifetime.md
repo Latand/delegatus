@@ -567,11 +567,11 @@ repeated for this inventory correction.
 | `scripts/mac-app/manifest.test.ts` | 364, 437 | owned |
 | `scripts/memory-weekly-metrics.test.ts` | 58 | owned |
 | `scripts/merge-batch.recording.test.ts` | 109 | owned |
-| `scripts/owned-runner.cleanup.test.ts` | 9 | owned |
+| `scripts/owned-runner.cleanup.test.ts` | 10, 59 | owned |
 | `scripts/owned-runner.environment.test.ts` | 47 | owned |
 | `scripts/owned-runner.fallback.test.ts` | 29, 43, 47 | owned |
 | `scripts/owned-runner.integration.fixture.ts` | 129, 131, 137 | contained helper |
-| `scripts/owned-runner.portable.test.ts` | 24, 48, 66, 119 | owned |
+| `scripts/owned-runner.portable.test.ts` | 25, 49, 67, 120, 142, 173 | owned |
 | `scripts/owned-runner.watchdog.test.ts` | 57 | owned |
 | `scripts/privacy-fingerprint-cache.test.ts` | 13, 44 | owned |
 | `scripts/privacy-large-file.test.ts` | 62 | owned |
@@ -1090,7 +1090,7 @@ repeated for this inventory correction.
 | `scripts/bootstrap-release-tools.test.ts` | 16, 22, 45, 66, 68, 75, 76 | synchronous |
 | `scripts/bun-runtime-workflow.test.ts` | 146, 163, 248, 279, 324 | synchronous |
 | `scripts/capture-readme-media.test.ts` | 157 | synchronous |
-| `scripts/check-worker-entry.test.ts` | 25, 60, 71, 94, 111, 132, 137, 190, 240, 305 | synchronous |
+| `scripts/check-worker-entry.test.ts` | 25, 60, 71, 94, 111, 132, 137, 191, 246, 311 | synchronous |
 | `scripts/cloud-check-dependencies.test.ts` | 66, 111, 149, 164, 182, 196 | synchronous |
 | `scripts/cloud-check-settings.test.ts` | 11, 27, 31, 47, 48 | synchronous |
 | `scripts/delivery-phase-report.test.ts` | 27, 40, 57, 80 | synchronous |
@@ -1412,6 +1412,8 @@ Two independent reviews reproduced a detached descendant escaping the portable g
 The accepted contract keeps the strong lifetime guarantee for Linux systemd runs. Linux without a reachable user manager, macOS, and Windows use the portable guardian as best effort, with one warning per owning run that a detached descendant can escape between guardian polls. Both the slot wrapper and direct test preload use the same policy; nested runners inherit the warning marker. Linux portable admission binds the command PID explicitly, so the preload does not re-enter the runner, and its teardown uses the ledger instead of reading an unavailable cgroup.
 
 Parameterized Linux, macOS and Windows policy tests check permitted admission and a single explicit warning. `scripts/owned-runner.integration.test.ts` exercises missing systemd executables and an unreachable private bus through direct tests, the owned runner and the slot wrapper. It checks private roots, inherited native admission, deadlines, TERM, INT, hard owner death, test death and supervising-process death while preserving a recorded bystander. The portable runner keeps automatic fallback in the owning process and watches its recorded supervisor. A guardian interrupted by an enclosing guardian finishes its ledger cleanup before exiting. `scripts/verify-viewer-runtime.test.ts` also drives the direct CLI through portable admission and verifies that its served process and detached worker have ended. Native macOS and Windows execution was unavailable on the verification machine; policy coverage does not establish native execution coverage.
+
+Every owned-process check now gives recorded processes the same bounded drain before it reports them: the preload's cgroup check, both portable guardians, the service runner and the worker entry's subreaper verdict (`OWNED_PROCESS_DRAIN_MS` in `src/lib/testing/ownedDrain.ts`, three seconds). Before this, only the cgroup check waited. The remote test runner has no user manager, so its runs use the portable guardians and the worker entry, which judged at the instant the command finished. A process still acting on its teardown signal, or ending because it saw its owner go, then failed clean runs under load. A process still running after the drain is reported and ended as before. A stop, a deadline, a supervisor refusal or a cancelled entry skips the drain. `scripts/owned-runner.portable.test.ts` and `scripts/check-worker-entry.test.ts` each run one grandchild that ends within the drain and one that would run on. The second still fails its run.
 
 
 Before Linux portable admission, fresh isolated runs passed all six slot/admission
