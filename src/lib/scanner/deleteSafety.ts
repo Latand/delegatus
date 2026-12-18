@@ -1,5 +1,9 @@
 import type { FileEntry } from "@/lib/types";
 
+export function isDeletableProjectTranscript(entry: Pick<FileEntry, "root">): boolean {
+  return entry.root !== "opencode-sessions";
+}
+
 export interface DeletionSafetyDependencies {
   list: (pin: string) => Promise<FileEntry[]>;
   ownerPath: (target: string) => string | null;

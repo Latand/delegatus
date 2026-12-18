@@ -16,7 +16,8 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isCanonicalProjectId } from "@/lib/projects/identity";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { viewerMcpRegistered } from "@/lib/agent/spawnPolicy";
-import { executeOrchestratorSeatRequest, reconcileOrchestratorSeatLaunch } from "@/lib/orchestrator/seatCommand";
+import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reconcileOrchestratorSeatLaunch, seatTransitionBlocker } from "@/lib/orchestrator/seatCommand";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { deputiesForSeatIn, deputyConversationRefsIn, readDeputyFileOrNull, type OrchestratorDeputy, type RetiredDeputyRef } from "@/lib/orchestrator/deputies";
 import { seatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import { allSeatConversationsIn, orchestratorSeatIn, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
@@ -27,6 +28,9 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
+import { seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
+import { peekSeatTickState } from "@/lib/monitor/seatTickState";
+import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 
 import { productionIncumbentDependencies } from "./status/incumbent";
 
@@ -42,11 +46,15 @@ interface SeatStatus {
   displayName: string;
   seat: OrchestratorSeat | null;
   pending: OrchestratorSeat | null;
+  /** What the pending intent waits on and whether it may be closed; owners only. */
+  pendingBlocker: SeatTransitionBlocker | null;
   /** The latest terminal failure still needing attention. Its durable history
       remains available after host recovery or a later successful designation. */
   lastFailure: SeatFailure | null;
   settledFailureRequestId: string | null;
   hostObservation: SeatHostObservation | null;
+  /** The standing block on the active seat's recovery, as the operator reads it. Owners only. */
+  recoveryAlarm: SeatRecoveryAlarmView | null;
   /** Whether the active seat's transcript is still on disk; false invites a
       resume or a replacement from the same draft surface. */
   exists: boolean;
@@ -170,13 +178,28 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     return { ...seat, title: task?.title ?? null, taskId: task?.taskId ?? null, hasNotes: task?.hasNotes ?? false };
   });
   const tick = active && requestWorkspaceScope(req)?.owner !== false ? seatTickSeed(project) : null;
+  /* Only an owner is offered the replacement, and the alarm's counts are read
+     only when a block is recorded for this very seat. */
+  let recoveryAlarm: SeatRecoveryAlarmView | null = null;
+  if (active?.conversationId && requestWorkspaceScope(req)?.owner !== false) {
+    try {
+      recoveryAlarm = seatRecoveryAlarmView({ project, state: peekSeatTickState(project), seat: active, registry: agentRegistry(), projectName: displayName, now: Date.now() });
+    } catch { /* An unreadable alarm shows nothing here; the board card still stands. */ }
+  }
+  let pendingBlocker: SeatTransitionBlocker | null = null;
+  if (pending && pending.intent.error === null && requestWorkspaceScope(req)?.owner !== false) {
+    try { pendingBlocker = seatTransitionBlocker(pending, productionSeatCommandDependencies); }
+    catch { /* An unreadable launch offers no close; the next poll asks again. */ }
+  }
   const status: SeatStatus = {
     project, displayName,
     seat: active,
     pending,
+    pendingBlocker,
     lastFailure: currentSeatFailure(failure, active, hostObservation) ? failure : null,
     settledFailureRequestId: failure?.clientRequestId ?? null,
     hostObservation,
+    recoveryAlarm,
     exists: active !== null && (active.path === null || fs.existsSync(active.path)),
     viewerMcpRegistered: viewerMcpRegistered(home, cwd),
     previous,

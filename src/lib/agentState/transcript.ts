@@ -242,6 +242,11 @@ export class AgentTranscriptCache {
     if (this.rows.size >= this.capacity || this.retainedBytes + row.cost > 16 * 1024 * 1024) return;
     this.rows.set(key, row); this.retainedBytes += row.cost;
   }
+  cachedOpen(input: { engine: Engine; path: string; revision: string; anchor?: NativePromptAnchor | null; localRef: string | null },
+    signature: string): NativeTurn | null {
+    const row = this.rows.get(JSON.stringify([input.engine, input.path, input.revision, input.anchor ?? null, input.localRef]));
+    return row?.version.signature === signature && row.complete && row.turn?.state === "open" ? row.turn : null;
+  }
   async acquire(input: { engine: Engine; path: string; revision: string; localRef: string | null; observedAt: number; anchor?: NativePromptAnchor | null }): Promise<TranscriptAcquisition> {
     const key = JSON.stringify([input.engine, input.path, input.revision, input.anchor ?? null, input.localRef]);
     const inflight = this.pending.get(key);
@@ -262,7 +267,7 @@ export class AgentTranscriptCache {
       const anchor = (input.engine === "copilot" || input.engine === "antigravity") ? input.anchor : null;
       const base = anchor?.offset ?? 0;
       if (base > size || anchor && anchor.device !== null && (String(stat.dev) !== anchor.device || String(stat.ino) !== anchor.inode)) return uncertain("native prompt anchor identity changed");
-      const artifact = crypto.createHash("sha256").update(input.path).digest("hex").slice(0, 24);
+      const artifact = transcriptArtifactId(input.path);
       evidence.ref = `${artifact}:${signature}`;
       const old = this.rows.get(key);
       let cached = old?.version.signature === signature ? old : undefined;
@@ -423,6 +428,10 @@ export class AgentTranscriptCache {
         : unknown(cached.refusal ?? (cached.complete ? "boundary-unresolved" : "boundary recovery pending"), evidence) };
   }
 }
+export function transcriptArtifactId(path: string): string {
+  return crypto.createHash("sha256").update(path).digest("hex").slice(0, 24);
+}
+
 export function fileSignature(stat: import("node:fs").BigIntStats): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }

@@ -1,6 +1,6 @@
 import { gateToolingFiles } from "./gateTooling";
 import { platformLimitDiagnostic, platformLimitSeverity } from "./platformLimit";
-import { gateAdmissionInterpreter, gateAdmissionLauncherParent } from "./gateAdmissionLauncher";
+import { gateAdmissionInterpreter, gateAdmissionLauncherParent, resolveGateAdmissionBun } from "./gateAdmissionLauncher";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -296,16 +296,26 @@ export function signalAgentDomain(child: SignalDomainHandle, signal: NodeJS.Sign
   catch (error) { withdraw?.(); return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
+function managedLaunch(command: string, args: string[], options: SpawnOptions) {
+  const source = options.env ?? process.env;
+  const bridged = process.env.LLV_DOCKER_NSENTER_SHIMS === "1" || source.LLV_DOCKER_NSENTER_SHIMS === "1";
+  const env = { ...source, ...installedGateAdmissionEnv(source), ...(bridged ? { LLV_MANAGED_AGENT_LAUNCH: "1" } : {}) };
+  return {
+    bridged, routedOptions: { ...options, env },
+    command: bridged ? "/usr/bin/nice" : command,
+    args: bridged ? ["-n", "10", "/usr/bin/ionice", "-c", "2", "-n", "7", command, ...args] : args,
+  };
+}
+
 /** File-backed headless callers retain their synchronous handle API. The
  * trusted launcher verifies the kernel and identities before exec and before
  * the native process can read the buffered prompt. Its receipt remains beside
  * the independent monitor for the run's entire lifetime. */
 export function spawnHeadlessSignalSandbox(command: string, args: string[], options: SpawnOptions,
   start: typeof spawn = spawn, scope?: string | null): ChildProcess {
-  const sourceEnv = options.env ?? process.env;
-  const routedOptions = { ...options, env: { ...sourceEnv, ...installedGateAdmissionEnv(sourceEnv) } };
-  const bridged = process.env.LLV_DOCKER_NSENTER_SHIMS === "1" || routedOptions.env?.LLV_DOCKER_NSENTER_SHIMS === "1";
-  const prepared = prepareLaunch(routedOptions.env!, routedOptions.env!, bridged);
+  const launch = managedLaunch(command, args, options);
+  const { bridged, routedOptions } = launch;
+  const prepared = prepareLaunch(routedOptions.env, routedOptions.env, bridged);
   if ("off" in prepared) {
     // No launcher runs to print the fallback, so a run's own stderr file gets
     // the line here, before the engine's first byte.
@@ -314,14 +324,14 @@ export function spawnHeadlessSignalSandbox(command: string, args: string[], opti
       try { fs.writeSync(stderr, `agent signal sandbox: boundary off, running unprotected: ${prepared.off}\n`); }
       catch { /* The Viewer log below still names the launch. */ }
     }
-    const child = start(command, args, routedOptions);
+    const child = start(launch.command, launch.args, routedOptions);
     recordSignalBoundaryOff(child, prepared.off, "headless");
     return child;
   }
   const { launcher, directory } = prepared;
   const receipt = path.join(directory, "ready.json");
-  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env!), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt, LLV_SIGNAL_AUTOMATIC: "1" };
-  const child = bridged ? start(command, args, { ...routedOptions, env })
+  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt, LLV_SIGNAL_AUTOMATIC: "1" };
+  const child = bridged ? start(launch.command, launch.args, { ...routedOptions, env })
     : start("python3", [launcher, "--automatic", "--receipt", receipt, ...(scope ? ["--scope", scope] : []), "--", command, ...args], { ...routedOptions, env });
   pendingReceipts.set(child, receipt);
   // The launcher's fallback line is in the run's own stderr from its start.
@@ -399,29 +409,35 @@ export function resolveSignalTooling(cwd = process.cwd()): { launcher: string; g
 }
 
 /** Route Linux admission calls from older helper copies through the installed
- * detector. An explicit LLV_GATE_BUN stays a check input. The launcher's
- * default is local to its caller: the image selects bun-container, and a
- * bridged agent uses bun from the host PATH. */
+ * detector. Only wait and claim use that detector. Lease reuse and the
+ * remaining operations stay with the invoking wrapper's helper. */
 export function installedGateAdmissionEnv(source: Readonly<Partial<NodeJS.ProcessEnv>> = process.env, localDefault?: string): Record<string, string> {
   if (process.platform !== "linux") return {};
+  // Launch and publication can both apply this binding. Keep the original
+  // check input (including absence) portable across releases and Cloud.
+  const recorded = gateAdmissionInterpreter(source.LLV_GATE_BUN);
+  const nativeBun = recorded === undefined ? source.LLV_GATE_BUN || "" : recorded ?? "";
+  const launcherBun = resolveGateAdmissionBun(nativeBun || localDefault, source.PATH);
   try {
     const helper = path.join(path.dirname(resolveSignalTooling().gate), "cpu-admission.ts");
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-    // Launch and publication can both apply this binding. Rebind the helper
-    // while retaining the caller's original interpreter, or its absence.
-    const recorded = gateAdmissionInterpreter(source.LLV_GATE_BUN);
-    const nativeBun = recorded === undefined ? source.LLV_GATE_BUN || "" : recorded ?? "";
-    // The image's admission default belongs to the launcher. Only a caller's
-    // explicit check input is recorded for reuse and Cloud submission.
-    const launcherBun = nativeBun || localDefault;
     const body = Buffer.from(`#!/bin/bash
 set -eu
+if [[ "$0" -ef ${quote(launcherBun)} ]]; then
+  echo "gate-admission: Bun interpreter is the launcher itself" >&2
+  exit 126
+fi
+if [[ \${LLV_GATE_BUN_LAUNCH_PID:-} == "$$" ]]; then
+  echo "gate-admission: refusing to execute the Bun launcher recursively" >&2
+  exit 126
+fi
+export LLV_GATE_BUN_LAUNCH_PID=$$
 if [[ $# -ge 2 && \${1##*/} == cpu-admission.ts ]]; then
   case $2 in
     --wait|--claim) shift; set -- ${quote(helper)} "$@" ;;
   esac
 fi
-exec ${launcherBun ? quote(launcherBun) : "bun"} "$@"
+exec ${quote(launcherBun)} "$@"
 `);
     const home = source.HOME?.trim() || process.env.HOME || os.homedir();
     const directory = cacheSignalTooling(gateAdmissionLauncherParent(home), new Map([["bun", body], ["interpreter", Buffer.from(nativeBun)]]));
@@ -463,25 +479,24 @@ function cacheSignalTooling(parent: string, files: ReadonlyMap<string, Buffer>):
 export async function spawnSignalSandbox(command: string, args: string[], options: SpawnOptions,
   start: typeof spawn = spawn, scope?: string | null, capabilityEnv = options.env ?? process.env, assertCurrent?: () => void): Promise<ChildProcess> {
   assertCurrent?.();
-  const sourceEnv = options.env ?? process.env;
-  const routedOptions = { ...options, env: { ...sourceEnv, ...installedGateAdmissionEnv(sourceEnv) } };
-  const bridged = process.env.LLV_DOCKER_NSENTER_SHIMS === "1" || routedOptions.env?.LLV_DOCKER_NSENTER_SHIMS === "1";
-  const prepared = prepareLaunch(capabilityEnv, routedOptions.env!, bridged);
+  const launch = managedLaunch(command, args, options);
+  const { bridged, routedOptions } = launch;
+  const prepared = prepareLaunch(capabilityEnv, routedOptions.env, bridged);
   if ("off" in prepared) {
     // Main's launch path: the engine under its memory and CPU wrapper only.
-    const child = start(command, args, routedOptions);
+    const child = start(launch.command, launch.args, routedOptions);
     await (child as ChildProcess & { spawnReady?: Promise<void> }).spawnReady;
-    await retainStructuredSetupProcessOffLoop(child.pid);
+    await retainStructuredSetupProcessOffLoop(child.pid, scope);
     recordSignalBoundaryOff(child, prepared.off, "managed");
     return child;
   }
   const { launcher, directory } = prepared;
   const receipt = path.join(directory, "ready.json");
   const diagnosticFile = options.env?.LLV_SIGNAL_IGNORE_NATIVE_STDIO === "1" ? `${directory}.stderr` : undefined;
-  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env!), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt,
+  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt,
     LLV_SIGNAL_EXEC_ACK: assertCurrent ? "1" : undefined,
     ...(diagnosticFile ? { LLV_SIGNAL_DIAGNOSTIC: diagnosticFile } : {}) };
-  const child = bridged ? start(command, args, { ...routedOptions, env })
+  const child = bridged ? start(launch.command, launch.args, { ...routedOptions, env })
     : start("python3", [launcher, "--receipt", receipt, ...(scope ? ["--scope", scope] : []), "--", command, ...args], { ...routedOptions, env });
   let stderr = "", failure: Error | undefined, closed = false;
   // The head of the output keeps a secret's opening marker with its payload;
@@ -502,7 +517,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
       if (fs.existsSync(receipt)) {
         const parsed = readReceipt(receipt);
         if ("off" in parsed) {
-          await retainStructuredSetupProcessOffLoop(child.pid);
+          await retainStructuredSetupProcessOffLoop(child.pid, scope);
           recordSignalBoundaryOff(child, parsed.off, "managed");
           if (assertCurrent) {
             if (!parsed.execAck) throw new Error("agent signal sandbox unavailable: fallback exec acknowledgement is unavailable");
@@ -518,7 +533,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
         const domain = parsed.domain;
         if (parsed.handle !== child.pid || domain.directory !== directory || !agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         domains.set(child, domain);
-        await retainStructuredSetupProcessOffLoop(domain.native.pid);
+        await retainStructuredSetupProcessOffLoop(domain.native.pid, scope);
         if (!agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);
         assertCurrent?.();

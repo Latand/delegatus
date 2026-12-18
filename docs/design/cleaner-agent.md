@@ -8,12 +8,20 @@ proposed agent tools, daily schedule and approval flow.
 
 The serving Viewer's disk watch starts the cleaner on any monitored warning
 or critical reading, or when an observed write volume has fewer bytes free
-than `LLV_CLEANER_FREE_GB` (decimal GB, default 150). The controller starts
+than `LLV_CLEANER_FREE_GB` (decimal GB, default 150) or less than
+`LLV_CLEANER_FREE_PERCENT` of its capacity free (default 20; 0 turns that tier
+off). The monitored warning level, at most 100 GiB, stays the emergency tier. The controller starts
 before the pressure observer finishes measuring its largest consumers. One
 async lease serializes passes across Viewer generations. A pass starts at
 most once per 15 minutes after the preceding pass finishes, including empty
 or interrupted passes. `LLV_CLEANER=dry-run` previews eligibility and
-`LLV_CLEANER=off` stops scheduling.
+`LLV_CLEANER=off` stops scheduling. Settings → General switches the cleaner off
+and on while the Viewer runs; the environment overrides the switch.
+
+A pass first reads the process inventory. When it cannot read every owner, it
+keeps each item that needs the inventory and goes on to the next root. A pass that removed nothing and failed waits 1 h, then
+4 h, 16 h and once a day; see
+[background maintenance](background-maintenance.md#back-off).
 
 The standing November 23 operator instruction grants automatic removal for
 three classes:

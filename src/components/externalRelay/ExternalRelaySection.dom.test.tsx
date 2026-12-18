@@ -66,7 +66,7 @@ const click = async (element: Element | null | undefined) => {
   await act(async () => (element as HTMLElement).click());
   await act(async () => settle());
 };
-/** Unfolds a target's row, where its engine, model, effort, concurrency and member limit are. */
+/** Unfolds a target's row, where its engine, model, effort, concurrency, member limit and project are. */
 const unfold = async (row: Element) => {
   if (row.querySelector("[data-external-relay-target-fold]")?.getAttribute("aria-expanded") !== "true") await click(row.querySelector("[data-external-relay-target-fold]"));
   return row;
@@ -213,8 +213,8 @@ test("a paired relay: poller state, last outcome and progress, per-target settin
   /* Unfolded in place: the new-agent form's engine pills, model and effort, then concurrency and the member limit. */
   await unfold(first);
   expect(first.querySelector('[data-external-relay-engine] [role=radio][aria-checked="true"]')?.textContent).toBe("Claude");
-  expect(Array.from(first.querySelectorAll("select")).map((select) => (select as HTMLSelectElement).value)).toEqual(["opus", "low", "2"]);
-  expect(Array.from(first.querySelectorAll("select")).map((select) => select.getAttribute("aria-label"))).toEqual(["Model · Support bot", "Effort · Support bot", "At once · Support bot"]);
+  expect(Array.from(first.querySelectorAll("select")).map((select) => (select as HTMLSelectElement).value)).toEqual(["opus", "low", "2", ""]);
+  expect(Array.from(first.querySelectorAll("select")).map((select) => select.getAttribute("aria-label"))).toEqual(["Model · Support bot", "Effort · Support bot", "At once · Support bot", "Project · Support bot"]);
   expect((first.querySelector("[data-external-relay-member-limit]") as HTMLInputElement).value).toBe("10");
   /* One row is open at a time. */
   const second = card.querySelector("[data-external-relay-target=bot-2]")!;
@@ -286,7 +286,7 @@ test("a target saved on a retired model keeps it selected under its label beside
   expect(await modelOf("bot-1", "Support bot")).toEqual({ value: "gpt-5.6-sol", chosen: "GPT-5.6-Sol", options: [...listedModels("codex").map((option) => option.id), "gpt-5.6-sol"] });
   expect(await modelOf("bot-2", "Sales bot")).toEqual({ value: "claude-haiku-4-5", chosen: "Haiku 4.5", options: [...listedModels("claude").map((option) => option.id), "claude-haiku-4-5"] });
   // The existing Cloud selection stays selected beside the GPT-6.2 additions.
-  expect(await modelOf("bot-3", "Cloud bot")).toEqual({ value: "gpt-6.1-sol", chosen: "GPT-6.1-Sol", options: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"] });
+  expect(await modelOf("bot-3", "Cloud bot")).toEqual({ value: "gpt-6.1-sol", chosen: "GPT-6.1-Sol", options: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"] });
   // Reading a saved choice writes nothing back.
   expect(harness.calls.slice(earlier).filter((call) => call.method === "PATCH")).toEqual([]);
 });
@@ -827,10 +827,10 @@ test("Pause reads as paused at once and the menu offers Resume; a refusal shows 
   expect(card.querySelector("[role=alert]")).not.toBeNull();
 });
 
-const CLOUD_HEADERS: Record<string, string> = { "gpt-6.1-sol": "Codex Cloud · GPT-6.1-Sol", "gpt-6.2-sol": "Codex Cloud · GPT-6.2-Sol", "gpt-6.2-astra": "Codex Cloud · GPT-6.2-Astra" };
+const CLOUD_HEADERS: Record<string, string> = { "gpt-6.1-sol": "Codex Cloud · GPT-6.1-Sol", "gpt-6.2-sol": "Codex Cloud · GPT-6.2-Sol", "gpt-6.2-astra": "Codex Cloud · GPT-6.2-Astra", "gpt-6.3-astra": "Codex Cloud · GPT-6.3-Astra" };
 const runningLine = (row: Element) => row.querySelector("[data-external-relay-running]")?.textContent ?? "";
 
-test.each(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"])("a Cloud target offers and selects %s without a local account", async model => {
+test.each(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"])("a Cloud target offers and selects %s without a local account", async model => {
   accounts({});
   answers.relay = { relays: [relay({ targets: [target({ engine: "codex-cloud", model, answered_by: "install" })] })], pending: [], status: [] };
   route();
@@ -844,7 +844,7 @@ test.each(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"])("a Cloud target offer
   expect(runningLine(row)).toContain(CLOUD_HEADERS[model]!);
   expect(row.querySelector('[aria-pressed="true"]')?.textContent).toBe("Codex Cloud");
   const picker = row.querySelector<HTMLSelectElement>('select[aria-label="Model · Support bot"]')!;
-  expect([...picker.options].map(option => option.value)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]);
+  expect([...picker.options].map(option => option.value)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]);
   expect(picker.value).toBe(model);
   expect(picker.selectedOptions[0]?.textContent).toBe(CLOUD_HEADERS[model]!.replace("Codex Cloud · ", ""));
   const next = model === "gpt-6.2-sol" ? "gpt-6.2-astra" : "gpt-6.2-sol";
@@ -1024,7 +1024,7 @@ for (const locale of ["en", "uk"] as const) {
 }
 
 for (const refusal of [{ status: 502, error: "unreachable" }, { status: 409, error: "not_ready" }] as const) {
-  test(`a confirmed move refused with ${refusal.error} keeps the card alert and no row notice`, async () => {
+  test(`a confirmed move refused with ${refusal.error} says so under the clone's row, with no move notice`, async () => {
     setLocale("en");
     accounts({});
     answers.relay = { relays: [relay({ targets: [target({ id: "elsewhere", engine: "codex-cloud", model: "gpt-6.1-sol", answered_elsewhere: true })] })], pending: [], status: [] };
@@ -1034,6 +1034,7 @@ for (const refusal of [{ status: 502, error: "unreachable" }, { status: 409, err
     await click(host.querySelector<HTMLElement>("[data-external-relay-move-go]")!);
     expect(host.querySelector("[data-external-relay-move-refused]")).toBeNull();
     expect(host.querySelectorAll("[role=alert]")).toHaveLength(1);
+    expect(host.querySelector("[role=alert]")!.closest('[data-external-relay-target="elsewhere"]')).not.toBeNull();
     expect(harness.calls.filter(c => c.method === "PATCH")).toHaveLength(1);
   });
 }
@@ -1096,3 +1097,162 @@ for (const surface of ["settings", "onboarding"] as const) {
     expect(host.querySelector("[role=alert]")).toBeNull();
   });
 }
+
+test("a target's project is chosen, cleared and kept through the existing settings write, with no caption under the select", async () => {
+  accounts({ codex: [signedIn("work")] });
+  const projects = [{ project: "repo-atlas", label: "Atlas" }, { project: "repo-beacon", label: "Beacon" }];
+  answers.relay = { relays: [relay({ targets: [
+    target({ engine: "codex", model: "gpt-6-astra", answered_by: "install", grantStatus: "none" }),
+    target({ id: "bot-2", name: "Other bot", engine: "codex", model: "gpt-6-astra", project: "repo-retired", grantStatus: "suspended" }),
+  ] })], pending: [], status: [], projects };
+  route((url, init) => url === "/api/external-relay/relays/relay-1" && init?.method === "PATCH" ? jsonResponse({ relay: relay() }) : undefined);
+  const host = await mount(<ExternalRelaySection />);
+  const patches = () => harness.calls.filter((call) => call.method === "PATCH").map((call) => call.body);
+  const first = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+  const select = (row: Element, name: string) => row.querySelector<HTMLSelectElement>(`select[aria-label="Project · ${name}"]`)!;
+  /** What stands directly after the project row. */
+  const after = (row: Element, name: string) => select(row, name).closest("label")!.nextElementSibling;
+  expect(Array.from(select(first, "Support bot").options).map(option => [option.value, option.text]))
+    .toEqual([["", "Not set"], ["repo-atlas", "Atlas"], ["repo-beacon", "Beacon"]]);
+  expect(select(first, "Support bot").value).toBe("");
+  expect(after(first, "Support bot")?.querySelector("[data-external-relay-grant-status]")).toBeTruthy();
+  await choose(select(first, "Support bot"), "repo-atlas");
+  expect(first.querySelector("[data-external-relay-project-confirm]")).toBeNull();
+  expect(patches()).toEqual([{ target: { id: "bot-1", project: "repo-atlas" } }]);
+
+  // A stored project no longer offered stays selected without showing its key, and clearing it saves null.
+  const second = await unfold(host.querySelector("[data-external-relay-target=bot-2]")!);
+  expect(select(second, "Other bot").value).toBe("repo-retired");
+  expect(select(second, "Other bot").selectedOptions[0]?.textContent).toBe("Unavailable project");
+  expect(Array.from(select(second, "Other bot").options).map(option => option.text)).toEqual(["Not set", "Unavailable project", "Atlas", "Beacon"]);
+  await choose(select(second, "Other bot"), "");
+  expect(second.querySelector("[data-external-relay-project-confirm]")).toBeNull();
+  expect(patches().at(-1)).toEqual({ target: { id: "bot-2", project: null } });
+  try {
+    await act(async () => setLocale("uk"));
+    expect(second.querySelector("select[aria-label='Проєкт · Other bot'] option")?.textContent).toBe("Не вибрано");
+  } finally { await act(async () => setLocale("en")); }
+});
+
+for (const locale of ["en", "uk"] as const) {
+  test(`${locale} a project change on a target with active grants is written only after its confirmation`, async () => {
+    setLocale(locale);
+    accounts({ codex: [signedIn("work")] });
+    const projects = [{ project: "repo-atlas", label: "Atlas" }, { project: "repo-beacon", label: "Beacon" }];
+    answers.relay = { relays: [relay({ targets: [target({ engine: "codex", model: "gpt-6-astra", answered_by: "install", project: "repo-atlas", grantStatus: "active" })] })], pending: [], status: [], projects };
+    route((url, init) => url === "/api/external-relay/relays/relay-1" && init?.method === "PATCH" ? jsonResponse({ relay: relay() }) : undefined);
+    try {
+      const host = await mount(<ExternalRelaySection />);
+      const patches = () => harness.calls.filter((call) => call.method === "PATCH").map((call) => call.body);
+      const row = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+      const select = () => row.querySelector<HTMLSelectElement>("[data-external-relay-project]")!;
+      const dialog = () => row.querySelector<HTMLElement>("[data-external-relay-project-confirm]");
+      expect(dialog()).toBeNull();
+      await choose(select(), "repo-beacon");
+      expect(patches()).toEqual([]);
+      expect(select().value).toBe("repo-beacon");
+      expect(dialog()?.getAttribute("role")).toBe("alertdialog");
+      expect(dialog()?.querySelector("p")?.textContent).toBe(locale === "en"
+        ? "Changing the project suspends this target’s trusted requesters, the owner included, until they are added again for the new project."
+        : "Зміна проєкту призупинить довірених людей цієї цілі, зокрема власника, доки їх не додадуть знову для нового проєкту.");
+      expect(Array.from(dialog()!.querySelectorAll("button")).map((button) => button.textContent)).toEqual(locale === "en" ? ["Cancel", "Change project"] : ["Скасувати", "Змінити проєкт"]);
+      await click(dialog()!.querySelector("[data-external-relay-project-cancel]"));
+      expect(dialog()).toBeNull();
+      expect(select().value).toBe("repo-atlas");
+      // Escape cancels too, and choosing the stored project again drops the question.
+      await choose(select(), "");
+      await act(async () => { dialog()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      expect(dialog()).toBeNull();
+      await choose(select(), "repo-beacon");
+      await choose(select(), "repo-atlas");
+      expect(dialog()).toBeNull();
+      expect(patches()).toEqual([]);
+      await choose(select(), "repo-beacon");
+      await click(dialog()!.querySelector("[data-external-relay-project-go]"));
+      expect(dialog()).toBeNull();
+      expect(patches()).toEqual([{ target: { id: "bot-1", project: "repo-beacon" } }]);
+    } finally { setLocale("en"); }
+  });
+}
+
+test("a refused target write is said under the control that asked, brought into view once, and under the header once the row is folded", async () => {
+  accounts({ codex: [signedIn("work")] });
+  const projects = [{ project: "repo-atlas", label: "Atlas" }];
+  answers.relay = { relays: [relay({ targets: [target({ engine: "codex", model: "gpt-6-sol", effort: "medium", answered_by: "install" }), target({ id: "bot-2", name: "Other bot" })] })], pending: [], status: [], projects };
+  route((url, init) => init?.method === "PATCH" ? jsonResponse({ error: "refused_here" }, 400) : undefined);
+  const shown: Element[] = [];
+  const prototype = harness.dom.HTMLElement.prototype as unknown as { scrollIntoView(options?: unknown): void };
+  const original = prototype.scrollIntoView;
+  prototype.scrollIntoView = function (this: Element) { shown.push(this); };
+  try {
+    const host = await mount(<ExternalRelaySection />);
+    const row = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+    const select = (label: string) => row.querySelector<HTMLSelectElement>(`select[aria-label="${label} · Support bot"]`)!;
+    const refusal = () => host.querySelector<HTMLElement>("[data-external-relay-target-refusal]")!;
+    const onlyRefusal = () => {
+      expect(host.querySelectorAll("[role=alert]")).toHaveLength(1);
+      expect(refusal().textContent).toBe("Delegatus did not accept this change. Reload and try again.");
+      expect(refusal().closest("[data-external-relay-target]")).toBe(row);
+      expect(shown.at(-1)).toBe(refusal());
+    };
+    await choose(select("Project"), "repo-atlas");
+    expect(select("Project").value).toBe("");
+    onlyRefusal();
+    expect(refusal().previousElementSibling).toBe(select("Project").closest("label"));
+    await choose(select("At once"), "2");
+    onlyRefusal();
+    expect(refusal().previousElementSibling).toBe(select("At once").closest("label"));
+    await choose(select("Effort"), "high");
+    onlyRefusal();
+    expect(refusal().previousElementSibling?.contains(select("Effort"))).toBe(true);
+    const limit = row.querySelector<HTMLInputElement>("[data-external-relay-member-limit]")!;
+    await act(async () => { limit.focus(); });
+    await act(async () => typeInto(limit, "5"));
+    await act(async () => { limit.blur(); await settle(); });
+    onlyRefusal();
+    expect(refusal().previousElementSibling?.previousElementSibling).toBe(limit.closest("label"));
+    // The switch of the header row, and a setting whose row has since been folded, answer under the header.
+    const header = () => row.querySelector("[data-external-relay-target-fold]")!.parentElement;
+    await click(switchOf(row));
+    onlyRefusal();
+    expect(refusal().previousElementSibling).toBe(header());
+    await choose(select("Project"), "repo-atlas");
+    onlyRefusal();
+    // Opening another target folds this one: the message moves to its header and the scroll stays put.
+    const scrolls = shown.length;
+    await click(host.querySelector("[data-external-relay-target=bot-2] [data-external-relay-target-fold]"));
+    expect(shown).toHaveLength(scrolls);
+    expect(host.querySelectorAll("[role=alert]")).toHaveLength(1);
+    expect(refusal().previousElementSibling).toBe(header());
+    // A refused pause belongs to the card.
+    await click(await menuRow(host.querySelector("[data-external-relay=relay-1]")!, "Pause"));
+    expect(host.querySelector("[data-external-relay-target-refusal]")).toBeNull();
+    expect(host.querySelectorAll("[role=alert]")).toHaveLength(1);
+  } finally { prototype.scrollIntoView = original; }
+});
+
+test("trusted requesters are read again once the new project is saved, never on the unsaved choice", async () => {
+  accounts({ codex: [signedIn("work")] });
+  const projects = [{ project: "repo-atlas", label: "Atlas" }];
+  const stored = () => relay({ targets: [target({ engine: "codex", model: "gpt-6-astra", answered_by: "install", project: saved, grantStatus: "none" })] });
+  let saved: string | null = null;
+  answers.relay = { relays: [stored()], pending: [], status: [], projects };
+  const reads: (string | null)[] = [];
+  const pendingWrites: Array<(response: Response) => void> = [];
+  route((url, init) => {
+    if (url.startsWith("/api/external-relay/trusted-requesters")) {
+      reads.push(saved);
+      return jsonResponse({ relay: "relay-1", target: "bot-1", targetName: "Support bot", project: saved, revision: 0, canStart: true, entries: [], pending: null, otherSession: null, history: [] });
+    }
+    if (url === "/api/external-relay/relays/relay-1" && init?.method === "PATCH") return new Promise<Response>((resolve) => { pendingWrites.push(resolve); });
+    return undefined;
+  });
+  const host = await mount(<ExternalRelaySection />);
+  const row = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+  expect(reads).toEqual([null]);
+  await choose(row.querySelector<HTMLSelectElement>("[data-external-relay-project]")!, "repo-atlas");
+  expect(reads).toEqual([null]);
+  await act(async () => { saved = "repo-atlas"; answers.relay = { relays: [stored()], pending: [], status: [], projects }; pendingWrites.shift()!(jsonResponse({ relay: stored() })); await settle(); });
+  expect(reads).toEqual([null, "repo-atlas"]);
+  expect(row.querySelector("[data-trusted-requesters] form")).not.toBeNull();
+});

@@ -1,4 +1,4 @@
-import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, processTest, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 import { BudgetExhausted, comparatorEnding, compareTests, mergeFileRetry } from "./local-gate-tests";
 const assertion: TestSite = { file: "example.test.ts", suite: "", name: "target", kind: "test", occurrence: 0 };
 const run = (failures: TestSite[], passed: TestSite[] = []): TestRun =>
@@ -223,7 +223,7 @@ test("an extra candidate diagnostic occurrence remains a refusal after a peer de
   expect(comparatorEnding(error).line).toContain("NEW example.test.ts: <hook error> shared detail");
 });
 
-test.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
+processTest.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "retry-assertion-runs");
   const scheduled = `import { test, expect, describe } from "bun:test";
@@ -299,7 +299,7 @@ test.each(["base", "head"] as const)("diagnostic retry assertions retain later %
   }
 });
 
-test("the shared retry deadline blocks before another child starts", async () => {
+processTest("the shared retry deadline blocks before another child starts", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), source(false));
   let clock: ReturnType<typeof spyOn> | undefined;
@@ -313,7 +313,7 @@ test("the shared retry deadline blocks before another child starts", async () =>
   } finally { clock?.mockRestore(); }
 });
 
-test("a whole-file confirmation that exceeds its file budget retains the runner verdict", async () => {
+processTest("a whole-file confirmation that exceeds its file budget retains the runner verdict", async () => {
   const f = scheduledFixture([], [1, 2, 3, 4]);
   writeFileSync(path.join(f.dir, "example.test.ts"), `${scheduledSource(f.marker, [], [1, 2, 3, 4])}
 if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);`);
@@ -325,7 +325,7 @@ if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffe
   expect(ending.line).toContain("no verdict");
 }, 30000);
 
-test("an owned file deadline retries an assertion printed before JUnit exists", async () => {
+processTest("an owned file deadline retries an assertion printed before JUnit exists", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
 import { basename } from "node:path";

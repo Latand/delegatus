@@ -1,11 +1,18 @@
 import { expect, test } from "bun:test";
 import { answerCapabilities, checkedAnswerV2, richTextRefusal, checkedButtons, checkedCaption, withAnswerParts } from "./answerV2";
-import { answerSchema, checkedAnswer, requestSchema } from "./protocol";
+import { answerSchema, checkedAnswer, requestSchema, RELAY_SERVICE_STATUS } from "./protocol";
 import { sampleRequest } from "./request.fixture";
 import { richRequest } from "./rich.fixture";
 const request = richRequest(true);
 const caps = answerCapabilities(request, "codex");
 const reply = (text: string, format = "rich_markdown", extra = {}) => ({ action: "reply", text, reply_to: "unknown", format, ...extra });
+test("negotiated rich model replies cannot set service status", () => {
+  const request = richRequest();
+  request.features!.push(RELAY_SERVICE_STATUS);
+  const raw = reply("Which project?", "rich_markdown", { service: { code: "no_answer", language: null } });
+  expect(checkedAnswerV2(raw, request, answerCapabilities(request, "codex")))
+    .toEqual({ action: "reply", text: "Which project?", reply_to: null, format: "rich_markdown", buttons: [] });
+});
 test("negotiation requires per-request features, guide and attachment limits", () => {
   expect(caps).toMatchObject({ rich: true, media: true, generate: true, plainMax: 4000, richMax: 32000 });
   expect(answerCapabilities(request, "claude").generate).toBe(false);
@@ -87,4 +94,25 @@ test("buttons and captions enforce every wire bound", () => {
 test("ignore strips parts; a media-only reply keeps its local references for staging", () => {
   expect(checkedAnswerV2({ ...reply(""), action: "ignore", buttons: [[{text:"x",url:"https://example.com"}]] }, request, caps)).toEqual({ action: "ignore", text: "", reply_to: null, format: "plain", buttons: [] });
   expect(checkedAnswerV2(reply("", "plain", { attachments: [{path:"exec-1.png",kind:"photo",caption:"x"}] }), request, caps)).not.toBeNull();
+});
+
+test("rich replies keep formatting around mention labels and still refuse unsafe targets", () => {
+  const mention = "[Person](tg://user?id=7)";
+  const literal = "`" + mention + "`";
+  const rest = `**update** [source](https://example.org) ${literal}`;
+  expect(checkedAnswerV2(reply(`${mention}, ${rest}`), request, caps))
+    .toMatchObject({ format: "rich_markdown", text: `Person, ${rest}` });
+  for (const unsafe of ["[bad](https://localhost)", "[bad](tg://user?id=invalid)", "[bad](http://example.org)"]) {
+    const drops: import("./answerV2").AnswerDrop[] = [];
+    expect(checkedAnswerV2(reply(`${mention} **update** ${unsafe}`), request, caps, undefined, drops))
+      .toMatchObject({ format: "plain" });
+    expect(drops).toEqual([{ part: "text", reason: "link" }]);
+  }
+});
+
+test("removing a Telegram link keeps typed relay mentions on their original person", () => {
+  const prefix = "😀 [𐐷](tg://user?id=7) ";
+  const mention = { author_key: "u1", offset: [...prefix].length, length: 6 };
+  expect(checkedAnswerV2(reply(prefix + "Person", "rich_markdown", { mentions: [mention] }), request, caps))
+    .toMatchObject({ format: "rich_markdown", text: "😀 𐐷 Person", mentions: [{ ...mention, offset: 4 }] });
 });

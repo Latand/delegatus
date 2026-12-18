@@ -117,11 +117,16 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
     const observedAt = result?.failure?.observedAt ?? journal ?? input.at;
     recovery.app403Since = [recovery.app403Since, observedAt].filter((at): at is string => !!at).sort()[0]!;
   }
-  if (recoverable && !sameLegacy) recovery.failures++;
+  const admissionWait = recoverable && result?.ok === false && result.failure?.admissionDeadline === true;
+  if (recoverable && !sameLegacy && !admissionWait) recovery.failures++;
   if (!superseded && sameLegacy && legacy.exhausted) recovery.failures = Math.max(recovery.failures, delays.length + 1);
   const delay = recoverable && recovery.failures <= delays.length ? delays[Math.max(0, recovery.failures - 1)] : undefined;
   let retryAt = !superseded && sameLegacy && !legacy.exhausted ? legacy.retryAt
     : delay === undefined ? null : new Date(Date.parse(input.at) + delay).toISOString();
+  if (admissionWait && !(sameLegacy && !legacy.exhausted)) {
+    const count = recovery.history.filter(entry => entry.cause === "cpu-admission").length;
+    retryAt = new Date(Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!).toISOString();
+  }
   if (!superseded && input.cause === "app-git-403" && input.recoverable) {
     const end = Date.parse(recovery.app403Since!) + APP_PUSH_RETRY_WINDOW_MS;
     const count = recovery.history.filter(entry => entry.cause === "app-git-403").length;
@@ -129,7 +134,7 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
       : new Date(Math.min(end, Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!)).toISOString();
   }
   const record = { operationId: input.operationId, epoch: input.epoch, at: input.at,
-    cause, detail, retryAt };
+    cause: admissionWait ? "cpu-admission" as const : cause, detail, retryAt };
   if (!superseded) recovery.totalAttempts++;
   recovery.history = [...recovery.history, record].slice(-HISTORY_LIMIT);
   return record;
@@ -165,7 +170,7 @@ export function isPublicationRecovery(value: unknown): boolean {
       && new Set(row.history.map(entry => entry?.operationId)).size === row.history.length
       && row.history.every(entry => entry && typeof entry.operationId === "string" && !!entry.operationId
         && Number.isSafeInteger(entry.epoch) && entry.epoch > 0 && typeof entry.at === "string" && Number.isFinite(Date.parse(entry.at))
-        && ["infrastructure-deadline", "interrupted", "check-failure", "app-git-403", "environment", "remote-refusal", "superseded"].includes(entry.cause)
+        && ["cpu-admission", "infrastructure-deadline", "interrupted", "check-failure", "app-git-403", "environment", "remote-refusal", "superseded"].includes(entry.cause)
         && typeof entry.detail === "string" && entry.detail.length <= 400
         && (entry.retryAt === null || typeof entry.retryAt === "string" && Number.isFinite(Date.parse(entry.retryAt))));
   });

@@ -21,8 +21,8 @@ import { ComposerBar, composerSlotKind, type ComposerSendSlot } from "./Composer
  *  - no row under the box and no disclosure to find;
  *  - every control a real 44 px box, not a 32 px one with a pseudo-element (the
  *    capture's hit gate reads bounding boxes);
- *  - the send slot is Stop / send / Queue / Respawn, and the non-send kinds act
- *    instead of submitting.
+ *  - the send slot is Stop / send / Queue, and Stop acts instead of
+ *    submitting.
  *
  * Desktop keeps the input row plus one inline options row, unchanged.
  */
@@ -210,27 +210,13 @@ test("Stop acts instead of submitting, and stays live with an empty field", () =
   flushSync(() => root.unmount());
 });
 
-test("Queue and Respawn name themselves on the slot; Respawn acts, Queue submits", () => {
+test("Queue names itself on the slot and submits", () => {
   mobile = true;
-  let respawned = 0;
   const queue = mount(<Harness sendSlot={{ kind: "queue", label: "Queue — delivers when reconnected", text: "Queue" }} />);
   const queueBtn = queue.host.querySelector('[data-mobile2-send="queue"]') as HTMLButtonElement;
   expect(queueBtn.textContent).toContain("Queue");
   expect(queueBtn.getAttribute("type")).toBe("submit");
   flushSync(() => queue.root.unmount());
-
-  const respawn = mount(
-    <Harness sendSlot={{ kind: "respawn", label: "Respawn the agent", text: "Respawn", onAct: () => { respawned += 1; } }} />,
-  );
-  const respawnBtn = respawn.host.querySelector('[data-mobile2-send="respawn"]') as HTMLButtonElement;
-  expect(respawnBtn.textContent).toContain("Respawn");
-  expect(respawnBtn.getAttribute("type")).toBe("button");
-  /* A killed conversation blocks every send; Respawn is the way back, so it
-     must not inherit that block. */
-  expect(respawnBtn.disabled).toBe(false);
-  flushSync(() => respawnBtn.click());
-  expect(respawned).toBe(1);
-  flushSync(() => respawn.root.unmount());
 });
 
 test("a busy slot action cannot be fired twice", () => {
@@ -245,8 +231,8 @@ test("a busy slot action cannot be fired twice", () => {
   flushSync(() => root.unmount());
 });
 
-test("the slot's kind: killed before offline, then a working turn with nothing typed", () => {
-  const base = { killed: false, offline: false, working: false, hasDraft: false };
+test("the slot's kind: offline first, then a working turn with nothing typed", () => {
+  const base = { offline: false, working: false, hasDraft: false };
   expect(composerSlotKind(base)).toBe("send");
   /* Working with an empty draft is the Stop case; the first keystroke flips it
      back to send and the message queues behind the turn (§4.2). */
@@ -254,9 +240,6 @@ test("the slot's kind: killed before offline, then a working turn with nothing t
   expect(composerSlotKind({ ...base, working: true, hasDraft: true })).toBe("send");
   expect(composerSlotKind({ ...base, offline: true })).toBe("queue");
   expect(composerSlotKind({ ...base, offline: true, working: true })).toBe("queue");
-  /* Killed outranks offline: a queue that cannot drain is not the useful
-     action, getting an agent back is. */
-  expect(composerSlotKind({ ...base, killed: true, offline: true, working: true })).toBe("respawn");
 });
 
 test("a blocked Send explains itself inline and offers the recovery action", () => {

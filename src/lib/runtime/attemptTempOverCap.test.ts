@@ -95,7 +95,8 @@ test("a ledger over its cap with ample free space reclaims finished scratch olde
   // The two oldest finishes bring four MiB under two and a half.
   expect(present(directories)).toEqual([true, true, false, false]);
   expect(report.overCap).toMatchObject({ removed: 2, checked: 2, ended: "cleared", errors: 0 });
-  expect(report.expiryPage.removed).toBe(0);
+  expect(report.expiryPage).toMatchObject({ checked: 0, removed: 0 });
+  expect(f.written().checked).toBe(2);
   expect(report.removed).toBe(2);
   expect(report.overCapBytes).toBe(0);
   expect(f.written().condition.overCap).toBeFalse();

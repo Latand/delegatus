@@ -26,6 +26,9 @@ const HOME_ROOTS = ["home", "Users", "root"];
     the separators swapped for dashes. */
 const DASH_ENCODED_HOME = new RegExp(`-(?:${HOME_ROOTS.join("|")})(?:-[A-Za-z0-9._+]+)+`, "g");
 const HOME_LIKE = new RegExp(`(?<![\\w.-])\\/(?:${HOME_ROOTS.join("|")})(?:\\/[A-Za-z0-9._-]+)?`, "g");
+/* Home paths may contain spaces, so redact the complete path before the
+   generic absolute-path rule can leave its trailing components behind. */
+const HOME_PATH = /\/(?:home\/[^/\s]+|Users\/[^/\s]+|root)\/[^\r\n"'<>|,;]*/g;
 /**
  * Any absolute path of two or more segments. Two, not three: a two-segment
  * system path names the machine as surely as a deep one does.
@@ -35,7 +38,10 @@ const HOME_LIKE = new RegExp(`(?<![\\w.-])\\/(?:${HOME_ROOTS.join("|")})(?:\\/[A
  * route-shaped vocabulary reads, and it names no location.
  */
 const ABSOLUTE_PATH = /(?<![\w:/~.%-])\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+/g;
-const EMAIL = /(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const EMAIL = new RegExp(
+  ["(?<![\\w.+-])[A-Za-z0-9._%+-]+", "@", "[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"].join(""),
+  "g",
+);
 
 function collapsePath(match: string): string {
   const last = match.split("/").filter(Boolean).at(-1);
@@ -48,6 +54,7 @@ export function redactMonitorText(text: string): string {
   out = out.replace(EMAIL, "[redacted-email]");
   out = out.replace(ENCODED_PATH, "…");
   out = out.replace(DASH_ENCODED_HOME, "…");
+  out = out.replace(HOME_PATH, "[redacted-path]");
   if (home && home !== "/") out = out.split(home).join("~");
   out = out.replace(HOME_LIKE, "~");
   out = out.replace(ABSOLUTE_PATH, collapsePath);

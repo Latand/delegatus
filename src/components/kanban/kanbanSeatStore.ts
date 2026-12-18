@@ -103,9 +103,18 @@ export function clampSeatTopWidth(width: number, available = Number.POSITIVE_INF
   return Math.round(Math.max(SEAT_TOP_MIN_WIDTH, Math.min(available, width)));
 }
 
-/** The tallest the seat may be dragged: three quarters of the window. */
+/** The tallest the seat may be dragged, as a share of the window: twice the
+    default's 75%, so a dragged seat reaches past the window's lower edge and
+    the page scrolls (operator, 2026-12-02). The stylesheet holds the same stop
+    as `--seat-stop-h`, so a height kept from a taller window draws at the
+    current window's stop and comes back whole when the window grows again. */
+export const SEAT_MAX_SHARE = 1.5;
+/** The seat's default height as a share of the window (`--seat-default-h`). */
+export const SEAT_DEFAULT_SHARE = 0.75;
+
+/** The tallest the seat may be dragged in a window this tall. */
 export function seatMaxHeight(windowHeight: number): number {
-  return Math.max(SEAT_MIN_HEIGHT, Math.round(windowHeight * 0.75));
+  return Math.max(SEAT_MIN_HEIGHT, Math.round(windowHeight * SEAT_MAX_SHARE));
 }
 
 export function clampSeatHeight(height: number, windowHeight: number): number {

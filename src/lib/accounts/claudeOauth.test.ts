@@ -325,13 +325,17 @@ test("Keychain metadata and refresh use the same backend without a credentials f
   const file = path.join(candidate.home, ".credentials.json");
   let stored = JSON.parse(fs.readFileSync(file, "utf8")); fs.unlinkSync(file);
   const originalRead = store.readClaudeCredentials;
-  const originalReplace = store.replaceClaudeCredentials;
-  const ports: import("./claudeCredentials").ClaudeCredentialPorts = { platform: "darwin", security: (_args, input) => {
+  const originalReadAsync = store.readClaudeCredentialsAsync;
+  const originalReplace = store.replaceClaudeCredentialsAsync;
+  const security: import("./claudeCredentials").ClaudeCredentialPorts["security"] = (_args, input) => {
     if (input) stored = JSON.parse(Buffer.from(input.match(/-X "([a-f0-9]+)"/)![1], "hex").toString());
     return { status: 0, stdout: JSON.stringify(stored) };
-  } };
-  const read = spyOn(store, "readClaudeCredentials").mockImplementation((home) => originalRead(home, ports));
-  const write = spyOn(store, "replaceClaudeCredentials").mockImplementation((home, previous, document) => originalReplace(home, previous, document, ports));
+  };
+  const ports: import("./claudeCredentials").ClaudeCredentialAsyncPorts = { platform: "darwin",
+    security: async (args, _timeout, input) => security(args, input) };
+  const read = spyOn(store, "readClaudeCredentials").mockImplementation(home => originalRead(home, { platform: "darwin", security }));
+  const readAsync = spyOn(store, "readClaudeCredentialsAsync").mockImplementation(home => originalReadAsync(home, ports));
+  const write = spyOn(store, "replaceClaudeCredentialsAsync").mockImplementation((home, previous, document) => originalReplace(home, previous, document, ports));
   try {
     expect(claudeOauthMetadata(candidate)).toMatchObject({ refreshable: true });
     expect(await refreshClaudeOauth(candidate, { now: () => NOW, fetch: async () => Response.json({ access_token: "fixture", expires_in: 3600 }) })).toBe("refreshed");
@@ -339,7 +343,8 @@ test("Keychain metadata and refresh use the same backend without a credentials f
     expect(write).toHaveBeenCalledTimes(1);
     expect(fs.existsSync(file)).toBe(false);
     read.mockReturnValue({ state: "unknown" });
+    readAsync.mockResolvedValue({ state: "unknown" });
     expect(claudeOauthMetadata(candidate)).toBe("unknown");
     expect(await refreshClaudeOauth(candidate, { now: () => NOW, fetch: async () => { throw new Error("must not refresh an unknown store"); } })).toBe("unknown");
-  } finally { read.mockRestore(); write.mockRestore(); }
+  } finally { read.mockRestore(); readAsync.mockRestore(); write.mockRestore(); }
 });

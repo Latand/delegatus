@@ -33,6 +33,10 @@ const fields: Record<string, string[]> = {
   sendPoll: ["question", "options", "is_anonymous", "type", "allows_multiple_answers", "correct_option_ids", "explanation"],
   sendDice: ["emoji"],
 };
+/** Bot API hints the relay's wire schema does not carry. Relay refuses an
+ * unknown field with 400 malformed, so they are accepted and left off the
+ * wire; the direct Bot API route still sends them. */
+const botApiOnly: Record<string, string[]> = { sendVideo: ["supports_streaming"] };
 const singleFiles: Record<string, string> = { sendPhoto: "photo", sendDocument: "document", sendVideo: "video",
   sendAnimation: "animation", sendAudio: "audio", sendVoice: "voice", sendVideoNote: "video_note", sendSticker: "sticker" };
 const permission: Record<string, keyof CloneSendRights> = { photo: "can_send_photos", document: "can_send_documents",
@@ -55,6 +59,7 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
   const kinds = new Map<string, string>();
   const input: CloneMethodInput = { client_key: common.client_key, chat_id: common.chat_id,
     silent: common.silent, ...(common.reply_to_message_id ? { reply_to_message_id: common.reply_to_message_id } : {}),
+    ...(common.publication_kind ? { publication_kind: common.publication_kind } : {}),
     ...(common.message_thread_id ? { message_thread_id: common.message_thread_id } : {}), method };
   const attach = (value: unknown, kind: string): string => {
     const name = value instanceof Blob ? kind : typeof value === "string" && /^attach:\/\/[A-Za-z0-9_]{1,32}$/.test(value) ? value.slice(9) : "";
@@ -102,7 +107,8 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
     if (method === "sendMessage" && (typeof input.text !== "string" || !input.text.trim()
       || [...input.text].length > 16384 || input.parse_mode !== "HTML" && input.text.length > 4096)) return { reason: "does not support this message length" };
     const commonFields = ["chat_id", "reply_parameters", "message_thread_id", "disable_notification"];
-    for (const key of Object.keys(params)) if (!commonFields.includes(key) && !fields[method].includes(key) && !kinds.has(key)) return { reason: "does not support all of the requested Telegram options" };
+    for (const key of Object.keys(params)) if (!commonFields.includes(key) && !fields[method].includes(key) && !botApiOnly[method]?.includes(key)
+      && !kinds.has(key)) return { reason: "does not support all of the requested Telegram options" };
     const files: CloneMethodPayload["files"] = [];
     for (const [name, kind] of kinds) {
       const blob = params[name];
@@ -139,6 +145,10 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
 export function cloneMethodPayload(...args: Parameters<typeof cloneMethodAdmission>): CloneMethodPayload | null {
   const admission = cloneMethodAdmission(...args);
   return "reason" in admission ? null : admission;
+}
+
+export function cloneMultipartFits(payload: CloneMethodPayload, limits: CloneSendLimits): boolean {
+  return !payload.files.length || cloneMultipart(payload).byteLength <= limits.max_body_bytes;
 }
 
 /** Framing is deterministic per key; retries open fresh streams over the same

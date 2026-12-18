@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { arch, cpus, release, totalmem } from "node:os";
 import path from "node:path";
 import {
   CANDIDATE_ARTIFACT_CHECK,
   CANDIDATE_ARTIFACT_WORKFLOW,
+  artifactTimingPairs,
   candidateArtifactAttemptBreaches,
   candidateArtifactExternalId,
   candidateArtifactGitHub,
+  candidateArtifactRegressionDetail,
   candidateArtifactVerdict,
   candidateLoadSummaryValid,
   parseCandidateArtifactEvidence,
@@ -29,7 +31,7 @@ import {
   CANDIDATE_GATE_TARGET, CANDIDATE_PERFORMANCE_SCENARIO, candidatePerformanceDockerArgs,
   candidatePerformanceTimings, parseCandidatePerformanceReport, type CandidatePerformanceEvidence,
 } from "../src/runtime-host/candidatePerformance";
-import { candidateTimingComparison, candidateTimingVector, type CandidateBreach } from "../src/runtime-host/candidatePerformanceMetrics";
+import { CANDIDATE_CONFIRMATION_PAIRS, candidateTimingComparison, candidateTimingVector, type CandidateBreach } from "../src/runtime-host/candidatePerformanceMetrics";
 
 const QUOTA = { cpus: 4, memoryGiB: 12, network: "none" } as const;
 const MEASUREMENT_TIMEOUT_MS = 600_000;
@@ -94,6 +96,7 @@ type MeasurementPorts = {
   run(image: GateImage, confirm: boolean): Promise<Measurement>;
   base(version: number): Promise<CandidateArtifactBase | null>;
   buildBase(revision: string): Promise<GateImage>;
+  confirmationFits?(durationMs: number): boolean;
 };
 type Measurements = Pick<CandidateArtifactEvidence, "attempts" | "final" | "base" | "confirmation" | "comparison" | "verdict" | "detail">;
 
@@ -111,8 +114,9 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
     const attempt = classifyArtifactMeasurement(reading);
     const timings = reading.report?.measurements
       ? candidateTimingVector(candidatePerformanceTimings(reading.report.measurements)) : null;
-    result.attempts.push({ ...attempt, phase, timings, breaches: attempt.breaches.slice(0, 20) });
-    return attempt;
+    const recorded = { ...attempt, phase, timings, breaches: attempt.breaches.slice(0, 20) };
+    result.attempts.push(recorded);
+    return recorded;
   };
   for (let index = 0; index < 3; index++) {
     const measurement = await ports.run(image, false);
@@ -135,36 +139,38 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
   const initial = candidateTimingComparison(metrics, result.base?.timings ?? null);
   result.comparison.notes = initial.notes;
   if (initial.flags.length && result.base) {
+    const budgetDetail = "artifact confirmation inconclusive: workflow time budget exhausted";
+    if (ports.confirmationFits?.(BUILD_TIMEOUT_MS) === false) return { ...result, detail: budgetDetail };
     const baseImage = await ports.buildBase(result.base.revision);
-    let cleanPair: { base: { timings: ReturnType<typeof candidateTimingVector>; load: NonNullable<CandidateArtifactAttempt["load"]> }; candidate: { timings: ReturnType<typeof candidateTimingVector>; load: NonNullable<CandidateArtifactAttempt["load"]> } } | null = null;
-    let spoiledSignals: string[] = [];
-    for (let pairAttempt = 0; pairAttempt < 2 && !cleanPair; pairAttempt++) {
-      const pair: Array<{ timings: ReturnType<typeof candidateTimingVector>; load: NonNullable<CandidateArtifactAttempt["load"]> }> = [];
-      let spoiled = false;
+    let completed = 0;
+    let retrying = false;
+    while (completed < CANDIDATE_CONFIRMATION_PAIRS) {
+      if (ports.confirmationFits?.(2 * MEASUREMENT_TIMEOUT_MS) === false) return { ...result, detail: budgetDetail };
+      const pair: CandidateArtifactConfirmation["base"][] = [];
       for (const member of [baseImage, image]) {
         const measurement = await ports.run(member, true);
         const attempt = retain(measurement, member === baseImage ? "confirmation-base" : "confirmation-candidate", version);
         if (attempt.spoiled) {
-          spoiled = true;
-          spoiledSignals = attempt.signals;
+          if (retrying) return { ...result, detail: `artifact confirmation inconclusive after retry: ${attempt.signals.join(", ")}` };
           break;
         }
-        if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
+        if (attempt.breaches.length || !attempt.timings || !attempt.load) {
           return { ...result, verdict: "failed", detail: `artifact confirmation failed: ${attempt.breaches[0]?.text ?? "no usable measurements"}` };
         }
-        pair.push({ timings: candidateTimingVector(candidatePerformanceTimings(measurement.report.measurements)), load: attempt.load });
+        pair.push({ timings: attempt.timings, load: attempt.load });
       }
-      if (!spoiled && pair.length === 2) cleanPair = { base: pair[0]!, candidate: pair[1]! };
+      retrying = pair.length < 2;
+      if (!retrying) {
+        result.confirmation = { base: pair[0]!, candidate: pair[1]! };
+        completed++;
+      }
     }
-    if (!cleanPair) return { ...result, verdict: "spoiled", detail: `artifact confirmation inconclusive after retry: ${spoiledSignals.join(", ")}` };
-    const { base, candidate } = cleanPair;
-    result.confirmation = { base, candidate } satisfies CandidateArtifactConfirmation;
-    const { notes, regressions } = candidateTimingComparison(metrics, result.base.timings, { base: base.timings, candidate: candidate.timings });
+    const { notes, regressions } = candidateTimingComparison(metrics, result.base.timings, artifactTimingPairs(result.attempts));
     result.comparison = { notes, regressions };
     if (regressions.length) {
       return {
         ...result, verdict: "regression",
-        detail: `confirmed artifact regression: ${regressions.map(({ metric, base, candidate }) => `${metric} ${candidate}ms against ${base}ms`).join(", ")}`,
+        detail: candidateArtifactRegressionDetail(regressions),
       };
     }
   }
@@ -282,9 +288,16 @@ function producerFromEnvironment(): CandidateArtifactProducer {
   };
 }
 
-async function publish(repository: string, token: string, evidence: CandidateArtifactEvidence, text: string): Promise<void> {
+export function canReuseCandidateArtifact(event: CandidateArtifactProducer["event"], existing: CandidateArtifactVerdict): boolean {
+  return existing.state === "pass" && (event === "push"
+    || (event === "workflow_dispatch" && existing.evidence.verdict === "pass"));
+}
+
+export async function publishCandidateArtifact(
+  repository: string, token: string, evidence: CandidateArtifactEvidence, text: string, fetcher: typeof fetch = fetch,
+): Promise<void> {
   const conclusion = evidence.verdict === "pass" ? "success" : "failure";
-  await candidateArtifactGitHub(fetch, repository, "/check-runs", token, {
+  await candidateArtifactGitHub(fetcher, repository, "/check-runs", token, {
     name: CANDIDATE_ARTIFACT_CHECK,
     head_sha: evidence.artifact.revision,
     external_id: candidateArtifactExternalId(evidence.producer),
@@ -307,7 +320,7 @@ async function main(): Promise<void> {
     if (producer.event === "push" && requested !== await git("rev-parse", "HEAD")) throw new Error("push artifact must match the checked-out commit");
   }
   const read = (target: CandidateArtifactBinding) => readCandidateArtifactEvidence(repository, target, fetch, { token, pendingLookup: false });
-  if (producer.event !== "pull_request" && (await read(binding)).state === "pass") {
+  if (producer.event !== "pull_request" && canReuseCandidateArtifact(producer.event, await read(binding))) {
     console.log("Passing evidence already exists for this artifact.");
     return;
   }
@@ -325,7 +338,10 @@ async function main(): Promise<void> {
     quota: QUOTA,
   };
   let sequence = 0;
+  // The workflow records its start before checkout. Leave five minutes for publication and cleanup.
+  const confirmationDeadline = statSync(path.join(scratch, "candidate-job-cpu.start")).mtimeMs + 145 * 60_000;
   const measured = await measureCandidateArtifact(image, {
+    confirmationFits: durationMs => Date.now() + durationMs < confirmationDeadline,
     run: (built, confirm) => runImage(built, confirm, path.join(output, `attempt-${++sequence}.log`)),
     async base(version) {
       const history = (await git("log", "--first-parent", "--max-count=21", "--format=%H %T", binding.revision)).split("\n").slice(1);
@@ -355,7 +371,7 @@ async function main(): Promise<void> {
   const roundtrip = candidateArtifactVerdict(parseCandidateArtifactEvidence(text), binding);
   if (evidence.verdict === "pass" && roundtrip.state !== "pass") throw new Error(roundtrip.detail);
   writeFileSync(path.join(output, "evidence.json"), text + "\n");
-  if (producer.event !== "pull_request" && token) await publish(repository, token, evidence, text);
+  if (producer.event !== "pull_request" && token) await publishCandidateArtifact(repository, token, evidence, text);
   console.log(`${evidence.detail}\nRunner CPU-seconds: ${evidence.cpu.runnerSeconds.toFixed(2)}`);
   if (evidence.verdict !== "pass") process.exitCode = 1;
 }

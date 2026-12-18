@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -441,6 +443,45 @@ test("Claude image-only admission stores refs and journals their content digest"
     images: [imageRef],
     contentDigest: structuredContentDigest({ text: "", images: [imageRef] }),
   });
+});
+
+test("warm archived owner without a reservation replays through structured delivery without writes or resends", async () => {
+  const { registry, conversation } = registryWithConversation("default", "codex", "sqlite");
+  const text = "settled request";
+  const clientMessageId = "archived-replay";
+  const held = registry.holdDelivery(conversation.id, text, clientMessageId, "text", [],
+    structuredContentDigest({ text, images: [] }));
+  const operationId = held.command.operationId;
+  registry.beginDeliveryAttempt(held.id, conversation.generations.at(-1)!.id);
+  registry.recordDeliveryOutcome(held.id, "delivered");
+  registry.discardDelivery(held.id);
+  registry.archiveInactiveRows(10_000);
+  const observer = new Database(defaultRegistrySqliteFilename(registry.filename), { readonly: true });
+  try {
+    expect(observer.query("SELECT archive_id FROM registry_cold WHERE collection='deliveryOperationOwners' AND row_key=?")
+      .get(operationId)).not.toBeNull();
+    expect(registry.snapshot().heldDeliveries[held.id]).toBeUndefined();
+    expect(registry.snapshot().deliveryOperationOwners[operationId]!.terminalState).toBe("delivered");
+    const store = (registry as unknown as {
+      sqliteStore: { coldStable: { rows: Map<unknown, { owner?: { deliveryId: string } }> } };
+    }).sqliteStore;
+    expect([...store.coldStable.rows.values()].some(entry => entry.owner?.deliveryId === held.id)).toBe(true);
+    let sends = 0;
+    const client = {
+      readSession: sessionReader(async () => snapshot(conversation.id)),
+      command: async () => { sends++; throw new Error("unexpected send"); },
+    } as unknown as RuntimeHostClient;
+    const send = (body: string) => enqueueStructuredMessage({
+      path: artifactPath, conversationId: conversation.id, clientMessageId, operationId, text: body,
+    }, { enabled: () => true, registry: () => registry, client: () => client, kick: () => { sends++; } });
+    const version = () => observer.query("PRAGMA data_version").get();
+    const before = version();
+    expect(await send(text)).toMatchObject({ ok: true, outcome: "delivered", operationId, receipt: { operationId } });
+    expect(version()).toEqual(before);
+    expect(await send("other content")).toMatchObject({ ok: false, outcome: "failed", status: 409 });
+    expect(sends).toBe(0);
+    expect(version()).toEqual(before);
+  } finally { observer.close(); registry.close(); }
 });
 
 test("a changed-image replay of one client message id maps to a 409 reservation conflict", async () => {
@@ -1130,6 +1171,52 @@ test("structured message routing fences a missing runtime client without startup
   );
 
   expect(result).toMatchObject({ ok: false, structured: true, outcome: "failed", status: 503 });
+});
+
+test.each(["delivered", "failed"] as const)("same-key injection replay returns its terminal journal %s receipt while the projection is open", async status => {
+  const { registry, conversation } = registryWithConversation();
+  recordStructuredOwner(registry, conversation);
+  const operationId = `terminal-injection-${status}`;
+  const idempotencyKey = `terminal-injection-key-${status}`;
+  const text = "terminal synthetic context";
+  const held = registry.holdDelivery(conversation.id, text, idempotencyKey, "text", [], null,
+    { operationId, kind: "inject" });
+  registry.beginDeliveryAttempt(held.id, conversation.generations.at(-1)!.id);
+  const journal = new RuntimeJournal(path.join(sandbox, `${operationId}.sqlite`), { structuredHosts: true });
+  journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: {
+    conversationId: conversation.id,
+    sessionKey: { engine: "codex", sessionId: conversation.generations.at(-1)!.id },
+    hostKind: "codex-app-server", host: "hosted", turn: "idle", provenance: "structured",
+    writerClaim: "synthetic-writer", capabilities: { inject: true },
+  } });
+  const admitted = journal.executeOperation({ kind: "inject", operationId, conversationId: conversation.id,
+    idempotencyKey, text, contentDigest: structuredContentDigest({ text, images: [] }) });
+  expect(admitted.receipt.status).toBe("queued");
+  journal.transitionOperation(operationId, "delivering", { reason: "delivering-owner:synthetic-executor@synthetic-writer" });
+  const terminal = journal.transitionOperation(operationId, status, status === "failed" ? { reason: "synthetic refusal" } : {});
+  const client = {
+    readSession: sessionReader(async () => snapshot(conversation.id)),
+    operationStatus: async (id: string) => journal.operationResult(id),
+    transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => journal.transitionOperation(...args),
+    command: async () => { throw new Error("terminal replay must not admit another operation"); },
+  } as unknown as RuntimeHostClient;
+  try {
+    const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+      clientMessageId: idempotencyKey, operationId, kind: "inject", text }, {
+      enabled: () => true, client: () => client, registry: () => registry,
+      injectionAck: async () => { throw new Error("terminal journal evidence must answer before a writer wait"); },
+      kick: () => {},
+    });
+    if (status === "delivered") {
+      expect(result).toMatchObject({ ok: true, outcome: "delivered", operationId, receipt: terminal.receipt });
+    } else {
+      expect(result).toMatchObject({ ok: false, outcome: "failed", status: 409, operationId,
+        error: "synthetic refusal", receipt: terminal.receipt });
+    }
+    expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{ state: "delivery-uncertain" }]);
+    expect(journal.executeOperation({ kind: "inject", operationId: admitted.operationId, conversationId: conversation.id,
+      idempotencyKey, text, contentDigest: structuredContentDigest({ text, images: [] }) }).replayed).toBe(true);
+  } finally { journal.close(); }
 });
 
 test("a persisted structured current generation holds the exact send while the runtime client is absent", async () => {

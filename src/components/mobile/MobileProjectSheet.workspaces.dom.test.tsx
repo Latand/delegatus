@@ -168,6 +168,38 @@ test("without workspaces the sheet is today's", async () => {
   expect(projects(host)).toEqual(["__overview__", "bench-tmp", "scratch-notes", "shop-app", "shop-backend", "voice-lab"]);
 });
 
+test("the system group follows Overview: Legatus with its tick dot and one question count, then New agent; each acts and closes the sheet", async () => {
+  const acts: string[] = [];
+  const system = { legatusSelected: false, needs: 9, working: 3, tickTone: "ok" as const,
+    onOpenLegatus: () => acts.push("legatus"), onNewAgent: () => acts.push("new-agent") };
+  const host = await render(<MobileProjectSheet {...sheetProps} selected="voice-lab" system={system} onClose={() => acts.push("close")} />);
+  const legatus = host.querySelector("[data-mobile2-legatus]")!;
+  /* Overview first, then the system group, then the projects. */
+  const order = [...host.querySelectorAll("[data-mobile2-project], [data-mobile2-legatus], [data-mobile2-new-agent]")]
+    .map((row) => row.getAttribute("data-mobile2-project") ?? (row.hasAttribute("data-mobile2-legatus") ? "legatus" : "new-agent"));
+  expect(order.slice(0, 3)).toEqual(["__overview__", "legatus", "new-agent"]);
+  expect(legatus.textContent).toContain("Legatus");
+  /* Its icon is Legatus's helmet at the row icon's 18 px. */
+  const mark = legatus.querySelector("[data-legatus-mark] img[data-role-avatar]")!;
+  expect([mark.getAttribute("data-role-avatar"), mark.getAttribute("width")]).toEqual(["legatus", "18"]);
+  expect(legatus.querySelector("[data-seat-tick-dot]")!.getAttribute("data-seat-tick-dot")).toBe("ok");
+  expect(legatus.querySelector("[data-rail-needs]")!.getAttribute("aria-label")).toBe("Needs you 9");
+  await click(legatus);
+  await click(host.querySelector("[data-mobile2-new-agent]"));
+  expect(acts).toEqual(["legatus", "close", "new-agent", "close"]);
+});
+
+test("the phone's Legatus row is the selected one while its screen is up, and shows no count at zero", async () => {
+  const system = { legatusSelected: true, needs: 0, working: 0, tickTone: null, onOpenLegatus: () => {}, onNewAgent: () => {} };
+  const host = await render(<MobileProjectSheet {...sheetProps} selected="__overview__" system={system} />);
+  const legatus = host.querySelector("[data-mobile2-legatus]")!;
+  expect(legatus.querySelector("[data-rail-needs]")).toBeNull();
+  expect(legatus.querySelector("[data-seat-tick-dot]")).toBeNull();
+  expect(legatus.getAttribute("aria-current")).toBe("true");
+  /* Overview is not the one shown while Legatus is. */
+  expect(host.querySelector('[data-mobile2-project="__overview__"]')!.getAttribute("aria-current")).toBeNull();
+});
+
 test("the service project is omitted from phone rows and workspace counts while regular projects stay selectable", async () => {
   const selected: string[] = [];
   const host = await render(<MobileProjectSheet {...sheetProps} projectCatalog={[
@@ -451,4 +483,18 @@ describe("create a project by name", () => {
     expect(alert.textContent).toBe(expected);
     expect(alert.textContent).not.toContain(serverMessage);
   });
+});
+
+test("projects that share a name say where each one lives on the phone's list (#37)", async () => {
+  const named = (project: string, projectName: string) => ({ ...base, project, projectName, path: `/sessions/${project}.jsonl`, name: `${project}.jsonl`, title: project }) as FileEntry;
+  const body = await render(<MobileProjectSheet
+    {...sheetProps}
+    files={[named("dir-first", "new-chat"), named("dir-second", "new-chat"), named("dir-notes", "Мої нотатки")]}
+    projectCwds={{ "dir-first": "/srv/Codex/2026-07-09/new-chat", "dir-second": "/srv/Codex/2026-07-10/new-chat", "dir-notes": "/srv/Мої нотатки" }}
+    selected="dir-first"
+  />);
+  const row = (project: string) => body.querySelector(`[data-mobile2-project="${project}"]`)!;
+  expect(["dir-first", "dir-second", "dir-notes"].map((project) => row(project).querySelector("[data-mobile2-project-place]")?.textContent ?? null)).toEqual(["2026-07-09", "2026-07-10", null]);
+  expect(row("dir-second").getAttribute("aria-label")).toBe(translate("en", "mobile2.projects.select", { name: "new-chat, 2026-07-10" }));
+  expect(row("dir-notes").getAttribute("aria-label")).toBe(translate("en", "mobile2.projects.select", { name: "Мої нотатки" }));
 });

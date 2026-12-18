@@ -5,8 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { isolatedEnvironment } from "./local-gate";
 import { fixtureCheckAdmissionEnv } from "./local-gate.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 
-export const serviceTest = test.skipIf(process.platform !== "linux"
+const canRunProcessFixtures = effectiveTestRunnerCap(process.env) > 0;
+export const processTest = test.skipIf(!canRunProcessFixtures);
+export const serviceTest = test.skipIf(!canRunProcessFixtures || process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
 
 export function checkpointFixtures() {

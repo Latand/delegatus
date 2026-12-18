@@ -3,6 +3,7 @@ import type {
   ViewerHealthEvidence,
   ViewerHealthProbeObservation,
 } from "@/lib/runtime/contracts";
+import { redactMonitorText } from "@/lib/monitor/redact";
 
 /* An adapter action writes diagnostics to stderr while it runs: its checkpoint
    worker inherits the stream and reports lock waits and long leases there, on
@@ -20,8 +21,14 @@ export function adapterFailureOutput(message: string): string {
     end of the stream. */
 export function adapterFailureReason(stderr: string): string {
   const marked = stderr.lastIndexOf(ADAPTER_FAILURE_MARKER);
-  if (marked === -1) return stderr.trim().slice(-ADAPTER_FAILURE_CHARS);
-  return stderr.slice(marked + ADAPTER_FAILURE_MARKER.length).split("\n", 1)[0]!.trim().slice(0, ADAPTER_FAILURE_CHARS);
+  const refusal = marked === -1
+    ? stderr
+    : stderr.slice(marked + ADAPTER_FAILURE_MARKER.length).split("\n", 1)[0]!;
+  const redacted = redactMonitorText(refusal.replace(/[\r\n]+/g, " "))
+    .replace(/\b(?:getaddrinfo\s+)?(?:ENOTFOUND|EAI_AGAIN)\s+[^\s,;]+/gi, match => `${match.slice(0, match.lastIndexOf(" "))} [redacted-host]`)
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!js\b)[a-z]{2,}\b/gi, "[redacted-host]")
+    .trim();
+  return marked === -1 ? redacted.slice(-ADAPTER_FAILURE_CHARS) : redacted.slice(0, ADAPTER_FAILURE_CHARS);
 }
 
 /** The deploy driver prints one sentence for a terminal failure, and that

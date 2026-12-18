@@ -1,4 +1,6 @@
-import { readAttribution, startReadAttributionSampler } from "./readAttribution";
+import { createLoopOpening, createOpeningScopes } from "./loopOpening";
+import { requestWorkload } from "./requestWorkload";
+import { startReadAttributionSampler } from "./readAttribution";
 import { performanceSpans, performanceSites, performanceProcess } from "./performanceSpans";
 import { startLoopWatchdog } from "./loopWatchdog";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -9,8 +11,8 @@ import { startupDiagnosticsQuiet } from "./startupDiagnostics";
 import { cacheSizes } from "./cacheTelemetry";
 import { observeCooperativeQueue } from "./cooperative";
 
-export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines.from-conversation.capture" | "pipelines.from-conversation.create" | "state.index-repair" | "temp.sweep" | "resources.read" | "worktrees.sweep" | "history.prepare" | "history.read" | "history.project-row" | "memory.curation-admission" | "pipelines.repository-initialization" | "memory.curation-panel" | "tasks.note" | "mcp.receipts" | "mcp.tasks.executor" | "memory.engine-start" | "memory.curation-status" | "runtime.startup-row" | "controller.account-migration" | "orchestrator.deputy" | "voice.orchestrator-read" | "telegram.review-polls" | "accounts.migration-target" | "pipelines.startup-admission" | "pipelines.mutation" | "pipelines.controller-mutation" | "runtime.delivery.deputy-authority"
-  | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap" | "telegram.dm-task-recovery"
+export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines.from-conversation.capture" | "pipelines.from-conversation.create" | "state.index-repair" | "operator-decisions.import" | "temp.sweep" | "resources.read" | "worktrees.sweep" | "history.prepare" | "history.read" | "history.project-row" | "memory.curation-admission" | "pipelines.repository-initialization" | "memory.curation-panel" | "tasks.note" | "mcp.receipts" | "mcp.tasks.executor" | "memory.engine-start" | "memory.curation-status" | "runtime.startup-row" | "controller.account-migration" | "orchestrator.deputy" | "voice.orchestrator-read" | "telegram.review-polls" | "accounts.migration-target" | "pipelines.startup-admission" | "pipelines.mutation" | "pipelines.controller-mutation" | "runtime.delivery.deputy-authority"
+  | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap" | "telegram.dm-task-recovery" | "telegram.group-intake"
   | "cloud.environment-preparation"
   | "voice-tools.catalog"
   | "transcript.index" | "catalog.search" | "memory.discovery" | "memory.refresh" | "scanner.worker"
@@ -20,14 +22,14 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "memory.import.status" | "memory.import.advance" | "memory.import.sync" | "memory.import.curation" | "memory.import" | "memory.import.backup" | "memory.import.candidates" | "memory.import.retention"
   | "tasks.seat-recovery-cleanup" | "tasks.waiting-form-refs" | "tasks.system-run" | "telegram.report-task-settle" | "memory.curation-cleanup"
   | "delivery.inbox-batch" | "composer.upload"
-  | "http.render" | "http.stream" | "links.task-export" | "links.proposals" | "role-memory.view"
+  | "http.render" | "http.stream" | "links.task-export" | "links.proposals" | "role-memory.view" | "role-memory.panel"
   | "registry.delivery-key" | "orchestrator.relay-recovery" | "orchestrator.authority" | "memory.delivery-evidence"
   | "registry.read" | "registry.write" | "registry.prepare" | "runtime.startup" | "runtime.startup-bind" | "runtime.spawn-recovery" | "agent.deferred-spawn" | "state.rollback-checkpoint"
   | "pipelines.controller-read" | "pipelines.controller-decode" | "pipelines.controller-materialize"
   | "pipelines.controller-checkpoint" | "pipelines.controller-select" | "pipelines.delivery-liveness"
   | "memory.curation-authority"
   | "memory.curation-panel.metadata" | "mcp.tasks.indexed-page"
-  | "recorded-check.observe" | "pipelines.retirement-evidence" | "pipelines.retirement-check" | "pipelines.prior-writer-stop" | "pipelines.evidence" | "pipelines.get" | "pipelines.laneChanges" | "files.get" | "files.health" | "controller.scan" | "controller.pipelines" | "controller.flows" | "activity.ingest" | "controller.account-quota" | "controller.account-credit-guard" | "account-credit-guard.store"
+  | "recorded-check.observe" | "pipelines.retirement-evidence" | "pipelines.retirement-check" | "pipelines.prior-writer-stop" | "pipelines.evidence" | "pipelines.get" | "pipelines.laneChanges" | "files.get" | "files.health" | "controller.scan" | "controller.pipelines" | "controller.flows" | "activity.ingest" | "controller.account-quota" | "controller.account-credit-guard" | "controller.held-delivery-drain" | "account-credit-guard.store"
   | "runtime-journal.maintenance"
   | "orchestrator.deploy-attribution" | "orchestrator.deploy-attribution.write"
   | "runtime.rpc" | "runtime.delivery-list" | "runtime.delivery-wake"
@@ -35,14 +37,14 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "external-relay.owner-history" | "external-relay.owner-media" | "external-relay.clone-send" | "external-relay.clone-directory" | "external-relay.clone-poll" | "external-relay.clone-setup" | "external-relay.clone-avatar" | "mcp.project-prefix" | "issue-report.resolve" | "self-update.revision-prefix"
   | "relay.owner-continuation.send" | "relay.owner-turn.observe" | "external-relay.chains" | "relay.service-tools" | "relay.tool-index"
   | "prototype.publish" | "prototype.copy" | "prototype.state" | "prototype.delivery" | "prototype.telegram"
-  | "attention.finished-cleanup" | "attention.finished-cleanup.archive" | "attention.reconcile" | "temp.sweep" | "forge.auto-merge" | "forge.sweep" | "forge.app-connect" | "asks.sweep"
+  | "attention.finished-cleanup" | "attention.finished-cleanup.archive" | "attention.reconcile" | "temp.sweep" | "forge.auto-merge" | "forge.sweep" | "forge.app-connect"
   | "agents.reconcile"
   | "hosts.retirement" | "self-update.retention" | "spawn-notice.prune" | "delivery-progress.restore" | "delivery-progress.prune"
   | "resources.read" | "seat.panel" | "seat.transcript" | "attention.read" | "pipelines.revalidate" | "runtime-journal.receipt-sweep"
   | "done.sweep" | "done.media" | "done.frame-source" | "secret-requests.sweep"
   | "seat-tick.prepare" | "seat-tick.liveness" | "seat-tick.children" | "seat-tick.reports" | "seat-tick.worker-asks" | "seat-tick.rule-reports" | "seat-tick.check" | "seat-tick.payload" | "seat-tick.audit"
   | "state.document" | "tasks.proactive.admission"
-  | "memory.search" | "memory.open"
+  | "memory.search" | "memory.open" | "memory.local-profile" | "memory.profile.sync"
   | "codex.protocol-admission" | "codex.cli-update" | "mcp.page-cursors"
   | "worktrees.discovery" | "worktrees.candidate" | "worktrees.accounting"
   | "pipelines.controller-job" | "pipelines.provisioning" | "pipelines.controller-lane" | "pipelines.controller-schedule" | "pipelines.publication-recovery"
@@ -102,9 +104,23 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   const sink = createLoopLogSink();
   let writeLog = log ?? sink.enqueue;
   const context = new AsyncLocalStorage<Operation>();
-  const active = new Set<Operation>();
+  const readAttribution = spans.reads;
+  const opening = createLoopOpening(() => {
+    const op = context.getStore();
+    return op?.end === undefined ? op?.name : undefined;
+  }, requestWorkload.label, now);
+  const scopes = createOpeningScopes<Operation>();
+  const { active } = scopes;
+  const intervalMs = 10;
+  const resetOpening = (at: number) => {
+    opening.reset(at + intervalMs);
+    scopes.reset(opening.deadline);
+  };
   let completed: Operation[] = [];
   let last = now();
+  resetOpening(last);
+  readAttribution.observeOpening(opening);
+  requestWorkload.observeOpening(opening);
   let lastSummary = last;
   let summaries = 0;
   let budgetStart = last, budgetBytes = 0;
@@ -149,7 +165,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const revision = performanceProcess.revision ?? [process.env.LLV_DIAGNOSTIC_REVISION, process.env.LLV_HOT_STATE_RELEASE_REVISION]
       .find(value => value && /^[a-f0-9]{7,40}$/.test(value)) ?? null;
     watchdog?.heartbeat();
-    const gapMs = Math.max(0, at - last - 10);
+    const gapMs = Math.max(0, at - last - intervalMs);
     const memory = heapSignals.sample(last, at, gapMs);
     // Snapshot bounded scalar counters once, shared by a gap and history sample.
     const sizes = gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)
@@ -190,13 +206,21 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       const first = window[0], final = window.at(-1);
       const rss = window.filter(row => row.rssBytes >= 0 && row.rssUtcMs >= 0);
       const rssFirst = rss[0], rssFinal = rss.at(-1);
-      const pendingPasses = [...new Set([...active].filter(op => op.name === "controller.pipelines").map(op => op.lease).filter(lease => lease !== undefined))]
+      const pendingPasses = [...new Set(active.filter(op => op.name === "controller.pipelines").map(op => op.lease).filter(lease => lease !== undefined))]
         .map(lease => lease.snapshot());
-      const report = { gapMs: Math.round(gapMs), operations, pendingPasses, ...memory, ...sizes,
+      // Open promises can be asleep for the entire stall. Keep their wall
+      // ages separate from the synchronous stack at the missed deadline.
+      const openingReport = () => {
+        const operations = scopes.snapshot(at);
+        return { ...opening.snapshot(at), operations: operations.rows, operationsOmitted: operations.omitted };
+      };
+      const report = { gapMs: Math.round(gapMs),
+        ...(Math.round(gapMs) >= 2000 ? { opening: openingReport() } : {}),
+        operations, pendingPasses, ...memory, ...sizes,
         memoryUsage: heapSignals.memoryUsage(),
         role: process.env.LLV_STATE_OWNER === "runtime-host" ? "runtime-host" : "viewer",
         ...performanceProcess, revision, sequence: ++sequence, lastTick: last, tick: at, utc: new Date().toISOString(),
-        pendingOperations: active.size, activeDropped, completedDropped, logDropped: sink.dropped(),
+        pendingOperations: active.length, activeDropped, completedDropped, logDropped: sink.dropped(),
         requests: spans.requests(),
         cooperative,
         reads,
@@ -233,7 +257,31 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
           })),
         },
       };
-      const emit = (jsProfile?: LoopGapProfile) => writeGap(`[viewer loop-gap] ${JSON.stringify({ ...report, ...(jsProfile ? { jsProfile } : {}) })}`, report.gapMs);
+      const emit = (jsProfile?: LoopGapProfile) => {
+        const encode = () => `[viewer loop-gap] ${JSON.stringify({ ...report, jsProfile })}`;
+        let line = encode();
+        // Journald splits a stream at 48 KiB. Trade the shortest detail
+        // slices for the opening stack before the sink's 64 KiB hard stop.
+        if (report.opening && Buffer.byteLength(line) >= 48 * 1024) {
+          const detail = report.attribution;
+          let excess = Buffer.byteLength(line) - 48 * 1024 + 32; // room for the omission counts
+          while (excess > 0 && detail.slices.length) {
+            excess -= Buffer.byteLength(JSON.stringify(detail.slices.pop()));
+            detail.omitted++;
+          }
+          // Detach from the memory history sample before shortening a
+          // cache-heavy record. The original owner counts remain there.
+          if (excess > 0 && report.caches) {
+            report.caches = report.caches.slice();
+            while (excess > 0 && report.caches.length) {
+              excess -= Buffer.byteLength(JSON.stringify(report.caches.pop()));
+              report.omitted = (report.omitted ?? 0) + 1;
+            }
+          }
+          line = encode();
+        }
+        writeGap(line, report.gapMs);
+      };
       if (!profiler?.correlate(last, at, report.gapMs, emit)) {
         emit(report.gapMs >= 2000 ? { status: "not-armed", reason: "profiler-not-started" } : undefined);
       }
@@ -265,18 +313,27 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     spans.clearSpans();
     activeDropped = completedDropped = 0;
     last = at;
+    // Keep the historical poll-to-poll gap metric. The next timeout
+    // starts only after this poll, including its sink, has finished.
+    if (timer) arm();
+    else resetOpening(now());
   };
+  function arm() {
+    resetOpening(now());
+    timer = setTimeout(tick, intervalMs);
+    timer.unref();
+  }
   return {
     pendingOperations() {
       const at = now();
       const byName = new Map<string, { name: string; count: number; oldestAgeMs: number }>();
-      const oldest = [...active].map(op => ({ name: op.name, ageMs: Math.max(0, at - op.start) }))
+      const oldest = active.map(op => ({ name: op.name, ageMs: Math.max(0, at - op.start) }))
         .sort((a, b) => b.ageMs - a.ageMs);
       for (const op of oldest) {
         const row = byName.get(op.name) ?? { name: op.name, count: 0, oldestAgeMs: op.ageMs };
         row.count++; byName.set(op.name, row);
       }
-      return { count: active.size, byName: [...byName.values()], oldest: oldest.slice(0, 32),
+      return { count: active.length, byName: [...byName.values()], oldest: oldest.slice(0, 32),
         dropped: pendingDropped, limit: 128 };
     },
     memorySamples() {
@@ -300,10 +357,9 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     },
     run<T>(name: ViewerOperation, work: () => T): T {
       const op: Operation = { name, start: now(), lease: currentOperationLease() };
-      if (active.size < 128) active.add(op); else { activeDropped++; pendingDropped++; }
+      if (!scopes.begin(op)) { activeDropped++; pendingDropped++; }
       const finish = () => {
-        active.delete(op);
-        op.end = now();
+        scopes.finish(op, now());
         // Detached callbacks can retain this context after the pass finishes.
         op.lease = undefined;
         completed.push(op);
@@ -327,20 +383,36 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
         } catch (error) { finish(); throw error; }
       }));
     },
-    tick,
+    tick() {
+      // An early profiler flush leaves the admitted timer intact. A late
+      // flush consumes that timer and schedules its replacement once.
+      if (timer) {
+        if (now() < opening.deadline) return;
+        clearTimeout(timer);
+      }
+      tick();
+    },
     start() {
       if (timer) return watchdog?.ready;
       last = now();
+      readAttribution.observeOpening(opening);
+      requestWorkload.observeOpening(opening);
       sampledAt = last;
       startReadAttributionSampler();
       heapSignals.start();
       watchdog = watchdogFactory();
       spans.observeSite(watchdog.site);
-      const poll = () => { tick(); timer = setTimeout(poll, 10); timer.unref(); };
-      timer = setTimeout(poll, 10); timer.unref();
+      arm();
       return watchdog.ready;
     },
-    stop() { profiler?.stop(); profiler = undefined; if (timer) clearTimeout(timer); timer = undefined; heapSignals.stop(); completed = []; spans.observeSite(); void watchdog?.stop().catch(() => {}); watchdog = undefined; },
+    stop() {
+      readAttribution.forgetOpening(opening);
+      requestWorkload.forgetOpening(opening);
+      profiler?.stop(); profiler = undefined;
+      if (timer) clearTimeout(timer);
+      timer = undefined; heapSignals.stop(); completed = []; spans.observeSite();
+      void watchdog?.stop().catch(() => {}); watchdog = undefined;
+    },
   };
 }
 export const viewerLoopMonitor = shared.__delegatusLoopMonitor ??= createViewerLoopMonitor();

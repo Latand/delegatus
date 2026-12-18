@@ -1,5 +1,5 @@
 import { adoptionReaches, assertImportCandidate, candidateState } from "../importCuration";
-import { projectScope, newRuleId, RoleMemoryRefusal, rulePrivacyHints } from "../roleStore";
+import { projectScope, RoleMemoryRefusal, rulePrivacyHints } from "../roleStore";
 import { sameRule } from "../roleConsolidate";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { scopeRole } from "../roleScopes";
@@ -11,7 +11,7 @@ import type { CurationApply } from "./apply";
 
 export function prepareImportEdits(pass: CuratorPass, input: CurationApply, now: string, context: {
   work: Map<string, RoleMemoryRule>; created: Map<string, RoleMemoryRule>; placeholders: Record<string, string>;
-  get: Parameters<typeof newRuleId>[0]["get"];
+  newId: () => string;
   target: (scope: string) => void;
   text: (rule: string, why: string) => { rule: string; why: string; hints: RulePrivacyHint[] };
   note: (value: unknown) => string;
@@ -38,7 +38,7 @@ export function prepareImportEdits(pass: CuratorPass, input: CurationApply, now:
     sha256: row.contentSha256, importId: row.importId,
   });
   const create = (row: RoleMemoryRule) => { context.work.set(row.id, row); context.created.set(row.id, row); };
-  const newId = () => newRuleId({ get: key => context.work.get(key.slice(2)) ?? context.get(key) });
+  const { newId } = context;
   for (const item of input.adopt ?? []) {
     const row = candidate(item.candidate, item.occurrences, false, true); context.note(item.note);
     if (!item.parts.length || item.parts.length > 16) refuse("adopt needs 1–16 parts");

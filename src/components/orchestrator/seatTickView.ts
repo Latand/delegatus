@@ -45,6 +45,10 @@ export interface SeatTickReading {
       detail line under it (last and next wake, or the blocker once, or the
       clause that explains a stale reading). */
   status: { headline: string; detail: string | null };
+  /** The wake as one line for a surface that gives it only one: the next wake
+      and the schedule while the tick is healthy, what holds the next wake back,
+      else the headline, which says why nothing is due. */
+  wakeLine: string;
   /** The last delivery the journal holds, for Details. */
   lastDelivery: string;
   /** What holds the next wake back, in one clause, or null. */
@@ -75,6 +79,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "disk-pressure": "seatTick.reason.diskPressure",
   "disk-cleaner": "seatTick.reason.diskCleaner",
   "legatus-question": "seatTick.reason.legatusQuestion",
+  "capacity-critical": "seatTick.reason.capacityCritical",
   "operator-launch": "seatTick.reason.operatorLaunch",
   "legatus-message": "seatTick.reason.legatusMessage",
 };
@@ -360,6 +365,7 @@ export function seatTickReading(
       line: t("seatTick.line", { summary }),
       sentence: summary,
       status: { headline: t("seatTick.status.wakes", { summary }), detail: null },
+      wakeLine: t("seatTick.status.wakes", { summary }),
       lastDelivery: t("seatTick.unknown"),
       blocker: null,
       offDefault: false,
@@ -403,6 +409,8 @@ export function seatTickReading(
      keeps the plain last-check clause. */
   const quiet = checkAge ? t("seatTick.line.lastCheck", { age: checkAge }) : t("seatTick.line.unknown");
   const headlineSummary = kind === "blocked" ? t("seatTick.summary", { configured, actual: quiet }) : summary;
+  const headline = t("seatTick.status.wakes", { summary: headlineSummary });
+  const detail = statusDetail(answer, kind, blocker, stopped, sentence, now, t);
   return {
     state: kind,
     tone: toneOf(kind, stopped),
@@ -411,7 +419,10 @@ export function seatTickReading(
     summary,
     line: t("seatTick.line", { summary }),
     sentence,
-    status: { headline: t("seatTick.status.wakes", { summary: headlineSummary }), detail: statusDetail(answer, kind, blocker, stopped, sentence, now, t) },
+    status: { headline, detail },
+    wakeLine: kind === "healthy"
+      ? t("seatTick.status.wakeLine", { value: nextWakeValue(answer, blocker, now, t), every: interval })
+      : kind === "blocked" && detail ? detail : headline,
     lastDelivery: lastDeliveryOf(answer, now, t),
     blocker,
     offDefault: !effective.isDefault,

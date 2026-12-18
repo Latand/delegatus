@@ -11,12 +11,15 @@ import { randomUUID } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { inspectTree, matchesSnapshot, mountPointsUnder, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
-import { classifyStatus, disposableGeneratedTree, disposableIgnoredPath, keptIgnored, lockCheckoutHead, parseWorktreeList } from "@/lib/pipelines/worktreeSweep";
+import { classifyStatus, disposableGeneratedTree, disposableIgnoredPath, keptIgnored, lockCheckoutHead, parseWorktreeList, releaseBuildOutput } from "@/lib/pipelines/worktreeSweep";
 import { runGit } from "./git";
 import { builtRevision, releaseBuilt } from "./steps";
 import { adoptLegacyTrash, isGatedTrashRow, quarantineTree, reopenGate, restoreGatedTrash, settleGatedTrash } from "./gatedTrash";
 import type { LauncherRecord } from "./launcher";
 import { retentionErrorDetails } from "./retentionLog";
+import { SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathHold, SKIPPED_PROTECTED, skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 
 const DAY = 86_400_000;
 const TRASH_JOURNAL = /^(cache|package|release-output|release)-trash-.*\.json$/;
@@ -30,6 +33,8 @@ export type RetentionReport = {
   cursor?: { age: number; dir: string };
   recoveryCursor?: string;
   reclaimedCacheBytes: number; kept: { dir: string; reason: string; bytes: number }[]; errors: string[];
+  /** The deletion plan this pass recorded before deleting: its ledger and run. */
+  plan?: { pass: string; run: string };
 };
 /** The owner's state. `fenced` answers a claim: the owner refuses every new
  * serving, rollback or in-flight hold on the claimed release from before this
@@ -42,6 +47,7 @@ export type RetentionPorts = {
   /** Called with `claim`, the release about to be removed, for the final read. */
   current?: (claim?: string) => RetentionCurrent | Promise<RetentionCurrent>;
   maxCandidates?: number;
+  pressured?: () => boolean;
   removeTree?: (directory: string) => Promise<void>;
   lockHead?: (directory: string) => (() => void) | null;
   cleaner?: { id: string; allowed: () => boolean; journal: CleanerJournal; dryRun: boolean };
@@ -110,6 +116,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
   const now = ports.now ?? Date.now;
   const run = ports.git ?? runGit;
   const cleaner = ports.cleaner;
+  const checkPressure = () => { if (ports.pressured?.()) throw new SweepWalkDeferred("memory"); };
   const report: RetentionReport = { at: new Date(now()).toISOString(),
     ...(typeof ports.env?.LLV_RETENTION_RUN_ID === "string" && { runId: ports.env.LLV_RETENTION_RUN_ID }),
     removed: [], reclaimedCacheBytes: 0, kept: [], errors: [] };
@@ -190,8 +197,14 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       return under(target, dir) || under(physical(target), dir);
     }) || proc.references?.some(entry => entry.includes(dir)));
   };
+  const plan = new DeletionPlan("release-retention", { mode: cleaner?.dryRun ? "dry-run" : "on", now, ...(cleaner ? { via: "disk-cleaner" } : {}) });
+  report.plan = { pass: plan.pass, run: plan.run };
   const protect = (candidate: Candidate, current: Awaited<ReturnType<typeof read>>, processes: ProcessScan, recovering = false): string | null => {
     if (cleaner && !cleaner.allowed()) return "cleaner ownership changed";
+    // The protected-path list, read again at every owner fence.
+    const protectedHold = protectedPathHold(candidate.dir);
+    if (protectedHold) return skippedProtectedReason(protectedHold);
+    if (!recovering && !plan.allows(candidate.dir)) return "absent from the recorded deletion plan";
     const { record: owner, inputs: state } = current;
     if (owner.releasesDir !== record.releasesDir || owner.checkout !== record.checkout || owner.releasePointer !== record.releasePointer)
       throw new Error("installation changed during retention");
@@ -237,7 +250,9 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     const status = await run(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], directory);
     if (status.code !== 0) return { ok: false, changed: ["status unavailable"], ignored: [] as string[], allIgnored: [] as string[] };
     const classified = classifyStatus(status.stdout, true);
-    return { ok: true, changed: classified.changed, ignored: keptIgnored(directory, classified.ignored), allIgnored: classified.ignored };
+    // A release checkout's own build output leaves with the release itself.
+    const own = record.checkout ? classified.ignored.filter(entry => !releaseBuildOutput(directory, entry)) : classified.ignored;
+    return { ok: true, changed: classified.changed, ignored: keptIgnored(directory, own), allIgnored: own };
   };
   const safeTrackedFlags = async (directory: string) => {
     const tagged = await run(["ls-files", "--cached", "-v", "-z"], directory);
@@ -260,6 +275,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     if (result.code !== 0) report.errors.push(`${directory}: cannot drop removed release registration: ${result.stderr || result.stdout}`);
   };
   const prune = async () => {
+    checkPressure();
     const root = path.resolve(record.releasesDir);
     if (cleaner) {
       assertRetentionTestPath(root);
@@ -272,7 +288,9 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     if (!previousTrash.some(file => TRASH_JOURNAL.test(file))
       && fs.lstatSync(root, { throwIfNoEntry: false }) === undefined) return;
     const processes = await scan();
+    checkPressure();
     const initial = await read();
+    checkPressure();
     // The cache is created by the first update, not by the initial install.
     // Only absence is empty; aliases and unreadable/invalid roots still fail.
     const rootExists = fs.lstatSync(root, { throwIfNoEntry: false }) !== undefined;
@@ -285,6 +303,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       listed = parseWorktreeList(result.stdout);
     }
     for (const name of rootExists ? fs.readdirSync(root).sort() : []) {
+      checkPressure();
       const dir = path.join(root, name);
       const stat = fs.lstatSync(dir);
       if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
@@ -305,14 +324,22 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     const rawKeep = Number((ports.env ?? process.env).LLV_SELF_UPDATE_KEEP_RELEASES?.trim() || 3);
     const configuredKeep = Number.isFinite(rawKeep) ? Math.max(1, Math.floor(rawKeep)) : 3;
     const keepCount = cleaner ? Math.max(15, configuredKeep) : configuredKeep;
+    // The plan: every release this pass may remove, or trim caches and build
+    // output inside, recorded before the first mutation. Interrupted removals
+    // replayed below are planned as their journals name them.
+    plan.admit(candidates.map(candidate => candidate.dir));
     // Validate every safety input before the first mutation.
-    const protectedSet = new Map(candidates.map(candidate => [candidate.dir, protect(candidate, initial, processes)]));
+    const protectedSet = new Map(candidates.map(candidate => {
+      checkPressure();
+      return [candidate.dir, protect(candidate, initial, processes)];
+    }));
     // A whole release an interrupted pass quarantined, still intact, is still
     // a release: it counts toward the newest kept at the age it left its path
     // with, and recovery restores it when it is one of them.
     const quarantined: Candidate[] = [];
     const recentQuarantine = new Set<string>();
     for (const file of previousTrash) {
+      checkPressure();
       const releaseJournal = file.startsWith("release-trash-");
       if (!TRASH_JOURNAL.test(file) || !releaseJournal && !file.startsWith("package-trash-") || releaseJournal !== !!record.checkout) continue;
       try {
@@ -343,8 +370,11 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     const afterCursor = (candidate: Candidate) => cursor && (candidate.age > cursor.age || candidate.age === cursor.age && candidate.dir > cursor.dir);
     const window = cursor ? [...ordered.filter(afterCursor), ...ordered.filter(candidate => !afterCursor(candidate))] : ordered;
     for (const candidate of window) {
+      checkPressure();
+      const previousCursor = report.cursor;
       try {
         const current = await read();
+        checkPressure();
         let reason = protect(candidate, current, processes) ?? (now() - candidate.age < DAY ? "recent" : newest.has(candidate.dir) ? "newest" : null);
         if (mounts(candidate.dir).length) reason = "mount-boundary";
         if (identity(candidate.dir) !== candidate.identity || fs.realpathSync(candidate.dir) !== candidate.dir) reason = "changed";
@@ -361,7 +391,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
           const bytes = reason === "mount-boundary" ? 0 : await bytesOf(candidate.dir);
           report.kept.push({ dir: candidate.dir, reason, bytes });
           // Runtime caches and unfinished builds are kept. Only webpack is disposable.
-          if (cleaner || ["mount-boundary", "in-flight", "changed"].includes(reason) || !record.checkout
+          if (cleaner || ["mount-boundary", "in-flight", "changed"].includes(reason) || reason.startsWith(SKIPPED_PROTECTED) || !record.checkout
             || ((await read()).inputs.inFlight ?? []).some(dir => under(dir, candidate.dir))) continue;
           const head = await run(["rev-parse", "HEAD"], candidate.dir);
           if (head.code !== 0 || builtRevision(candidate.dir) !== head.stdout.trim()) continue;
@@ -378,6 +408,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
           };
           if (await inUse(cache) || mounts(candidate.dir).length || fs.realpathSync(cache) !== cache || identity(candidate.dir) !== candidate.identity
             || inspectTree(cache, { git: true, mounts: mounts(cache) }).hold) continue;
+          checkPressure();
           const row = quarantineTree(cache, journal);
           if (!row) continue;
           const outcome = await settleGatedTrash(journal, row, { remove: ports.removeTree,
@@ -392,6 +423,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
         }
         // Awaited listing and measurements cannot carry stale authority into removal.
         const { current: latest, processes: fresh } = await freshObservation();
+        checkPressure();
         if (protect(candidate, latest, fresh) || mounts(candidate.dir).length || identity(candidate.dir) !== candidate.identity) {
           report.kept.push({ dir: candidate.dir, reason: "changed", bytes: 0 }); continue;
         }
@@ -419,6 +451,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
             report.kept.push({ dir: candidate.dir, reason: "uncommitted", bytes: await bytesOf(candidate.dir) }); continue;
           }
           for (const ignored of content.allIgnored) {
+            checkPressure();
             if (!disposableIgnoredPath(candidate.dir, ignored)) { content = { ...content, ignored: [ignored] }; break; }
             const target = path.join(candidate.dir, ignored);
             let stat: fs.Stats;
@@ -440,6 +473,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
                 || !disposableIgnoredPath(candidate.dir, ignored)) {
                 content = { ...content, ignored: [ignored] }; break;
               }
+              checkPressure();
               fs.unlinkSync(target);
               report.reclaimedCacheBytes += stat.blocks * 512;
               content = await worktreeStatus(candidate.dir);
@@ -449,6 +483,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
             if (!stat.isDirectory()) { content = { ...content, ignored: [ignored] }; break; }
             const generated = ignored.split("/").some(name => ["node_modules", ".next", ".turbo", ".cache", ".parcel-cache", ".svelte-kit", "out", "dist", "build", "coverage", "test-results", "playwright-report", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".venv", "venv", ".tox", ".nox"].includes(name) || name.endsWith(".egg-info"));
             const journal = path.join(path.dirname(reportFile), `release-output-trash-${randomUUID()}.json`);
+            checkPressure();
             const row = quarantineTree(target, journal);
             if (!row || !(await settleGatedTrash(journal, row, { remove: ports.removeTree,
               observe: async (trash, gate) => {
@@ -513,6 +548,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
           }
           const journal = path.join(path.dirname(reportFile), `release-trash-${randomUUID()}.json`);
           const proof = `registered release ${candidate.sha} beyond newest ${keepCount}, ref preserved, fenced owner and process checks clear`;
+          checkPressure();
           if (cleaner) cleaner.journal("intent", candidate.dir, bytes, proof);
           const row = quarantineTree(candidate.dir, journal, { sha: candidate.sha, age: candidate.age },
             cleaner ? { passId: cleaner.id, proof, bytes } : undefined);
@@ -547,6 +583,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
             report.kept.push({ dir: candidate.dir, reason: packageTree.hold, bytes: await bytesOf(candidate.dir) }); continue;
           }
           const journal = path.join(path.dirname(reportFile), `package-trash-${randomUUID()}.json`);
+          checkPressure();
           const row = quarantineTree(candidate.dir, journal, { sha: candidate.sha, age: candidate.age });
           if (!row) { report.kept.push({ dir: candidate.dir, reason: "changed", bytes: 0 }); continue; }
           const outcome = await settleGatedTrash(journal, row, { remove: ports.removeTree,
@@ -556,7 +593,11 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
         }
         report.removed.push({ dir: candidate.dir, sha: candidate.sha, bytes });
         } finally { releaseHead?.(); }
-      } catch (error) { if (error instanceof RetentionInspectionError) throw error; report.errors.push(`${candidate.dir}: ${String(error)}`); }
+      } catch (error) {
+        if (error instanceof SweepWalkDeferred) { report.cursor = previousCursor; throw error; }
+        if (error instanceof RetentionInspectionError) throw error;
+        report.errors.push(`${candidate.dir}: ${String(error)}`);
+      }
     }
     // Recover only intents whose original path belongs to this releases root.
     let recovered = 0;
@@ -567,11 +608,14 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       : recoveryFiles;
     for (const file of recoveryWindow) {
       if (recovered >= maxCandidates || now() >= deadline) break;
+      checkPressure();
       const journal = path.join(path.dirname(reportFile), file);
       recovered++;
       report.recoveryCursor = file;
       try {
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
+        // A replayed removal enters the plan, or the protected record, first.
+        if (typeof row?.directory === "string" && path.isAbsolute(row.directory)) plan.admit([row.directory]);
         const gated = isGatedTrashRow(row);
         const packageTrash = file.startsWith("package-");
         const outputTrash = file.startsWith("release-output-");
@@ -693,8 +737,15 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       } catch (error) { if (error instanceof RetentionInspectionError) throw error; report.errors.push(String(error)); }
     }
   };
+  let deferred: SweepWalkDeferred | undefined;
   try { await prune(); }
-  catch (error) { report.errors.push(String(error)); }
+  catch (error) {
+    if (error instanceof SweepWalkDeferred) {
+      deferred = error;
+      report.cursor ??= cursor;
+      report.recoveryCursor ??= recoveryCursor;
+    } else report.errors.push(String(error));
+  }
   try { fs.mkdirSync(path.dirname(reportFile), { recursive: true }); writeJsonDurably(reportFile, report); }
   catch (error) {
     report.errors.push(`cannot write retention report: ${String(error)}`);
@@ -702,6 +753,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
   }
   const summary = `[self-update] retention removed ${report.removed.length}; reclaimed ${report.reclaimedCacheBytes} cache bytes; ${report.errors.length} error(s)${retentionErrorDetails(report.errors)}`;
   if (report.errors.length || !startupDiagnosticsQuiet()) console.log(summary);
+  if (deferred) throw deferred;
   return report;
   } finally { await inspection.close(); }
   });
