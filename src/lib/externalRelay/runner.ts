@@ -442,6 +442,10 @@ export async function runClaimedRequest(
     finishing = (async () => {
     leaveRelayHold(requestId);
     const actionAnswer = !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
+    // The service already announced every outcome in the chat, so an owner
+    // turn settles this ignore quietly: past the window it has nothing to
+    // deliver late and must not become a late answer.
+    const announcedQuietly = ownerExecution && !!actionAnswer && actionAnswer.action === "ignore";
     if (actionAnswer) {
       stagedAttachments = [];
       body = { lease_id: leaseId, outcome: "answered", answer: actionAnswer, duration_ms: Date.now() - deadline.receivedAt };
@@ -492,7 +496,7 @@ export async function runClaimedRequest(
       journal.delivery = "unconfirmed";
       const finishQuietly = (quotaResultStaysLocal && !failureReply
         && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff"))
-        || (ownerNoticeWithheld && body.outcome === "answered" && body.answer.action === "ignore");
+        || ((ownerNoticeWithheld || announcedQuietly) && body.outcome === "answered" && body.answer.action === "ignore");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
