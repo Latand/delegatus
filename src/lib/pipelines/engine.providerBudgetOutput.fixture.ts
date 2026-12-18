@@ -96,7 +96,11 @@ export function registerProviderOutputBudgetCases(
           await patchPipeline(loadPipelines()[0]!.id, { action: "pause" }, f.h.ports);
           await patchPipeline(loadPipelines()[0]!.id, { action: "resume" }, f.h.ports);
         }
-        while (f.now() < Date.parse("2026-10-05T23:05:00Z")) { f.advance(30_000); await tickPipelines([], { ...f.h.ports }); }
+        /* The refused case stays at 19:00 where the others jump to 21:30, so it
+           walks the quiet hours before the reset in five-minute ticks; ticking
+           them every 30 s took about 85 s and overran the case's budget. */
+        const quietUntil = activity === "operator-refused" ? Date.parse("2026-10-05T22:55:00Z") : 0;
+        while (f.now() < Date.parse("2026-10-05T23:05:00Z")) { f.advance(f.now() < quietUntil ? 300_000 : 30_000); await tickPipelines([], { ...f.h.ports }); }
         const owed = !["reply-after", "control-after", "operator-refused"].includes(activity);
         expect({ sends: f.sends.length, state: loadPipelines()[0]!.state, detail: loadPipelines()[0]!.stateDetail?.split("\n")[0] ?? null })
           .toMatchObject(owed ? { sends: 1, state: "running" } : activity === "reply-after" ? { sends: 0 } : { sends: 0, state: "needs_decision" });
