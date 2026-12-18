@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
@@ -163,7 +163,28 @@ test("the output collector keeps a short failure tail yet still finds a frame pr
   expect(log.search().some(line => line.includes('"pipelineId":"baseline"') && line.includes('"phase":"toolchain-ready"'))).toBe(true);
   // The searched window is byte-bounded, so a flood cannot grow it without limit.
   child.stdout!.emit("data", "x".repeat(300_000));
-  expect(log.search().join("\n").length).toBeLessThanOrEqual(128_000);
+  expect(log.search().filter(line => !line.includes("toolchain-ready")).join("\n").length).toBeLessThanOrEqual(128_000);
+});
+
+test("a ready frame printed before a scheduler flood larger than the searched window is still found", () => {
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }) as unknown as ChildProcess;
+  const log = collector(child, "server");
+  const frame = '[flow pipeline provisioning] {"pipelineId":"baseline","at":"2026-01-01T00:00:00.000Z","phase":"toolchain-ready"}';
+  // The frame arrives split across two chunks, as a pipe may deliver it.
+  child.stdout!.emit("data", `${frame.slice(0, 40)}`);
+  child.stdout!.emit("data", `${frame.slice(40)}\n`);
+  // Held-reply lanes print a scheduler frame every few milliseconds: well over
+  // the 128 KB window in the seconds they are held.
+  const scheduler = '[flow pipeline provisioning] {"pipelineId":"held","at":"2026-01-01T00:00:01.000Z","phase":"scheduler-selected"}\n';
+  for (let index = 0; index < 2_000; index++) child.stderr!.emit("data", scheduler);
+  expect(log.search().filter(line => line.includes('"pipelineId":"baseline"')).length).toBe(1);
+  expect(log.search().some(line => line.includes('"pipelineId":"baseline"') && line.includes('"phase":"toolchain-ready"'))).toBe(true);
+  // Kept frames are bounded too: a flood of ready frames keeps only the latest.
+  for (let index = 0; index < 500; index++) child.stdout!.emit("data", `{"pipelineId":"lane-${index}","phase":"toolchain-ready"}\n`);
+  const kept = log.search().filter(line => line.includes("toolchain-ready"));
+  expect(kept.some(line => line.includes('"pipelineId":"lane-499"'))).toBe(true);
+  expect(kept.length).toBeLessThanOrEqual(64 + 500);
+  expect(log.search().filter(line => line.includes('"pipelineId":"baseline"')).length).toBe(0);
 });
 
 test("provisioning release tracing runs only for a completed App Router build", () => {
@@ -322,7 +343,15 @@ test("private release fixture supervisor interruption rejects before a late perm
 
 // Leave room for the verifier's TERM/KILL waits and the fixture's reaping
 // checks when other publication checks share the runner.
-test.skipIf(process.platform !== "linux").each(["normal", "slow stop", "failed stop", "direct CLI", "portable CLI", "delayed exit", "delayed portable exit", "delayed failed stop", "missing exit"])("verification with %s reaps its served process and detached worker before reporting success", async mode => {
+// These modes stop the served unit through `systemctl --user` or expect the
+// systemd cleanup path, so they need a reachable user manager. The test
+// machine's jobs have none and take the portable fallback, as owned-runner.ts
+// decides with the same probe.
+const USER_MANAGER_MODES = ["slow stop", "failed stop", "delayed exit", "delayed failed stop"];
+const userManager = process.platform === "linux" && !!Bun.which("systemd-run")
+  && spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 5_000 }).status === 0;
+const VERIFICATION_REAPS = "verification with %s reaps its served process and detached worker before reporting success";
+async function verificationReaps(mode: string) {
   const root = fixtureRoot([
     "package.json", "node_modules/next/dist/server/node-environment.js",
     path.join(COMPILED_SERVER_DIR, REQUIRED_SERVER_RUNTIME),
@@ -446,4 +475,6 @@ test.skipIf(process.platform !== "linux").each(["normal", "slow stop", "failed s
     if (worker) expect(processIdentityStatus(worker)).toBe("dead");
     expect(processIdentityStatus(other)).toBe("dead");
   }
-}, 60_000);
+}
+test.skipIf(process.platform !== "linux").each(["normal", "direct CLI", "portable CLI", "delayed portable exit", "missing exit"])(VERIFICATION_REAPS, verificationReaps, 60_000);
+test.skipIf(!userManager).each(USER_MANAGER_MODES)(VERIFICATION_REAPS, verificationReaps, 60_000);

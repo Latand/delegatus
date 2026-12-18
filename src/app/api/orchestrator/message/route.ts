@@ -10,6 +10,7 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { admitOrchestratorRelay, linkedRelayCaller } from "@/lib/orchestrator/relay";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { queueSeatMessage, resolveSeatMessageMachine, SeatMessageRefusal } from "@/lib/links/seatMessages";
+import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { acceptNativeRelayHandoff, inheritNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
 
@@ -70,6 +71,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
   if (body.voiceDelegatus !== undefined && (!voice || typeof voice.sessionId !== "string" || typeof voice.proposalId !== "string"))
     return NextResponse.json({ code: "voice_admission_refused" }, { status: 400 });
   if (body.machine !== undefined) {
+    if (isLinkedLegatusTarget(body.project) || isLinkedLegatusTarget(project))
+      return NextResponse.json({ error: LINKED_LEGATUS_REFUSAL.message, code: LINKED_LEGATUS_REFUSAL.code, admission: "refused" }, { status: 409 });
     if (body.requesterRequestId !== undefined)
       return NextResponse.json({ error: "a trusted requester relay may only use its local project", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
     if (typeof body.machine !== "string" || !body.machine.trim() || typeof body.clientMessageId !== "string" || !body.clientMessageId.trim() || body.clientMessageId.length > 128) {
@@ -78,12 +81,17 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
     if (body.boundMachineInstall !== undefined && body.boundMachineInstall !== body.machine) {
       return NextResponse.json({ error: "bound machine identity does not match the selected machine", code: "malformed", admission: "refused" }, { status: 400 });
     }
-    const sender = linkedRelayCaller(req, project);
+    const sender = linkedRelayCaller(caller, project);
     if (!sender) return NextResponse.json({ error: "only this project's designated seat may relay over a link", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
     if (voice) return NextResponse.json({ error: "voice delegation requires the operator's confirmed proposal", code: "voice_admission_refused", admission: "refused" }, { status: 403 });
     try {
       const link = resolveSeatMessageMachine(body.machine, project, { exactInstallOnly: body.boundMachineInstall === body.machine });
-      if (link) return NextResponse.json(queueSeatMessage(link, project, body.text, sender.conversationId, body.clientMessageId, typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined));
+      if (link) {
+        if (body.conversationId !== undefined)
+          return NextResponse.json({ error: LINKED_RECIPIENT_REFUSAL.message, code: LINKED_RECIPIENT_REFUSAL.code, admission: "refused" }, { status: 409 });
+        return NextResponse.json(queueSeatMessage(link, project, body.text, sender.conversationId, body.clientMessageId,
+          typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined, sender.seatEpoch));
+      }
     } catch (error) {
       if (error instanceof SeatMessageRefusal) return NextResponse.json({ error: error.message, code: error.code,
         // A newer attempt may own this key. Older clients must look up its

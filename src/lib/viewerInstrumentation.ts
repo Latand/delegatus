@@ -111,11 +111,15 @@ interface CurrentReleaseControllerLoaders {
       mapping pass (docs/design/model-sizing-tiers.md §5). */
   loadRoleMappingRetirements?: () => Promise<{ applyRoleMappingRetirements: () => unknown }>;
   loadAccountMigrationController: () => Promise<{ startAccountMigrationController: () => Promise<void> }>;
+  /** The held-delivery drain alone, started when automatic account migration
+      is switched off. Optional so a test supplies only what it exercises;
+      production always passes it. */
+  loadHeldDeliveryDrain?: () => Promise<{ startHeldDeliveryDrain: () => Promise<unknown> }>;
   /** Optional so a test can supply the two controllers it exercises and get
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
   /** Optional for the same reason. */
-  loadTelegramBotPoller?: () => Promise<{ ensureTelegramBotPoller: () => void }>;
+  loadTelegramBotPoller?: () => Promise<{ ensureTelegramBotPoller: () => void; ensureTelegramGroupIntake?: () => void }>;
   loadExternalRelayPollers?: () => Promise<{ ensureExternalRelayPollers: () => void }>;
   /** Optional for the same reason. */
   loadTelegramConnectorBoot?: () => Promise<{ provisionTelegramConnectorAtStartup: () => Promise<unknown> }>;
@@ -482,6 +486,7 @@ export async function startCurrentReleaseControllers(
   loaders: CurrentReleaseControllerLoaders = {
     loadFlowPipelineController: () => import("@/lib/pipelines/controller"),
     loadAccountMigrationController: () => import("@/lib/accounts/migration/controller"),
+    loadHeldDeliveryDrain: () => import("@/lib/accounts/migration/heldDeliveryDrain"),
     loadTelegramReportScheduler: () => import("@/lib/telegram/reportRunner"),
     loadTelegramBotPoller: () => import("@/lib/telegram/bot/service"),
     loadExternalRelayPollers: () => import("@/lib/externalRelay/poller"),
@@ -576,6 +581,12 @@ export async function startCurrentReleaseControllers(
     bot?.ensureTelegramBotPoller();
   } catch (error) {
     console.error("[telegram bot] poller start failed", error instanceof Error ? error.name : "unknown");
+  }
+  /* Group intake through a paired clone reads nothing until a group is switched on. */
+  try {
+    (await loaded(loaders.loadTelegramBotPoller?.()))?.ensureTelegramGroupIntake?.();
+  } catch (error) {
+    console.error("[telegram group-intake] start failed", error instanceof Error ? error.name : "unknown");
   }
   try {
     const relays = await loaded(loaders.loadExternalRelayPollers?.());
@@ -735,7 +746,16 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[voice timers] start failed", error instanceof Error ? error.name : "unknown");
   }
-  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return;
+  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") {
+    /* The switch turns automatic account migration off. It must not take the
+       delivery of already accepted sends with it: the account controller's
+       pass was the only thing that claimed a send its own request left
+       assigned, and without it every later send to that conversation waited
+       behind it until each was fenced (2026-12-16). */
+    const drain = await loaded(loaders.loadHeldDeliveryDrain?.());
+    if (drain) scheduleAccountMigrationController(async () => { await drain.startHeldDeliveryDrain(); }, accountControllerDelayMs(env));
+    return;
+  }
   const { startAccountMigrationController } = await loaded(loaders.loadAccountMigrationController());
   scheduleAccountMigrationController(startAccountMigrationController, accountControllerDelayMs(env));
 }
@@ -1493,6 +1513,11 @@ export async function registerViewerRuntime(): Promise<void> {
         await declineHeldRelayRequests(5000);
       } catch (error) {
         console.error("[external relay] poller stop failed", error instanceof Error ? error.name : "unknown");
+      }
+      try {
+        await (await import("@/lib/telegram/bot/groupIntake")).stopGroupIntake();
+      } catch (error) {
+        console.error("[telegram group-intake] stop failed", error instanceof Error ? error.name : "unknown");
       }
       /* The successor owns the Telegram connector from here: this Viewer
          stops starting or replacing one and ends the runner it started. */

@@ -35,6 +35,9 @@ export type TelegramBotState = {
   addBot?(token: string): Promise<void>;
   removeBot?(bot: string): Promise<void>;
   assignBot?(chatId: string, bot: string | null): Promise<void>;
+  /** Stores what a paired clone sees in a group; switching on asks Celestia
+      whether the pairing's owner belongs to the group. */
+  setGroupIntake?(chatId: string, enabled: boolean): Promise<void>;
   remove(): Promise<void>;
 };
 
@@ -126,6 +129,18 @@ export function useTelegramBot(enabled: boolean): TelegramBotState {
       { action: "chat_bot", chatId, bot },
     );
   }, [drawn]);
+  const setGroupIntake = useCallback(async (chatId: string, enabled: boolean) => {
+    if (pendingRef.current.has(chatId)) return;
+    pendingRef.current.add(chatId);
+    setPending(new Set(pendingRef.current));
+    await drawn(
+      (held) => ({ ...held, chats: held.chats.map((chat) => chat.chatId === chatId && chat.intake ? { ...chat, intake: { ...chat.intake, enabled } } : chat) }),
+      (current, before) => ({ ...current, chats: current.chats.map((chat) => chat.chatId === chatId ? { ...chat, intake: before.chats.find((held) => held.chatId === chatId)?.intake } : chat) }),
+      { action: "intake", chatId, enabled },
+    );
+    pendingRef.current.delete(chatId);
+    setPending(new Set(pendingRef.current));
+  }, [drawn]);
   const setDocumentRoots = useCallback(async (roots: string[]) => {
     if (!roots.length) return (await act({ action: "documents", roots })) !== null;
     return (await drawn((held) => ({ ...held, documents: { roots, custom: true } }), (current, before) => ({ ...current, documents: before.documents }), { action: "documents", roots })) !== null;
@@ -156,6 +171,7 @@ export function useTelegramBot(enabled: boolean): TelegramBotState {
     addBot: async (token) => { await act({ action: "add_bot", token }); },
     removeBot: async (bot) => { await act({ action: "remove_bot", bot }); },
     assignBot,
+    setGroupIntake,
     remove: async () => { await act({ action: "remove" }); },
   };
 }
