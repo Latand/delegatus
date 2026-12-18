@@ -5307,8 +5307,10 @@ test("the seat's form read says when its board body was kept from an earlier bui
     scannedFiles = [];
     const { operatorSeatAgenda } = await import("./operatorProjection");
     expect((await operatorSeatAgenda("project-a")).forms.stale).toBeUndefined();
-    /* The inputs move while a build that never finishes holds the scope. */
-    fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
+    /* The inputs move while a build that never finishes holds the scope. A
+       report moves a state store the body reads; a legacy file written after
+       its collection was imported moves nothing. */
+    recordManagerReport({ key: "kept-body-input", class: "status", at: new Date().toISOString(), body: "moved" });
     for (const scope of store.__llvFilesProjectionCache!.keys()) store.__llvFilesProjectionInflight!.set(scope, new Promise(() => {}));
     expect((await operatorSeatAgenda("project-a")).forms.stale).toBe(true);
   } finally {
