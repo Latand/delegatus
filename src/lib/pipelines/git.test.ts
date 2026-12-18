@@ -2375,6 +2375,96 @@ test("publication excludes the remote base and lane tips and admits a forge comm
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
+/** A lane based on a side branch merges main, which carries a forge squash
+    commit: its committer is the forge's own noreply mailbox on one parent. */
+async function sideBranchLaneMergingMain(box: Awaited<ReturnType<typeof publishSandbox>>) {
+  const cwd = box.subject.worktreeDir;
+  await git(box.repo, "push", "origin", "main:refs/heads/pipeline/side");
+  box.subject.baseBranch = "pipeline/side";
+  savePipelines([box.subject]);
+  expect(await realExec("git", ["commit", "--allow-empty", "-m", "squash merge on main"], box.repo, {
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: fixtureNoreply,
+    GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+  })).toMatchObject({ code: 0 });
+  const squash = await git(box.repo, "rev-parse", "HEAD");
+  await git(box.repo, "push", "origin", "main");
+  expect(await realExec("git", ["merge", "--no-ff", "-m", "merge main", squash], cwd, controllerCommitIdentityEnv()))
+    .toMatchObject({ code: 0 });
+  return squash;
+}
+
+test.each(["merged tip", "main moved on"] as const)("a side-branch lane that merges main publishes past a forge squash commit (%s)", async layout => {
+  const box = await publishSandbox();
+  try {
+    const squash = await sideBranchLaneMergingMain(box);
+    if (layout === "main moved on") {
+      // The remote's default branch moved on from another clone, so its tip
+      // is not in the lane's object database until publication fetches it.
+      const other = path.join(box.root, "other");
+      await git(box.root, "clone", "-q", box.origin, other);
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "later squash on main"], other, {
+        GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: fixtureNoreply,
+        GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+      })).toMatchObject({ code: 0 });
+      const later = await git(other, "rev-parse", "HEAD");
+      await git(other, "push", "origin", "main");
+      expect((await realExec("git", ["cat-file", "-e", `${later}^{commit}`], box.subject.worktreeDir)).code).not.toBe(0);
+    }
+    const accepted = await box.commit("lane.txt", "lane work\n");
+    expect(await git(box.subject.worktreeDir, "merge-base", "--is-ancestor", squash, accepted)).toBe("");
+    const calls: string[] = [];
+    const recorded: ExecPort = (command, args, cwd, env, options) => {
+      calls.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, recorded, { acceptedSha: accepted }))
+      .toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(await box.originHead()).toBe(accepted);
+    expect(calls.filter(call => call.includes("ls-remote --symref"))).toHaveLength(1);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each(["personal author", "forge single parent", "default branch unreadable"] as const)(
+  "a side-branch lane that merges main still has its own commits checked (%s)", async kind => {
+    const box = await publishSandbox();
+    try {
+      const squash = await sideBranchLaneMergingMain(box);
+      const personal = ["person", "example.invalid"].join("@");
+      const identity: Partial<NodeJS.ProcessEnv> = kind === "personal author" ? { GIT_AUTHOR_EMAIL: personal }
+        : kind === "forge single parent" ? { GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@") } : {};
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "lane work"], box.subject.worktreeDir,
+        { ...controllerCommitIdentityEnv(), ...identity })).toMatchObject({ code: 0 });
+      const accepted = await git(box.subject.worktreeDir, "rev-parse", "HEAD");
+      // A default branch that cannot be read leaves its commits in the range.
+      const routed: ExecPort = async (command, args, cwd, env, options) =>
+        kind === "default branch unreadable" && command === "git" && args[0] === "ls-remote" && args[1] === "--symref"
+          ? { code: 128, stdout: "", stderr: "remote unavailable" }
+          : realExec(command, args, cwd, env, options);
+      const refused = kind === "default branch unreadable" ? squash : accepted;
+      const field = kind === "personal author" ? "author" : "committer";
+      const result = await publishPipelineBranch(box.subject, routed, { acceptedSha: accepted });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`${shortId(refused)} ${field} identity`) });
+      expect(JSON.stringify(result)).not.toContain(personal);
+      expect(await box.originHead()).toBe("");
+    } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+test("a lane on the default branch reads no default-branch tip at publication", async () => {
+  const box = await publishSandbox();
+  try {
+    const accepted = await box.commit("lane.txt", "lane work\n");
+    const calls: string[] = [];
+    const recorded: ExecPort = (command, args, cwd, env, options) => {
+      calls.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, recorded, { acceptedSha: accepted }))
+      .toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(calls.filter(call => call.includes(" ls-remote ")).every(call => call.startsWith("git ls-remote --heads "))).toBe(true);
+    expect(calls.filter(call => call.includes("--symref"))).toEqual([]);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test.each(["stale fork base", "missing fork base"] as const)("fork publication proves inherited identity history from the verified PR base (%s)", async forkState => {
   const box = await publishSandbox();
   try {
