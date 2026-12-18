@@ -3156,7 +3156,6 @@ export function defaultPipelinePorts(
     sourcePathAllowed: transcriptAllowed,
     conversationIdForPath: (pathname) => {
       if (!identityFence().allowsPath(pathname)) return null;
-      // A continuity path alone does not establish creator lineage.
       for (const conversation of registryConversationsForPath(snapshot(), pathname)) {
         if (conversation.generations.some((generation) => generation.path === pathname)) return conversation.id;
       }
