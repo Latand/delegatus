@@ -9,6 +9,8 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { assertRetentionTestPath } from "@/lib/retentionTestSafety";
 import type { ProcessScan } from "@/lib/tempSweep";
 import { attemptProcessScanComplete } from "@/lib/runtime/attemptTempFilesystem";
+import { DeletionPlan } from "./deletionPlan";
+import { skippedProtectedReason } from "./protectedPaths";
 
 /* Storage that no other pass owned: copies agents left beside the managed
    backup rotation, evidence written before `LLV_EVIDENCE_DIR` existed, and the
@@ -47,6 +49,8 @@ export type StorageRetentionReport = {
   /** What each pass would free or freed, at most 200 rows. */
   items: StorageItem[];
   errors: number;
+  /** The deletion plan this pass recorded before moving anything aside. */
+  plan?: { pass: string; run: string };
 };
 
 const TRASH_PREFIX = ".delegatus-storage-trash-";
@@ -311,11 +315,21 @@ export async function retainStorage(options: {
       ...roots.bunCache ? ageCandidates("bun-cache", roots.bunCache, limits.bunCacheAgeMs, context) : [],
       ...roots.npmCache ? npmCandidates(roots.npmCache, context) : [],
     ];
+    // The plan: every expired entry, recorded before the first move. What the
+    // protected-path list holds is recorded with its reason and kept.
+    const plan = new DeletionPlan("storage-retention", { mode: options.mode, now });
+    const expiredRows = listed.filter(row => row.action === "remove");
+    const { held } = expiredRows.length ? plan.admit(expiredRows.map(row => row.path)) : { held: new Map() };
+    for (const row of expiredRows) {
+      const hold = held.get(path.resolve(row.path));
+      if (hold) { row.action = "keep"; row.reason = skippedProtectedReason(hold); }
+    }
     let partial = now() >= context.deadline;
     const selected = listed.filter(row => row.action === "remove");
     if (selected.length > limits.removalLimit) partial = true;
     const batch = selected.slice(0, limits.removalLimit);
-    const report: StorageRetentionReport = { at, mode: options.mode, state: options.mode === "dry-run" ? "dry-run" : "complete", classes: classes(), items: [], errors: 0 };
+    const report: StorageRetentionReport = { at, mode: options.mode, state: options.mode === "dry-run" ? "dry-run" : "complete", classes: classes(), items: [], errors: 0,
+      plan: { pass: plan.pass, run: plan.run } };
     const removed = new Set<Candidate>();
     let unreadable = 0;
     const expired = () => now() >= context.deadline;
@@ -326,6 +340,10 @@ export async function retainStorage(options: {
       for (const row of batch) {
         const current = entry(path.dirname(row.path), path.basename(row.path));
         if (!current || current.identity !== row.identity) { row.action = "keep"; row.reason = "changed"; continue; }
+        if (!plan.allows(row.path)) {
+          const hold = plan.hold(row.path);
+          row.action = "keep"; row.reason = hold ? skippedProtectedReason(hold) : "absent from the recorded deletion plan"; continue;
+        }
         if (row.reason === "leftover-trash") { moved.push({ row, trash: row.path }); continue; }
         const trash = path.join(path.dirname(row.path), `${TRASH_PREFIX}${path.basename(row.path)}-${randomUUID()}`);
         try { fs.renameSync(row.path, trash); moved.push({ row, trash }); }

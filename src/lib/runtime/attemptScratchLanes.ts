@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { agentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { loadPipelinesForList, pipelineChangeSource } from "@/lib/pipelines/store";
+import { laneRetentionFacts, pipelineChangeSource } from "@/lib/pipelines/store";
 import { pipelineActivitySettled } from "@/lib/pipelines/types";
 import { liveOrWaitingConversationCwds } from "@/lib/pipelines/worktreeSweep";
 import { assertRetentionTestPath, RetentionTestSafetyError } from "@/lib/retentionTestSafety";
@@ -17,9 +17,10 @@ import type { AttemptTempOwner } from "./attemptTempRetention";
 const worksIn = (directory: string) => (other: string) =>
   other === directory || other.startsWith(directory + path.sep);
 
-/** A lane that is not both closed and settled is open. */
+/** A lane that is not both closed and settled is open. Read from the lanes'
+ * retention facts: this runs in the cleanup helper under its memory cap. */
 function openLaneDirectories(): string[] {
-  return loadPipelinesForList().filter(lane => lane.state !== "closed" && lane.state !== "completed" || !pipelineActivitySettled(lane))
+  return laneRetentionFacts().filter(lane => lane.state !== "closed" && lane.state !== "completed" || !pipelineActivitySettled(lane))
     .flatMap(lane => [lane.worktreeDir, lane.repoDir]).filter((directory): directory is string => !!directory);
 }
 

@@ -10,7 +10,9 @@
 // files here), a run copies those into a fresh directory, prints `--json`
 // receipt records on stderr and a result record with the command's exit
 // status, or ends without one (125, a dropped connection, dg-run's queue
-// timeout line), and `status` reports the last attempt. It runs the wrapper's
+// timeout line), and `status` reports the last attempt and, when the test
+// names one, the load of each slot class. In `queued` mode the job waits for
+// a slot for STUB_QUEUE_S seconds before it runs. It runs the wrapper's
 // real remote script there, which rebuilds the base and the head with Git;
 // only `bun install` is a stub. The privacy verdict and the wrapper's clock
 // are injected through the wrapper's dependencies; the real scan is the SSH
@@ -24,7 +26,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { dgRunProject, dgRunRoute, dgRunSetting, plan, REMOTE_BUN, REMOTE_CODEX, REMOTE_ROOT, routes, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, STEP_PLACES, TEST_MACHINE, type PushDeadline, type Prepared, type RemoteNeeds, type Step, type StepPasses } from "./local-gate";
 import { decisiveRefusal, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
-import { BUN_ARG, checkInputsLeftOut, CODEX_ARG, launchBudgets, prepareCopy, ROOT_ARG } from "./dg-run-step";
+import { BUN_ARG, checkInputsLeftOut, CODEX_ARG, launchBudgets, prepareCopy, QUEUE_CEILING_MS, QUEUE_FLOOR_MS, QUEUE_UNKNOWN_MS, queueBudget, ROOT_ARG, runnerLoad, TYPICAL_JOB_MS } from "./dg-run-step";
 import { findTree, ship } from "./gate-runner/client";
 
 const roots: string[] = [];
@@ -48,13 +50,14 @@ while [ $# -gt 0 ]; do
 done
 sent() { git -C "$src" ls-files | grep -Ev '(^|/)build/|[.]log$'; }
 if [ -n "$list" ]; then echo list >> "$STUB_DG_CALLS"; sent; exit 0; fi
-if [ -n "$status" ]; then echo status >> "$STUB_DG_CALLS"; printf '{"action":"status","exit":0,"host":"test-host","id":"s","project":"p","tree":"t","message":"test-host, regular 2/2, light 2/2","last":{"id":"${JOB}","state":"interrupted"}}\\n' >&2; exit 0; fi
+if [ -n "$status" ]; then echo status >> "$STUB_DG_CALLS"; printf '{"action":"status","exit":0,"host":"test-host","id":"s","project":"p","tree":"t","message":"test-host, regular 2/2, light 2/2","last":{"id":"${JOB}","state":"interrupted"}%s}\\n' "\${STUB_STATUS_LOAD:+,$STUB_STATUS_LOAD}" >&2; exit 0; fi
 echo "run queue=$queue timeout=$timeout" >> "$STUB_DG_CALLS"
 record "requesting regular slot for project p, job ${JOB}"
 record "waiting for an earlier eligible request, regular queue #2, waited 0s, job ${JOB}"
 case "$STUB_DG_MODE" in
   refused) echo "dg-run: connection refused" >&2; exit 125;;
   busy) echo "dg-run: job ${JOB}: regular queue timeout after \${queue}s, command did not start" >&2; exit 125;;
+  queued) sleep "$STUB_QUEUE_S";;
 esac
 record "running on test-host, tree t, job ${JOB}" ',"queue_seconds":0'
 case "$STUB_DG_MODE" in
@@ -92,7 +95,8 @@ const left = Number(process.env.STUB_LEFT_AT_LAUNCH || 0), argv = process.argv.s
 const deadline = Number(argv[argv.indexOf("--deadline") + 1]);
 let first: number | undefined;
 const now = left ? () => { first ??= Date.now(); return deadline - left + Date.now() - first; } : undefined;
-process.exit(await main(argv, process.env, process.cwd(), { now, privacy: async () => {
+const progressMs = process.env.STUB_PROGRESS_MS ? Number(process.env.STUB_PROGRESS_MS) : undefined;
+process.exit(await main(argv, process.env, process.cwd(), { now, progressMs, privacy: async () => {
   appendFileSync(${JSON.stringify(calls)}, "privacy\\n");
   await Bun.sleep(Number(process.env.STUB_PRIVACY_DELAY_MS || 0));
   if (mode === "refuse") return { ok: false, line: ${JSON.stringify(PRIVACY_LINE)} };
@@ -101,7 +105,7 @@ process.exit(await main(argv, process.env, process.cwd(), { now, privacy: async 
 } }));
 `;
 
-type Route = "local" | "remote" | "interrupted" | "refused" | "busy" | "slow" | "install-fails" | "missing";
+type Route = "local" | "remote" | "interrupted" | "refused" | "busy" | "slow" | "queued" | "install-fails" | "missing";
 const git = (cwd: string, ...args: string[]) => {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@invalid" } });
@@ -134,9 +138,11 @@ function fixture(dir: string, extra: Record<string, string> = {}) {
  * with dg-run behaving as `route` and the privacy gate answering `privacy`. */
 interface Setting { privacy?: "pass" | "refuse" | "unfinished"; deadlineMs?: number; leftAtLaunchMs?: number; privacyDelayMs?: number; extra?: Record<string, string>;
   /** A shell command each check also runs; its output lands in `placed` as `probe <step> <output>`. */
-  probe?: string }
+  probe?: string;
+  /** The status record's slot fields (JSON members without braces), how long a `queued` job waits and how often it says so. */
+  statusLoad?: string; queueSeconds?: number; progressMs?: number }
 async function judge(route: Route, steps: Step[], check: { output: string; code: number }, setting: Setting = {}) {
-  const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra, probe } = setting;
+  const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra, probe, statusLoad, queueSeconds, progressMs } = setting;
   const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-route-")); roots.push(dir);
   const { repo, base, baseTree } = fixture(dir, extra);
   const bin = path.join(dir, "remote-bin"), dgRun = path.join(dir, "dg-run"), calls = path.join(dir, "calls.log"), places = path.join(dir, "places.log");
@@ -157,7 +163,8 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   const gitIdentity = Object.fromEntries(["NAME", "EMAIL", "DATE"].flatMap(field => [`GIT_AUTHOR_${field}`, `GIT_COMMITTER_${field}`]).map(name => [name, undefined]));
   const caller: Record<string, string | undefined> = { ...process.env, ...gitIdentity, LLV_VIEWER_CONTROL_URL: undefined, STUB_DG_MODE: route, STUB_DG_CALLS: calls,
     STUB_REMOTE_BIN: bin, STUB_PRIVACY: privacy, STUB_LEFT_AT_LAUNCH: leftAtLaunchMs === undefined ? undefined : String(leftAtLaunchMs),
-    STUB_PRIVACY_DELAY_MS: privacyDelayMs === undefined ? undefined : String(privacyDelayMs), LLV_GATE_RUNNER: "off" };
+    STUB_PRIVACY_DELAY_MS: privacyDelayMs === undefined ? undefined : String(privacyDelayMs), LLV_GATE_RUNNER: "off",
+    STUB_STATUS_LOAD: statusLoad, STUB_QUEUE_S: queueSeconds === undefined ? undefined : String(queueSeconds), STUB_PROGRESS_MS: progressMs === undefined ? undefined : String(progressMs) };
   let reports = 0;
   const started = Date.now();
   const deadline: PushDeadline = { at: started + deadlineMs, startedAt: started };
@@ -184,7 +191,8 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   const runs = log.filter(call => call.startsWith("run "));
   const receipts = Array.from({ length: reports }, (_, at) => path.join(dir, `report-${at + 1}.json`))
     .flatMap(file => { try { return [JSON.parse(readFileSync(file, "utf8"))]; } catch { return []; } });
-  return { error, lines, verdict, passed, placed, baseTree, log, runs, receipts, attempts: runs.length, elapsed: Date.now() - started, deadline: deadline.at };
+  const stepLog = (name: string) => { try { return readFileSync(path.join(dir, `${name.replace(/[^\w.-]+/g, "-")}.log`), "utf8"); } catch { return ""; } };
+  return { error, lines, verdict, passed, placed, baseTree, log, runs, receipts, stepLog, attempts: runs.length, elapsed: Date.now() - started, deadline: deadline.at };
 }
 
 const group = (...names: string[]): Step[] => names.map(name => ({ name, command: [], group: "push checks", lane: ["touched tests", "Linux tests"].includes(name) ? "tests" : "types and lint" }));
@@ -302,9 +310,10 @@ test("without a remote verdict the hook reads the runner's status, retries where
     expect((lost.error as Error).message).toStartWith('gate-runner: no verdict: remote-runner-unavailable: "types": ');
     expect((lost.error as Error).message).toContain(cause);
     expect(lost.passed).toEqual([]);
-    // Transport failures retry; the rest do not. Each attempt without a verdict reads the status.
+    // Transport failures retry; the rest do not. Each attempt reads the status
+    // for its queue budget, and again once it has no verdict.
     expect(lost.attempts).toBe(attempts);
-    expect(lost.log.filter(call => call === "status")).toHaveLength(attempts);
+    expect(lost.log.filter(call => call === "status")).toHaveLength(attempts * 2);
     // The command never ran, here or there, and nothing was judged.
     expect(lost.placed).toEqual([]);
     expect(lost.lines.some(line => line.startsWith("gate-runner: no verdict: remote-runner-unavailable: "))).toBe(true);
@@ -314,31 +323,33 @@ test("without a remote verdict the hook reads the runner's status, retries where
   }
 }, 120_000);
 
-test("dg-run's queue and execution budgets come from the publication deadline; a queue timeout or the deadline is a named verdict and nothing runs here", async () => {
+test("dg-run's queue budget comes from the runner's queue depth and its execution budget from the publication deadline; a queue timeout or the deadline is a named verdict and nothing runs here", async () => {
   const budgets = (run: string) => { const [, queue, timeout] = /^run queue=(\d+) timeout=(\d+)$/.exec(run)!; return { queue: Number(queue) * 1000, timeout: Number(timeout) * 1000 }; };
   // The wrapper's clock puts each launch a fixed time before the deadline, so
   // a slow capture or scan (five seconds here) changes nothing.
   const slowScan = { privacyDelayMs: 5_000 };
   const [busy, slow, late] = await Promise.all([
-    // A slot that never comes: the queue budget leaves room for execution,
+    // A slot that never comes: the stub's status names no load, so the queue
+    // gets the budget for an unknown depth whatever is left of the deadline,
     // and the queue timeout's own line names how long it waited.
     judge("busy", group("types"), { output: "never printed", code: 0 }, { ...slowScan, leftAtLaunchMs: 10_000 }),
     // A job still running at the deadline is stopped before it, with no verdict.
     judge("slow", group("types"), { output: "never printed", code: 0 }, { ...slowScan, leftAtLaunchMs: 3_000 }),
-    // Too little left to queue and run: nothing is launched.
+    // Too little left to run: nothing is launched.
     judge("remote", group("types"), { output: "never printed", code: 0 }, { ...slowScan, leftAtLaunchMs: 2_000 }),
   ]);
-  // 10 s left: a margin of 1 s, half of the remaining 9 s kept for execution.
-  expect((busy.error as Error).message).toStartWith('gate-runner: no verdict: remote-runner-queue-timeout: "types": waited 4s for a slot (queue budget 4s)');
-  expect(busy.runs).toEqual(["run queue=4 timeout=9"]);
+  // 10 s left: a margin of 1 s, all of the remaining 9 s to run.
+  expect((busy.error as Error).message).toStartWith('gate-runner: no verdict: remote-runner-queue-timeout: "types": waited 1200s for a slot (queue budget 1200s; regular queue depth unknown at launch)');
+  expect(busy.runs).toEqual(["run queue=1200 timeout=9"]);
   expect(busy.attempts).toBe(1);
   expect(busy.placed).toEqual([]);
+  expect(busy.receipts).toMatchObject([{ queueTimeout: 1200, timeout: 9, queueBasis: "regular queue depth unknown", queueCredited: true }]);
   expect(busy.lines.some(line => decisiveRefusal(line))).toBe(false);
   expect(publicationDeadlineOnly([...busy.lines, (busy.error as Error).message, "admitted checks exited 75"].join("\n"))).toBe(true);
 
   // 3 s left: the wrapper stops dg-run after 2.7 s of the job running.
   expect((slow.error as Error).message).toMatch(/^gate-runner: no verdict: remote-runner-deadline: "types": the publication deadline arrived after [0-3]s running \(queued 0s\)/);
-  expect(slow.runs).toEqual(["run queue=1 timeout=2"]);
+  expect(slow.runs).toEqual(["run queue=1200 timeout=2"]);
   expect(slow.placed).toEqual([]);
 
   expect((late.error as Error).message).toStartWith('gate-runner: no verdict: remote-runner-deadline: "types": the publication deadline leaves 2s, too little to queue and run');
@@ -346,16 +357,84 @@ test("dg-run's queue and execution budgets come from the publication deadline; a
   expect(late.placed).toEqual([]);
   for (const result of [busy, slow, late]) expect(result.log[0]).toBe("privacy");
 
-  // Without a deadline dg-run still gets explicit budgets, never its three-hour default;
-  // with one, queue wait plus the execution reserve and the execution itself fit before it.
-  expect(launchBudgets({ reserveMs: 0 }, 0)).toEqual({ queueSeconds: 1200, timeoutSeconds: 3600 });
-  expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, 0)).toEqual({ queueSeconds: 292, timeoutSeconds: 585, stopAt: 585_000 });
-  expect(launchBudgets({ deadline: 2_000, reserveMs: 480_000 }, 0)).toEqual({ cause: "the publication deadline leaves 2s, too little to queue and run" });
-  const pass = await judge("remote", group("types"), { output: "ok", code: 0 }, { leftAtLaunchMs: 60_000 });
-  expect(pass.error).toBeNull();
-  // 60 s left: a 6 s margin, then half of the remaining 54 s for the queue.
-  expect(pass.runs.map(budgets)).toEqual([{ queue: 27_000, timeout: 54_000 }]);
+  // The status a launch reads decides the queue budget: a deep regular queue
+  // gets more than the publication's whole check budget.
+  const deep = await judge("remote", group("types"), { output: "ok", code: 0 }, { leftAtLaunchMs: 60_000,
+    statusLoad: '"regular_slots":4,"regular_jobs":4,"light_slots":6,"light_jobs":0,"queue":{"regular":6,"light":0}' });
+  expect(deep.error).toBeNull();
+  // 60 s left: a 6 s margin, all of the remaining 54 s to run.
+  expect(deep.runs.map(budgets)).toEqual([{ queue: 1_440_000, timeout: 54_000 }]);
+  expect(deep.log.slice(deep.log.indexOf("list"))).toEqual(["list", "list", "status", "run queue=1440 timeout=54"]);
+  expect(deep.stepLog("types")).toContain("gate-runner: dg-run budgets: queue up to 1440s for a regular slot (regular 4/4 running, 6 queued), run up to 54s; the queue wait is excluded from the execution budget; a caller's own timeout must exceed 1494s");
 }, 120_000);
+
+test("the queue budget grows with the runner's queue depth within a floor and a ceiling, and the execution budget keeps what is left of the deadline", () => {
+  const load = (running: number, slots: number, queued: number) => ({ running, slots, queued });
+  // Empty: a slot is free, so only the floor applies.
+  expect(queueBudget(load(0, 4, 0), false)).toEqual({ ms: QUEUE_FLOOR_MS, basis: "regular 0/4 running, 0 queued" });
+  expect(queueBudget(load(3, 4, 0), false).ms).toBe(QUEUE_FLOOR_MS);
+  // Full with nobody queued: one wave ahead and one of headroom.
+  expect(queueBudget(load(4, 4, 0), false).ms).toBe(2 * TYPICAL_JOB_MS.regular);
+  // Deep: six queued behind four running slots fill them twice.
+  expect(queueBudget(load(4, 4, 6), false)).toEqual({ ms: 3 * TYPICAL_JOB_MS.regular, basis: "regular 4/4 running, 6 queued" });
+  expect(queueBudget(load(4, 4, 6), false).ms).toBe(24 * 60_000);
+  // Very deep: the ceiling bounds it.
+  expect(queueBudget(load(4, 4, 40), false).ms).toBe(QUEUE_CEILING_MS);
+  expect(QUEUE_CEILING_MS).toBe(45 * 60_000);
+  // Light slots use their own length; a short queue still gets the floor.
+  expect(queueBudget(load(6, 6, 12), true)).toEqual({ ms: 4 * TYPICAL_JOB_MS.light, basis: "light 6/6 running, 12 queued" });
+  expect(queueBudget(load(6, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
+  expect(queueBudget(undefined, true)).toEqual({ ms: QUEUE_UNKNOWN_MS, basis: "light queue depth unknown" });
+
+  // The load comes from dg-run's status record, per slot class; a record
+  // without it, or with nonsense in it, gives none.
+  const record = { action: "status", regular_slots: 4, regular_jobs: 4, light_slots: 6, light_jobs: 1, queue: { regular: 6, light: 2 }, message: "test-host" };
+  expect(runnerLoad(record, false)).toEqual({ slots: 4, running: 4, queued: 6 });
+  expect(runnerLoad(record, true)).toEqual({ slots: 6, running: 1, queued: 2 });
+  expect(runnerLoad({ action: "status", message: "test-host, regular 2/2, light 2/2" }, false)).toBeUndefined();
+  expect(runnerLoad({ ...record, regular_slots: 0 }, false)).toBeUndefined();
+  expect(runnerLoad({ ...record, queue: { regular: -1 } }, false)).toBeUndefined();
+  expect(runnerLoad({ ...record, regular_jobs: "4" }, false)).toBeUndefined();
+  expect(runnerLoad(undefined, false)).toBeUndefined();
+
+  const deep = queueBudget(load(4, 4, 6), false);
+  // Without a deadline dg-run still gets explicit budgets, never its three-hour default.
+  expect(launchBudgets({ reserveMs: 0 }, deep, true, 0)).toEqual({ queueSeconds: 1440, timeoutSeconds: 3600, basis: deep.basis, credited: true });
+  // A credited queue moves every deadline around the run, so the run keeps
+  // all of what is left (less the finish margin) however long the queue is.
+  expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, deep, true, 0)).toEqual({ queueSeconds: 1440, timeoutSeconds: 585, stopAt: 585_000, basis: deep.basis, credited: true });
+  // Without a ledger the queue comes out of the deadline and leaves the
+  // execution reserve, at most half of what is left.
+  expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, deep, false, 0)).toEqual({ queueSeconds: 292, timeoutSeconds: 585, stopAt: 585_000, basis: deep.basis, credited: false });
+  expect(launchBudgets({ deadline: 3_600_000, reserveMs: 480_000 }, deep, false, 0)).toMatchObject({ queueSeconds: 1440, timeoutSeconds: 3585 });
+  for (const credited of [true, false]) {
+    expect(launchBudgets({ deadline: 2_000, reserveMs: 480_000 }, deep, credited, 0)).toEqual({ cause: "the publication deadline leaves 2s, too little to queue and run" });
+    expect(launchBudgets({ deadline: 0, reserveMs: 0 }, deep, credited, 5_000)).toEqual({ cause: "the publication deadline leaves 0s, too little to queue and run" });
+  }
+});
+
+test("a job that queues past the publication deadline still gets its whole run: the wait is credited to every enclosing deadline, and progress lines say it is queued", async () => {
+  // The hook's deadline is 10 s away. The job waits 8 s for a slot and the
+  // check then runs 4 s, so it ends after the original deadline; only the
+  // credited wait lets the wrapper's stop and the hook's own step timer allow it.
+  const queued = await judge("queued", group("types"), { output: "ok", code: 0 }, { deadlineMs: 10_000, queueSeconds: 8, progressMs: 1_000, probe: "sleep 4; echo ran",
+    statusLoad: '"regular_slots":4,"regular_jobs":4,"light_slots":6,"light_jobs":0,"queue":{"regular":6,"light":0}' });
+  expect(queued.error).toBeNull();
+  expect(queued.passed).toEqual(["types"]);
+  expect(queued.placed).toContain("probe types ran");
+  expect(queued.elapsed).toBeGreaterThan(10_000);
+  expect(queued.runs).toHaveLength(1);
+  expect(budgetsOf(queued.runs[0]!).queue).toBe(1440);
+  expect(queued.receipts).toMatchObject([{ exit: 0, queueTimeout: 1440, queueBasis: "regular 4/4 running, 6 queued", queueCredited: true }]);
+  const progress = queued.stepLog("types").split("\n").filter(line => line.startsWith("gate-runner: queued "));
+  expect(progress.length).toBeGreaterThanOrEqual(4);
+  expect(progress[0]).toMatch(/^gate-runner: queued \d+s of up to 1440s for a regular slot \(regular 4\/4 running, 6 queued at launch; last: waiting for an earlier eligible request, regular queue #2, waited 0s, job \w+\)$/);
+  // No progress line once the job runs.
+  const log = queued.stepLog("types");
+  expect(log.lastIndexOf("gate-runner: queued ")).toBeLessThan(log.indexOf("gate-runner: dg-run: running on "));
+}, 120_000);
+
+const budgetsOf = (run: string) => { const [, queue, timeout] = /^run queue=(\d+) timeout=(\d+)$/.exec(run)!; return { queue: Number(queue), timeout: Number(timeout) }; };
 
 test("a privacy refusal sends nothing and fails the step with the gate's reason; an unfinished scan sends nothing and has no verdict", async () => {
   const refused = await judge("remote", group("types", "eslint"), { output: "never printed", code: 0 }, { privacy: "refuse" });

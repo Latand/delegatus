@@ -61,6 +61,13 @@ import { readWorktreeProvenance, recordWorktreeProvenance, WORKTREE_PROVENANCE_F
 import { WorktreeSweepCache } from "./worktreeSweepCache";
 import { archiveSettledPipelines, savePipelines, worktreeOwnerReader } from "./store";
 import { finishedLane } from "../runtime/attemptTempRetention.testSupport";
+import { readDeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathsFile } from "@/lib/maintenance/protectedPaths";
+
+function writeProtectedPaths(value: unknown) {
+  fs.mkdirSync(path.dirname(protectedPathsFile()), { recursive: true });
+  fs.writeFileSync(protectedPathsFile(), JSON.stringify(value));
+}
 
 /* Every repository here is a throwaway under the test's temp root, and the
    state directory is the test's own: nothing reads or removes the operator's
@@ -264,6 +271,43 @@ test("a completed squash-merged lane releases its checkout and retains its local
   /* The resolution was on disk before the directory went. */
   const map = worktreeMapStore.read(path.join(process.env.LLV_STATE_DIR!, "worktree-map.json")) as Record<string, { repo: string }>;
   expect(map[dir]?.repo).toBe(fs.realpathSync(root));
+});
+
+test("a merged lane's checkout that the protected-path list names stays, and an unnamed one goes by its recorded plan", async () => {
+  const root = repository();
+  const kept = lane(root, path.join(caseDir, "widgets-pipeline-kept"), "pipeline/kept");
+  const free = lane(root, path.join(caseDir, "widgets-pipeline-free"), "pipeline/free");
+  const named = path.join(kept.dir, "node_modules", "dep");
+  writeProtectedPaths({ migrationHold: false, paths: [{ path: named, reason: "named by a migration" }] });
+  let atRemoval: ReturnType<typeof readDeletionPlan> | null = null;
+  const base = ports({});
+  const report = await sweepMergedWorktrees(ports({
+    pipelines: [pipeline({ repoDir: root, worktreeDir: kept.dir, branch: "pipeline/kept" }), pipeline({ repoDir: root, worktreeDir: free.dir, branch: "pipeline/free" })],
+    prs: [merged(21, "pipeline/kept", kept.tip), merged(22, "pipeline/free", free.tip)],
+    git: async (args, cwd) => {
+      if (args[0] === "worktree" && args[1] === "remove") atRemoval ??= readDeletionPlan("worktree-sweep");
+      return base.git(args, cwd);
+    },
+  }));
+  expect(report.removed.map(row => row.path)).toEqual([free.dir]);
+  expect(fs.existsSync(free.dir)).toBe(false);
+  expect(fs.readFileSync(path.join(named, "index.js"), "utf8")).toBe("module.exports = 42;\n");
+  expect(report.kept).toEqual([expect.objectContaining({ path: kept.dir, reason: "skipped-protected", detail: `skipped-protected: named by a migration (${named})` })]);
+  expect(atRemoval).not.toBeNull();
+  const line = atRemoval!.find(row => row.run === report.plan?.run)!;
+  expect(line.planned).toEqual([free.dir]);
+  expect(line.protected).toEqual([{ path: kept.dir, protectedBy: named, reason: "named by a migration" }]);
+});
+
+test("a dry-run worktree sweep records the checkouts it would remove", async () => {
+  const root = repository();
+  const { dir, tip } = lane(root, path.join(caseDir, "widgets-pipeline-dry"), "pipeline/dry");
+  writeProtectedPaths({ migrationHold: false });
+  const report = await sweepMergedWorktrees(ports({ mode: "dry-run",
+    pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pipeline/dry" })], prs: [merged(23, "pipeline/dry", tip)] }));
+  expect(report.removed.map(row => row.path)).toEqual([dir]);
+  expect(fs.existsSync(dir)).toBe(true);
+  expect(readDeletionPlan("worktree-sweep")).toEqual([expect.objectContaining({ mode: "dry-run", run: report.plan!.run, planned: [dir], protected: [] })]);
 });
 
 test("memory pressure after registration Git yields discovery and the retry builds fresh removal proofs", async () => {

@@ -4464,5 +4464,14 @@ function awaitingTurnDetail(effect: DeliveryEffect, host: EngineHost, health: Ho
     : effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind !== "operator"
       ? "only an operator's message joins a running turn without interrupting it"
     : "it starts the next turn";
-  return `waits for ${turn} to end: ${why}; an interrupt ends the turn sooner`;
+  /* A send this host would read at its next tool boundary, had it the
+     capability, also names what keeps the host from it: a stage can stay in
+     one turn for hours, and its sender reads this on the receipt. Waits the
+     route itself explains (an answer, an explicit next turn, a seat inbox, a
+     relay hold) keep their own reason alone. */
+  const hostHold = health.status !== "attention" && !route.seatInbox && !route.relay
+    && effect.kind === "send" && effect.turnId !== null && effect.policy !== "context-or-queue" && !effect.onlyIfIdle
+    && host.sendWaitsForRunningTurn === true && typeof host.midTurnInputUnavailable === "string" && host.midTurnInputUnavailable
+    ? `; ${host.midTurnInputUnavailable}` : "";
+  return `waits for ${turn} to end: ${why}${hostHold}; an interrupt ends the turn sooner`;
 }

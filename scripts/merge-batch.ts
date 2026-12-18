@@ -3,12 +3,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
 import { openGateRecording, publishGateExit } from "./gate-wait";
 import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
+import { configuredGateLockDirectory } from "../src/lib/runtime/cpuAdmission";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
+import { redactBounded } from "../src/lib/monitor/redact";
 import { parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
 import { isolatedEnvironment } from "./local-gate";
 import { batchTests, gatePlan, isBrowserTest, reviewedTestReader, selectTreeTests, type GatePlan, type TreeTestFile } from "./gate-plan";
@@ -490,6 +492,18 @@ export type RunState = {
 export type CommandResult = { code: number; output: string; report?: string };
 export type CommandRunner = (cwd: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<CommandResult>;
 
+const TEMPORARY_GATE_FAILURE = 75;
+class GateUnavailable extends Error {}
+
+/** Exit 75 means the gate never reached a verdict (a busy privacy slot, a
+ * refused heavy admission, a lost remote run). It is retryable evidence about
+ * the machine and never evidence against a batch member. */
+function gateVerdict(gate: string, outcome: CommandResult): CommandResult {
+  if (outcome.code !== TEMPORARY_GATE_FAILURE) return outcome;
+  const reason = redactBounded(outcome.output, 4_000) || "The runner returned no verdict.";
+  throw new GateUnavailable(`${gate} gate temporarily unavailable (exit ${outcome.code}, retryable). ${reason}`);
+}
+
 function gateCannotRun(gate: Gate, result: CommandResult): boolean {
   return result.code !== 0 && (gate.id === "dependencies"
     || (gate.id === "tsc" && (![1, 2].includes(result.code) || !/error TS\d+:/.test(result.output))));
@@ -672,8 +686,11 @@ export class MergeBatch {
   private queue: Promise<unknown> = Promise.resolve();
   /** Heavy commands run one at a time: concurrent installs, type checks and
    * test files twice exhausted a merger's memory cap. */
-  private gateRun(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<CommandResult> {
-    const result = this.queue.then(() => this.run(cwd, ["/bin/bash", GATE_SLOT, ...args], env));
+  private gateRun(cwd: string, gate: string, args: string[], env: NodeJS.ProcessEnv): Promise<CommandResult> {
+    const result = this.queue.then(async () => {
+      configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR);
+      return gateVerdict(gate, await this.run(cwd, ["/bin/bash", GATE_SLOT, ...args], env));
+    });
     this.queue = result.catch(() => undefined);
     return result;
   }
@@ -1116,7 +1133,7 @@ export class MergeBatch {
       if (gate.report) args = [...args, "--reporter=junit", "--reporter-outfile", reportFile];
       if (gate.filter) args = [...args, ...gate.filter];
       const env = gate.id === "tests" ? testEnvironment(stateDir) : isolatedEnvironment(stateDir, process.env);
-      const result = await this.gateRun(cwd, args, env);
+      const result = await this.gateRun(cwd, gate.id, args, env);
       return gate.report ? { ...result, report: existsSync(reportFile) ? readFileSync(reportFile, "utf8") : result.report } : result;
     } finally {
       for (const [path, contents] of backups) {
@@ -1139,10 +1156,12 @@ export class MergeBatch {
       if ((await this.gateCommand(state.work, gate)).code !== 0) throw new Error(`Baseline fails ${gate.id}; cannot attribute to a PR`);
     } finally { git(state.work, ["checkout", state.branch]); }
     const commandFile = join(dirname(this.stateFile), `merge-bisect-${randomUUID()}.json`);
+    const interruptionFile = `${commandFile}.interrupted`;
     writeFileSync(commandFile, JSON.stringify({ stateFile: this.stateFile, repo: this.repo, gate }), { mode: 0o600 });
     try {
       git(state.work, ["bisect", "start", state.tip, state.base]);
       const result = await this.run(state.work, ["git", "bisect", "run", process.execPath, import.meta.path, "_bisect", commandFile]);
+      if (existsSync(interruptionFile)) throw new GateUnavailable(readFileSync(interruptionFile, "utf8"));
       if (result.code !== 0) throw new Error(`Bisect could not attribute ${gate.id}: ${result.output.slice(-4_000)}`);
       const bad = git(state.work, ["rev-parse", "refs/bisect/bad"]);
       const row = state.rows.find((entry) => entry.status === "clean" && entry.commit === bad);
@@ -1151,6 +1170,7 @@ export class MergeBatch {
     } finally {
       git(state.work, ["bisect", "reset", state.branch]);
       rmSync(commandFile);
+      rmSync(interruptionFile, { force: true });
     }
   }
 
@@ -1258,7 +1278,10 @@ export class MergeBatch {
       // Missing cases need their own inventory probe: a skipped or aborting
       // namesake cannot certify absence for another requested case.
       return sites.every(site => [...parsed.failures, ...parsed.passed].some(other => testIdentity(other) === testIdentity(site)));
-    } catch { return false; /* the named cases cannot complete: they stay unreported */ }
+    } catch (error) {
+      if (error instanceof GateUnavailable) throw error;
+      return false; // The named cases cannot complete and stay unreported.
+    }
   }
 
   private async testSubject(state: RunState, files: string[], removed?: number[], stable: false | Record<string, string> = false,
@@ -1664,10 +1687,10 @@ export class MergeBatch {
       if (publication && state.selected) {
         // The machine wrapper locates gate-slot from its cwd and the
         // temperature helper from HOME. Restore isolation inside its slot.
-        return await this.run(this.repo, [join(homedir(), ".local/bin/delegatus-heavy"), "env", "-C", trustedWork,
-          "HOME=" + env.HOME, ...command], { ...env, HOME: homedir() });
+        return gateVerdict("privacy", await this.run(this.repo, [join(homedir(), ".local/bin/delegatus-heavy"), "env", "-C", trustedWork,
+          "HOME=" + env.HOME, ...command], { ...env, HOME: homedir() }));
       }
-      return await this.gateRun(trustedWork, command, env);
+      return await this.gateRun(trustedWork, "privacy", command, env);
     } finally {
       try {
         if (worktreeAdded) git(state.work, ["worktree", "remove", "--force", trustedWork]);
@@ -2193,6 +2216,8 @@ function hostedAttributionReport(state: RunState): string[] {
 if (import.meta.main) {
   const [command, argument, ...flags] = process.argv.slice(2);
   if (command === "_bisect") {
+    try { configuredGateLockDirectory(process.env.LLV_GATE_LOCK_DIR); }
+    catch (error) { console.error((error as Error).message); process.exit(128); }
     try {
       const spec = JSON.parse(readFileSync(argument!, "utf8")) as { repo: string; stateFile: string; gate: Gate };
       const result = await new MergeBatch(spec.repo, spec.stateFile).bisectSubject(spec.gate);
@@ -2200,7 +2225,15 @@ if (import.meta.main) {
       // the bisect rather than translating it into a failing subject.
       if (gateCannotRun(spec.gate, result)) process.exit(128);
       process.exit(result.code === 0 ? 0 : result.code >= 127 ? 125 : 1);
-    } catch { process.exit(125); }
+    } catch (error) {
+      if (error instanceof GateUnavailable) {
+        // Git translates an aborted bisect to its own exit code. Keep the
+        // interruption for the parent beside this invocation's command file.
+        try { writeFileSync(`${argument}.interrupted`, error.message, { mode: 0o600, flag: "wx" }); }
+        finally { process.exit(128); }
+      }
+      process.exit(125);
+    }
   } else {
     const stateFile = join(process.env.TMPDIR ?? tmpdir(), "merge-batch.json");
     const lock = `${stateFile}.lock`;
@@ -2245,7 +2278,7 @@ if (import.meta.main) {
       // Child-process failures may carry secret-bearing stdout/arguments.
       output = error instanceof Error && !('stdout' in error) ? `${error.message}\n` : "Batch command failed; inspect the private worktree and run state.\n";
       process.stderr.write(output);
-      process.exitCode = 1;
+      process.exitCode = error instanceof GateUnavailable ? TEMPORARY_GATE_FAILURE : 1;
     } finally {
       if (held) rmSync(lock, { recursive: true });
       if (recording) {

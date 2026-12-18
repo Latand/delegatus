@@ -4371,6 +4371,7 @@ export const en = {
   "worktrees.reason.retention": "Retention period",
   "worktrees.reason.local-only-commits": "Commits exist only locally",
   "worktrees.reason.self-update-release": "Release kept by self-update",
+  "worktrees.reason.skipped-protected": "Protected path",
   "worktrees.reason.recent-writes": "Recent file changes",
   "worktrees.reason.mount-boundary": "Contains a mounted filesystem",
   "worktrees.reason.entry-limit": "Inspection entry limit reached",

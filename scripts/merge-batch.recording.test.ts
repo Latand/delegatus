@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { text as streamText } from "node:stream/consumers";
-import { MergeBatch, commandRunner } from "./merge-batch";
+import { MergeBatch, commandRunner, git } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
 import { bindGateCheckRoot, runGateCheckTool } from "../src/lib/runtime/gateCheckTool";
 import { resolveGateRun } from "../src/lib/runtime/gateCheckRecord";
@@ -44,6 +44,67 @@ test.each([
   expect(existsSync(lock)).toBe(locked);
   if (locked) expect(readFileSync(owner, "utf8")).toBe("existing owner");
 });
+
+test.each([
+  { mode: "privacy", code: 75, reason: "privacy publication slot unavailable" },
+  { mode: "bisect", code: 75, reason: "heavy gate admission unavailable" },
+  { mode: "regression", code: 0, reason: "local diagnostic only" },
+])("the local gate records $mode with exit $code and attributes only genuine failures", async ({ mode, code, reason }) => {
+  const f = fixture();
+  const binding = bindGateCheckRoot(f.root)!;
+  const stateFile = join(f.root, "merge-batch.json");
+  const batch = new MergeBatch(f.repo, stateFile, f.good, f.gh);
+  const healthy = f.addPr(12, "healthy.txt", "healthy");
+  const second = f.addPr(13, "second.txt", "second");
+  const built = await batch.build(`12@${healthy},13@${second}`);
+  const gate = join(f.root, "fixture-gate");
+  const privacyRuns = join(f.root, "privacy-runs");
+  writeFileSync(gate, `#!/bin/sh
+case " $* " in
+  *' bunx tsc '*)
+    if [ "$BATCH_FIXTURE_MODE" != privacy ] && [ -f second.txt ]; then
+      echo 'error TS2322: fixture type error'
+      exit 2
+    fi
+    if [ "$BATCH_FIXTURE_MODE" = bisect ] && [ -f healthy.txt ]; then
+      echo 'heavy gate admission unavailable' >&2
+      exit 75
+    fi ;;
+  *' scripts/privacy-publication-gate.ts '*)
+    echo scan >> "$BATCH_FIXTURE_PRIVACY_RUNS"
+    echo 'privacy publication slot unavailable' >&2
+    exit 75 ;;
+esac
+exit 0
+`, { mode: 0o700 });
+  const result = await commandRunner(f.repo, [process.execPath, join(import.meta.dir, "merge-batch.ts"), "gate", "--local"], {
+    ...isolatedEnvironment(join(f.root, "isolated"), process.env), TMPDIR: f.root,
+    LLV_GATE_CHECK_LAUNCH_ROOT: binding.root, LLV_GATE_CHECK_ROOT: binding.physicalRoot,
+    LLV_GATE_CHECK_ROOT_DIRECTORY_IDENTITY: binding.rootDirectoryIdentity,
+    DELEGATUS_AGENT_CPU: "off", LLV_GATE_BUN: gate, LLV_GATE_LOCK_DIR: join(f.root, "gate-locks"),
+    BATCH_FIXTURE_MODE: mode, BATCH_FIXTURE_PRIVACY_RUNS: privacyRuns,
+  });
+  expect(result.code, result.output).toBe(code);
+  const runId = /runId=([a-f0-9]{64})/.exec(result.output)?.[1];
+  expect(runId).toBeDefined();
+  const response = await runGateCheckTool({ runId, reason: "local gate" }, binding, new AbortController().signal);
+  expect(response.success).toBe(true);
+  expect(JSON.parse(response.contentItems[0]!.text)).toMatchObject({
+    terminal: true, code, runId, tail: expect.stringContaining(reason),
+  });
+
+  const state = batch.read();
+  expect(state.rows).toEqual(built.rows);
+  expect(state.gated).toBeNull();
+  expect(state.attributionLog.map(entry => [entry.test.file, entry.prs, entry.reason]))
+    .toEqual(mode === "regression" ? [["tsc", [13], reason]] : []);
+  expect(git(state.work, ["symbolic-ref", "--short", "HEAD"])).toBe(state.branch);
+  expect(existsSync(`${stateFile}.lock`)).toBe(false);
+  if (mode === "privacy") {
+    expect(result.output).toContain("exit 75, retryable");
+    expect(readFileSync(privacyRuns, "utf8")).toBe("scan\n");
+  }
+}, 30_000);
 
 test.each([
   { phase: "gate", result: "refused" },

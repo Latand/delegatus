@@ -7,8 +7,8 @@ import { pruneDockerCache } from "./dockerCacheRetention";
 import { pruneToolCaches } from "./toolCacheRetention";
 import { retainStorage, type StorageRetentionReport } from "./maintenance/storageRetention";
 import { storageReferences } from "./maintenance/storageReferences";
-import { loadTasksForList } from "./tasks/store";
-import { loadPipelinesForList } from "./pipelines/store";
+import { loadOpenTasksForRetention } from "./tasks/store";
+import { laneRetentionFacts } from "./pipelines/store";
 import { homeDirectory } from "./platformHome";
 import { tempSweepMode } from "./tempSweep";
 import { readDiskPressureInHelper, refreshDiskPressureInHelper, type DiskPressure } from "./state/diskPressure";
@@ -130,7 +130,7 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     if (process.env.NODE_ENV !== "test") storage = await retainStorage({ mode,
       deadline: Math.min(request.deadline - 25000, Date.now() + 15000),
       scan: directories => scanProcesses("/proc", directories),
-      references: storageReferences({ tasks: () => loadTasksForList(statePath("tasks.json")), lanes: loadPipelinesForList, home: homeDirectory() }) })
+      references: storageReferences({ tasks: () => loadOpenTasksForRetention(statePath("tasks.json")), lanes: () => laneRetentionFacts({ texts: true }), home: homeDirectory() }) })
       .catch(error => { console.error("[storage retention] skipped", error instanceof Error ? error.message : String(error)); return null; });
     const report = await runTemporaryDataSweep({ scan: directories => scanProcesses("/proc", directories) }, process.env, request.deadline - 1000);
     // Entries put back for an unreadable process show in this pass's
