@@ -12,6 +12,7 @@ import { captureProcessIdentity, processIdentityStatus, systemBootEpoch, type Pr
 import { procBackend } from "../src/lib/proc";
 import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 import { admitPortableTestRunner } from "../src/lib/testing/portableTestAdmission";
+import { OWNED_GUARDIAN_FINISH_MS } from "../src/lib/testing/ownedDrain";
 import { cpuBudgetTimer, cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuSlotForOwner, inheritedCpuSlot } from "../src/lib/runtime/cpuAdmission";
 import { runSandboxGate, guardSandboxGate } from "../src/lib/runtime/sandboxGateRunner";
@@ -239,7 +240,7 @@ if (args[0] === "--namespace-guardian") {
   clearInterval(parentTimer); stopTimer();
   try {
     fs.writeFileSync(`${ledger}.done`, "done");
-    await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
+    await Promise.race([guardian.exited, Bun.sleep(OWNED_GUARDIAN_FINISH_MS).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
   } finally { budget.close(); }
   await broker.close();
   let guardianConfirmed = guardian.exitCode === 0;
@@ -342,9 +343,11 @@ if (args[0] === "--namespace-guardian") {
     await stopNotify();
     try { if (saveTasks().denied > 0) code = GATE_TASK_LIMIT_EXIT; }
     catch (error) { console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); code = 1; }
+    // Only a command that finished on its own leaves members worth draining.
+    const commandFinished = commandExit !== null || commandSignal !== null;
     const survivors = await serviceSurvivors(members, async () => {
       try { await broker.close(); } finally { budget.close(); }
-    });
+    }, commandFinished ? undefined : 0);
     // A deadline ends the main process before systemd drains the cgroup.
     // Its pending children are expected; the waiting client returns only after
     // that cleanup. A normal exit with children still refuses the check.

@@ -335,6 +335,8 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const who = senderLine(t, sender(chat));
   const choosesSender = chat.type !== "private" && posters.length >= 2;
   const refused = chat.lastDelivery?.state === "refused" ? chat.lastDelivery : null;
+  /* Offered in a group a paired clone is in; kept visible while on, so it can be switched off. */
+  const intake = chat.intake && (chat.intake.enabled || chat.bots?.some((bot) => bot.clone)) ? chat.intake : null;
   return (
     <Rows data-telegram-chat-page={chat.chatId}>
       {/* The back row names the page «Chat»: the chat's name reads whole here, however long. */}
@@ -348,6 +350,19 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
           onPressStart={pressStart}
           switchAttrs={{ "data-telegram-chat-switch": "" }}
         />
+      ) : null}
+      {intake ? (
+        <SwitchRow
+          label={t("telegram.bot.storeMessages")}
+          hint={intake.enabled && intake.lastReadAt ? t("telegram.bot.storeMessagesRead", { time: formatTime(intake.lastReadAt) ?? "" }) : t("telegram.bot.storeMessagesHint")}
+          enabled={intake.enabled}
+          blocked={intake.enabled && Boolean(intake.reason)}
+          disabled={busy || !state.setGroupIntake}
+          onToggle={() => here(() => state.setGroupIntake?.(chat.chatId, !intake.enabled))}
+          switchAttrs={{ "data-telegram-chat-intake": "" }}
+        >
+          {intake.enabled && intake.reason ? <TextRow tone="warning" attrs={{ "data-telegram-intake-refused": "" }}>{t("telegram.bot.storeMessagesRefused")}</TextRow> : null}
+        </SwitchRow>
       ) : null}
       {refused ? (
         <TextRow tone="warning" attrs={{ "data-telegram-delivery": "refused" }}>

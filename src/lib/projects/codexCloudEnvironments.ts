@@ -450,7 +450,17 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       await checkpoint({ setup: { ...saved.setup, operationId } }, true); guard();
     }
     if (await backend.operation(saved.setup.operationId!, saved.setup.environmentId!)) {
-      await backend.complete(configId, draftId, saved.setup.operationId!); guard();
+      try {
+        await backend.complete(configId, draftId, saved.setup.operationId!);
+      } catch (error) {
+        guard();
+        // The provider can refuse completion after promoting the revision.
+        const approved = await backend.detail(configId).catch(() => null);
+        if (!approved?.ready || approved.installScript !== derived.installScript
+          || !await matches(approved).catch(() => false)) throw error;
+        return await ready(approved);
+      }
+      guard();
       const approved = await backend.detail(configId);
       if (approved.ready && await matches(approved)) {
         if (approved.installScript !== derived.installScript) await checkpoint({ setup: { ...saved.setup, operationId: undefined } });

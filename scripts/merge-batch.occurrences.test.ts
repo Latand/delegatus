@@ -122,3 +122,32 @@ test("(a)(c) a skipped namesake does not shift the completed occurrence main run
   expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual(["Feature 12 (#12)", "Feature 13 (#13)"]);
   expect(readdirSync(dirname(f.batch.stateFile)).filter(name => name.startsWith("merge-occurrence-"))).toEqual([]);
 }, 60_000);
+
+test("a selected batch never exempts a literal suite through a nested suite's flattened classname with the real sampler", async () => {
+  const f = landingFixture("green", async (cwd, args, env) => args[2] === "bun" && args[3] === "test"
+    ? commandRunner(cwd, args.slice(2), env) : successfulCommand(args));
+  f.seed("mode.js", "exports.mode = 'nested';\n");
+  // Main fails the nested case; the candidate moves the failure to the
+  // literal suite whose name repeats the nested classname.
+  f.seed("mode.test.ts", "const { describe, test, expect } = require('bun:test');\nconst { mode } = require('./mode.js');\n"
+    + "describe('outer', () => describe('inner', () => test('case', () => expect(mode).not.toBe('nested'))));\n"
+    + "describe('inner > outer', () => test('case', () => expect(mode).not.toBe('literal')));\n");
+  f.addPr(12, "mode.js", "exports.mode = 'literal';\n");
+  f.addPr(13, "healthy.txt", "healthy");
+  f.evidence();
+  await f.batch.select();
+  await f.batch.build("--selected");
+  const red = await f.batch.gate();
+  expect(red.gated).toBeNull();
+  const [inventory] = red.testInventories!;
+  const nested = inventory!.baseline.failures.filter(site => site.name === "case");
+  const literal = red.attributionLog.filter(entry => entry.test.name === "case").map(entry => entry.test);
+  expect(nested).toHaveLength(1);
+  expect(literal).toHaveLength(1);
+  // The fixture is only meaningful while Bun gives both suites one classname.
+  expect(literal[0]!.suite).toBe(nested[0]!.suite);
+  expect(literal[0]!.suitePath).not.toEqual(nested[0]!.suitePath);
+  expect(red.attributionLog.map(entry => entry.prs)).toEqual([[12]]);
+  expect(inventory!.decisions.flatMap(decision => decision.preExisting).map(site => site.suitePath)).toEqual([]);
+  expect(red.handoffs?.map(route => [route.number, route.action])).toEqual([[12, "fix"]]);
+}, 90_000);
