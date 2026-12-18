@@ -12,8 +12,10 @@ import { ownerRequest, x1Results, x1Dir } from "./toolLoop.fixture";
 import { callBody } from "./toolLoop";
 import { destinationRelay, destinationTarget } from "./ownerDestination.fixture";
 import { updateRelayStore } from "./store";
+import { setRelaySwitch } from "./switches";
 import { readAnswerRecord } from "./answers";
 import { startTestRelay } from "./testRelay";
+import { cloneReceipt } from "./clone.fixture";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-tools-test-"));
 const home = path.join(root, "account");
@@ -143,6 +145,82 @@ test("owner action state rejects a final handoff after a successful service acti
   } finally { selected.mockRestore(); await server.close(); }
 });
 
+
+// The service posts its own result for an owner's trigger-rule action and says
+// so with `delivered: true`. The owner turn settles quietly in the service
+// window and past it: no fixed confirmation, no late answer and no alarm.
+test.each(["in_window", "past_deadline", "lease_lost"] as const)("an owner action the service announced in the chat settles quietly (%s)", async timing => {
+  const { readRunLedger, dropRun } = await import("./store");
+  const { relayPollerStatus } = await import("./poller");
+  const epoch = Date.parse("2026-12-14T21:14:00Z");
+  const completions: unknown[] = [], sends: unknown[] = [], posts: unknown[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/tool-calls")) {
+      const call = body as { call_id: string; tool: string };
+      if ("describe" in (body as object)) {
+        const lookupResults = JSON.parse(fs.readFileSync(path.join(x1Dir, "lookup_results.json"), "utf8"));
+        return { body: { ...lookupResults.truncated, call_id: call.call_id } };
+      }
+      posts.push(body);
+      return { body: { ...x1Results.action_ok, call_id: call.call_id, tool: call.tool, status: "ok", output: "", delivered: true, calls_remaining: 0 } };
+    }
+    if (req.url?.endsWith("/complete")) {
+      completions.push(body);
+      if (timing === "lease_lost") return { status: 409, body: { error: { code: "lease_lost" } } };
+    }
+    if (req.url?.endsWith("/send")) { sends.push(body); return { body: cloneReceipt() }; }
+    return { body: { status: "ok" } };
+  });
+  const request = requestSchema.parse({ ...ownerRequest(`owner_announced_${timing}`),
+    owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null } });
+  // The service window comes from the claim's raw `deadline_at`, which the parsed request omits.
+  const claim = { ...request, deadline_at: new Date(epoch + 120_000).toISOString() };
+  const target = { ...destinationTarget(request.target_id, true), model: "gpt-6-sol", project: null };
+  const relay = { ...destinationRelay([target]), api_base: `${server.origin}/v1` };
+  request.answer.max_chars = 4000;
+  request.input.request_text = "Створи правило тригера";
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  // Each case starts its own owner conversation in the same chat.
+  setRelaySwitch("chain_conversations", false);
+  let now = epoch;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const selected = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "codex", accountId: "answer", kind: "managed", home, transcriptRoot: home, env: { ...process.env },
+  } });
+  const conversationId = `conversation_owner_announced_${timing}`;
+  const own = binding(conversationId);
+  let observedError: unknown;
+  try {
+    const result = await runClaimedRequest(relay, claim, undefined, { command: "/missing-owner-cli", timeoutMs: 10000,
+      ownerPorts: { launch: async () => ({ status: 202, body: { conversationId, initialMessage: "delivered" } }),
+        observe: async () => {
+          try {
+            await own.relay_service_tools({ op: "describe", names: ["request_trigger_rule_update"] });
+            const called = await own.relay_service_tools(args("request_trigger_rule_update")) as { results: { status: string }[] };
+            expect(called.results[0]).toMatchObject({ status: "ok" });
+            // The turn finishes after the service window closed.
+            if (timing === "past_deadline") now = epoch + 121_000;
+            return { state: "ended", finalText: relayReply("A second confirmation.") };
+          } catch (error) { observedError = error; return { state: "ended", finalText: "Tool failed" }; }
+        }, stop: async () => {}, pollMs: 1 },
+    });
+    if (observedError) throw observedError;
+    expect(posts).toHaveLength(1);
+    expect(result).toMatchObject({ outcome: "answered", answer: { action: "ignore", text: "" } });
+    expect(sends).toEqual([]);
+    // In the window the service receives the quiet ignore; past it nothing is sent.
+    expect(completions).toEqual(timing === "past_deadline" ? []
+      : [expect.objectContaining({ outcome: "answered", answer: expect.objectContaining({ action: "ignore", text: "" }) })]);
+    const row = readRunLedger().runs.find(entry => entry.requestId === request.request_id);
+    expect(row?.ownerTurn?.lateAnswer).toBeUndefined();
+    expect(relayPollerStatus(relay.id).alarm).toBeNull();
+    expect(readAnswerRecord(relay.id, target.id, request.request_id)!.toolCalls?.[0]).toMatchObject({ outcome: "done", delivered: true });
+  } finally {
+    clock.mockRestore(); selected.mockRestore(); await server.close();
+    setRelaySwitch("chain_conversations", true);
+    dropRun(request.request_id);
+  }
+});
 
 async function withAdapter(id: string, handler: Parameters<typeof startTestRelay>[0],
   work: (ctx: { own: ReturnType<typeof binding>; request: ReturnType<typeof ownerRequest>; relay: ReturnType<typeof destinationRelay>;

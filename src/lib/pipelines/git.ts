@@ -2722,8 +2722,22 @@ function publicationPhaseDetail(timing: PipelinePublishResult["phaseTimings"]): 
   return `; phases preparation=${timing.preparationMs}ms checks=${timing.checksMs}ms transport=${timing.transportMs}ms${peak}`;
 }
 
+/** The tip of the remote's default branch when it is another branch than the
+    lane base, read exactly and time-bounded; "" when it is the lane base, or
+    when the read fails or is not exact, which leaves the identity range as it
+    was. */
+async function readRemoteDefaultTip(pipeline: Pipeline, exec: ExecPort, remote: string, base: string): Promise<string> {
+  const read = await exec("git", ["ls-remote", "--symref", remote, "HEAD"], pipeline.worktreeDir, undefined,
+    { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+  if (read.code !== 0) return "";
+  const lines = read.stdout.trim().split("\n");
+  const branch = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(lines[0] ?? "");
+  const tip = /^([0-9a-f]{40})\tHEAD$/.exec(lines[1] ?? "");
+  return lines.length === 2 && branch && tip && branch[1] !== base ? tip[1] : "";
+}
+
 async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
-  baseSha: string, baseRemote: string | undefined, exec: ExecPort): Promise<string | null> {
+  baseSha: string, baseRemote: string | undefined, exec: ExecPort, defaultTip = ""): Promise<string | null> {
   const cwd = pipeline.worktreeDir;
   if (!await resolveForgeCommitAccount({ forceRefresh: true })) return COMMIT_ACCOUNT_REFUSAL;
   const unreadable = "publication refused because new commit identities could not be verified (values withheld)";
@@ -2737,7 +2751,20 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
       undefined, { timeoutMs: 10_000 });
     if (fetched.code !== 0) return unreadable;
   }
-  const excluded = [...new Set([remoteSha, baseSha].filter(Boolean))];
+  // Commits on the default branch are already published there. A lane based
+  // on a side branch brings them in when it merges that branch, and their
+  // forge-composed squash identities are valid only at that merge boundary.
+  // A tip that cannot be fetched stays out of the exclusion, so those commits
+  // are checked as before.
+  let publishedDefault = defaultTip;
+  if (defaultTip && defaultTip !== pipeline.baseRef && defaultTip !== remoteSha && defaultTip !== baseSha
+    && (await git("git", ["cat-file", "-e", `${defaultTip}^{commit}`], cwd)).code !== 0) {
+    const remote = baseRemote || pipeline.delivery?.target.remote || "origin";
+    const fetched = await git("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, defaultTip], cwd,
+      undefined, { timeoutMs: 10_000 });
+    if (fetched.code !== 0) publishedDefault = "";
+  }
+  const excluded = [...new Set([remoteSha, baseSha, publishedDefault].filter(Boolean))];
   const history = await git("git", ["log", "-z", "--no-use-mailmap", "--no-show-signature",
     "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", acceptedSha, "--not", ...excluded, "--"], cwd,
   undefined, { timeoutMs: 10_000 });
@@ -2825,7 +2852,11 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
     if (remoteIsAncestor.code !== 0) return failure("comparing local and remote pipeline revisions", remoteIsAncestor);
   }
 
-  const mailboxRefusal = await checkPublicationMailboxes(pipeline, acceptedSha, remoteSha, probe.baseSha ?? "", baseRemote, exec);
+  // The ordinary lane is based on the default branch, which the probe has
+  // already read; only a lane on another base reads the remote's default.
+  const defaultTip = base === DEFAULT_PIPELINE_BASE_BRANCH ? ""
+    : await readRemoteDefaultTip(pipeline, exec, baseRemote || pipeline.delivery?.target.remote || "origin", base);
+  const mailboxRefusal = await checkPublicationMailboxes(pipeline, acceptedSha, remoteSha, probe.baseSha ?? "", baseRemote, exec, defaultTip);
   if (mailboxRefusal) return { ok: false, error: mailboxRefusal };
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
@@ -2889,7 +2920,10 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
   const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
     && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
-  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
+  // A gate older than the test machine route runs its tests and builds on this
+  // machine; the Viewer's own gate routes them (remote-gate-runner.md §8.16).
+  const needsRunnerRoute = hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "publicationRunnerRoute");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsRunnerRoute) && fs.existsSync(canonicalGate);
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
   }

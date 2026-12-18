@@ -23,6 +23,9 @@ const { NextRequest } = await import("next/server");
 const { GET: artifactGET } = await import("@/app/api/artifact/route");
 const { GET: imageGET } = await import("@/app/api/image/route");
 const { GET: albumGET } = await import("@/app/api/tasks/[id]/album/route");
+const { GET: inboxGET, DELETE: inboxDELETE } = await import("@/app/api/inbox/route");
+const { GET: frameGET } = await import("@/app/api/artifact/frame/[...rest]/route");
+const { INBOX_DIR } = await import("@/lib/inbox");
 const { replaceConversationCatalog } = await import("@/lib/scanner/conversationCatalog");
 const { projectForCwd } = await import("@/lib/scanner/describe");
 const { saveTasks } = await import("@/lib/tasks/store");
@@ -30,6 +33,7 @@ const { resetTeamStoreForTests, teamStore } = await import("@/lib/team/store");
 const { MEMBER_COOKIE, mintSession } = await import("@/lib/team/sessions");
 const { createWorkspace } = await import("@/lib/team/workspaces");
 const { resetTranscriptIndex } = await import("./transcriptIndex");
+const { resetNamedFiles } = await import("./namedFiles");
 const world = await import("./world");
 
 /* The album route and the file grant both read the production world. The
@@ -62,10 +66,16 @@ function transcript(name: string, files: string[]): string {
   return file;
 }
 
-function request(url: string, member: string | null): InstanceType<typeof NextRequest> {
+/** One more line of a conversation, appended as a running agent appends it. */
+function append(file: string, line: Record<string, unknown>): void {
+  fs.appendFileSync(file, JSON.stringify({ timestamp: AT, ...line }) + "\n");
+}
+
+function request(url: string, member: string | null, method = "GET"): InstanceType<typeof NextRequest> {
   const headers: Record<string, string> = { host: "127.0.0.1" };
   if (member) headers.cookie = `${MEMBER_COOKIE}=${cookies.get(member)}`;
-  return new NextRequest(`http://127.0.0.1${url}`, { headers });
+  if (method !== "GET") headers.origin = "http://127.0.0.1";
+  return new NextRequest(`http://127.0.0.1${url}`, { headers, method });
 }
 
 async function status(response: Response): Promise<number> {
@@ -77,9 +87,11 @@ let alphaScratch = "";
 let alphaEvidence = "";
 let betaEvidence = "";
 let privateFile = "";
+let alphaTranscriptPath = "";
 
 beforeEach(() => {
   resetTranscriptIndex();
+  resetNamedFiles();
   resetTeamStoreForTests();
   cookies.clear();
   const directory = fs.mkdtempSync(path.join(root, "case-"));
@@ -95,6 +107,7 @@ beforeEach(() => {
   betaEvidence = picture(path.join(evidence, "lane-beta", "secret.png"));
   privateFile = picture(path.join(home, ".codex", "shot.png"));
   const alphaTranscript = transcript("alpha", [alphaScratch, alphaEvidence, privateFile]);
+  alphaTranscriptPath = alphaTranscript;
   const betaTranscript = transcript("beta", [betaEvidence]);
   replaceConversationCatalog([
     { path: alphaTranscript, project: "repo-alpha" },
@@ -121,6 +134,7 @@ afterAll(() => {
   replaceConversationCatalog([]);
   resetTeamStoreForTests();
   resetTranscriptIndex();
+  resetNamedFiles();
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
@@ -175,4 +189,99 @@ test("outside the workspace and outside the task the same reads stay refused", a
   }
   /* Signed out, a task id does not open anything. */
   expect(await status(await artifactGET(request(`/api/artifact?${new URLSearchParams({ path: alphaScratch, taskId: "task-alpha" })}`, null)))).toBe(401);
+});
+
+const query = (values: Record<string, string>) => new URLSearchParams(values).toString();
+
+test("a member loads a conversation feed picture of their task with no album ever opened", async () => {
+  /* The feed asks for the picture its message names, for the task that holds
+     the conversation; nothing indexed the task's album before. */
+  const image = await imageGET(request(`/api/image?${query({ path: alphaScratch, taskId: "task-alpha" })}`, "m_alpha"));
+  expect(image.status).toBe(200);
+  expect(Buffer.from(await image.arrayBuffer()).equals(PNG)).toBe(true);
+  /* The feed's image card and the document preview read the same picture. */
+  expect(await status(await artifactGET(request(`/api/artifact?${query({ path: alphaEvidence, taskId: "task-alpha" })}`, "m_alpha")))).toBe(200);
+  expect(await status(await artifactGET(request(`/api/artifact?${query({ path: alphaEvidence, taskId: "task-alpha", mode: "meta" })}`, "m_alpha")))).toBe(200);
+  /* A file:// spelling and a later message are read too. */
+  const later = picture(path.join(state, "scratch", "lane-alpha", "later.png"));
+  append(alphaTranscriptPath, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `![after](file://${later})` }] } });
+  expect(await status(await imageGET(request(`/api/image?${query({ path: later, taskId: "task-alpha" })}`, "m_alpha")))).toBe(200);
+  /* The owner is unchanged and needs no task. */
+  expect(await status(await imageGET(request(`/api/image?${query({ path: alphaScratch })}`, "m_owner")))).toBe(200);
+});
+
+test("a member previews a report their task names and the pictures and files it links", async () => {
+  const lane = path.join(state, "scratch", "lane-alpha");
+  const linked = picture(path.join(lane, "shots", "linked.png"));
+  const unlinked = picture(path.join(lane, "shots", "unlinked.png"));
+  fs.writeFileSync(path.join(lane, "notes.txt"), "notes\n");
+  const report = path.join(lane, "report.md");
+  fs.writeFileSync(report, "# Report\n\n![after](shots/linked.png)\n\n[notes](./notes.txt)\n");
+  const unnamed = path.join(lane, "unnamed.md");
+  fs.writeFileSync(unnamed, "![after](shots/unlinked.png)\n");
+  append(alphaTranscriptPath, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `Report: ${report}:1` }] } });
+  const artifact = (values: Record<string, string>, member = "m_alpha") => artifactGET(request(`/api/artifact?${query(values)}`, member));
+
+  /* The report itself: metadata and bytes. */
+  expect(await status(await artifact({ path: report, taskId: "task-alpha", mode: "meta" }))).toBe(200);
+  expect(await (await artifact({ path: report, taskId: "task-alpha" })).text()).toContain("# Report");
+  /* What it links, read for the same task from that report. */
+  expect(await status(await artifact({ path: linked, taskId: "task-alpha", from: report }))).toBe(200);
+  expect(await status(await artifact({ path: path.join(lane, "notes.txt"), taskId: "task-alpha", from: report }))).toBe(200);
+  expect(await status(await imageGET(request(`/api/image?${query({ path: linked, taskId: "task-alpha", from: report })}`, "m_alpha")))).toBe(200);
+
+  /* Refused: the linked picture without the report, a picture the report
+     does not link, a report the task never named, another workspace's task,
+     and another workspace's member with the exact address. */
+  expect(await status(await artifact({ path: linked, taskId: "task-alpha" }))).toBe(403);
+  expect(await status(await artifact({ path: unlinked, taskId: "task-alpha", from: report }))).toBe(403);
+  expect(await status(await artifact({ path: unlinked, taskId: "task-alpha", from: unnamed }))).toBe(403);
+  expect(await status(await artifact({ path: unnamed, taskId: "task-alpha" }))).toBe(403);
+  expect(await status(await artifact({ path: linked, taskId: "task-beta", from: report }))).toBe(403);
+  expect(await status(await artifact({ path: report, taskId: "task-alpha" }, "m_beta"))).toBe(403);
+  expect(await status(await artifact({ path: linked, taskId: "task-alpha", from: report }, "m_beta"))).toBe(403);
+});
+
+test("a picture only a tool's output listed is not one the task shows", async () => {
+  const listed = picture(path.join(state, "scratch", "lane-alpha", "listed.png"));
+  append(alphaTranscriptPath, { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call-1", content: `shots:\n${listed}` }] } });
+  expect(await status(await imageGET(request(`/api/image?${query({ path: listed, taskId: "task-alpha" })}`, "m_alpha")))).toBe(403);
+  expect(await status(await artifactGET(request(`/api/artifact?${query({ path: listed, taskId: "task-alpha" })}`, "m_alpha")))).toBe(403);
+});
+
+test("a member sees a picture pasted into their task's conversation; deleting it stays the operator's", async () => {
+  const name = "img-member-grant.png";
+  const pasted = picture(path.join(INBOX_DIR, name));
+  const other = picture(path.join(INBOX_DIR, "img-not-shown.png"));
+  append(alphaTranscriptPath, { type: "user", message: { role: "user", content: `Look at this\n${pasted}` } });
+  const inbox = (values: Record<string, string>, member: string | null) => inboxGET(request(`/api/inbox?${query(values)}`, member));
+
+  expect(await status(await inbox({ name, taskId: "task-alpha" }, "m_alpha"))).toBe(200);
+  /* Refused: no task, a task that does not show it, another workspace. */
+  expect(await status(await inbox({ name }, "m_alpha"))).toBe(403);
+  expect(await status(await inbox({ name: path.basename(other), taskId: "task-alpha" }, "m_alpha"))).toBe(403);
+  expect(await status(await inbox({ name, taskId: "task-beta" }, "m_alpha"))).toBe(403);
+  expect(await status(await inbox({ name, taskId: "task-alpha" }, "m_beta"))).toBe(403);
+  expect(await status(await inbox({ name, taskId: "task-alpha" }, null))).toBe(401);
+  /* A read grants no delete. */
+  expect(await status(await inboxDELETE(request(`/api/inbox?${query({ name, taskId: "task-alpha" })}`, "m_alpha", "DELETE")))).toBe(403);
+  expect(fs.existsSync(pasted)).toBe(true);
+  /* The owner is unchanged. */
+  expect(await status(await inbox({ name: path.basename(other) }, "m_owner"))).toBe(200);
+});
+
+test("a member opens an HTML report their task names, and the frame keeps serving it", async () => {
+  const lane = path.join(state, "scratch", "lane-alpha", "html");
+  fs.mkdirSync(lane, { recursive: true });
+  const report = path.join(lane, "index.html");
+  fs.writeFileSync(report, "<!doctype html><title>r</title><p>report</p>");
+  append(alphaTranscriptPath, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `Rendered ${report}` }] } });
+  const meta = await artifactGET(request(`/api/artifact?${query({ path: report, taskId: "task-alpha", mode: "meta" })}`, "m_alpha"));
+  expect(meta.status).toBe(200);
+  const frame = (await meta.json()).frame as string;
+  const page = await frameGET(new NextRequest(`http://127.0.0.1${frame}`, { headers: { host: "127.0.0.1", "sec-fetch-site": "cross-site", "sec-fetch-dest": "iframe" } }));
+  expect(page.status).toBe(200);
+  expect(await page.text()).toContain("report");
+  /* Without the task the report stays refused. */
+  expect(await status(await artifactGET(request(`/api/artifact?${query({ path: report, mode: "meta" })}`, "m_alpha")))).toBe(403);
 });
