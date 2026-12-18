@@ -188,7 +188,9 @@ for (const grandchild of ["leaving", "leaked"] as const) test.skipIf(process.pla
       expect(stderr).not.toContain("surviving owned processes");
     } else {
       expect(code, stderr).not.toBe(0);
-      expect(stderr).toContain(`owned test child guardian: surviving owned processes: ${leaked.pid}`);
+      // On Linux the worker entry adopts the orphan and reports it first;
+      // the guardian reports what an entry cannot hold.
+      expect(stderr).toMatch(new RegExp(`(?:owned runner|owned test child guardian): surviving owned processes: ${leaked.pid}\\b`));
     }
     expect(processIdentityStatus(leaked)).toBe("dead");
   } finally {
