@@ -60,7 +60,7 @@ export function protectedResourceMetadataUrl(origin: string): string {
   return `${origin}${PROTECTED_RESOURCE_METADATA_PATH}`;
 }
 
-/** Allowed redirect URIs, compared exactly: Claude's hosted callback, and a
+/** Redirect URIs a client may register: Claude's hosted callback, and a
     loopback callback on any port for desktop clients and the MCP Inspector. */
 const LOOPBACK_CALLBACK_PATHS: ReadonlySet<string> = new Set(["/callback", "/oauth/callback"]);
 
@@ -73,6 +73,24 @@ export function allowedRedirectUri(value: unknown): value is string {
   if (url.protocol !== "http:") return false;
   if (url.hostname !== "localhost" && url.hostname !== "127.0.0.1") return false;
   return LOOPBACK_CALLBACK_PATHS.has(url.pathname) && !url.search;
+}
+
+/** The registered redirect URI a requested one matches, or null. An https
+    redirect matches only exactly. An http loopback redirect also matches a
+    registered one with the same scheme, host and path on any port (RFC 8252
+    §7.3): a native client such as Claude Code registers
+    `http://localhost/callback` and listens on an ephemeral port. The requested
+    URI must itself be allowed and written in its canonical form, so the code
+    issued for it is redirected to exactly the string that was asked for. */
+export function matchingRedirectUri(registered: readonly string[], requested: string): string | null {
+  if (registered.includes(requested)) return requested;
+  if (!allowedRedirectUri(requested)) return null;
+  const asked = new URL(requested);
+  if (asked.protocol !== "http:" || asked.href !== requested) return null;
+  return registered.find((uri) => {
+    const own = new URL(uri);
+    return own.protocol === "http:" && own.hostname === asked.hostname && own.pathname === asked.pathname && own.search === asked.search;
+  }) ?? null;
 }
 
 /** The scope a request asked for, or null when it names one we do not grant.
