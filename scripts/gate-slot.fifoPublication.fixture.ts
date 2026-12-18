@@ -11,7 +11,7 @@ import { newPublicationLaunchProof, stampPublicationPreparer, type PublicationPr
 import { hostProcessIdentity, signalSandboxContext } from "../src/lib/runtime/signalSandboxContext";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { realExec } from "../src/lib/workflows/provision";
-import { fixture, legacyGateTree, queuedTickets, until } from "./gate-slot.queue.fixture";
+import { admittedChecksLog, fixture, legacyGateTree, queuedTickets, until } from "./gate-slot.queue.fixture";
 import { fixtureGitEnv } from "./local-gate.fixture";
 import { createPublicationFixtures, stubOlderPublicationChecks } from "./publicationHook.fixture";
 
@@ -97,6 +97,7 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
         if (olderHead) Object.assign(env, installedGateAdmissionEnv(env));
         let command = ["bun", "scripts/local-gate.ts", "pre-push", "--publication-prepare"];
         if (packaged && name === "first") {
+          env.TMPDIR = publication.tempRoot;
           env.LLV_GATE_CANONICAL_TOOLS = "1";
           command[1] = path.join(packagedRoot, command[1]!);
         }
@@ -284,6 +285,8 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
           const forgedRows = [[genuine, "peer", digest], [{ ...genuine, startIdentity: `${root}:${start - 1}` }, "first", digest],
             [gone, "first", digest], [captureProcessIdentity(Number(client)), "first", digest]] as const;
           const head = f.db.query<{ key: string }, [string]>(`SELECT key ${queuedTickets} AND owner = ?`).get(firstTicket.owner)!.key;
+          // The historical dispatcher streams directly to stderr.
+          const drainLog = () => packaged ? admittedChecksLog(first.tempRoot) : stderr("first");
           const drains = async (barrier: string) => {
             const held = last(), polls = new Set<number>();
             await firstRun.waitFor(barrier, () => {
@@ -291,9 +294,8 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
               if (grants().length || fs.existsSync(started)) throw new Error(`the first check was admitted at ${barrier}`);
               const polled = f.db.query<{ polled: number }, [string]>("SELECT polled FROM tickets WHERE key = ?").get(head)?.polled;
               if (polled && polled > (held ?? 0) + CPU_QUEUE_SPACING_MS) polls.add(polled);
-              return polls.size >= 3;
+              return polls.size >= 3 && drainLog().includes("Waiting for legacy heavy commands to drain");
             });
-            expect(stderr("first")).toContain("Waiting for legacy heavy commands to drain");
             expect(grants()).toEqual([]);
             expect(fs.existsSync(started)).toBe(false);
           };
