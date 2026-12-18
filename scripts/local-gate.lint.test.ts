@@ -37,3 +37,35 @@ for (const mode of ["pre-commit", "pre-push"] as const) test(`${mode} allows Kan
   writeFileSync(path.join(f.dir, file), `// Harmless line shift\n${source}`);
   f.git("add", file);
 }, 120000);
+
+// remote-gate-runner.md §8.16: with dg-run configured the commit hook sends
+// its lint to the test machine through the pre-push route and never lints
+// here; without a remote verdict the commit is not made.
+test("pre-commit eslint takes the test machine route when dg-run is configured and never runs here", () => {
+  const f = hookFixture();
+  const dgRunLog = path.join(f.tempRoot, "dg-run.log"), config = path.join(f.tempRoot, "gate-runner.json");
+  writeFileSync(path.join(f.dir, "shims", "dg-run"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(dgRunLog)}\necho "dg-run: connection refused" >&2\nexit 125\n`, { mode: 0o755 });
+  writeFileSync(path.join(f.dir, "example.ts"), "export const value = 2;\n");
+  f.git("add", "example.ts");
+  // A test run, and an explicit LLV_GATE_RUNNER=off, never route; this one
+  // stands for an agent's commit.
+  const env: Record<string, string | undefined> = { ...f.env, LLV_GATE_RUNNER_CONFIG: config, LLV_GATE_RUNNER_CACHE: path.join(f.tempRoot, "runner-cache"), TMPDIR: f.tempRoot };
+  delete env.NODE_ENV;
+  delete env.LLV_GATE_RUNNER;
+  const run = () => spawnSync("bash", [".githooks/pre-commit"], { cwd: f.dir, env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 110_000 });
+  const linted = () => f.calls().filter(call => call.args[0] === "scripts/eslint-changes.ts").length;
+  writeFileSync(config, JSON.stringify({ ssh: "runner-alias", dgRun: { project: "fixture-gate" } }));
+  const routed = run();
+  const output = routed.stdout + routed.stderr;
+  expect(output).toContain("pre-commit: eslint: runs on the test machine through dg-run (no local fallback)");
+  // Nothing was judged: the hook names the step and exits for a retry.
+  expect(routed.status, output).toBe(75);
+  expect(output).toContain('gate-runner: no verdict: remote-runner-unavailable: "eslint"');
+  expect(linted()).toBe(0);
+  // Without the dg-run key the same commit lints here, as before.
+  writeFileSync(config, JSON.stringify({ ssh: "runner-alias" }));
+  const local = run();
+  expect(local.status, local.stdout + local.stderr).toBe(0);
+  expect(local.stdout + local.stderr).not.toContain("test machine");
+  expect(linted()).toBe(1);
+}, 120_000);
