@@ -10,7 +10,9 @@ for (const [entry, name] of [["src/lib/runtime/nativeCodexQueue.test.ts", "codex
   const result = await Bun.build({ entrypoints: [path.join(root, entry)], target: "bun", format: "esm", naming: name, outdir: output, external: ["bun:test"] });
   if (!result.success) throw new AggregateError(result.logs, `Could not bundle ${name}`);
 }
-for (const name of gateToolingFiles) {
+// Publication transport runs this bundle beside its executable Git hook.
+fs.cpSync(path.join(root, "scripts/publication-comparison-hooks"), path.join(output, "publication-comparison-hooks"), { recursive: true });
+for (const name of [...gateToolingFiles, "verify-publication-comparison.ts"]) {
   if (!name.endsWith(".ts")) {
     fs.copyFileSync(path.join(root, "scripts", name), path.join(output, name));
     continue;
