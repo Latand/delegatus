@@ -493,3 +493,21 @@ test("fallback covers blocked, limit-wait and credit-guarded primaries", () => {
     observations: [guarded, observation(SPARE, 70)].map(row => ({ ...row, engine: "codex" })) }))
     .toEqual({ kind: "available", accountId: SPARE });
 });
+
+test("Codex project selection skips a primary whose aged reading shows the week spent and never leaves the allowed set", () => {
+  const weekReset = Math.floor(NOW / 1_000) + 6 * 86_400;
+  const at = NOW - 9 * 60 * 60_000;
+  const spent: DurableQuotaObservation = { ...observation(RESERVED, 10, weekReset), engine: "codex",
+    observedAt: new Date(at).toISOString(), authCheckedAt: new Date(at).toISOString() };
+  spent.limits = { ...spent.limits!, weekly: { usedPercent: 100, resetsAt: weekReset }, capturedAt: Math.floor(at / 1_000) };
+  const codexBinding = (accountId: string, fallback = false) => ({ ...binding(accountId), engine: "codex" as const, ...(fallback ? { fallback } : {}) });
+  const input = { project: ATLAS, engine: "codex" as const, accounts: ACCOUNTS, observations: [spent], preferredId: RESERVED, now: NOW };
+  // The binding names the spent account primary and the other as fallback.
+  expect(selectProjectAccount({ ...input, bindings: [codexBinding(RESERVED), codexBinding(SPARE, true)] }))
+    .toEqual({ kind: "available", accountId: SPARE });
+  // Unbound: every account is a candidate, and the routed spent one is passed over.
+  expect(selectProjectAccount({ ...input, bindings: [] })).toEqual({ kind: "available", accountId: SPARE });
+  // The pool holds only the spent account: the idle account outside it is never chosen.
+  expect(selectProjectAccount({ ...input, bindings: [codexBinding(RESERVED)] }))
+    .toEqual({ kind: "exhausted", resetsAt: weekReset, allowedAccountIds: [RESERVED] });
+});

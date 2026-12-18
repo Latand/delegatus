@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   buildEphemeralCommand,
+  codexUsageLimitRecord,
   EphemeralProfileError,
   runEphemeralAgent,
   type EphemeralAgentRequest,
@@ -457,4 +458,32 @@ for (const action of ["search", "open_page", "incomplete"] as const) test(`nativ
   expect(result.status).toBe("done"); expect(notes).toEqual(["Before search"]);
   if (action === "search") expect(result.providerOpens).toEqual([]);
   else expect(result.providerOpens).toHaveLength(1);
+});
+
+test("only a Codex error record naming a spent usage window classifies as a usage limit", () => {
+  const wall = "You've hit your usage limit. Upgrade to Pro or try again in 5 days.";
+  expect(codexUsageLimitRecord({ type: "error", message: wall })).toBe(true);
+  expect(codexUsageLimitRecord({ type: "turn.failed", error: { message: wall } })).toBe(true);
+  expect(codexUsageLimitRecord({ type: "error", message: "You’ve reached your weekly usage limit." })).toBe(true);
+  expect(codexUsageLimitRecord({ type: "turn.failed", error: { message: "rate", codex_error_info: "usage_limit_exceeded" } })).toBe(true);
+  // An agent message quoting the wording, an unrelated error and malformed lines do not count.
+  expect(codexUsageLimitRecord({ type: "item.completed", item: { type: "agent_message", text: wall } })).toBe(false);
+  expect(codexUsageLimitRecord({ type: "error", message: "stream disconnected before completion" })).toBe(false);
+  expect(codexUsageLimitRecord({ type: "error", message: `Retrying: ${wall}` })).toBe(false);
+  expect(codexUsageLimitRecord(null)).toBe(false);
+  expect(codexUsageLimitRecord("error")).toBe(false);
+});
+
+test("a Codex run the provider refused for its usage limit reports usageLimited; other failures do not", async () => {
+  const wall = JSON.stringify({ type: "turn.failed", error: { message: "You've hit your usage limit. Try again later." } });
+  const other = JSON.stringify({ type: "turn.failed", error: { message: "unexpected status 500" } });
+  for (const [line, expected] of [[wall, true], [other, false]] as const) {
+    const script = path.join(root, `stub-usage-${expected}`);
+    fs.writeFileSync(script, `#!/usr/bin/env bun\nawait Bun.stdin.text();\nconsole.log(${JSON.stringify(line)});\nprocess.exit(1);\n`);
+    fs.chmodSync(script, 0o700);
+    const run = await runEphemeralAgent({ ...fixture("codex"), runtime: { command: script } });
+    const result = await run.done;
+    expect(result.status).toBe("failed");
+    expect(result.usageLimited === true).toBe(expected);
+  }
 });
