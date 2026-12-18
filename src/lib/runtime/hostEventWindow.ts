@@ -186,6 +186,27 @@ export class HostEventWindow {
   }
 }
 
+/**
+ * The refill a send waits for before it writes anything. It keeps the next
+ * turn's events behind their history when it succeeds, and it never decides
+ * the send: the refill reads only the event journal, which no delivery reads.
+ * A failed or expired refill leaves the window released, live appends keep
+ * landing in it, and the next attach or send retries the merge.
+ *
+ * A send used to throw the refill's error before its first byte. The delivery
+ * queue reads a thrown send as "handed over and unanswered", so a seat whose
+ * long journal outran the read deadline got sends that were never written and
+ * were settled as unverified, with a resend that looked unsafe (16.12).
+ *
+ * Call it only while a refill is pending: a send with nothing to refill must
+ * reach its first write without yielding, as it always did.
+ */
+export async function refillBeforeSend(refill: Promise<void>, engine: string): Promise<void> {
+  try { await refill; } catch (error) {
+    console.warn(`[${engine} host] event window refill failed before a send; delivering without it: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 // A released payload array still remembers the sequence its ledger owes.
 
 export function releaseHostEventWindow(events: RuntimeEvent[]): void {
