@@ -55981,3 +55981,229 @@ describe("relay target project choice in the relay card", () => {
     }
   }, 300_000);
 });
+
+/*
+ * The model mark on a card says what a stage runs on next. After an engine
+ * override, with no reload: a stage that never ran draws the new engine; a
+ * launched stage keeps the glyph of what ran and carries a dashed «→ next»
+ * mark with the next model's glyph; and a lane paused a day ago whose attempt
+ * has no live host does not say «Working». Every surface that draws a lane's
+ * pills is read: the open card at 1440 and 1000, the closed card and the
+ * phone card, at DPR 1 and 2, in both languages and both themes.
+ *
+ * The open card's chain row is read too. A chain that fits its row stands on
+ * one line: the age and the way into the stages beside it move under the
+ * chain rather than push a stage to a second line. A chain longer than the
+ * row (the six-stage lane) wraps, and no line of it starts with an arrow: the
+ * arrow before a stage stays on that stage's line, and a stage that starts a
+ * line draws none. Frames and full readings go to $LLV_EVIDENCE_DIR/engine-next;
+ * the measured summary is committed to evidence/engine-next/readings.json.
+ */
+describe("the model mark says what a stage runs on next", () => {
+  browserTest("override without reload: unlaunched stage redrawn, launched stage marks the next model, a hostless paused lane is not working, the chain wraps only when it must", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "engine-next");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    let browser: Browser | undefined;
+    const readings: unknown[] = [];
+    const summary: unknown[] = [];
+    const failures: string[] = [];
+    const board = (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]`;
+    const phone = (id: string) => `[data-phone-card="task:${id}"]`;
+    /* Each width at the density a mark blurs at (1) and the one most screens draw (2). */
+    const surfaces = ([1, 2] as const).flatMap((dpr) => [
+      { name: `open-1440-${dpr}x`, kind: "open", viewport: { width: 1440, height: 900 }, touch: false, dpr, query: "", card: board },
+      { name: `closed-1440-${dpr}x`, kind: "closed", viewport: { width: 1440, height: 900 }, touch: false, dpr, query: "&cards=closed", card: board },
+      { name: `open-1000-${dpr}x`, kind: "open", viewport: { width: 1000, height: 900 }, touch: false, dpr, query: "", card: board },
+      { name: `phone-390-${dpr}x`, kind: "phone", viewport: { width: 390, height: 844 }, touch: true, dpr, query: "", card: phone },
+    ]);
+    /* What a pill draws: its own glyph, and the next mark with its glyph (or the
+       engine mark of a model with none) and its arrow, all inside the pill's box. */
+    const readPill = (page: Page, selector: string) => page.evaluate((target) => {
+      const pill = document.querySelector<HTMLElement>(target);
+      if (!pill) return null;
+      const box = pill.getBoundingClientRect();
+      const next = pill.querySelector<HTMLElement>("[data-next-differs]");
+      const nextBox = next?.getBoundingClientRect() ?? null;
+      const inside = (rect: DOMRect | null) => !!rect && rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+      const size = (element: Element | null | undefined) => {
+        const rect = element?.getBoundingClientRect();
+        return rect ? { width: rect.width, height: rect.height } : null;
+      };
+      const own = pill.querySelector(":scope > .mglyph");
+      const mark = next?.querySelector(".mglyph, [data-engine-mark]") ?? null;
+      const arrow = next?.querySelector(".pnext-arrow") ?? null;
+      const markBox = mark?.getBoundingClientRect() ?? null;
+      return {
+        glyph: own?.getAttribute("data-glyph") ?? null,
+        glyphSize: size(own),
+        next: next ? {
+          engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null,
+          glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null,
+          engineMark: next.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark") ?? null,
+          markSize: size(mark), arrowSize: size(arrow),
+          /* The mark clears the dashed border: at least 1 px of pill above and below it. */
+          markClears: !!markBox && !!nextBox && markBox.top >= nextBox.top + 1.5 && markBox.bottom <= nextBox.bottom - 1.5,
+          inside: inside(nextBox), width: nextBox?.width ?? 0, height: nextBox?.height ?? 0, label: pill.getAttribute("title"),
+        } : null,
+      };
+    }, selector);
+    /* The open card's chain row: each pass stage's pill and the line it stands
+       on, whether the arrow before it is drawn (hit-tested at its centre, so a
+       clipped arrow reads as not drawn), where the age and the way into the
+       stages stand, and the room the chain needs on one line against the room
+       the row has. */
+    const readChain = (page: Page, selector: string) => page.evaluate((target) => {
+      const chain = document.querySelector<HTMLElement>(`${target} .pblock .pb-chain`);
+      if (!chain) return null;
+      const round = (value: number) => Math.round(value * 10) / 10;
+      const chainBox = chain.getBoundingClientRect();
+      const steps = [...chain.querySelectorAll<HTMLElement>(".pb-pills .pb-step:not([data-step=branch])")].map((step) => {
+        const pill = step.querySelector<HTMLElement>(".pb-pill")!;
+        const box = pill.getBoundingClientRect();
+        const arrow = step.querySelector<HTMLElement>(":scope > .pb-arrow");
+        const arrowBox = arrow?.getBoundingClientRect() ?? null;
+        const hit = arrowBox && arrowBox.width > 0 ? document.elementFromPoint((arrowBox.left + arrowBox.right) / 2, (arrowBox.top + arrowBox.bottom) / 2) : null;
+        const drawn = !!arrow && !!hit && (hit === arrow || arrow.contains(hit)) && getComputedStyle(arrow).display !== "none";
+        return {
+          stage: pill.dataset.stage ?? "", left: round(box.left - chainBox.left), right: round(box.right - chainBox.left), top: round(box.top - chainBox.top), height: round(box.height),
+          arrow: arrowBox ? { drawn, left: round(arrowBox.left - chainBox.left), right: round(arrowBox.right - chainBox.left), middle: round((arrowBox.top + arrowBox.bottom) / 2 - chainBox.top) } : null,
+        };
+      });
+      const tops: number[] = [];
+      for (const step of steps) if (!tops.some((top) => Math.abs(top - step.top) <= 1)) tops.push(step.top);
+      const lineOf = (top: number) => tops.findIndex((candidate) => Math.abs(candidate - top) <= 1);
+      const tail = chain.querySelector<HTMLElement>(":scope > .pb-tail");
+      const tailBox = tail?.getBoundingClientRect() ?? null;
+      /* One line: every pill, the arrow before each later one with its margin, and the row's 4 px gaps. */
+      const need = steps.reduce((sum, step, index) => {
+        const arrow = chain.querySelectorAll<HTMLElement>(".pb-pills .pb-step:not([data-step=branch])")[index]!.querySelector<HTMLElement>(":scope > .pb-arrow");
+        return sum + (step.right - step.left) + (index > 0 && arrow ? arrow.getBoundingClientRect().width + parseFloat(getComputedStyle(arrow).marginInlineEnd || "0") + 4 : 0);
+      }, 0);
+      return {
+        width: round(chain.clientWidth), need: round(need),
+        steps: steps.map((step) => ({ ...step, line: lineOf(step.top) })),
+        lines: tops.length,
+        tail: tailBox ? { left: round(tailBox.left - chainBox.left), right: round(tailBox.right - chainBox.left), top: round(tailBox.top - chainBox.top), text: (tail!.textContent ?? "").trim() } : null,
+      };
+    }, selector);
+    type Chain = NonNullable<Awaited<ReturnType<typeof readChain>>>;
+    /* What every wide chain owes: no line after the first starts with a drawn
+       arrow; each drawn arrow stands on its own stage's line, just before it;
+       and a chain whose stages fit the row stands on one line. */
+    const chainFailures = (tag: string, chain: Chain | null, wraps: boolean | null) => {
+      if (!chain) return [`${tag}: no chain row`];
+      const broken: string[] = [];
+      chain.steps.forEach((step, index) => {
+        const leads = index === 0 || chain.steps[index - 1]!.line !== step.line;
+        if (index > 0 && leads && step.arrow?.drawn) broken.push(`${tag}: line ${step.line + 1} starts with a bare arrow before ${step.stage}`);
+        if (index > 0 && !leads && !step.arrow?.drawn) broken.push(`${tag}: no arrow before ${step.stage} inside a line`);
+        if (step.arrow?.drawn) {
+          if (Math.abs(step.arrow.middle - (step.top + step.height / 2)) > 2) broken.push(`${tag}: the arrow before ${step.stage} stands on another line`);
+          if (step.arrow.right > step.left + 0.5 || step.left - step.arrow.right > 6) broken.push(`${tag}: the arrow before ${step.stage} ends ${step.left - step.arrow.right} px from it`);
+        }
+      });
+      if (chain.need <= chain.width && chain.lines > 1) broken.push(`${tag}: the stages need ${chain.need} px of a ${chain.width} px row and stand on ${chain.lines} lines`);
+      if (wraps === true && chain.lines < 2) broken.push(`${tag}: the long chain was expected to wrap (needs ${chain.need} px of ${chain.width} px)`);
+      if (wraps === false && chain.lines !== 1) broken.push(`${tag}: Build, Verify and Merge stand on ${chain.lines} lines`);
+      return broken;
+    };
+    const lineWords = (chain: Chain | null) => chain ? Array.from({ length: chain.lines }, (_, line) => chain.steps.filter((step) => step.line === line).map((step) => `${step.arrow?.drawn ? "→ " : ""}${step.stage}`).join(" ")) : null;
+    try {
+      browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      for (const surface of surfaces) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${surface.name} ${lang} ${scheme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, surface.dpr);
+        try {
+          const card = page.locator(surface.card("t-engine"));
+          /* A board narrower than its columns shows one behind tabs. */
+          await card.or(page.locator(`.tabs-nav [data-tab="assigned"]`)).first().waitFor({ timeout: 60_000 });
+          if (!(await card.isVisible()) && await page.locator(`.tabs-nav [data-tab="assigned"]`).count()) await page.locator(`.tabs-nav [data-tab="assigned"]`).first().click();
+          await card.waitFor({ timeout: 60_000 });
+          await card.scrollIntoViewIfNeeded();
+          const pill = (stageId: string) => `${surface.card("t-engine")} .pb-pill[data-stage="${stageId}"]`;
+          await page.locator(pill("verify")).waitFor();
+          const before = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          const chainBefore = surface.kind === "open" ? await readChain(page, surface.card("t-engine")) : null;
+          if (before.build?.next) failures.push(`${tag}: before, Build reads ${JSON.stringify(before.build)}`);
+          if (before.verify?.glyph !== "astra" || before.verify.next) failures.push(`${tag}: before, Verify reads ${JSON.stringify(before.verify)}`);
+          if (before.merge && (before.merge.glyph !== "astra" || before.merge.next)) failures.push(`${tag}: before, Merge reads ${JSON.stringify(before.merge)}`);
+          if (surface.kind === "open") failures.push(...chainFailures(`${tag} before`, chainBefore, false));
+          await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-1-before.png`) });
+
+          await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
+          await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), pill("verify"), { timeout: 30_000 });
+          await page.waitForTimeout(200);
+          const after = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          const chainAfter = surface.kind === "open" ? await readChain(page, surface.card("t-engine")) : null;
+          if (after.verify?.glyph !== "astra") failures.push(`${tag}: after, Verify's own glyph is ${after.verify?.glyph}`);
+          /* The next glyph is drawn at the size every model glyph has (Verify's own and Merge's Opus), and its arrow is drawn. */
+          const glyphSize = after.verify?.glyphSize;
+          const sameSize = (box: { width: number; height: number } | null | undefined) => !!box && !!glyphSize && Math.abs(box.width - glyphSize.width) < 0.5 && Math.abs(box.height - glyphSize.height) < 0.5;
+          const nextReads = (next: NonNullable<typeof after.verify>["next"]) => !!next && next.inside && next.markClears && sameSize(next.markSize) && (next.arrowSize?.width ?? 0) >= 8;
+          if (after.verify?.next?.engine !== "claude" || after.verify.next.model !== "opus" || after.verify.next.glyph !== "opus" || !nextReads(after.verify.next)) {
+            failures.push(`${tag}: after, Verify's next mark reads ${JSON.stringify(after.verify?.next)} beside a ${JSON.stringify(glyphSize)} glyph`);
+          }
+          if (after.merge && !sameSize(after.merge.glyphSize)) failures.push(`${tag}: Merge's glyph ${JSON.stringify(after.merge.glyphSize)} differs from Verify's ${JSON.stringify(glyphSize)}`);
+          /* Build moved to a model with no glyph: where Build is drawn, its next mark is the engine's mark at the same size. */
+          if (after.build && (after.build.glyph !== "astra" || after.build.next?.model !== "gpt-5.5" || after.build.next.glyph || after.build.next.engineMark !== "codex" || !nextReads(after.build.next))) {
+            failures.push(`${tag}: after, Build reads ${JSON.stringify(after.build)}`);
+          }
+          if (surface.kind === "open" && !after.build) failures.push(`${tag}: the open card does not draw Build`);
+          /* A closed card or the phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
+          if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
+          if (surface.kind === "open" && !after.merge) failures.push(`${tag}: the open card does not draw Merge`);
+          /* The P2: two next marks make the uk chain the widest it gets; it still stands on one line. */
+          if (surface.kind === "open") failures.push(...chainFailures(`${tag} after`, chainAfter, false));
+          await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
+
+          const paused = page.locator(surface.card("t-engine-paused"));
+          await paused.scrollIntoViewIfNeeded();
+          const motion = await paused.evaluate((element) => {
+            const line = element.querySelector<HTMLElement>("[data-motion]");
+            return { key: line?.dataset.motion ?? null, text: line?.textContent ?? "", foot: element.querySelector("[data-foot-working]")?.textContent ?? null, card: element.textContent ?? "" };
+          });
+          const workingWord = translate(lang, "kanban.motion.workingN", { count: 1 });
+          if (motion.key === "working" || motion.card.includes(workingWord) || motion.foot) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text, foot: motion.foot })}`);
+          await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
+
+          /* Six stages do not fit an open card's row: the chain wraps, and the arrows stay with their stages. */
+          const long = page.locator(surface.card("t-engine-long"));
+          await long.scrollIntoViewIfNeeded();
+          await page.locator(`${surface.card("t-engine-long")} .pb-pill[data-stage="merge"], ${surface.card("t-engine-long")} [data-fold]`).first().waitFor();
+          const chainLong = surface.kind === "open" ? await readChain(page, surface.card("t-engine-long")) : null;
+          /* An open card at 1440 is too narrow for six stages; at 1000 they may fit, and then they stand on one line. */
+          if (surface.kind === "open") failures.push(...chainFailures(`${tag} long`, chainLong, surface.viewport.width === 1440 ? true : null));
+          await long.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-4-long.png`) });
+
+          readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, chain: { before: chainBefore, after: chainAfter, long: chainLong }, paused: { key: motion.key, text: motion.text, foot: motion.foot } });
+          summary.push({
+            surface: surface.name, dpr: surface.dpr, lang, scheme,
+            next: { build: after.build?.next ? after.build.next.engineMark ?? after.build.next.glyph : null, verify: after.verify?.next?.glyph ?? null, merge: after.merge?.glyph ?? null },
+            ...(chainAfter && chainBefore && chainLong ? {
+              chain: {
+                before: { lines: lineWords(chainBefore), need: chainBefore.need, room: chainBefore.width, tailLine: chainBefore.tail ? (chainBefore.tail.top < chainBefore.steps[0]!.top + chainBefore.steps[0]!.height ? 1 : 2) : null },
+                after: { lines: lineWords(chainAfter), need: chainAfter.need, room: chainAfter.width, tailLine: chainAfter.tail ? (chainAfter.tail.top < chainAfter.steps[0]!.top + chainAfter.steps[0]!.height ? 1 : 2) : null },
+                long: { lines: lineWords(chainLong), need: chainLong.need, room: chainLong.width },
+              },
+            } : {}),
+            paused: motion.key,
+          });
+        } catch (error) {
+          failures.push(`${tag}: ${String(error).split("\n")[0]}`);
+          await page.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2));
+      fs.mkdirSync("evidence/engine-next", { recursive: true });
+      fs.writeFileSync("evidence/engine-next/readings.json", JSON.stringify({
+        source: "engine-next case of src/components/kanban/kanbanBoard.browser.test.tsx", capturedAt: new Date().toISOString(),
+        legend: "lines: each line of the open card's pass chain, left to right, «→» where an arrow is drawn before a stage; need/room: CSS px the chain needs on one line and the row's width; tailLine: the line the age and the way into the stages stand on (1 = beside the chain)",
+        summary, failures,
+      }, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser?.close(); sockets.close(); server.stop(); }
+  }, 1_200_000);
+});
