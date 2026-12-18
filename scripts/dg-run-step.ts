@@ -21,12 +21,24 @@
  * a closed port.
  *
  * Every launch passes dg-run an explicit `--queue-timeout` and `--timeout`.
- * With `--deadline` (the step's deadline in the publication) they come from
- * what is left of it: the queue may use all but the step's execution reserve
- * (at most half of what is left), and a running job is stopped before the
- * deadline, so queue wait and execution never pass it. Without one the queue
- * gets 20 minutes and execution an hour. dg-run's own defaults (up to three
- * hours of queue) are never used.
+ * The queue budget comes from the runner's own account of its slot class just
+ * before the launch (`dg-run -p NAME status`): one typical job length for each
+ * wave of jobs ahead of this one plus one more, at least 10 and at most 45
+ * minutes (20 when the status cannot be read). Lane publications and hand
+ * pushes take the same budget, so a later request keeps its place in the
+ * runner's first-come queue instead of giving it up after a few minutes.
+ * While the job waits for a slot, the wait is recorded in every CPU wait
+ * ledger the caller named (LLV_CPU_WAIT_ROOTS), as a CPU admission wait is:
+ * the step, the hook, its slot supervisor and the publisher all exclude it
+ * from their execution budgets, so a long queue never shortens the run.
+ * With `--deadline` (the step's deadline in the publication) the execution
+ * timeout is what is left of it, and a running job is stopped before the
+ * deadline moved by the credited wait. Without a ledger the queue cannot be
+ * credited, so it comes out of the deadline and leaves the step's execution
+ * reserve (`--reserve`, at most half of what is left). Without a deadline
+ * execution gets an hour. dg-run's own defaults (up to three hours of queue)
+ * are never used. While the job is queued, a progress line names the time
+ * waited, the budget and the runner's last queue position.
  *
  * The exit status is COMMAND's own, taken only from dg-run's result record
  * after the remote side said COMMAND started. Anything else ends with exit 75
@@ -73,6 +85,8 @@ import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
+import { cpuBudgetTimer } from "../src/lib/runtime/cpuAdmissionBudget";
+import { cpuWaitRoots, reportCpuWait } from "../src/lib/runtime/cpuWaitReporter";
 
 /** Arguments the remote side replaces: the pinned Bun, the Codex executable
     and the copy's own directory, which only exist there. */
@@ -84,10 +98,23 @@ export type BuildMode = "save" | "use" | "last";
 export const NO_VERDICT = 75;
 /** A privacy refusal is a refusal of the change, as it is at the push. */
 export const PRIVACY_REFUSED = 1;
-/** The queue and execution budgets without a deadline (dg-run's own queue
-    default is three hours, or one for --light). */
-export const QUEUE_LIMIT_MS = 20 * 60_000;
+/** The execution budget without a deadline. */
 export const EXECUTION_LIMIT_MS = 60 * 60_000;
+/** Queue budgets (dg-run's own default is three hours, or one for --light).
+    A typical job in each slot class, from the steps that fill it: the
+    compiler and the larger test selections take about five to eight minutes
+    on a regular slot, lint and small selections a few on a light one. */
+export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 8 * 60_000, light: 3 * 60_000 };
+export const QUEUE_FLOOR_MS = 10 * 60_000;
+export const QUEUE_CEILING_MS = 45 * 60_000;
+/** When the runner's status cannot be read before the launch. */
+export const QUEUE_UNKNOWN_MS = 20 * 60_000;
+/** A run needs at least this much of the deadline to be launched. */
+export const MIN_EXECUTION_MS = 2_000;
+/** How often a queued job says it is still waiting. */
+export const PROGRESS_MS = 60_000;
+/** The status read before a launch is bounded: it decides only the budget. */
+export const STATUS_TIMEOUT_MS = 15_000;
 /** Time kept back from the deadline for the status read and the receipt. */
 export const FINISH_MARGIN_MS = 15_000;
 /** Transport failures are retried after these pauses; a queue timeout is not. */
@@ -96,7 +123,10 @@ export const RETRY_PAUSES_MS = [10_000, 30_000];
 export const TRANSFER = ".delegatus-gate";
 
 export type NoVerdictKind = "remote-runner-unavailable" | "remote-runner-queue-timeout" | "remote-runner-deadline";
+export type SlotClass = "regular" | "light";
 export interface Receipt { job?: string; exit?: number; status?: string; queueSeconds?: number; queueTimeout?: number; timeout?: number; tree?: string; headTree?: string; baseTree?: string;
+  /** What the queue budget was derived from, and whether the wait was credited to the caller's ledgers. */
+  queueBasis?: string; queueCredited?: boolean;
   kind?: NoVerdictKind; cause?: string; privacy?: string; attempts: number; leftOut?: string[] }
 export interface Options { dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[];
   bun?: string; codex?: string; build?: { mode: BuildMode; token: string } }
@@ -105,6 +135,8 @@ export interface Dependencies {
   privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv): Promise<PrivacyVerdict>;
   /** The clock the budgets and the deadline stop read; tests inject one. */
   now?: () => number;
+  /** The interval between progress lines while queued; tests shorten it. */
+  progressMs?: number;
 }
 
 export function parseArguments(argv: readonly string[]): Options {
@@ -128,16 +160,49 @@ export function parseArguments(argv: readonly string[]): Options {
     ...(bun ? { bun } : {}), ...(codex ? { codex } : {}), ...(buildMatch ? { build: { mode: buildMatch[1] as BuildMode, token: buildMatch[2]! } } : {}) };
 }
 
-/** dg-run's budgets for a launch now, in whole seconds, or why none fits. */
-export function launchBudgets(options: Pick<Options, "deadline" | "reserveMs">, now = Date.now()): { queueSeconds: number; timeoutSeconds: number; stopAt?: number } | { cause: string } {
-  if (options.deadline === undefined) return { queueSeconds: QUEUE_LIMIT_MS / 1000, timeoutSeconds: EXECUTION_LIMIT_MS / 1000 };
+/** One slot class as the runner reported it: its slots, the jobs running in
+    them and the requests queued for them. */
+export interface RunnerLoad { slots: number; running: number; queued: number }
+
+/** The load of `light`'s slot class from a `dg-run status --json` record, or
+    undefined when the record does not carry it. */
+export function runnerLoad(record: unknown, light: boolean): RunnerLoad | undefined {
+  const value = record as { regular_slots?: unknown; regular_jobs?: unknown; light_slots?: unknown; light_jobs?: unknown; queue?: { regular?: unknown; light?: unknown } } | null;
+  if (!value || typeof value !== "object") return;
+  const slots = light ? value.light_slots : value.regular_slots, running = light ? value.light_jobs : value.regular_jobs;
+  const queued = light ? value.queue?.light : value.queue?.regular;
+  const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+  if (!count(slots) || slots < 1 || !count(running) || !count(queued)) return;
+  return { slots, running, queued };
+}
+
+/** How long a job of `light`'s class may wait for a slot: a typical job
+    length for every wave of jobs ahead of it (the queued requests fill the
+    slots that many times over, and a full class makes one wave by itself),
+    plus one job length of headroom, within the floor and the ceiling. */
+export function queueBudget(load: RunnerLoad | undefined, light: boolean): { ms: number; basis: string } {
+  const slotClass: SlotClass = light ? "light" : "regular";
+  if (!load) return { ms: QUEUE_UNKNOWN_MS, basis: `${slotClass} queue depth unknown` };
+  const waves = load.running < load.slots && load.queued === 0 ? 0 : Math.floor(load.queued / load.slots) + 1;
+  const ms = Math.min(QUEUE_CEILING_MS, Math.max(QUEUE_FLOOR_MS, (waves + 1) * TYPICAL_JOB_MS[slotClass]));
+  return { ms, basis: `${slotClass} ${load.running}/${load.slots} running, ${load.queued} queued` };
+}
+
+export interface Budgets { queueSeconds: number; timeoutSeconds: number; stopAt?: number; basis: string; credited: boolean }
+/** dg-run's budgets for a launch now, in whole seconds, or why none fits.
+    `credited`: the queue wait reaches the caller's ledgers, so it moves every
+    enclosing deadline and the run keeps all that is left of it. Otherwise
+    the queue comes out of the deadline and leaves the execution reserve. */
+export function launchBudgets(options: Pick<Options, "deadline" | "reserveMs">, queue: { ms: number; basis: string }, credited: boolean, now = Date.now()): Budgets | { cause: string } {
+  const { basis } = queue;
+  if (options.deadline === undefined) return { queueSeconds: Math.floor(queue.ms / 1000), timeoutSeconds: EXECUTION_LIMIT_MS / 1000, basis, credited };
   const left = options.deadline - now;
   const margin = Math.min(FINISH_MARGIN_MS, left / 10);
   const usable = left - margin;
-  const reserve = Math.min(options.reserveMs, usable / 2);
-  const queueSeconds = Math.floor((usable - reserve) / 1000), timeoutSeconds = Math.floor(usable / 1000);
-  if (queueSeconds < 1 || timeoutSeconds < 1) return { cause: `the publication deadline leaves ${Math.max(0, Math.floor(left / 1000))}s, too little to queue and run` };
-  return { queueSeconds: Math.min(queueSeconds, 86_400), timeoutSeconds: Math.min(timeoutSeconds, 86_400), stopAt: now + usable };
+  const queueMs = credited ? queue.ms : Math.min(queue.ms, usable - Math.min(options.reserveMs, usable / 2));
+  const queueSeconds = Math.floor(queueMs / 1000), timeoutSeconds = Math.floor(usable / 1000);
+  if (usable < MIN_EXECUTION_MS || queueSeconds < 1) return { cause: `the publication deadline leaves ${Math.max(0, Math.floor(left / 1000))}s, too little to queue and run` };
+  return { queueSeconds: Math.min(queueSeconds, 86_400), timeoutSeconds: Math.min(timeoutSeconds, 86_400), stopAt: now + usable, basis, credited };
 }
 
 /** Runs on the test machine in the shipped copy. $1 is this attempt's marker,
@@ -358,25 +423,59 @@ export function prepareCopy(root: string, scratch: string, shipment: Shipment, l
 type Attempt = { verdict: true; receipt: Receipt } | { verdict: false; receipt: Receipt; retry: boolean };
 const TIMEOUT_LINE = /^dg-run: job (\S+): \S+ queue timeout after (\d+)s/;
 
-async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number): Promise<Attempt> {
+/** The queue wait this wrapper has credited to the caller's ledgers so far,
+    across attempts: it moves the deadline every later attempt reads. */
+interface Credit { ms: number }
+
+/** Starts recording a queue wait in the caller's CPU wait ledgers, or
+    returns undefined when there are none or the record cannot be written. */
+function creditWait(env: NodeJS.ProcessEnv): (() => void) | undefined {
+  try { return cpuWaitRoots(env).length ? reportCpuWait(env) : undefined; }
+  catch { return undefined; }
+}
+
+async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number,
+  credit: Credit, progressMs: number): Promise<Attempt> {
   const receipt: Receipt = { attempts, headTree: trees.head, ...(trees.base ? { baseTree: trees.base } : {}) };
+  const slotClass: SlotClass = options.light ? "light" : "regular";
+  const queue = queueBudget(runnerLoad(readStatus(options, env, STATUS_TIMEOUT_MS).record, options.light), options.light);
+  // The wait is recorded from before the budgets are fixed until the job runs
+  // or ends, so no enclosing deadline counts a moment the job spent queued.
+  const endWait = creditWait(env);
+  const waitStart = Date.now();
+  let waitEnd: number | undefined;
+  const stopWaiting = () => { if (waitEnd !== undefined) return; waitEnd = Date.now(); endWait?.(); };
+  const waited = () => (waitEnd ?? Date.now()) - waitStart;
+  const deadline = options.deadline === undefined ? undefined : options.deadline + credit.ms;
+  const budgets = launchBudgets({ deadline, reserveMs: options.reserveMs }, queue, !!endWait, now());
+  if ("cause" in budgets) {
+    stopWaiting();
+    return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline", cause: budgets.cause } };
+  }
+  receipt.queueTimeout = budgets.queueSeconds; receipt.timeout = budgets.timeoutSeconds; receipt.queueBasis = budgets.basis; receipt.queueCredited = budgets.credited;
+  err(`gate-runner: dg-run budgets: queue up to ${budgets.queueSeconds}s for a ${slotClass} slot (${budgets.basis}), run up to ${budgets.timeoutSeconds}s; `
+    + `${budgets.credited ? "the queue wait is excluded from the execution budget" : "no wait ledger, so the queue wait comes out of the deadline"}; `
+    + `a caller's own timeout must exceed ${budgets.queueSeconds + budgets.timeoutSeconds}s\n`);
   const launchedAt = Date.now();
-  const budgets = launchBudgets(options, now());
-  if ("cause" in budgets) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline", cause: budgets.cause } };
-  receipt.queueTimeout = budgets.queueSeconds; receipt.timeout = budgets.timeoutSeconds;
   const marker = `dg-run-step:${randomUUID()}`;
   const args = ["-C", copy, "-p", options.project, "--json", "--tracked-only", "--net", "--cache", "node_modules", ...(options.light ? ["--light"] : []),
     "--queue-timeout", String(budgets.queueSeconds), "--timeout", String(budgets.timeoutSeconds),
     "--", "bash", "-c", REMOTE_SCRIPT, "dg-run-step", marker, trees.head, trees.base ?? "", options.base ?? "", options.bun ?? "", options.codex ?? "",
     options.build ? `${options.build.mode}:${options.build.token}` : "", ...options.command];
   const child = spawn(options.dgRun, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-  let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined;
+  let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined, position: string | undefined;
   // The deadline holds even if dg-run's own clocks would let the job go on.
-  const stopTimer = budgets.stopAt === undefined ? undefined : setTimeout(() => {
+  // A credited queue wait moved it, as it moved every enclosing deadline.
+  const stopTimer = budgets.stopAt === undefined ? undefined : cpuBudgetTimer(Math.max(0, budgets.stopAt - now()), () => budgets.credited ? waited() : 0, () => {
+    if (stopped) return;
     stopped = true;
     // SIGINT lets dg-run close its SSH session; the runner then drops the job.
     child.kill("SIGINT");
-  }, Math.max(0, budgets.stopAt - now()));
+  });
+  const progress = setInterval(() => {
+    if (running || waitEnd !== undefined) return;
+    err(`gate-runner: queued ${Math.round(waited() / 1000)}s of up to ${budgets.queueSeconds}s for a ${slotClass} slot (${budgets.basis} at launch; last: ${position ?? last ?? "no answer yet"})\n`);
+  }, progressMs);
   const lines = (stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
     let pending = "";
     stream.setEncoding("utf8");
@@ -400,10 +499,12 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
     if (record.tree) receipt.tree = record.tree;
     if (record.queueSeconds !== undefined) receipt.queueSeconds = record.queueSeconds;
     last = record.message;
-    const waited = /waited (\d+)s/.exec(record.message);
-    if (waited && !running) receipt.queueSeconds = Number(waited[1]);
-    if (record.exit !== undefined) { receipt.exit = record.exit; receipt.status = record.message; }
+    const queuedFor = /waited (\d+)s/.exec(record.message);
+    if (queuedFor && !running) receipt.queueSeconds = Number(queuedFor[1]);
+    if (/^waiting/.test(record.message)) position = record.message;
+    if (record.exit !== undefined) { stopWaiting(); receipt.exit = record.exit; receipt.status = record.message; }
     else if (record.message.startsWith("running on ")) {
+      stopWaiting();
       running = true; runningAt = Date.now();
       if (record.queueSeconds === undefined) receipt.queueSeconds = Math.round((runningAt - launchedAt) / 1000);
       err(`gate-runner: dg-run: ${record.message}\n`);
@@ -413,11 +514,13 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
     child.on("error", error => { setupFailure ??= `dg-run could not start: ${error.message}`; resolve(null); });
     child.on("close", status => resolve(status));
   });
-  if (stopTimer) clearTimeout(stopTimer);
+  stopTimer?.(); clearInterval(progress);
   flushOut(); flushErr();
+  stopWaiting();
+  if (budgets.credited) credit.ms += waited();
   if (receipt.exit !== undefined && started && !stopped) return { verdict: true, receipt };
   const unavailable = (cause: string, retry = false): Attempt => ({ verdict: false, retry, receipt: { ...receipt, kind: "remote-runner-unavailable", cause } });
-  if (queueTimedOut) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-queue-timeout", cause: `waited ${receipt.queueSeconds}s for a slot (queue budget ${budgets.queueSeconds}s)` } };
+  if (queueTimedOut) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-queue-timeout", cause: `waited ${receipt.queueSeconds}s for a slot (queue budget ${budgets.queueSeconds}s; ${budgets.basis} at launch)` } };
   if (stopped) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline",
     cause: running ? `the publication deadline arrived after ${Math.round((Date.now() - runningAt!) / 1000)}s running (queued ${receipt.queueSeconds ?? 0}s)` : `the publication deadline arrived after ${receipt.queueSeconds ?? 0}s queued` } };
   if (setupFailure) return unavailable(setupFailure);
@@ -425,19 +528,21 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   return unavailable(`dg-run exited ${code ?? "on a signal"} without a result record (last: ${last ?? "no answer"})`, true);
 }
 
-/** `dg-run -p NAME status`: the runner's own account of the last attempt. */
-function runnerStatus(options: Options, env: NodeJS.ProcessEnv): string {
-  const result = spawnSync(options.dgRun, ["-p", options.project, "--json", "status"], { env, encoding: "utf8", timeout: 60_000 });
+/** `dg-run -p NAME status`: the runner's own account of its slots, its queue
+    and this project's last job, as a line and the record it came from. */
+function readStatus(options: Options, env: NodeJS.ProcessEnv, timeout: number): { line: string; record?: Record<string, unknown> } {
+  const result = spawnSync(options.dgRun, ["-p", options.project, "--json", "status"], { env, encoding: "utf8", timeout });
   for (const line of (result.stderr ?? "").split("\n").reverse()) {
     try {
       const value = JSON.parse(line);
       if (value?.action !== "status") continue;
       const lastJob = value.last ? `last job ${value.last.id} ${value.last.state ?? ""}${value.last.exit !== undefined ? ` exit ${value.last.exit}` : ""}`.trim() : "no last job";
-      return `${value.message}; ${lastJob}`;
+      return { line: `${value.message}; ${lastJob}`, record: value };
     } catch { /* not a record */ }
   }
-  return `status unavailable (dg-run status exited ${result.status ?? result.signal ?? "without a status"})`;
+  return { line: `status unavailable (dg-run status exited ${result.status ?? result.signal ?? "without a status"})` };
 }
+const runnerStatus = (options: Options, env: NodeJS.ProcessEnv) => readStatus(options, env, 60_000).line;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, cwd = process.cwd(),
   dependencies: Dependencies = { privacy: (tree, shipment, scanEnv) => privacy(tree, shipment, scanEnv) }): Promise<number> {
@@ -488,8 +593,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       throw error;
     }
     let result!: Attempt;
+    const credit: Credit = { ms: 0 };
     for (let attempts = 1; ; attempts++) {
-      result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now);
+      result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now,
+        credit, dependencies.progressMs ?? PROGRESS_MS);
       if (result.verdict) return finish(result.receipt, result.receipt.exit!);
       const status = runnerStatus(options, env);
       err(`gate-runner: dg-run attempt ${attempts} had no verdict: ${result.receipt.cause}; ${status}\n`);

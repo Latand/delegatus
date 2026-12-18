@@ -1859,16 +1859,34 @@ unchanged, and so does the privacy-publication gate.
    checkpoints; the verdict is the same.
 4. **Budgets.** Every launch passes dg-run an explicit `--queue-timeout`
    (slot and cache wait) and `--timeout` (execution), so dg-run's three-hour
-   queue default never applies. With a publication deadline both come from
-   what is left of it, less a finish margin of up to 15 seconds: the
-   execution timeout is all of that, and the queue timeout leaves room for
-   the step's execution reserve (types 8 minutes, touched tests and Linux
-   tests 6, eslint 2, Linux backend and audit retry tests 1, at most half). Queue wait plus execution therefore ends before the
-   controller's deadline, and the wrapper stops dg-run at that point if it
-   is still running. The queue wait is not credited to the CPU wait ledger;
-   the deadline stays where the publisher set it. Without a deadline the
-   budgets are 20 minutes of queue and 60 of execution. When too little is
-   left to queue and run, nothing is launched.
+   queue default never applies. The queue budget comes from the runner's own
+   account of the step's slot class, read with `dg-run -p NAME status` just
+   before the launch: one typical job length (8 minutes regular, 3 light) for
+   every wave of jobs ahead (the queued requests divided by the slots, plus
+   one when the class is full), plus one job length of headroom, at least 10
+   and at most 45 minutes, and 20 when the status names no load. Lane
+   publications and hand pushes get the same budget from the same rule, so a
+   request keeps its place in the runner's first-come queue: on 2026-12-18 a
+   fixed budget of about 400 seconds gave that place up on four of four
+   merge-batch pushes while the regular slots stayed full.
+   While the job waits for a slot the wrapper records the wait in every CPU
+   wait ledger its caller named (`LLV_CPU_WAIT_ROOTS`), exactly as a CPU
+   admission wait is recorded. The step's timer, the hook, its slot
+   supervisor and the publisher all exclude such waits from their execution
+   budgets, so the publication's deadline moves by the queue wait, bounded by
+   the queue budget, and a long queue never shortens the run: the execution
+   timeout is all that is left of the deadline at launch less a finish
+   margin of up to 15 seconds, and the wrapper stops dg-run at that deadline
+   moved by the credited wait. A later step's deadline includes the waits
+   already credited earlier in the plan. Without a ledger the wait cannot be
+   credited, so the queue comes out of the deadline and leaves the step's
+   execution reserve (types 8 minutes, touched tests and Linux tests 6,
+   eslint 2, Linux backend and audit retry tests 1, at most half). Without a
+   deadline execution gets 60 minutes. When less than two seconds are left,
+   nothing is launched. The launch prints both budgets and their sum, which
+   any caller's own timeout around the push must exceed, and a queued job
+   prints a progress line every minute with the time waited, the budget and
+   the runner's last queue position.
 5. **The verdict.** The exit status is the command's own, taken from dg-run's
    result record and only after the remote side said the command started.
    The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
@@ -1905,9 +1923,13 @@ remote script against a stub dg-run on a fixture repository. It covers:
   missing dg-run), with their retries and status reads;
 - the budgets: a queue timeout, a job still running at the deadline and a
   deadline too close to launch, each a named verdict that ends before the
-  deadline, and the budget arithmetic itself. The wrapper's clock is injected
-  so each launch sits a fixed time before the deadline, and the capture and
-  scan before it take five seconds;
+  deadline, and the budget arithmetic itself (an empty, a full and a deep
+  queue, the ceiling, an unknown depth, and the deadline split with and
+  without a ledger). The wrapper's clock is injected so each launch sits a
+  fixed time before the deadline, and the capture and scan before it take
+  five seconds;
+- a job that queues past the hook's deadline and still runs to its verdict,
+  with progress lines while it waits;
 - a privacy refusal and an unfinished scan, both of which send nothing;
 - a left-out source file under `build/` (no verdict naming it) and a
   left-out log (listed in the receipt, the check runs);
