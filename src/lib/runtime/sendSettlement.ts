@@ -1,4 +1,5 @@
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
+import { protectsSeatRecipient } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
@@ -27,7 +28,7 @@ import {
 } from "@/lib/agent/registry";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
+import { registryHotKeysMatching } from "@/lib/agent/sqliteRegistryStore";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirmedSend";
@@ -709,6 +710,14 @@ async function recipientStillWorking(
       if (conversation.engine !== "claude" && conversation.engine !== "codex") return false;
       // A surviving stdio engine can keep working without its old Viewer's
       // stream. Its fresh native work renews the wait without replacing it.
+      if (protectsSeatRecipient(file)) {
+        if (entry.structuredHost.activeTurnRef) return true;
+        if (conversation.engine === "claude") {
+          const { verifiedBackgroundWork } = await import("@/lib/pipelines/backgroundTasks");
+          const background = await verifiedBackgroundWork(generation.path, now);
+          if (background.state === "read" && background.names.length) return processIdentityStatus(entry.structuredHost.process) === "alive";
+        }
+      }
       const { readTranscriptCutEvidence } = await import("./liveness");
       const work = await readTranscriptCutEvidence(conversation.engine, generation.path);
       const observed = work.lastWork?.at;
@@ -767,6 +776,22 @@ const SETTLEABLE_DELIVERY_STATES: ReadonlySet<HeldDelivery["state"]> = new Set<H
   "assigned",
   "held",
 ]);
+
+/** Index candidates come from the same pinned view as the normalized rows.
+ * An invalid command can turn a stored reservation into a terminal failure. */
+export function* openReservations(file: RegistryFile) {
+  for (const id of registryHotKeysMatching(file, "heldDeliveries", "state", [...SETTLEABLE_DELIVERY_STATES])) {
+    const delivery = file.heldDeliveries[id];
+    if (delivery && SETTLEABLE_DELIVERY_STATES.has(delivery.state)) yield delivery;
+  }
+}
+
+export function* openSettlementOwners(file: RegistryFile) {
+  for (const id of registryHotKeysMatching(file, "deliveryOperationOwners", "custodyState", "pending")) {
+    const owner = file.deliveryOperationOwners[id];
+    if (owner && ownsItsSettlement(owner) && owner.terminalState === null) yield [id, owner] as const;
+  }
+}
 
 /** Older held rows can still carry an assignment from before the switch. */
 function pristineReservation(delivery: HeldDelivery): boolean {
@@ -839,7 +864,10 @@ function recipientProvenDead(file: RegistryFile, conversationId: ViewerConversat
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
   if (!entry || entry.status === "starting" || entry.status === "handoff") return false;
   const process = entry.structuredHost?.process;
-  return process ? processIdentityStatus(process) === "dead" : entry.status === "dead";
+  const dead = process ? processIdentityStatus(process) === "dead" : entry.status === "dead";
+  // A seat can resume the same generation. Keep its original queue and
+  // ordinary deadline during the gap. Explicit cancellation still wins.
+  return dead && !protectsSeatRecipient(file);
 }
 
 /**
@@ -967,14 +995,13 @@ export async function settleDueSends(
     };
     const operations = new Set<string>();
     /* Open sends are never archived: only hot rows can be due (#2761). */
-    for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
+    for (const delivery of openReservations(file)) {
       await selectionTurn(); checkSelection();
-      if (!SETTLEABLE_DELIVERY_STATES.has(delivery.state) || !delivery.command.operationId) continue;
-      operations.add(delivery.command.operationId);
+      if (delivery.command.operationId) operations.add(delivery.command.operationId);
     }
-    for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
+    for (const [operationId] of openSettlementOwners(file)) {
       await selectionTurn(); checkSelection();
-      if (ownsItsSettlement(owner) && owner.terminalState === null) operations.add(operationId);
+      operations.add(operationId);
     }
     const result: SettlementSweepResult = { examined: 0, settled: [] };
     const running = ports.running ?? new Set<string>();

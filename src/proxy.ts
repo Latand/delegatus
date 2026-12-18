@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
-import { isNativeFormMediaRead, isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
+import { isNativeFormMediaRead, isOAuthEndpoint, isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
@@ -74,7 +74,10 @@ export function proxy(request: NextRequest): NextResponse {
   if (foreignHost) return foreignHost;
   // Enforce the shared write-origin rule for every API mutation, including
   // handlers whose own authorization is a cookie or bearer token.
-  if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+  // The observer MCP endpoint is the one API route exempt: it is authorized
+  // by an OAuth bearer only, never a cookie, so a cross-site page gains
+  // nothing, and a browser-based MCP client calls it from its own origin.
+  if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method) && !isOAuthEndpoint(request)) {
     const crossOrigin = rejectCrossOrigin(request);
     if (crossOrigin) return crossOrigin;
   }
@@ -95,7 +98,8 @@ export function proxy(request: NextRequest): NextResponse {
   if (held) return held;
   const response = NextResponse.next();
   /* The sign-in and join pages are never framed: a page that asks a person
-     to approve something must not be drawn under someone else's. */
+     to approve something must not be drawn under someone else's. The OAuth
+     consent page sets the same headers on its own answers. */
   if (isTeamAuthPage(request.nextUrl.pathname)) {
     response.headers.set("X-Frame-Options", "DENY");
     response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
