@@ -81,9 +81,9 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ApiError> | 
     /* A kept copy belongs to the project its picture lay in. */
     const kept = keptPictureProject(requested, abs);
     const folderProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
-    /* A member also reads a picture the named task's album names. */
+    /* A member also reads a picture the named task shows. */
     if (workspace && !workspace.canReadFile(folderProject)
-      && !await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested)) return workspaceDenied();
+      && !await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested, undefined, req.nextUrl.searchParams.get("from"))) return workspaceDenied();
     handle = await openAdmitted(real);
     if (!(await handle.stat()).isFile()) return NextResponse.json({ error: "not a file" }, { status: 404 });
     data = await handle.readFile();

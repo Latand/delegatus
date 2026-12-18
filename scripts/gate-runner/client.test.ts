@@ -508,3 +508,44 @@ test("a failing runner's reason keeps its kind and drops hosts, accounts, addres
   // Reasons the client itself writes keep every word.
   for (const reason of ["containment failed: systemctl --user set-property exited 1: refused by policy", `tree check failed: the runner checked out tree ${"a".repeat(40)} for ${"b".repeat(40)}`, "marked unhealthy until 05:44Z"]) expect(redact(reason)).toBe(reason);
 });
+
+// remoteOnly (remote-gate-runner.md §8.16): a command the runner takes never
+// runs here. The runner's refusal ends it without a verdict; a command the
+// runner never takes still runs here.
+test("with remoteOnly an unavailable runner ends a routable command with no verdict instead of running it here", () => {
+  const dir = scratch();
+  const ssh = path.join(dir, "ssh"), config = path.join(dir, "gate-runner.json");
+  fs.writeFileSync(ssh, "#!/bin/sh\necho 'ssh: connect to host 203.0.113.77 port 22: Connection refused' >&2\nexit 255\n", { mode: 0o755 });
+  const run = (argv: string[], setting: Record<string, unknown>, index: number) => {
+    fs.writeFileSync(config, JSON.stringify(setting));
+    const decision = path.join(dir, `decision-${index}`), cache = path.join(dir, `cache-${index}`);
+    const result = spawnSync(process.execPath, [path.join(import.meta.dir, "client.ts"), ...argv], {
+      cwd: REPO, encoding: "utf8", timeout: 60_000,
+      env: { PATH: process.env.PATH, HOME: path.join(dir, "home"), TMPDIR: dir, LLV_STATE_DIR: path.join(dir, "state"), LLV_GATE_RUNNER_CONFIG: config, LLV_GATE_RUNNER_CACHE: cache, LLV_GATE_RUNNER_SSH: ssh, LLV_GATE_RUNNER_DECISION: decision, LLV_GATE_RUNNER_RESOLVE_RETRY_MS: "10" } as unknown as NodeJS.ProcessEnv,
+    });
+    const log = path.join(cache, "runner-decisions.log");
+    return { status: result.status, stderr: result.stderr, decision: fs.existsSync(decision) ? fs.readFileSync(decision, "utf8") : null,
+      logged: fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => line.split("\t")[1]) : [] };
+  };
+  const tests = ["bun", "test", "scripts/gate-runner/client.test.ts"];
+  const refused = run(tests, { ssh: "runner-alias", remoteOnly: true }, 0);
+  expect(refused.status).toBe(75);
+  // No "here" answer: gate-slot.sh exits with this status and runs nothing.
+  expect(refused.decision).toBeNull();
+  expect(refused.stderr).toContain("gate-runner: no verdict: remote-runner-unavailable: the runner is unavailable: ssh exited 255: the runner refused the connection; remoteOnly keeps it off this machine");
+  expect(refused.stderr).not.toContain("running here");
+  expect(refused.logged).toEqual(["no-verdict"]);
+  // Without the key, or with it false, the same refusal still runs here.
+  for (const [index, setting] of [{ ssh: "runner-alias" }, { ssh: "runner-alias", remoteOnly: false }].entries()) {
+    const here = run(tests, setting, index + 1);
+    expect(here.status).toBe(0);
+    expect(here.decision).toBe("here\n");
+    expect(here.stderr).toContain("gate-runner: running here: the runner is unavailable");
+    expect(here.logged).toEqual(["here"]);
+  }
+  // A command the runner never takes stays here under remoteOnly as well.
+  const install = run(["npm", "install"], { ssh: "runner-alias", remoteOnly: true }, 3);
+  expect(install.status).toBe(0);
+  expect(install.decision).toBe("here\n");
+  expect(install.logged).toEqual(["ineligible"]);
+}, 120_000);
