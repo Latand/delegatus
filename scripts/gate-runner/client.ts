@@ -8,7 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { machineHome } from "../../src/lib/runtime/cpuAdmission";
+import { configuredGateLockDirectory, machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
 import { bounds, callers, describe, expired, type Bound } from "./callers";
 import { envClass } from "./env-classes";
@@ -695,7 +695,7 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
     const gate = async (args: string[]): Promise<ScanVerdict> => {
       if (until - Date.now() <= 0) return unfinished();
       const ended = await runGate([process.execPath, path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], scan,
-        { ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
+        { ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: path.resolve(scratch) }),
           LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }, until, slotFd, signal);
       if (ended.kind === "cancelled") return { ok: false, line: "the scan was cancelled", cacheable: false, unfinished: true };
       if (ended.kind === "budget") return unfinished();
@@ -1078,6 +1078,8 @@ function sshSync(env: Env, alias: string, command: string, timeout: number, inpu
 
 async function main(argv: string[]): Promise<number> {
   const env = process.env;
+  try { configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR); }
+  catch (error) { say(`gate-runner: ${(error as Error).message}`); return 2; }
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
   let shapeName = "-", kind = "-", routable = false;

@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
 import { openGateRecording, publishGateExit } from "./gate-wait";
 import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
+import { configuredGateLockDirectory } from "../src/lib/runtime/cpuAdmission";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -686,7 +687,10 @@ export class MergeBatch {
   /** Heavy commands run one at a time: concurrent installs, type checks and
    * test files twice exhausted a merger's memory cap. */
   private gateRun(cwd: string, gate: string, args: string[], env: NodeJS.ProcessEnv): Promise<CommandResult> {
-    const result = this.queue.then(async () => gateVerdict(gate, await this.run(cwd, ["/bin/bash", GATE_SLOT, ...args], env)));
+    const result = this.queue.then(async () => {
+      configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR);
+      return gateVerdict(gate, await this.run(cwd, ["/bin/bash", GATE_SLOT, ...args], env));
+    });
     this.queue = result.catch(() => undefined);
     return result;
   }
@@ -2212,6 +2216,8 @@ function hostedAttributionReport(state: RunState): string[] {
 if (import.meta.main) {
   const [command, argument, ...flags] = process.argv.slice(2);
   if (command === "_bisect") {
+    try { configuredGateLockDirectory(process.env.LLV_GATE_LOCK_DIR); }
+    catch (error) { console.error((error as Error).message); process.exit(128); }
     try {
       const spec = JSON.parse(readFileSync(argument!, "utf8")) as { repo: string; stateFile: string; gate: Gate };
       const result = await new MergeBatch(spec.repo, spec.stateFile).bisectSubject(spec.gate);
