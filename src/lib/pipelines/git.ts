@@ -40,7 +40,7 @@ import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPla
 import { cpuPriorityEnv } from "@/lib/runtime/cpuPriority";
 import { instanceCpuPrioritySource } from "@/lib/runtime/cpuAdmissionScope";
 import { newPublicationLaunchProof, stampPublicationPreparer, type PublicationPreparerStamp } from "@/lib/runtime/publicationLaunch";
-import { PUBLICATION_LAUNCH_PROOF_ENV } from "@/lib/runtime/cpuAdmission";
+import { configuredGateLockDirectory, PUBLICATION_LAUNCH_PROOF_ENV } from "@/lib/runtime/cpuAdmission";
 import { installedGateAdmissionEnv } from "@/lib/runtime/agentSignalSandbox";
 import { isCpuPressureDetail, machineCpuPressureGate, machineCpuPressurePollMs, waitForCpuPressure } from "@/lib/runtime/cpuPressure";
 import { lessonPublicationEnv, RoleMemoryRefusal } from "@/lib/memory/roleStore";
@@ -2260,8 +2260,10 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
   if (proactiveError) return { ok: false, error: proactiveError };
   const operationId = crypto.randomUUID();
   const lock = path.join(pipelineArtifactsDir(pipeline.id), "publication.lock");
+  let gateLockDirectory: string | undefined;
   let descriptor: number | null;
   try {
+    gateLockDirectory = configuredGateLockDirectory(process.env.LLV_GATE_LOCK_DIR);
     fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
     descriptor = await acquirePublicationFileLock(lock);
   } catch (error) {
@@ -2448,7 +2450,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
       }
       const started = performance.now();
-      const budget = cpuWaitBudget({ ...process.env, ...env });
+      const commandEnv = { ...env, LLV_GATE_LOCK_DIR: gateLockDirectory };
+      const budget = cpuWaitBudget({ ...process.env, ...commandEnv });
       const execution = { deadline: new Date(Date.now() + (options?.timeoutMs ?? 60_000)).toISOString(), waitRoot: budget.directory };
       let executed: ExecResult;
       const preparerLaunch: { stamp?: PublicationPreparerStamp } = {};
@@ -2479,9 +2482,9 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         // exec environment; the record holds its digest.
         const proof = preparingChecks ? { [PUBLICATION_LAUNCH_PROOF_ENV]: newPublicationLaunchProof() } : {};
         const preparer = preparingChecks ? { onSpawn: (pid: number) => {
-          preparerLaunch.stamp = stampPublicationPreparer(pid, env?.LLV_GATE_PUBLICATION_ID, { ...process.env, ...env, ...proof }, cwd);
+          preparerLaunch.stamp = stampPublicationPreparer(pid, env?.LLV_GATE_PUBLICATION_ID, { ...process.env, ...commandEnv, ...proof });
         } } : {};
-        executed = await exec(launch.command, launch.args, cwd, pipelineLiteralGitEnv({ ...env, ...proof,
+        executed = await exec(launch.command, launch.args, cwd, pipelineLiteralGitEnv({ ...commandEnv, ...proof,
           LLV_CPU_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS, LLV_CPU_WAIT_CONFIRM_ROOT: budget.directory, ...cpuPriorityEnv(instanceCpuPrioritySource(pipeline.taskIds)) }), { ...options, ...preparer, signal: abort.signal, inheritFd: descriptor, additionalInheritedFds: [...options?.additionalInheritedFds ?? [], runDescriptor!] });
       } finally {
         await preparerLaunch.stamp?.release();
@@ -2544,7 +2547,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
     let result: PipelinePublishResult;
     try {
       result = (await executePipelinePublication(reservation.pipeline, fencedExec, abort.signal, { acceptedSha: request.acceptedSha,
-        publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }));
+        publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }, gateLockDirectory));
       // A refusal of a head that changes nothing cannot be the stage's doing.
       if (failureEvidence && !result.ok) {
         const changed = await publicationChangedPaths(reservation.pipeline, request.acceptedSha, fencedExec);
@@ -2783,7 +2786,8 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
   return null;
 }
 
-async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
+async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest,
+  gateLockDirectory: string | undefined): Promise<PipelinePublishResult> {
   const acceptedSha = request.acceptedSha;
   if (!/^[0-9a-f]{40}$/i.test(acceptedSha)) {
     return { ok: false, error: `the accepted pipeline revision is not an exact commit SHA: ${shortId(acceptedSha || "absent")}` };
@@ -2990,7 +2994,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
       const checkReceipt = reservePrivacy ? consumePublicationCheckReceipt(receiptFile, binding) : readPublicationCheckReceipt(receiptFile, binding);
       if (reservePrivacy) {
         const queued = performance.now();
-        try { privacySlot = await reservePrivacy(process.env, signal); }
+        try { privacySlot = await reservePrivacy({ ...process.env, LLV_GATE_LOCK_DIR: gateLockDirectory }, signal); }
         catch {
           signal.throwIfAborted();
           return { ok: false, outcome: "not-landed", error: PRIVACY_SLOT_UNAVAILABLE,

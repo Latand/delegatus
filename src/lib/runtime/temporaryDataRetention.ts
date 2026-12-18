@@ -15,6 +15,8 @@ import { attemptTempRemaining } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode } from "./attemptTempDiagnostics";
 import { TemporaryDataStore, type TemporaryDataCandidate } from "./temporaryDataStore";
 import { assertRetentionTestPath, RetentionTestSafetyError } from "@/lib/retentionTestSafety";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 
 export const TEMPORARY_DATA_RETENTION_MS = 7 * 86400000;
 const MAX_PROTECTION_ENTRIES = 200000;
@@ -296,10 +298,13 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
     }({ now: ports.checkoutProgress ? Date.now : clock, budgetMs: remaining(), retained, progress: ports.checkoutProgress,
       freshMs: ports.checkoutReads ? undefined : 10000 });
     const keptRows: CleanerHold[] = [];
-    const report = { checked: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0,
-      kept: {} as Record<string, number>, errors: 0, deferred: 0, keptRows };
     const cleaner = ports.cleaner;
+    // The page is this call's deletion plan, recorded before any removal.
+    const plan = new DeletionPlan("evidence-retention", { mode: ports.mode ?? "on", now, ...(cleaner ? { via: "disk-cleaner" } : {}) });
+    const report = { checked: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0,
+      kept: {} as Record<string, number>, errors: 0, deferred: 0, keptRows, plan: { pass: plan.pass, run: plan.run } };
     const page = cleaner ? store.dueEvidence(now()) : store.due(now(), 128);
+    if (page.length) plan.admit(page.map(row => row.directory));
     for (const [index, row] of page.entries()) {
       // Unvisited rows keep their due position. A partially checked row is
       // already rotated behind them by the durable pending marker below.
@@ -378,6 +383,16 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           if (original && pending) { await restore(); }
         }
         assertRetentionTestPath(row.directory);
+        // The protected-path list holds evidence another project or a
+        // migration names, and all evidence while a migration is on hold. A
+        // quarantine an earlier pass left goes back to its path.
+        const protectedHold = plan.hold(row.directory);
+        if (protectedHold || !plan.allows(row.directory)) {
+          if (claimed) await restore();
+          reason = protectedHold ? skippedProtectedReason(protectedHold) : "absent from the recorded deletion plan";
+          nextCheck = now() + 3600000;
+          continue;
+        }
         const authority = await ports.authority(row);
         assertRetentionTestPath(row.directory);
         if (taskHeld(authority, pending?.trash)) {
@@ -438,6 +453,7 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
             && inventory.unchangedAll()
             && protection?.current() === true
             && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current)) && !taskHeld(currentAuthority, current)
+            && plan.allows(row.directory)
             // Authority may change during the final filesystem snapshot reads.
             // Keep its current check adjacent to the native removal edge.
             && remaining() > 0 && due(), performance.now() + remaining());

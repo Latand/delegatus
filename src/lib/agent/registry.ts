@@ -1035,8 +1035,15 @@ export interface DeliveryOperationOwner {
 
 export interface DeliveryUncertaintyAcknowledgement {
   at: string;
-  by: { kind: "operator" | "seat"; conversationId: string | null };
+  /** `rotation`: closed with the outcome «superseded by rotation» because the
+      recipient was a seat conversation a rotation replaced over a day before;
+      `conversationId` names the successor seat. Never a delivery. */
+  by: { kind: "operator" | "seat" | "rotation"; conversationId: string | null };
 }
+
+/** How long a send to a rotated-out seat conversation keeps its uncertainty
+    open before it closes as superseded by rotation. */
+export const ROTATED_UNCONFIRMED_DELIVERY_TTL_MS = 24 * 60 * 60_000;
 
 type UnconfirmedTranscriptProof = { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number };
 type UnconfirmedDeliveryOutcome = Omit<Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number], "conversationId">;
@@ -1061,7 +1068,7 @@ function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUn
   if (!value || typeof value !== "object") return;
   const { at, by } = value as Partial<DeliveryUncertaintyAcknowledgement>;
   if (typeof at !== "string" || !Number.isFinite(Date.parse(at))
-    || (by?.kind !== "operator" && by?.kind !== "seat")
+    || (by?.kind !== "operator" && by?.kind !== "seat" && by?.kind !== "rotation")
     || (typeof by.conversationId !== "string" && (by.kind !== "operator" || by.conversationId !== null))) return;
   return { at, by: { kind: by.kind, conversationId: by.conversationId } };
 }
@@ -7958,6 +7965,45 @@ export class AgentRegistry {
         delete owner.incomingUncertaintyObserved;
         conversation!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
         return { changed: true, acknowledgement: clone(acknowledgement) };
+      }, { deliveryOnly: true }));
+  }
+
+  /** Close the unconfirmed deliveries of a seat conversation a rotation
+      replaced, admitted before `before` (16.12). Nobody reads that
+      conversation again, so its alarm is closed with the outcome «superseded
+      by rotation», attributed to the successor. Like an acknowledgement it
+      keeps the transport outcome and replay fences: such a send is never
+      reported as delivered. `authorize` is rechecked inside the write.
+      Answers the operation ids it closed. */
+  async closeUnconfirmedDeliveriesSupersededByRotation(
+    conversationId: ViewerConversationId,
+    successorConversationId: string,
+    before: number,
+    authorize: () => boolean,
+  ): Promise<string[]> {
+    const candidates = this.unconfirmedDeliveryOwners(conversationId)
+      .filter(owner => Date.parse(owner.createdAt) < before).map(owner => owner.command.operationId);
+    if (!candidates.length || !authorize()) return [];
+    return this.withUnconfirmedDeliveryWriter({ label: "delivery.supersede-by-rotation" }, () =>
+      this.mutate(file => {
+        if (!authorize()) return [];
+        const id = resolveConversationAlias(file, conversationId);
+        const conversation = file.conversations[id];
+        if (!conversation) return [];
+        const at = new Date(this.now()).toISOString();
+        const closed: string[] = [];
+        for (const operationId of candidates) {
+          const owner = file.deliveryOperationOwners[operationId];
+          if (!owner?.incomingUncertaintyObserved || owner.incomingUncertaintyAcknowledgement
+            || resolveConversationAlias(file, owner.conversationId) !== id || !(Date.parse(owner.createdAt) < before)) continue;
+          const health = incomingHealthWithAdoptedOwners(file, conversation);
+          if (!health) continue;
+          owner.incomingUncertaintyAcknowledgement = { at, by: { kind: "rotation", conversationId: successorConversationId } };
+          delete owner.incomingUncertaintyObserved;
+          conversation.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+          closed.push(operationId);
+        }
+        return closed;
       }, { deliveryOnly: true }));
   }
 
