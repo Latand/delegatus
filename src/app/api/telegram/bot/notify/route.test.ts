@@ -175,7 +175,8 @@ test("an alert chat the operator has not allowed for posting is refused", async 
 });
 
 test("a browser's request and a foreign Host are refused", async () => {
-  for (const headers of [{ origin: "http://127.0.0.1" }, { "sec-fetch-site": "same-origin" }, { host: "attacker.example" }]) {
+  const browserHeaders: Array<Record<string, string>> = [{ origin: "http://127.0.0.1" }, { "sec-fetch-site": "same-origin" }, { host: "attacker.example" }];
+  for (const headers of browserHeaders) {
     const response = await POST(alert(healthAlert(`browser-${Object.keys(headers)[0]}`), { headers }));
     expect(response.status).toBe(403);
   }
