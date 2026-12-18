@@ -16,6 +16,8 @@ import { diskCleanerSignals, recordDiskCleanerReport } from "@/lib/cleaner/diskR
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { installStateOwnershipGraph, MODULE_CONSUMER_SOURCE } from "./stateOwnershipGraph.fixture";
 import { buildPipeline, loadPipelinesForList, savePipelines } from "@/lib/pipelines/store";
+import { readDeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathsFile } from "@/lib/maintenance/protectedPaths";
 
 // Replay fixtures signal started() before interruption so W4 retains quarantine
 // custody. A pre-removal refusal instead restores the original path.
@@ -166,6 +168,36 @@ test.each([false, true])("fixed proc observer availability=%s preserves holds an
   const report = await h.run(); expect(report.errors).toEqual([]);
   expect(report.removed.map(row => row.dir)).toEqual(available ? h.dirs.slice(2, 5) : []);
   for (const directory of [h.dirs[0]!, h.dirs[1]!, ...h.dirs.slice(-3)]) expect(exists(directory)).toBeTrue();
+});
+
+test("release retention keeps a release the protected-path list names and records its plan before the first removal", async () => {
+  const h = fixture(), previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(h.root, "protected-state");
+  try {
+    const named = path.join(h.dirs[2]!, ".next", "server");
+    fs.mkdirSync(path.dirname(protectedPathsFile()), { recursive: true });
+    fs.writeFileSync(protectedPathsFile(), JSON.stringify({ migrationHold: false, paths: [{ path: named, reason: "named by a migration" }] }));
+    let atRemoval: ReturnType<typeof readDeletionPlan> | null = null;
+    h.ports.removeTree = async entry => {
+      atRemoval ??= readDeletionPlan("release-retention");
+      await fs.promises.rm(entry, { recursive: true, force: true });
+    };
+    const report = await h.run();
+    expect(report.errors).toEqual([]);
+    expect(report.removed.length).toBeGreaterThan(0);
+    expect(report.removed.map(row => row.dir)).not.toContain(h.dirs[2]);
+    expect(exists(path.join(named, "app.js"))).toBeTrue();
+    // Nothing inside a protected release is trimmed either.
+    expect(exists(path.join(h.dirs[2]!, ".next/cache/webpack/cache"))).toBeTrue();
+    expect(report.kept).toContainEqual({ dir: h.dirs[2], reason: `skipped-protected: named by a migration (${named})`, bytes: expect.any(Number) });
+    expect(atRemoval).not.toBeNull();
+    const line = atRemoval!.find(row => row.run === report.plan?.run)!;
+    expect(line.protected).toEqual([{ path: h.dirs[2], protectedBy: named, reason: "named by a migration" }]);
+    for (const removed of report.removed) expect(line.planned).toContain(removed.dir);
+    expect(line.planned).not.toContain(h.dirs[2]);
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+  }
 });
 
 test.each([true, false])("a fresh install without a releases directory has nothing to retain (checkout=%s)", async checkout => {

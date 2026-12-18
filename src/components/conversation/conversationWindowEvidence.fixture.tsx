@@ -135,6 +135,7 @@ export type ConversationWindowCase =
   | "delivery-stalled"
   | "delivery-check-card"
   | "consumed-delivery"
+  | "unconfirmed-acknowledged"
   | "runtime-model-face"
   | "runtime-model-face-headers"
   | "lifecycle"
@@ -1785,6 +1786,83 @@ function ConsumedDeliveryFixture() {
   );
 }
 
+/* Two sends whose fate nobody confirmed, behind the composer's
+   «Unconfirmed: N» chip. «Fail discard» puts the first one in the state a
+   Discard leaves after its repeats were refused: its own sentence says so in
+   place of the usual one, and Discard stays pressable. «Acknowledge» delivers
+   the settlement record's answer for one operation, the way a read-back of an
+   acknowledgement by the recipient seat or the installation owner does: the
+   chip counts one less, and none once both are acknowledged. */
+const UNCONFIRMED_TEXT = "Rebuild the release candidate from the reviewed head and report the artifact digest.";
+
+function UnconfirmedAcknowledgedFixture() {
+  const { t } = useLocale();
+  const composer = useComposer({
+    initialText: () => "",
+    persistText: () => undefined,
+    submit: () => undefined,
+    acceptFiles: true,
+    holdInputWhileBusy: false,
+  });
+  const isMobile = useIsMobile();
+  const [chipSlot, setChipSlot] = useState<HTMLElement | null>(null);
+  const [receiptsOpen, setReceiptsOpen] = useState(false);
+  const [receiptsDrawn, setReceiptsDrawn] = useState(false);
+  const [receiptsFirstRowSpace, setReceiptsFirstRowSpace] = useState<number | null>(null);
+  const [acknowledged, setAcknowledged] = useState<ReadonlySet<string>>(() => new Set());
+  const [discardFailures, setDiscardFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const unknown = (operationId: string, at: string, text: string): RuntimeReceipt => ({
+    operationId, idempotencyKey: `${operationId}-key`, conversationId: "conversation_acknowledged", kind: "send", status: "failed",
+    text, at, revision: 3,
+    reason: "delivery was started by an earlier executor; whether it reached the recipient is unverified", resend: "verify-first",
+  });
+  const receipts = [unknown("unconfirmed-first", "2026-12-15T21:15:00.000Z", UNCONFIRMED_TEXT),
+    unknown("unconfirmed-second", "2026-12-15T21:13:00.000Z", "Which tests did the last run skip?")];
+  const acknowledge = () => setAcknowledged((current) => {
+    const next = receipts.find((receipt) => !current.has(receipt.operationId));
+    return next ? new Set([...current, next.operationId]) : current;
+  });
+  return (
+    <div data-evidence-case="unconfirmed-acknowledged" data-acknowledged={acknowledged.size} className="flex h-dvh flex-col bg-canvas px-4 py-6 text-primary">
+      <div data-evidence-transcript className="my-3 flex min-h-0 flex-1 items-start justify-start overflow-hidden">
+        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface border border-border px-4 py-2.5">Ready for the next task.</div>
+      </div>
+      <div className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
+        isMobile ? "max-h-[min(38dvh,20rem)] py-1.5" : "max-h-[40%] py-2"}`}>
+        <ComposerBar
+          composer={composer}
+          placeholder={t("composer.placeholderSend")}
+          textareaAriaLabel={t("composer.sendStructuredAria")}
+          imageAriaLabel={t("composer.addAttachments")}
+          leftSlot={null}
+          sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
+          sendLabelIdle={t("composer.sendToAgent")}
+          sendLabelRecording={t("composer.sendToAgent")}
+          sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+          showImage
+          rowControls={isMobile ? undefined : (
+            <span className="flex min-w-0 items-center gap-1"><span ref={setChipSlot} data-receipts-chip-slot="" className="contents" /></span>
+          )}
+          statusLine={isMobile ? (
+            <div data-composer-status-line="" hidden={receiptsOpen} className="flex min-h-11 min-w-0 items-center gap-1">
+              <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
+            </div>
+          ) : undefined}
+          receiptsHidden={!receiptsDrawn}
+          receiptsMinHeight={receiptsOpen ? receiptsFirstRowSpace : null}
+          receipts={<RuntimeComposerReceipts receipts={receipts} acknowledged={acknowledged} discardFailures={discardFailures}
+            onRetry={() => {}} onEdit={() => {}} onDiscard={() => {}}
+            chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn}
+            onFirstRowSpace={setReceiptsFirstRowSpace} />}
+        />
+      </div>
+      <button type="button" data-fail-discard className="sr-only"
+        onClick={() => setDiscardFailures(new Map([["unconfirmed-first", t("composer.deliveryDiscardFailed")]]))}>Fail discard</button>
+      <button type="button" data-acknowledge className="sr-only" onClick={acknowledge}>Acknowledge</button>
+    </div>
+  );
+}
+
 /** What the transcript and the launch have told the pill, per fixture file. */
 const MODEL_FACE_FILES: Record<string, Partial<FileEntry>> = {
   /* A stage launched on Luna that the board has not scanned yet: no observed model, the launch's own. */
@@ -1897,6 +1975,7 @@ function Fixture({ id }: { id: ConversationWindowCase }) {
   if (id === "delivery-settlement") return <DeliverySettlementFixture />;
   if (id === "delivery-check-card") return <DeliveryCheckCardFixture />;
   if (id === "consumed-delivery") return <ConsumedDeliveryFixture />;
+  if (id === "unconfirmed-acknowledged") return <UnconfirmedAcknowledgedFixture />;
   if (id === "runtime-model-face") return <RuntimeModelFaceFixture />;
   if (id === "runtime-model-face-headers") return <RuntimeModelFaceHeadersFixture />;
   if (id === "agent-images") return <AgentImagesFixture />;
