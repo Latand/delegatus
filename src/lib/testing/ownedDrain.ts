@@ -1,6 +1,8 @@
 /** How long every owned-process check waits for recorded processes to finish
  * leaving before it reports them. The preload's cgroup check, the portable
- * guardians and the service runner share it, so each judges a process that is
+ * guardians and the service runner share it, and the worker entry's subreaper
+ * verdict (`scripts/check-worker-entry.py`) holds the same value in seconds,
+ * so each judges a process that is
  * still acting on its teardown signal, or ending because it saw its owner go,
  * the same way. A process still running after it is a survivor. */
 export const OWNED_PROCESS_DRAIN_MS = 3_000;
