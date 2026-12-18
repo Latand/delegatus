@@ -14,7 +14,7 @@
  *   1. require()s every compiled Next server runtime and every bundle this
  *      repository builds into `.next/server`, each reported by name; and
  *   2. starts the served application the way `package.json` starts it, on an
- *      ephemeral loopback port, and requires `GET /` to answer 200.
+ *      unused loopback port, and requires `GET /` to answer 200.
  *
  * The interpreter under test is the one this script runs under, so it is
  * exercised by being used rather than named in a flag:
@@ -22,11 +22,12 @@
  *   bun scripts/verify-viewer-runtime.ts        # this bun serves the build
  *
  * Nothing it touches is shared: the loads and the server both run against a
- * private HOME, config, state and temporary directory removed on exit, on a
- * port the kernel hands out. It never binds the stable port and never reads
- * the operator's state directory. `verify-runtime-host.ts` is the other half —
- * the process that owns the stable listener — and the two together are what a
- * Bun pin has to survive before it is proposed for promotion.
+ * private HOME, config, state and temporary directory removed on exit, on an
+ * unused port outside the kernel's ephemeral range. It never binds the stable
+ * port and never reads the operator's state directory. `verify-runtime-host.ts`
+ * is the other half — the process that owns the stable listener — and the two
+ * together are what a Bun pin has to survive before it is proposed for
+ * promotion.
  *
  * Exit status is the verdict; the evidence is printed as JSON.
  */
@@ -157,17 +158,61 @@ export function loadServedRuntimeModules(root: string): ViewerModuleFailure[] {
   return failures;
 }
 
-/** An unused loopback port, claimed and released so the server can bind it. */
-function freePort(): Promise<number> {
+/** The ports the kernel hands to `bind(0)` and outgoing connections. Other
+ *  platforms default to the IANA dynamic range. */
+export function ephemeralPortRange(): [number, number] {
+  if (process.platform === "linux") {
+    try {
+      const [low, high] = fs.readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8").trim().split(/\s+/).map(Number);
+      if (Number.isSafeInteger(low) && Number.isSafeInteger(high) && low >= 1 && low <= high && high <= 65_535) return [low, high];
+    } catch { /* fall through to the dynamic range */ }
+  }
+  return [49_152, 65_535];
+}
+
+/** The lowest port the served probe chooses by itself. */
+export const SERVED_PORT_FLOOR = 20_000;
+
+/** Whether a loopback listener can take `port` now; 0 asks the kernel for one. */
+function claimLoopbackPort(port: number): Promise<number | null> {
   return new Promise((resolve, reject) => {
     const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "EADDRINUSE" || error.code === "EACCES") resolve(null);
+      else reject(error);
+    });
+    probe.listen(port, "127.0.0.1", () => {
       const address = probe.address();
-      if (!address || typeof address === "string") return reject(new Error("no ephemeral port was assigned"));
+      if (!address || typeof address === "string") return reject(new Error("no loopback port was assigned"));
       probe.close(() => resolve(address.port));
     });
   });
+}
+
+/**
+ * A free loopback port for the served probe, chosen outside the ephemeral
+ * range. The port is released before the server starts, and the owned runner
+ * that starts it opens its check broker on `127.0.0.1:0` in that gap. A port
+ * from the ephemeral range could go to that broker, and the readiness `GET /`
+ * then reached the broker's JSON socket (CI run 49270469918). `bind(0)` never
+ * returns a port outside the range. Candidates start at SERVED_PORT_FLOOR, above the stable port and
+ * the ports services are usually configured on. A host whose range leaves no
+ * such port has the kernel pick one, as before.
+ */
+export async function servedProbePort(range = ephemeralPortRange(), random = Math.random): Promise<number> {
+  const [low, high] = range;
+  const below = Math.max(0, low - SERVED_PORT_FLOOR);
+  const above = Math.max(high + 1, SERVED_PORT_FLOOR);
+  const outside = below + Math.max(0, 65_536 - above);
+  for (let attempt = 0; outside > 0 && attempt < 64; attempt++) {
+    const index = Math.min(outside - 1, Math.floor(random() * outside));
+    const port = index < below ? SERVED_PORT_FLOOR + index : above + index - below;
+    if (await claimLoopbackPort(port) === port) return port;
+  }
+  if (outside > 0) throw new Error(`no free loopback port outside the ephemeral range ${low}-${high} after 64 attempts`);
+  const port = await claimLoopbackPort(0);
+  if (port === null) throw new Error("no ephemeral loopback port was assigned");
+  return port;
 }
 
 /**
@@ -432,7 +477,7 @@ export async function verifyBuiltCodexSocket(root: string): Promise<{ ok: boolea
  * accepting one before reading is the mistake that let a 500 pass for a page.
  */
 async function serveOnce(root: string, sandbox: string): Promise<{ status: number; bytes: number; readyMs: number; log: string[]; detail?: string }> {
-  const port = await freePort();
+  const port = await servedProbePort();
   const origin = `http://127.0.0.1:${port}`;
   const fixtureEnvironment = await provisioningFixtureEnvironment(sandbox, sandboxEnvironment(sandbox));
   const contained = process.platform === "linux" && (Boolean(process.env.LLV_OWNED_TEST_RUN_CGROUP)
