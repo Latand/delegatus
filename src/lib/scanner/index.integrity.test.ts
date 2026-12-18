@@ -4,10 +4,10 @@ import os from "node:os";
 import path from "node:path";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "delegatus-scan-integrity-"));
-const previousEnvironment = Object.fromEntries(["LLV_STATE_DIR", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "TMPDIR"].map((key) => [key, process.env[key]]));
+const previousEnvironment = Object.fromEntries(["LLV_STATE_DIR", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "DELEGATUS_CODEX_HOME", "DELEGATUS_CLAUDE_HOME", "TMPDIR"].map((key) => [key, process.env[key]]));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
+process.env.DELEGATUS_CLAUDE_HOME = process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
 process.env.TMPDIR = path.join(sandbox, "tmp");
 const sessions = path.join(process.env.LLV_CODEX_HOME, "sessions");
 fs.mkdirSync(sessions, { recursive: true });

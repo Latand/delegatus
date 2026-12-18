@@ -2,7 +2,7 @@ import { cancelSendFailureNotice, recordSendFailureNotice } from "./sendFailureN
 import { yieldToRuntime } from "@/lib/cooperative";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { ownsItsSettlement, type AgentRegistry, type DeliveryOperationOwner, type RegistryFile } from "@/lib/agent/registry";
+import type { AgentRegistry, DeliveryOperationOwner, RegistryFile } from "@/lib/agent/registry";
 import { archivedOwnersEndedSince, hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { DELIVERY_RECOVERY_INTERVAL_MS } from "@/lib/runtime/deliveryRecoverySignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -11,7 +11,7 @@ import { actingOperation } from "@/lib/deliveryActuation";
 
 import type { DeliveryProgressRecord, DeliveryProgressSink } from "./deliveryProgress";
 import { ACTIVE_DELIVERY_PHASES, type DeliveryWaitReason } from "./deliveryWaitReason";
-import { sendReceiptFor, settlementDeadlineForRow } from "./sendSettlement";
+import { openReservations, openSettlementOwners, sendReceiptFor, settlementDeadlineForRow } from "./sendSettlement";
 
 /**
  * The one writer of an accepted send's progress record before the runtime
@@ -296,8 +296,7 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
     return presence === "absent";
   };
   /* Open work is never archived: only hot rows can be open (#2761). */
-  for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
-    if (delivery.state !== "held" && delivery.state !== "assigned" && delivery.state !== "delivery-uncertain") continue;
+  for (const delivery of openReservations(file)) {
     yield;
     const operationId = delivery.command.operationId;
     if (!operationId || !missing(operationId)) continue;
@@ -307,8 +306,8 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
       sinceMs: Date.parse(delivery.createdAt),
     });
   }
-  for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
-    if (!ownsItsSettlement(owner) || owner.terminalState !== null || !missing(operationId)) continue;
+  for (const [operationId, owner] of openSettlementOwners(file)) {
+    if (!missing(operationId)) continue;
     yield;
     recordDirectWait(progress, registry, owner, { reason: "checking", detail: RESTORED_DETAIL, sinceMs: Date.parse(owner.createdAt) });
   }

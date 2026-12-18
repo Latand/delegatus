@@ -851,7 +851,7 @@ test("original-key recovery follows the journal winner while canonical evidence 
     });
     let mcpRegistry = active.registry;
     const mcp = viewerMcpRecoverableTools({ sendSettlementPorts: () => ({ registry: mcpRegistry, client: active.client }) } as never);
-    const mcpBinding = { toolName: "send_message", downstreamKey: binding.clientMessageId, target: { identity: binding.conversationId } } as never;
+    const mcpBinding = { toolName: "send_message", caller: { conversationId: null }, downstreamKey: binding.clientMessageId, target: { identity: binding.conversationId } } as never;
     expect(await mcp.send_message!.recover!(mcpBinding, { legacy: false })).toMatchObject({
       outcome: "settled", reason: "delivery-discarded", facts: { state: "failed", resend: "verify-first", duplicateRisk: true },
     });
@@ -898,7 +898,7 @@ test("original-key recovery keeps canonical delivery when acknowledgement won fi
     expect(sendReceiptFor(active.registry.readOnlySnapshot(), operationId)).toMatchObject({ state: "failed", reason: SEND_UNVERIFIED_REASON });
     let mcpRegistry = active.registry;
     const mcp = viewerMcpRecoverableTools({ sendSettlementPorts: () => ({ registry: mcpRegistry, client: active.client }) } as never);
-    const mcpBinding = { toolName: "send_message", downstreamKey: "ack-canonical-key", target: { identity: active.conversationId } } as never;
+    const mcpBinding = { toolName: "send_message", caller: { conversationId: null }, downstreamKey: "ack-canonical-key", target: { identity: active.conversationId } } as never;
     expect(await mcp.send_message!.recover!(mcpBinding, { legacy: false })).toMatchObject({
       outcome: "settled", facts: { state: "delivered", resend: "not-needed", duplicateRisk: false },
     });
@@ -937,7 +937,7 @@ test("original-key recovery cannot report canonical delivery when journal arbitr
     }
     const mcp = viewerMcpRecoverableTools({ sendSettlementPorts: () => ({ registry: active.registry, client: unavailable }) } as never);
     expect(await mcp.send_message!.recover!({
-      toolName: "send_message", downstreamKey: "unavailable-canonical-key", target: { identity: active.conversationId },
+      toolName: "send_message", caller: { conversationId: null }, downstreamKey: "unavailable-canonical-key", target: { identity: active.conversationId },
     } as never, { legacy: false })).toMatchObject({
       outcome: "settled", facts: { state: "failed", resend: "verify-first", duplicateRisk: true },
       reason: expect.stringContaining("current runtime answer could not be read"),
