@@ -73,16 +73,17 @@ function unescapeMountPoint(value: string): string {
 }
 
 /**
- * The Windows drives under `mountRoot` that are mounted (a mount point in
- * `mounts`, the text of a mount table) and readable by this process, as
- * `<mountRoot><letter>`, alphabetical. One stat and one access check per
- * mounted letter; nothing is listed.
+ * The Windows drives under `mountRoot` with a 9p or drvfs mount in `mounts`
+ * and readable by this process, as `<mountRoot><letter>`, alphabetical.
+ * One stat and one access check per matching mount point.
  */
 export function listWindowsDrives(mountRoot: string, mounts: string): string[] {
   const points = new Set<string>();
   for (const line of mounts.split("\n")) {
-    const target = line.split(" ")[1];
-    if (target) points.add(unescapeMountPoint(target).replace(/(.)\/+$/, "$1"));
+    const [, target, filesystem] = line.split(" ");
+    if (target && (filesystem === "9p" || filesystem === "drvfs")) {
+      points.add(unescapeMountPoint(target).replace(/(.)\/+$/, "$1"));
+    }
   }
   const drives: string[] = [];
   for (let code = 97; code <= 122; code += 1) {
@@ -121,7 +122,7 @@ export function runWslpath(value: string, options: { command?: string; timeoutMs
       execFile(
         options.command ?? "wslpath",
         ["-u", value],
-        { timeout: options.timeoutMs ?? WSLPATH_TIMEOUT_MS, encoding: "utf8", windowsHide: true },
+        { timeout: options.timeoutMs ?? WSLPATH_TIMEOUT_MS, killSignal: "SIGKILL", encoding: "utf8", windowsHide: true },
         (error, stdout) => {
           const answer = String(stdout ?? "").trim();
           resolve(!error && answer.startsWith("/") && !answer.includes("\n") ? answer : null);
