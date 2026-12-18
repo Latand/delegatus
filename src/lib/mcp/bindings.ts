@@ -2911,8 +2911,12 @@ function inferredPipelineSource(dependencies: ViewerMcpDomainDependencies): stri
     ? lookup.conversation(authority.conversationId as `conversation_${string}`) : null;
   const generations = conversation?.generations.filter(row => row.path === receipt?.artifactPath) ?? [];
   const current = conversation?.generations.at(-1);
-  const entries = receipt?.key ? Object.values(snapshot.entries).filter(row => row.artifactPath === receipt.artifactPath
-    && row.key.engine === receipt.key!.engine && row.key.sessionId === receipt.key!.sessionId) : [];
+  // Keep the cardinality check, including duplicate entries. Enumerating the
+  // snapshot here would decode every archived entry on each admission check.
+  const entries = receipt?.key && receipt.artifactPath
+    ? registryRowsMatching(snapshot, "entries", "artifactPath", receipt.artifactPath).filter(row =>
+      row.artifactPath === receipt.artifactPath && row.key.engine === receipt.key!.engine && row.key.sessionId === receipt.key!.sessionId)
+    : [];
   if (!receipt || !conversation || !receipt.conversationId || lookup.canonicalConversationId(receipt.conversationId) !== conversation.id
     || entries.length !== 1 || conversation.engine !== receipt.key?.engine
     || generations.length !== 1 || !generations[0]?.path || !current?.path || current.archivedAt) {
