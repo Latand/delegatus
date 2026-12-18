@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
+import net from "node:net";
 import { EventEmitter } from "node:events";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
@@ -19,6 +20,9 @@ import {
   verifyViewerRuntime,
   hasBuiltPipelineRoute,
   collector,
+  ephemeralPortRange,
+  servedProbePort,
+  SERVED_PORT_FLOOR,
 } from "./verify-viewer-runtime";
 import { isOperatorOwnedDirectory, setStateOwnershipPathsForTests } from "../src/lib/stateOwnership";
 import { recordProvisionFixtureEvent, waitForProvisionFixtureReply } from "../src/lib/pipelines/provisionFixtureSupervisor";
@@ -104,6 +108,90 @@ test("verification of a directory with no build fails, and says that is what hap
   expect(report.modules.probed).toBe(0);
   expect(report.served).toBeNull();
 });
+
+/** A loopback listener the test holds open, on a port the kernel picks. */
+async function heldLoopbackPort(): Promise<{ port: number; close: () => Promise<void> }> {
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  return { port: (server.address() as net.AddressInfo).port, close: () => new Promise(resolve => server.close(() => resolve())) };
+}
+
+test("the served probe takes a free port above the floor and outside the kernel's ephemeral range", async () => {
+  const [low, high] = ephemeralPortRange();
+  const port = await servedProbePort();
+  expect(port).toBeGreaterThanOrEqual(SERVED_PORT_FLOOR);
+  expect(port < low || port > high).toBe(true);
+});
+
+test("the served probe passes over a port another listener holds", async () => {
+  const held = await heldLoopbackPort();
+  try {
+    // Only ports from the held one upward are candidates; the first pick is the held port.
+    let picks = 0;
+    const port = await servedProbePort([SERVED_PORT_FLOOR, held.port - 1], () => picks++ === 0 ? 0 : Math.random());
+    expect(picks).toBeGreaterThan(1);
+    expect(port).not.toBe(held.port);
+    expect(port).toBeGreaterThan(held.port);
+  } finally { await held.close(); }
+});
+
+test("the served probe refuses when every pick outside the ephemeral range is taken", async () => {
+  const held = await heldLoopbackPort();
+  try {
+    await expect(servedProbePort([SERVED_PORT_FLOOR, held.port - 1], () => 0)).rejects.toThrow("no free loopback port outside the ephemeral range");
+  } finally { await held.close(); }
+});
+
+test("a host whose ephemeral range leaves no port above the floor gets a kernel-assigned port", async () => {
+  for (const range of [[1_024, 65_535], [SERVED_PORT_FLOOR, 65_535]] as [number, number][]) {
+    const port = await servedProbePort(range, () => { throw new Error("no candidate should be drawn"); });
+    expect(port).toBeGreaterThan(0);
+  }
+});
+
+/* CI 49270469918 and 49925322536: the probe released its port, the owned
+   runner's check broker then bound 127.0.0.1:0 and the kernel handed it the
+   same port, so the readiness GET reached the broker's JSON socket. A network
+   namespace with a two-port ephemeral range makes that hand-out certain. */
+const userNetworkNamespace = process.platform === "linux"
+  && spawnSync("unshare", ["-rn", "sh", "-c", "echo '40000 40001' > /proc/sys/net/ipv4/ip_local_port_range"], { stdio: "ignore" }).status === 0;
+test.skipIf(!userNetworkNamespace)("a check broker that starts after the served probe released its port cannot be handed that port", () => {
+  const root = fixtureRoot([]);
+  const script = path.join(root, "collision.ts");
+  fs.writeFileSync(script, `
+    import net from "node:net";
+    import { servedProbePort } from ${JSON.stringify(path.join(import.meta.dir, "verify-viewer-runtime.ts"))};
+    import { startCheckBroker } from ${JSON.stringify(path.join(import.meta.dir, "check-worker-broker.ts"))};
+    const listen = (port: number) => new Promise<net.Server>((resolve, reject) => {
+      const server = net.createServer(); server.once("error", reject); server.listen(port, "127.0.0.1", () => resolve(server));
+    });
+    const release = (server: net.Server) => new Promise<number>(resolve => {
+      const { port } = server.address() as net.AddressInfo; server.close(() => resolve(port));
+    });
+    const brokerPort = (broker: { address: string }) => JSON.parse(broker.address).port as number;
+    // Hold 40000, so 40001 is the only port bind(0) can hand out.
+    const other = await listen(40000);
+    const served = await servedProbePort();
+    const first = await startCheckBroker();
+    const fixed = { served, broker: brokerPort(first) };
+    await first.close();
+    // Known-bad control: the previous selection, a kernel-assigned port released before the broker starts.
+    const released = await release(await listen(0));
+    const second = await startCheckBroker();
+    const control = { served: released, broker: brokerPort(second) };
+    await second.close(); other.close();
+    console.log(JSON.stringify({ fixed, control }));
+  `);
+  const result = spawnSync("unshare", ["-rn", "sh", "-c", "echo '40000 40001' > /proc/sys/net/ipv4/ip_local_port_range && exec \"$0\" \"$1\"", process.execPath, script], {
+    cwd: root, encoding: "utf8", timeout: 20_000,
+  });
+  expect(result.status, result.stderr).toBe(0);
+  const { fixed, control } = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+  expect(control).toEqual({ served: 40001, broker: 40001 });
+  expect(fixed.broker).toBe(40001);
+  expect(fixed.served).toBeGreaterThanOrEqual(SERVED_PORT_FLOOR);
+  expect([40000, 40001]).not.toContain(fixed.served);
+}, 30_000);
 
 test("a sandbox made inside the installation's own state tree is not read as the operator's", () => {
   /* A stage's scratch directory lives under the state tree, so its TMPDIR is
