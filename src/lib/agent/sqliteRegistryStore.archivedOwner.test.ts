@@ -431,3 +431,32 @@ test("the archive sweep advances after confirmation and opens a new range after 
   expect(store.startupFallbackSweep("journal-a")!.keys).toEqual([]);
   expect(store.startupFallbackSweep("journal-b")!.keys).toHaveLength(10);
 });
+
+test("pending delivery indexes keep the prepared view across a peer settlement and include legacy reservations", async () => {
+  const data = buildRegistryPerformanceDataset(directory(), scaledRegistryPerformanceShape(0.01));
+  const db = new Database(data.filename);
+  const id = data.pendingDeliveryIds[0]!;
+  try {
+    db.query("UPDATE registry_rows SET value_json=json_remove(value_json,'$.state') WHERE collection='heldDeliveries' AND row_key=?").run(id);
+    const store = new SqliteAgentRegistryStore(data.filename, {
+      initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+    });
+    stores.push(store);
+    const before = (await store.prepareReadOnlySnapshot()).file;
+    const operationId = before.heldDeliveries[id]!.command.operationId;
+    const reservations = (file: RegistryFile) => registryHotKeysMatching(file, "heldDeliveries", "state", ["assigned", "held", "delivery-uncertain"]);
+    const owners = (file: RegistryFile) => registryHotKeysMatching(file, "deliveryOperationOwners", "custodyState", "pending");
+    expect(reservations(before)).toContain(id);
+    expect(owners(before)).toContain(operationId);
+    db.transaction(() => {
+      db.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.state','delivered') WHERE collection='heldDeliveries' AND row_key=?").run(id);
+      db.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.terminalState','delivered') WHERE collection='deliveryOperationOwners' AND row_key=?").run(operationId);
+    })();
+    expect(reservations(before)).toContain(id);
+    expect(owners(before)).toContain(operationId);
+    const after = (await store.prepareReadOnlySnapshot()).file;
+    expect(reservations(after)).not.toContain(id);
+    expect(owners(after)).not.toContain(operationId);
+    expect(reservations(after)).toContain(data.uncertainDeliveryIds[0]!);
+  } finally { db.close(); }
+});
