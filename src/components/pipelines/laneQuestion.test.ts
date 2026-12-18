@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 import { laneAnswerDelivery, laneQuestion } from "./laneQuestion";
+import { stageChipState } from "./pipelineModel";
 
 /* Which `needs_decision` stops the board answers with a text (#5088), and
    where an accepted answer stands until its stage starts. */
@@ -69,6 +70,19 @@ describe("laneAnswerDelivery", () => {
     expect(laneAnswerDelivery(answered("running"))).toBeNull();
     /* A paused lane still holds the answer, waiting. */
     expect(laneAnswerDelivery(answered("pending", { state: "paused" }))?.state).toBe("waiting");
+  });
+
+  test("the stage's chip waits while its continuation has not launched, and runs once it spawns", () => {
+    const at = (state: string) => {
+      const p = answered(state, { cursor: { stageId: "build", state: "pending" } });
+      return stageChipState(p, p.stages[0]!);
+    };
+    expect(at("pending")).toBe("pending");
+    expect(at("spawning")).toBe("running");
+    /* A pending attempt no answer created keeps the running chip it always had. */
+    const plain = answered("pending", { cursor: { stageId: "build", state: "pending" } });
+    delete (plain.runs[0]!.attempts[1] as { decisionAnswerId?: string }).decisionAnswerId;
+    expect(stageChipState(plain, plain.stages[0]!)).toBe("running");
   });
 
   test("an ended lane, no answer, or a later attempt after the continuation shows nothing", () => {

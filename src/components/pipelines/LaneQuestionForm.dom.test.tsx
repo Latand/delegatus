@@ -105,7 +105,7 @@ test("the question leads with its status, keeps the stage id in the tooltip and 
   const port = ports([read(parked())], [{ ok: true, pipeline: parked({ state: "running" }) }]);
   await mount(port);
   const status = $("[data-lane-question-status]")!;
-  expect(status.textContent).toBe("Чекає вашої відповіді · Збирач поставив питання");
+  expect(status.textContent).toBe("Чекає вашої відповіді");
   expect(status.getAttribute("title")).toBe("Етап build · спроба 1");
   expect($("[data-lane-question-text]")!.textContent).toBe(QUESTION);
   expect(port.reads).toEqual(["pl-installer"]);
@@ -219,7 +219,7 @@ test("an accepted answer says it waits for its stage, then that the stage is sta
   root = createRoot(host);
   await act(async () => root!.render(<LaneAnswerDeliveryLine pipeline={answered("pending")} nameOf={() => "Збирач"} />));
   const line = $("[data-lane-answer-delivery]")!;
-  expect(line.textContent).toBe("Відповідь чекає запуску · Збирач ще не стартував");
+  expect(line.textContent).toBe("Відповідь чекає запуску · Збирач ще не запустився");
   expect(line.getAttribute("title")).toBe("Запит board-answer-1 · спроба 2");
   await act(async () => root!.render(<LaneAnswerDeliveryLine pipeline={answered("spawning")} nameOf={() => "Збирач"} />));
   expect($("[data-lane-answer-delivery]")!.textContent).toBe("Відповідь доставляється · Збирач запускається з нею");

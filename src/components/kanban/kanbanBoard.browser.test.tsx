@@ -56055,12 +56055,31 @@ describe("a lane's question is answered from its card (#5088)", () => {
           });
           if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
           if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
-          if (!asked.status.startsWith(translate(lang, "laneQuestion.status", { stage: "\u0000" }).split("\u0000")[0]!)) failures.push(`${key} status «${asked.status}»`);
+          if (asked.status !== translate(lang, "laneQuestion.status")) failures.push(`${key} status «${asked.status}»`);
           if (asked.statusTitle !== translate(lang, "laneQuestion.tooltip", { id: "implement", attempt: 1 })) failures.push(`${key} status tooltip «${asked.statusTitle}»`);
           if (asked.text.length < 100) failures.push(`${key} question text «${asked.text}»`);
           if (!asked.inside) failures.push(`${key} the form leaves its card`);
           if (!asked.textWhole) failures.push(`${key} the question is clipped`);
           if (!asked.send) failures.push(`${key} an empty answer can be sent`);
+          /* The card's head leads with the operator's answer, amber, under the
+             stage's own name; the stop is said at most twice in the card, and
+             the question stands bare, so only the answer field reads as one. */
+          const head = await page.locator(lane).evaluate((element, stop) => {
+            const state = element.querySelector<HTMLElement>(".card-state")!;
+            const question = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
+            const style = getComputedStyle(question);
+            const visible = (element as HTMLElement).innerText;
+            return {
+              owner: state.dataset.cardState, words: state.querySelector<HTMLElement>(".card-state-words")!.innerText,
+              stops: visible.split(stop).length - 1,
+              rawId: /(^|[^\p{L}])implement([^\p{L}]|$)/u.test(visible),
+              questionBox: parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor),
+            };
+          }, translate(lang, "cardState.whyShort.question"));
+          if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain"))) failures.push(`${key} head «${head.words}» (${head.owner})`);
+          if (head.stops > 2) failures.push(`${key} the card says the question stop ${head.stops} times`);
+          if (head.rawId) failures.push(`${key} the raw stage id is visible`);
+          if (head.questionBox) failures.push(`${key} the question is drawn as a box`);
           await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
           await form.screenshot({ path: path.join(out, `${key}-1-question-form.png`) });
           const words = lang === "uk" ? "Так, випускайте без підпису." : "Yes, ship it unsigned.";
@@ -56104,6 +56123,14 @@ describe("a lane's question is answered from its card (#5088)", () => {
           if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
           /* The question it answered is past: the card no longer reports it under the delivery. */
           if (await page.locator(`${lane} [data-stage-report-status="needs_decision"]`).count() !== 0) failures.push(`${key} the past question's report stays under the delivery`);
+          /* While the answer waits for its launch nothing says the lane works: the head names the wait and no chip draws running. */
+          const waiting = await page.locator(lane).evaluate((element) => ({
+            owner: element.querySelector<HTMLElement>(".card-state")?.dataset.cardState ?? null,
+            words: element.querySelector<HTMLElement>(".card-state-words")?.innerText ?? "",
+            running: element.querySelectorAll(".pb-pill.st-running").length,
+          }));
+          if (waiting.owner !== "waiting" || waiting.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Implement" })) failures.push(`${key} delivery head «${waiting.words}» (${waiting.owner})`);
+          if (waiting.running) failures.push(`${key} ${waiting.running} chips draw running while the answer waits`);
           await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
           readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: patches.length, answer, refresh });
           if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);

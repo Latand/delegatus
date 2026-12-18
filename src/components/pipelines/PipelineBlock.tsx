@@ -1024,10 +1024,7 @@ function ScreenBlock(props: PipelineBlockProps & {
        amber and its state word; its mark keeps the stage's own shape. */
     const waitsOnYou = needs && stage.id === parked?.id;
     const isHeld = held(chip);
-    /* An accepted answer whose continuation has not launched (#5088): nothing
-       runs on the stage yet, so its row reads waiting beside the delivery line. */
-    const awaitsLaunch = isCurrent && deliveryHere && delivery?.state === "waiting";
-    const shown: StageChipState = isHeld || awaitsLaunch ? "pending" : chip.state;
+    const shown: StageChipState = isHeld ? "pending" : chip.state;
     /* Amber only where the operator answers; the orchestrator's stop takes its tone. */
     const tone = waitsOnYou ? (stopOwner === "seat" ? "seat" : stopOwner === "you" ? "needs" : STAGE_TONE[shown]) : STAGE_TONE[shown];
     const state = waitsOnYou || isHeld ? pipelineStateLabel(t, pipeline.state) : graphStateWord(t, shown);
@@ -1092,7 +1089,7 @@ function ScreenBlock(props: PipelineBlockProps & {
         key={stage.id}
         className={`pb-stage tone-${tone}${isCurrent ? " current" : ""}`}
         data-stage={stage.id}
-        data-stage-state={awaitsLaunch ? "pending" : chip.state}
+        data-stage-state={chip.state}
         data-stage-held={isHeld ? "1" : undefined}
         data-stage-rework={chip.rework ? "1" : undefined}
         data-stage-current={isCurrent ? "1" : undefined}

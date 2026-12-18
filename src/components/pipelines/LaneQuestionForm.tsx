@@ -30,7 +30,10 @@ import { laneAnswerDelivery, laneQuestion, type LaneQuestion } from "./laneQuest
  * and Refresh buttons to text.
  *
  * Its first line is the panel's one status line for the stop, and it carries
- * the question beneath it; the panel around it draws no second one.
+ * the question beneath it; the panel around it draws no second one. The line
+ * says only that the answer is awaited: the card's head and its chronology
+ * already say which stage asked. The question stands bare, as DecisionCard's
+ * questions do, so only the answer field reads as a field.
  */
 
 const FIELD = "min-h-16 w-full min-w-0 resize-y rounded-control border border-border bg-canvas px-2.5 py-1.5 text-body text-primary outline-none placeholder:text-muted focus:border-accent/60 [@media(pointer:coarse)]:min-h-20";
@@ -169,9 +172,9 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
       onClick={(event) => event.stopPropagation()}
     >
       <p data-lane-question-status="" title={tooltip} className="m-0 min-w-0 text-label font-semibold text-warning [overflow-wrap:anywhere]">
-        {t("laneQuestion.status", { stage: stageName })}
+        {t("laneQuestion.status")}
       </p>
-      {showText ? <p data-lane-question-text="" data-stage-question={question.stage.id} tabIndex={0} className="m-0 max-h-48 min-w-0 overflow-y-auto whitespace-pre-wrap rounded-control border border-border bg-sunken px-2.5 py-1.5 text-ui text-primary [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
+      {showText ? <p data-lane-question-text="" data-stage-question={question.stage.id} tabIndex={0} className="m-0 max-h-48 min-w-0 overflow-y-auto whitespace-pre-wrap text-ui text-primary [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
         {question.text}
       </p> : null}
       {phase.kind === "sent" ? null : (

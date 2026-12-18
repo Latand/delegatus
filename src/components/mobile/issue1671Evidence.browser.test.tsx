@@ -17052,6 +17052,22 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
         if (asked.title !== translate(lang, "laneQuestion.tooltip", { id: "design", attempt: 2 })) failures.push(`${key} tooltip «${asked.title}»`);
         if (!asked.inside) failures.push(`${key} the form leaves the screen`);
         if (asked.sendHeight < 44) failures.push(`${key} the answer button is ${asked.sendHeight} px tall`);
+        /* The screen's head names the answer the lane waits on, never «no reason given»; the question stands bare. */
+        const headOf = () => page.locator("[data-phone-task-body]").evaluate((body) => {
+          const state = body.querySelector<HTMLElement>(".card-state");
+          const motion = body.querySelector<HTMLElement>(".motion-line");
+          return { owner: state?.dataset.cardState ?? null, words: state?.querySelector<HTMLElement>(".card-state-words")?.innerText ?? motion?.innerText ?? "" };
+        });
+        const head = await headOf();
+        if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain")) || head.words.includes(translate(lang, "kanban.steps.defaultReason.stopped"))) failures.push(`${key} question head «${head.words}» (${head.owner})`);
+        const boxed = await form.locator("[data-lane-question-text]").evaluate((text) => {
+          const style = getComputedStyle(text);
+          return parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor);
+        });
+        if (boxed) failures.push(`${key} the question is drawn as a box`);
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-1-head.png`) });
+        await form.scrollIntoViewIfNeeded();
         await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
 
         const words = lang === "uk" ? "Компактне компонування." : "The compact layout.";
@@ -17085,8 +17101,13 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
         }), translate(lang, "kanban.graphState.running"));
         if (stageRow.state !== "pending" || stageRow.running || !stageRow.deliveryInside) failures.push(`${key} the waiting stage reads ${JSON.stringify(stageRow)}`);
         if (await page.locator(`${lane} [data-lane-answer-delivery]`).count() !== 1) failures.push(`${key} the delivery is said more than once`);
+        /* The head says the answer waits for its launch, as the row does: no working word. */
+        const waitingHead = await headOf();
+        if (waitingHead.owner !== "waiting" || waitingHead.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Design" })) failures.push(`${key} delivery head «${waitingHead.words}» (${waitingHead.owner})`);
         await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
-        readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: writes.length, stageRow });
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery-head.png`) });
+        readings.push({ key, status: asked.status, head: head.words, waitingHead: waitingHead.words, staleNote, delivery: await delivery.innerText(), writes: writes.length, stageRow });
         if (errors.length) failures.push(`${key} page errors: ${errors.join("; ")}`);
       } finally { await context.close(); }
     }
