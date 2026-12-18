@@ -55,6 +55,8 @@ export class TaskPageWorker {
   private jobs = new Set<Job>();
   private nextId = 0;
   private idle?: ReturnType<typeof setTimeout>;
+  /** Set by shutdown(); this instance never starts another process after it. */
+  private stopped = false;
   builds = 0;
   /** Worker processes started, and how many were retired over the memory limit. */
   starts = 0;
@@ -70,6 +72,10 @@ export class TaskPageWorker {
   }
   private submit(request: PageRequest | PrivacyRequest, filter?: FeedFilter): Promise<WorkResult> {
     const budgetMs = Math.min(this.runtime.timeoutMs ?? 60_000, privacyWorkTimeoutMs());
+    if (this.stopped) {
+      observePrivacyWorkerJob(budgetMs).emit("settled", "worker-shutdown");
+      return Promise.reject(unavailable("worker-shutdown"));
+    }
     if (this.jobs.size >= 16) {
       observePrivacyWorkerJob(budgetMs).emit("settled", "worker-queue-full");
       return Promise.reject(unavailable("worker-queue-full"));
@@ -102,6 +108,7 @@ export class TaskPageWorker {
         try {
           await this.waitForRetirement();
           if (job.settled) return;
+          if (this.stopped) throw unavailable("worker-shutdown");
           this.active = job;
           const worker = this.resident ?? this.start();
           clearTimeout(this.idle);
@@ -236,8 +243,12 @@ export class TaskPageWorker {
       the worker's process group (TERM, then KILL) before it exits, so this
       wait is bounded by that guardian. A caller that stopped waiting earlier
       would leave both running, and escalating to SIGKILL on the guardian
-      would orphan the worker's group (see endLeasedHelper). */
+      would orphan the worker's group (see endLeasedHelper).
+      Shutdown is final. A job submitted while it waits would otherwise start
+      a new process once the retired one closed, and the pool that drops this
+      instance afterwards would never stop that process. */
   async shutdown() {
+    this.stopped = true;
     for (const job of this.jobs) job.finish(unavailable("worker-shutdown"));
     if (this.resident) this.retire(this.resident);
     await this.closing; await this.tail;

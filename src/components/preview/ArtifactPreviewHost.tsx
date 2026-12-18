@@ -1,7 +1,7 @@
 "use client";
 
 import { Download, ExternalLink, FileWarning, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { classifyArtifact, type ArtifactKind } from "@/lib/artifact/classify";
@@ -27,11 +27,13 @@ import {
   withDownload,
   type ArtifactFailure,
   type ArtifactMeta,
+  type FileGrant,
 } from "./artifactResource";
 import { frameSource, HtmlPane, MarkdownPane } from "./DocumentPanes";
 import { ImagePane } from "./ImagePane";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { onArtifactPreview, type ArtifactPreviewSource } from "./previewBus";
+import { FileGrantContext } from "@/components/feed/fileGrant";
 import { TextPane } from "./TextPane";
 import { above, LAYER } from "@/components/layers";
 
@@ -93,6 +95,8 @@ interface OpenRequest {
   source?: ArtifactPreviewSource;
   /** `overlay`: painted above the modal dialog that opened it. */
   layer?: "overlay";
+  /** The task the link's feed or document read its files for. */
+  grant?: FileGrant;
   /** Bumps on every open so re-opening the same path restarts its load. */
   nonce: number;
   /** The open came from the `#a=` URL fragment (issue #884), not a clicked
@@ -171,6 +175,7 @@ export function ArtifactPreviewHost({ mobile }: { mobile: boolean }) {
           path: request.path,
           target: request.target ?? previewTarget(request.path),
           ...(request.source ? { source: request.source } : {}),
+          ...(request.grant ? { grant: request.grant } : {}),
           /* A link clicked inside the open document names no layer: the sheet
              keeps the one it has. */
           ...(request.layer ?? previous?.layer ? { layer: request.layer ?? previous?.layer } : {}),
@@ -272,7 +277,7 @@ function PreviewSheet({
     const settle = (meta: ArtifactMeta | null, failure: ArtifactFailure | null) => {
       if (!controller.signal.aborted) setLoaded({ request: open, meta, failure });
     };
-    void fetch(open.source?.metaUrl ?? artifactMetaUrl(open.target.path), { signal: controller.signal })
+    void fetch(open.source?.metaUrl ?? artifactMetaUrl(open.target.path, open.grant), { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) {
           settle(null, failureFromStatus(response.status));
@@ -319,9 +324,13 @@ function PreviewSheet({
 
   const target = open.target;
   /* The bytes' address: a committed file's own route, else `/api/artifact`. */
-  const contentUrl = open.source?.contentUrl ?? artifactContentUrl(target.path);
+  const contentUrl = open.source?.contentUrl ?? artifactContentUrl(target.path, { grant: open.grant });
   const layerZ = open.layer === "overlay" ? LAYER.overlay : above("reader");
   const doc = documentKind(target.path);
+  const documentGrant = useMemo<FileGrant | null>(
+    () => (open.grant && !open.source ? { taskId: open.grant.taskId, from: doc === "markdown" ? target.path : null } : null),
+    [open.grant, open.source, doc, target.path],
+  );
   const name = meta?.name ?? artifactBasename(target.path);
   const kind = meta?.kind ?? classifyArtifact(target.path)?.kind ?? null;
   const state = failure ?? (meta ? "ready" : "loading");
@@ -434,7 +443,7 @@ function PreviewSheet({
         {meta && failure !== "missing" && failure !== "denied" ? (
           <>
             {!meta.frameOnly ? <a
-              href={open.source ? withDownload(open.source.contentUrl) : artifactContentUrl(target.path, { download: true })}
+              href={open.source ? withDownload(open.source.contentUrl) : artifactContentUrl(target.path, { download: true, grant: open.grant })}
               download={name}
               aria-label={t("preview.download")}
               title={t("preview.download")}
@@ -466,7 +475,9 @@ function PreviewSheet({
           <X className={mobile ? "h-5 w-5" : "h-4 w-4"} aria-hidden />
         </button>
       </div>
-      {body}
+      {/* A local Markdown document lends its own links and pictures to the
+          task it was opened for. */}
+      <FileGrantContext.Provider value={documentGrant}>{body}</FileGrantContext.Provider>
     </div>
     </>,
     document.body,

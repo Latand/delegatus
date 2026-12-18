@@ -40,8 +40,10 @@ export async function startCheckBroker(caller?: ProcessIdentity) {
         const target = signalSandboxContext() ? request.pid : request.hostPid ?? request.pid;
         if (request.kind === "slot") {
           const worker = verifyWorker(request.pid, request.hostPid);
-          if (typeof request.directory !== "string" || !path.isAbsolute(request.directory)
-            || typeof request.slots !== "string" || !/^[1-9]\d*$/.test(request.slots)) throw new Error("invalid slot reuse policy");
+          if (typeof request.directory !== "string" || !path.posix.isAbsolute(request.directory)) {
+            throw new Error("LLV_GATE_LOCK_DIR must be an absolute path");
+          }
+          if (typeof request.slots !== "string" || !/^[1-9]\d*$/.test(request.slots)) throw new Error("invalid slot reuse policy");
           const reused = !!providedSlot && request.lease === providedSlot.lease && !!inheritedCpuSlot({ ...providedSlot.env,
             LLV_GATE_LOCK_DIR: request.directory, LLV_GATE_SLOTS: request.slots });
           const current = verifyWorker(request.pid, request.hostPid);

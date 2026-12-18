@@ -4,5 +4,6 @@
   "publicationCpuAdmission": 1,
   "publicationQueueResume": 1,
   "publicationQueueRegistration": 1,
-  "publicationPrivacyAdmission": 1
+  "publicationPrivacyAdmission": 1,
+  "publicationRunnerRoute": 1
 }
