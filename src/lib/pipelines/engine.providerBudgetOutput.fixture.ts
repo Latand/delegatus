@@ -96,7 +96,15 @@ export function registerProviderOutputBudgetCases(
           await patchPipeline(loadPipelines()[0]!.id, { action: "pause" }, f.h.ports);
           await patchPipeline(loadPipelines()[0]!.id, { action: "resume" }, f.h.ports);
         }
-        while (f.now() < Date.parse("2026-10-05T23:05:00Z")) { f.advance(30_000); await tickPipelines([], { ...f.h.ports }); }
+        // Wait out the second reset in five-minute ticks, then 30 s ticks from
+        // shortly before it. A 30 s tick for the whole wait (about 490 ticks
+        // for operator-refused) overran the case deadline, and the loop the
+        // timeout abandoned kept ticking into the next case's cleaned state.
+        const fineFrom = secondReset * 1000 - 5 * 60_000;
+        while (f.now() < Date.parse("2026-10-05T23:05:00Z")) {
+          f.advance(f.now() < fineFrom ? Math.min(5 * 60_000, fineFrom - f.now()) : 30_000);
+          await tickPipelines([], { ...f.h.ports });
+        }
         const owed = !["reply-after", "control-after", "operator-refused"].includes(activity);
         expect({ sends: f.sends.length, state: loadPipelines()[0]!.state, detail: loadPipelines()[0]!.stateDetail?.split("\n")[0] ?? null })
           .toMatchObject(owed ? { sends: 1, state: "running" } : activity === "reply-after" ? { sends: 0 } : { sends: 0, state: "needs_decision" });
