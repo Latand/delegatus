@@ -136,7 +136,7 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
           // The Viewer stamps its preparer as it spawns it (git.ts). Each wrapper
           // here execs in place, as systemd-run --scope and the Bun shims do.
           const onSpawn = recordLaunch && !forged && name === "first"
-            ? (pid: number) => { stamps.push(stampPublicationPreparer(pid, env.LLV_GATE_PUBLICATION_ID, env, publication.dir)); } : undefined;
+            ? (pid: number) => { stamps.push(stampPublicationPreparer(pid, env.LLV_GATE_PUBLICATION_ID, env)); } : undefined;
           pending.push(Promise.resolve(realExec("bash", ["-c", 'echo "$$" > "$CPU_SLOT_ROOT_PID"; exec "$@" 2>"$CPU_SLOT_STDERR"', "publication-fixture", ...command], publication.dir, env, { timeoutMs: 30_000, signal: control.signal, onSpawn }))
             .then(result => { outcome = result; return result; }));
         } finally {
@@ -313,7 +313,7 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
           }
           expect(launchRows().map(row => row.operation)).toEqual(["peer", "first", "first", "first"]);
           await drains("a legacy drain under forged launch records");
-          const stamp = stampPublicationPreparer(root, "first", firstRun.env, first.dir);
+          const stamp = stampPublicationPreparer(root, "first", firstRun.env);
           stamps.push(stamp);
           await stamp.recorded;
           // The genuine record replaces the row for the same process and prunes

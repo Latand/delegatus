@@ -1379,7 +1379,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       }
       // A publisher that reserved machine admission before opening Git holds it
       // until Git exits. The fresh scan takes its nested lock in private scratch.
-      if (process.env.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED === "1") privacyEnv.LLV_GATE_LOCK_DIR = sandbox;
+      if (process.env.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED === "1") privacyEnv.LLV_GATE_LOCK_DIR = path.resolve(sandbox);
       const privacy = publicationPrivacyFiles(privacyEnv);
       await runSteps(mode, steps.filter(step => step.name === "privacy"), options);
       assertPublicationInputs("privacy checks", privacy);

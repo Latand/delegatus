@@ -142,6 +142,9 @@ function packageCaches(source: NodeJS.ProcessEnv, runnerHome: string) {
 export function commandEnvironment(dir: string, manifest: Manifest, source: NodeJS.ProcessEnv, budget: { remainingMs?: number; receivedAt: number } = { receivedAt: Date.now() }): Record<string, string> {
   const runnerHome = home();
   const settings = readEnvFile(path.join(runnerHome, ".gate-runner.env"));
+  if (settings.LLV_GATE_LOCK_DIR && !path.posix.isAbsolute(settings.LLV_GATE_LOCK_DIR)) {
+    throw new Error("LLV_GATE_LOCK_DIR must be an absolute path");
+  }
   // File workers isolate HOME and XDG again. Pin the runner's package
   // cache paths while the machine environment is still available.
   const env: Record<string, string> = { ...manifest.env, ...settings, ...packageCaches({ ...source, ...settings }, runnerHome) };
