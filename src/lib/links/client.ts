@@ -231,13 +231,15 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const outboundAgents = linked.size && agentCapable.has(id) ? await agentPart(`peer:${id}`, agentState.pushed, linked, agentState.pushOffset) : null;
       const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
-      const sm: SeatMessagePart = messagesAgreed && !send && remoteTotal === null
-        ? await linkStoreStep("seat-part", () => { stillLinked(); return seatMessagesPart(linkedPeer("peer", id)); }) : { v: 1 };
+      const seatExchange: ReturnType<typeof seatMessagesPart> = messagesAgreed && !send && remoteTotal === null
+        ? await linkStoreStep("seat-part", () => { stillLinked(); return seatMessagesPart(linkedPeer("peer", id)); })
+        : { sm: { v: 1 } };
+      const { sm } = seatExchange;
       stillLinked();
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
-      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, sm, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
+      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
         ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
@@ -283,7 +285,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         messageMoved += await linkStoreStep("seat-messages", () => {
           stillLinked();
           const link = linkedPeer("peer", id);
-          return link ? acceptSeatMessages(link, messages) : 0;
+          return link ? acceptSeatMessages(link, messages, answer.body.smAuthors) : 0;
         });
         for (const message of sm.out ?? []) offeredMessages.add(message.id);
         if (sm.out?.length || sm.ack?.length || messages.out?.length || messages.ack?.length) messageMoved++;
