@@ -363,6 +363,45 @@ test("a stall on the twelfth of twelve running children is reported within two s
   for (const rig of [first, second, third]) expect(rig.liveness).toHaveLength(9);
 });
 
+test("a cold transcript recheck leaves room for all twenty ready outcomes", async () => {
+  const { gatherSeatTickInput } = await import("./seatTickSources");
+  const fixture = childFixture("ready-reserve");
+  fixture.seed({ lastWakeAt: ago(fixture, 1) });
+  const rig = childRig(fixture);
+  const gather = () => gatherSeatTickInput(fixture.project, fixture.row(), DEFAULT_SEAT_TICK_POLICY, rig.deps.sources!);
+  const accounting = new SeatTickAccounting(`${fixture.stateFile}.sqlite`, fixture.project);
+  const spawnChild = (transcript: "rooted" | "missing") =>
+    fixture.spawn({ title: "finished worker", turn: "terminal", terminalAt: ago(fixture, 5), transcript });
+  const ready = Array.from({ length: 20 }, () => spawnChild("rooted"));
+  await gather();
+  // One readable transcript and nineteen rechecks use 39 rows. The last
+  // child needs a second read just as the ready page needs its first row.
+  const cold = [spawnChild("rooted"), ...Array.from({ length: 20 }, () => spawnChild("missing"))];
+  await gather();
+  await gather();
+  const children = accounting.page("child", 41).filter(row => row.kind === "child");
+  const ordered = [...cold, ...ready].map(({ id }) => children.find(c => c.input.conversationId === id)!);
+  accounting.rotateCold(ordered);
+  const deferred = ordered[cold.length - 1]!;
+  const ticket = accounting.pollPage(cold.length).at(-1)!;
+  const projected: string[] = [];
+  const pageChildren = fixture.registry.pageSeatChildren.bind(fixture.registry);
+  fixture.registry.pageSeatChildren = (...args) => {
+    const page = pageChildren(...args);
+    projected.push(...(page?.keys ?? []));
+    return page;
+  };
+  const result = await gather();
+  expect(result.childrenUnavailable).toBeNull();
+  expect(result.children.map(child => child.conversationId).sort()).toEqual(ready.map(child => child.id).sort());
+  expect(projected.length).toBeLessThanOrEqual(60);
+  expect(accounting.pollPage(1)[0]?.key).toBe(ticket.key);
+  projected.length = 0;
+  await gather();
+  expect(projected.slice(0, 2)).toEqual([deferred.rowKey, deferred.rowKey]);
+  expect(accounting.get(ticket.key)).toBeNull();
+}, 30_000);
+
 /* A registry without an indexed lineage projection reads the seat and names
    the children as unindexed; the check does not fail (#1465). */
 test("a JSON-mode registry leaves the seat readable and reports the children as unindexed (#1465)", async () => {
