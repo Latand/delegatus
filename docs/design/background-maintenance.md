@@ -168,6 +168,70 @@ a bounded fingerprint of pending evidence pages and scratch cursors. Repeated
 unchanged work waits up to an hour. A moving cursor, a changed retained root
 or worsening pressure keeps cleanup eligible.
 
+## Protected paths and the migration hold
+
+Every automatic deletion pass consults one protected-path list
+(`src/lib/maintenance/protectedPaths.ts`): the disk cleaner's three classes
+(releases, evidence, attempt scratch), the temp sweep, the attempt-scratch
+sweep and its evidence copies, evidence retention, the worktree sweep,
+release retention and the storage pass. A candidate at or under a listed path is never deleted,
+and neither is a candidate that holds a listed path inside it. Each pass
+records such a candidate as `skipped-protected` with the entry and its
+reason, and leaves an interrupted removal's quarantine where it is or puts
+it back. The shared removal helpers (`removeTreeViaTrash`, `finishTreeTrash`
+and the gated release trash) refuse a protected path as a last fence.
+
+The list is `state/maintenance/protected-paths.json` plus built-in defaults:
+
+```json
+{ "migrationHold": true,
+  "paths": [{ "path": "/absolute/path", "reason": "why it stays" }] }
+```
+
+`paths` holds absolute paths or path prefixes (`~/` and `$HOME/` expand).
+Each entry stays protected whatever the hold says, so evidence another
+project or a migration names is added here by a seat or Legatus without a
+code change. An edit applies to the next check, including within a pass.
+
+`migrationHold` adds the interim defaults while a host migration is not
+reconciled: `state/evidence`, `$HOME/handoff` and `$HOME/Projects/private`.
+A missing file or a missing flag counts as on, so an install deploys with the
+hold; only `"migrationHold": false` returns evidence to its age-based
+retention. A test run against its own sandbox state is the one exception:
+there a missing file holds nothing, and each test writes the list it needs.
+A file that cannot be read or parsed holds every candidate of every pass,
+with the reason naming the file.
+
+The evidence class deleted another project's required migration evidence on
+2026-12-18. An open-task reference check only covered this project's open
+tasks, and the evidence sat one directory below the candidate the class
+removed.
+
+### Deletion plans
+
+Each pass computes its candidate list without deleting anything, then writes
+that list to `state/maintenance/deletion-plans/<pass>.ndjson` (fsynced)
+before its first removal (`src/lib/maintenance/deletionPlan.ts`). A line names the pass,
+a run id, the mode, the planned paths and the protected candidates with
+the entry and reason that hold them. A removal of a path that is not at or
+under a planned path is refused, and the protected list is read again at
+the removal edge. A dry run writes the same line with mode `dry-run`. A pass
+whose plan cannot be written deletes nothing. Each report names its run in
+`plan`. A ledger above 4 MiB moves to `<pass>.ndjson.1`.
+
+| Pass | Ledger | Its list |
+| --- | --- | --- |
+| Temp sweep | `temp-sweep` | every owned, detached and stray candidate of the pass, and each interrupted removal it replays |
+| Attempt scratch, and the cleaner's scratch class | `attempt-temp` | the due page, the selection, or each root as the pressure inventory reaches it |
+| Evidence retention, the cleaner's evidence class, attempt evidence copies | `evidence-retention` | the due evidence page or the due copies |
+| Worktree sweep | `worktree-sweep` | the checkouts of each slice, before any is removed or trimmed |
+| Release retention, and the cleaner's release class | `release-retention` | the releases found, and each interrupted removal it replays |
+| Storage pass (backups, legacy evidence, package caches) | `storage-retention` | the expired entries, before any is moved aside |
+
+The disk cleaner keeps its per-pass journal (`state/disk-cleaner/<pass>.ndjson`)
+as before: an intent line before each removal and the outcome after it. Its
+pass record counts protected skips per class in `skippedProtected`.
+
 ## Process owners
 
 The disk cleaner reads the process inventory before each slice. When it cannot

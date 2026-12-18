@@ -871,6 +871,27 @@ test.each(["busy", "memory"])("a release phase deferred as %s resumes at release
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
+test("a pass counts what the protected-path list held in each class and keeps those rows with their reasons", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-protected-");
+  const reason = "skipped-protected: migration hold: migrated data is not yet reconciled with the old host (/fixture/state/evidence)";
+  try {
+    const pass = await run(`await reconcileAutomaticDiskCleaner(pressure(), ports({
+      releases: async () => { calls.push("releases"); return { kept: [{ path: "/fixture/release", bytes: 1, reason: "skipped-protected: named (/fixture/release/server)" }], errors: 0 }; },
+      sweep: async request => {
+        calls.push(request.class);
+        if (request.class === "evidence") return { ...empty, kept: [
+          { path: "/fixture/state/evidence/a", bytes: 3, reason: ${JSON.stringify(reason)} },
+          { path: "/fixture/state/evidence/b", bytes: 2, reason: ${JSON.stringify(reason)} },
+          { path: "/fixture/young", bytes: 1, reason: "evidence touched within seven days" }] };
+        return empty;
+      } })); output({});`, NOW);
+    expect(pass.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(pass.pass.skippedProtected).toEqual({ release: 1, evidence: 2 });
+    expect(pass.pass.finished.kept).toContainEqual({ path: "/fixture/state/evidence/a", bytes: 3, reason });
+    expect(pass.pass.finished.removedCount).toBe(0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
 test("a capped pass hands its scratch page on, so a later page is evaluated", async () => {
   const { root, run } = restartedViewer("disk-cleaner-cursor-");
   // Three pages of retained rows spend the time cap; the fourth holds an eligible root.

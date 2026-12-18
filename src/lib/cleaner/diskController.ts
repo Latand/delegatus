@@ -20,6 +20,7 @@ import { SweepMemoryCapExceeded, SweepTimeCapExceeded, SweepWalkDeferred } from 
 import { backoffUntil, passWaitHeld, recordPass, recordWaiting, type PassOutcome, type PassWaiting } from "@/lib/maintenance/passLedger";
 import { diskBaseline, diskWorsened } from "@/lib/maintenance/diskWorsening";
 import { diskCleanerMode } from "./mode";
+import { SKIPPED_PROTECTED } from "@/lib/maintenance/protectedPaths";
 
 const DEFAULT_FREE_GB = 150;
 /** The early tier: a pass starts while a volume still has this share free,
@@ -264,7 +265,9 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
           (run.errorFallback ??= []).push(...records.map(record => ({ ...record, writeError })));
         }
       };
-      const next = (slice: CleanerSlice & Partial<CleanerSweepResult>) => {
+      const next = (slice: CleanerSlice & Partial<CleanerSweepResult>, kind: "release" | "evidence" | "attempt-temp") => {
+        const skipped = slice.kept.filter(row => row.reason.startsWith(SKIPPED_PROTECTED)).length;
+        if (skipped) run.skippedProtected = { ...run.skippedProtected, [kind]: (run.skippedProtected?.[kind] ?? 0) + skipped };
         if (slice.kept.length || slice.more) {
           const page = createHash("sha256").update(JSON.stringify([run.phase, slice.more, slice.next, slice.progress]));
           for (const row of slice.kept) page.update(JSON.stringify([row.path, row.reason, row.bytes]) + "\n");
@@ -276,14 +279,14 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       // The pass's walking time, kept across its deferred invocations. Waiting
       // for the shared sweep worker's turn is not walking.
       let walkedMs = run.activeMs ?? 0;
-      const attempt = async <T extends CleanerSlice>(name: string, operation: () => Promise<T>) => {
+      const attempt = async <T extends CleanerSlice>(name: string, operation: () => Promise<T>, kind: "release" | "evidence" | "attempt-temp" = "attempt-temp") => {
         const started = performance.now();
         const walked = (reported?: number) => { walkedMs += reported ?? performance.now() - started; };
         try {
           const slice = await operation();
           walked((slice as Partial<CleanerSweepResult>).walkMs);
           await recordErrors(name, slice.errors, slice.errorDetails ?? []);
-          next(slice);
+          next(slice, kind);
           if ((slice as Partial<CleanerSweepResult>).ownersUnreadable) ownersUnreadable = true;
           return slice;
         }
@@ -309,12 +312,12 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         if (slice && !ownersUnreadable) { run.phase = "releases"; writeJsonDurably(file, run); }
       }
       if (run.phase === "releases" && mayContinue()) {
-        const slice = await attempt("release retention", () => ports.releases(run.id));
+        const slice = await attempt("release retention", () => ports.releases(run.id), "release");
         if (slice) { run.phase = "evidence"; writeJsonDurably(file, run); }
       }
       let evidenceMore = run.phase === "evidence";
       for (let page = run.evidenceSlices ?? 0; page < EVIDENCE_SLICES && evidenceMore && mayContinue(); page++) {
-        const slice = await attempt("evidence retention", () => ports.sweep({ id: run.id, class: "evidence" }));
+        const slice = await attempt("evidence retention", () => ports.sweep({ id: run.id, class: "evidence" }), "evidence");
         if (slice) {
           run.evidenceSlices = page + 1;
           if (slice.deferred) incomplete = true;
