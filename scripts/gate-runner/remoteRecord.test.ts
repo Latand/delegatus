@@ -1,15 +1,35 @@
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { makeHarness, testFile, type Harness } from "./harness.fixture";
+import { makeHarness, testFile, type Harness, type StubSettings } from "./harness.fixture";
 
 const linux = process.platform === "linux";
 const E2E_TIMEOUT = 240_000;
 let harness: Harness | undefined;
 afterEach(() => { harness?.cleanup(); harness = undefined; });
 
-function fixture() {
+function fixture(settings: StubSettings = {}) {
   const h = harness = makeHarness();
+  // Publication containers have no user manager. Give only the fake SSH
+  // session a synchronous launcher for serve.ts setup and exec. No units
+  // outlive the session, and the inner gate uses its portable owned runner.
+  const bin = path.join(h.runnerHome, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "systemctl"), `#!/bin/bash
+[[ $0 == "$HOME/bin/systemctl" ]] || exit 1
+case "$2" in
+  show-environment|stop) exit 0 ;;
+  is-active) echo inactive; exit 3 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "systemd-run"), `#!/bin/bash
+while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+[[ $1 == -- ]] || exit 1
+shift
+exec "$@"
+`, { mode: 0o755 });
+  h.settings({ ...settings, remotePath: [bin] });
   // Model a lane that chooses the test runtime before starting the recorder.
   const env = h.env({ NODE_ENV: "test", LLV_TEST_STARTUP_HOME: undefined,
     LLV_GATE_CHECK_ROOT: undefined, LLV_GATE_CHECK_ROOT_DIRECTORY_IDENTITY: undefined,
@@ -49,8 +69,7 @@ test.if(linux)("a recorded test streams both channels and a fresh waiter reads i
 }, E2E_TIMEOUT);
 
 test.if(linux)("fixtures and explicit opt-outs stay local, and an unreachable runner falls back once", () => {
-  const { h, record } = fixture();
-  h.settings({ failProbe: true });
+  const { h, record } = fixture({ failProbe: true });
   record("fixture.log", 0, { LLV_TEST_STARTUP_HOME: h.env().HOME });
   record("off.log", 0, { LLV_GATE_RUNNER: "off" });
   expect(h.calls()).toEqual([]);
@@ -63,8 +82,7 @@ test.if(linux)("fixtures and explicit opt-outs stay local, and an unreachable ru
 }, E2E_TIMEOUT);
 
 test.if(linux)("losing a started recording's connection persists exit 75 without replay", () => {
-  const { h, record } = fixture();
-  h.settings({ killOn: "ran in " });
+  const { h, record } = fixture({ killOn: "ran in " });
   const { output, tail } = record("lost.log", 75);
   expect(output).toContain("gate-runner: running on the gate runner");
   expect(tail).toContain("gate-runner: no verdict:");
