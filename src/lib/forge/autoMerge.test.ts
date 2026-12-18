@@ -2330,7 +2330,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     record.baseBranch = "main";
     record.delivery = completedDelivery(record);
     record.publishedCommit = HEAD_A;
-    const pr = openPr(11, { isDraft: false });
+    const pr = openPr(11, { isDraft: true, checks: [pending("ci")] });
     const h = harness({ required: ["ci"], lanes: [record], prs: [pr] });
     await h.sweep();
 
@@ -2381,11 +2381,13 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge(id)).toMatchObject({ state: "merged", by: "auto-merge", mergedHead: HEAD_B });
   });
 
-  test("a ready PR with green checks returns to draft when its head is outside the merge chain", async () => {
+  test("a ready PR with green checks stays ready and blocks when its head is outside the merge chain", async () => {
     const { h, pr, id } = await draftBlockedAfterQueueUpdate();
     Object.assign(pr, { isDraft: false, head: HEAD_X, checks: [green("ci")] });
+    const writes = h.writes.length;
     await h.sweep();
-    expect(pr.isDraft).toBe(true);
+    expect(pr.isDraft).toBe(false);
+    expect(h.writes.slice(writes)).toEqual([]);
     expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged });
     expect(h.merges()).toEqual([]);
   });
@@ -2663,12 +2665,12 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     failing = false;
     h.advance(60_000);
     await sweepAutoMerge(ports);
-    // The read, then the confirmation read after marking the PR ready.
-    expect(attempts).toBe(4);
+    // The read, the fresh read before the ready write, then the confirmation read.
+    expect(attempts).toBe(5);
     expect(h.prs.get(11)!.isDraft).toBe(false);
     // A successful read ends the backoff: the next pass reads again.
     await sweepAutoMerge(ports);
-    expect(attempts).toBe(5);
+    expect(attempts).toBe(6);
   });
 
   test("a new published head is read at once, even inside the previous head's backoff", async () => {
@@ -2685,8 +2687,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     h.pipeline("draft-11").publishedCommit = HEAD_X;
     h.prs.get(11)!.head = HEAD_X;
     await sweepAutoMerge(ports);
-    // The read, then the confirmation read after marking the PR ready.
-    expect(attempts).toBe(3);
+    // The read, the fresh read before the ready write, then the confirmation read.
+    expect(attempts).toBe(4);
     expect(h.prs.get(11)!.isDraft).toBe(false);
   });
 
@@ -2729,7 +2731,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       prs: [openPr(11, { isDraft: true, checks: [] })] };
     const h = harness(options);
     await h.sweep();
-    expect(h.merge(record.id)).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.draft}: ${PLAN_UNKNOWN_STEP}` });
+    expect(h.merge(record.id)).toMatchObject({ state: "blocked", reason: PLAN_UNKNOWN_STEP });
     expect(h.writes).toEqual([]);
 
     h.prs.get(11)!.isDraft = false;
@@ -2781,7 +2783,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] };
     const h = harness(options);
     await h.sweep();
-    expect(h.merge(record.id)).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.draft}: waiting for e2e` });
+    // A draft waiting for a required check stays queued in waiting-checks.
+    expect(h.merge(record.id)).toMatchObject({ state: "waiting-checks", reason: "waiting for e2e" });
     const classicReads = () => h.calls.filter(args => args[1] === `repos/${REPO}/branches/main` && args.at(-1) !== ".commit.sha").length;
     const before = classicReads();
 
@@ -2790,7 +2793,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     h.advance(MERGE_POLL_MS);
     retryStoppedMerge(h, record.id);
     await h.sweep();
-    expect(classicReads()).toBe(before + 1);
+    // The retried pass reads the rules afresh, and the ready write verifies them once more.
+    expect(classicReads()).toBe(before + 2);
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 3, () => h.merges().length > 0);
     expect(h.prs.get(11)!.isDraft).toBe(false);
     expect(h.merges()).toHaveLength(1);

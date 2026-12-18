@@ -176,8 +176,11 @@ may dispatch. After interruption read the PR again when due. Keep
    case visibly held per #4991. A failed policy read grants no write.
    Record `waiting-checks` for pending results and `blocked` with the
    specific cause for a failed check on a current head. Use #4970's ready
-   confirmation and restore draft on invalidated proof. Only a fresh,
-   confirmed non-draft read can reach the merge branch of `decideMerge`.
+   confirmation and restore draft on invalidated proof. That restoration
+   undoes only the queue's own ready; a PR that is already ready stays
+   ready (`required-check-merge-policy.md`) and the merge step blocks it.
+   Only a fresh, confirmed non-draft read can reach the merge branch of
+   `decideMerge`.
 5. **Land once.** Retain the 60-second poll, three-minute settling window
    and 90-minute check deadline (66-74). Just before dispatch recheck the
    target and base tip, exact head, policy, required results, reviews,
