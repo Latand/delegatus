@@ -60,7 +60,7 @@ import {
   StructuredDispatchDeferredError,
   StructuredHostAdoptionCleanupError,
 } from "./engineHost";
-import { attachRuntimeEvents, HostEventWindow, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
   nextRuntimeEventSequence,
@@ -1131,6 +1131,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   // echoes it before that turn's result. The existing one-pending join remains
   // bounded; native queued echoes retain unresolved terminal ownership.
   get acceptsInputDuringTurn(): boolean { return !this.nativeUncertain; }
+  /* Native admission is exact-version scoped (docs/verification/
+     claude-native-delivery-evidence.md). On any other version an agent's send
+     waits for the turn to end, and a stage's first turn can run for hours. */
+  get midTurnInputUnavailable(): string | null {
+    if (this.supportsQueuedSend) return null;
+    if (this.nativeUncertain) return "the evidence of an earlier input is unresolved";
+    if (!supportsClaudeNativeDelivery(this.protocolVersion)) {
+      return `Claude Code ${this.protocolVersion ?? "of an unknown version"} is not verified to take a message during a turn`;
+    }
+    return "taking a message during a turn is turned off for this host";
+  }
   readonly identity: ClaudeSessionIdentity;
 
   private readonly child: ChildProcessWithoutNullStreams;
@@ -1679,7 +1690,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   async send(entry: QueueEntry, _firstDispatch?: import("./engineHost").FirstDispatchEvidence, authorizeDispatch?: () => void,
     observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
-    if (refill) await refill;
+    if (refill) await refillBeforeSend(refill, "claude");
     const restored = this.deliveries.find(state => state.entry.id === entry.id);
     if (restored?.native || restored?.nativeUnverified || this.nativeWriter && !restored) {
       return this.sendNative(entry, authorizeDispatch, observeTiming);

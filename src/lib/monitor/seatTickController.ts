@@ -31,7 +31,8 @@ import {
   hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
   type SeatHostRecovery, type SeatHostRecoveryAlarm, type SeatHostRecoveryPorts,
 } from "./seatHostRecovery";
-import { reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
+import { closeRotatedPredecessorDeliveries, reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
+import { rotationPredecessorsOf } from "@/lib/orchestrator/authority";
 import { seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
@@ -120,6 +121,17 @@ import type {
   SeatTickVerdict,
   SeatTickVerdictKind,
 } from "./types";
+
+/* Predecessor deliveries close a day after admission, so an hourly look is
+   enough; a restart looks again at its first check. One entry per project. */
+const ROTATED_CLOSE_INTERVAL_MS = 60 * 60_000;
+const rotatedCloseRanAt = new Map<string, number>();
+function rotatedCloseDue(project: string, now: number): boolean {
+  const last = rotatedCloseRanAt.get(project);
+  if (last !== undefined && now - last < ROTATED_CLOSE_INTERVAL_MS && now >= last) return false;
+  if (rotatedCloseRanAt.size >= 512 && last === undefined) rotatedCloseRanAt.delete(rotatedCloseRanAt.keys().next().value!);
+  return true;
+}
 
 /**
  * The seat tick controller (issue #1245).
@@ -2685,6 +2697,22 @@ async function check(
       await seatTickMutation("delivery.reconcile-unconfirmed", () =>
         reconcileSeatUnconfirmedDeliveries(sources.registry(), openingSeat.conversationId as `conversation_${string}`, current));
     } catch { /* An unreadable transcript or busy writer leaves the alarm standing for the next check. */ }
+    if (sources.rotationRecord && rotatedCloseDue(canonical, sources.now())) {
+      const rotationRecord = sources.rotationRecord;
+      try {
+        await seatTickMutation("delivery.close-rotated", () => {
+          const registry = sources.registry();
+          const seat = { project: openingSeat.project, conversationId: openingSeat.conversationId! };
+          // Aliases resolve inside the one registry read that supplied them.
+          const predecessors = registry.withConversationAliases(resolve => {
+            const record = rotationRecord(resolve);
+            return record ? rotationPredecessorsOf(seat, record) : null;
+          });
+          return closeRotatedPredecessorDeliveries(registry, seat.conversationId, predecessors, sources.now(), current);
+        });
+        rotatedCloseRanAt.set(canonical, sources.now());
+      } catch { /* A busy writer or unreadable seat store retries at the next check. */ }
+    }
   }
   await reconcileHostRecoveryAlarm(openingSeat, openingReachability?.observation ?? null);
   opened = seatTickStateForEpoch(readState(canonical), openingSeat?.seatEpoch ?? null);

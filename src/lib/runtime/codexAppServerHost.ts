@@ -111,6 +111,7 @@ import {
   attachRuntimeEvents,
   boundMap,
   HostEventWindow,
+  refillBeforeSend,
   type RuntimeEventSubscriber,
 } from "./hostEventWindow";
 import {
@@ -2396,7 +2397,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   async send(entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void, observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
-    if (refill) await refill;
+    if (refill) await refillBeforeSend(refill, "codex");
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       return { outcome: "rejected", reason: "dead-host" };
     }
