@@ -646,8 +646,11 @@ export async function runClaimedRequest(
             recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; }, undefined, () => !confirmedLeaseLost);
         }
       } finally { completionInFlight = false; }
+      // A service that already announced the owner action in the chat leaves
+      // this ignore nothing to deliver: its own lease_lost refusal of the
+      // quiet completion settles the turn quietly rather than as a lost lease.
       if (!initiallyLate && sent.delivery !== "accepted"
-        && (confirmedLeaseLost || sent.refusalCode === "lease_lost" && (owner || answerRoute === "owner-project"))) {
+        && (confirmedLeaseLost || sent.refusalCode === "lease_lost" && !announcedQuietly && (owner || answerRoute === "owner-project"))) {
         confirmedLeaseLost = true;
         await settleLeaseLoss(sent.delivery === "unconfirmed" ? "unconfirmed" : null);
         return null;
