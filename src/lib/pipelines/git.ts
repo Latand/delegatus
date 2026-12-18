@@ -2885,7 +2885,10 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
   const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
     && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
-  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
+  // A gate older than the test machine route runs its tests and builds on this
+  // machine; the Viewer's own gate routes them (remote-gate-runner.md §8.16).
+  const needsRunnerRoute = hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "publicationRunnerRoute");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsRunnerRoute) && fs.existsSync(canonicalGate);
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
   }
