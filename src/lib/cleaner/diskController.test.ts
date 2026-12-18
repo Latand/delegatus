@@ -701,7 +701,7 @@ const unreadableOwners = `await reconcileAutomaticDiskCleaner(pressure(LEVEL, EP
 const failingBeat = (level = "warning", episode = "fixture") =>
   unreadableOwners.replace("LEVEL", JSON.stringify(level)).replace("EPISODE", JSON.stringify(episode));
 
-test("a pass that cannot read owners walks nothing and waits 1 h, then 4 h, across restarts", async () => {
+test("below its trigger a pass that cannot read owners walks nothing and waits one hour however often it fails, across restarts", async () => {
   const { root, run } = restartedViewer("disk-cleaner-owners-");
   try {
     const first = await run(failingBeat(), NOW);
@@ -710,17 +710,20 @@ test("a pass that cannot read owners walks nothing and waits 1 h, then 4 h, acro
     expect(first.ledger).toMatchObject({ failures: 1, notBefore: NOW + HOUR, last: { outcome: "owners-unreadable", removed: 0, errors: 1 } });
     // The ordinary 15-minute cooldown and unchanged pressure wait.
     for (const at of [NOW + 16 * 60_000, NOW + HOUR - 1]) expect((await run(failingBeat(), at)).calls).toEqual([]);
-    const second = await run(failingBeat(), NOW + HOUR);
-    expect(second.calls).toEqual(["owners"]);
-    expect(second.ledger).toMatchObject({ failures: 2, notBefore: NOW + HOUR + 4 * HOUR });
-    expect((await run(failingBeat(), NOW + 5 * HOUR - 1)).calls).toEqual([]);
+    // The failures keep counting; the wait stays one hour, where it once grew
+    // to 4 h, 16 h and a day while the disk stayed short of space.
+    for (const [round, at] of [NOW + HOUR, NOW + 2 * HOUR, NOW + 3 * HOUR, NOW + 4 * HOUR].entries()) {
+      const again = await run(failingBeat(), at);
+      expect(again.calls).toEqual(["owners"]);
+      expect(again.ledger).toMatchObject({ failures: round + 2, notBefore: at + HOUR });
+      expect((await run(failingBeat(), at + HOUR - 1)).calls).toEqual([]);
+    }
     // A volume that turned critical since the failed pass wakes it once.
-    const critical = await run(failingBeat("critical"), NOW + 2 * HOUR);
+    const critical = await run(failingBeat("critical"), NOW + 4.5 * HOUR);
     expect(critical.calls).toEqual(["owners"]);
-    expect(critical.ledger).toMatchObject({ failures: 3, notBefore: NOW + 2 * HOUR + 16 * HOUR });
-    expect((await run(failingBeat("critical"), NOW + 3 * HOUR)).calls).toEqual([]);
-    expect((await run(failingBeat("warning"), NOW + 4 * HOUR)).calls).toEqual([]);
+    expect(critical.ledger).toMatchObject({ failures: 6, notBefore: NOW + 5.5 * HOUR });
     expect((await run(failingBeat("critical"), NOW + 5 * HOUR)).calls).toEqual([]);
+    expect((await run(failingBeat("warning"), NOW + 5.5 * HOUR - 1)).calls).toEqual([]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
 

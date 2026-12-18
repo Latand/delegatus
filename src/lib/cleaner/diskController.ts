@@ -160,9 +160,9 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
   const cooling = (pass: DiskCleanerPass | null, project: string) => {
     if (!pass?.finished || pass.mode !== mode || pass.project !== project) return false;
     const { finished } = pass;
-    // A pass that removed nothing and failed waits out its growing back-off,
-    // across pressure episodes. Only a disk that got worse since that pass ends
-    // the wait early, judged on the free space as it reads now.
+    // A pass that removed nothing and failed waits out its back-off, across
+    // pressure episodes. Only a disk that got worse since that pass ends the
+    // wait early, judged on the free space as it reads now.
     const scope = `${project}:${mode}`;
     if (passWaitHeld("disk-cleaner", now(), scope)) {
       return backoffUntil("disk-cleaner", now(), scope, diskBaseline(pressure, readSpace())) !== null;
@@ -353,7 +353,11 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         recordPass("disk-cleaner", { at: new Date(pass.finished!.at).toISOString(), durationMs: Math.round(run.activeMs),
           outcome: ownersUnreadable ? "owners-unreadable" : failure ?? (run.activeMs >= PASS_BUDGET_MS ? "time-cap" : "done"),
           removed: pass.finished!.removedCount ?? 0, errors: pass.finished!.errors },
-          { scope: `${run.project}:${run.mode}`, disk: diskBaseline(pressure, pass.finished!.after) });
+          // A pass only starts below the free-space trigger, so its failure
+          // wait never outlasts the retry of an unchanged disk: on 2026-12-18
+          // one pass with 54 errors held the cleaner off for a day at 17.8%
+          // free against a 20% trigger.
+          { scope: `${run.project}:${run.mode}`, disk: diskBaseline(pressure, pass.finished!.after), maxWaitMs: UNCHANGED_RETRY_MS });
         await recordDiskCleanerReport(pass);
         if (await ports.card(pass)) writeJsonDurably(file, { ...pass, card: true });
       }

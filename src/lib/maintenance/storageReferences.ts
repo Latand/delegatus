@@ -1,6 +1,6 @@
 import path from "node:path";
 import { evidenceTargets, resolveReferencedPath } from "@/lib/cleaner/evidenceReferences";
-import { pipelineActivitySettled, type Pipeline } from "@/lib/pipelines/types";
+import { pipelineActivitySettled } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 
 /* Which storage entries open work still names. Board text writes paths as
@@ -41,8 +41,15 @@ function readText(text: string, home: string): OpenText {
   return { paths: [...paths], names: new Set(names.filter(name => name.length >= 8)) };
 }
 
+/** What this test reads of a lane: a whole record, or the retention facts the
+ * cleanup helper reads instead of loading every lane. */
+export type ReferencingLane = Parameters<typeof pipelineActivitySettled>[0] & {
+  id: string; state: string; worktreeDir?: string | null;
+  task?: unknown; spec?: unknown; inputContext?: unknown; stages?: readonly { prompt?: unknown }[] | null;
+};
+
 /** A lane that is not both closed and settled is open. */
-function openLane(lane: Pipeline): boolean {
+function openLane(lane: ReferencingLane): boolean {
   return lane.state !== "closed" && lane.state !== "completed" || !pipelineActivitySettled(lane);
 }
 
@@ -54,7 +61,7 @@ function openLane(lane: Pipeline): boolean {
  * its id, an entry at, under or around its worktree, and an entry its brief
  * names the same way. A read that fails holds everything.
  */
-export function storageReferences(input: { tasks: () => readonly BoardTask[]; lanes: () => readonly Pipeline[]; home: string }): (target: string) => boolean {
+export function storageReferences(input: { tasks: () => readonly BoardTask[]; lanes: () => readonly ReferencingLane[]; home: string }): (target: string) => boolean {
   let tasks: OpenText, lanes: { id: string; worktree: string | null; text: OpenText }[];
   try {
     tasks = readText(input.tasks().filter(task => task.status !== "done").flatMap(task => texts(task)).join("\n"), input.home);

@@ -143,7 +143,17 @@ pass and held the worktree sweep for a day. The wait
 is stored per job in `state/maintenance/<job>.json`, with the volumes as the
 failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
 covers its project and mode, and switching the cleaner back on in Settings clears
-it.
+it. A disk-cleaner pass starts only below its free-space trigger, so its failure
+wait never exceeds one hour, the retry interval for an unchanged disk. On
+2026-12-18, one pass with 54 errors held the cleaner off for a day at 17.8%
+free, against a trigger of 20%.
+
+Each record names the machine that wrote it as a digest of `/etc/machine-id`
+and the host name. A record from another machine, or one written before
+records named their machine, keeps its last result for display. It imposes no
+failures and no wait. When the state directory moved to a new machine on
+2026-12-17, the worktree sweep's 20 failures and its day-long wait from the old
+machine kept it from running there.
 
 A volume that turns critical after the failed pass ends a cleanup wait
 immediately. After 15 minutes, a new pressure episode following recovery or
@@ -185,6 +195,23 @@ no process proof are still handled.
   Each child reads its peak from its own `VmHWM`, because getrusage keeps the
   forking test runner's peak across exec. On the remote test runner they
   peaked at 116 MB, 122 MB and 115 MB, in 5 slices, 13 slices and 32 passes.
+- The helper reads lanes and board tasks as retention facts. The temp sweep,
+  the minute attempt-temp request, the disk cleaner's scratch and evidence
+  slices and the storage pass ask only which lanes are open, where they work,
+  whether a checkout was established, what a brief names and which tasks are
+  open. Loading everything whole cost 285 MiB for 437 lanes and 480 MiB for
+  8,935 tasks on the production install moved on 2026-12-17. The cost reached
+  the cap within two seconds, so the temp sweep failed twelve times in a row.
+  `laneRetentionFacts` (`src/lib/pipelines/store.ts`) has SQLite extract
+  those fields from each row. `loadOpenTasksForRetention`
+  (`src/lib/tasks/store.ts`) decodes only rows whose status is not `done`.
+  On a copy of that state, they grew by 45 MiB and 87 MiB. Both full loads
+  together grew by 765 MiB. The temp sweep reads lanes and the registry
+  protection snapshot again only after their store changes, instead of
+  reading the registry for every candidate.
+  `src/lib/pipelines/laneRetentionFacts.test.ts` writes a production-sized
+  fixture and measures both reads in their own processes. It also proves the
+  facts match the full records.
 - Release retention ignores a release's own `node_modules` and `.next` when
   they hold only rebuildable contents, package images included, or are links.
   Git metadata inside them still keeps the release. Package images had kept

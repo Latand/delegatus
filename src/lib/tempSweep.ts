@@ -1835,11 +1835,31 @@ function megabytes(bytes: number): string {
   return `${(bytes / 1_048_576).toFixed(1)} MB`;
 }
 
+/* The helper runs this sweep under a 768 MiB cap. Loading every lane whole
+   (285 MiB for 437 lanes on a production install) left too little of it for
+   the walk, and reading the registry once for every candidate kept another
+   copy in flight. Lanes are read as retention facts, and each source is read again
+   only after its store changed: the change stamp is taken before the read, so
+   a write during the read shows at the next question. */
 async function cleanupWorktrees() {
-  const [{ loadPipelinesForList }, { readWorktreeSweepReport, conversationCwdStatus, liveOrWaitingConversationCwds }, { agentRegistry }] = await Promise.all([
+  const [{ laneRetentionFacts, pipelineChangeSource }, { readWorktreeSweepReport, conversationCwdStatus, liveOrWaitingConversationCwds }, { agentRegistry }] = await Promise.all([
     import("@/lib/pipelines/store"), import("@/lib/pipelines/worktreeSweep"), import("@/lib/agent/registry"),
   ]);
-  const snapshot = () => agentRegistry().worktreeProtectionSnapshot();
+  let protection: { stamp: string; read: ReturnType<ReturnType<typeof agentRegistry>["worktreeProtectionSnapshot"]> } | null = null;
+  const snapshot = () => {
+    const registry = agentRegistry(), stamp = registry.worktreeProtectionStamp();
+    if (stamp !== null && protection?.stamp === stamp) return protection.read;
+    const read = registry.worktreeProtectionSnapshot();
+    protection = stamp === null ? null : { stamp, read };
+    return read;
+  };
+  let lanes: { revision: number; worktrees: string[] } | null = null;
+  const laneWorktrees = () => {
+    const revision = pipelineChangeSource().revision();
+    if (lanes?.revision !== revision) lanes = { revision, worktrees: laneRetentionFacts()
+      .map(lane => lane.worktreeDir).filter((dir): dir is string => !!dir) };
+    return lanes.worktrees;
+  };
   return {
     conversationCwds: () => liveOrWaitingConversationCwds(snapshot()),
     conversationProtection: () => {
@@ -1847,8 +1867,8 @@ async function cleanupWorktrees() {
       const { held, deferred } = conversationCwdStatus(snapshot(), undefined, undefined, ended);
       return { held: [...held, ...deferred], ended };
     },
-    worktrees: loadPipelinesForList().map(pipeline => pipeline.worktreeDir).filter((dir): dir is string => !!dir),
-    currentWorktrees: () => loadPipelinesForList().map(pipeline => pipeline.worktreeDir).filter((dir): dir is string => !!dir),
+    worktrees: laneWorktrees(),
+    currentWorktrees: laneWorktrees,
     accountedWorktrees: (readWorktreeSweepReport()?.kept ?? []).map(row => row.path),
   };
 }
