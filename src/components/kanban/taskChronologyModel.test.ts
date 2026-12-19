@@ -65,6 +65,28 @@ test("attempts, answers, pauses and the lane's stop read oldest first, and the s
   expect(stop.detail).toBe("committing the passed stage: fatal: index.lock exists");
 });
 
+test("an answered question reads as the stage stopping on its question; one routed along the fail edge keeps its findings", () => {
+  const asked = attempt(1, "needs_decision", 10, 20, { verdict: { status: "needs_decision", findings: [] }, report: { summary: "Ship unsigned?" } });
+  const answered = lane("asked", {
+    runs: [{ stageId: "build", attempts: [asked, attempt(2, "pending", 22, null, { startedAt: null, decisionAnswerId: "a1" })] }] as unknown as Pipeline["runs"],
+    decisionAnswers: [{ clientRequestId: "a1", expectedRevision: "r", stageId: "build", attempt: 1, nextAttempt: 2, question: "Ship unsigned?", answer: "Yes", actor: { kind: "operator" }, at: at(22) }],
+  });
+  const entries = chronology([answered]);
+  expect(kinds(entries)).toEqual(["task-created", "attempt-stopped", "decision-answered"]);
+  const stopped = entries[1]!;
+  expect(stopped).toMatchObject({ kind: "attempt-stopped", stopKind: "question", stageId: "build", attempt: 1, atMs: ms(20) });
+  /* It is history, never the lane's current stop. */
+  expect(stopped.stop).toBeUndefined();
+
+  const routed = lane("routed", {
+    runs: [{ stageId: "build", attempts: [
+      attempt(1, "needs_decision", 10, 20, { decisionRequested: true, verdict: { status: "needs_decision", findings: ["P1 — one"] } }),
+      attempt(2, "running", 21, null),
+    ] }] as unknown as Pipeline["runs"],
+  });
+  expect(kinds(chronology([routed]))).toEqual(["task-created", "attempt-failed", "attempt-running"]);
+});
+
 test("a run of restarts cutting one stage folds into one entry with its count; a lost host is its own", () => {
   const cut = (n: number, start: number) => attempt(n, "failed", start, start + 1, { error: "interrupted by a Delegatus restart" });
   const pipeline = lane("cuts", {

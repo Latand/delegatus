@@ -5,7 +5,8 @@ Claude custom connector, to read the board, Legatus decisions, lifecycle
 events, deployments and pull requests without a browser. It changes nothing.
 
 The endpoint is `/api/observer/mcp` on the configured public origin
-(`DELEGATUS_PUBLIC_ORIGIN`, read as `LLV_PUBLIC_ORIGIN`). The existing
+(`DELEGATUS_PUBLIC_ORIGIN`; the legacy `LLV_PUBLIC_ORIGIN` still works, and
+the Delegatus name wins when both are set). The existing
 `/api/mcp` is untouched.
 
 ## 1. Transport
@@ -133,9 +134,13 @@ an older release ignores tables it does not know.
 Інструкція для власника: як додати конектор Delegatus у Claude після деплою.
 
 Передумови: у середовищі Delegatus задано `DELEGATUS_PUBLIC_ORIGIN` (публічна
-https-адреса) і ключ доступу; ви ввійшли в Delegatus як учасник команди. URL
-конектора — `<публічна адреса>/api/observer/mcp`, точно так, без скісної риски в
-кінці.
+https-адреса) і ключ доступу; ви ввійшли в Delegatus як учасник команди. Стару
+назву `LLV_PUBLIC_ORIGIN` Delegatus теж читає; якщо задано обидві, діє
+`DELEGATUS_PUBLIC_ORIGIN`. Без ключа доступу адресу не прийнято, і сторінки OAuth
+відповідають 404. Після того як ви додали змінну (наприклад, у `service.env`),
+перезапустіть службу Delegatus повністю: деплой нового випуску зберігає
+середовище запущеної служби, тож нової змінної не побачить. URL конектора —
+`<публічна адреса>/api/observer/mcp`, точно так, без скісної риски в кінці.
 
 **Шлях A — опублікована особа Claude (CIMD, рекомендовано)**
 

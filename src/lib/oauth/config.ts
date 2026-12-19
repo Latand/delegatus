@@ -3,9 +3,11 @@ import { publicOriginForRequest } from "@/lib/publicOrigin";
 /*
  * The observer endpoint's OAuth 2.1 surface (docs/design/observer-mcp-oauth.md).
  * Everything here answers only on the configured public origin
- * (`DELEGATUS_PUBLIC_ORIGIN`): the runtime host's trusted local entry rewrites
- * `Authorization` for a loopback Host, so a bearer token is only ever read from
- * a request that named the public address.
+ * (`DELEGATUS_PUBLIC_ORIGIN`, legacy `LLV_PUBLIC_ORIGIN`; the Delegatus name
+ * wins, see `src/lib/publicOrigin.ts`). Adding it takes a full service restart:
+ * a deploy keeps the running service's environment. The runtime host's trusted
+ * local entry rewrites `Authorization` for a loopback Host, so a bearer token is
+ * only ever read from a request that named the public address.
  */
 
 export const OBSERVER_MCP_PATH = "/api/observer/mcp";
