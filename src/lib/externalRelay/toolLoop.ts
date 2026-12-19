@@ -440,7 +440,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         code: page?.refusal?.class ?? raw?.code ?? code ?? null, audience: raw?.audience ?? null,
         truncated: raw?.truncated ?? page?.truncated ?? false, replayed: raw?.replayed ?? false, withheld, local: local || !raw,
         ...(value.outcome ? { outcome: value.outcome } : {}),
-        ...(action ? { effect: "action" as const } : {}) });
+        ...(action ? { effect: "action" as const } : {}),
+        ...(action && raw?.delivered ? { delivered: true as const } : {}) });
     }
     const readIndexes = scheduled.flatMap((item, index) => effectOf(item.call.tool) !== "action" ? [index] : []);
     const reads = await Promise.allSettled(readIndexes.map((index) => scheduled[index]!.task));

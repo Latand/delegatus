@@ -21,6 +21,7 @@ import {
   parseWorktreeGitdir,
   persistWorktreeMap,
   projectForCwd,
+  projectInfoForOpenCodeSession,
   projectInfoFromCwd,
   projectFromSlug,
   projectRootForCwd,
@@ -282,6 +283,28 @@ test("a Claude worktree keeps its parent project after the checkout is removed",
   expect(fs.existsSync(worktree)).toBe(false);
   expect(projectInfoFromCwd(worktree)).toEqual(live);
   expect(projectForCwd(worktree)).toBe(projectForCwd(repo));
+});
+
+test("a deleted OpenCode worktree still groups under its parent repo", () => {
+  useStateDirectory("deleted-opencode-state");
+  const repository = path.join(SANDBOX, "kiln-ledger");
+  const parent = createRepository(repository);
+  const checkout = path.join(SANDBOX, "opencode", "worktree", "cccccc", "kiln-notes");
+  const cwd = path.join(checkout, "notes");
+  const hint = { checkout, repository };
+  const grouped = {
+    project: parent.project, repo: fs.realpathSync.native(repository), worktree: "kiln-notes",
+  };
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
+  fs.mkdirSync(cwd, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toBeNull();
+  fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${path.join(repository, ".git", "worktrees", "kiln-notes")}\n`);
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
+  const linkedRepository = path.join(SANDBOX, "linked-kiln-ledger");
+  fs.symlinkSync(repository, linkedRepository, "junction");
+  expect(projectInfoForOpenCodeSession(cwd, { checkout, repository: linkedRepository })).toMatchObject(grouped);
+  fs.rmSync(checkout, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
 });
 
 test.each(["native", "Windows"])("a deleted nested checkout inside a Codex worktree groups under the main repo (%s directory flush)", flushMode => {
@@ -564,6 +587,78 @@ test("growing Codex transcripts retain cwd metadata after the project cache warm
   expect(describe("codex-sessions", root, transcript, fs.statSync(transcript))).toMatchObject({ cwd, projectRoot: repo });
   fs.appendFileSync(transcript, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "continue" } }) + "\n");
   expect(describe("codex-sessions", root, transcript, fs.statSync(transcript))).toMatchObject({ cwd, projectRoot: repo });
+});
+
+/* Project names as a Codex transcript yields them (#37). Names used to be the
+   folder's path with every character outside ASCII letters and digits turned
+   into a hyphen, which erased Unicode and merged folders. */
+function describeCodexSession(name: string, cwd: string) {
+  const root = path.join(SANDBOX, "project-name-transcripts");
+  const transcript = path.join(root, "2026", "07", `rollout-${name}.jsonl`);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
+  return describe("codex-sessions", root, transcript, fs.statSync(transcript));
+}
+const hyphenized = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, "-");
+
+test("a Codex session in a Unicode folder without Git is named as the folder is, live and deleted (#37)", () => {
+  useStateDirectory("unicode-folder-state");
+  const cwd = path.join(SANDBOX, "home", "Documents", "Мої нотатки");
+  fs.mkdirSync(cwd, { recursive: true });
+  const live = describeCodexSession("unicode-live", cwd);
+  expect(live).toMatchObject({ projectName: "Мої нотатки", cwd, projectRoot: null });
+  expect(live.project).toBe(directoryProjectId(fs.realpathSync.native(cwd)));
+  expect(live.projectUnresolved).toBeUndefined();
+  expect(live.worktree).toBeUndefined();
+
+  fs.rmSync(cwd, { recursive: true });
+  globalCache("project-info-cwd-v2").clear();
+  expect(describeCodexSession("unicode-deleted", cwd)).toMatchObject({ project: live.project, projectName: "Мої нотатки", cwd });
+});
+
+test("Codex sessions in sibling worktrees share the repository's project and name their worktree, live and deleted (#37)", () => {
+  useStateDirectory("codex-sibling-worktrees-state");
+  const repo = path.join(SANDBOX, "home", "work", "studio", "harbor");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
+  /* No origin: the repository is known by its local path alone. */
+  fs.writeFileSync(path.join(repo, ".git", "config"), "[core]\n\tbare = false\n");
+  const siblings = ["harbor-search", "harbor-export"];
+  for (const name of siblings) {
+    const admin = path.join(repo, ".git", "worktrees", name);
+    const checkout = path.join(path.dirname(repo), name);
+    fs.mkdirSync(admin, { recursive: true });
+    fs.mkdirSync(checkout);
+    fs.writeFileSync(path.join(admin, "HEAD"), `ref: refs/heads/${name}\n`);
+    fs.writeFileSync(path.join(admin, "commondir"), "../..\n");
+    fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${admin}\n`);
+  }
+  const parent = describeCodexSession("harbor", repo);
+  expect(parent).toMatchObject({ projectName: "harbor", projectRoot: repo });
+  const expected = (name: string) => ({ project: parent.project, projectName: "harbor", projectRoot: repo, worktree: name, cwd: path.join(path.dirname(repo), name) });
+  for (const name of siblings) expect(describeCodexSession(name, expected(name).cwd)).toMatchObject(expected(name));
+
+  for (const name of siblings) {
+    fs.rmSync(path.join(repo, ".git", "worktrees", name), { recursive: true });
+    fs.rmSync(expected(name).cwd, { recursive: true });
+  }
+  globalCache("project-info-cwd-v2").clear();
+  globalCache("worktree-git").clear();
+  for (const name of siblings) expect(describeCodexSession(`${name}-deleted`, expected(name).cwd)).toMatchObject(expected(name));
+});
+
+test("distinct Codex folders stay distinct projects, where their names match and where their hyphenized paths do (#37)", () => {
+  useStateDirectory("distinct-folders-state");
+  const documents = path.join(SANDBOX, "home", "Documents");
+  const sameName = ["2026-07-09", "2026-07-10"].map((day) => path.join(documents, "Codex", day, "new-chat"));
+  const sameSlug = ["Рецепти", "Подорож"].map((name) => path.join(documents, name));
+  expect(hyphenized(sameSlug[0]!)).toBe(hyphenized(sameSlug[1]!));
+  const folders = [...sameName, ...sameSlug];
+  for (const cwd of folders) fs.mkdirSync(cwd, { recursive: true });
+  const described = folders.map((cwd, index) => describeCodexSession(`distinct-${index}`, cwd));
+  expect(described.map((entry) => entry.projectName)).toEqual(["new-chat", "new-chat", "Рецепти", "Подорож"]);
+  expect(described.map((entry) => entry.cwd)).toEqual(folders);
+  expect(new Set(described.map((entry) => entry.project)).size).toBe(folders.length);
 });
 
 test("a project-state change recomputes only the overlay, never transcript metadata (#287)", () => {

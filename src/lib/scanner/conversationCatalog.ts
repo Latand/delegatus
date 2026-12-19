@@ -1,11 +1,11 @@
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { stat } from "node:fs/promises";
 
-import type { FileEntry, Fmt, RootKey, TranscriptEngine } from "../types";
+import type { ConversationRoot, FileEntry, Fmt, TranscriptEngine } from "../types";
 
 export interface ConversationCatalogEntry {
   path: string;
-  root: RootKey;
+  root: ConversationRoot;
   name: string;
   project: string;
   projectName?: string;
@@ -13,7 +13,7 @@ export interface ConversationCatalogEntry {
   worktree?: string;
   title: string;
   firstPrompt: string;
-  engine: TranscriptEngine;
+  engine: TranscriptEngine | "opencode";
   kind: string;
   fmt: Fmt;
   /** Unix seconds. */
@@ -231,6 +231,7 @@ export async function loadConversationCatalogPage(
   const page = paginateConversationCatalog(catalog, options);
   const items = await Promise.all(page.items.map(async (entry) => {
     const hydrated = hydrateMetadata ? await hydrateMetadata(entry) : entry;
+    if (hydrated.engine === "opencode") return catalogEntryToFileEntry(hydrated);
     try {
       const current = await statFile(hydrated.path);
       return catalogEntryToFileEntry({

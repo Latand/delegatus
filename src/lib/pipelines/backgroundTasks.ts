@@ -114,7 +114,9 @@ export function isTaskNotificationRecord(record: RecordLike): boolean {
 }
 
 const KILLED_WORK_OPENING = "background work you started was still running (";
-const KILLED_WORK_CLOSING = "). The restart stopped it with your previous process";
+/* Older continuations say the restart stopped the work; recovery now
+   leaves running commands in place. Both closings end the named work. */
+const KILLED_WORK_CLOSINGS = ["). The restart ended your previous process", "). The restart stopped it with your previous process"];
 const WAKEUP_NAME = "a scheduled wakeup";
 
 function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): string {
@@ -125,8 +127,10 @@ function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): s
     work a restart ended, by the names {@link verifiedBackgroundWork} gives. The
     fold reads the same sentence back as that work's end. */
 export function killedBackgroundWorkNotice(names: readonly string[]): string {
-  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSING},`
-    + " so its completion notice will not arrive: read its output, and re-run it if it did not finish.";
+  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]},`
+    + " so no completion notice will arrive. A background command was left running in place when nothing else held"
+    + " its old scope: read its output file or log, check whether its process still runs, and re-run it only if it"
+    + " ended without a result. A monitor or a scheduled wakeup ended with the process.";
 }
 
 /** The work a prompt reports as ended by a restart: task ids, and whether the
@@ -138,8 +142,11 @@ function killedBackgroundWork(text: string): { ids: string[]; wakeup: boolean } 
     const opening = text.indexOf(KILLED_WORK_OPENING, from);
     if (opening < 0) return found;
     const start = opening + KILLED_WORK_OPENING.length;
-    const closing = text.indexOf(KILLED_WORK_CLOSING, start);
-    if (closing < 0) return found;
+    const closing = Math.min(...KILLED_WORK_CLOSINGS.map(candidate => {
+      const index = text.indexOf(candidate, start);
+      return index < 0 ? Infinity : index;
+    }));
+    if (closing === Infinity) return found;
     for (const name of text.slice(start, closing).split(", ")) {
       if (name === WAKEUP_NAME) found.wakeup = true;
       const id = name.match(/^(?:background task|monitor) (\S+)$/)?.[1];

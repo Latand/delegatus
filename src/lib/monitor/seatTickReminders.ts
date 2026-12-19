@@ -16,6 +16,7 @@ const STOPPED_SUMMARY_NAMED = 8;
 const STOPPED_PAGE_ROWS = 10;
 const STOPPED_PAGE_CHARS = 1_800;
 const PREFIX = "reminder:";
+export const SEAT_TASK_REPEAT_KEY = `${PREFIX}seat-task-repeat`;
 
 /** The existing delivered-item ledger owns these stamps, including after restart. */
 export function reminderDeliveredVersion(version: string, receivedAt: number): string {
@@ -31,13 +32,19 @@ export function recentReminderVersion(version: string, now: number): boolean {
   return Number.isFinite(stamp) && now - stamp < SEAT_REMINDER_REPEAT_MS;
 }
 
-/** Recover delivered service task keys before selecting the next page. */
+/** Recover delivered service task keys before selecting the next page.
+ * Unstarted rows answer `t:<id>`. An elapsed hold answers `t:<id>:<until ms>`,
+ * so a renewed hold that elapses again is a new reminder. */
 export function shownLegatusWaitingTasks(versions: readonly string[], now: number, kind: "task" | "waiting"): string[] {
   return versions.flatMap(version => {
     if (!version.startsWith(`${PREFIX}${kind}:`) || !recentReminderVersion(version, now)) return [];
-    const [key, , encoded] = version.split("@");
+    const [key = "", , encoded] = version.split("@");
     const id = encoded && Buffer.from(encoded, "base64url").toString();
-    return id && key === taskKey(id, kind) ? [`t:${id}`] : [];
+    if (!id) return [];
+    const base = taskKey(id, kind);
+    if (kind === "task") return key === base ? [`t:${id}`] : [];
+    const deadline = key.startsWith(`${base}:`) ? key.slice(base.length + 1) : "";
+    return /^-?\d+$/.test(deadline) ? [`t:${id}:${deadline}`] : [];
   });
 }
 
@@ -86,7 +93,7 @@ function latestStamp(...stamps: (number | undefined)[]): number | undefined {
 }
 
 /** The newest delivered stamp of each reminder key. */
-function reminderStamps(versions: readonly string[]): Map<string, number> {
+export function reminderStamps(versions: readonly string[]): Map<string, number> {
   const shown = new Map<string, number>();
   for (const version of versions) {
     if (!isReminderVersion(version)) continue;
@@ -231,7 +238,7 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
 }
 
 const singleLine = (text: string, max: number) => redactMonitorText(text).replace(/\s+/g, " ").slice(0, max);
-const taskKey = (id: string, kind: "task" | "waiting") => `${PREFIX}${kind}:${createHash("sha256").update(id).digest("hex")}`;
+export const taskKey = (id: string, kind: "task" | "waiting" | "seat-ask") => `${PREFIX}${kind}:${createHash("sha256").update(id).digest("hex")}`;
 
 /** The delivered reminder ledger is the page cursor. No selection earns credit. */
 export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly SeatTickTaskInput[] = []): SeatTickTaskPage | undefined {
@@ -253,9 +260,17 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
   const cursor = waitingSweep(input.state.itemsShown ?? [])?.cursor;
   const ordered = cursor ? [...waiting.filter(task => compareWaiting(position(task), cursor) > 0), ...waiting.filter(task => compareWaiting(position(task), cursor) <= 0)] : waiting;
   for (const task of ordered) {
-    const key = `${taskKey(task.id, "waiting")}@${input.now}`;
-    const itemVersion = isLegatusProject(input.project) ? `${key}@${Buffer.from(task.id).toString("base64url")}` : key;
-    all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title, itemVersion });
+    // A row composed before expiry can land afterwards. Credit the state the
+    // seat actually saw, with a separate reminder for each elapsed deadline.
+    const until = Date.parse(task.hold?.until ?? "");
+    const deadline = until <= input.now ? `:${until}` : "";
+    const key = taskKey(task.id, "waiting");
+    // A service-task row carries its id so the bounded read can skip it.
+    const metadata = isLegatusProject(input.project) ? `@${Buffer.from(task.id).toString("base64url")}` : "";
+    all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title,
+      itemVersion: `${key}${deadline}@${input.now}${metadata}`,
+      // Showing an expiry also counts as today's reminder if the hold is renewed.
+      ...(deadline ? { creditVersions: [`${key}@${input.now}`] } : {}) });
   }
   const knownOverdue = [...tasks.values()].filter(task => taskIsOverdue(task, input.now));
   if (!all.length && !knownOverdue.length) return undefined;
@@ -288,7 +303,7 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
       : `${item.reminderKind === "waiting" ? "waiting" : "unstarted"} ${Number.isFinite(since) ? age(input.now - since) : "age unknown"}`;
     const line = `- ${task.id} | ${meta} | due ${task.dueAt?.slice(0, 10) ?? "none"} | hold: ${holdText} | ${singleLine(task.title, 70)}`;
     if (rows.length === 10 || length + line.length + 1 > 1500) break; // 300 reserved for counts and the read command
-    if (item.reminderKind === "waiting") item.creditVersions = [`${PREFIX}waiting-sweep@${input.now}@${Buffer.from(JSON.stringify(position(task))).toString("base64url")}`];
+    if (item.reminderKind === "waiting") item.creditVersions = [...(item.creditVersions ?? []), `${PREFIX}waiting-sweep@${input.now}@${Buffer.from(JSON.stringify(position(task))).toString("base64url")}`];
     rows.push({ item, line });
     length += line.length + 1;
   }

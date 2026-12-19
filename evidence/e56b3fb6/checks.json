@@ -1,0 +1,209 @@
+{
+  "subject": "Legatus «Answered for you» (slice 8): checks run in the 2026-12-09 and 2026-12-10 windows",
+  "isolation": "private HOME, XDG_CONFIG_HOME, TMPDIR and LLV_STATE_DIR; control URL on a closed port; heavy-command wrapper",
+  "runs": [
+    {
+      "revision": "5db8087a65",
+      "target": "src/components/decisions/AnsweredForYou.dom.test.tsx",
+      "exit": 0,
+      "pass": 12,
+      "fail": 0,
+      "startUtc": "20:05:37",
+      "endUtc": "20:05:38"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "src/components/decisions/DecisionColumn.dom.test.tsx",
+      "exit": 0,
+      "pass": 64,
+      "fail": 0,
+      "startUtc": "20:05:38",
+      "endUtc": "20:05:41"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "src/components/legatus/LegatusScreen.dom.test.tsx",
+      "exit": 0,
+      "pass": 24,
+      "fail": 0,
+      "startUtc": "20:05:41",
+      "endUtc": "20:05:45"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "src/lib/prototypeReview/formDeadlines.test.ts",
+      "exit": 0,
+      "pass": 20,
+      "fail": 0,
+      "startUtc": "20:05:45",
+      "endUtc": "20:05:51"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "src/lib/prototypeReview/decision.integration.test.ts",
+      "exit": 0,
+      "pass": 20,
+      "fail": 0,
+      "startUtc": "20:05:57",
+      "endUtc": "20:06:01"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "src/lib/i18n/i18n.test.ts",
+      "exit": 0,
+      "pass": 25,
+      "fail": 0,
+      "startUtc": "20:06:01",
+      "endUtc": "20:06:01"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "local-gate check-step types",
+      "exit": 0,
+      "endUtc": "20:08:34"
+    },
+    {
+      "revision": "5db8087a65",
+      "target": "phone driver, -t \"Answered for you\"",
+      "exit": 1,
+      "frames": 60,
+      "reason": "the fixture served the saved row without its change",
+      "startUtc": "20:08:39",
+      "endUtc": "20:10:54"
+    },
+    {
+      "revision": "458a5addf8",
+      "target": "phone driver, -t \"Answered for you\"",
+      "exit": 1,
+      "frames": 132,
+      "reason": "twelve list frames asked for the whole seven-row list on one screen",
+      "startUtc": "20:11:26",
+      "endUtc": "20:15:06"
+    },
+    {
+      "revision": "20b6255bae",
+      "target": "phone driver, -t \"Answered for you\"",
+      "exit": 0,
+      "pass": 1,
+      "fail": 0,
+      "frames": 132,
+      "startUtc": "20:15:34",
+      "endUtc": "20:19:12"
+    },
+    {
+      "revision": "20b6255bae",
+      "target": "phone driver, -t \"secure secret input slice 2\"",
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "reason": "two secret requests read the same at 390 px; the drag readings after it did not run",
+      "startUtc": "20:19:20",
+      "endUtc": "20:19:46"
+    },
+    {
+      "revision": "6b41fa2d22",
+      "target": "phone driver, -t \"secure secret input slice 2\" (merge base)",
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "reason": "the same four assertions fail without this lane",
+      "startUtc": "20:19:57",
+      "endUtc": "20:20:21"
+    },
+    {
+      "revision": "20b6255bae",
+      "target": "phone driver, -t \"Legatus screen on the phone\"",
+      "exit": 0,
+      "pass": 2,
+      "fail": 0,
+      "startUtc": "20:20:29",
+      "endUtc": "20:23:51"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "44ba33dd7f",
+      "target": "src/components/legatus/LegatusScreen.dom.test.tsx",
+      "exit": 0,
+      "pass": 26,
+      "fail": 0,
+      "startUtc": "13:45:04",
+      "endUtc": "13:45:09"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "44ba33dd7f",
+      "target": "src/lib/i18n/i18n.test.ts",
+      "exit": 0,
+      "pass": 25,
+      "fail": 0,
+      "startUtc": "13:45:09",
+      "endUtc": "13:45:11"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "44ba33dd7f",
+      "target": "src/lib/roles/store.test.ts",
+      "exit": 1,
+      "pass": 28,
+      "fail": 1,
+      "reason": "inherited from main: the shipped defaults carry a legatus role the case does not expect",
+      "startUtc": "13:45:11",
+      "endUtc": "13:45:18"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "b8d2baf0bb",
+      "target": "src/lib/roles/store.test.ts (main, clean worktree)",
+      "exit": 1,
+      "pass": 28,
+      "fail": 1,
+      "reason": "the same assertion fails without this lane",
+      "startUtc": "13:51:53",
+      "endUtc": "13:51:57"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "44ba33dd7f",
+      "target": "kanban driver, -t \"Answered for you\"",
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "reason": "the overlap reading counted the clipped tail of the truncated place line",
+      "startUtc": "13:45:18",
+      "endUtc": "13:51:24"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "44ba33dd7f",
+      "target": "kanban driver, -t \"Legatus quota warning\"",
+      "exit": 0,
+      "pass": 1,
+      "fail": 0,
+      "startUtc": "13:51:24",
+      "endUtc": "13:51:39"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "6ed242afc5",
+      "target": "kanban driver, -t \"Answered for you\"",
+      "exit": 0,
+      "pass": 1,
+      "fail": 0,
+      "frames": 260,
+      "startUtc": "13:52:44",
+      "endUtc": "13:58:47"
+    },
+    {
+      "date": "2026-12-10",
+      "revision": "6ed242afc5",
+      "target": "phone driver, -t \"Answered for you\"",
+      "exit": 0,
+      "pass": 1,
+      "fail": 0,
+      "frames": 132,
+      "startUtc": "13:58:53",
+      "endUtc": "14:02:36"
+    }
+  ],
+  "notRun": []
+}

@@ -479,9 +479,10 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     }
   }
 
-  kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
+  kill(signal: NodeJS.Signals | number = "SIGTERM", recordIntent?: () => (() => void) | undefined): boolean {
     if (procBackend.processIdentity(this.pid) !== this.startIdentity || procBackend.processExited(this.pid)) return false;
-    const withdraw = recordHostStop({ pid: this.pid, startIdentity: this.startIdentity, bootEpoch: this.bootEpoch }, String(signal), "codex-socket-kill");
+    const withdraw = recordIntent ? recordIntent()
+      : recordHostStop({ pid: this.pid, startIdentity: this.startIdentity, bootEpoch: this.bootEpoch }, String(signal), "codex-socket-kill");
     if (procBackend.processIdentity(this.pid) !== this.startIdentity) { withdraw?.(); return false; }
     try { process.kill(this.pid, signal); return true; } catch { withdraw?.(); return false; }
   }

@@ -16,6 +16,8 @@ import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { PipelineSwitchFence } from "@/lib/pipelines/runtimeSwitchFence";
 import type { StructuredReconfigureEffect } from "./structuredDeliveryQueue";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
+import { ownerQuotaSwitchFence } from "@/lib/externalRelay/ownerAuthority";
+import { OWNER_QUOTA_SWITCH_PREFIX } from "@/lib/externalRelay/ownerQuota";
 
 /** `writer-busy`: the delivery record's write lock stayed held past its bound
     and the step wrote nothing; the next pass repeats it. */
@@ -268,13 +270,21 @@ export async function applyStructuredReconfigure(
 
   if (!await ownsOperation()) throw new StructuredReconfigureSupersededError();
   assertSource();
-  const fence = await (dependencies.pipelineSwitch ?? readPipelineSwitch)(effect.operationId);
+  const quotaSwitch = effect.operationId.startsWith(OWNER_QUOTA_SWITCH_PREFIX);
+  const fence: PipelineSwitchFence | null = quotaSwitch
+    ? { ...ownerQuotaSwitchFence(effect.operationId, conversationId), serviceTier: generation.launchProfile.serviceTier }
+    : await (dependencies.pipelineSwitch ?? readPipelineSwitch)(effect.operationId);
   assertSource();
+  if (quotaSwitch) {
+    if (effect.model !== generation.launchProfile.model || effect.effort !== generation.launchProfile.effort
+      || effect.fast !== (generation.launchProfile.fast ?? false)) throw new Error("Owner quota switch would change the launch profile");
+    fence?.authorize(targetAccountId);
+  }
   /* Off the loop (docs/design/delivery-progress-and-drain.md, C3): it binds
      the conversation's kept deliveries. Refused, nothing changed, and the
      queue keeps the switch listed for its next pass. */
   const claimed = await registry.deliveryWrite({ label: "delivery.reconfigure", operationId: effect.operationId },
-    () => { assertSource(); return registry.claimConversationReconfigure(conversationId, {
+    () => { assertSource(); if (quotaSwitch) fence?.authorize(targetAccountId); return registry.claimConversationReconfigure(conversationId, {
       operationId: effect.operationId,
       revision: effect.eventSeq,
       profile: profilePatch(effect, fence),

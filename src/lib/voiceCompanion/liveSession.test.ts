@@ -567,7 +567,7 @@ test("real voice scope refusals explain that nothing was read and PR cache follo
     await service.context(s.sessionId, null);
     expect(await read({ project: null })).toMatchObject({ status: "refused", code: "PROJECT_REQUIRED" });
     expect(dispatched).toBe(2);
-    expect(await read({ project: "Empty" })).toMatchObject({ total: 0, speech: "0 tasks. " });
+    expect(await read({ project: "Empty" })).toMatchObject({ total: 0, speech: "0 tasks." });
   } finally { await service.close(s.sessionId); replaceConversationCatalog([]); }
 });
 
