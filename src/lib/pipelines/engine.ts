@@ -3558,7 +3558,7 @@ function firstMessageMayHaveRun(ports: PipelinePorts, launchId: string, failure:
   return bound.kind === "uncertain" && !journalProof ? bound : null;
 }
 
-const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was delivered";
+export const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was delivered";
 
 /**
  * The supported release of an attempt whose launch delivered its first
@@ -3570,8 +3570,11 @@ const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was
  *
  * Applies only when some launch of this attempt settled failed or conflicted
  * while its delivery record answers that its first message may have arrived. Each launch the attempt ever
- * reserved must then have no live host or host tree, no pending delivery and
- * a transcript idle for the quiet bound. The decision is the creator's, the
+ * reserved must then have no pending delivery and no recorded check holding
+ * custody. A launch that staged a host must also have its host proven gone
+ * with no host tree, a released writer claim and a transcript idle for the
+ * quiet bound; a launch that failed before staging any host needs none of
+ * those, since no host of it can exist. The decision is the creator's, the
  * project seat's or the operator's. Returns null when the path does not apply.
  */
 async function releaseDeliveredStageAttempt(
@@ -3622,6 +3625,24 @@ async function releaseDeliveredStageAttempt(
   const stamp = () => JSON.stringify(launches.map(({ id }) => [ports.spawnReceipt(id), firstMessageBound(ports, id).receipt?.state ?? null]));
   const before = stamp();
   const evidenceFloor = attemptEvidenceFloor(attempt);
+  /* A launch whose spawn failed before it staged any host: no session
+     identity, transcript or pane on its receipt, its conversation never
+     registered (so no generation or native entry exists for a host to run
+     under), and no first-message record that could have reached an agent.
+     Host process evidence can never exist for it, so the strict proof below
+     would refuse it forever; nothing of it can run. */
+  const neverStaged = (launch: typeof launches[number], mayHaveRun: boolean) => {
+    const receipt = ports.spawnReceipt(launch.id);
+    return !mayHaveRun && !!launch.conversationId && (receipt?.state === "failed" || receipt?.state === "conflicted")
+      && receipt.staged !== true && !receipt.stagedTranscript && !receipt.transcript && !receipt.sessionId && !receipt.paneId
+      && !launch.artifactPath && ports.conversationRegistered?.(launch.conversationId) === false
+      && firstMessageBound(ports, launch.id).kind === "clear";
+  };
+  /* The old agent's custody beyond its host: a recorded check it handed off
+     keeps running and writing in the worktree after the host exits, and a
+     native writer claim can publish a new host or generation. The suspended
+     attempt release refuses on both; so does this one. */
+  const staged = new Set<string>();
   for (const launch of launches) {
     const mayHaveRun = arrived.some(item => item.id === launch.id);
     if (firstMessageBound(ports, launch.id).receipt?.state === "in-flight") {
@@ -3635,6 +3656,14 @@ async function releaseDeliveredStageAttempt(
     const conversationId = launch.conversationId;
     if (ports.conversationDeliveryOutstanding?.(conversationId) !== false) {
       return refuse(`conversation ${conversationId} may still have a pending delivery; retry once it settles`);
+    }
+    if (recordedHostHeld(conversationId)) {
+      return refuse(`a recorded check of launch ${launch.id} still holds custody; retry once it settles`);
+    }
+    if (neverStaged(launch, mayHaveRun)) continue;
+    staged.add(launch.id);
+    if (ports.spawnReceipt(launch.id)?.writerClaimReleased !== true) {
+      return refuse(`launch ${launch.id} has unresolved registry writer custody; retry once it settles`);
     }
     let host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
     // A row without a recorded process identity still proves the exit when
@@ -3689,7 +3718,10 @@ async function releaseDeliveredStageAttempt(
         for (const launch of launches) {
           if (!launch.conversationId) continue;
           if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
-            || ports.stageHostTreeStillRunning?.([launch.conversationId])) throw changed;
+            || ports.stageHostTreeStillRunning?.([launch.conversationId])
+            || recordedHostHeld(launch.conversationId)) throw changed;
+          if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
+            : !neverStaged(launch, false)) throw changed;
         }
       }, commit)) throw unavailable;
     });
