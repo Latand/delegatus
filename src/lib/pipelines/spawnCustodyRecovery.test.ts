@@ -674,6 +674,14 @@ test.each([
   { explicit: true, delivery: "waiter-permitted", cut: "killed-setup" },
   { explicit: true, delivery: "legacy-waiter", cut: "killed-setup" },
   { explicit: true, delivery: "late-first-message", cut: "killed-setup" },
+  // The runtime journal keeps a bounded tail. A launch killed during setup
+  // must stay retryable after its launch operation ages out, while any
+  // retained session, turn or first-message evidence still refuses.
+  { explicit: true, delivery: "compacted", cut: "killed-setup" },
+  { explicit: false, delivery: "compacted", cut: "killed-setup" },
+  { explicit: true, delivery: "killed-owner-compacted", cut: "killed-setup" },
+  { explicit: true, delivery: "killed-owner-compacted-turn", cut: "killed-setup" },
+  { explicit: true, delivery: "killed-owner-compacted-message", cut: "killed-setup" },
 ])
 ("MCP retry-stage reconciles a stuck replacement: %j", async ({ explicit, delivery, cut }) => {
   const f = await fixture();
@@ -702,7 +710,8 @@ test.each([
     const active = replacement.receipt;
     const interruptedRetirement = delivery === "retirement-interrupted" || delivery === "release-interrupted";
     const interruptedOwner = interruptedRetirement
-      || ["killed-owner", "killed-owner-starting", "legacy-waiter", "live-setup-process", "setup-owner-change"].includes(delivery);
+      || ["killed-owner", "killed-owner-starting", "killed-owner-compacted", "killed-owner-compacted-turn",
+        "killed-owner-compacted-message", "legacy-waiter", "live-setup-process", "setup-owner-change"].includes(delivery);
     const ownerIdentity = active.admissionOwner!;
     const preHost = ["pre-host-writer", "compacted-prehost", "native-turn"].includes(delivery);
     const failure = cut === "before-admission" ? `structured spawn interrupted before runtime admission: ${active.launchId}`
@@ -769,14 +778,19 @@ test.each([
       expect(f.journal.readSession({ conversationId: active.conversationId })).toBeNull();
     }
     expect(receipt.state).toBe("failed");
-    if (delivery === "compacted" || delivery === "compacted-executing-setup") {
+    const compactedKilledSetup = cut === "killed-setup" && delivery.includes("compacted");
+    if (delivery === "compacted" || delivery === "compacted-executing-setup" || compactedKilledSetup) {
       for (let n = 0; n < 4; n++) f.journal.append({ scope: { type: "operation", id: "compaction-fixture" },
         kind: "fixture-marker", payload: { n } });
       f.journal.compact(1, 0);
       expect(f.journal.snapshot().retentionFloorSeq).toBeGreaterThan(0);
       expect(f.journal.operationResult(active.launchId)).toBeNull();
     }
-    if (delivery === "uncertain") {
+    if (delivery === "killed-owner-compacted-turn") {
+      f.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "turn-started",
+        payload: { conversationId: active.conversationId, turnId: "retained-turn" } });
+    }
+    if (delivery === "uncertain" || delivery === "killed-owner-compacted-message") {
       retainFirstMessage(f.journal, active.launchId, active.conversationId, "Review");
       expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
     }
@@ -821,7 +835,9 @@ test.each([
     if (cut === "killed-setup" && delivery === "waiter-permitted") {
       expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.execPermitGranted).toBe(true);
     }
-    if (delivery !== "uncertain") expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
+    if (delivery !== "uncertain" && delivery !== "killed-owner-compacted-message") {
+      expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
+    }
     if (["waiter-permitted", "waiter-unconfirmed"].includes(delivery)) {
       expect(await f.h.ports.unpublishedLaunchRetrySafe!(active.launchId)).toBe(false);
     }
@@ -848,7 +864,8 @@ test.each([
     const answer = await sdk.retry(explicit, requestId);
     expect(sdk.calls()).toBe(retryCalls);
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
-      "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused"].includes(delivery)) {
+      "killed-owner-compacted", "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused"].includes(delivery)
+      || cut === "killed-setup" && delivery === "compacted") {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });
@@ -895,6 +912,10 @@ test.each([
         expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "pending", launchId: null });
       }
       if (delivery === "different-journal-failure") expect(JSON.stringify(answer)).toContain("first-message journal");
+      if (delivery === "killed-owner-compacted-turn" || delivery === "killed-owner-compacted-message") {
+        expect(JSON.stringify(answer)).toContain("never started");
+        expect(f.registry.spawnReceipt(active.launchId)?.admissionOwner).not.toBeNull();
+      }
       if (delivery === "late-first-message") {
         expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
         expect(JSON.stringify(answer)).toContain("first-message journal");
