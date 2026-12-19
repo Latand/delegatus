@@ -1449,6 +1449,15 @@ describe("delivered first message", () => {
     return { h, records, calls: () => calls };
   }
 
+  /** The project's seat is conversation_seat. The seat file outlives one
+      test, so a later case replays the same activated intent. */
+  function seatProject(project: string, now: string) {
+    const begun = beginOrchestratorSeatIntent({ project, clientRequestId: "seat-release", mode: "spawn", mandate: "Run the project", now });
+    if (begun.kind === "begun") {
+      expect(completeOrchestratorSeatIntent({ project, clientRequestId: "seat-release", conversationId: "conversation_seat", path: null, now }).kind).toBe("activated");
+    } else expect(begun.kind).toBe("completed");
+  }
+
   /** The agent of the delivered launch is gone and its transcript is quiet. */
   function deadAgent(h: ReturnType<typeof harness>, transcriptAt = 0) {
     h.ports.conversationDeliveryOutstanding = () => false;
@@ -1576,9 +1585,7 @@ describe("delivered first message", () => {
     const refused = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports, worker);
     expect(refused).toMatchObject({ status: 403, error: expect.stringContaining("only the lane creator") });
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-    const at = f.h.ports.now();
-    expect(beginOrchestratorSeatIntent({ project: lane.project, clientRequestId: "seat-release", mode: "spawn", mandate: "Run the project", now: at }).kind).toBe("begun");
-    expect(completeOrchestratorSeatIntent({ project: lane.project, clientRequestId: "seat-release", conversationId: "conversation_seat", path: null, now: at }).kind).toBe("activated");
+    seatProject(lane.project, f.h.ports.now());
     const seat = { kind: "agent" as const, conversationId: "conversation_seat", role: "orchestrator" };
     expect((await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports, seat)).error).toBeUndefined();
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
@@ -1652,18 +1659,22 @@ describe("delivered first message", () => {
     const lane = loadPipelines()[0]!;
     deadAgent(f.h);
     const hold = await recordedHold(lane.id, lane.project);
-    const refused = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
-    expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("recorded check of launch") });
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ launchId: LAUNCH });
-    await tickPipelines([], f.h.ports);
-    expect(f.calls()).toBe(1);
-    await hold.clear();
-    expect((await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-    await tickPipelines([], f.h.ports);
-    await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts.map(row => row.state)).toEqual(["failed", "running"]);
-    expect(f.calls()).toBe(2);
+    let cleared = false;
+    try {
+      const refused = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+      expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("recorded check of launch") });
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+      expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ launchId: LAUNCH });
+      await tickPipelines([], f.h.ports);
+      expect(f.calls()).toBe(1);
+      await hold.clear();
+      cleared = true;
+      expect((await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
+      await tickPipelines([], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      expect(loadPipelines()[0]!.runs[0]!.attempts.map(row => row.state)).toEqual(["failed", "running"]);
+      expect(f.calls()).toBe(2);
+    } finally { if (!cleared) await hold.clear(); }
   });
 
   test("a recorded check handed off while the release reads the transcript keeps the attempt", async () => {
@@ -1672,17 +1683,19 @@ describe("delivered first message", () => {
     const lane = loadPipelines()[0]!;
     deadAgent(f.h);
     const read = f.h.ports.durableTurnEvidence;
-    let handedOff = false;
+    let hold: Awaited<ReturnType<typeof recordedHold>> | null = null;
     f.h.ports.durableTurnEvidence = async (...args) => {
-      if (!handedOff) { handedOff = true; await recordedHold(lane.id, lane.project); }
+      hold ??= await recordedHold(lane.id, lane.project);
       return read(...args);
     };
-    const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
-    expect(handedOff).toBe(true);
-    expect(result).toMatchObject({ status: 409, error: expect.stringContaining("evidence changed") });
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-    await tickPipelines([], f.h.ports);
-    expect(f.calls()).toBe(1);
+    try {
+      const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+      expect(hold).not.toBeNull();
+      expect(result).toMatchObject({ status: 409, error: expect.stringContaining("evidence changed") });
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+      await tickPipelines([], f.h.ports);
+      expect(f.calls()).toBe(1);
+    } finally { await (hold as Awaited<ReturnType<typeof recordedHold>> | null)?.clear(); }
   });
 
   /* Lane a1fd951c's shape: beside the delivered launch, the attempt reserved
@@ -1742,9 +1755,7 @@ describe("delivered first message", () => {
       f.h.ports.conversationHostExited = (id, launchId) => own(id) ? production.conversationHostExited!(id, launchId) : false;
       f.h.ports.stageHostTreeStillRunning = ids => production.stageHostTreeStillRunning!(ids.filter(own));
 
-      const at = f.h.ports.now();
-      expect(beginOrchestratorSeatIntent({ project: lane.project, clientRequestId: "seat-unstaged", mode: "spawn", mandate: "Run the project", now: at }).kind).toBe("begun");
-      expect(completeOrchestratorSeatIntent({ project: lane.project, clientRequestId: "seat-unstaged", conversationId: "conversation_seat", path: null, now: at }).kind).toBe("activated");
+      seatProject(lane.project, f.h.ports.now());
       const creator = { kind: "agent" as const, conversationId: "conversation_creator", role: "builder" };
       const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports, creator);
       if (stage) {
