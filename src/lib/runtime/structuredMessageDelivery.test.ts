@@ -5465,7 +5465,10 @@ test("a send to a host whose owner process is gone resumes it instead of failing
     launchProfile: emptyLaunchProfile({ cwd }), status: "idle", host: null, claimEpoch: 1,
     claimOwner: `structured-host:${JSON.stringify(owner)}`, pendingAction: null,
     structuredHost: { kind: "claude-broker", endpoint: "stdio:orphaned", process: engineIdentity, eventCursor: 3,
-      protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+      protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+      /* Automatic Claude retirement needs whole-tree custody: the engine ran in
+         its own agent scope, which systemd has already collected. */
+      scope: { unit: "delegatus-agent-orphan-send-fixture.scope", bootEpoch: engineIdentity.bootEpoch ?? null } },
   });
   let resumed = false;
   const commands: string[] = [];
@@ -5505,7 +5508,7 @@ test("a send to a host whose owner process is gone resumes it instead of failing
       kick: () => {},
       recover: (request: Parameters<typeof recoverDeadStructuredConversation>[0]) => recoverDeadStructuredConversation(request, {
         registry, client: {} as RuntimeHostClient, transportAvailable: () => true, park: () => null,
-        orphanStop: { graceMs: 200, deadlineMs: 3_000 },
+        orphanStop: { graceMs: 200, deadlineMs: 3_000, scopeLoadState: async () => "not-found" },
         resolveAccount: () => ({ engine: "claude", accountId: "default", kind: "legacy", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
         spawn: async input => {
           resumed = true;
