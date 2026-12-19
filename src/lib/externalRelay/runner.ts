@@ -73,7 +73,7 @@ import {
   type ExternalRelayProgress,
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, knownMessageIds, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
 import { relayClock } from "./relayClock";
 import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
@@ -163,10 +163,11 @@ function explicitDelegatusHandoff(owner: OwnerInstruction): boolean {
 function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerInstruction): string {
   const chain = ownerReplyChain(request, owner.messageId);
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
+  const known = knownMessageIds(request.input.conversation);
   const quoted = request.input.conversation.filter(message => message.id !== owner.messageId && chain.has(message.id))
     .map(message => {
-      const { id, reply_to, author, text, kind, sticker_format, media_description } = promptConversationMessage(message);
-      return { id, reply_to, assistant: author.self, text, kind, sticker_format, media_description, ...promptReplyContext(message) };
+      const { id, reply_to, reply_target, author, text, kind, sticker_format, media_description } = promptConversationMessage(message, undefined, known);
+      return { id, reply_to, reply_target, assistant: author.self, text, kind, sticker_format, media_description, ...promptReplyContext(message) };
     });
   return [
     "Decide whether the verified owner's current instruction asks to send work to a Delegatus project orchestrator.",

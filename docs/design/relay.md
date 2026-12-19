@@ -3558,3 +3558,43 @@ configured Cloud transport credential is withheld in raw and encoded forms.
 If scrubbing changes the text, its original mention offsets are discarded.
 The Cloud transport is isolated in `src/lib/externalRelay/cloud.ts`; tests
 replace it with a fake and never connect to Cloud.
+
+### 2026-12-08 reply targets outside the window
+
+A history row can reply to a message that the service did not include in
+`conversation`. The service currently sends `reply_to: null` for such a row,
+so the agent cannot tell that the row was a reply. Delegatus passes
+`reply_to` through unchanged; the link is lost when the service builds and
+trims its window. The service-side fix is negotiated as the claim feature
+`relay_reply_targets`. The install announces it only when the service's
+descriptor offers it, so older services and installs are unaffected.
+
+With the feature, the service:
+
+- keeps the opaque id of every known reply target, even outside the window,
+  and registers it in the request's reply map;
+- keeps the trigger's reply ancestry in the window, up to four hops;
+- offers a direct read tool `get_message {message_id}`. It answers one row in
+  the `conversation` shape, or `not_found`, for an id this request already
+  names. The chat is always the request's own and is never an argument;
+- sends `external_reply_context` whether or not a quote is present.
+
+Delegatus side, independent of the service release:
+
+- A row whose `reply_to` names no row the agent can see carries
+  `reply_target: "not_in_conversation"`. The rows the agent can see are this
+  prompt's rows and, in a continued conversation, rows an earlier turn showed.
+  One frame sentence tells the agent to read the target with `get_message`
+  when it can call it, to say otherwise that it cannot see it, and never to
+  answer the row as standalone. A prompt with no marked row is unchanged.
+  The answer, tool-round, conversation-turn and owner prompts all apply it.
+- `owner_reply_context.earlier_request` carries its own `reply_to`, so the
+  third hop of an owner's reply chain stays visible.
+- The tool loop admits `get_message` only with exactly `{message_id}`, where
+  the id is a row id of this request's conversation, a `reply_to` on one of
+  those rows, or the id or `reply_to` of a complete `ok` result of an earlier
+  `get_message` in the same request. Anything else is refused locally with
+  `invalid_arguments` and sends nothing. The service's reply map remains the
+  authority; the local ledger keeps a request from naming another request's or
+  another chat's ids. Guests cannot call service tools, and owner agents reach
+  the same loop through `relay_service_tools` on the live lease only.

@@ -2,7 +2,7 @@ import { pageReader, type PageReader, type PageReadResult } from "./pageReader";
 import { admittedSeedMedia } from "./mediaInputValidation";
 import { createHash } from "node:crypto";
 import { ExternalRelayError, isUnknownFeatureRefusal, relayCall } from "./client";
-import { isOwnerTool, ownerRateLimitSchema, relayToolAudience, RELAY_OWNER_TOOLS, toolCallResultSchema, visibleRelayTools, type ExternalRelayRequest, type RoundCall, type ToolCallResult } from "./protocol";
+import { GET_MESSAGE_TOOL, isOwnerTool, ownerRateLimitSchema, relayToolAudience, RELAY_OWNER_TOOLS, toolCallResultSchema, visibleRelayTools, type ExternalRelayRequest, type RoundCall, type ToolCallResult } from "./protocol";
 import { readRelaySwitches } from "./switches";
 import type { PairedRelay } from "./store";
 import type { RelayToolCallRecord } from "./answers";
@@ -30,6 +30,31 @@ export const PAGE_READ_TOOL: import("./protocol").ExternalRelayTool = {
 export const roundTools = (request: ExternalRelayRequest, pageRead = false) =>
   [...callableTools(request), ...(pageRead && request.delivery !== "guest" ? [PAGE_READ_TOOL] : [])];
 type LoopResolution = ActionResolution & { page?: PageReadResult };
+
+/** get_message reads only messages this request already names: a row in its
+ * conversation, a reply_to on one of those rows, or a reply_to returned by an
+ * earlier get_message result of the same request. The chat is never an
+ * argument, so a request cannot reach another chat or another request's ids. */
+export function messageLedger(request: ExternalRelayRequest) {
+  const ids = new Set<string>();
+  for (const message of request.input.conversation) {
+    ids.add(message.id);
+    if (message.reply_to) ids.add(message.reply_to);
+  }
+  return {
+    admits: (args: Record<string, unknown>) => Object.keys(args).length === 1
+      && typeof args.message_id === "string" && ids.has(args.message_id),
+    /** A complete result row extends the ledger by its own id and reply link. */
+    learn(output: string) {
+      let row: unknown;
+      try { row = JSON.parse(output); } catch { return; }
+      if (!row || typeof row !== "object" || Array.isArray(row)) return;
+      const { id, reply_to } = row as { id?: unknown; reply_to?: unknown };
+      if (typeof id === "string" && id) ids.add(id);
+      if (typeof reply_to === "string" && reply_to) ids.add(reply_to);
+    },
+  };
+}
 
 /** Sort at every depth without interpreting JSON keys as object prototypes. */
 export function canonical(value: unknown): string {
@@ -77,6 +102,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
   const ownerToolsEnabled = readRelaySwitches().owner_tools && relay.features?.includes(RELAY_OWNER_TOOLS);
   const effectOf = (name: string) => name === "read_page" ? "read" : request.input.tools?.find((tool) => tool.name === name)?.effect;
   const cache = new Map<string, Promise<LoopResolution>>();
+  const messages = messageLedger(request);
   const cursors = new Map<string, string>();
   const accounted = new Set<string>();
   const projected = new Set<string>();
@@ -339,6 +365,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         try { args = JSON.parse(call.arguments); } catch { return local("invalid_arguments"); }
         if (!args || typeof args !== "object" || Array.isArray(args)) return local("invalid_arguments");
         if (call.tool === "read_page" && (Object.keys(args).length !== 1 || typeof (args as { url?: unknown }).url !== "string")) return local("invalid_arguments");
+        if (call.tool === GET_MESSAGE_TOOL && !messages.admits(args as Record<string, unknown>))
+          return local("invalid_arguments", "message_id must be a message id from this request's conversation or a reply_to returned by get_message.");
         if (Object.hasOwn(args, "seed_media_refs")) {
           if (!["generate_image", "update_self_profile_photo"].includes(call.tool)) return local("invalid_arguments", "seed_tool_unsupported");
           const properties = tools.find(tool => tool.name === call.tool)?.parameters?.properties;
@@ -436,6 +464,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         if (body) projected.add(body.call_id);
       }
       if (!action && !withheld && raw?.cursor) cursors.set(raw.cursor, call.tool);
+      if (call.tool === GET_MESSAGE_TOOL && !withheld && raw?.status === "ok" && !raw.truncated) messages.learn(raw.output);
       rows.set(index, { round, tool: call.tool, page: call.cursor !== null, status: raw?.status ?? status,
         code: page?.refusal?.class ?? raw?.code ?? code ?? null, audience: raw?.audience ?? null,
         truncated: raw?.truncated ?? page?.truncated ?? false, replayed: raw?.replayed ?? false, withheld, local: local || !raw,
