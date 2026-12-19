@@ -226,6 +226,12 @@ attempt of the stage in that lane stays there. The move is a recorded
 and that cause in the interface language, and the refused attempt's provider
 recoveries show the switch. The lane parks for a
 decision only when that move cannot be made or the Opus attempt cannot run.
+The runtime admits that stop only for the refused attempt's recorded launch
+while its wait is still unanswered, and one owned stop operation per host
+carries a slow exit across controller passes. A host that has not exited
+within the ten-minute host wait parks the lane with the stop's cause; the
+parked-refusal cleanup keeps confirming that host, and `retry-stage` starts a
+fresh attempt once its exit is proved.
 
 After a Delegatus restart, startup adoption consults the pipeline record before re-hosting a structured conversation: a conversation whose stage attempt has already settled (passed, failed, parked or skipped) is not resumed on the strength of its unfinished-turn claim alone, because no controller would accept its verdict or advance it. Work owed to it — a held delivery, a pending operation, an orchestrator recovery — can still make it eligible, subject to the evidence fences below.
 
