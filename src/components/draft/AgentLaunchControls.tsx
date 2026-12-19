@@ -10,7 +10,7 @@ import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { requestAccountPanel } from "@/lib/accounts/openPanel";
 import { effortScale, registerCopilotEffortScales } from "@/lib/agent/efforts";
-import { ENGINE_MODELS, defaultModelFor } from "@/lib/agent/models";
+import { ENGINE_MODELS, defaultModelFor, modelForLaunch } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
 
@@ -294,7 +294,7 @@ export function useAgentLaunchDraft(options: {
   const section = catalog?.[engine] ?? null;
   return {
     engine,
-    model,
+    model: modelForLaunch(engine, model),
     effort,
     speed,
     accountId,

@@ -1,3 +1,5 @@
+import { codexThreadLaunchOptions } from "./codexTurnProfile";
+import { modelForLaunch } from "@/lib/agent/models";
 import fs from "node:fs";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
@@ -446,6 +448,7 @@ function candidateFor(
     ?? durableSemanticTitle(entry?.launchProfile?.title, 120);
   const profile = emptyLaunchProfile({
     ...inheritedProfile,
+    model: modelForLaunch(conversation.engine, inheritedProfile.model),
     title: inheritedTitle ?? derivedSpawnTitle(
       "recovery",
       inheritedProfile.goal?.objective ?? inheritedProfile.cwd,
@@ -733,6 +736,7 @@ async function recoverCandidate(
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                ...codexThreadLaunchOptions(current.spec.launchProfile),
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
                 ...(current.spec.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),

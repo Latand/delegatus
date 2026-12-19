@@ -187,7 +187,7 @@ async function launch(engine: "claude" | "codex", seatId: string | null, mcpServ
   const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
     headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
     body: JSON.stringify({ clientAttemptId, title: "Seat child Telegram grant", engine, cwd, prompt: "inspect",
-      ...(role ? { role, model: "gpt-6.1-sol", serviceTier: "default" } : {}),
+      ...(role ? { role, model: "gpt-6.2-sol", serviceTier: "default" } : {}),
       ...(seatId ? { parentConversationId: seatId } : {}), ...(mcpServers ? { mcpServers } : {}) }) });
   const response = await executeSpawnRequest(request, dependencies(engine, overrides));
   return { response, receipt: registry.spawnReceiptForClientAttempt(clientAttemptId) };

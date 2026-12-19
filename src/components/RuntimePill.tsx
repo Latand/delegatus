@@ -15,7 +15,7 @@ import {
   isQuietReconfigureFailure, onAccountChoiceRequest, pickApplying, readPickedAccount, requestAccountChoice, setPickedAccount, useIntendedAccount,
 } from "@/lib/accounts/intendedAccount";
 import { effortScale, registerCopilotEffortScales } from "@/lib/agent/efforts";
-import { ENGINE_MODELS, listedModels, modelDisplayName } from "@/lib/agent/models";
+import { ENGINE_MODELS, listedModels, modelDisplayName, modelForLaunch } from "@/lib/agent/models";
 import type { AgentModelOption } from "@/lib/agent/models";
 import type { CopilotModelEntry } from "@/lib/agent/copilotModels";
 import { requestFilesRefresh } from "@/lib/filesEvents";
@@ -46,6 +46,7 @@ import {
   readProfile,
   readResumeDraft,
   storageKey,
+  storeRuntimeSelection,
   unlistedModelName,
   writeProfile,
   dropStoredSelection,
@@ -282,7 +283,7 @@ export function RuntimePill({
     const inFlight = phase === "pending" || phase === "confirming";
     /* A structured face is what the conversation runs. Only a reconfigure the
        operator still has in flight restores the stored draft. */
-    const observed = pillSurface === "structured" && !inFlight;
+    const observed = !inFlight;
     if (observed) dropStoredSelection(file);
     const stored = observed ? defaults(file) : readDraft(file);
     liveDraftRef.current = stored;
@@ -329,7 +330,7 @@ export function RuntimePill({
     seenObserved.current = { key: observedKey, path: file.path };
     /* A new path reloads the face in the effect above. */
     if (seen.key === observedKey || seen.path !== file.path) return;
-    if (!engine || pillSurface !== "structured") return;
+    if (!engine || (pillSurface !== "structured" && pillSurface !== "live-root")) return;
     if (applyState !== "idle" && applyState !== "applied") return;
     dropStoredSelection(file);
     const observed = defaults(file);
@@ -540,6 +541,13 @@ export function RuntimePill({
         || (rollback.supersededOperationId !== pending.operationId
           && (rollback.operationId === pending.operationId || ownsNewerRevision));
       if (!canAdoptPending) return;
+      const accepted = { ...liveDraftRef.current, model: modelForLaunch(file.engine, pending.model),
+        effort: pending.effort, fast: pending.fast ?? liveDraftRef.current.fast };
+      const current = liveDraftRef.current;
+      if (current.model !== accepted.model || current.effort !== accepted.effort || current.fast !== accepted.fast) {
+        liveDraftRef.current = accepted;
+        setLiveDraft(accepted);
+      }
       operationRef.current = pending.operationId;
       if (rollback) {
         rollbackRef.current = {
@@ -640,7 +648,7 @@ export function RuntimePill({
   const modelOptions: readonly AgentModelOption[] = engine === "copilot" && copilotModels
     ? [
         ...copilotModels.map((model) => ({ id: model.id, label: model.name, shortLabel: model.name, use: "general" as const })),
-        ...(file.model && !copilotModels.some((model) => model.id === file.model)
+        ...(file.model && modelForLaunch("copilot", file.model) === file.model && !copilotModels.some((model) => model.id === file.model)
           ? [{ id: file.model, label: file.model, shortLabel: file.model, use: "general" as const }]
           : []),
       ]
@@ -729,7 +737,7 @@ export function RuntimePill({
       liveDraftRef.current = next;
       setLiveDraft(next);
       try {
-        localStorage.setItem(storageKey(file), JSON.stringify(next));
+        storeRuntimeSelection(file, storageKey(file), next);
       } catch { /* quota/opaque-origin: the in-memory selection still applies */ }
       announceCommit(next);
       if (pillSurface === "structured") writeProfile(file, patch);

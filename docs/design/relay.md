@@ -3518,7 +3518,7 @@ assumed without a receipt or host error identifying it.
 
 ### Codex Cloud target engine
 
-New targets select `codex-cloud`, model `gpt-6.1-sol`. Existing targets keep
+New targets select `codex-cloud`, model `gpt-6.2-sol`. Existing targets keep
 their engine. Each answer round sends the existing composed prompt to a fresh
 app-server WebSocket thread, with `approvalPolicy: never` and
 `serviceTier: ultrafast`. Restricted answers disable shell, apps and subagents.

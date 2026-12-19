@@ -1710,7 +1710,8 @@ test("an untouched rotate draft on a Codex seat sends no speed, so the server's 
   flushSync(() => confirmButton(host).click());
   await settle();
   expect(rotatePosts).toHaveLength(1);
-  expect(rotatePosts[0]).toMatchObject({ engine: "codex", model: "gpt-6.1-sol" });
+  // The retired incumbent model is sent as its current replacement.
+  expect(rotatePosts[0]).toMatchObject({ engine: "codex", model: "gpt-6.2-sol" });
   expect("fast" in rotatePosts[0]!).toBe(false);
   expect("serviceTier" in rotatePosts[0]!).toBe(false);
 });

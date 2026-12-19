@@ -65,6 +65,9 @@ describe("antigravityModels", () => {
   });
 
   it("resolves combined ids, base+effort pairs, and explicit effort overrides", () => {
+    expect(resolveAntigravityModelAndEffort("gpt-6.1-sol-high", null)).toEqual({
+      baseModel: "gpt-6.2-sol", thoughtLevel: "high", combinedId: "gpt-6.2-sol-high",
+    });
     expect(resolveAntigravityModelAndEffort("gemini-4-neon-xhigh", null)).toEqual({
       baseModel: "gemini-4-neon",
       thoughtLevel: "xhigh",

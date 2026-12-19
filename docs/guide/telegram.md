@@ -80,7 +80,7 @@ answers with.
 
 ### How a question is answered
 
-- **Who answers.** New targets use Codex Cloud with GPT-6.1 Sol. Each question
+- **Who answers.** New targets use Codex Cloud with GPT-6.2 Sol. Each question
   starts a fresh Cloud thread with the same composed input and structured reply
   as the local one-shot agent. Claude and local Codex remain selectable.
   A confirmed Cloud failure tries the local Codex path once.

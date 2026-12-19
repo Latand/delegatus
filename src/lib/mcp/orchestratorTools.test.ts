@@ -1162,7 +1162,7 @@ test.each(["create_orchestrator", "rotate_orchestrator"] as const)("tier roundtr
   const { TOOL_INPUT_SCHEMAS } = await import("./server");
   for (const speed of [{ serviceTier: "ultrafast" }, { fast: false }, { fast: true, serviceTier: "priority" }]) {
     const { control, posts } = controlStub();
-    const input = TOOL_INPUT_SCHEMAS[tool].parse({ project: "proj-a", clientRequestId: `tier-${tool}`, engine: "codex", model: "gpt-6.1-sol", ...speed });
+    const input = TOOL_INPUT_SCHEMAS[tool].parse({ project: "proj-a", clientRequestId: `tier-${tool}`, engine: "codex", model: "gpt-6.2-sol", ...speed });
     await bindingsWith(control)[tool](input);
     expect(posts).toHaveLength(1);
     expect(posts[0]?.body).toMatchObject(speed);

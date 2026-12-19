@@ -76,6 +76,7 @@ export interface AttachLaunchProfile {
   cwd?: string | null;
   model?: string | null;
   effort?: string | null;
+  fast?: boolean | null;
   serviceTier?: string | null;
   allowSubagents?: boolean;
   mcpServers?: readonly string[];
@@ -134,6 +135,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
        resuming on the latter silently reverts the operator's model choice. */
     model: profile?.model ?? target.entry.launchModel ?? target.entry.model,
     effort: profile?.effort ?? target.entry.effort,
+    fast: profile?.fast,
     serviceTier: profile?.serviceTier,
     readOnly: profile?.readOnly,
     permissionMode: profile?.permissionMode,

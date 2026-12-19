@@ -359,7 +359,7 @@ const server = http.createServer(async (request, response) => {
         const sentinel = spec.sentinel ?? "fixture";
         const stages = spec.stages.map((stage) => ({
           id: stage.id, kind: stage.kind ?? "run", role: stage.role ? { roleId: stage.role } : undefined, prompt: `${sentinel} prompt`, next: stage.next ?? null, onFail: stage.onFail ?? null,
-          effectiveRole: { roleId: stage.role ?? null, engine: stage.engine ?? "codex", model: stage.model ?? "gpt-6.1-sol", effort: "medium", access: "read-write", promptScaffold: `${sentinel} scaffold` },
+          effectiveRole: { roleId: stage.role ?? null, engine: stage.engine ?? "codex", model: stage.model ?? "gpt-6.2-sol", effort: "medium", access: "read-write", promptScaffold: `${sentinel} scaffold` },
         })) as unknown as PipelineStage[];
         const pipeline = buildPipeline({ id: spec.id, task: `${sentinel} task`, taskIds: spec.taskIds, project: spec.project, repoDir: "/repo", stages, srcPath: null, srcConversationId: null, now });
         pipeline.spec = `${sentinel} spec`;

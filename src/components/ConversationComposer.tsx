@@ -3890,7 +3890,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const submittedFile = { path: file.path, project: file.project, pid: file.pid };
     const submittedConversationId = deliveryRoute?.session.conversationId;
     const legacyResumeRuntime = spawnMode && !relayMode;
-    const sendRuntime = deliveryRoute ? sendRuntimeFrom(file) : legacyResumeRuntime ? resumeProfileBody(file) : undefined;
+    const sendRuntime = deliveryRoute ? sendRuntimeFrom(file, structuredSession?.session.pendingReconfigure?.model) : legacyResumeRuntime ? resumeProfileBody(file) : undefined;
     const policy = options?.policy ?? "interrupt-active";
     void withComposerSubmission(cardId, async () => {
       try {
@@ -4294,7 +4294,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         replayGeneration?.runtimeCaptured
           ? replayGeneration.runtime
           : deliveryRoute
-            ? sendRuntimeFrom(file)
+            ? sendRuntimeFrom(file, structuredSession?.session.pendingReconfigure?.model)
             : resumeProfileBody(file),
       );
       while (runtimeSendSnapshots.current.size > SETTLED_SEND_KEY_LIMIT) {
@@ -5166,7 +5166,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       return;
     }
     if (requestedImages.length && !attachments.validate()) return;
-    const requested = structuredSession ? sendRuntimeFrom(file) : undefined;
+    const requested = structuredSession ? sendRuntimeFrom(file, structuredSession?.session.pendingReconfigure?.model) : undefined;
     /* #844: read at the submission instant, exactly as an ordinary send does —
        everything the reference will ever say is decided now. */
     const chips = chipProject ? readTaskChips(chipProject) : [];

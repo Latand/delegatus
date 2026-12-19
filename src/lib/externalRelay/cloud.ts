@@ -1,10 +1,10 @@
-import { CODEX_CLOUD_MODEL_IDS } from "@/lib/agent/models";
+import { CODEX_CLOUD_MODEL_IDS, CODEX_GPT62_SOL_MODEL, modelForLaunch } from "@/lib/agent/models";
 import { collectProviderOpen, providerOpen, type ProviderOpen } from "./providerOpens";
 import WebSocket from "ws";
 import type { EphemeralAgentRun, EphemeralAgentResult } from "@/lib/agent/ephemeral";
 import { resolveHostedCloudEnvironment } from "@/lib/pipelines/cloudHostedClient";
 
-export const CLOUD_MODEL = "gpt-6.1-sol";
+export const CLOUD_MODEL = CODEX_GPT62_SOL_MODEL;
 export type CloudRequest = {
   model?: string | null;
   ["prompt"]: string;
@@ -47,7 +47,7 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
     // execution by a deadline. A lease-bound turn needs a provider guarantee
     // before any remote execution can be admitted.
     if (request.leaseDeadlineAt !== undefined) throw new CloudLeaseUnsupported();
-    const model = request.model ?? CLOUD_MODEL;
+    const model = modelForLaunch("codex", request.model ?? CLOUD_MODEL);
     if (!CODEX_CLOUD_MODEL_IDS.includes(model)) throw new CloudFailure(true);
     const endpoint = process.env.LLV_CODEX_CLOUD_URL;
     if (!request.environmentId || !endpoint || !/^wss:\/\//.test(endpoint)) throw new CloudFailure(true);
@@ -130,7 +130,7 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
           const response = await rpc("thread/start", {
             ...(request.privateContext ? { ephemeral: true } : {}),
             // No serviceTier: the account's default tier applies; the relay never picks one itself.
-            model, approvalPolicy: "never",
+            model, allowProviderModelFallback: false, approvalPolicy: "never",
             environments: [{ environmentConfigId: request.environmentId, cwd }], deferredEnvironment: true,
             sandbox: request.fullAccess ? "danger-full-access" : "read-only",
             config: { ...(request.effort ? { model_reasoning_effort: request.effort } : {}), ...(request.fullAccess ? {} : {
@@ -142,6 +142,7 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
             }) },
           });
           const thread = response.thread as { id?: string; ephemeral?: boolean; environments?: { environmentConfigId?: string; environmentId?: string; cwd?: string }[] } | undefined;
+          if (response.model != null && response.model !== model) throw new CloudFailure(true);
           threadId = thread?.id;
           const environment = Array.isArray(thread?.environments) ? thread.environments[0] : undefined;
           if (request.privateContext && thread?.ephemeral !== true) throw new CloudFailure(true);

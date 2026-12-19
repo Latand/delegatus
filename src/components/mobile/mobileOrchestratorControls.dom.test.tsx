@@ -516,7 +516,8 @@ test("an untouched phone rotate draft on a Codex seat sends no speed, and says t
   await settle(root, view(files), 3);
   const posts = rotatePosts();
   expect(posts).toHaveLength(1);
-  expect(posts[0]!.body).toMatchObject({ engine: "codex", model: "gpt-6.1-sol" });
+  // The retired incumbent model is sent as its current replacement.
+  expect(posts[0]!.body).toMatchObject({ engine: "codex", model: "gpt-6.2-sol" });
   expect("fast" in posts[0]!.body).toBe(false);
   expect("serviceTier" in posts[0]!.body).toBe(false);
 });

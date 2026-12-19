@@ -444,7 +444,7 @@ minutes later.
 
 **By whom, with which model.** Delegatus itself, through `runHeadlessCodexOnce`,
 the one-turn path the rotation digest uses: an empty working directory,
-`sandbox: "read-only"`, a three-minute cap. The model is `gpt-6.1-sol` at
+`sandbox: "read-only"`, a three-minute cap. The model is `gpt-6.2-sol` at
 effort `medium`. The digest uses a small model because a lossy summary costs
 little there; here consolidation is the one step that decides which rule to
 drop, so it gets the model the review roles use. The board maintainer was

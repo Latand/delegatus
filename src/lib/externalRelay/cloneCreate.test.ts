@@ -164,7 +164,7 @@ test("keeps a failed setup through a reread and resumes its unfinished route ste
     expect(await checkCloneRequest("celestia", "draft")).toEqual({ status: "created", target_id: "new", username: "confirmed_name_bot", reason: "photo_failed" });
     expect(stored().cloneCreated).toBeUndefined();
     expect(stored().cloneResult).toMatchObject({ status: "created", photo_failed: true });
-    expect(stored().targets[0]).toMatchObject({ name: "Confirmed Name", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" });
+    expect(stored().targets[0]).toMatchObject({ name: "Confirmed Name", engine: "codex-cloud", model: "gpt-6.2-sol", answered_by: "install" });
     expect(calls).toEqual(["POST /v1/clone-requests", "GET /v1/clone-requests/draft", "GET /v1/targets", "PATCH /v1/targets/new", "PATCH /v1/targets/new"]);
   } finally { await server.close(); }
 });
@@ -199,7 +199,7 @@ test("retries a target refresh when an in-flight pre-confirmation snapshot misse
     releaseStale();
     await Promise.all([oldSnapshot, pass]);
     expect(stored()).toMatchObject({
-      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.2-sol", answered_by: "install" })],
       cloneResult: { status: "created", request_id: "draft" },
     });
     expect(calls).toEqual([
@@ -228,7 +228,7 @@ test("cancel reconciles a Telegram confirmation and finishes setup without a sta
       cancelled: false, status: { status: "created", target_id: "new" },
     });
     expect(stored()).toMatchObject({
-      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.2-sol", answered_by: "install" })],
       cloneResult: { status: "created", request_id: "draft" },
     });
     expect(calls).toEqual([

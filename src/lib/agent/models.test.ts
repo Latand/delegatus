@@ -22,16 +22,16 @@ import {
   modelDisplayName,
   modelFromBody,
   normalizeClaudeLaunchModel,
-  validateLaunchModel, listedModels, claudeSpawnTier, claudeTierDisplayName } from "./models";
+  validateLaunchModel, listedModels, claudeSpawnTier, claudeTierDisplayName, retiredLaunchModelError } from "./models";
 
-test("the model catalog exposes Opus 5.5 and GPT-6.1-Sol as launch defaults while retaining the catalogue", () => {
+test("the model catalog exposes Opus 5.5 and GPT-6.2-Sol as launch defaults while retaining the catalogue", () => {
   expect(ENGINE_MODELS.claude[0]).toEqual({ id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review" });
   expect(ENGINE_MODELS.codex).toEqual([
     { id: CODEX_GPT63_ASTRA_MODEL, label: "GPT-6.3-Astra", shortLabel: "6.3-Astra", use: "review" },
     { id: CODEX_GPT62_SOL_MODEL, label: "GPT-6.2-Sol", shortLabel: "6.2-Sol", use: "review" },
     { id: CODEX_GPT62_ASTRA_MODEL, label: "GPT-6.2-Astra", shortLabel: "6.2-Astra", use: "review" },
     { id: CODEX_ASTRA_MODEL, label: "GPT-6-Astra", shortLabel: "6-Astra", use: "review" },
-    { id: CODEX_GPT61_SOL_MODEL, label: "GPT-6.1-Sol", shortLabel: "6.1-Sol", use: "review" },
+    { id: CODEX_GPT61_SOL_MODEL, label: "GPT-6.1-Sol", shortLabel: "6.1-Sol", use: "review", retired: true },
     { id: CODEX_GPT61_TERRA_MODEL, label: "GPT-6.1-Terra", shortLabel: "6.1-Terra", use: "implement" },
     { id: CODEX_GPT6_LUNA_MODEL, label: "GPT-6-Luna", shortLabel: "6-Luna", use: "general" },
     { id: CODEX_GPT6_SOL_MODEL, label: "GPT-6-Sol", shortLabel: "6-Sol", use: "review", retired: true },
@@ -39,7 +39,7 @@ test("the model catalog exposes Opus 5.5 and GPT-6.1-Sol as launch defaults whil
     { id: CODEX_TERRA_MODEL, label: "GPT-5.6-Terra", shortLabel: "5.6-Terra", use: "implement", retired: true },
     { id: CODEX_LUNA_MODEL, label: "GPT-5.6-Luna", shortLabel: "5.6-Luna", use: "general", retired: true },
   ]);
-  expect(defaultModelFor("codex")).toBe(CODEX_GPT61_SOL_MODEL);
+  expect(defaultModelFor("codex")).toBe(CODEX_GPT62_SOL_MODEL);
   expect(defaultModelFor("claude")).toBe("opus");
 });
 
@@ -60,13 +60,26 @@ test("GPT-6-Sol and GPT-6-Luna are launchable and take image input", () => {
   }
 });
 
-test("GPT-6.1-Sol is launchable, takes image input and follows the GPT-6.2 additions and Astra", () => {
+test("legacy Sol selections resolve to current Sol and retain the original catalogue label", () => {
   expect(CODEX_GPT61_SOL_MODEL).toBe("gpt-6.1-sol");
-  expect(validateLaunchModel("codex", CODEX_GPT61_SOL_MODEL)).toEqual({ model: CODEX_GPT61_SOL_MODEL });
+  for (const engine of ["codex", "copilot", "antigravity"] as const) {
+    expect(validateLaunchModel(engine, CODEX_GPT61_SOL_MODEL)).toEqual({ model: CODEX_GPT62_SOL_MODEL });
+  }
   expect(codexModelSupportsImages(CODEX_GPT61_SOL_MODEL)).toBeTrue();
   expect(ENGINE_MODELS.codex.map((option) => option.id).slice(0, 6)).toEqual([CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL, CODEX_GPT61_TERRA_MODEL]);
   // Catalogue order does not determine the shipped launch fallback.
-  expect(defaultModelFor("codex")).toBe(CODEX_GPT61_SOL_MODEL);
+  expect(defaultModelFor("codex")).toBe(CODEX_GPT62_SOL_MODEL);
+});
+
+test("an explicit new request for a retired model is refused while current and saved choices pass", () => {
+  for (const engine of ["codex", "copilot", "antigravity"]) {
+    expect(retiredLaunchModelError(engine, ` ${CODEX_GPT61_SOL_MODEL} `))
+      .toBe(`${engine} model "gpt-6.1-sol" is retired for new launches; choose "gpt-6.2-sol" or another current model`);
+  }
+  for (const model of [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, "", null, undefined]) {
+    expect(retiredLaunchModelError("codex", model)).toBeNull();
+  }
+  expect(retiredLaunchModelError("claude", CODEX_GPT61_SOL_MODEL)).toBeNull();
 });
 
 test("spawn model validation accepts CLI ids and rejects control characters", () => {
@@ -260,9 +273,10 @@ test("Haiku 5.5 is listed once while the CLI alias stays a valid launch id", () 
 });
 
 test("fresh menus offer only the current Codex choices and one Haiku 5.5 row", () => {
-  expect(listedModels("codex").map((option) => option.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
+  expect(listedModels("codex").map((option) => option.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna"]);
   expect(listedModels("codex", "").map((option) => option.id)).toEqual(listedModels("codex").map((option) => option.id));
   expect(listedModels("claude").map((option) => option.id)).toEqual(["opus", "claude-fable-5-2", "sonnet", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+  expect(listedModels("codex", CODEX_GPT61_SOL_MODEL)).toEqual(listedModels("codex"));
   // Every offered row launches and carries the effort ladder the backend admitted.
   for (const engine of ["claude", "codex"] as const) {
     for (const option of listedModels(engine)) expect(validateLaunchModel(engine, option.id)).toEqual({ model: option.id });
@@ -290,7 +304,7 @@ test("a saved retired selection stays listed under its own label in its catalogu
 
 test("several current choices keep each retired row and one row per Haiku release", () => {
   expect(listedModels("codex", [CODEX_GPT61_TERRA_MODEL, CODEX_SOL_MODEL, null, undefined]).map((option) => option.id))
-    .toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", CODEX_SOL_MODEL]);
+    .toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna", CODEX_SOL_MODEL]);
   // The drafted choice decides between the alias and its pinned row: never two Haiku 5.5 rows.
   const haikuRows = (current: string[]) => listedModels("claude", current).filter((option) => option.label === "Haiku 5.5").map((option) => option.id);
   expect(haikuRows(["claude-haiku-5-5", "haiku"])).toEqual(["claude-haiku-5-5"]);

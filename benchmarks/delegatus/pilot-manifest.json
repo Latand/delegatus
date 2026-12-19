@@ -53,7 +53,7 @@
     "observedRegistryRevision": "roles-1-17275f57",
     "M": {
       "engine": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "effort": "high",
       "billing": "existing-subscription"
     },

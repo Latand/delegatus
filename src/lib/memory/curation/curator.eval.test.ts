@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { defaultModelFor } from "@/lib/agent/models";
 import { curatorBrief } from "./brief";
 import { claimPass, patchPass, readPass } from "./store";
 import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
@@ -58,7 +59,7 @@ evaluation("real curator classifies the twelve level and currency cases in an is
     });
     const roles = ["builder", "visual-critic", "architect"] as const;
     const stamp = new Date().toISOString();
-    const pipeline = buildPipeline({ id: "evaluation", task: "Fixture orchard work", project, repoDir: repo, srcPath: null, srcConversationId: null, now: stamp, stages: roles.map((role, index) => ({ id: role, kind: "run", prompt: "Work on the fixture orchard", role: { roleId: role }, effectiveRole: { roleId: role, engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-write", promptScaffold: "Fixture role" }, next: roles[index + 1] ?? null })) });
+    const pipeline = buildPipeline({ id: "evaluation", task: "Fixture orchard work", project, repoDir: repo, srcPath: null, srcConversationId: null, now: stamp, stages: roles.map((role, index) => ({ id: role, kind: "run", prompt: "Work on the fixture orchard", role: { roleId: role }, effectiveRole: { roleId: role, engine: "codex", model: defaultModelFor("codex"), effort: "high", access: "read-write", promptScaffold: "Fixture role" }, next: roles[index + 1] ?? null })) });
     pipeline.runs = pipeline.stages.map(stage => ({ stageId: stage.id, attempts: [{ n: 1, state: "passed", effectiveRole: stage.effectiveRole, launchId: null, conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: stamp, completedAt: stamp, input: "Fixture orchard work", activatedBy: null, output: "Fixture finished", verdict: { status: "pass" }, error: null }] }));
     pipeline.state = "closed"; pipeline.cursor = null; pipeline.closedAt = stamp;
     savePipelines([pipeline]);
@@ -98,7 +99,7 @@ evaluation("real curator classifies the twelve level and currency cases in an is
       expect((await client.listTools()).tools.map(tool => tool.name)).toContain("curate_rules");
     } catch (error) { throw Error(`Fixture MCP preflight failed: ${serverError || String(error)}`); }
     finally { await client.close(); }
-    const child = Bun.spawn([process.env.LLV_CURATOR_EVAL_CODEX ?? "codex", "--no-daemon", "exec", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "gpt-6.1-sol", "-c", 'model_reasoning_effort="high"', "-c", "agents.enabled=false", "--cd", repo, "--json", "-"], { env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, CODEX_HOME: home, LLV_STATE_DIR: state, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", NODE_ENV: "test", DELEGATUS_TELEMETRY: "0", DO_NOT_TRACK: "1" }, stdin: "pipe", stdout: Bun.file(path.join(root, "engine.jsonl")), stderr: Bun.file(path.join(root, "engine.err")) });
+    const child = Bun.spawn([process.env.LLV_CURATOR_EVAL_CODEX ?? "codex", "--no-daemon", "exec", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--model", defaultModelFor("codex"), "-c", 'model_reasoning_effort="high"', "-c", "agents.enabled=false", "--cd", repo, "--json", "-"], { env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, CODEX_HOME: home, LLV_STATE_DIR: state, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", NODE_ENV: "test", DELEGATUS_TELEMETRY: "0", DO_NOT_TRACK: "1" }, stdin: "pipe", stdout: Bun.file(path.join(root, "engine.jsonl")), stderr: Bun.file(path.join(root, "engine.err")) });
     child.stdin.write(curatorBrief(project)); child.stdin.end();
     const exit = await child.exited;
     const out = path.resolve(".artifacts/role-memory-curation"); fs.mkdirSync(out, { recursive: true });

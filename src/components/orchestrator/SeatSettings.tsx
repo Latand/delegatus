@@ -9,6 +9,7 @@ import { SpeakButton } from "@/components/feed/SpeakButton";
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { Z } from "@/components/layers";
 import { useModalLayer } from "@/components/modalLayer";
+import { useRuntimeSession } from "@/hooks/useRuntime";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { FileEntry } from "@/lib/types";
@@ -111,7 +112,8 @@ function SeatSettingsPopover({ project, projectName, incumbent, file, catalog, p
     if (!onScreen) onClose();
   }, [onScreen, onClose]);
 
-  const { model, modelName, effortName, account, context } = incumbentIdentity(t, incumbent, file, catalog);
+  const pendingModel = useRuntimeSession((incumbent?.designated ? incumbent.conversationId : null) ?? file?.conversationId ?? null)?.session.pendingReconfigure?.model ?? null;
+  const { model, modelName, effortName, account, context } = incumbentIdentity(t, incumbent, file, catalog, pendingModel);
   if (typeof document === "undefined" || !onScreen) return null;
   return createPortal(
     <div

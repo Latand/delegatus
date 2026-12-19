@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
-import { ENGINE_MODELS, type AgentModelOption } from "./models";
+import { ENGINE_MODELS, modelForLaunch, type AgentModelOption } from "./models";
 import { effortScale } from "./efforts";
 
 export interface CopilotModelEntry {
@@ -193,5 +193,5 @@ export function copilotModelCatalog(accountId: string, sessionStateDir?: string)
   const info = sessionStateDir ? modelInfoFromCopilotTranscript(sessionStateDir) : [];
   const merged = mergeCopilotModelInfo(base.models, info);
   const auto = merged.find((model) => model.id === "auto") ?? fallback[0]!;
-  return { ...base, models: [auto, ...merged.filter((model) => model.id !== "auto" && model.pickerEnabled)] };
+  return { ...base, models: [auto, ...merged.filter((model) => model.id !== "auto" && model.pickerEnabled && modelForLaunch("copilot", model.id) === model.id)] };
 }

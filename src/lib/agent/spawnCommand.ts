@@ -43,7 +43,7 @@ import { ownerRelayHandoffSpawnAuthorized } from "@/lib/externalRelay/ownerAutho
 import { scheduledCleanerRunProvenance } from "@/lib/cleaner/store";
 import { grantedMcpServers, mcpServersForSession, normalizeSpawnMcpServers, SCHEDULED_REPORT_SESSION_CLASS, type McpSessionClass } from "@/lib/agent/mcpAllowlist";
 import { normalizeSpawnPlugins, pluginAllowlistForSession, SCHEDULED_REPORT_PLUGINS, sessionOriginFor } from "@/lib/agent/pluginAllowlist";
-import { codexModelSupportsImages, defaultModelFor, modelFromBody, validateLaunchModel } from "@/lib/agent/models";
+import { CODEX_GPT61_SOL_MODEL, codexModelSupportsImages, defaultModelFor, MODEL_RETIRED, modelForLaunch, modelFromBody, retiredLaunchModelError, validateLaunchModel } from "@/lib/agent/models";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
@@ -532,11 +532,15 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   });
   if (reasoning.error) return NextResponse.json({ error: reasoning.error }, { status: 400 });
   const selectedModel = modelFromBody({ model: body.model === undefined ? role.value?.config.model : body.model });
+  const requestedModel = selectedModel.model;
   if (selectedModel.error) return NextResponse.json({ error: selectedModel.error }, { status: 400 });
   if (body.model !== undefined && body.model !== null && selectedModel.model) {
     const validation = validateLaunchModel(engine, selectedModel.model);
     if ("error" in validation) return NextResponse.json({ error: validation.error }, { status: 400 });
+    selectedModel.model = validation.model;
   }
+
+  if (engine === "codex") selectedModel.model = modelForLaunch(engine, selectedModel.model ?? defaultModelFor(engine));
 
   const tierResolution = codexLaunchTier({ engine, model: selectedModel.model, fast: body.fast, serviceTier: body.serviceTier, inheritedServiceTier: body.inheritedServiceTier,
     roleDefault: role.value?.config.serviceTier, roleDefaultApplies: !!role.value && !role.value.explicitRuntime });
@@ -582,6 +586,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
+  // A new request that names a retired model is refused before any
+  // reservation. A replay of an attempt accepted before the retirement keeps
+  // its receipt and goes through the ordinary replay match below.
+  const retiredModel = !existingAttempt && body.model !== undefined && body.model !== null
+    ? retiredLaunchModelError(engine, requestedModel) : null;
+  if (retiredModel) return NextResponse.json({ error: retiredModel, code: MODEL_RETIRED }, { status: 400 });
   const controlRequest = req.headers.get(CONTROL_REQUEST_HEADER);
   // Only the MCP service can attest which durable claim dispatched this launch.
   const requesterService = clientAttemptId && controlRequest && requestTime(controlRequest) !== null
@@ -874,10 +884,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const grantedServers = ownerRelayHandoffOnly ? ["viewer"]
       : telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
     const requestDigestForAccount = (accountId: string, preserveOperationalTitleReplay = false) => {
-      const digests = spawnRequestDigests({
+      // Receipts bind the requested selection, even when a new launch maps
+      // that selection to a replacement model or fills in a default.
+      const identity: Parameters<typeof spawnRequestDigests>[0] = {
         engine,
         cwd,
-        model: selectedModel.model,
+        model: requestedModel,
         effort: reasoning.effort,
         fast: reasoning.fast,
         ...(tierResolution.tier ? { serviceTier: tierResolution.tier, serviceTierSource: tierResolution.source! } : {}),
@@ -894,7 +906,20 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ...(supersedesConversationId ? { supersedes: spawnParentSelector({ parentConversationId: supersedesConversationId }) } : {}),
         prompt,
         images: images.map((image) => ({ mime: image.mime, digest: spawnContentDigest({ image: image.base64 }) })),
-      });
+      };
+      const digests = spawnRequestDigests(identity);
+      if (existingAttempt) {
+        // Previous releases hashed the effective model. An omitted role model
+        // can therefore have the retired id in the original receipt's digest.
+        const replayModel = body.model === undefined && role.value && engine === "codex"
+          && existingAttempt.launchProfile.model === CODEX_GPT61_SOL_MODEL
+          ? existingAttempt.launchProfile.model : selectedModel.model;
+        if (replayModel !== requestedModel) {
+          const previous = spawnRequestDigests({ ...identity, model: replayModel });
+          if (previous.current === existingAttempt.requestDigest) return previous.current;
+          if (previous.withoutTitle === existingAttempt.requestDigest) return previous.withoutTitle;
+        }
+      }
       if (identityWaveTitleReplay) {
         return existingAttempt.requestDigest === digests.current ? digests.current : digests.withoutTitle;
       }

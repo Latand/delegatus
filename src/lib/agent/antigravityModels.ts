@@ -6,7 +6,7 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 
 import { effortScale, registerAntigravityEffortScales } from "./efforts";
-import { ENGINE_MODELS, type AgentModelOption } from "./models";
+import { ENGINE_MODELS, modelForLaunch, type AgentModelOption } from "./models";
 
 /**
  * Antigravity CLI (`agy`) model catalog and combined-id resolution
@@ -89,7 +89,7 @@ function cloneCatalog(catalog: AntigravityModelCatalog): AntigravityModelCatalog
     accountId: catalog.accountId,
     capturedAt: catalog.capturedAt,
     source: catalog.source,
-    models: catalog.models.map(cloneEntry),
+    models: catalog.models.filter(row => modelForLaunch("antigravity", row.id) === row.id).map(cloneEntry),
   };
 }
 
@@ -133,7 +133,9 @@ export function resolveAntigravityModelAndEffort(
       combinedId: rawModel,
     };
   }
-  const { baseModel, suffixEffort } = splitCombinedAntigravityModelId(rawModel);
+  const selected = splitCombinedAntigravityModelId(rawModel);
+  const baseModel = modelForLaunch("antigravity", selected.baseModel);
+  const { suffixEffort } = selected;
   const thoughtLevel = rawEffort || suffixEffort || null;
   return {
     baseModel,

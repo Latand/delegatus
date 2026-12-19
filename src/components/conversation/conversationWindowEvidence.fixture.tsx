@@ -43,6 +43,10 @@ import { ComposerBar, composerSlotKind, type ComposerSlotKind } from "@/componen
 import { MobileBarTitle, MobileShell } from "@/components/mobile/MobileShell";
 import { ChatBarTitle } from "@/components/mobile/MobileFocusView";
 import { conversationFrameRole } from "@/lib/roleFrames";
+import { IncumbentHeader } from "@/components/orchestrator/IncumbentHeader";
+import { parseIncumbent } from "@/components/orchestrator/incumbent";
+import { useSeatFile } from "@/components/orchestrator/useSeatFile";
+import { storageKey } from "@/components/runtimeProfile";
 import { OrchestratorConversation } from "@/components/orchestrator/OrchestratorConversation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { capabilitiesFor } from "@/components/agentCapabilities";
@@ -135,6 +139,7 @@ export type ConversationWindowCase =
   | "delivery-stalled"
   | "delivery-check-card"
   | "consumed-delivery"
+  | "reconfigured-seat"
   | "unconfirmed-acknowledged"
   | "runtime-model-face"
   | "runtime-model-face-headers"
@@ -1178,6 +1183,34 @@ function mountLifecycle(root: HTMLElement, scene: ReactNode = <LifecycleFixture 
   fakeHost.lines = [LIFE_OPENING];
   (window as unknown as { llvHost: LifecycleControls }).llvHost = lifecycleControls();
   createRoot(root).render(scene);
+}
+
+const initialSeatFile: FileEntry = { ...LIFE_CODEX_FILE, model: "gpt-6.1-sol", effort: "high" };
+const reconfiguredSeat = parseIncumbent({ project: initialSeatFile.project, designated: true, conversationId: LIFE_CARD,
+  engine: "codex", model: "gpt-6.2-astra", effort: "high", transcriptPath: LIFE_PATH })!;
+
+function ReconfiguredSeatFixture() {
+  const { file } = useSeatFile({ project: initialSeatFile.project, files: [initialSeatFile], conversationId: LIFE_CARD,
+    seatEpoch: 1, seatPath: LIFE_PATH, currentPath: LIFE_PATH, incumbentModel: reconfiguredSeat.model, enabled: true });
+  return <main className="flex h-dvh flex-col bg-canvas text-primary">
+    <IncumbentHeader project={initialSeatFile.project} projectName="Delegatus" incumbent={reconfiguredSeat} file={file}
+      catalog={null} predecessorConversationId={null} promptVersion={null} rotating={false} opening={false} onRotate={noop} />
+    <div className="flex min-h-0 flex-1 flex-col" data-composer-yields="">
+      {file && <LogFeed file={file} showSvc={false} lineFilter="" onStatus={noop} paused={false} follow setFollow={noop} />}
+    </div>
+    {file && <ConversationComposer file={file} />}
+  </main>;
+}
+
+function mountReconfiguredSeat(root: HTMLElement) {
+  const saved = JSON.stringify({ model: initialSeatFile.model, effort: "low", fast: true });
+  for (const suffix of ["", ":profile", ":resume"]) localStorage.setItem(storageKey(initialSeatFile) + suffix, saved);
+  mountLifecycle(root, <ReconfiguredSeatFixture />);
+  const transport = window.fetch;
+  window.fetch = ((input, init) => {
+    if (input === "/api/runtime/send") document.documentElement.dataset.seatSend = String(init?.body);
+    return transport(input, init);
+  }) as typeof fetch;
 }
 
 function mountRetiredOrchestrator(root: HTMLElement): void {
@@ -2586,6 +2619,7 @@ else if (root && requested === "attention-answer") mountAttentionAnswer(root);
 else if (root && requested === "finished-agent") mountFinishedAgent(root);
 else if (root && requested === "parallel-failure") createRoot(root).render(<ParallelFailureFixture />);
 else if (root && requested === "retired-orchestrator") mountRetiredOrchestrator(root);
+else if (root && requested === "reconfigured-seat") mountReconfiguredSeat(root);
 else if (root && requested === "lifecycle") mountLifecycle(root);
 else if (root && requested === "payload-notice") mountPayloadNotice(root);
 else if (root && (requested === "long-history" || requested === "codex-history")) mountLongHistory(root);

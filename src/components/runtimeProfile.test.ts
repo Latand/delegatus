@@ -278,6 +278,28 @@ test("the face and every stored draft carry the conversation's named tier, and a
   expect(readDraft({ ...ultraFile, serviceTier: null, fast: false })).toMatchObject({ fast: true, serviceTier: "ultrafast" });
   /* The resume profile: an effort edit keeps the tier, a speed choice replaces it. */
   expect(writeResumeProfile(ultraFile, { effort: "low" })).toMatchObject({ fast: true, serviceTier: "ultrafast" });
-  expect(writeResumeProfile(ultraFile, { fast: true })).toEqual({ model: "gpt-6.1-sol", effort: "low", fast: true });
-  expect(JSON.parse(localStorage.getItem(key + ":resume")!)).toEqual({ model: "gpt-6.1-sol", effort: "low", fast: true });
+  expect(writeResumeProfile(ultraFile, { fast: true })).toEqual({ model: "gpt-6.2-sol", effort: "low", fast: true });
+  expect(JSON.parse(localStorage.getItem(key + ":resume")!)).toEqual({ basedOnModel: "gpt-6.1-sol", model: "gpt-6.2-sol", effort: "low", fast: true });
+});
+
+test("an external model change supersedes the older browser choice on send and resume", () => {
+  const started = { ...file, model: "gpt-6.1-sol" };
+  const changed = { ...started, model: "gpt-6.2-astra" };
+  for (const suffix of ["", ":resume", ":profile"]) {
+    localStorage.setItem(key + suffix, JSON.stringify({ model: started.model, effort: "low", fast: true }));
+  }
+  expect(savedResumeProfile(started)).toEqual({ model: "gpt-6.2-sol", effort: "low", fast: true });
+  expect(readDraft(changed)).toEqual(defaults(changed));
+  expect(effectiveProfile(changed)).toEqual(defaults(changed));
+  expect(sendRuntimeFrom(changed)).toBeUndefined();
+  expect(savedResumeProfile(changed)).toBeNull();
+
+  // A fresh explicit choice is valid while its source generation still runs.
+  writeResumeProfile(changed, { model: "gpt-6-luna" });
+  writeProfile(changed, { model: "gpt-6-luna" });
+  expect(sendRuntimeFrom(changed)?.model).toBe("gpt-6-luna");
+  expect(savedResumeProfile(changed)?.model).toBe("gpt-6-luna");
+  const moved = { ...changed, model: "gpt-6-astra" };
+  expect(sendRuntimeFrom(moved)).toBeUndefined();
+  expect(savedResumeProfile(moved)).toBeNull();
 });
