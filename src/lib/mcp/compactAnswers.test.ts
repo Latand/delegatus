@@ -52,15 +52,19 @@ const creatorBindings = () => viewerMcpBindings(undefined, undefined, {
   callerAttribution: () => ({ kind: "agent", conversationId: creator.id, role: "builder" }),
 });
 
-const CURRENT_HEAD = execFileSync("git", ["rev-parse", "HEAD"], { cwd: process.cwd(), encoding: "utf8" }).trim();
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-test("create_pipeline states local-only delivery and documents remote adoption", async () => {
+function localRepository() {
   const repo = fs.mkdtempSync(path.join(sandbox, "local-repo-"));
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", ...args], { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main"); git("commit", "-q", "--allow-empty", "-m", "base");
+  return { repo, git, baseRef: git("rev-parse", "HEAD") };
+}
+
+test("create_pipeline states local-only delivery and documents remote adoption", async () => {
+  const { repo, git, baseRef } = localRepository();
   const bindings = creatorBindings();
-  const args = { task: "Local lane", src: creatorPath, repoDir: repo, baseRef: git("rev-parse", "HEAD"), autoStart: false,
+  const args = { task: "Local lane", src: creatorPath, repoDir: repo, baseRef, autoStart: false,
     stages: [{ id: "build", kind: "run", engine: "codex", prompt: "Build", next: null }] };
   const local = await bindings.create_pipeline({ ...args, clientRequestId: "local-delivery-create" }) as { delivery: { publishes: boolean; note: string } };
   expect(local.delivery.publishes).toBe(false);
@@ -158,13 +162,14 @@ test("stage_report acknowledgement is compact, while one stage read retains ever
 
 test("create_pipeline answers an acknowledgement, and get_pipeline still reads the whole record (#1845)", async () => {
   const bindings = creatorBindings();
+  const { repo, baseRef } = localRepository();
   const created = await bindings.create_pipeline({
     clientRequestId: "compact-create",
     task: "Compact create answer\nwith a body the acknowledgement must not echo",
     spec: CORPUS_BODY_MARKERS.spec.repeat(300),
     src: creatorPath,
-    repoDir: process.cwd(),
-    baseRef: CURRENT_HEAD,
+    repoDir: repo,
+    baseRef,
     autoStart: false,
     stages: [
       { id: "build", kind: "run", engine: "codex", model: "gpt-6-astra", effort: "medium", prompt: CORPUS_BODY_MARKERS.stagePrompt.repeat(400), next: "verify" },
