@@ -53775,6 +53775,66 @@ describe("seat tick summary arrives before panel details", () => {
   }, 600_000);
 });
 
+describe("seat tick delivery confirmation", () => {
+  browserTest("a queued wake shows a pending dot and a matching tooltip and panel until the next check", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+    const { defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+    const { emptySeatTickState } = await import("@/lib/monitor/types");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "tick-confirmation");
+    fs.mkdirSync(out, { recursive: true });
+    const preparedAt = "2026-11-12T10:00:00.000Z";
+    const now = new Date("2026-11-12T10:00:27.000Z");
+    const actor = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+    const tick = seatTickSettingsAnswer("atlas", false, actor, {
+      now: () => now.getTime(),
+      settings: () => ({ ...defaultSeatTickSettings("atlas"), wakeIntervalMinutes: 40, updatedAt: preparedAt, reason: "Review queued work" }),
+      readState: () => ({ ...emptySeatTickState(), seatEpoch: 7, lastCheckAt: preparedAt,
+        outstandingWake: { preparedAt, seatEpoch: 7, conversationId: "seat", operationId: "operation", clientMessageId: "wake",
+          dispatch: { state: "returned", token: "fixture" },
+          commit: { proposal: false, reasons: ["interval"], fingerprint: "fp", eventsThrough: 3, children: [] } } }),
+      records: () => [{ schemaVersion: 1, at: preparedAt, project: "atlas", seatEpoch: 7, verdict: "wake", reasons: ["interval"],
+        items: 0, deferred: 0, eventsThrough: 3, delivery: { clientMessageId: "wake", outcome: "queued" }, detail: null }],
+    });
+    const server = await serveEvidenceFixture(out, undefined, { "/api/monitor/seat-tick/settings": tick });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const expired of [false, true]) {
+          const tag = `${width}-${lang}-${theme}-${expired ? "expired" : "pending"}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&tick=driver`,
+            { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, expired ? new Date("2026-11-12T13:00:00Z") : now);
+          try {
+            await page.addStyleTag({ content: "[data-attention-toast] { display: none !important; }" });
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            else {
+              await page.locator("[data-kanban-seat]").waitFor();
+              if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.locator("[data-kanban-seat] [data-seat-collapse]").click();
+            }
+            const control = page.locator('[data-seat-tick-switch]:visible').first();
+            const dot = `[data-seat-tick-dot="${expired ? "warn" : "pending"}"]`;
+            await control.locator(dot).waitFor({ timeout: 10_000 });
+            const clause = expired ? (lang === "uk" ? "3 год тому" : "3h ago")
+              : (lang === "uk" ? "надіслано 27 с тому, чекаємо на підтвердження" : "sent 27s ago, awaiting confirmation");
+            expect(await control.getAttribute("title"), tag).toContain(clause);
+            expect(await control.getAttribute("aria-valuetext"), tag).toContain(clause);
+            await control.locator("[data-seat-tick-thumb]").click();
+            const status = page.locator("[data-seat-tick-status]:visible").first();
+            await status.locator(`[data-seat-tick-summary] ${dot}`).waitFor({ timeout: 10_000 });
+            await page.evaluate(() => document.fonts.ready);
+            expect(await status.innerText(), tag).toContain(clause);
+            expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth), tag).toBe(true);
+            await status.screenshot({ path: path.join(out, `${tag}.png`) });
+            expect(pageErrors, tag).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 180_000);
+});
+
 describe("seat tick toggle shows its state in the card's first frame", () => {
   browserTest("the seat answer's summary paints the toggle while its own read is still held, at phone, tablet and desktop widths", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
