@@ -6656,7 +6656,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatReports.group": "Група",
   "seatReports.noChats": "Боту ще не можна писати в жоден чат. Додайте групу за id нижче.",
   "seatReports.noBot": "Бота не підключено. Підключіть його, щоб надсилати звіти цього проєкту в групу.",
-  "seatReports.save": "Зберегти",
   "seatReports.failed": "Не вдалося зберегти: бот більше не може писати в цей чат.",
   "seatReports.topicRemoved": "У цьому чаті немає тем, тож звіти збережено для всього чату.",
   "seatTick.sheetTitle": "Тікер оркестратора · {project}",

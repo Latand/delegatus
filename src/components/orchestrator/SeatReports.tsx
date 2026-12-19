@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronRight, LoaderCircle, Send } from "lucide-react";
+import { ChevronRight, Send } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -167,8 +167,6 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   const storedName = settings?.reportTelegram?.name ?? "";
   const name = typedName ?? (storedName || settings?.reportNameSuggestion || "");
   const nameMissing = (choice !== null || link.trim() !== "") && name.trim() === "";
-  const dirty = link.trim() !== "" || (choice !== null && choice !== refused && (choice !== stored || name.trim() !== storedName));
-  const canSave = on && dirty && !nameMissing && !reports.saving;
   const title = (alias: string) => status?.chats.find((chat) => chat.alias === alias || chat.chatId === alias)?.title ?? alias;
 
   const reset = () => { setDraftOn(null); setPicked(null); setTypedName(null); setLink(""); };
@@ -186,19 +184,26 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
     }
     reset();
   };
-  const save = async () => {
-    if (!canSave || (choice === null && !link.trim())) return;
-    const outcome = link.trim() ? { link: link.trim(), name: name.trim() } : { chat: choice!, name: name.trim(), ...(choice === stored && settings?.reportTelegram?.topicId ? { topicId: settings.reportTelegram.topicId } : {}) };
+  /* Every edit is stored as it is made: a group when it is pressed, the name on
+     blur or Enter, a pasted link on blur or Enter. `pick` is the group just
+     pressed, which the render has not applied yet. */
+  const save = async (pick?: string) => {
+    const target = pick ?? choice;
+    const pasted = pick ? "" : link.trim();
+    const dirty = pasted !== "" || (target !== null && target !== refused && (target !== stored || name.trim() !== storedName));
+    if (!on || !dirty || name.trim() === "" || reports.saving) return;
+    if (target === null && !pasted) return;
+    const outcome = pasted ? { link: pasted, name: name.trim() } : { chat: target!, name: name.trim(), ...(target === stored && settings?.reportTelegram?.topicId ? { topicId: settings.reportTelegram.topicId } : {}) };
     if (!("link" in outcome)) {
       /* A chat the bot already lists is stored without a Telegram request: it
-         shows at once, and a refusal puts the stored choice and the typed name back. */
+         shows at once, and a refusal puts the previous choice and the typed name back. */
       const draft = { draftOn, picked, typedName };
       reset();
       setSaved(true);
       if (!await reports.save(outcome, { ...settings!, reportTelegram: outcome, reportChatTitle: title(outcome.chat) })) {
         setSaved(false);
         setDraftOn(draft.draftOn);
-        setPicked(draft.picked ?? outcome.chat);
+        setPicked(draft.picked);
         setTypedName(draft.typedName ?? outcome.name);
       }
       return;
@@ -206,18 +211,19 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
     if (await reports.save(outcome)) {
       /* A pasted link can add the chat to the bot on the server; read the
          bot's chats again so the new chat is not shown as one agents may not post in. */
-      if ("link" in outcome) await bot.refresh();
+      await bot.refresh();
       reset();
       setSaved(true);
     }
   };
+  const commitOnEnter = (event: React.KeyboardEvent) => { if (event.key === "Enter") void save(); };
+  const pickChat = (value: string) => { setPicked(value); setLink(""); setSaved(false); void save(value); };
 
+  /* A refusal shows beside the list it came from. */
+  const failure = reports.failed !== null ? <p role="alert" className="text-ui font-semibold text-danger">{reports.failed || t("seatReports.failed")}</p> : null;
   const control = phone
     ? "h-11 rounded-control border bg-card px-2.5 text-body text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
     : "h-7 rounded-control border bg-card px-2 text-ui text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
-  const button = phone
-    ? "inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-control px-3 text-body font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
-    : "inline-flex h-7 items-center justify-center gap-1.5 self-start rounded-control px-3 text-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50";
 
   const radio = (value: string, disabled: boolean) => {
     const checked = choice === value;
@@ -229,7 +235,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
         aria-checked={checked}
         disabled={disabled || reports.saving}
         data-seat-reports-chat={value}
-        onClick={() => { setPicked(value); setLink(""); setSaved(false); }}
+        onClick={() => pickChat(value)}
         className={`flex w-full min-w-0 items-center gap-2.5 rounded-control border px-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed ${phone ? "min-h-11 py-2" : "min-h-8 py-1.5"} ${checked ? "border-accent/50 bg-accent-soft/50" : "border-border bg-card hover:bg-sunken"}`}
       >
         <span aria-hidden className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border-2 ${checked ? "border-accent" : "border-strong"}`}>
@@ -296,7 +302,9 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               {refused ? radio(refused, true) : null}
               {postable.map((chat) => radio(chat.alias!, false))}
             </div>
+            {failure}
             <input type="text" value={link} onChange={(event) => { setLink(event.target.value); setSaved(false); }}
+              onBlur={() => void save()} onKeyDown={commitOnEnter}
               aria-label={t("telegram.reportLink")} placeholder={t("telegram.reportLink")}
               className={`${control} w-full min-w-0 border-border`} />
           </div>
@@ -306,7 +314,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               {t("telegram.bot.addTitle")}
             </summary>
             <div className="pt-1">
-              <AddChatForm state={bot} onAdded={(alias) => { setPicked(alias); setSaved(false); }} />
+              <AddChatForm state={bot} onAdded={pickChat} />
             </div>
           </details>
           <label className="flex min-w-0 flex-col gap-1">
@@ -319,25 +327,17 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               data-seat-reports-name=""
               aria-invalid={nameMissing}
               onChange={(event) => { setTypedName(event.target.value); setSaved(false); }}
+              onBlur={() => void save()}
+              onKeyDown={commitOnEnter}
               className={`${control} w-full ${nameMissing ? "border-danger" : "border-border"}`}
             />
             <span className={`text-caption leading-snug ${nameMissing ? "text-danger" : "text-muted"}`}>{t("onboarding.telegram.nameHint")}</span>
           </label>
           <p data-seat-reports-warning="" className="text-caption leading-snug text-warning">{t("onboarding.telegram.rule")}</p>
-          <button
-            type="button"
-            data-seat-reports-save=""
-            disabled={!canSave}
-            onClick={() => void save()}
-            className={`${button} min-w-0 border border-brand bg-brand text-on-brand shadow-1 active:opacity-90`}
-          >
-            {reports.saving ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
-            <span className="truncate">{t("seatReports.save")}</span>
-          </button>
         </>
       ) : null}
 
-      {reports.failed !== null ? <p role="alert" className="text-ui font-semibold text-danger">{reports.failed || t("seatReports.failed")}</p> : null}
+      {on && connected ? null : failure}
       {saved && reports.failed === null ? (
         <>
           <p data-seat-reports-saved="" className="text-ui font-semibold text-success">
