@@ -93,3 +93,26 @@ for (const text of CLEAN) {
     expect(privateClasses(text, DENY)).toEqual([]);
   });
 }
+
+test("team directory names match reports with canonically equivalent Unicode spelling", () => {
+  const storedName = "Jose\u0301 Example";
+  const reportName = "Jos\u00e9 Example";
+  const report = `Reviewed by ${reportName} before publication.`;
+  const match = privateMatches(report, { ...DENY, teamNames: [storedName] }).find(row => row.class === "person");
+  expect(match).toBeDefined();
+  expect(report.slice(match!.start, match!.end)).toBe(reportName);
+}, 5_000);
+
+test("team directory name and report match compatibility-equivalent Unicode spelling", () => {
+  const storedName = "Person Bee";
+  const report = "Ｐｅｒｓｏｎ Bee approved this change.";
+  expect(privateMatches(report, { ...DENY, teamNames: [storedName] }).some(row => row.class === "person")).toBe(true);
+}, 5_000);
+
+test.each(["\u1100\u1161\u11a8", "\u3131\u314f\u11a8"])("maps a Hangul name composed from Jamo %s to its written span", jamo => {
+  const prefix = "🔎 Reviewed with ";
+  const name = `${jamo} Sample`;
+  const report = `${prefix}${name}. ${name}Suffix is a different name.`;
+  expect(privateMatches(report, { ...DENY, teamNames: ["\uac01 Sample"] }).filter(row => row.class === "person"))
+    .toEqual([{ class: "person", start: prefix.length, end: prefix.length + name.length }]);
+}, 5_000);

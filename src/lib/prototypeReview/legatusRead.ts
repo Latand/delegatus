@@ -11,10 +11,11 @@ import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { findSeatRound } from "./seatRounds";
+import { authorizedReportFormDigest, isIssueReportSeatForm } from "./reportRead";
 
 /** A known task (including null for a seat form) is a keyed read for media,
  * wake pages and disclosure checks. Only the initial by-id read needs discovery. */
-export function legatusFormTarget(conversationId: string | null, reviewId: string, knownTask?: string | null) {
+export function legatusFormTarget(conversationId: string | null, reviewId: string, knownTask?: string | null, directory?: string) {
   const team = existingTeamStore();
   const workspaceRevision = team?.workspaceAccessRevision() ?? null;
   const seat = currentLegatusSeat(conversationId);
@@ -30,9 +31,16 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   const principal = legatusConversationPrincipal(seat, team);
   if (canonicalProject(round.project) !== project || legatusSeatForProject(conversationId, project)?.seatEpoch !== seat.seatEpoch
     || (principal && !workspacePrincipalAllows(principal, project, team))
-    || isLegatusProject(project) || round.nativeAssociation || !round.questions?.length || operatorOnlySeatQuestions(round)
+    || round.supersededBy || round.nativeAssociation || !round.questions?.length
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
-  if (!round.decision) {
+  const reportForm = taskId === null && isIssueReportSeatForm(round);
+  const reportDigest = reportForm ? authorizedReportFormDigest(round, directory) : undefined;
+  if (reportForm && !reportDigest) {
+    throw new PrototypeError("the report has no proved preview in this project", 403);
+  }
+  if ((!reportDigest && isLegatusProject(project)) || operatorOnlySeatQuestions(round, !!reportDigest))
+    throw new PrototypeError("Legatus cannot read this form", 403);
+  if (!round.decision || reportDigest) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);
     if (existingPrototypeDismissal(reviewId)?.taskId === taskId
       || (task && (summary?.waitingReviewId !== reviewId || !prototypeWaitsOnOperator(summary, task)))) {
@@ -42,10 +50,11 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   if ((principal || seat.workspace) && (!team || team.workspaceAccessRevision() !== workspaceRevision))
     throw new PrototypeError("form access changed", 403);
   const mediaAuthority = JSON.stringify([principal, seat.workspace ?? null, principal || seat.workspace ? workspaceRevision : null]);
-  return { round, project, taskId, seatEpoch: seat.seatEpoch, mediaAuthority };
+  return { round, project, taskId, seatEpoch: seat.seatEpoch, mediaAuthority, reportDigest };
 }
 
 /** The by-id HTTP read must resolve the same seat and form as its MCP admission. */
 export function legatusFormReceiptScope(conversationId: string, target: ReturnType<typeof legatusFormTarget>): string {
-  return JSON.stringify(["legatus-form", conversationId, target.seatEpoch, target.project, target.taskId, target.round.id]);
+  return JSON.stringify(["legatus-form", conversationId, target.seatEpoch, target.project, target.taskId, target.round.id,
+    ...(target.reportDigest ? [target.reportDigest] : [])]);
 }

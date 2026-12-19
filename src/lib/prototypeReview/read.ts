@@ -10,6 +10,7 @@ import { runsElsewhere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
+import { seatFormSourceVisible } from "./reportRead";
 import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeDecision, PrototypeDecisionAuthor, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
 import { formTimerView } from "./formDeadlines";
 import { legatusTimerSwitchOn, localLegatusSeat } from "./legatusSwitch";
@@ -66,7 +67,7 @@ function withSuperseded(rounds: PrototypeRoundView[], taskId: string | null, ind
 }
 /** Expose only the selected round through the existing public media and decision projection. */
 export function readFormRound(round: PrototypeReviewRound, mediaUrl?: (id: string, kind: "image" | "video") => string) {
-  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId, mediaUrl), waitingReviewId: round.decision ? null : round.id };
+  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId, mediaUrl), waitingReviewId: round.decision || round.supersededBy ? null : round.id };
 }
 
 /** Replays keep the original form and decision. The live read owns availability
@@ -160,22 +161,24 @@ function withTimer<T extends PrototypeRoundRead>(view: T, round: PrototypeReview
     unanswered one waits: a seat round answers one question of its own and
     retires no other (docs/design/operator-decision-forms.md §2.2). */
 export function readSeatRounds(project: string): PrototypeReviewRead {
-  const rounds = withSuperseded(localRoundViews(loadSeatRounds(project), null), null);
-  const waiting = rounds.filter(round => !round.decision && !round.hidden);
+  const rounds = withSuperseded(localRoundViews(loadSeatRounds(project).filter(round => seatFormSourceVisible(round)), null), null);
+  const waiting = rounds.filter(round => !round.decision && !round.hidden && !round.supersededBy);
   return { taskId: null, rounds, waitingReviewId: waiting.at(-1)?.id ?? null };
 }
 
 /** Every actionable decision of a project, oldest first: waiting forms and
     saved answers whose delivery needs attention. Rounds another installation owns are
     answered there, and a round the operator hid waits on nobody. */
-export function operatorDecisions(project: string, tasks: readonly BoardTask[] = loadTasksForList(), reviewId?: string | null): OperatorDecisionsRead {
+export function operatorDecisions(project: string, tasks: readonly BoardTask[] = loadTasksForList(), reviewId?: string | null,
+  requireSeatFormSource = false): OperatorDecisionsRead {
   const key = canonicalProject(project);
   /* One dismissal snapshot serves every task and the requested round. */
   const index = prototypeDismissals();
   return {
     project: key,
-    decisions: decisionsWhere(candidate => candidate === key, tasks, loadSeatRounds(key), index),
-    ...(reviewId ? { round: operatorDecisionRound(key, reviewId, tasks, index) } : {}),
+    decisions: decisionsWhere(candidate => candidate === key, tasks,
+      loadSeatRounds(key).filter(round => !requireSeatFormSource || seatFormSourceVisible(round)), index),
+    ...(reviewId ? { round: operatorDecisionRound(key, reviewId, tasks, index, requireSeatFormSource) } : {}),
   };
 }
 
@@ -205,7 +208,7 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
       .map(round => withTimer({ ...round, project, taskTitle: firstLineTitle(task.text) }, rounds.find(held => held.id === round.id), task, environment));
   });
   const visibleSeatRounds = seatRounds.filter(round => {
-    if (!allows(canonicalProject(round.project))) return false;
+    if (round.supersededBy || !allows(canonicalProject(round.project))) return false;
     const activeNativeApproval = isActiveNativeApproval(round);
     return (!index.has(`prototype:${round.id}`) || activeNativeApproval) && (!round.decision
       || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention" || activeNativeApproval);
@@ -216,10 +219,12 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
 }
 
 /** One round of a project by its id, open or answered: a seat's own or a task's. */
-export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index = prototypeDismissals()): OperatorDecisionView | null {
+export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(),
+  index = prototypeDismissals(), requireSeatFormSource = false): OperatorDecisionView | null {
   const key = canonicalProject(project);
   const seat = loadSeatRounds(key).find(round => round.id === reviewId);
-  if (seat) return withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment(index));
+  if (seat) return requireSeatFormSource && !seatFormSourceVisible(seat) ? null
+    : withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment(index));
   const task = tasks.find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(round => round.id === reviewId));
   const round = task ? readPrototypeReviews(task, index).rounds.find(entry => entry.id === reviewId) : undefined;
   return round && task ? withTimer({ ...round, taskTitle: firstLineTitle(task.text) },
@@ -229,7 +234,7 @@ export function operatorDecisionRound(project: string, reviewId: string, tasks: 
 /** The seat's waiting forms and undelivered answers, beside the tasks' rounds. */
 export function seatDecisionNotices(project?: string): PrototypeReviewNotice[] {
   try { const index = prototypeDismissals();
-    return loadSeatRounds(project).filter(round => !index.has(`prototype:${round.id}`) && (!round.decision || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention"))
+  return loadSeatRounds(project).filter(round => !round.supersededBy && !index.has(`prototype:${round.id}`) && (!round.decision || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention"))
     .map(round => {
       const project = canonicalProject(round.project);
       return { ...seatRoundNotice({ ...round, project }), ...(round.decision ? { undelivered: true as const } : {}) };

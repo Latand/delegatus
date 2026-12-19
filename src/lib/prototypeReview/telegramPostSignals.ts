@@ -54,7 +54,7 @@ export function markTelegramPostSeatNotified(round: PrototypeReviewRound, recipi
 function telegramFailureRaised(round: PrototypeReviewRound, dismissed: (round: PrototypeReviewRound) => boolean): boolean {
   const post = round.telegramPost;
   return !!post && ["failed", "uncertain"].includes(post.state) && !isTelegramDestinationConfigurationReason(post.reason)
-    && !round.decision && !post.seatNotified && !dismissed(round);
+    && !round.decision && !round.supersededBy && !post.seatNotified && !dismissed(round);
 }
 
 /** Failure obligations join the seat's existing wake agenda as durable items. */

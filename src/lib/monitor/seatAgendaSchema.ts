@@ -6,6 +6,7 @@ function waitingForm(row: "OLD" | "NEW" | "candidate"): string {
   const latest = `json_extract(${row}.value_json, '$.prototypeReviews[#-1]')`;
   return `CASE ${row}.collection
     WHEN 'seat-decisions' THEN CASE WHEN json_extract(${row}.value_json, '$.decision') IS NULL
+      AND json_extract(${row}.value_json, '$.supersededBy') IS NULL
       THEN ${row}.value_json END
     WHEN 'tasks' THEN CASE WHEN substr(${row}.row_key, 1, 2) = 't:'
       AND json_type(${row}.value_json, '$.prototypeReviews[#-1]') = 'object'
@@ -91,4 +92,7 @@ export const seatAgendaSchema = [
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_delete AFTER DELETE ON state_rows
     WHEN OLD.collection IN ('tasks', 'seat-decisions')
     BEGIN ${retire}; END`,
+  `CREATE TRIGGER IF NOT EXISTS seat_agenda_report_superseded AFTER UPDATE OF value_json ON state_rows
+    WHEN NEW.collection = 'seat-decisions' AND json_extract(NEW.value_json, '$.supersededBy') IS NOT NULL
+    BEGIN UPDATE seat_agenda SET pending = 0 WHERE ref = NEW.row_key AND kind = 'legatus-question' AND pending = 1; END`,
 ];
