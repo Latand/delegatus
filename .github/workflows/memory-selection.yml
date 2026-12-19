@@ -40,6 +40,10 @@ jobs:
           key: bun-typecheck-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock') }}
       - name: Install dependencies
         run: bun install --frozen-lockfile
+      # The Viewer build on a pull request skips its own type pass, so this
+      # check covers Next's generated route and page validators as well.
+      - name: Generate Next route types
+        run: bunx next typegen
       - name: Full type check
         env:
           # The check peaks near 6.5 GB of heap on main, so a 6144 MB limit
