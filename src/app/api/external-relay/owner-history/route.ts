@@ -16,7 +16,7 @@ export async function POST(request: NextRequest) {
   // C5–C7 parse their own arguments, so a fence refusal can name the action.
   if (body && typeof body === "object" && "op" in body && isOwnerChatAction(body.op)) {
     const { op, ...args } = body as { op: string };
-    const result = await runOwnerChatAction({ action: op, ...args }, {
+    const result = await runOwnerChatAction({ ...args, action: op }, {
       caller: callerConversationId(request) ?? "operator", authorized: () => guardOwnerHistoryRoute(request) === null });
     return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
   }

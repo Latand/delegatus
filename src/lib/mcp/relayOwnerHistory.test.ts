@@ -188,6 +188,11 @@ test("C5–C7 through the MCP tool and the Viewer route: a fence that is off is 
     if (!chats.ok || typeof chats.nextCursor !== "string") throw new Error("missing MCP cursor");
     expect(await service.callTool("relay_owner_history", { action: "private_chats", limit: 2, cursor: chats.nextCursor }))
       .toMatchObject({ ok: true, available: true, chats: [{ chat: "703" }], nextCursor: null });
+    // The route takes the action from op alone; a body action cannot select another operation.
+    const smuggled = await POST(new NextRequest("http://127.0.0.1/api/external-relay/owner-history", { method: "POST",
+      headers: { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) },
+      body: JSON.stringify({ op: "memory_list", action: "memory_delete", chat: "-101", documentId: 5001 }) }));
+    expect(await smuggled.json()).toMatchObject({ available: false, action: "memory_list", reason: "invalid_arguments" });
     expect(await service.callTool("relay_owner_history", { action: "memory_list", chat: "-101", since: "2026-12-18T00:00:00Z" }))
       .toMatchObject({ ok: false, code: "invalid_arguments" });
   } finally {

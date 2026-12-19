@@ -276,6 +276,14 @@ test("C7 refusals keep their codes; a lost write answer is uncertain and its ide
   expect(await run(sample.memory_list)).toMatchObject({ reason: "service_error", status: 500 });
 });
 
+test("a paused pairing is named as the pairing, not as the Business connection", async () => {
+  reset(); double.relay.paused = true;
+  try {
+    const answer = await run(sample.business_chats);
+    expect(answer).toMatchObject({ available: false, reason: "paused", note: "The Celestia pairing is paused." });
+  } finally { double.relay.paused = false; }
+});
+
 test("switch OFF, lost caller authority and a 429 cooldown send nothing", async () => {
   reset(); enabled = false;
   const before = double.state.requests;

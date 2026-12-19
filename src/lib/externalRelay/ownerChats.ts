@@ -218,7 +218,7 @@ export async function runOwnerChatAction(input: unknown, context: OwnerChatConte
   const requested = typeof input === "object" && input !== null && "action" in input && isOwnerChatAction(input.action) ? input.action : null;
   if (!ports.switches().owner_tools) return refuse(requested, "switch_off");
   const destination = ownerHistoryDestination(ports);
-  if (destination.reason) return refuse(requested, destination.reason);
+  if (destination.reason) return refuse(requested, destination.reason, destination.reason === "paused" ? { note: "The Celestia pairing is paused." } : {});
   const parsed = ownerChatInputSchema.safeParse(input);
   if (!parsed.success) return refuse(requested, "invalid_arguments");
   const args = parsed.data, action = args.action, family = familyOf(action), fence = OWNER_RELAY_FENCES[family];
@@ -227,7 +227,7 @@ export async function runOwnerChatAction(input: unknown, context: OwnerChatConte
   if (before && !before.includes(fence)) return fenceOffRefusal(action);
   if (!ports.switches().owner_tools) return refuse(action, "switch_off");
 
-  const call = async (route: string, options: CallOptions) => withViewerOperation("external-relay.owner-chats", async () => {
+  const call = async (route: string, options: CallOptions) => withViewerOperation("external-relay.owner-history", async () => {
     const metrics = { elapsedMs: 0, loopGapMs: 0 };
     let status: number | null = null;
     try {
