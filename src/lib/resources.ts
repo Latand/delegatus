@@ -2801,6 +2801,7 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
   const { currentMemoryPressure } = await import("@/lib/state/memoryPressure");
   const memoryPressure = currentMemoryPressure();
   const background = await readViewerBackgroundWork();
+  const { thermalPolicySection } = await import("@/lib/runtime/thermalPolicy");
   return {
     ...read,
     payload: {
@@ -2813,6 +2814,7 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
       tempSweep: tempSweepStatus(),
       releaseRetention: releaseRetentionStatus(),
       filesResponseSweep: filesResponseSweepStatus(),
+      thermal: thermalPolicySection(),
     },
   };
 }

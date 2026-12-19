@@ -23,7 +23,9 @@ Sample once per second. Require 90 seconds of continuous coverage and a latest s
 | Any package temperature reading in the window | ≥ 99 °C |
 | Mean temperature over 90 seconds | > 92 °C |
 | Increase in thermal throttle events over 90 seconds | > 50 |
-| Latest one-minute load average (`load1`) | > 20 |
+| Latest one-minute load average (`load1`) | ≥ 20 |
+
+These are the work machine's values of its [thermal policy](../thermal-policy.md). Another machine derives its own from its CPU's critical temperature, and the operator overrides them per machine.
 
 The median of five temperatures must stay below any configured start ceiling. Check CPU cores and RAM bytes independently on the host and each limiting parent scope.
 
