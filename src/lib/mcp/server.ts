@@ -1161,6 +1161,21 @@ type ReceiptFile = {
 const FILE_RECEIPT_CAP = 500;
 const SQLITE_READ_RECEIPT_BYTE_CAP = 8 * 1024 * 1024;
 const SQLITE_BOUNDED_PENDING_TTL_MS = 60_000;
+/**
+ * How long a settled durable receipt keeps answering a repeat of its
+ * clientRequestId, counted from settlement. A repeat comes from a caller that
+ * lost an answer: the same turn retrying, or a conversation resumed after a
+ * restart or a deploy. Fourteen days is twice the registry's own replay window
+ * for a delivered send and equal to the delivery-progress terminal retention.
+ * Unsettled claims (claimed, dispatching, legacy pending) are never expired:
+ * interrupted-call recovery needs them for as long as they exist.
+ */
+export const MCP_SETTLED_RECEIPT_RETENTION_MS = 14 * 86_400_000;
+/** Rows one retention transaction may examine. */
+export const MCP_RECEIPT_RETENTION_BATCH = 500;
+/** The one-time VACUUM that switches an older file to incremental vacuum runs
+ * only when the live content is at most this size (16.5 s for 1.8 GB measured). */
+export const MCP_RECEIPTS_COMPACTION_MAX_BYTES = 2 * 1024 ** 3;
 const LOCK_WAIT_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
 type ReceiptLockOwner = { pid: number; startIdentity: string | null; token: string };
@@ -2107,6 +2122,10 @@ function assertReceiptsPrepared(db: BunDatabase): void {
  * durable mutations survive restarts without sharing a retention budget with
  * large read responses. The legacy JSON import is validated by the same parser
  * as the legacy adapter and committed atomically with its import marker.
+ *
+ * `claimed_at` holds the claim time while a row is unsettled and the
+ * settlement time once it is settled; settled durable rows expire
+ * {@link MCP_SETTLED_RECEIPT_RETENTION_MS} after it (`src/lib/mcp/receiptRetention.ts`).
  */
 export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
   private readonly db: BunDatabase;
@@ -2114,9 +2133,12 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
   private readonly readReceiptByteCap: number;
   private readonly boundedPendingTtlMs: number;
   private readonly now: () => number;
+  /** Opened by the owner that prepares the schema; only it may run retention. */
+  private readonly prepared: boolean;
 
   constructor(readonly filename: string, options: SqliteMcpReceiptStoreOptions = {}) {
     const prepare = mayRunStateStartupMutation(path.dirname(filename));
+    this.prepared = prepare;
     if (prepare) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
     if (!sqlite) throw new Error("SQLite MCP receipts require the Bun runtime");
@@ -2146,6 +2168,9 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
           db.exec("PRAGMA synchronous = FULL");
           return db;
         }
+        // Effective only before the first write, which the WAL switch below
+        // is; on an existing file it changes nothing (see compactOnce).
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         const walEnabled = () => db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal";
         if (!walEnabled()) {
           try { db.exec("PRAGMA journal_mode = WAL"); }
@@ -2157,7 +2182,6 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
         }
         db.exec("PRAGMA synchronous = FULL");
         db.exec("PRAGMA journal_size_limit = 67108864");
-        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         return db;
       } catch (error) {
         db.close();
@@ -2239,11 +2263,11 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       if (!receipt || receipt.digest !== digest) throw new Error("MCP receipt ownership changed");
       const effectiveRetention = receipt.retention === "durable" ? "durable" : retention;
       const storageBytes = this.storageBytes(key, digest, resultJson, receipt.binding_json);
-      this.db.query<unknown, [ReceiptRetention, string, number, string]>(`
+      this.db.query<unknown, [ReceiptRetention, string, number, number, string]>(`
         UPDATE mcp_receipts
-        SET retention = ?, result_json = ?, storage_bytes = ?, stage = 'settled'
+        SET retention = ?, result_json = ?, storage_bytes = ?, stage = 'settled', claimed_at = ?
         WHERE receipt_key = ?
-      `).run(effectiveRetention, resultJson, storageBytes, key);
+      `).run(effectiveRetention, resultJson, storageBytes, this.now(), key);
       this.pruneBoundedReceipts(this.now());
       this.db.exec("COMMIT");
     } catch (error) {
@@ -2319,11 +2343,11 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
         this.db.exec("COMMIT");
         return false;
       }
-      this.db.query<unknown, [string, number, string]>(`
+      this.db.query<unknown, [string, number, number, string]>(`
         UPDATE mcp_receipts
-        SET result_json = ?, storage_bytes = ?, stage = 'not-executed', retention = 'durable'
+        SET result_json = ?, storage_bytes = ?, stage = 'not-executed', retention = 'durable', claimed_at = ?
         WHERE receipt_key = ?
-      `).run(resultJson, this.storageBytes(key, digest, resultJson, receipt.binding_json), key);
+      `).run(resultJson, this.storageBytes(key, digest, resultJson, receipt.binding_json), this.now(), key);
       this.db.exec("COMMIT");
       return true;
     } catch (error) {
@@ -2348,12 +2372,12 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       if (settled.receipt !== receipt) {
         const resultJson = settled.receipt.result ? JSON.stringify(settled.receipt.result) : null;
         const recoveryJson = settled.receipt.recoveryResult ? JSON.stringify(settled.receipt.recoveryResult) : null;
-        this.db.query<unknown, [string | null, string | null, number, string | null, string]>(`
+        this.db.query<unknown, [string | null, string | null, number, string | null, number, string]>(`
           UPDATE mcp_receipts
-          SET result_json = ?, recovery_result_json = ?, storage_bytes = ?, stage = ?, retention = 'durable'
+          SET result_json = ?, recovery_result_json = ?, storage_bytes = ?, stage = ?, retention = 'durable', claimed_at = ?
           WHERE receipt_key = ?
         `).run(resultJson, recoveryJson,
-          this.storageBytes(key, digest, resultJson, row.binding_json, recoveryJson), settled.receipt.stage ?? null, key);
+          this.storageBytes(key, digest, resultJson, row.binding_json, recoveryJson), settled.receipt.stage ?? null, this.now(), key);
       }
       this.db.exec("COMMIT");
       return settled.result;
@@ -2393,6 +2417,111 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       binding,
       stage: isDispatchStage(receipt.stage) ? receipt.stage : receipt.result_json === null ? null : "settled",
     };
+  }
+
+  /**
+   * The first sequence whose row was claimed or settled at or after `cutoff`.
+   * Sequences grow with insertion and `claimed_at` holds the claim time until
+   * settlement writes the settlement time, so rows below the bound are old.
+   * A row settled long after its claim only moves the bound down, never up:
+   * the search is conservative, and each row is checked again when deleted.
+   * About twenty indexed probes; no scan of the payload-heavy table.
+   */
+  settledRetentionBound(cutoff: number): number {
+    this.assertMaintenance("MCP receipts retention");
+    const edge = this.db.query<{ lo: number | null; hi: number | null }, []>(
+      "SELECT MIN(sequence) AS lo, MAX(sequence) AS hi FROM mcp_receipts").get();
+    if (edge?.lo == null || edge.hi == null) return 0;
+    const probe = this.db.query<{ sequence: number; claimed_at: number }, [number]>(
+      "SELECT sequence, claimed_at FROM mcp_receipts WHERE sequence >= ? ORDER BY sequence LIMIT 1");
+    let lo = edge.lo;
+    let hi = edge.hi + 1;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      const row = probe.get(mid);
+      if (!row || row.sequence >= hi) hi = mid;
+      else if (row.claimed_at < cutoff) lo = row.sequence + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /**
+   * Deletes settled durable receipts older than `cutoff` among the next
+   * `limit` durable rows after sequence `after` and below `bound`, in one
+   * short write transaction. Claimed, dispatching and legacy pending rows stay
+   * whatever their age; bounded read receipts keep their own count and byte
+   * budgets. `last` is where the next batch continues.
+   */
+  expireSettledReceipts(cutoff: number, after: number, bound: number, limit = MCP_RECEIPT_RETENTION_BATCH): { scanned: number; deleted: number; last: number } {
+    this.assertMaintenance("MCP receipts retention");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const window = this.db.query<{ scanned: number; last: number | null }, [number, number, number]>(`
+        SELECT COUNT(*) AS scanned, MAX(sequence) AS last FROM (
+          SELECT sequence FROM mcp_receipts
+          WHERE retention = 'durable' AND sequence > ? AND sequence < ?
+          ORDER BY sequence LIMIT ?
+        )
+      `).get(after, bound, Math.max(1, Math.floor(limit)))!;
+      const deleted = window.last === null ? 0 : this.db.query<unknown, [number, number, number]>(`
+        DELETE FROM mcp_receipts
+        WHERE sequence > ? AND sequence <= ? AND retention = 'durable'
+          AND result_json IS NOT NULL
+          AND (stage IS NULL OR stage IN ('settled', 'not-executed'))
+          AND claimed_at < ?
+      `).run(after, window.last, cutoff).changes;
+      this.db.exec("COMMIT");
+      return { scanned: window.scanned, deleted, last: window.last ?? after };
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  }
+
+  /** Page accounting for the reclaim decisions below. */
+  storageReport(): { pageSize: number; pages: number; freePages: number; incremental: boolean } {
+    const pragma = (name: string) => Number(Object.values(this.db.query(`PRAGMA ${name}`).get() as Record<string, number>)[0]);
+    return { pageSize: pragma("page_size"), pages: pragma("page_count"), freePages: pragma("freelist_count"), incremental: pragma("auto_vacuum") === 2 };
+  }
+
+  /** Returns up to `maxPages` free pages to the filesystem. Works only on a
+   * file in incremental auto-vacuum mode; elsewhere freed pages are reused. */
+  reclaimFreePages(maxPages: number): number {
+    this.assertMaintenance("MCP receipts space reclaim");
+    const before = this.storageReport();
+    if (!before.incremental || before.freePages === 0) return 0;
+    this.db.exec(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(maxPages))})`);
+    return before.freePages - this.storageReport().freePages;
+  }
+
+  /**
+   * Switches a file created before incremental auto-vacuum to it, once, with a
+   * full VACUUM. That VACUUM holds the writer for its whole run and needs a
+   * temporary copy plus a WAL of the live content, so it runs only when the
+   * content is at most `maxBytes` and the filesystem has three times that free.
+   */
+  compactOnce(options: { maxBytes?: number; freeBytes?: (directory: string) => number } = {}): "compacted" | "not-needed" | "too-large" | "low-disk" {
+    this.assertMaintenance("MCP receipts compaction");
+    const report = this.storageReport();
+    if (report.incremental) return "not-needed";
+    const used = (report.pages - report.freePages) * report.pageSize;
+    if (used > (options.maxBytes ?? MCP_RECEIPTS_COMPACTION_MAX_BYTES)) return "too-large";
+    const freeBytes = options.freeBytes ?? ((directory: string) => {
+      const stats = fs.statfsSync(directory);
+      return stats.bavail * stats.bsize;
+    });
+    if (freeBytes(path.dirname(this.filename)) < used * 3) return "low-disk";
+    this.db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    this.db.exec("VACUUM");
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    this.secureFiles();
+    return "compacted";
+  }
+
+  private assertMaintenance(step: string): void {
+    if (!this.prepared) throw new Error(`${step} belongs to the process that prepares the receipts database`);
+    assertStateStartupMutation(path.dirname(this.filename), step);
   }
 
   close(): void {
