@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { NextRequest } from "next/server";
 import { sqliteRegistryFixture, registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
 import { REGISTRY_WRITER_BUSY, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { executeSpawnRequest, productionSpawnCommandDependencies } from "@/lib/agent/spawnCommand";
@@ -19,7 +20,7 @@ import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
 import { accountManager } from "@/lib/accounts/manager";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { runClaimedRequest } from "@/lib/externalRelay/runner";
-import { contextRequest } from "@/lib/externalRelay/request.fixture";
+import { contextRequest, relayReply } from "@/lib/externalRelay/request.fixture";
 import { clonePairing, cloneReceipt } from "@/lib/externalRelay/clone.fixture";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
 import { updateRelayStore } from "@/lib/externalRelay/store";
@@ -32,11 +33,66 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import { startRetainedCustodyProcess } from "./structuredSpawn.custody.fixture";
 import { spawnManagedEngine } from "./agentSignalSandbox";
-import { captureStructuredSetupCleanupTree, spawnStructuredConversation, type SpawnedStructuredHost } from "./structuredSpawn";
+import { captureStructuredSetupCleanupTree, spawnStructuredConversation, terminalizeStaleStructuredSpawns, type SpawnedStructuredHost } from "./structuredSpawn";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 const FAILURE = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
+
+for (const withheld of [true, false]) {
+  test(`deferred setup evidence survives another writer refusal and a terminal receipt (withheld=${withheld})`, async () => {
+    const storage = sqliteRegistryFixture("deferred-setup", { sqliteWriterDeadlineMs: 100 });
+    const { registry, root } = storage;
+    const holder = registryLockHolder(storage.sqliteFilename, "deferred-setup-fixture");
+    const waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+    try {
+      const { receipt } = beginLegacySpawnFixture(registry, {
+        engine: "claude", transport: "structured", cwd: root, clientAttemptId: "deferred-setup-fixture",
+      });
+      const { launchId, admissionOwner } = receipt;
+      const now = Date.parse("2026-11-13T12:00:00Z");
+      registry.beginStructuredHostSetup(launchId, admissionOwner!, now);
+      registry.recordStructuredHostSetup(launchId, admissionOwner!);
+      const identity = captureProcessIdentity(waiter.pid);
+      expect(processIdentityStatus(identity)).toBe("alive");
+      await holder.hold();
+      try {
+        expect(() => registry.recordStructuredHostSetupWaiter(launchId, admissionOwner!, identity)).toThrow(FAILURE);
+        waiter.kill("SIGKILL");
+        await waiter.exited;
+        expect(processIdentityStatus(identity)).toBe("dead");
+        await registry.retainDeferredSetupFailure(registry.spawnReceipt(launchId)!, admissionOwner!, FAILURE, {
+          refused: [{ identity, engine: false }],
+          ...(withheld ? { startWithheld: [identity] } : {}),
+        });
+        expect(await registry.reconcileDeferredSetupFailures(1, () => {})).toEqual({ examined: 1, terminalized: [] });
+        expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "starting", hostSetup: { processes: [] } });
+      } finally { await holder.release(); }
+
+      // A stale-receipt pass can terminalize the launch before the handoff is replayed.
+      expect(registry.failStructuredSpawn(launchId, "fixture recovery ended the launch").claimed).toBe(true);
+      const terminal = registry.spawnReceipt(launchId)!;
+      expect(terminal.admissionOwner).toEqual(admissionOwner);
+      expect(terminal.hostSetup?.cleanupConfirmed).toBeUndefined();
+      const reap = () => terminalizeStaleStructuredSpawns(registry, null, { now: () => now, repairFailures: false });
+      expect(await reap()).toMatchObject({ examined: 1, terminalized: [] });
+      const settled = registry.spawnReceipt(launchId)!;
+      expect(settled).toMatchObject({ launchId, state: "failed", error: terminal.error, hostSetup: { processes: [identity] } });
+      expect(settled.admissionOwner).toEqual(withheld ? null : admissionOwner);
+      expect(settled.hostSetup?.cleanupConfirmed).toBe(withheld ? true : undefined);
+      if (withheld) expect(settled.hostSetup?.startWithheld).toEqual([identity]);
+      else expect(settled.hostSetup?.cleanupTreeUnverified).toBe(true);
+      expect(await reap()).toMatchObject({ examined: 0, terminalized: [] });
+      expect(registry.spawnReceipt(launchId)).toEqual(settled);
+    } finally {
+      if (waiter.exitCode === null && waiter.signalCode === null) waiter.kill("SIGKILL");
+      await waiter.exited;
+      await holder.close();
+      registry.close();
+      storage.cleanup();
+    }
+  }, 15_000);
+}
 
 type PreHostWriter = "registry.rotateSpawnCapabilityForReceipt" | "registry.setReceiptViewerMcpTransport";
 
@@ -366,7 +422,7 @@ for (const [held, preHostWriter] of [
       const receipt = Object.values(f.registry.readOnlySnapshot().receipts)[0]!;
       return receipt.state === "failed"
         ? { state: "failed", failure: { kind: "launch-failed", detail: receipt.error! } }
-        : { state: "ended", finalText: "Fixture answer" };
+        : { state: "ended", finalText: relayReply("Fixture answer") };
     },
     stop: async () => {},
   } });

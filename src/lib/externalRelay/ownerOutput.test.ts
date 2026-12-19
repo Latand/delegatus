@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { scrubOwnerOutput, scrubOwnerReply } from "./ownerOutput";
+import { OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerOutput, scrubOwnerReply } from "./ownerOutput";
 import { ownerTurnDiagnostic } from "./diagnostic";
 
 test("owner diagnostics scrub complete hostile input before clipping and fail closed", () => {
@@ -183,4 +183,18 @@ test("configured Cloud credentials are withheld by plain and structured owner eg
     expect(scrubOwnerReply(decision)).toBe(decision);
     expect(scrubOwnerReply({ action: "reply", text: "Ready" })).toEqual({ action: "reply", text: "Ready" });
   } finally { if (previous === undefined) delete process.env.LLV_CODEX_CLOUD_TOKEN; else process.env.LLV_CODEX_CLOUD_TOKEN = previous; }
+});
+
+test("structured owner replies refuse every string whose credential the scrub cannot prove gone", () => {
+  const secret = ["fixture", "structured", "reply", "value"].join("-"), pin = ["481", "516"].join("");
+  const leaky = [`error: "request failed {"password":"${secret}"}`, `{"password":"${secret}`, `error: "request failed {"password":"${pin}"}`];
+  for (const value of leaky) {
+    expect(() => scrubOwnerAnswerText(value)).toThrow(OwnerAnswerWithheld);
+    for (const reply of [{ action: "reply", text: value }, { action: "reply", text: "Ready", buttons: [[{ text: value, url: "https://example.test/" }]] }]) {
+      expect(() => scrubOwnerReply(reply, [], false, true)).toThrow(OwnerAnswerWithheld);
+      // Diagnostics and other egress keep the redacting contract.
+      expect(() => scrubOwnerReply(reply)).not.toThrow();
+    }
+  }
+  expect(scrubOwnerReply({ action: "reply", text: "Ready" }, [], false, true)).toEqual({ action: "reply", text: "Ready" });
 });

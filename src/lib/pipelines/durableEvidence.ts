@@ -56,7 +56,7 @@ export type StageTurnEvidence = {
   /** Whether the requested cut is still in the open chain. A requested cut of
       0 names the chain a zero-time successor inherited, open from the attempt
       start. False once agent output follows it; omitted when the verified read
-      cannot place it. */
+      cannot place it unambiguously. */
   requestedCutOpen?: boolean;
   /** False if the bounded verified read could not cover the open chain. */
   promptHistoryComplete?: boolean;
@@ -133,6 +133,7 @@ function agentOutput(record: RecordLike, codex: boolean): boolean {
 function cutChain(codex: boolean, startedAt: number, requestedAt: number | undefined, fallbackTs: number) {
   let firstCutAt: number | null = null;
   let requestedOpen: boolean | undefined;
+  let requestedAmbiguous = false;
   return {
     feed(record: RecordLike): "output" | "first-cut" | "cut" | null {
       const at = recordTs(record, fallbackTs);
@@ -148,13 +149,18 @@ function cutChain(codex: boolean, startedAt: number, requestedAt: number | undef
       if (!failure || failure.errorClass !== "turn_aborted"
         && turnStateFromRecords([record], codex ? "codex" : "claude").state !== "terminal"
         && (codex || !claudeApiErrorClosedAttempt([record]))) return null;
-      if (requestedAt && at === requestedAt) requestedOpen = true;
+      // A timestamp identifies the first matching position. A later copy
+      // cannot reopen that position, and duplicate open cuts are ambiguous.
+      if (requestedAt && at === requestedAt) {
+        if (requestedOpen === undefined) requestedOpen = true;
+        else requestedAmbiguous = true;
+      }
       if (firstCutAt !== null) return "cut";
       firstCutAt = at;
       return "first-cut";
     },
     firstCutAt: () => firstCutAt,
-    requestedOpen: () => requestedOpen,
+    requestedOpen: () => requestedOpen && requestedAmbiguous ? undefined : requestedOpen,
   };
 }
 

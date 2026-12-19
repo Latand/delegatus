@@ -12,7 +12,8 @@ import { answerPrompt } from "./prompt";
 import { richRequest } from "./rich.fixture";
 import { contextRequest } from "./request.fixture";
 import { ExternalRelayError, relayDownloadMedia } from "./client";
-import { admittedSeedMedia, RELAY_MEDIA_ANY_DOCUMENT, type InputMedia } from "./mediaInputValidation";
+import { admittedSeedMedia, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_VIDEO, type InputMedia } from "./mediaInputValidation";
+import { validPdf } from "./pdf.fixture";
 const MiB = 1024 * 1024;
 const ref = (id = "media_a", size = 5) => ({ ref: id, kind: "document" as const, availability: "ready" as const, mime_type: "text/plain", byte_size: size, filename: "input.txt", expires_at: "2099-01-01T00:00:00Z" });
 function request(items: InputMedia[] = [ref()]): ExternalRelayRequest {
@@ -116,7 +117,7 @@ test.each([
     expect(raw).toEqual(before);
     const prompt = answerPrompt(parsed);
     const history = JSON.parse(prompt.split("<conversation>\n")[1]!.split("\n</conversation>")[0]!);
-    expect(history).toEqual(parsed.input.conversation);
+    expect(history).toEqual(parsed.input.conversation.map(message => ({ ...message, sent_at_local: expect.any(String) })));
     for (const index of dropped) {
       expect(history[index]).not.toHaveProperty("media");
       expect(prompt).not.toContain(`media_${index}`);
@@ -291,18 +292,6 @@ test("any-document feature preserves metadata limits, photo restrictions and una
   refuses(() => validateMediaInput(r), "malformed", 400);
   expect(requestSchema.safeParse(r).success).toBe(false);
 });
-function validPdf() {
-  const parts = ["%PDF-1.4\n"];
-  const offsets = [0];
-  for (const object of [
-    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n",
-  ]) { offsets.push(Buffer.byteLength(parts.join(""))); parts.push(object); }
-  const xref = Buffer.byteLength(parts.join(""));
-  parts.push(`xref\n0 4\n0000000000 65535 f \n${offsets.slice(1).map(offset => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
-  return Buffer.from(parts.join(""));
-}
 test.each([false, true])("original download is authenticated, lease scoped and stored privately (any-document=%s)", async enabled => {
   const r = request(); let calls = 0;
   if (enabled) r.features!.push(RELAY_MEDIA_ANY_DOCUMENT);
@@ -871,4 +860,129 @@ test.each(["image/gif", "video/mp4", "application/zip", "application/x-msdownloa
     const malformed = structuredClone(r); Object.assign(malformed.input.conversation[0]!.media![0]!, changed);
     expect(requestSchema.safeParse(malformed).success).toBe(false);
   }
+});
+
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const projectedMedia = (prompt: string) => JSON.parse(prompt.split("<inbound_media>\n")[1]!.split("\n</inbound_media>")[0]!) as (InputMedia & { local_path?: string; readable?: false; reason?: string })[];
+
+test("an opaque document served as application/octet-stream downloads with its listed type", async () => {
+  const bytes = Buffer.from([80, 75, 3, 4, 20, 0, 255]);
+  const media = { ...ref("media_a", bytes.length), mime_type: XLSX, filename: "budget.xlsx" };
+  let calls = 0;
+  const f = await fixture((_req, res) => { calls++; res.writeHead(200, { "content-type": "application/octet-stream", "content-length": bytes.length }); res.end(bytes); });
+  try {
+    const r = documentRequest([media]);
+    r.input.documents = [{ title: "budget.xlsx", text: "", message_id: "message", media_ref: "media_a", extraction: "unavailable" }];
+    const result = await prepareInboundMedia(f.relay, requestSchema.parse(r), f.directory, options());
+    expect(result.files).toMatchObject([{ ref: "media_a", kind: "document", mime_type: XLSX }]);
+    expect(path.basename(result.files[0]!.path)).toBe("budget.xlsx");
+    expect(await fs.readFile(result.files[0]!.path)).toEqual(bytes);
+    expect(projectedMedia(result.prompt)[0]).toMatchObject({ mime_type: XLSX, local_path: result.files[0]!.path });
+    await result.dispose(); expect(await fs.readdir(f.directory)).toEqual([]);
+    expect(calls).toBe(1);
+  } finally { await f.close(); }
+});
+
+test.each([
+  ["image/png", "diagram.png"],
+  ["application/pdf", "paper.pdf"],
+  ["text/plain", "notes.txt"],
+  ["video/mp4", "clip.mp4"],
+])("a %s document answered with application/octet-stream is still refused", async (mime, filename) => {
+  let calls = 0;
+  const f = await fixture((_req, res) => { calls++; res.writeHead(200, { "content-type": "application/octet-stream", "content-length": 5 }); res.end("bytes"); });
+  try {
+    const r = documentRequest([{ ...ref("media_a", 5), mime_type: mime, filename }]);
+    if (mime === "video/mp4") r.features!.push(RELAY_MEDIA_VIDEO);
+    await expect(prepareInboundMedia(f.relay, r, f.directory, options())).rejects.toMatchObject({ code: "unsupported_media_type", status: 415 });
+    const skipped = await prepareInboundMedia(f.relay, r, f.directory, { ...options(), skipRejected: true });
+    expect(skipped.files).toEqual([]);
+    expect(skipped.skipped).toEqual([{ ref: "media_a", reason: "unsupported_media_type" }]);
+    expect(projectedMedia(skipped.prompt)[0]).toMatchObject({ readable: false, reason: "unsupported_media_type" });
+    await skipped.dispose();
+    expect(calls).toBe(2);
+    expect(await fs.readdir(f.directory)).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("without file access only images and extracted documents are downloaded", async () => {
+  const png = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer();
+  const items: Record<string, { mime: string; served: string; bytes: Buffer; filename: string }> = {
+    media_png: { mime: "image/png", served: "image/png", bytes: png, filename: "diagram.png" },
+    media_pdf: { mime: "application/pdf", served: "application/pdf", bytes: validPdf(), filename: "paper.pdf" },
+    media_text: { mime: "text/plain", served: "text/plain", bytes: Buffer.from("notes"), filename: "notes.txt" },
+    media_xlsx: { mime: XLSX, served: "application/octet-stream", bytes: Buffer.from([80, 75, 3, 4]), filename: "budget.xlsx" },
+    media_extracted: { mime: "application/pdf", served: "application/pdf", bytes: validPdf(), filename: "extracted.pdf" },
+  };
+  const r = documentRequest(Object.entries(items).map(([id, item]) => ({ ...ref(id, item.bytes.length), mime_type: item.mime, filename: item.filename })));
+  r.input.documents = [
+    { title: "extracted.pdf", text: "Extracted text", message_id: "message", media_ref: "media_extracted", extraction: "truncated" },
+    { title: "paper.pdf", text: "", message_id: "message", media_ref: "media_pdf", extraction: "unavailable" },
+    { title: "budget.xlsx", text: "", message_id: "message", media_ref: "media_xlsx", extraction: "unavailable" },
+  ];
+  const downloads: string[] = [];
+  const f = await fixture((req, res) => {
+    const id = req.url!.split("/").at(-1)!; downloads.push(id);
+    const item = items[id]!;
+    res.writeHead(200, { "content-type": item.served, "content-length": item.bytes.length }); res.end(item.bytes);
+  });
+  try {
+    const parsed = requestSchema.parse(r);
+    const restricted = await prepareInboundMedia(f.relay, parsed, f.directory, { ...options(), fileAccess: false });
+    expect(downloads).toEqual(["media_png", "media_extracted"]);
+    expect(restricted.files.map(file => file.ref)).toEqual(["media_png", "media_extracted"]);
+    expect(restricted.skipped).toEqual(["media_pdf", "media_text", "media_xlsx"].map(id => ({ ref: id, reason: "no_file_access" })));
+    for (const item of projectedMedia(restricted.prompt)) {
+      if (item.ref === "media_png" || item.ref === "media_extracted") expect(item.local_path).toBeString();
+      else { expect(item).toMatchObject({ readable: false, reason: "no_file_access" }); expect(item).not.toHaveProperty("local_path"); }
+    }
+    await restricted.dispose();
+    downloads.length = 0;
+    const local = await prepareInboundMedia(f.relay, parsed, f.directory, options());
+    expect(downloads).toEqual(Object.keys(items));
+    expect(local.skipped).toEqual([]);
+    expect(projectedMedia(local.prompt).every(item => typeof item.local_path === "string")).toBe(true);
+    await local.dispose();
+    expect(await fs.readdir(f.directory)).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("without file access at most ten images download, in admitted order; later ones are listed as image_limit", async () => {
+  const png = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
+  const pngs = (prefix: string) => Array.from({ length: 4 }, (_, item) => ({ ...ref(`${prefix}_${item}`, png.length), mime_type: "image/png", filename: `${prefix}_${item}.png` }));
+  // Four PNG documents on the trigger and on each of three history messages: sixteen images.
+  const r = request(pngs("trigger"));
+  r.features!.push("relay_history_media", "relay_history_documents");
+  const template = r.input.conversation[0]!;
+  r.input.conversation = [...[0, 1, 2].map(index => ({ ...template, id: `message_history_${index}`, text: `History ${index}`,
+    sent_at: `2026-10-17T11:00:0${index}Z`, media: pngs(`history_${index}`) })), template];
+  const downloads: string[] = [];
+  const f = await fixture((req, res) => {
+    downloads.push(req.url!.split("/").at(-1)!);
+    res.writeHead(200, { "content-type": "image/png", "content-length": png.length }); res.end(png);
+  });
+  const ordered = [...pngs("trigger"), ...pngs("history_2"), ...pngs("history_1"), ...pngs("history_0")].map(item => item.ref);
+  try {
+    const restricted = await prepareInboundMedia(f.relay, r, f.directory, { ...options(), skipRejected: true, fileAccess: false });
+    expect(downloads).toEqual(ordered.slice(0, 10));
+    expect(restricted.files.map(file => file.ref)).toEqual(ordered.slice(0, 10));
+    expect(restricted.skipped).toEqual(ordered.slice(10).map(id => ({ ref: id, reason: "image_limit" })));
+    const listed = projectedMedia(restricted.prompt);
+    expect(listed.map(item => item.ref)).toEqual(ordered);
+    for (const item of listed.slice(10)) { expect(item).toMatchObject({ readable: false, reason: "image_limit" }); expect(item).not.toHaveProperty("local_path"); }
+    // Native input takes every downloaded image without refusing the turn.
+    const input = await writeInboundAgentInput(restricted.files, "Read these", f.directory, new AbortController().signal, () => {});
+    expect(input).toBeString();
+    const content = JSON.parse(await fs.readFile(input!, "utf8")).message.content as { type: string }[];
+    expect(content.filter(block => block.type === "image")).toHaveLength(10);
+    await fs.rm(input!);
+    await restricted.dispose();
+    // A local owner run reads every original by path: all sixteen download.
+    downloads.length = 0;
+    const local = await prepareInboundMedia(f.relay, r, f.directory, { ...options(), skipRejected: true });
+    expect(downloads).toEqual(ordered);
+    expect(local.skipped).toEqual([]);
+    await local.dispose();
+    expect(await fs.readdir(f.directory)).toEqual([]);
+  } finally { await f.close(); }
 });

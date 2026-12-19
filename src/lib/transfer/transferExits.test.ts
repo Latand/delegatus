@@ -219,11 +219,19 @@ describe("apply exits", () => {
   test("a file system that refuses links refuses the creation of a new file, with nothing written under its name", async () => {
     const { target, plan } = await prepared("links-refused");
     const before = snapshot(target);
-    const link = spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("EPERM: operation not permitted, link (injected)"), { code: "EPERM" }); });
+    const created = path.join(target.state, "project-settings.json");
+    const originalLink = fs.linkSync;
+    const refusal = Object.assign(new Error("EPERM: operation not permitted, link (injected)"), { code: "EPERM" });
+    const link = spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      // The import also links its lock tickets and backs up existing files.
+      if (to === created && typeof from === "string" && from.endsWith(".transfer-new")) throw refusal;
+      originalLink(from, to);
+    });
     let failure: unknown;
     try { failure = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions })).then(() => null, (error: unknown) => error); }
     finally { link.mockRestore(); }
-    expect((failure as Error).name).toBe("TransferLinkRefusedError");
+    expect(failure).toMatchObject({ name: "TransferLinkRefusedError", code: "ETRANSFERLINK", cause: refusal });
+    expect(fs.existsSync(created)).toBe(false);
     expect(snapshot(target)).toEqual(before);
     expect(journalStates(target)).toEqual(["rolled-back"]);
   }, 60_000);

@@ -1292,3 +1292,15 @@ test("history media claims require both history and inbound capabilities in the 
     expect(relayClaimCapabilities({ features }).features).not.toContain("relay_history_media");
   }
 });
+
+test("history document claims require inbound media and the offer, with or without history media", () => {
+  expect(relayClaimCapabilities({ features: ["relay_media_in", "relay_history_media", "relay_history_documents"] }).features)
+    .toEqual(expect.arrayContaining(["relay_media_in", "relay_history_media", "relay_history_documents"]));
+  // Guest delivery has history without relay_history_media, so the claim does not need it.
+  const withoutHistoryMedia = relayClaimCapabilities({ features: ["relay_media_in", "relay_history_documents"] }).features;
+  expect(withoutHistoryMedia).toEqual(expect.arrayContaining(["relay_media_in", "relay_history_documents"]));
+  expect(withoutHistoryMedia).not.toContain("relay_history_media");
+  for (const features of [["relay_history_documents"], ["relay_history_media", "relay_history_documents"], ["relay_media_in", "relay_history_media"]]) {
+    expect(relayClaimCapabilities({ features }).features).not.toContain("relay_history_documents");
+  }
+});

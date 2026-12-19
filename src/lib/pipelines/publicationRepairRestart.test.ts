@@ -4,6 +4,8 @@ import { settlePendingStageGit, tickPipelines } from "./engine";
 import { acquirePublicationFileLock, releasePublicationFileLock } from "./git";
 import { pipelineArtifactsDir } from "./store";
 import { realExec } from "@/lib/workflows/provision";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 isolatePublicationGit();
 
 for (const restart of [false, true]) {
@@ -160,6 +162,7 @@ for (const { restart, checkpoint, unread } of [
 test.each(["executor", "git"] as const)("a cleanup %s child retains publication custody when its controller exits", async seam => {
   const f = await fixture();
   let childPid: number | undefined;
+  let childIdentity: ProcessIdentity | undefined;
   let publication: number | null = null, settlement: number | null = null;
   try {
     let clock = f.h.ports.now(); f.h.ports.now = () => clock;
@@ -236,6 +239,7 @@ test.each(["executor", "git"] as const)("a cleanup %s child retains publication 
     expect(controller.code, controller.stderr).toBe(0);
     const child = JSON.parse(fs.readFileSync(receipt, "utf8")); childPid = child.pid;
     expect(process.kill(childPid!, 0)).toBe(true);
+    childIdentity = captureProcessIdentity(childPid!);
     const directory = pipelineArtifactsDir(current().id);
     publication = await acquirePublicationFileLock(path.join(directory, "publication.lock"));
     settlement = await acquirePublicationFileLock(path.join(directory, "remote-action.lock"));
@@ -259,8 +263,8 @@ test.each(["executor", "git"] as const)("a cleanup %s child retains publication 
     expect((await recover()).code).toBe(0);
     expect(current().runs[0]!.attempts[0]!.publicationRepair).toEqual(before);
     expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("declined staged repair\n");
-    process.kill(childPid!, "SIGKILL");
-    childPid = undefined;
+    expect(signalFixtureIdentity(childIdentity!, "SIGKILL")).toBe(true);
+    childIdentity = undefined;
     // The kernel releases the orphan's descriptors when it exits.
     for (let n = 0; n < 200 && publication === null; n++) {
       publication = await acquirePublicationFileLock(path.join(directory, "publication.lock"));
@@ -278,7 +282,7 @@ test.each(["executor", "git"] as const)("a cleanup %s child retains publication 
   } finally {
     if (publication !== null) releasePublicationFileLock(publication);
     if (settlement !== null) releasePublicationFileLock(settlement);
-    if (childPid) { try { process.kill(childPid, "SIGKILL"); } catch {} }
+    if (childIdentity) signalFixtureIdentity(childIdentity, "SIGKILL");
     f.close();
   }
 });

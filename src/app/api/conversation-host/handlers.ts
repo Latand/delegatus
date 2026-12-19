@@ -1,7 +1,7 @@
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
-import { orchestratorSeatFor, orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seats";
-import { queueLegatusMessage, SeatAgendaRefusal } from "@/lib/monitor/seatAgenda";
+import { orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seats";
+import { deliverLegatusSeatMessage } from "./legatusSeatMessage";
 import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch";
 import { prepareMessageFiles } from "@/lib/longMessageFile";
 import type { MessageTextAttachment } from "@/lib/messageTextAttachment";
@@ -393,21 +393,16 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     const target = byId?.id ?? byPath?.id ?? pidEntry?.conversationId
       ?? (pidEntry?.path ? registry.conversationForPath(pidEntry.path)?.id : undefined) ?? conversationId;
     const seat = target ? orchestratorSeatIdentityForConversation(target) : null;
-    if (seat && orchestratorSeatFor(seat.project).active?.conversationId === target) {
+    if (seat) {
       if (typeof body.text !== "string" || typeof body.clientMessageId !== "string"
         || !body.clientMessageId.trim() || body.clientMessageId.length > 128
         || body.image != null || (body.images != null && (!Array.isArray(body.images) || body.images.length))
         || (body.files != null && (!Array.isArray(body.files) || body.files.length))) {
         return NextResponse.json({ error: "a seat agenda message requires text and clientMessageId", admission: "refused" }, { status: 400 });
       }
-      try {
-        const accepted = await queueLegatusMessage({ conversationId: caller, project: seat.project, recipient: target,
-          clientMessageId: body.clientMessageId, text: body.text, urgent: false });
-        return NextResponse.json({ ok: true, target, outcome: accepted.state, operationId: accepted.operationId }, { status: 202 });
-      } catch (error) {
-        if (!(error instanceof SeatAgendaRefusal)) throw error;
-        return NextResponse.json({ error: error.message, admission: "refused" }, { status: 409 });
-      }
+      const result = await deliverLegatusSeatMessage(req, { conversationId: caller, project: seat.project, recipient: target,
+        clientMessageId: body.clientMessageId, text: body.text, urgent: false });
+      return result.ok ? NextResponse.json(result, { status: 202 }) : respond(result);
     }
   }
 

@@ -9,6 +9,7 @@ import net from "node:net";
 
 import { statePath } from "@/lib/configDir";
 import { publicEntry } from "@/lib/links/publicEntry";
+import { configuredPublicOrigin } from "@/lib/publicOrigin";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
 import { pendingSelfProbes as pending } from "./selfProbe";
 
@@ -34,6 +35,25 @@ export function readSelf(): LinkSelf | null {
     return { v: 1, installId: value.installId, label: value.label, publicUrl: value.publicUrl ?? null, check: value.check ?? null,
       revision: typeof value.revision === "string" ? value.revision : undefined,
       saveRevision: typeof value.saveRevision === "string" ? value.saveRevision : undefined };
+  } catch { return null; }
+}
+
+/**
+ * The origin a link sent outside any request should carry (a Telegram post, a
+ * relay answer, an agent's tool result the operator opens): the configured
+ * public HTTPS origin, else this install's saved public address, else null.
+ * Only the origin is kept, so a saved path, query or fragment never leaks
+ * into a link, and a caller adds its own path. A caller with no answer keeps
+ * its own local fallback.
+ */
+export function backgroundPublicOrigin(): string | null {
+  const configured = configuredPublicOrigin();
+  if (configured) return configured.origin;
+  const saved = readSelf()?.publicUrl;
+  if (!saved) return null;
+  try {
+    const url = new URL(saved);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password ? url.origin : null;
   } catch { return null; }
 }
 

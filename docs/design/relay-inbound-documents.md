@@ -195,7 +195,7 @@ repository.
 
 **Status, 2026-12-07.** The Celestia seat read the incident the same way and
 proposed this change itself: relax `relay_media_input.py:294-298` for
-`kind: "document"`, keep the existing 40 MiB document total and ten refs, and
+`kind: "document"`, keep the existing 40 MiB document total and ten refs per message, and
 gate it behind a new feature so that older clients get no unexpected refs.
 This section fixes the shared contract:
 
@@ -216,8 +216,8 @@ Media-input eligibility is unchanged. The request needs a requester
   `domain/entities/relay_wire.py`.
 - Claim normalisation (`relay_protocol.py:1035-1046`) removes it whenever it
   removes `relay_media_in`.
-- Delegatus claims it only when the descriptor offers it together with
-  `relay_media_in` and `relay_history_media`.
+- Delegatus claims it whenever the descriptor offers it together with
+  `relay_media_in`; `relay_history_media` is not required.
 - A request carries history documents only when its frozen `features` contain
   `relay_media_in`, `requester_context` and `relay_history_documents`, plus
   history eligibility: `relay_history_media`, or a guest target as today.
@@ -234,8 +234,45 @@ Media-input eligibility is unchanged. The request needs a requester
   document candidates are dropped. `legacy_media_candidates` already does this
   for history photos.
 - Selection order is unchanged: the anchors (and their album siblings) first,
-  then history messages from newest to oldest. Photos and documents share the
-  ten-descriptor limit. A history document never displaces an anchor item.
+  then history messages from newest to oldest. A history document never
+  displaces an anchor item.
+
+**Limits per message (seat decision, 2026-12-07, with the Celestia PR in
+final review).** History documents arrive on several messages, so a count of
+ten over the whole request would refuse a legitimate claim: three history
+messages with four documents each are twelve refs. With
+`relay_history_documents` in the request's features:
+
+- each message carries at most ten descriptors in `conversation[].media[]`,
+  which the claim schema already enforces (`R/protocol.ts:111`);
+- the request carries at most 40 unique refs (`MAX_REQUEST_MEDIA_REFS`), four
+  full messages' worth. This bounds the download loop and the
+  `<inbound_media>` listing independently of the 200-message window;
+- original bytes stay bounded per request by `maxInputMediaTotalBytes`
+  (200 MiB at Delegatus; the service's document total is 40 MiB);
+- a request over any of these is refused with 413, as today.
+
+No `media_overflow` field is used: every history document travels in the same
+`conversation[].media[]` list as an anchor item. The Celestia seat confirmed
+this on 2026-12-07: the service limits candidates per message, and keeps its
+40 MiB document byte budget and its extracted-text budget.
+
+A document past the service's text budget arrives with its descriptor in
+`media[]` and no entry in `documents[]`, and it can still be downloaded under
+the lease. Delegatus admits it like any other document, with no diagnostic. A
+local owner run downloads it and reads it by path. A restricted run has no
+file tools, so a non-image document without text is listed with
+`readable: false` and reason `no_file_access` and is not downloaded. An image
+sent as a file still downloads and is shown to the model. Without
+`relay_history_documents` the request keeps its single count of ten over every
+listed item, unchanged.
+
+A restricted run still sees at most ten images, because it receives images
+only as native input. With more ready images than that, the first ten in
+admitted order (trigger, parent, newest history first) are downloaded and
+shown. The rest are listed with `readable: false` and reason `image_limit`,
+and are never downloaded. A local owner run reads every downloaded original by
+path, so this cap does not apply there.
 
 **Descriptor.** The existing `$defs/InputMedia` is unchanged in kind, fields
 and limits, and has the same shape as an anchor document:
@@ -309,8 +346,20 @@ photo references". Delegatus mirrors that fixture after it merges (§8).
    - Anchors stay fail-closed.
    - Without the feature, the current history handling is unchanged.
 3. **`R/poller.ts`** (`relayClaimCapabilities`, `:497-501`): claim
-   `RELAY_HISTORY_DOCUMENTS` only when the service offers it together with
-   `relay_media_in` and `relay_history_media`.
+   `RELAY_HISTORY_DOCUMENTS` whenever the service offers it together with
+   `relay_media_in`, without requiring `relay_history_media`.
+   - **Celestia clarification, 2026-12-07.** The Celestia seat agreed the
+     contract with one clarification: "with `relay_history_media`" means
+     "whenever history is enabled at all". Celestia enables history in media
+     input for `relay_history_media` or for guest delivery, so the feature
+     applies in both cases, always together with `relay_media_in`. The
+     service offers it in the descriptor the same way as
+     `relay_history_media`.
+   - Whether the feature applies to one request is still decided by
+     `hasHistoryDocuments`: `hasHistoryMedia` (guest delivery or
+     `relay_history_media`) plus the feature. A guest request without
+     `relay_history_media` admits history documents; a non-guest request
+     without it does not.
 4. **`R/mediaInput.ts`**
    - **Download type (`:314`).** For an opaque document, the response may be
      the descriptor's base type or `application/octet-stream`. An opaque
@@ -368,7 +417,9 @@ All limits are the existing ones, shared with photos and non-large video.
 
 | Limit | Value | Where |
 |---|---|---|
-| Descriptors per request, including history | 10 (photos, documents and videos together) | `MAX_INPUT_MEDIA_REFS`; the service's `INPUT_LIMITS` |
+| Descriptors per message | 10 (photos, documents and videos together) | `MAX_INPUT_MEDIA_REFS`; the service's `INPUT_LIMITS` |
+| Descriptors per request | Without `relay_history_documents`: 10 over every listed item, unchanged. With it: 40 unique refs (§3, limits per message). | `MAX_INPUT_MEDIA_REFS`; `MAX_REQUEST_MEDIA_REFS` |
+| Native images in a restricted run | 10, in admitted order; later images are listed as `image_limit` | `R/mediaInput.ts` (`fileAccess: false`) |
 | Original per file | 20 MiB, the Bot API ceiling. Large media (2 GiB) stays video-only. | `MAX_INPUT_MEDIA_FILE_BYTES`; the service schema `byte_size` maximum |
 | Distinct original bytes per request | 200 MiB at Delegatus. The service's document total is 40 MiB. | `MAX_INPUT_MEDIA_TOTAL_BYTES`; `MAX_DOCUMENT_TOTAL_BYTES` |
 | Extracted text | 16,000 characters each, 32,000 in total, anchors first. Text for history documents may be cut under prompt budget, and `documents_omitted` reports the cut. | `R/mediaInputValidation.ts:107,115`; `R/promptBudget.ts:134-143` |
@@ -380,7 +431,7 @@ All limits are the existing ones, shared with photos and non-large video.
 Every refusal stays visible. The descriptor keeps its `availability`, and
 `<inbound_media>` lists `readable: false` with one of these reasons:
 `too_large`, `unsupported_media_type`, `protected`, `missing`,
-`media_unavailable`, `download_deadline` or `no_file_access`. A structurally
+`media_unavailable`, `download_deadline`, `no_file_access` or `image_limit`. A structurally
 malformed history descriptor is the only item that is dropped. It is logged
 with the index-only diagnostic, as history photos are today.
 
@@ -425,6 +476,13 @@ file is named after this task.
        `--image`, for the PNG;
      - history extraction reaches `<documents>`;
      - files are removed at the end of the run.
+   - Three history messages with four documents each (two PNGs sent as files
+     and two extracted PDFs) reach owner, group and guest Claude runs: twelve
+     downloads, twelve local paths, six native images in restricted runs.
+   - A history document past the service's text budget (descriptor, no
+     `documents[]` entry) is admitted with no drop diagnostic: owner runs
+     download it and get a local path; restricted runs list the PDF as
+     `no_file_access` and still show the PNG as an image.
    - Negotiation cases:
      - without the feature, history documents are dropped with the index-only
        diagnostic and the claim is answered;
@@ -441,13 +499,24 @@ file is named after this task.
      - an opaque document, and a PDF without extraction, are listed as
        `no_file_access` and the fake service sees no download;
      - an image, and a PDF with extraction, still download.
+   - Sixteen PNG documents with history documents negotiated: without file
+     access the first ten in admitted order download and become native
+     input, the other six are listed as `image_limit` with no download; a
+     local owner run downloads all sixteen.
 3. **`R/protocol.test.ts`**
    - History document normalisation for `too_large`, `unsupported_type` and
      malformed items.
    - Orphan `documents[]` entries.
    - Gating by the request's features.
-4. **`R/poller.test.ts`**: `relay_history_documents` is claimed only together
-   with `relay_media_in` and `relay_history_media`.
+   - Limits with history documents: three history messages with four
+     documents each are admitted for guest and member requests; 40 unique
+     refs pass and 41 refuse with 413; a repeated ref counts once; eleven on
+     one message, and a request over its byte total, refuse with 413.
+   - Without history documents, the request keeps one count of ten over every
+     listed item, for anchors and for history photos.
+4. **`R/poller.test.ts`**: `relay_history_documents` is claimed with
+   `relay_media_in`, with or without `relay_history_media`, and never without
+   `relay_media_in` or the service's offer.
 5. **`R/ownerAttachment.test.ts`**
    - The `get_media` instruction is still emitted when no original was
      downloaded, and for Cloud.
@@ -456,6 +525,16 @@ file is named after this task.
 6. **Regression**: run unchanged `R/videoMedia.test.ts`,
    `R/historyMedia.test.ts` (photo cases), `R/toolResultMedia.test.ts` and
    the `document_marker` case in `R/runner.test.ts` (`:5545`).
+   - `no_file_access` changes what some restricted-run cases in
+     `R/runner.test.ts` expect. These are the `owner=false` text documents
+     without extraction in "only unsupported media", including
+     `document_marker`, and the `executable` and `archive` cases of
+     "unreadable reply media". They now expect the `no_file_access` reason,
+     or the notice "document type not readable here". The restricted
+     any-document case now expects no download.
+   - The two inbound lease-loss tests give their text document an
+     extraction, so the restricted run still downloads it. Owner runs keep
+     their expectations.
 
 Checks for the build lane:
 

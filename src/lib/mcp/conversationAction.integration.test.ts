@@ -40,6 +40,7 @@ const { advanceConversationMigration } = await import("@/lib/accounts/migration/
 const { serveRuntimeHost } = await import("@/runtime-host/socket");
 const { testEndpoint } = await import("@/runtime-host/fixtures/testEndpoint");
 const { UnixRuntimeHostClient, runtimeHostClient } = await import("@/lib/runtime/client");
+const { handleRuntimeOperationQuery } = await import("@/lib/runtime/http");
 const { POST } = await import("@/app/api/conversation-host/route");
 const { setConversationHostDependenciesForTests } = await import("@/app/api/conversation-host/dependencies");
 const { viewerMcpBindings, productionViewerControlDependencies } = await import("./bindings");
@@ -196,6 +197,13 @@ test.each(["kill", "interrupt", "answer", "kill-after-migration", "kill-after-wr
   });
   const requests: Array<{ body: Record<string, unknown>; caller: string | null }> = [];
   const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    /* conversation_action reads an interrupt's receipt until it settles, through
+       the Viewer's own operation query over the Viewer's runtime connection. */
+    const operation = new URL(request.url).pathname.match(/^\/api\/runtime\/operations\/([^/]+)$/);
+    if (request.method === "GET" && operation) {
+      return handleRuntimeOperationQuery(decodeURIComponent(operation[1]!),
+        { client: () => runtimeClient, rolledBack: () => false, settle: async () => null });
+    }
     expect(new URL(request.url).pathname).toBe("/api/conversation-host");
     const req = new NextRequest(request);
     requests.push({ body: await request.clone().json() as Record<string, unknown>, caller: callerConversationId(req) });
@@ -303,6 +311,8 @@ test.each(["kill", "interrupt", "answer", "kill-after-migration", "kill-after-wr
       const interrupted = await call("interrupt");
       expect(interrupted).toMatchObject({ ok: true });
       expect(interrupted.error).not.toBe("structured runtime host is unavailable");
+      /* The answer itself carries the settled receipt, not the admission-time `pending`. */
+      expect(interrupted).toMatchObject({ settled: true, receipt: { status: "interrupted", turnId: "running-turn" } });
       await eventually(() => journal.operationResult(interrupted.operationId)?.receipt.status === "interrupted");
       await eventually(async () => (await host.health()).activeTurnRef === null);
       expect(fs.readFileSync(protocolLog, "utf8")).toContain('"subtype":"interrupt"');

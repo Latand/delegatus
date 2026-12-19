@@ -323,48 +323,9 @@ test("with bridge reports off the panel is one line and the switch, which turns 
   expect([...host.querySelectorAll("[data-report-entry]")].map((row) => row.getAttribute("data-report-entry"))).toEqual(["2", "1"]);
 });
 
-test("an agent that asked the operator is one line by time among the reports, and its name opens that conversation", async () => {
-  const ask = {
-    id: "ask:conv-builder-1:claude:msg-1",
-    at: new Date(Date.UTC(2026, 8, 24, 9, 2, 30)).toISOString(),
-    conversationId: "conv-builder-1",
-    path: "/transcripts/builder.jsonl",
-    role: "builder",
-    title: "Migrate the ledger",
-    gist: "Should I merge it now, or wait for the review round?",
-  };
-  pages = [page([entry(3), entry(2), entry(1)], { asks: [ask] })];
-  const host = mount();
-  await settle();
-
-  const rows = [...host.querySelectorAll("[data-report-log-entries] > li")];
-  expect(rows.map((row) => row.getAttribute("data-report-entry") ?? `ask:${row.getAttribute("data-report-ask")}`)).toEqual(["3", `ask:${ask.id}`, "2", "1"]);
-  const line = host.querySelector(`[data-report-ask='${ask.id}']`)!;
-  expect(line.querySelector("[data-report-class-label]")!.textContent).toBe("needs you");
-  expect(line.querySelector("p")!.textContent).toBe("Builder asks you: Should I merge it now, or wait for the review round?");
-  const link = line.querySelector("a[data-report-link=conversation]")!;
-  expect(link.textContent).toBe("Builder");
-  expect(link.getAttribute("href")).toBe("#c=conv-builder-1");
-
-  /* The link is the Viewer's own deep link: following it opens the conversation. */
-  (link as HTMLAnchorElement).click();
-  expect(window.location.hash).toBe("#c=conv-builder-1");
-});
-
-test("ask lines stay when the orchestrator's bridge reports are off: they are the Viewer's, not its", async () => {
-  const ask = { id: "ask:conv-2:claude:m", at: entry(2).at, conversationId: null, path: "/transcripts/two.jsonl", role: null, title: "Logo variants", gist: "" };
-  pages = [page([entry(2)], { bridgeReports: false, asks: [ask] })];
-  const host = mount();
-  await settle();
-  expect(host.querySelector("[data-report-log-off]")).not.toBeNull();
-  const line = host.querySelector(`[data-report-ask='${ask.id}']`)!;
-  expect(line.querySelector("p")!.textContent).toBe("Logo variants asks you");
-  expect(line.querySelector("a")!.getAttribute("href")).toBe("#f=%2Ftranscripts%2Ftwo.jsonl");
-});
-
-/* Paging through the real route: the ask lines page on their own cursor, so a
-   reader who keeps asking for older lines sees every ask and every report
-   once, newest first, and never a line out of its place on the way. */
+/* Paging through the real route: «Asks you» is retired (operator,
+   2026-12-04), so the classifier's stored rows reach neither the page nor the
+   log, and a reader paging back sees every report once, newest first. */
 describe("paging back through the real route", () => {
   const FROM = Date.UTC(2026, 8, 24, 6, 0);
   const originalStateDir = process.env.LLV_STATE_DIR;
@@ -428,7 +389,7 @@ describe("paging back through the real route", () => {
   }
 
   const shown = (host: HTMLElement, list = "[data-report-log-entries]") => [...host.querySelectorAll(`${list} > li`)]
-    .map((row) => row.getAttribute("data-report-entry") ?? `ask:${row.getAttribute("data-report-ask")}`);
+    .map((row) => row.getAttribute("data-report-entry") ?? "");
 
   /** Every view on the way back, until no older control is left. */
   async function pageBack(host: HTMLElement, list?: string): Promise<string[][]> {
@@ -443,43 +404,25 @@ describe("paging back through the real route", () => {
     throw new Error("the older control never went away");
   }
 
-  test("a project with no reports shows every one of its 60 asks, once each, newest first", async () => {
-    const asks = seedAsks(60).map((ask) => ask.key);
-    const host = mount();
-    await settle();
-    const views = await pageBack(host);
-    expect(views.length).toBeGreaterThan(1);
-    expect(views.at(-1)).toEqual(asks);
-    for (const view of views) expect(view).toEqual(asks.slice(0, view.length));
-    expect(requests.some((url) => new URL(url, "http://x").searchParams.has("asksBefore"))).toBe(true);
-  });
-
-  test("asks and reports interleaved by time page back together, every line once and in its place", async () => {
-    const asks = seedAsks(130);
-    const reports = seedReports(70);
-    const expected = [
-      ...reports.map((report) => ({ ...report, order: 0 })),
-      ...asks.map((ask, order) => ({ ...ask, order })),
-    ].sort((left, right) => right.at - left.at || left.order - right.order).map((row) => row.key);
+  test("stored ask rows never show: the reports page back alone, every one once and in its place", async () => {
+    seedAsks(60);
+    const reports = seedReports(70).sort((left, right) => right.at - left.at).map((report) => report.key);
     const host = mount();
     await settle();
     const views = await pageBack(host);
     expect(views.length).toBeGreaterThanOrEqual(3);
-    expect(views.at(-1)).toEqual(expected);
-    for (const view of views) expect(view).toEqual(expected.slice(0, view.length));
+    expect(views.at(-1)).toEqual(reports);
+    for (const view of views) expect(view).toEqual(reports.slice(0, view.length));
+    expect(host.querySelector("[data-report-ask]")).toBeNull();
+    expect(requests.some((url) => new URL(url, "http://x").searchParams.has("asksBefore"))).toBe(false);
   });
 
-  test("with bridge reports off, the ask lines still page back to the oldest", async () => {
-    const asks = seedAsks(60).map((ask) => ask.key);
-    seedReports(5);
-    setBridgeReports(PROJECT, false, "operator");
-    /* The settings read answers off as well. */
-    pages = [page([], { bridgeReports: false })];
+  test("a project with stored ask rows and no reports shows the empty log", async () => {
+    seedAsks(60);
     const host = mount();
     await settle();
-    expect(host.querySelector("[data-report-log-off]")).not.toBeNull();
-    const views = await pageBack(host, "[data-report-log-asks]");
-    expect(views.at(-1)).toEqual(asks);
+    expect(host.querySelector("[data-report-log-empty]")).not.toBeNull();
+    expect(host.querySelector("[data-report-ask]")).toBeNull();
   });
 });
 

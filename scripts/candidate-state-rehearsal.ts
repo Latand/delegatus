@@ -7,7 +7,7 @@ import { awaitCandidateLoadPreflight } from "../src/runtime-host/candidateLoadSa
 import { candidateLoadSummaryValid } from "../src/runtime-host/candidateArtifactEvidence";
 import { CANDIDATE_PERFORMANCE_IMAGE_BIN } from "../src/runtime-host/candidatePerformance";
 import {
-  CANDIDATE_REHEARSAL_ENTRY, CANDIDATE_REHEARSAL_PREFIX, compareCandidateRehearsal,
+  CANDIDATE_REHEARSAL_ENTRY, CANDIDATE_REHEARSAL_PREFIX, candidateRehearsalBudget, compareCandidateRehearsal,
   type CandidateRehearsalOutcome, type CandidateRehearsalReport, type CandidateRehearsalRun,
 } from "../src/runtime-host/candidateStateRehearsal";
 
@@ -77,6 +77,7 @@ async function runRehearsal(
   if (!await awaitCandidateLoadPreflight(Math.min(120_000, Math.max(0, left() - RUN_MS)))) {
     return failed("local rehearsal inconclusive: CPU pressure did not clear before measurement", true);
   }
+  if (left() < 1_000) return failed("local rehearsal did not fit the budget", true);
   const name = `delegatus-rehearsal-${randomUUID()}`;
   const uid = process.getuid?.() ?? 0;
   const gid = process.getgid?.() ?? 0;
@@ -139,6 +140,7 @@ export async function measureLocalCandidateState(input: {
       }
     };
     if (paired) copy(() => copyCandidateState(input.state, seed));
+    const budget = candidateRehearsalBudget(paired, input.deadline);
     const result = await compareCandidateRehearsal(paired, async order => {
       let base: CandidateRehearsalRun | null = null;
       let candidate = failed("local rehearsal did not fit the budget", true) as CandidateRehearsalRun;
@@ -151,7 +153,7 @@ export async function measureLocalCandidateState(input: {
             if (paired) fs.cpSync(seed, directory, { recursive: true, errorOnExist: true, force: false });
             else copyCandidateState(input.state, directory);
           });
-          observation = await runRehearsal(release, directory, input.deadline, input.command);
+          observation = await runRehearsal(release, directory, budget.deadline(), input.command);
         } finally {
           fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -162,7 +164,7 @@ export async function measureLocalCandidateState(input: {
         }
       }
       return { candidate, base };
-    }, duration => duration + 5_000 < input.deadline - performance.now());
+    }, budget.repeatFits);
     return { ...result, copyCpuSeconds };
   } catch (error) {
     return stopped("storage compatibility unverified: the rehearsal copy could not be prepared",
