@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { structuredClaimIdentity, type RegistryFile } from "@/lib/agent/registry";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { LIVE_CHILD_HOST_STATES, structuredClaimIdentity, type RegistryFile } from "@/lib/agent/registry";
 import { conversationAgentRole } from "@/lib/agent/spawnAdmission";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
+import { registryConversationsForEntryKey, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 import { readHostExit } from "./hostExit";
 import { interruptionObligationId } from "./interruptionObligations";
@@ -42,6 +43,36 @@ export function standaloneMerger(file: RegistryFile, id: ViewerConversationId): 
     receipt.state === "completed" && receipt.agentRole === "merger"
     && receipt.key?.engine === file.conversations[id]?.engine && receipt.key.sessionId === generation.id
     && receipt.artifactPath === generation.path);
+}
+
+/** A standalone merger conversation whose current generation has a live host,
+    with the PR scope it was spawned with (`roleParams.prs`, recorded in the
+    launch profile at spawn). `prs` is null when the launch recorded no role
+    parameters, so its scope cannot be read; an empty string is an unscoped
+    merger. `project` is null when the conversation names no project. */
+export type LiveMergerScope = { conversationId: string; project: string | null; prs: string | null };
+
+/** Live standalone mergers, read from the registry's live-host index rather
+    than every conversation. Pipeline and flow members are excluded: their
+    delivery ownership is read from the pipeline records. */
+export function liveMergerScopes(file: RegistryFile): LiveMergerScope[] {
+  const scopes = new Map<string, LiveMergerScope>();
+  for (const entry of registryRowsMatching(file, "entries", "status", [...LIVE_CHILD_HOST_STATES])) {
+    if (!LIVE_CHILD_HOST_STATES.has(entry.status)) continue;
+    for (const conversation of registryConversationsForEntryKey(file, sessionKeyId(entry.key))) {
+      const generation = conversation.generations.at(-1);
+      if (conversation.supersededBy || generation?.id !== entry.key.sessionId || !standaloneMerger(file, conversation.id)) continue;
+      const profile = generation.launchProfile ?? entry.launchProfile;
+      const params = profile?.agentMemoryRoleParams;
+      const prs = params ? params.prs : undefined;
+      scopes.set(conversation.id, {
+        conversationId: conversation.id,
+        project: conversationProjectKey(conversation.projectOwnership, profile),
+        prs: !params ? null : prs === undefined ? "" : String(prs),
+      });
+    }
+  }
+  return [...scopes.values()];
 }
 
 export function checkoutBatchState(directory: string, identity: string, branch?: string) {

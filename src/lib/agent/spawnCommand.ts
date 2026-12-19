@@ -1744,6 +1744,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (error instanceof SpawnChildLimitError) return NextResponse.json({ error: error.message }, { status: 429 });
     if (error instanceof RuntimeImageStorageError) return NextResponse.json({ error: error.message }, { status: 503 });
     if (error instanceof UnknownAccountError || error instanceof UnknownClaudeAccountError) return NextResponse.json({ error: error.message }, { status: 400 });
+    /* An MCP dispatch refused for a changed or busy account before it reserved
+       anything leaves no receipt, and the MCP service never re-dispatches its
+       key, so without a fence recovery reads "execution remains possible" for
+       ever. The fence shares the reservation's lock and receipt check: a launch
+       that already holds the key keeps it, and a later reservation under the
+       key is refused. Other callers replay the same key, so they get none. */
+    if (isAccountAdmissionRetryable(error) && mcpDispatchId && clientAttemptId && !existingAttempt && !launchId) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, 409,
+        `${error.message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
     const accountError = spawnAccountErrorResponse(error);
     if (accountError) return accountError;
     if (receipt?.pane) {

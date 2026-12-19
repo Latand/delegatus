@@ -204,6 +204,9 @@ export interface StructuredDeliveryQueueTiming {
   now: () => number;
 }
 
+/** An interrupt that found the host running no turn: nothing was written to the engine. */
+export const NO_RUNNING_TURN_REASON = "no-running-turn";
+
 export const STRUCTURED_DELIVERY_TIMING: StructuredDeliveryQueueTiming = {
   passBudgetMs: 5_000,
   stallMs: 4_000,
@@ -2580,9 +2583,20 @@ export class StructuredDeliveryQueue {
         && effect.origin?.role !== "owner-relay" && !legatusRelay
         && (effect.policy === "queue" || steerOrQueue || waitsForTurn)
         && health.status === "active" && Boolean(health.turnId);
-      const joinsRunningTurn = nativeJoinsRunningTurn || (waitsForTurn && host.acceptsInputDuringTurn === true && effect.kind === "send"
+      /* A `steer-or-queue` send asks to reach the running turn. Where the
+         engine has no steer but reads input at a tool boundary and native
+         admission is off (a CLI version outside the verified set), the same
+         bounded one-input join an operator's send takes is that turn's only
+         way in. Without it a seat's direction change waited for the end of a
+         stage-long turn (2026-12-17: nine messages over 90 minutes). Seat
+         recipients keep their combined inbox and relays keep their hold. */
+      const followUpJoinsRunningTurn = steerOrQueue && host.supportsQueuedSend !== true
+        && host.sendWaitsForRunningTurn === true && host.acceptsInputDuringTurn === true
+        && effect.origin?.role !== "owner-relay" && !legatusRelay;
+      const joinsRunningTurn = nativeJoinsRunningTurn || ((waitsForTurn && effect.origin?.kind === "operator" || followUpJoinsRunningTurn)
+        && host.acceptsInputDuringTurn === true && effect.kind === "send"
         && effect.policy !== "context-or-queue"
-        && effect.origin?.kind === "operator" && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
+        && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
         && health.status === "active" && Boolean(health.turnId));
       const queuesDuringTurn = joinsRunningTurn || (host.supportsQueuedSend === true && effect.kind === "send"
         && host.sendWaitsForRunningTurn !== true && effect.turnId !== null && !legatusRelay
@@ -2615,7 +2629,8 @@ export class StructuredDeliveryQueue {
         const interrupted = replacementIsActive && this.interruptAcknowledged.has(effect.operationId);
         const reconciled = interrupted ? await this.reconcileStalledInterrupt(effect) : "wait";
         if (reconciled === "delivered") continue;
-        if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", { lane: interrupted ? lane : undefined });
+        if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", interrupted ? { lane }
+          : { detail: awaitingTurnDetail(effect, host, health, { seatInbox: canCoalesce(effect), relay: legatusRelay || effect.origin?.role === "owner-relay" }) });
         blockRest("awaiting-turn");
         return true;
       }
@@ -4388,7 +4403,10 @@ export class StructuredDeliveryQueue {
         await this.transitionUnlessSettled(effect.operationId, "answered");
       } else {
         if (!turnId || (health.turnId && health.turnId !== turnId)) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-turn" });
+          /* An interrupt aimed at no turn, on a host running none, found
+             nothing to stop: say so rather than call it a stale fence. */
+          await this.transitionUnlessSettled(effect.operationId, "failed",
+            { reason: !turnId && !health.turnId && health.idle ? NO_RUNNING_TURN_REASON : "stale-turn" });
           return { blocked: false, terminated: false };
         }
         hostCallStarted = true;
@@ -4432,4 +4450,30 @@ export class StructuredDeliveryQueue {
 
 function confirmationDetails(evidence: boolean | ConfirmedSendEvidence | null): { turnId?: string } {
   return evidence && typeof evidence === "object" && evidence.turnId ? { turnId: evidence.turnId } : {};
+}
+
+/** Why a message waits for the running turn to end, in the words its receipt
+    carries. Stable per turn and reason, so a repeated pass rewrites nothing. */
+function awaitingTurnDetail(effect: DeliveryEffect, host: EngineHost, health: HostControlFacts,
+  route: { seatInbox: boolean; relay: boolean }): string {
+  const turn = health.turnId ? `running turn ${health.turnId}` : "the running turn";
+  const why = health.status === "attention" ? "that turn awaits an answer"
+    : effect.kind === "send" && effect.turnId === null ? "the sender asked for the next turn"
+    : route.seatInbox ? "a seat takes its inbox together when its turn ends"
+    : route.relay ? "a relayed message keeps its hold until the turn ends"
+    : host.acceptsInputDuringTurn !== true ? "this engine host reads no input during a turn"
+    : effect.kind === "send" && effect.policy === "queue" ? "it was queued for the next turn"
+    : effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind !== "operator"
+      ? "only an operator's message joins a running turn without interrupting it"
+    : "it starts the next turn";
+  /* A send this host would read at its next tool boundary, had it the
+     capability, also names what keeps the host from it: a stage can stay in
+     one turn for hours, and its sender reads this on the receipt. Waits the
+     route itself explains (an answer, an explicit next turn, a seat inbox, a
+     relay hold) keep their own reason alone. */
+  const hostHold = health.status !== "attention" && !route.seatInbox && !route.relay
+    && effect.kind === "send" && effect.turnId !== null && effect.policy !== "context-or-queue" && !effect.onlyIfIdle
+    && host.sendWaitsForRunningTurn === true && typeof host.midTurnInputUnavailable === "string" && host.midTurnInputUnavailable
+    ? `; ${host.midTurnInputUnavailable}` : "";
+  return `waits for ${turn} to end: ${why}${hostHold}; an interrupt ends the turn sooner`;
 }

@@ -1,5 +1,5 @@
 import { expect, test, fs, path, spawn, SANDBOX, harness, PROJECT, NOW, MINUTE, OPEN_LANE, OVERDUE, runSeatTickCheck, WALL_DATE, emptySeatTickState, writeSeatTickState, Database, statePath, outstandingWake } from "./seatTickController.fixture";
-import { appendSeatTickRecord, readSeatTickRecords } from "./journalStore";
+import { readSeatTickRecords } from "./journalStore";
 import { seatTickCheckErrorAlarm } from "./seatTickWatchdog";
 import { seatTickSettingsAnswer } from "./seatTickSettingsAnswer";
 import { seatTickDiagnostics } from "./seatTickDiagnostics";
@@ -78,8 +78,10 @@ test.skipIf(!restartRoot)("check alarm subprocess", async () => {
   });
   const rig = harness({ stateFile: path.join(restartRoot!, "tick.json"), state: OVERDUE, pipelines: OPEN_LANE, now });
   rig.deps.workClock = () => 0;
-  rig.deps.appendRecord = appendSeatTickRecord;
-  rig.deps.readRecords = (key, limit) => readSeatTickRecords(limit, undefined, key);
+  // Exercise the controller's durable journal and replay across processes,
+  // including when the parent holds the SQLite writer.
+  delete rig.deps.appendRecord;
+  delete rig.deps.readRecords;
   rig.deps.ensureCard = undefined;
   if (mode === "error-refused-card") rig.deps.ensureCard = () => false;
   if (mode === "healthy-refused-close") rig.deps.ensureCard = (_project, card) => card.kind !== "check-errors";
@@ -99,6 +101,18 @@ test.skipIf(!restartRoot)("check alarm subprocess", async () => {
     if (reads) expect(reads).not.toHaveBeenCalled();
   } finally { reads?.mockRestore(); }
 });
+
+// The journal now lives in the subprocess's state.sqlite. A different
+// legacy file path selects a collection in the parent's database.
+function restartJournal(root: string, limit: number) {
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  try { return readSeatTickRecords(limit, undefined, project); }
+  finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+  }
+}
 
 async function restart(root: string, mode: string, budgetMs = 30_000) {
   const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path, "--test-name-pattern", "^check alarm subprocess$"], {
@@ -129,7 +143,7 @@ test.skipIf(!!restartRoot)("three failed checks across process restarts raise on
   expect(card.text).toContain("fixture source unavailable");
   await restart(root, "error");
   expect(cards()).toEqual([card]);
-  const journal = readSeatTickRecords(3, path.join(root, "state", "seat-tick", "runs.ndjson"), project);
+  const journal = restartJournal(root, 3);
   const ports = { now: () => NOW, records: () => journal };
   const answer = seatTickSettingsAnswer(project, false, { kind: "gateway", project: null, conversationId: null, seatEpoch: null }, ports);
   const diagnostic = await seatTickDiagnostics(project, 1, ports);
@@ -266,6 +280,7 @@ test.skipIf(!!restartRoot)("a parent-held writer cannot block the check process 
     expect(loadTasks(board).some(task => task.text.includes("monitor-ref: seat-tick-check-errors"))).toBe(false);
   } finally { writer.exec("ROLLBACK"); writer.close(); }
   await restart(root, "error");
+  expect(restartJournal(root, 5).map(record => record.verdict)).toEqual(["error", "error", "error", "error"]);
   expect(loadTasks(board).filter(task => task.text.includes("monitor-ref: seat-tick-check-errors"))).toHaveLength(1);
 });
 
@@ -283,7 +298,7 @@ test.skipIf(!!restartRoot)("reconciliation rows preserve the failed-check alarm 
   const card = cards()[0]!;
   expect(card.status).toBe("inbox");
   expect(card.text).toContain("fixture task source unavailable");
-  const journal = readSeatTickRecords(500, path.join(root, "state", "seat-tick", "runs.ndjson"), project);
+  const journal = restartJournal(root, 500);
   expect(journal.map(record => record.verdict)).toEqual(["uncertain", "error", "uncertain", "error", "uncertain", "error"]);
   const ports = { now: () => NOW, records: () => journal };
   const answer = seatTickSettingsAnswer(project, false, { kind: "gateway", project: null, conversationId: null, seatEpoch: null }, ports);

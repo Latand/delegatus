@@ -5,6 +5,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { procBackend } from "@/lib/proc";
 import { stopFixtureProcess } from "./fixtureProcess";
 import { admitPortableTestRunner } from "./portableTestAdmission";
+import { OWNED_GUARDIAN_FINISH_MS, waitForOwnedScopeDrain } from "./ownedDrain";
 
 /** A zombie can retain its PID and start token until the runner reaps its
  * handle. It has exited and must not keep an owned-child teardown open. */
@@ -16,26 +17,7 @@ export function ownedTestChildIsRunning(
   return status(identity) === "alive" && !exited(identity.pid);
 }
 
-/** Drain short lived kernel-owned descendants before reporting an ownership
- * leak. Under load, process exit and cgroup membership updates can lag by a few
- * seconds; a persistent orphan still fails after the bounded drain window. */
-export async function waitForOwnedScopeDrain<T>(input: {
-  members: () => T[];
-  wait: (milliseconds: number) => Promise<unknown>;
-  now?: () => number;
-  timeoutMs?: number;
-}): Promise<T[]> {
-  const now = input.now ?? Date.now;
-  // Bun's default hook timeout is five seconds. Leave time for the cleanup
-  // hook to report a persistent orphan before that outer timeout fires.
-  const deadline = now() + (input.timeoutMs ?? 3_000);
-  let remaining = input.members();
-  while (remaining.length && now() < deadline) {
-    await input.wait(20);
-    remaining = input.members();
-  }
-  return remaining;
-}
+export { waitForOwnedScopeDrain };
 
 /** The preload owns real subprocess handles before spawn returns. This covers
  * imported aliases, fork/execFile and product helpers exercised by a test, too.
@@ -114,7 +96,7 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
       finally { clearTimeout(force); }
     }
     fs.writeFileSync(`${ledger}.done`, "done");
-    if (guardian) await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => {
+    if (guardian) await Promise.race([guardian.exited, Bun.sleep(OWNED_GUARDIAN_FINISH_MS).then(() => {
       guardian.kill("SIGKILL"); throw new Error("owned test child guardian did not finish");
     })]);
     const identities = fs.readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));

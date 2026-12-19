@@ -41,6 +41,9 @@ import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structu
 import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
+// SQLite delivery writers probe every 5 ms. An immediate yield alone can
+// reacquire the writer before a waiting process gets to retry.
+const INVENTORY_WRITER_GAP_MS = 6;
 
 import { ADVANCEMENT_LEASE_MS, HELD_DRAIN_PASS_BUDGET_MS, requestAccountMigrationTick } from "./controllerSignal";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
@@ -613,10 +616,23 @@ export async function reconcilePagedMigrationInventory(
     .filter(row => row.firstNativePath).map(row => row.file.path));
   for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
     const observations = await inventory(files.slice(offset, offset + INVENTORY_PAGE_SIZE), registry, null, onTranscriptRead, startedAt);
-    if (!observations.length) continue;
-    await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
-      registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true, firstNativePaths: first }));
-    await yieldToRuntime();
+    // Keep admission in catalog order, even for multiple paths of one native
+    // session. If a parent comes later, resolve edges in the same order once
+    // all identities exist. Never extend a transaction to reach the parent.
+    const positions = new Map(observations.map((row, index) => [row.path, index]));
+    const deferLineage = observations.some((row, index) =>
+      row.parentArtifactPath && (positions.get(row.parentArtifactPath) ?? -1) > index);
+    const write = async (row: ConversationObservation, lineage?: "defer" | "only") => {
+      await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
+        registry.reconcileConversations([row], { snapshot: false, inventoryPage: true, firstNativePaths: first, lineage }));
+      await new Promise<void>(resolve => setTimeout(resolve, INVENTORY_WRITER_GAP_MS));
+    };
+    for (const row of observations) await write(row, deferLineage ? "defer" : undefined);
+    if (deferLineage) {
+      for (const row of observations) {
+        if (row.parentArtifactPath || row.launchProfile.parentConversationId) await write(row, "only");
+      }
+    }
   }
 }
 
@@ -1525,6 +1541,12 @@ export interface ReconcileMigrationsOptions extends MigrationCoordinatorOptions 
       admitted before it predates the release now serving; one admitted after
       it was not left behind by an upgrade. */
   servingStartedAt?: number;
+  /** Drain only what senders already admitted: claim and deliver assigned
+      reservations in admission order, reconcile uncertain ones and cancel
+      orphans. Never advance, create, roll back, clean up or complete a switch.
+      This is what a Viewer runs while automatic account migration is switched
+      off, so an accepted send no sender went on to claim is still delivered. */
+  deliveryOnly?: boolean;
 }
 
 const coordinatorProcess = process as typeof process & { __llvMigrationServingStartedAt?: number };
@@ -1551,7 +1573,7 @@ export async function reconcileMigrations(
   options: ReconcileMigrationsOptions = {},
 ): Promise<void> {
   const { passBudgetMs = HELD_DRAIN_PASS_BUDGET_MS, advancementLeaseMs = ADVANCEMENT_LEASE_MS,
-    servingStartedAt = SERVING_PROCESS_STARTED_AT, ...coordinatorOptions } = options;
+    servingStartedAt = SERVING_PROCESS_STARTED_AT, deliveryOnly = false, ...coordinatorOptions } = options;
   /* Only a reservation admitted before this process started can be residue of
      an upgrade. One admitted since was orphaned here, by a host that never
      took it: saying "upgrade-era" about it sends the reader after a cause that
@@ -1608,6 +1630,7 @@ export async function reconcileMigrations(
     if (snapshotConversation.migration?.phase === "failed-recoverable"
       && !uncertainDeliveries.has(snapshotConversation.id)
       && !currentlyAssignedDeliveries.has(snapshotConversation.id)) return false;
+    if (deliveryOnly) return hasDelivery;
     const activeMigration = snapshotConversation.migration !== null
       && !terminalMigrationPhase(snapshotConversation.migration.phase);
     return hasDelivery || activeMigration;
@@ -1666,6 +1689,9 @@ export async function reconcileMigrations(
       if (!drained) await drainParkedSwitch(conversation);
       return;
     }
+    /* A switch in progress holds its sends; with advancement off nothing here
+       moves it, and its sends stay held for the switch's own owner. */
+    if (deliveryOnly) return;
     const migration = conversation.migration;
     const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId)
       ?? conversation.generations.at(-1);
@@ -1686,6 +1712,10 @@ export async function reconcileMigrations(
     if (!drained && advanced.migration?.phase === "failed-recoverable") await drainParkedSwitch(advanced);
   };
   const lane = async (snapshotConversation: RegistryConversation, owed: RegistryFile["pendingSuccessorCleanups"][string][], work: boolean) => {
+    if (deliveryOnly) {
+      if (work) await drainConversation(snapshotConversation);
+      return;
+    }
     for (const pending of owed) {
       const owner = registry.conversation(pending.conversationId);
       if (owner) await cleanupDiscardedSuccessor(provider, pending.receipt, owner, registry);
@@ -1729,13 +1759,13 @@ export async function reconcileMigrations(
     if (selected.has(conversation.id)) return;
     const work = hasWork(conversation);
     // Committed rows also owe idempotent board repairs after a crash.
-    if (work || owed.length || conversation.migration?.phase === "committed") {
+    if (work || (!deliveryOnly && (owed.length || conversation.migration?.phase === "committed"))) {
       selected.add(conversation.id);
       start(conversation.id, () => lane(conversation, owed, work));
     }
   };
   const cleanupStart = cursor.after.pendingSuccessorCleanups;
-  await page("pendingSuccessorCleanups", pending => {
+  if (!deliveryOnly) await page("pendingSuccessorCleanups", pending => {
     const id = registry.canonicalConversationId(pending.conversationId);
     cleanups.set(id, [...cleanups.get(id) ?? [], pending]);
   });
@@ -1750,13 +1780,13 @@ export async function reconcileMigrations(
     if (item.state === "assigned" && item.generationId === conversation.generations.at(-1)?.id) currentlyAssignedDeliveries.add(id);
     select(conversation);
   });
-  await page("conversations", conversation => { select(conversation); });
+  if (!deliveryOnly) await page("conversations", conversation => { select(conversation); });
   for (const [id, owed] of cleanups) {
     if (!remaining()) { cursor.after.pendingSuccessorCleanups = cleanupStart; break; }
     const conversation = registry.conversation(id);
     if (conversation) select(conversation, owed);
   }
-  if (!cursor.repair) for (const id of [...cursor.repairIds].slice(0, 64)) {
+  if (!cursor.repair && !deliveryOnly) for (const id of [...cursor.repairIds].slice(0, 64)) {
     if (!remaining()) break;
     const conversation = registry.conversation(id);
     if (conversation?.migration?.phase === "committed") select(conversation);
@@ -1764,7 +1794,7 @@ export async function reconcileMigrations(
   }
   // Historical committed migrations have a separate cursor, so repair scans
   // cannot delay a newly requested migration behind retained completions.
-  if (!cursor.repair) await page("conversations", conversation => { select(conversation); }, "repairs", true);
+  if (!cursor.repair && !deliveryOnly) await page("conversations", conversation => { select(conversation); }, "repairs", true);
   const wait = async (work: Promise<void>[]) => {
     if (!work.length) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1777,6 +1807,7 @@ export async function reconcileMigrations(
     const running = migrationLane(id);
     if (running) running.outlived = true;
   }
+  if (deliveryOnly) return;
   // Repair related aliases together. Parallel per-conversation remaps can
   // choose different provisional roots and displace each other's cards.
   if (remaining() && !cursor.repair) {

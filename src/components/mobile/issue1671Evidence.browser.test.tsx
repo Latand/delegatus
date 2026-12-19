@@ -17018,3 +17018,113 @@ browserTest("worker slot wait is readable in a helper conversation and clears on
     } finally { await browser.close(); }
   } finally { sockets.close(); }
 }, 120_000);
+
+/* #5088: the phone answers a lane's question on the task screen, under the stage
+   that asked it, over the same `resolve-decision` the seat's tool sends. A stale
+   revision is refused with a refresh; the accepted answer then says it waits for
+   its stage. */
+browserTest("lane question: the phone task screen asks it, refuses a stale revision with a refresh and shows the waiting answer", async () => {
+  const { base, stop } = await serveFixture();
+  const browser = await launchChromium().catch((error) => { stop(); throw error; });
+  const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "lane-question-phone");
+  fs.mkdirSync(out, { recursive: true });
+  type LaneHook = { evidence: { pipelinePatches: Array<Record<string, unknown>>; touchLaneBeforeNextPatch: string | null } };
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  try {
+    for (const viewport of [{ width: 390, height: 844 }, { width: 360, height: 740 }]) for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+      const key = `${viewport.width}-${lang}-${theme}`;
+      const context = await browser.newContext({ viewport, isMobile: true, hasTouch: true, colorScheme: theme });
+      try {
+        await context.addInitScript(([locale, scheme]) => { localStorage.setItem("llv_lang", locale!); localStorage.setItem("llv-theme", scheme!); }, [lang, theme]);
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        await page.goto(`${base}/?kanban=1&stage-agent=needs_decision#p=atlas`);
+        await page.locator('[data-phone-card="task:t-data"]').waitFor();
+        await page.locator('[data-phone-card="task:t-data"]').click({ position: { x: 60, y: 20 } });
+        const lane = '[data-phone-task-lane="lane-decision"]';
+        const form = page.locator(`${lane} [data-lane-question]`);
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
+        await form.scrollIntoViewIfNeeded();
+        /* One status line states the stop, then the stage's question once, in the form; the form fits the screen. */
+        const asked = await form.evaluate((element) => {
+          const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+          const text = element.querySelector<HTMLElement>("[data-lane-question-text]");
+          const box = element.getBoundingClientRect();
+          const send = element.querySelector<HTMLElement>("[data-lane-question-send]")!.getBoundingClientRect();
+          return { status: status.innerText, title: status.title,
+            statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+            statusFirst: Boolean(text && status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
+            inside: box.left >= -0.5 && box.right <= innerWidth + 0.5, sendHeight: Math.round(send.height) };
+        });
+        const questions = page.locator(`${lane} [data-stage-question="design"]`);
+        if (await questions.count() !== 1 || await form.locator('[data-stage-question="design"]').count() !== 1) failures.push(`${key} the stage's question is not shown once, in the form`);
+        if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+        if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
+        if (asked.title !== translate(lang, "laneQuestion.tooltip", { id: "design", attempt: 2 })) failures.push(`${key} tooltip «${asked.title}»`);
+        if (!asked.inside) failures.push(`${key} the form leaves the screen`);
+        if (asked.sendHeight < 44) failures.push(`${key} the answer button is ${asked.sendHeight} px tall`);
+        /* The screen's head names the answer the lane waits on, never «no reason given»; the question stands bare. */
+        const headOf = () => page.locator("[data-phone-task-body]").evaluate((body) => {
+          const state = body.querySelector<HTMLElement>(".card-state");
+          const motion = body.querySelector<HTMLElement>(".motion-line");
+          return { owner: state?.dataset.cardState ?? null, words: state?.querySelector<HTMLElement>(".card-state-words")?.innerText ?? motion?.innerText ?? "" };
+        });
+        const head = await headOf();
+        if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain")) || head.words.includes(translate(lang, "kanban.steps.defaultReason.stopped"))) failures.push(`${key} question head «${head.words}» (${head.owner})`);
+        const boxed = await form.locator("[data-lane-question-text]").evaluate((text) => {
+          const style = getComputedStyle(text);
+          return parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor);
+        });
+        if (boxed) failures.push(`${key} the question is drawn as a box`);
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-1-head.png`) });
+        await form.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
+
+        const words = lang === "uk" ? "Компактне компонування." : "The compact layout.";
+        await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-decision"; });
+        await form.locator("[data-lane-question-field]").fill(words);
+        await form.locator("[data-lane-question-send]").click();
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="stale"]`, { timeout: 10_000 });
+        const staleNote = await form.locator("[data-lane-question-note]").innerText();
+        if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
+        await form.locator("[data-lane-question-refresh]").scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
+        await form.locator("[data-lane-question-refresh]").click();
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
+        if (await form.locator("[data-lane-question-field]").inputValue() !== words) failures.push(`${key} the refresh lost the typed answer`);
+        await form.locator("[data-lane-question-send]").click();
+        const delivery = page.locator(`${lane} [data-lane-answer-delivery="waiting"]`);
+        await delivery.waitFor({ timeout: 10_000 });
+        await delivery.scrollIntoViewIfNeeded();
+        const writes = (await page.evaluate(() => (window as unknown as LaneHook).evidence.pipelinePatches)).filter((patch) => patch.id === "lane-decision");
+        const revision = (n: number) => n.toString(16).padStart(64, "0");
+        if (writes.length !== 2) failures.push(`${key} ${writes.length} writes`);
+        for (const [index, body] of writes.entries()) {
+          if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "design" || body.expectedAttempt !== 2 || body.expectedRevision !== revision(index + 1)) failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
+        }
+        if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+        /* While the answer waits for its launch, nothing beside it says the stage runs: the row reads waiting and the line sits in its body. */
+        const stageRow = await page.locator(`${lane} li[data-stage="design"]`).evaluate((row, words) => ({
+          state: row.getAttribute("data-stage-state"), text: (row as HTMLElement).innerText,
+          running: (row as HTMLElement).innerText.toLocaleLowerCase().includes(words.toLocaleLowerCase()),
+          deliveryInside: row.querySelector('[data-lane-answer-delivery="waiting"]') !== null,
+        }), translate(lang, "kanban.graphState.running"));
+        if (stageRow.state !== "pending" || stageRow.running || !stageRow.deliveryInside) failures.push(`${key} the waiting stage reads ${JSON.stringify(stageRow)}`);
+        if (await page.locator(`${lane} [data-lane-answer-delivery]`).count() !== 1) failures.push(`${key} the delivery is said more than once`);
+        /* The head says the answer waits for its launch, as the row does: no working word. */
+        const waitingHead = await headOf();
+        if (waitingHead.owner !== "waiting" || waitingHead.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Design" })) failures.push(`${key} delivery head «${waitingHead.words}» (${waitingHead.owner})`);
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery-head.png`) });
+        readings.push({ key, status: asked.status, head: head.words, waitingHead: waitingHead.words, staleNote, delivery: await delivery.innerText(), writes: writes.length, stageRow });
+        if (errors.length) failures.push(`${key} page errors: ${errors.join("; ")}`);
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+  } finally { await browser.close(); stop(); }
+  expect(failures).toEqual([]);
+}, 600_000);

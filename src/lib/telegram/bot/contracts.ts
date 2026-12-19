@@ -71,6 +71,8 @@ export const TELEGRAM_BOT_ERROR_TEXT = Object.freeze({
   timed_out: "Telegram did not answer in time",
   telegram_failed: "Telegram failed to handle the request",
   storage_unsafe: "The Telegram store is unsafe",
+  intake_not_owner_group: "The paired owner is not a member of that group",
+  intake_unavailable: "Owner group history is unavailable",
 });
 
 export type TelegramBotErrorCode = keyof typeof TELEGRAM_BOT_ERROR_TEXT;
@@ -223,6 +225,9 @@ export type TelegramBotChatView = {
       reports, by their name in report headers; `refused` when agents may not
       post in it now, so those reports reach the log only. Absent when none. */
   reports?: { name: string; refused?: true }[];
+  /** Groups only: whether what a paired clone sees here is stored, when it
+      was last read and the last refusal's reason code. */
+  intake?: { enabled: boolean; lastReadAt: string | null; reason: string | null };
 };
 
 export type TelegramBotIdentity = {
@@ -351,7 +356,7 @@ export type TelegramBotMediaInput = { path: string; caption: string };
 /** What `telegram_bot_send_document` may post: the lowercase extensions it
     accepts, its size bound (Telegram allows 50 MB, this keeps a margin) and
     Telegram's caption limit. */
-export const DOCUMENT_EXTENSIONS = [".md", ".markdown", ".txt", ".log", ".json", ".csv", ".pdf", ".png", ".jpg", ".jpeg", ".html", ".xlsx", ".docx", ".pptx"] as const;
+export const DOCUMENT_EXTENSIONS = [".md", ".markdown", ".txt", ".log", ".json", ".csv", ".pdf", ".png", ".jpg", ".jpeg", ".html", ".xlsx", ".docx", ".pptx", ".mp4"] as const;
 export const DOCUMENT_MAX_BYTES = 20 * 1024 * 1024;
 export const DOCUMENT_CAPTION_MAX_CHARS = 1024;
 export const DOCUMENT_ROOTS_MAX = 16;
