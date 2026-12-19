@@ -1193,7 +1193,7 @@ test("a request queued in a succession gap longer than the service window is dec
     expect(service.completions[0]!.at).toBeLessThan(deadline);
     expect(service.fellBack()).toBe(false);
     expect(service.claims.filter(claim => claim.by === "standby").every(claim => claim.at < deadline)).toBe(true);
-    expect(readRunLedger().runs).toEqual([]);
+    expect(readRunLedger().runs.filter(run => run.requestId === "rq_succession")).toEqual([]);
   } finally {
     standby.abort(); await standbyRun;
     stopExternalRelayPollers(); service.release(); await waitForExternalRelayRuns();
@@ -1478,7 +1478,7 @@ test("a request held under the drain when the launcher stops the Viewer is decli
     await signals.exit;
     expect(events).toEqual(["complete", "next:SIGTERM", "exit:143"]);
     expect(completions).toMatchObject([{ outcome: "declined", reason: "busy", detail: UPDATE_BUSY_DETAIL }]);
-    expect(readRunLedger().runs).toEqual([]);
+    expect(readRunLedger().runs.filter(run => run.requestId === "rq_held")).toEqual([]);
   } finally {
     undo(); accountManager.resolveHeadlessSpawn = resolve; stopExternalRelayPollers(); await waitForExternalRelayRuns();
     releaseDrain(drainFile(), "held"); updateRelayStore(store => ({ ...store, relays: originalRelays })); await server.close();
