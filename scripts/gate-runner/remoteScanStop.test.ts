@@ -9,6 +9,8 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { instrumentGate, makeHarness, testFile, type Harness } from "./harness.fixture";
+import { captureProcessIdentity, processIdentityStatus } from "../../src/lib/processIdentity";
+import { signalFixtureIdentity } from "../../src/lib/testing/fixtureProcess";
 
 const linux = process.platform === "linux";
 const TIMEOUT = 200_000;
@@ -48,11 +50,13 @@ function start(h: Harness, argv: string[], extra: Record<string, string> = {}) {
   const decision = path.join(h.root, `decision-${Date.now()}`);
   fs.writeFileSync(decision, "");
   const child = spawn(argv[0]!, argv.slice(1), { cwd: h.fixture, detached: true, stdio: ["ignore", "pipe", "pipe"], env: h.env({ LLV_GATE_RUNNER_DECISION: decision, LLV_GATE_RUNNER_SSH: probeStub(h), ...extra }) });
+  // The group's leader, recorded at spawn: a group signal needs this identity alive.
+  const leader = captureProcessIdentity(child.pid!);
   let stderr = "";
   child.stderr!.on("data", chunk => { stderr += chunk.toString(); });
   child.stdout!.on("data", () => {});
   const exited = new Promise<number | null>(resolve => child.once("close", code => resolve(code)));
-  return { child, decision, exited, stderr: () => stderr };
+  return { child, leader, decision, exited, stderr: () => stderr };
 }
 const decisions = (h: Harness) => fs.existsSync(path.join(h.cache, "runner-decisions.log")) ? fs.readFileSync(path.join(h.cache, "runner-decisions.log"), "utf8").split("\n").filter(Boolean) : [];
 
@@ -63,7 +67,7 @@ test.if(linux)("a stop sent to the whole command during the scan ends it with 14
   const run = start(h, [process.execPath, CLIENT, "bun", "test", file], { LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "150000" });
   const scanning = await until(() => gate.calls()[0]?.pid);
   // As an owned runner's cleanup or a `timeout` does: TERM to the group.
-  process.kill(-run.child.pid!, "SIGTERM");
+  if (processIdentityStatus(run.leader) === "alive") process.kill(-run.leader.pid, "SIGTERM");
   expect(await run.exited).toBe(143);
   expect(fs.readFileSync(run.decision, "utf8")).toBe("");
   expect(alive(scanning)).toBeFalse();
@@ -79,8 +83,8 @@ test.if(linux)("the scan process ended from outside while the client runs on is 
   const gate = instrumentGate(h, { hold: true });
   const file = testFile(h, "outside.test.ts", `test("one", () => expect(1).toBe(1));`);
   const run = start(h, [process.execPath, CLIENT, "bun", "test", file], { LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "150000" });
-  const scanning = await until(() => gate.calls()[0]?.pid);
-  process.kill(scanning, "SIGTERM");
+  const scanning = captureProcessIdentity(await until(() => gate.calls()[0]?.pid));
+  expect(signalFixtureIdentity(scanning, "SIGTERM")).toBe(true);
   expect(await run.exited).toBe(0);
   expect(fs.readFileSync(run.decision, "utf8")).toBe("here\n");
   const line = decisions(h).at(-1)!.split("\t");

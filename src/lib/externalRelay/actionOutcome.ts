@@ -92,12 +92,26 @@ export function verificationFailed(tool: string, reason: string): ActionResoluti
     output: `Action verification failed: the service's saved outcome for ${tool} could not be read (${reason}).` };
 }
 
+type ActionOutcomeRow = { tool: string; outcome?: ActionOutcome; status?: string; effect?: "action"; execution_unknown?: true; delivered?: true };
+
+/** The service's result says it already posted this action's result in the
+ * chat (wire `delivered: true`), and the established outcome is done, so the
+ * chat has already learned it from the service. */
+export function announcedByService(result: ActionOutcomeRow): boolean {
+  return result.outcome === "done" && result.delivered === true;
+}
+
 /** A group receives the established outcome even if the agent ignores its
- * result or fails to produce a final answer. Service output stays audience-bound. */
+ * result or fails to produce a final answer. Service output stays audience-bound.
+ * A done outcome the service announced itself adds no second confirmation;
+ * when every outcome was announced that way the answer is a quiet ignore.
+ * Guest delivery cannot ignore, so it keeps the fixed reply. */
 export function actionOutcomeAnswer(request: ExternalRelayRequest,
-  results: readonly { tool: string; outcome?: ActionOutcome; status?: string; effect?: "action"; execution_unknown?: true }[]): ExternalRelayAnswer | null {
-  const outcomes = results.filter(result => result.outcome || result.effect === "action" && (result.status === "confirmation_pending" || result.status === "outcome_unknown" && result.execution_unknown));
-  if (!outcomes.length) return null;
+  results: readonly ActionOutcomeRow[]): ExternalRelayAnswer | null {
+  const established = results.filter(result => result.outcome || result.effect === "action" && (result.status === "confirmation_pending" || result.status === "outcome_unknown" && result.execution_unknown));
+  if (!established.length) return null;
+  const outcomes = request.delivery === "guest" ? established : established.filter(result => !announcedByService(result));
+  if (!outcomes.length) return { action: "ignore", text: "", reply_to: null };
   const source = request.input.request_text ?? request.input.conversation.find(message => message.id === request.input.respond_to)?.text ?? "";
   const ukrainian = /[а-яіїєґ]/iu.test(source);
   const text = outcomes.map(({ tool, outcome, status }) => {

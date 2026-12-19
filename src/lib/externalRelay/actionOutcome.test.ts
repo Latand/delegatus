@@ -339,3 +339,40 @@ test("verification bounds refuse missing authority, invalid saved proof and extr
     expect(JSON.parse(child.stdout.toString())).toEqual({ code: reason, lock: false });
   }
 });
+
+async function settledTrigger(status: "ok" | "error", delivered: boolean) {
+  const peer = await startTestRelay((_req, raw) => {
+    const body = raw as { call_id: string; tool: string };
+    return { body: { ...body, effect: "action", status, output: "", truncated: false, delivered, replayed: false, calls_remaining: 0 } };
+  });
+  try {
+    const request = x1Request("actions_admin");
+    request.request_id = `announced_${status}_${delivered}`;
+    const loop = createToolLoop({ api_base: `${peer.origin}/v1`, credential: "x".repeat(43) } as PairedRelay, request,
+      { signal: new AbortController().signal, ack: async () => true, lose: () => { throw new Error("lost"); } },
+      { now: () => 0, monotonicNow: () => 0, sleep: async () => {} });
+    await loop.runCalls([call], 1);
+    return loop.results;
+  } finally { await peer.close(); }
+}
+
+test("a done outcome the service announced in the chat gets no fallback; every other outcome still does", async () => {
+  const group = x1Request("actions_admin"); group.input.request_text = "Створи правило тригера";
+  const guest = structuredClone(group); guest.delivery = "guest";
+  const announced = await settledTrigger("ok", true);
+  expect(announced[0]).toMatchObject({ outcome: "done", delivered: true });
+  expect(actionOutcomeAnswer(group, announced)).toEqual({ action: "ignore", text: "", reply_to: null });
+  // A guest answer cannot be ignore, so the requester still hears the outcome.
+  expect(actionOutcomeAnswer(guest, announced)?.text).toBe("Виконано: оновлення правила тригера.");
+  const silent = await settledTrigger("ok", false);
+  expect(silent[0]?.delivered).toBeUndefined();
+  expect(actionOutcomeAnswer(group, silent)).toMatchObject({ action: "reply", text: "Виконано: оновлення правила тригера." });
+  for (const delivered of [false, true]) {
+    const failed = await settledTrigger("error", delivered);
+    expect(failed[0]).toMatchObject({ outcome: "not_done" });
+    expect(actionOutcomeAnswer(group, failed)).toMatchObject({ action: "reply", text: "Не виконано: оновлення правила тригера." });
+  }
+  // An announced done never hides another outcome the chat has not seen.
+  const failed = await settledTrigger("error", false);
+  expect(actionOutcomeAnswer(group, [...announced, ...failed])?.text).toBe("Не виконано: оновлення правила тригера.");
+});

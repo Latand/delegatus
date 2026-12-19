@@ -42685,6 +42685,186 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   }, 900_000);
 });
 
+describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
+  /*
+   * «How far Legatus decides alone» says what the installation switch says
+   * (`LegatusAutonomy` in src/components/legatus/LegatusSeatLines.tsx). Three
+   * states over `src/components/attention/needsYouPanel.fixture.tsx`, whose
+   * forms are synthetic:
+   *
+   *  - off:          `legatus=normal&autonomy=off`
+   *  - on, a seat:   `legatus=normal&autonomy=on&issuePolicy=on` (the #4739 exception named)
+   *  - on, no seat:  `legatus=not-started&autonomy=on&issuePolicy=on` (closed
+   *                  on arrival beside «Start Legatus», its summary naming the
+   *                  mode; opened, the #4739 exception's three lines)
+   *
+   * At 390, 820, 1100 and 1440 px, en and uk, light and dark, over a log whose
+   * questions wrap. Each frame is read twice. On arrival (`<tag>.png`): the
+   * block is closed, its summary names the mode, and with no seat «Start
+   * Legatus» (its box and its text range) and the first waiting form of «Needs
+   * you» lie wholly inside their section: inside every box between them and
+   * the section that clips, the section's own included, so a fixed-height
+   * placeholder that pushes either out fails. Opened (`<tag>-open.png`,
+   * `<tag>-block.png`): the lines the state allows and no others, the answer
+   * count and no answer of the log inside the block (they are listed in
+   * «Answered for you»), every text range inside the block and the window,
+   * and no sideways scroll; where the opened block leaves the first form is
+   * recorded in `readings.json`, not judged.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
+   *
+   * Frames and `readings.json` go to `$LLV_EVIDENCE_DIR/legatus-autonomy/`
+   * (else `.artifacts/legatus-autonomy/`).
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-autonomy");
+  const STATES = [
+    { name: "off", query: "legatus=normal&autonomy=off", mode: "off", lines: ["off"], seat: "running" },
+    { name: "on-seat", query: "legatus=normal&autonomy=on&issuePolicy=on", mode: "on", lines: ["on", "stays", "reports-on"], seat: "running" },
+    { name: "on-no-seat", query: "legatus=not-started&autonomy=on&issuePolicy=on", mode: "on", lines: ["on-no-seat", "stays", "reports-on"], seat: "none" },
+  ] as const;
+  const WIDTHS = [{ width: 390, height: 844 }, { width: 820, height: 900 }, { width: 1100, height: 900 }, { width: 1440, height: 900 }] as const;
+
+  browserTest("each state says its mode, its lines and its count, whole, and with no seat leaves «Start Legatus» and the first waiting form inside their section, at four widths, both languages and themes", async () => {
+    const work = path.resolve(".artifacts/legatus-autonomy-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const state of STATES) for (const size of WIDTHS) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const tag = `${state.name}-${size.width}-${lang}-${theme}`;
+        const openedPage = await openFixture(browser, `${server.base}?lang=${lang}&${state.query}&scenario=forms&forms=2&answers=7`, size, theme, lang, "reduce", size.width < 500);
+        const { page } = openedPage;
+        const fail = (what: string) => failures.push(`${tag}: ${what}`);
+        try {
+          /* Phone layout opens Legatus from the project list; a desktop layout from the attention count. */
+          await page.waitForSelector('[data-mobile2-open="projects"], [data-attention-count]', { timeout: 20_000 });
+          if (await page.locator('[data-mobile2-open="projects"]').count()) {
+            await page.locator('[data-mobile2-open="projects"]').click();
+            await page.locator("[data-mobile2-legatus]").click();
+          } else {
+            await page.waitForTimeout(500);
+            const toast = page.locator("[data-attention-toast-dismiss]");
+            if (await toast.count()) await toast.first().click();
+            await page.click("[data-attention-count]");
+          }
+          const block = page.locator("[data-legatus-autonomy]");
+          await block.waitFor({ timeout: 20_000 });
+          await page.waitForFunction(() => document.querySelector("[data-legatus-autonomy]")?.getAttribute("data-legatus-autonomy") !== "reading", undefined, { timeout: 10_000 });
+          await page.waitForSelector("[data-legatus-column] [data-decision-review], [data-legatus-column] [data-decision-row]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          /*
+           * Vertical fit: the part of a box its section lets show is the
+           * section's box cut by every box between them that clips. A box
+           * height above zero proves nothing; a button pushed under the
+           * placeholder's lower edge still has its height. The first waiting
+           * form is the list's first entry, open (the newest form opens by
+           * itself) or folded.
+           */
+          const measureFit = () => page.evaluate(() => {
+            const clips = (node: Element) => { const style = getComputedStyle(node); return style.overflowY !== "visible" || style.overflowX !== "visible"; };
+            const shown = (node: Element) => {
+              const section = node.closest("section");
+              if (!section) return null;
+              let top = -Infinity;
+              let bottom = Infinity;
+              for (let at: Element | null = node.parentElement; at; at = at.parentElement) {
+                if (at === section || clips(at)) { const box = at.getBoundingClientRect(); top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+                if (at === section) break;
+              }
+              return { section: section.getAttribute("aria-label") ?? section.className.split(" ")[0] ?? "", top, bottom };
+            };
+            const fit = (node: Element | null, text = false) => {
+              if (!node) return null;
+              const frame = shown(node);
+              const box = node.getBoundingClientRect();
+              let textBox: DOMRect | null = null;
+              if (text) { const range = document.createRange(); range.selectNodeContents(node); textBox = range.getBoundingClientRect(); }
+              const inside = (rect: DOMRect) => !!frame && rect.height > 0 && rect.top >= frame.top - 0.5 && rect.bottom <= frame.bottom + 0.5;
+              return {
+                section: frame?.section ?? null,
+                top: Math.round(box.top), bottom: Math.round(box.bottom),
+                shownTop: frame ? Math.round(frame.top) : null, shownBottom: frame ? Math.round(frame.bottom) : null,
+                whole: inside(box) && (!textBox || inside(textBox)),
+              };
+            };
+            const root = document.querySelector<HTMLDetailsElement>("[data-legatus-autonomy]")!;
+            const start = document.querySelector<HTMLButtonElement>("[data-legatus-start]");
+            const firstForm = document.querySelector("[data-legatus-column] [data-decision-review], [data-legatus-column] [data-decision-row]");
+            return {
+              open: root.open,
+              summary: root.querySelector("summary")?.textContent?.trim() ?? "",
+              start: start ? { ...fit(start, true), enabled: !start.disabled } : null,
+              firstForm: firstForm ? { kind: firstForm.hasAttribute("data-decision-review") ? "open" : "folded", ...fit(firstForm) } : null,
+            };
+          });
+          /* On arrival: the block is closed in every state, its summary names the mode, and with no seat «Start Legatus» and the first waiting form lie whole inside their section. */
+          const arrival = await measureFit();
+          if (arrival.open) fail("the block is open on arrival");
+          if (arrival.summary !== translate(lang, "legatus.autonomy.summaryMode", { mode: translate(lang, state.mode === "on" ? "legatus.autonomy.mode.on" : "legatus.autonomy.mode.off") })) fail(`summary «${arrival.summary}»`);
+          if (state.seat === "none" && !(arrival.start?.whole && arrival.start.enabled)) fail(`the start action is not whole inside its section ${JSON.stringify(arrival.start)}`);
+          if (state.seat === "none" && !arrival.firstForm?.whole) fail(`the first waiting form is not whole inside its section ${JSON.stringify(arrival.firstForm)}`);
+          if (state.seat === "running" && arrival.start) fail("a running seat still offers the start action");
+          await page.screenshot({ path: path.join(OUT, `${tag}.png`) });
+          /* Opened: its lines, its count and none of the log's answers, every text range inside the block and the window. */
+          await page.locator("[data-legatus-autonomy] summary").click();
+          await page.waitForSelector("[data-legatus-answers-count]", { timeout: 10_000 });
+          await page.waitForFunction((count) => document.querySelectorAll("[data-legatus-autonomy-line]").length === count, state.lines.length, { timeout: 10_000 });
+          await block.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate(() => {
+            const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const rootBox = root.getBoundingClientRect();
+            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
+            const cut: Array<{ text: string; left: number; right: number }> = [];
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (!node.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const box = range.getBoundingClientRect();
+              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            }
+            return {
+              mode: root.getAttribute("data-legatus-autonomy"),
+              seat: root.getAttribute("data-legatus-autonomy-seat"),
+              lines: [...root.querySelectorAll("[data-legatus-autonomy-line]")].map((line) => line.getAttribute("data-legatus-autonomy-line")),
+              count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
+              answers: root.querySelectorAll("[data-legatus-answer]").length,
+              text: root.textContent ?? "",
+              cut,
+              box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          /* Recorded, not judged: what the operator's own opening of the block leaves of the first form. */
+          const opened = await measureFit();
+          readings[tag] = { arrival, ...reading, text: undefined, opened, pageErrors: openedPage.pageErrors };
+          if (openedPage.pageErrors.length) fail(`page errors ${openedPage.pageErrors.join("; ")}`);
+          if (reading.mode !== state.mode) fail(`mode ${reading.mode}`);
+          if (reading.seat !== state.seat) fail(`seat ${reading.seat}`);
+          if (JSON.stringify(reading.lines) !== JSON.stringify(state.lines)) fail(`lines ${JSON.stringify(reading.lines)}`);
+          if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
+          /* The log's questions (one wraps over several lines) belong to «Answered for you», never to the block. */
+          for (const question of ["Which cache should the catalog use?", "Який кеш обрати для каталогу?", "Move the nightly rebuild", "Перенести нічне перевбудовування"]) if (reading.text.includes(question)) fail(`the block lists the log's answer «${question}»`);
+          if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
+          if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
+          await page.screenshot({ path: path.join(OUT, `${tag}-open.png`) });
+          await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
+        } catch (error) {
+          await page.screenshot({ path: path.join(OUT, `${tag}-failed.png`) }).catch(() => {});
+          fail(error instanceof Error ? error.message : String(error));
+        } finally { await openedPage.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
+});
+
 describe("Legatus identity: the crested helmet, its name and its marks (slice 14a)", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 14a: Legatus wears a Roman
@@ -53595,6 +53775,66 @@ describe("seat tick summary arrives before panel details", () => {
   }, 600_000);
 });
 
+describe("seat tick delivery confirmation", () => {
+  browserTest("a queued wake shows a pending dot and a matching tooltip and panel until the next check", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+    const { defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+    const { emptySeatTickState } = await import("@/lib/monitor/types");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "tick-confirmation");
+    fs.mkdirSync(out, { recursive: true });
+    const preparedAt = "2026-11-12T10:00:00.000Z";
+    const now = new Date("2026-11-12T10:00:27.000Z");
+    const actor = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+    const tick = seatTickSettingsAnswer("atlas", false, actor, {
+      now: () => now.getTime(),
+      settings: () => ({ ...defaultSeatTickSettings("atlas"), wakeIntervalMinutes: 40, updatedAt: preparedAt, reason: "Review queued work" }),
+      readState: () => ({ ...emptySeatTickState(), seatEpoch: 7, lastCheckAt: preparedAt,
+        outstandingWake: { preparedAt, seatEpoch: 7, conversationId: "seat", operationId: "operation", clientMessageId: "wake",
+          dispatch: { state: "returned", token: "fixture" },
+          commit: { proposal: false, reasons: ["interval"], fingerprint: "fp", eventsThrough: 3, children: [] } } }),
+      records: () => [{ schemaVersion: 1, at: preparedAt, project: "atlas", seatEpoch: 7, verdict: "wake", reasons: ["interval"],
+        items: 0, deferred: 0, eventsThrough: 3, delivery: { clientMessageId: "wake", outcome: "queued" }, detail: null }],
+    });
+    const server = await serveEvidenceFixture(out, undefined, { "/api/monitor/seat-tick/settings": tick });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const expired of [false, true]) {
+          const tag = `${width}-${lang}-${theme}-${expired ? "expired" : "pending"}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&tick=driver`,
+            { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, expired ? new Date("2026-11-12T13:00:00Z") : now);
+          try {
+            await page.addStyleTag({ content: "[data-attention-toast] { display: none !important; }" });
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            else {
+              await page.locator("[data-kanban-seat]").waitFor();
+              if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.locator("[data-kanban-seat] [data-seat-collapse]").click();
+            }
+            const control = page.locator('[data-seat-tick-switch]:visible').first();
+            const dot = `[data-seat-tick-dot="${expired ? "warn" : "pending"}"]`;
+            await control.locator(dot).waitFor({ timeout: 10_000 });
+            const clause = expired ? (lang === "uk" ? "3 год тому" : "3h ago")
+              : (lang === "uk" ? "надіслано 27 с тому, чекаємо на підтвердження" : "sent 27s ago, awaiting confirmation");
+            expect(await control.getAttribute("title"), tag).toContain(clause);
+            expect(await control.getAttribute("aria-valuetext"), tag).toContain(clause);
+            await control.locator("[data-seat-tick-thumb]").click();
+            const status = page.locator("[data-seat-tick-status]:visible").first();
+            await status.locator(`[data-seat-tick-summary] ${dot}`).waitFor({ timeout: 10_000 });
+            await page.evaluate(() => document.fonts.ready);
+            expect(await status.innerText(), tag).toContain(clause);
+            expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth), tag).toBe(true);
+            await status.screenshot({ path: path.join(out, `${tag}.png`) });
+            expect(pageErrors, tag).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 180_000);
+});
+
 describe("seat tick toggle shows its state in the card's first frame", () => {
   browserTest("the seat answer's summary paints the toggle while its own read is still held, at phone, tablet and desktop widths", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -55800,4 +56040,390 @@ describe("relay target project choice in the relay card", () => {
       fs.rmSync(assetRoot, { recursive: true, force: true });
     }
   }, 300_000);
+});
+
+/* #5088: a lane stage that stopped with a question for the operator is answered
+   from the lane's card, over the same `resolve-decision` the seat's tool sends,
+   so a dead seat leaves the operator able to answer. The fixture's route keeps
+   the engine's fences: the revision the card read, then its stage and attempt. */
+describe("a lane's question is answered from its card (#5088)", () => {
+  browserTest("the card asks the question, refuses a stale revision with a refresh, and says the answer waits for its stage, in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "lane-question");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
+      server.stop(); sockets.close(); throw error;
+    });
+    type LaneHook = { evidence: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }>; touchLaneBeforeNextPatch: string | null } };
+    const lane = card("t-lane-question");
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    /* A button as drawn: its own fill, border and padding, and its words' contrast on that fill (WCAG 2 ratio). */
+    const drawn = (page: Page, selector: string) => page.locator(selector).evaluate((button) => {
+      const rgb = (value: string) => {
+        const parts = value.match(/[\d.]+/g)?.map(Number) ?? [];
+        return parts.length >= 3 ? { r: parts[0]!, g: parts[1]!, b: parts[2]!, a: parts[3] ?? 1 } : null;
+      };
+      const luminance = (c: { r: number; g: number; b: number }) => [c.r, c.g, c.b]
+        .map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+      const style = getComputedStyle(button);
+      const fill = rgb(style.backgroundColor);
+      const ink = rgb(style.color);
+      /* What the button stands on: its nearest ancestor with a fill of its own. */
+      let holder = button.parentElement;
+      while (holder && (rgb(getComputedStyle(holder).backgroundColor)?.a ?? 0) === 0) holder = holder.parentElement;
+      const card = holder ? rgb(getComputedStyle(holder).backgroundColor) : null;
+      const edge = rgb(style.borderTopColor);
+      const ratio = fill && ink ? (Math.max(luminance(fill), luminance(ink)) + 0.05) / (Math.min(luminance(fill), luminance(ink)) + 0.05) : 0;
+      return {
+        fill: style.backgroundColor, ink: style.color, opacity: style.opacity,
+        filled: Boolean(fill && fill.a === 1 && card && (fill.r !== card.r || fill.g !== card.g || fill.b !== card.b)),
+        border: parseFloat(style.borderTopWidth),
+        /* An outlined button's edge shows against what it stands on. */
+        edgeShows: Boolean(edge && card && (edge.r !== card.r || edge.g !== card.g || edge.b !== card.b)),
+        paddingX: parseFloat(style.paddingLeft), height: button.getBoundingClientRect().height,
+        ratio: Math.round(ratio * 100) / 100,
+        disabled: (button as HTMLButtonElement).disabled,
+      };
+    });
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
+        const key = `${lang}-${theme}-${width}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=lane-question`, { width, height: 1000 }, theme, lang, "reduce", false);
+        try {
+          const form = page.locator(`${lane} [data-lane-question]`);
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
+          await form.scrollIntoViewIfNeeded();
+          /* The question in words, whole inside its card, behind a status line that leads with the status. */
+          const asked = await form.evaluate((element) => {
+            const holder = element.closest(".card")!.getBoundingClientRect();
+            const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+            const text = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
+            const box = element.getBoundingClientRect();
+            return {
+              status: status.innerText, statusTitle: status.title, text: text.innerText,
+              inside: box.left >= holder.left - 0.5 && box.right <= holder.right + 0.5 && box.right <= innerWidth,
+              textWhole: text.scrollHeight <= text.clientHeight + 0.5 && text.scrollWidth <= text.clientWidth + 0.5,
+              send: (element.querySelector("[data-lane-question-send]") as HTMLButtonElement).disabled,
+              /* One line states the stop in the answer panel: the form's, above the question. */
+              statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+              statusFirst: Boolean(status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
+            };
+          });
+          if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+          if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
+          if (asked.status !== translate(lang, "laneQuestion.status")) failures.push(`${key} status «${asked.status}»`);
+          if (asked.statusTitle !== translate(lang, "laneQuestion.tooltip", { id: "implement", attempt: 1 })) failures.push(`${key} status tooltip «${asked.statusTitle}»`);
+          if (asked.text.length < 100) failures.push(`${key} question text «${asked.text}»`);
+          if (!asked.inside) failures.push(`${key} the form leaves its card`);
+          if (!asked.textWhole) failures.push(`${key} the question is clipped`);
+          if (!asked.send) failures.push(`${key} an empty answer can be sent`);
+          /* The card's head leads with the operator's answer, amber, under the
+             stage's own name; the stop is said at most twice in the card, and
+             the question stands bare, so only the answer field reads as one. */
+          const head = await page.locator(lane).evaluate((element, stop) => {
+            const state = element.querySelector<HTMLElement>(".card-state")!;
+            const question = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
+            const style = getComputedStyle(question);
+            const visible = (element as HTMLElement).innerText;
+            return {
+              owner: state.dataset.cardState, words: state.querySelector<HTMLElement>(".card-state-words")!.innerText,
+              stops: visible.split(stop).length - 1,
+              rawId: /(^|[^\p{L}])implement([^\p{L}]|$)/u.test(visible),
+              questionBox: parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor),
+            };
+          }, translate(lang, "cardState.whyShort.question"));
+          if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain"))) failures.push(`${key} head «${head.words}» (${head.owner})`);
+          if (head.stops > 2) failures.push(`${key} the card says the question stop ${head.stops} times`);
+          if (head.rawId) failures.push(`${key} the raw stage id is visible`);
+          if (head.questionBox) failures.push(`${key} the question is drawn as a box`);
+          await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
+          await form.screenshot({ path: path.join(out, `${key}-1-question-form.png`) });
+          const words = lang === "uk" ? "Так, випускайте без підпису." : "Yes, ship it unsigned.";
+          /* The enabled Answer button is a filled button whose words read on its fill. */
+          await form.locator("[data-lane-question-field]").fill(words);
+          const answer = await drawn(page, `${lane} [data-lane-question-send]`);
+          if (answer.disabled || !answer.filled || answer.paddingX < 8 || answer.height < 30 || answer.ratio < 4.5 || answer.opacity !== "1") failures.push(`${key} Answer drawn ${JSON.stringify(answer)}`);
+          await form.screenshot({ path: path.join(out, `${key}-1b-answer-enabled.png`) });
+
+          /* Another write lands between the card's read and the answer: refused, with a refresh that keeps the words. */
+          await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-question"; });
+          await form.locator("[data-lane-question-field]").fill(words);
+          await form.locator("[data-lane-question-send]").click();
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="stale"]`, { timeout: 10_000 });
+          const staleNote = await form.locator("[data-lane-question-note]").innerText();
+          if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
+          if (await form.locator("[data-lane-question-refresh]").count() !== 1) failures.push(`${key} no refresh beside the refusal`);
+          const refresh = await drawn(page, `${lane} [data-lane-question-refresh]`);
+          if (refresh.border < 1 || !refresh.edgeShows || refresh.paddingX < 8 || refresh.height < 28 || refresh.ratio < 4.5) failures.push(`${key} Refresh drawn ${JSON.stringify(refresh)}`);
+          await form.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
+          await form.locator("[data-lane-question-refresh]").click();
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
+          if (await form.locator("[data-lane-question-field]").inputValue() !== words) failures.push(`${key} the refresh lost the typed answer`);
+
+          /* Sent against the fresh read: the card drops the question and says the answer waits for its stage. */
+          await form.locator("[data-lane-question-send]").click();
+          const delivery = page.locator(`${lane} [data-lane-answer-delivery="waiting"]`);
+          await delivery.waitFor({ timeout: 10_000 });
+          await delivery.scrollIntoViewIfNeeded();
+          const patches = (await page.evaluate(() => (window as unknown as LaneHook).evidence.pipelinePatches)).filter((patch) => patch.id === "lane-question").map((patch) => patch.body);
+          const revision = (n: number) => n.toString(16).padStart(64, "0");
+          if (patches.length !== 2) failures.push(`${key} ${patches.length} writes`);
+          for (const [index, body] of patches.entries()) {
+            if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "implement" || body.expectedAttempt !== 1 || body.expectedRevision !== revision(index + 1)) {
+              failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
+            }
+          }
+          if (patches.length === 2 && patches[0]!.clientRequestId === patches[1]!.clientRequestId) failures.push(`${key} the refused request id was reused`);
+          const deliveryTitle = await delivery.getAttribute("title");
+          if (deliveryTitle !== translate(lang, "laneQuestion.delivery.tooltip", { id: String(patches[1]?.clientRequestId), attempt: 2 })) failures.push(`${key} delivery tooltip «${deliveryTitle}»`);
+          if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+          /* The question it answered is past: the card no longer reports it under the delivery. */
+          if (await page.locator(`${lane} [data-stage-report-status="needs_decision"]`).count() !== 0) failures.push(`${key} the past question's report stays under the delivery`);
+          /* While the answer waits for its launch nothing says the lane works: the head names the wait and no chip draws running. */
+          const waiting = await page.locator(lane).evaluate((element) => ({
+            owner: element.querySelector<HTMLElement>(".card-state")?.dataset.cardState ?? null,
+            words: element.querySelector<HTMLElement>(".card-state-words")?.innerText ?? "",
+            running: element.querySelectorAll(".pb-pill.st-running").length,
+          }));
+          if (waiting.owner !== "waiting" || waiting.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Implement" })) failures.push(`${key} delivery head «${waiting.words}» (${waiting.owner})`);
+          if (waiting.running) failures.push(`${key} ${waiting.running} chips draw running while the answer waits`);
+          await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
+          readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: patches.length, answer, refresh });
+          if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+});
+
+/*
+ * The model mark on a card says what a stage runs on next. After an engine
+ * override, with no reload: a stage that never ran draws the new engine; a
+ * launched stage keeps the glyph of what ran and carries a dashed «→ next»
+ * mark with the next model's glyph; and a lane paused a day ago whose attempt
+ * has no live host does not say «Working». Every surface that draws a lane's
+ * pills is read: the open card at 1440 and 1000, the closed card and the
+ * phone card, at DPR 1 and 2, in both languages and both themes.
+ *
+ * The open card's chain row is read too. A chain that fits its row stands on
+ * one line: the age and the way into the stages beside it move under the
+ * chain rather than push a stage to a second line. A chain longer than the
+ * row (the six-stage lane) wraps, and no line of it starts with an arrow: the
+ * arrow before a stage stays on that stage's line, and a stage that starts a
+ * line draws none. Frames and full readings go to $LLV_EVIDENCE_DIR/engine-next;
+ * the measured summary is committed to evidence/engine-next/readings.json.
+ */
+describe("the model mark says what a stage runs on next", () => {
+  browserTest("override without reload: unlaunched stage redrawn, launched stage marks the next model, a hostless paused lane is not working, the chain wraps only when it must", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "engine-next");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    let browser: Browser | undefined;
+    const readings: unknown[] = [];
+    const summary: unknown[] = [];
+    const failures: string[] = [];
+    const board = (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]`;
+    const phone = (id: string) => `[data-phone-card="task:${id}"]`;
+    /* Each width at the density a mark blurs at (1) and the one most screens draw (2). */
+    const surfaces = ([1, 2] as const).flatMap((dpr) => [
+      { name: `open-1440-${dpr}x`, kind: "open", viewport: { width: 1440, height: 900 }, touch: false, dpr, query: "", card: board },
+      { name: `closed-1440-${dpr}x`, kind: "closed", viewport: { width: 1440, height: 900 }, touch: false, dpr, query: "&cards=closed", card: board },
+      { name: `open-1000-${dpr}x`, kind: "open", viewport: { width: 1000, height: 900 }, touch: false, dpr, query: "", card: board },
+      { name: `phone-390-${dpr}x`, kind: "phone", viewport: { width: 390, height: 844 }, touch: true, dpr, query: "", card: phone },
+    ]);
+    /* What a pill draws: its own glyph, and the next mark with its glyph (or the
+       engine mark of a model with none) and its arrow, all inside the pill's box. */
+    const readPill = (page: Page, selector: string) => page.evaluate((target) => {
+      const pill = document.querySelector<HTMLElement>(target);
+      if (!pill) return null;
+      const box = pill.getBoundingClientRect();
+      const next = pill.querySelector<HTMLElement>("[data-next-differs]");
+      const nextBox = next?.getBoundingClientRect() ?? null;
+      const inside = (rect: DOMRect | null) => !!rect && rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+      const size = (element: Element | null | undefined) => {
+        const rect = element?.getBoundingClientRect();
+        return rect ? { width: rect.width, height: rect.height } : null;
+      };
+      const own = pill.querySelector(":scope > .mglyph");
+      const mark = next?.querySelector(".mglyph, [data-engine-mark]") ?? null;
+      const arrow = next?.querySelector(".pnext-arrow") ?? null;
+      const markBox = mark?.getBoundingClientRect() ?? null;
+      return {
+        glyph: own?.getAttribute("data-glyph") ?? null,
+        glyphSize: size(own),
+        next: next ? {
+          engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null,
+          glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null,
+          engineMark: next.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark") ?? null,
+          markSize: size(mark), arrowSize: size(arrow),
+          /* The mark clears the dashed border: at least 1 px of pill above and below it. */
+          markClears: !!markBox && !!nextBox && markBox.top >= nextBox.top + 1.5 && markBox.bottom <= nextBox.bottom - 1.5,
+          inside: inside(nextBox), width: nextBox?.width ?? 0, height: nextBox?.height ?? 0, label: pill.getAttribute("title"),
+        } : null,
+      };
+    }, selector);
+    /* The open card's chain row: each pass stage's pill and the line it stands
+       on, whether the arrow before it is drawn (hit-tested at its centre, so a
+       clipped arrow reads as not drawn), where the age and the way into the
+       stages stand, and the room the chain needs on one line against the room
+       the row has. */
+    const readChain = (page: Page, selector: string) => page.evaluate((target) => {
+      const chain = document.querySelector<HTMLElement>(`${target} .pblock .pb-chain`);
+      if (!chain) return null;
+      const round = (value: number) => Math.round(value * 10) / 10;
+      const chainBox = chain.getBoundingClientRect();
+      const steps = [...chain.querySelectorAll<HTMLElement>(".pb-pills .pb-step:not([data-step=branch])")].map((step) => {
+        const pill = step.querySelector<HTMLElement>(".pb-pill")!;
+        const box = pill.getBoundingClientRect();
+        const arrow = step.querySelector<HTMLElement>(":scope > .pb-arrow");
+        const arrowBox = arrow?.getBoundingClientRect() ?? null;
+        const hit = arrowBox && arrowBox.width > 0 ? document.elementFromPoint((arrowBox.left + arrowBox.right) / 2, (arrowBox.top + arrowBox.bottom) / 2) : null;
+        const drawn = !!arrow && !!hit && (hit === arrow || arrow.contains(hit)) && getComputedStyle(arrow).display !== "none";
+        return {
+          stage: pill.dataset.stage ?? "", left: round(box.left - chainBox.left), right: round(box.right - chainBox.left), top: round(box.top - chainBox.top), height: round(box.height),
+          arrow: arrowBox ? { drawn, left: round(arrowBox.left - chainBox.left), right: round(arrowBox.right - chainBox.left), middle: round((arrowBox.top + arrowBox.bottom) / 2 - chainBox.top) } : null,
+        };
+      });
+      const tops: number[] = [];
+      for (const step of steps) if (!tops.some((top) => Math.abs(top - step.top) <= 1)) tops.push(step.top);
+      const lineOf = (top: number) => tops.findIndex((candidate) => Math.abs(candidate - top) <= 1);
+      const tail = chain.querySelector<HTMLElement>(":scope > .pb-tail");
+      const tailBox = tail?.getBoundingClientRect() ?? null;
+      /* One line: every pill, the arrow before each later one with its margin, and the row's 4 px gaps. */
+      const need = steps.reduce((sum, step, index) => {
+        const arrow = chain.querySelectorAll<HTMLElement>(".pb-pills .pb-step:not([data-step=branch])")[index]!.querySelector<HTMLElement>(":scope > .pb-arrow");
+        return sum + (step.right - step.left) + (index > 0 && arrow ? arrow.getBoundingClientRect().width + parseFloat(getComputedStyle(arrow).marginInlineEnd || "0") + 4 : 0);
+      }, 0);
+      return {
+        width: round(chain.clientWidth), need: round(need),
+        steps: steps.map((step) => ({ ...step, line: lineOf(step.top) })),
+        lines: tops.length,
+        tail: tailBox ? { left: round(tailBox.left - chainBox.left), right: round(tailBox.right - chainBox.left), top: round(tailBox.top - chainBox.top), text: (tail!.textContent ?? "").trim() } : null,
+      };
+    }, selector);
+    type Chain = NonNullable<Awaited<ReturnType<typeof readChain>>>;
+    /* What every wide chain owes: no line after the first starts with a drawn
+       arrow; each drawn arrow stands on its own stage's line, just before it;
+       and a chain whose stages fit the row stands on one line. */
+    const chainFailures = (tag: string, chain: Chain | null, wraps: boolean | null) => {
+      if (!chain) return [`${tag}: no chain row`];
+      const broken: string[] = [];
+      chain.steps.forEach((step, index) => {
+        const leads = index === 0 || chain.steps[index - 1]!.line !== step.line;
+        if (index > 0 && leads && step.arrow?.drawn) broken.push(`${tag}: line ${step.line + 1} starts with a bare arrow before ${step.stage}`);
+        if (index > 0 && !leads && !step.arrow?.drawn) broken.push(`${tag}: no arrow before ${step.stage} inside a line`);
+        if (step.arrow?.drawn) {
+          if (Math.abs(step.arrow.middle - (step.top + step.height / 2)) > 2) broken.push(`${tag}: the arrow before ${step.stage} stands on another line`);
+          if (step.arrow.right > step.left + 0.5 || step.left - step.arrow.right > 6) broken.push(`${tag}: the arrow before ${step.stage} ends ${step.left - step.arrow.right} px from it`);
+        }
+      });
+      if (chain.need <= chain.width && chain.lines > 1) broken.push(`${tag}: the stages need ${chain.need} px of a ${chain.width} px row and stand on ${chain.lines} lines`);
+      if (wraps === true && chain.lines < 2) broken.push(`${tag}: the long chain was expected to wrap (needs ${chain.need} px of ${chain.width} px)`);
+      if (wraps === false && chain.lines !== 1) broken.push(`${tag}: Build, Verify and Merge stand on ${chain.lines} lines`);
+      return broken;
+    };
+    const lineWords = (chain: Chain | null) => chain ? Array.from({ length: chain.lines }, (_, line) => chain.steps.filter((step) => step.line === line).map((step) => `${step.arrow?.drawn ? "→ " : ""}${step.stage}`).join(" ")) : null;
+    try {
+      browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      for (const surface of surfaces) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${surface.name} ${lang} ${scheme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, surface.dpr);
+        try {
+          const card = page.locator(surface.card("t-engine"));
+          /* A board narrower than its columns shows one behind tabs. */
+          await card.or(page.locator(`.tabs-nav [data-tab="assigned"]`)).first().waitFor({ timeout: 60_000 });
+          if (!(await card.isVisible()) && await page.locator(`.tabs-nav [data-tab="assigned"]`).count()) await page.locator(`.tabs-nav [data-tab="assigned"]`).first().click();
+          await card.waitFor({ timeout: 60_000 });
+          await card.scrollIntoViewIfNeeded();
+          const pill = (stageId: string) => `${surface.card("t-engine")} .pb-pill[data-stage="${stageId}"]`;
+          await page.locator(pill("verify")).waitFor();
+          const before = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          const chainBefore = surface.kind === "open" ? await readChain(page, surface.card("t-engine")) : null;
+          if (before.build?.next) failures.push(`${tag}: before, Build reads ${JSON.stringify(before.build)}`);
+          if (before.verify?.glyph !== "astra" || before.verify.next) failures.push(`${tag}: before, Verify reads ${JSON.stringify(before.verify)}`);
+          if (before.merge && (before.merge.glyph !== "astra" || before.merge.next)) failures.push(`${tag}: before, Merge reads ${JSON.stringify(before.merge)}`);
+          if (surface.kind === "open") failures.push(...chainFailures(`${tag} before`, chainBefore, false));
+          await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-1-before.png`) });
+
+          await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
+          await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), pill("verify"), { timeout: 30_000 });
+          await page.waitForTimeout(200);
+          const after = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
+          const chainAfter = surface.kind === "open" ? await readChain(page, surface.card("t-engine")) : null;
+          if (after.verify?.glyph !== "astra") failures.push(`${tag}: after, Verify's own glyph is ${after.verify?.glyph}`);
+          /* The next glyph is drawn at the size every model glyph has (Verify's own and Merge's Opus), and its arrow is drawn. */
+          const glyphSize = after.verify?.glyphSize;
+          const sameSize = (box: { width: number; height: number } | null | undefined) => !!box && !!glyphSize && Math.abs(box.width - glyphSize.width) < 0.5 && Math.abs(box.height - glyphSize.height) < 0.5;
+          const nextReads = (next: NonNullable<typeof after.verify>["next"]) => !!next && next.inside && next.markClears && sameSize(next.markSize) && (next.arrowSize?.width ?? 0) >= 8;
+          if (after.verify?.next?.engine !== "claude" || after.verify.next.model !== "opus" || after.verify.next.glyph !== "opus" || !nextReads(after.verify.next)) {
+            failures.push(`${tag}: after, Verify's next mark reads ${JSON.stringify(after.verify?.next)} beside a ${JSON.stringify(glyphSize)} glyph`);
+          }
+          if (after.merge && !sameSize(after.merge.glyphSize)) failures.push(`${tag}: Merge's glyph ${JSON.stringify(after.merge.glyphSize)} differs from Verify's ${JSON.stringify(glyphSize)}`);
+          /* Build moved to a model with no glyph: where Build is drawn, its next mark is the engine's mark at the same size. */
+          if (after.build && (after.build.glyph !== "astra" || after.build.next?.model !== "gpt-5.5" || after.build.next.glyph || after.build.next.engineMark !== "codex" || !nextReads(after.build.next))) {
+            failures.push(`${tag}: after, Build reads ${JSON.stringify(after.build)}`);
+          }
+          if (surface.kind === "open" && !after.build) failures.push(`${tag}: the open card does not draw Build`);
+          /* A closed card or the phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
+          if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
+          if (surface.kind === "open" && !after.merge) failures.push(`${tag}: the open card does not draw Merge`);
+          /* The P2: two next marks make the uk chain the widest it gets; it still stands on one line. */
+          if (surface.kind === "open") failures.push(...chainFailures(`${tag} after`, chainAfter, false));
+          await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
+
+          const paused = page.locator(surface.card("t-engine-paused"));
+          await paused.scrollIntoViewIfNeeded();
+          const motion = await paused.evaluate((element) => {
+            const line = element.querySelector<HTMLElement>("[data-motion]");
+            return { key: line?.dataset.motion ?? null, text: line?.textContent ?? "", foot: element.querySelector("[data-foot-working]")?.textContent ?? null, card: element.textContent ?? "" };
+          });
+          const workingWord = translate(lang, "kanban.motion.workingN", { count: 1 });
+          if (motion.key === "working" || motion.card.includes(workingWord) || motion.foot) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text, foot: motion.foot })}`);
+          await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
+
+          /* Six stages do not fit an open card's row: the chain wraps, and the arrows stay with their stages. */
+          const long = page.locator(surface.card("t-engine-long"));
+          await long.scrollIntoViewIfNeeded();
+          await page.locator(`${surface.card("t-engine-long")} .pb-pill[data-stage="merge"], ${surface.card("t-engine-long")} [data-fold]`).first().waitFor();
+          const chainLong = surface.kind === "open" ? await readChain(page, surface.card("t-engine-long")) : null;
+          /* An open card at 1440 is too narrow for six stages; at 1000 they may fit, and then they stand on one line. */
+          if (surface.kind === "open") failures.push(...chainFailures(`${tag} long`, chainLong, surface.viewport.width === 1440 ? true : null));
+          await long.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-4-long.png`) });
+
+          readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, chain: { before: chainBefore, after: chainAfter, long: chainLong }, paused: { key: motion.key, text: motion.text, foot: motion.foot } });
+          summary.push({
+            surface: surface.name, dpr: surface.dpr, lang, scheme,
+            next: { build: after.build?.next ? after.build.next.engineMark ?? after.build.next.glyph : null, verify: after.verify?.next?.glyph ?? null, merge: after.merge?.glyph ?? null },
+            ...(chainAfter && chainBefore && chainLong ? {
+              chain: {
+                before: { lines: lineWords(chainBefore), need: chainBefore.need, room: chainBefore.width, tailLine: chainBefore.tail ? (chainBefore.tail.top < chainBefore.steps[0]!.top + chainBefore.steps[0]!.height ? 1 : 2) : null },
+                after: { lines: lineWords(chainAfter), need: chainAfter.need, room: chainAfter.width, tailLine: chainAfter.tail ? (chainAfter.tail.top < chainAfter.steps[0]!.top + chainAfter.steps[0]!.height ? 1 : 2) : null },
+                long: { lines: lineWords(chainLong), need: chainLong.need, room: chainLong.width },
+              },
+            } : {}),
+            paused: motion.key,
+          });
+        } catch (error) {
+          failures.push(`${tag}: ${String(error).split("\n")[0]}`);
+          await page.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2));
+      fs.mkdirSync("evidence/engine-next", { recursive: true });
+      fs.writeFileSync("evidence/engine-next/readings.json", JSON.stringify({
+        source: "engine-next case of src/components/kanban/kanbanBoard.browser.test.tsx", capturedAt: new Date().toISOString(),
+        legend: "lines: each line of the open card's pass chain, left to right, «→» where an arrow is drawn before a stage; need/room: CSS px the chain needs on one line and the row's width; tailLine: the line the age and the way into the stages stand on (1 = beside the chain)",
+        summary, failures,
+      }, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser?.close(); sockets.close(); server.stop(); }
+  }, 1_200_000);
 });
