@@ -13,42 +13,14 @@ import { createManualProject } from "@/lib/projects/curation";
 import { setProjectPresentation } from "@/lib/projects/presentation";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { leaveSeatLessons, roleMemoryCollection } from "../roleStore";
-import type { RoleMemoryRule } from "../roleTypes";
 import * as source from "../roleViewSource";
 import { parseManifest, parseProfileTree, writeRule } from "./format";
-import { inProfileInstall } from "./install.fixture";
-import { acknowledgeRule, createProfile, exportProfile, listedRules, profileHistory, profilePanel, recordChanges, setExclusion } from "./service";
+import { example, inProfileInstall, now, seed } from "./install.fixture";
+import { acknowledgeRule, createProfile, exportProfile, getBinding, listedRules, profileHistory, profilePanel, recordChanges, setExclusion } from "./service";
 import { blobId, ProfileRepository } from "./repository";
+import { applyProfileMerge } from "./sync";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
-const idFor = (i: number) => "r_" + i.toString(16).padStart(16, "0");
-const now = "2026-01-01T12:00:00.000Z";
-function example(i: number, scope: string): RoleMemoryRule {
-  return { kind: "rule", id: idFor(i), scope, rule: `Put the violet sample tile in tray ${i}.`, why: `Tray ${i} has a matching circle.`,
-    state: "active", hints: [], source: { project: "tiles", pipelineId: "tile-run", stageId: "arrange", attempt: 1, roleId: "builder", fixRound: false, conversationId: "tile-lesson" },
-    createdAt: now, changedAt: now };
-}
-function seed(rules: RoleMemoryRule[], versions = 0) {
-  const store = roleMemoryCollection(true)!;
-  const scopes = new Map<string, string[]>();
-  store.boundedPatch(rules.length * 2, tx => {
-    for (const rule of rules) {
-      tx.put(rule);
-      const ids = scopes.get(rule.scope) ?? [];
-      ids.push(rule.id);
-      scopes.set(rule.scope, ids);
-    }
-    for (const [scope, active] of scopes) tx.put({ kind: "scope", scope, revision: 1, active, history: [] });
-  });
-  if (versions) store.boundedPatch(versions + 320, tx => {
-    // The source retains empty scope rows as well as historical versions.
-    for (let i = scopes.size; i < 320; i++) tx.put({
-      kind: "scope", scope: "project:repo-" + (1000 + i).toString(16).padStart(32, "0"), revision: 2, active: [], history: [],
-    });
-    for (let i = 0; i < versions; i++) tx.put({ ...rules[i % rules.length], id: idFor(10_000 + i), state: "archived", versionOf: rules[i % rules.length].id });
-  });
-}
-
 test("round trips the four active levels through a private bare repo and a file containing history", () => inProfileInstall(async root => {
   const project = (i: number) => (i % 2 ? "repo-" : "dir-") + (i % 22).toString(16).padStart(32, "0");
   const roles = ["builder", "architect", "merger", "deployer"];
@@ -295,14 +267,22 @@ test("reopening the profile after the creator exits can finish the first commit"
   expect(await recordChanges()).toMatchObject({ state: "local", profile: { profileId: panel.profile!.profileId, commitCount: 1 } });
 }), 30_000);
 
-test.each(["history", "export", "record"])("%s reconciles a restored state database and preserves the later Git history", action => inProfileInstall(async root => {
+test.each([
+  ["history with a legacy backup", "history", true, false],
+  ["export", "export", false, false],
+  ["record", "record", false, false],
+  ["history after idle apply", "history", false, true],
+  ["export after idle apply", "export", false, true],
+  ["history after idle apply with a legacy backup", "history", true, true],
+  ["export after idle apply with a legacy backup", "export", true, true],
+] as const)("%s reconciles a restored state database and preserves the later Git history", (_case, action, legacy, idleApply) => inProfileInstall(async root => {
   const rule = example(1, "machine");
   seed([rule]);
   const first = (await createProfile("Tiles", "en", [])).profile!;
   const stateDirectory = process.env.LLV_STATE_DIR!;
   const database = stateDatabases(stateDirectory).find(db => db.name === "state.sqlite")!;
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
-  if (action === "history") {
+  if (legacy) {
     // Backups written before the profile recorded its database identity.
     const db = new Database(database.filename);
     try {
@@ -322,22 +302,37 @@ test.each(["history", "export", "record"])("%s reconciles a restored state datab
   expect((await profilePanel()).profile?.base).toBe(first.base);
   const bare = new ProfileRepository(first.profileId).directory;
   expect(git(bare, "rev-parse", "main")).toBe(second.base!);
+  if (idleApply) {
+    const { id, scope, rule: wording, why } = rule;
+    const snapshot = { ref: first.base!, rules: new Map([[id, { id, scope, rule: wording, why }]]) };
+    const applied = await applyProfileMerge({ base: snapshot, remote: snapshot });
+    expect(applied.tree).toEqual(snapshot.rules);
+    expect(applied.record).toMatchObject({ scopes: [], automatic: [], conflicts: [] });
+    expect(git(bare, "rev-parse", "main")).toBe(second.base!);
+  }
   if (action === "record") expect((await recordChanges()).profile?.commitCount).toBe(3);
   const download = action === "export" ? await (await exportProfile()).arrayBuffer() : null;
   const history = await profileHistory(null);
   const restored = history.commits[0].commit;
   expect(history.commits.map(entry => entry.commit)).toEqual([restored, second.base!, first.base!]);
   expect(history.commits[0]).toMatchObject({ added: 0, changed: 1, removed: 0 });
-  expect((await recordChanges()).profile).toMatchObject({ base: restored, commitCount: 3, dirty: false });
+  const settled = idleApply ? await profilePanel() : await recordChanges();
+  expect(settled.profile).toMatchObject({ base: idleApply ? first.base : restored, commitCount: 3, dirty: false });
+  expect((await getBinding()).localHead).toBe(restored);
   fs.writeFileSync(path.join(root, "saved.bundle"), Buffer.from(download ?? await (await exportProfile()).arrayBuffer()));
   git(root, "clone", "--bare", "saved.bundle", "saved.git");
   const copy = path.join(root, "saved.git");
   expect(git(copy, "rev-list", "main").split("\n")).toEqual([restored, second.base!, first.base!]);
   expect(git(copy, "rev-parse", "main^{tree}")).toBe(git(copy, "rev-parse", first.base + "^{tree}"));
   expect(git(copy, "show", second.base + ":machine/" + rule.id + ".md")).toContain(edit.why);
-  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, why: "The third tray is violet." }));
-  expect((await recordChanges()).profile?.commitCount).toBe(4);
-  expect(git(bare, "rev-parse", "main^")).toBe(restored);
+  if (idleApply) {
+    await expect(recordChanges()).rejects.toThrow("shared_sync_required");
+    expect(git(bare, "rev-parse", "main")).toBe(restored);
+  } else {
+    roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, why: "The third tray is violet." }));
+    expect((await recordChanges()).profile?.commitCount).toBe(4);
+    expect(git(bare, "rev-parse", "main^")).toBe(restored);
+  }
 }), 30_000);
 
 test("a history reader delayed across a new commit cannot reconcile its stale binding", () => inProfileInstall(async () => {

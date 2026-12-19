@@ -11,6 +11,7 @@ import { statePath } from "@/lib/configDir";
 import { PROFILE_REF, ProfileError, parseProfileTree } from "./format";
 
 const ZERO = "0".repeat(40);
+export const profileId = /^[a-f0-9-]{36}$/u;
 export const objectId = /^[a-f0-9]{40}$/u;
 export function blobId(text: string) {
   return createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
@@ -21,7 +22,7 @@ export interface CommitInfo extends CommitCounts { machine: string }
 export class ProfileRepository {
   readonly directory: string;
   constructor(id: string, private readonly deadline = Date.now() + 60_000) {
-    if (!/^[a-f0-9-]{36}$/u.test(id)) throw new ProfileError("invalid_binding", 500);
+    if (!profileId.test(id)) throw new ProfileError("invalid_binding", 500);
     this.directory = statePath("profiles", id + ".git");
   }
 
@@ -49,20 +50,36 @@ export class ProfileRepository {
     await this.git(["init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template="], "", directory);
   }
 
+  head() { return this.git(["for-each-ref", "--format=%(objectname)", PROFILE_REF]); }
+
   /** SQLite records the commit and its parent before moving the ref. A later
       reader can finish this exact move after a process exit. A stale reader
       cannot move a newer head backwards. */
-  async settle(base: string, parent: string | null, acceptedPack: () => Buffer | null) {
+  async settle(base: string, parent: string | null, acceptedPack: () => Buffer | null, legacyReplay?: { assertCurrent: () => void }) {
     if (!objectId.test(base) || (parent !== null && !objectId.test(parent))) throw new ProfileError("invalid_binding", 500);
-    const current = () => this.git(["for-each-ref", "--format=%(objectname)", PROFILE_REF]);
-    const head = await current();
+    const head = await this.head();
     if (head === base) return;
-    if (head !== (parent ?? "")) return head;
+    if (!legacyReplay && head !== (parent ?? "")) return head;
     try {
       const pack = acceptedPack();
       if (pack) await this.git(["unpack-objects"], pack);
-      await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]);
-    } catch (error) { if (await current() !== base) throw error; }
+      if (legacyReplay) {
+        // Legacy S3 could store a shared ref as the parent. Read the original
+        // commit headers so only its actual local parent can authorize replay.
+        const raw = await this.git(["--no-replace-objects", "cat-file", "--batch"], base + "\n");
+        const [object, ...headers] = raw.split("\n\n", 1)[0].split("\n");
+        const parents = headers.filter(line => line.startsWith("parent ")).join("\n");
+        if (!object.startsWith(base + " commit ") || parents !== (head ? "parent " + head : ""))
+          throw new ProfileError("profile_changed", 409);
+        legacyReplay.assertCurrent();
+      }
+      await this.git(["update-ref", PROFILE_REF, base, head || ZERO]);
+    } catch (error) {
+      const current = await this.head();
+      if (current === base) return;
+      if (legacyReplay && current !== head) throw new ProfileError("profile_changed", 409);
+      throw error;
+    }
   }
 
   /** Reapply the restored projection as a descendant. Its tree is already in

@@ -11,21 +11,33 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
-import { ProfileTransport, remoteAddress, storedRemoteUrl } from "./remote";
+import { decodeBinding, decodeSyncRecord, readBinding, decodeReviewRow } from "./syncRecords";
+import { ProfileTransport, remoteAddress } from "./remote";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { blobId, objectId, ProfileRepository } from "./repository";
 
-interface Binding {
+interface MergeState {
+  lastMerge: string;
+  converged: boolean;
+  deferredCount: number;
+  conflictCount: number;
+  keptBoth: Record<string, string>;
+  sharedRuleCount: number;
+  pendingPush: boolean;
+}
+export type MergedBinding = Binding & MergeState;
+export interface Binding extends Partial<Omit<MergeState, "pendingPush">> {
   kind: "binding";
   profileId: string;
   name: string;
   language: ProfileLanguage;
   storage: ProfileStorage;
-  // The projection and recovery pack describe localHead. base moves on delivery.
+  // The local Git ref and recovery pack track localHead and parent. The shared
+  // base can move independently when incoming rules are applied or delivered.
   localHead: string | null;
   deliveredLocal?: string;
-  pendingPush?: { head: string; local: string };
+  pendingPush?: { head: string; local: string } | boolean;
   incoming?: string | null;
   attempt?: { id: string; deadline: number; origin: SyncOrigin };
   lastStart?: number;
@@ -33,6 +45,8 @@ interface Binding {
   generation: string;
   base: string | null;
   parent: string | null;
+  // Identity recorded with localHead. Shared-base updates preserve it so an
+  // unsettled local ref can still recognize that SQLite was restored.
   baseDatabase?: string | null;
   commitCount: number;
   creator?: { pid: number; expiresAt: number };
@@ -41,18 +55,50 @@ interface Binding {
   acknowledgements?: Record<string, string>;
   excluded: string[];
   heldBack: string[];
-  autoApply: false;
+  autoApply: boolean;
   folderMap: Record<string, string>;
   lastSync: SyncOutcome | null;
   projection: Projection;
 }
 // Keep the most recent accepted delta under its own key. Panel polls never load it.
 interface AcceptedPack { kind: "pack"; base: string; data: string }
-type ProfileRow = Binding | IndexRow | AcceptedPack;
-const key = (row: ProfileRow) => row.kind === "entry" ? "r:" + row.id : row.kind === "membership" ? "s:" + row.scope : row.kind;
+export interface SyncRecord {
+  kind: "sync";
+  id: string;
+  at: string;
+  operation: "apply" | "resolve";
+  base: string | null;
+  fetched: string;
+  pushed?: string;
+  scopes: string[];
+  conflicts: string[];
+  automatic: string[];
+  resolution?: { id: string; choice: import("./sync").Resolution };
+}
+type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict | import("./merge").DeferredImport;
+function key(row: ProfileRow) {
+  switch (row.kind) {
+    case "sync": case "conflict": case "deferred": return row.kind + ":" + row.id;
+    case "entry": return "r:" + row.id;
+    case "membership": return "s:" + row.scope;
+    default: return row.kind;
+  }
+}
+function decodeProfileRow(raw: unknown): ProfileRow {
+  const row = raw as ProfileRow | null;
+  switch (row?.kind) {
+    case "binding": return decodeBinding(raw);
+    case "sync": return decodeSyncRecord(raw);
+    case "conflict": case "deferred": return decodeReviewRow(raw);
+    case "pack": if (typeof row.base === "string" && typeof row.data === "string") return row; break;
+    case "entry": if (typeof row.id === "string" && typeof row.scope === "string") return row; break;
+    case "membership": if (typeof row.scope === "string" && Array.isArray(row.active)) return row; break;
+  }
+  throw new ProfileError("corrupt_profile_record", 500);
+}
 const seed = { collection, schemaVersion: 1, migrationId: "local-memory-profile-v2", key, loadRecords: () => [] };
 let handle: { file: string; store: SqliteStateCollection<ProfileRow> } | undefined;
-async function bindings(create = false) {
+export async function bindings(create = false) {
   const file = statePath("state.sqlite");
   if (handle?.file === file) return handle.store;
   if (!stateCollectionsInitialized(file, [seed])) {
@@ -63,29 +109,15 @@ async function bindings(create = false) {
   handle?.store.close();
   const store = new SqliteStateCollection<ProfileRow>(file, {
     collection, schemaVersion: 1, key, strictDecode: true, busyMessage: "profile is busy", clone: structuredClone,
-    decode: raw => {
-      const row = raw as ProfileRow;
-      if (row?.kind === "pack") return typeof row.base === "string" && typeof row.data === "string" ? row : null;
-      if (row?.kind === "entry") return typeof row.id === "string" && typeof row.scope === "string" ? row : null;
-      if (row?.kind === "membership") return typeof row.scope === "string" && Array.isArray(row.active) ? row : null;
-      if (row?.kind !== "binding" || typeof row.generation !== "string" || !row.projection?.holds) return null;
-      if (row.storage?.kind === "local") return { ...row, localHead: row.base };
-      if (row.storage?.kind !== "remote" || typeof row.storage.url !== "string"
-        || storedRemoteUrl(row.storage.url) !== row.storage.url
-        || !["unchecked", "private-verified", "owner-confirmed"].includes(row.storage.visibility)
-        || (row.storage.confirmedAt !== undefined && !Number.isFinite(Date.parse(row.storage.confirmedAt)))
-        || !row.localHead || !objectId.test(row.localHead) || (row.base !== null && !objectId.test(row.base))
-        || (row.pendingPush && (!objectId.test(row.pendingPush.head) || !objectId.test(row.pendingPush.local)))
-        || (row.attempt && (!Number.isSafeInteger(row.attempt.deadline) || typeof row.attempt.id !== "string"))) return null;
-      return row;
-    },
+    validate: decodeProfileRow, decode: decodeProfileRow,
+    decodeError: error => error instanceof ProfileError ? error : new ProfileError("corrupt_profile_record", 500),
   });
   handle = { file, store };
   return store;
 }
 function bindingRow(store: SqliteStateCollection<ProfileRow> | null) {
   const row = store?.get("binding");
-  if (row && row.kind !== "binding") throw new ProfileError("invalid_binding", 500);
+  if (row && row.kind !== "binding") throw new ProfileError("corrupt_profile_merge_binding", 500);
   return row ?? null;
 }
 async function save(prior: Binding | null, next: Binding, options: {
@@ -104,13 +136,13 @@ async function save(prior: Binding | null, next: Binding, options: {
   } }), { subject: collection, waitMs: deadline === undefined ? undefined : Math.min(STATE_LOCK_WAIT_MS, deadline - Date.now()) });
   return next;
 }
-async function getBinding() {
+export async function getBinding() {
   const row = bindingRow(await bindings());
   if (!row) throw new ProfileError("no_profile", 404);
   return row;
 }
 function dirty(row: Binding) {
-  return Boolean(row.pendingIds?.length) || row.projection.revision !== memoryRevision()
+  return row.pendingPush === true || Boolean(row.pendingIds?.length) || row.projection.revision !== memoryRevision()
     || row.projection.manifestBlob !== blobId(manifestText(row.name, row.language, row.projection.projectCounts));
 }
 function machineLabel() {
@@ -126,8 +158,8 @@ async function restoredBinding(row: Binding, identity: string) {
   if (!incident?.backup || path.basename(incident.backup) !== incident.backup) return false;
   const saved = readStateCollectionSelection(statePath(BACKUP_DIRECTORY, incident.backup), collection, { keys: ["binding"] })?.rows[0];
   if (!saved) return false;
-  const backup = JSON.parse(saved.valueJson) as Binding;
-  return backup.profileId === row.profileId && (backup.localHead ?? backup.base) === row.localHead;
+  const backup = readBinding(saved.valueJson);
+  return backup.profileId === row.profileId && backup.localHead === row.localHead;
 }
 async function settle(repo: ProfileRepository, row: Binding): Promise<Binding> {
   const store = await bindings();
@@ -142,7 +174,7 @@ async function settle(repo: ProfileRepository, row: Binding): Promise<Binding> {
   if (!identity || bindingRow(store)?.generation !== row.generation || !await restoredBinding(row, identity))
     throw new ProfileError("profile_changed", 409);
   const { base: recoveredBase, pack, commitCount } = await repo.restoreCommit(base, head, machineLabel());
-  const next = await save(row, { ...row, localHead: recoveredBase, base: row.storage.kind === "local" ? recoveredBase : row.base, commitCount, generation: randomUUID(), parent: head, baseDatabase: identity },
+  const next = await save(row, { ...row, localHead: recoveredBase, base: row.storage.kind === "local" && !row.lastMerge ? recoveredBase : row.base, commitCount, generation: randomUUID(), parent: head, baseDatabase: identity },
     { database: identity, pack: pack ? { kind: "pack", base: recoveredBase, data: pack } : undefined });
   // An interruption here leaves the normal parent-to-base move replayable.
   return settle(repo, next);
@@ -168,14 +200,15 @@ function panelState(row: Binding): Exclude<ProfilePanel["state"], "none"> {
 function panel(row: Binding | null): ProfilePanel {
   const pausedBy = roleMemoryEnabled() ? null : roleMemorySelectorEnabled() ? "memorySource" : "killSwitch";
   if (!row) return { state: "none" as const, profile: null, pausedBy };
-  const counts = row.localHead ? row.projection : row.plan;
+  const counts = row.localHead || row.lastMerge ? row.projection : row.plan;
   const holds = counts?.holds ?? {};
   const expired = row.attempt && row.attempt.deadline <= Date.now() ? row.attempt : null;
   const heldBack = Object.keys(holds).sort().map(id => ({ id, reason: holds[id] }));
   return {
     state: panelState(row), pausedBy,
     profile: { profileId: row.profileId, name: row.name, language: row.language, visibility: "private" as const,
-      storage: row.storage, base: row.base, ...(row.storage.kind === "remote" ? { incoming: row.incoming ?? null } : {}), commitCount: row.commitCount, ruleCount: counts?.ruleCount ?? null,
+      storage: row.storage, base: row.base, ...(row.storage.kind === "remote" ? { incoming: row.incoming ?? null } : {}),
+      commitCount: row.commitCount, ruleCount: row.sharedRuleCount ?? counts?.ruleCount ?? null, conflictCount: row.conflictCount ?? 0,
       heldBackCount: counts ? heldBack.length : null,
       excluded: row.excluded, heldBack,
       lastSync: expired ? { at: new Date(expired.deadline).toISOString(), outcome: "failed", origin: expired.origin, detail: "git_deadline" } : row.lastSync,
@@ -208,6 +241,7 @@ async function record(row: Binding, deadline?: number) {
     // After SQLite commits, every operation that uses the ref can replay this CAS.
     return panel(await settle(repo, row));
   } catch (error) {
+    if (error instanceof ProfileError && error.code.startsWith("corrupt_profile_")) throw error;
     if (row.storage.kind === "local" && (!row.localHead || !(error instanceof ProfileError && error.status === 409))) {
       const detail = error instanceof ProfileError ? error.code : "profile_unavailable";
       try { await save(row, { ...row, generation: randomUUID(), creator: undefined, lastSync: { at: new Date().toISOString(), outcome: "failed", detail } }, { database }); }
@@ -226,6 +260,7 @@ export async function createProfile(name: string, language: ProfileLanguage, exc
 export async function recordChanges() {
   const row = await getBinding();
   assertAvailable(row);
+  if (row.lastMerge) throw new ProfileError("shared_sync_required", 409);
   if (row.localHead) return record(row);
   if (creating(row)) throw new ProfileError("profile_changed", 409);
   return record(await save(row, { ...row, generation: randomUUID(), creator: creatorClaim(), plan: undefined, lastSync: null }));
@@ -274,8 +309,26 @@ export async function listedRules(kind: "heldBack" | "excluded", cursor: string 
 }
 async function committed() {
   const row = await getBinding();
-  if (!row.localHead) throw new ProfileError("no_commit", 409);
   const repo = new ProfileRepository(row.profileId);
+  if (!row.localHead) {
+    if (!row.lastMerge || !row.commitCount) throw new ProfileError("no_commit", 409);
+    // Older merge rows reused the base and parent fields for shared history.
+    // The accepted pack identifies the local commit.
+    const store = await bindings();
+    const assertCurrent = () => {
+      if (bindingRow(store)?.generation !== row.generation) throw new ProfileError("profile_changed", 409);
+    };
+    assertCurrent();
+    const pack = store?.get("pack");
+    if (pack?.kind !== "pack" || !objectId.test(pack.base)) throw new ProfileError("profile_changed", 409);
+    const otherHead = await repo.settle(pack.base, row.parent, () => {
+      assertCurrent();
+      return Buffer.from(pack.data, "base64");
+    }, { assertCurrent });
+    assertCurrent();
+    if (otherHead !== undefined) throw new ProfileError("profile_changed", 409);
+    return { repo, head: pack.base };
+  }
   const settled = await settle(repo, row);
   return { repo, head: settled.localHead!, binding: settled };
 }
@@ -304,8 +357,18 @@ export async function bindRemote(url: string, confirmAccess: boolean) {
 export async function unbindRemote() {
   const row = await getBinding();
   assertAvailable(row);
-  return panel(await save(row, { ...row, generation: randomUUID(), storage: { kind: "local" }, base: row.localHead,
-    deliveredLocal: undefined, pendingPush: undefined, incoming: undefined, attempt: undefined, lastStart: undefined, observed: undefined, lastSync: null }));
+  const next: Binding = { ...row, generation: randomUUID(), storage: { kind: "local" } };
+  delete next.deliveredLocal;
+  delete next.incoming;
+  delete next.attempt;
+  delete next.lastStart;
+  delete next.observed;
+  if (!row.lastMerge) {
+    next.base = row.localHead;
+    next.lastSync = null;
+    delete next.pendingPush;
+  }
+  return panel(await save(row, next));
 }
 
 export async function syncProfile(budgetMs = SYNC_MS) {
@@ -316,6 +379,9 @@ export async function syncProfile(budgetMs = SYNC_MS) {
 
 async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budgetMs = SYNC_MS) {
   assertAvailable(prior);
+  // The transport-only path may only publish a projection it owns. Applied
+  // profiles need the planner's tree and confirmation for future delivery.
+  if (prior.lastMerge) throw new ProfileError("shared_sync_required", 409);
   if (next.storage.kind !== "remote") throw new ProfileError("no_remote", 409);
   const storage = next.storage;
   const now = Date.now();
@@ -335,7 +401,7 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budge
       await guard();
       // A stopped child or Viewer can lose the response after the server
       // accepted the lease. Recover only a candidate the remote actually has.
-      const pending = row.pendingPush;
+      const pending = typeof row.pendingPush === "object" ? row.pendingPush : undefined;
       const recovered = pending && remote && await transport.containsPending(pending.head, remote) ? pending : undefined;
       const agreedBase = recovered?.head ?? row.base;
       const deliveredLocal = recovered?.local ?? row.deliveredLocal;
@@ -398,7 +464,7 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budge
     the preceding Viewer's clock and cannot repeat its automatic start. */
 export async function profileSyncTick(now = Date.now()) {
   let row = bindingRow(await bindings());
-  if (!row || row.storage.kind === "local" || !viewerReleaseOwnsTraffic()) return;
+  if (!row || row.storage.kind === "local" || row.lastMerge || !viewerReleaseOwnsTraffic()) return;
   if (row.attempt) {
     if (row.attempt.deadline > now) return;
     const { deadline, origin } = row.attempt;
