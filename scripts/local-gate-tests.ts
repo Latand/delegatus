@@ -78,6 +78,9 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
 export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
+  // These pipeline fixtures wait for fresh Bun test processes. Ordinary
+  // siblings can otherwise occupy every permit until the restart times out.
+  if (/^src\/lib\/pipelines\/engine\.(?:mechanicalRecovery|rolePrivacyEffects|rolePrivacy|routing)\./.test(relative)) return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
     || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
     || relative === "src/lib/git/agentHistoryGuard.test.ts";
