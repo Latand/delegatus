@@ -75,7 +75,7 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
   return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
 }
 
-const nestedComparisonFile = (file: string): boolean => {
+export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
@@ -532,6 +532,8 @@ export function parseReport(xml: string, output: string, file: string, root: str
     const parent = ancestors.at(-1);
     if (name === "testsuites" && parent === undefined) totals = attributes;
     else if (name === "testsuite" && (parent === "testsuites" || parent === "testsuite")) { /* Bun nests describe suites. */ }
+    else if (name === "properties" && parent === "testsuite") { /* Bun adds environment metadata in hosted JUnit reports. */ }
+    else if (name === "property" && parent === "properties") { /* Property values do not affect assertion identity or totals. */ }
     else if (name === "testcase" && (parent === "testsuite" || parent === "testsuites")) testcase = { attributes, body: "" };
     else if (testcase && parent === "testcase" && ["failure", "error", "skipped"].includes(name) && !testcase.outcome) {
       testcase.outcome = name;
@@ -1065,7 +1067,9 @@ function serviceCleanupIdentity(root: string, isolated: NodeJS.ProcessEnv): stri
 const HEAD_FILE_LIMITS = { entries: 8192, bytes: 256 * 1024 * 1024 };
 export const headFileCache = (root: string) => new GateCache<TestRun>(cacheDirectory(root, "head-files"), isGreenHeadFile, 24 * 60 * 60_000, HEAD_FILE_LIMITS);
 
-export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: { env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets } = {}) {
+export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: {
+  env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets; requireComplete?: boolean;
+} = {}) {
   const started = performance.now();
   const request = options.env ?? process.env;
   const runnerCap = effectiveTestRunnerCap(request);
@@ -1195,6 +1199,10 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       // A detached clone retains Git metadata without changing the pushing
       // repository's worktrees/refs. Both initial and retry samples use it.
       execute(["git", "clone", "--quiet", "--shared", "--no-checkout", "--", root, target]);
+      // The workflow pins the merge base before cloning, so this check proves
+      // the shared clone received its object before we add the sample ref.
+      execute(["git", "cat-file", "-e", `${base}^{commit}`], target);
+      execute(["git", "update-ref", "refs/heads/pipeline-test-base", base], target);
       execute(["git", "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", base], target);
       execute(["git", "config", "remote.origin.url", remote], target);
       const baseGraph = dependencyGraph(target);
@@ -1372,6 +1380,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       throw new Error(comparison.baseProblems.map(site => `baseline: ${singleTestLine(site.file)}: incomplete runner has no matching incomplete head evidence: ${singleTestLine(diagnosticName(site))}`).join("\n"));
     }
     if (cutoff && !comparison.introduced.length) throw cutoff;
+    if (options.requireComplete && !comparison.introduced.length) {
+      const missingHead = files.filter(file => !head.completed.includes(file));
+      const missingBase = oldFiles.filter(file => !baseline.completed.includes(file));
+      if (missingHead.length || missingBase.length) {
+        const missing = [...missingHead.map(file => `head: ${file}`), ...missingBase.map(file => `base: ${file}`)];
+        throw new Error(`Incomplete test coverage: ${missing.map(singleTestLine).join(", ")}`);
+      }
+    }
     log(`touched-tests: ${comparison.introduced.length} new failures, ${comparison.preexisting.length} pre-existing failures, ${comparison.fixed.length} fixed, ${comparison.absent.length} removed/skipped, ${comparison.flaky.length} flaky`);
     return comparison;
   } finally {
