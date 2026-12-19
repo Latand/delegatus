@@ -2989,10 +2989,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const admissionReads = useRef(new Map<string, { controller: AbortController; result: Promise<RuntimeAdmissionLookup> }>());
   const admissionReadTimes = useRef(new Map<string, number>());
   const admissionRows = useRef(payloadRows);
-  const admissionReadActive = useRef(operationReadsActive);
+  // A negative answer before hydration would skip recording the refusal
+  // on a saved attachment and leave the original attempt permanently locked.
+  const admissionActive = operationReadsActive && payloadHydrated;
+  const admissionReadActive = useRef(admissionActive);
   useLayoutEffect(() => {
     admissionRows.current = payloadRows;
-    admissionReadActive.current = operationReadsActive;
+    admissionReadActive.current = admissionActive;
   });
   const applyAdmissionAnswer = async (key: string, answer: RuntimeAdmissionLookup, current: () => boolean) => {
     if (!current()) return answer;
@@ -3134,7 +3137,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       held.clear();
       admissionReadTimes.current.clear();
     };
-    if (!operationReadsActive) { releaseAll(); return; }
+    if (!admissionActive) { releaseAll(); return; }
     const pass = () => {
       if (documentHidden()) return;
       for (const key of unresolvedAdmissionKeysRef.current()) void readAdmissionBackRef.current(key);
@@ -3144,7 +3147,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     pass();
     const timer = setInterval(pass, admissionTiming.admissionObservationIntervalMs ?? OPERATION_RECONCILE_GRACE_MS);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisibility); releaseAll(); };
-  }, [cardId, operationReadsActive, admissionTiming.admissionObservationIntervalMs]);
+  }, [cardId, admissionActive, admissionTiming.admissionObservationIntervalMs]);
   useEffect(() => {
     if (!operationReadsActive) return;
     for (const key of unresolvedAdmissionKeysRef.current()) void readAdmissionBackRef.current(key);
@@ -3380,8 +3383,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       const queued = readOutbox(cardId).find(entry => entry.id === row.ref.key);
       if (queued) {
         outboxKeys.current.add(row.ref.key);
-        // Keep reload's original-operation fence until an explicit safe retry.
-        updateOutbox(cardId, row.ref.key, { needsReattach: undefined });
+        // Only a restored, refused envelope can re-enable the bubble's retry.
+        // The dispatcher still claims the original durable attempt on click.
+        const retryable = row.retry === "resend" && row.envelope && row.refusal && !row.operationId
+          && queued.state === "failed" && !queued.deliveryUncertain && !queued.operationId && !queued.deliveryReceipt;
+        updateOutbox(cardId, row.ref.key, { needsReattach: undefined,
+          ...(retryable ? { originalOperationOnly: undefined } : {}) });
       }
     }
     persistPendingDeliveries(next);
