@@ -9,6 +9,8 @@ import { productionDomainDependencies, viewerMcpBindings } from "./bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { historyOwnerRun } from "@/lib/externalRelay/ownerHistory.caller.fixture";
 import { McpPageCursorStore } from "./pageCursors";
+import { ownerChatDouble } from "@/lib/externalRelay/ownerChats.fixture";
+import { ownerChatKey, ownerChatProduction } from "@/lib/externalRelay/ownerChats";
 
 test("history always observes fresh data, never reads or writes receipts even with an explicit key", async () => {
   let calls = 0;
@@ -151,4 +153,46 @@ test("binding posts only fixed arguments and caller capability; live Telegram re
     finally { end(); }
     await live.relay_owner_history({ action: "groups" }); expect(seen).toHaveLength(2);
   } finally { if (original === undefined) delete process.env[VIEWER_SPAWN_CAPABILITY_ENV]; else process.env[VIEWER_SPAWN_CAPABILITY_ENV] = original; }
+});
+
+test("C5–C7 through the MCP tool and the Viewer route: a fence that is off is named, an open one reaches Celestia once per key", async () => {
+  const double = await ownerChatDouble();
+  let listed: string[] = [];
+  const spies = [spyOn(ownerHistoryProduction, "switches").mockReturnValue({ owner_tools: true }),
+    spyOn(ownerHistoryProduction, "relays").mockReturnValue([double.relay]),
+    spyOn(ownerHistoryProduction, "timeZone").mockReturnValue("UTC"),
+    spyOn(ownerChatProduction, "descriptorFeatures").mockImplementation(async () => listed)];
+  setCallerConversationResolverForTests(() => "conversation_worker");
+  const control = { post: async (route: string, body: unknown) => {
+    const response = await POST(new NextRequest(`http://127.0.0.1${route}`, { method: "POST",
+      headers: { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) }, body: JSON.stringify(body) }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    return response.json();
+  } };
+  try {
+    const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
+    const save = { action: "memory_save", chat: "-101", clientRequestId: "mcp-save", kind: "searchable", title: "Synthetic title", content: "Synthetic note", topicId: 3 };
+    for (const [args, fence] of [[{ action: "private_chats" }, "relay_owner_clone_private"], [{ action: "business_chats" }, "relay_owner_business"],
+      [save, "relay_owner_memory"]] as const) {
+      expect(await service.callTool("relay_owner_history", args)).toMatchObject({ ok: true, available: false, reason: "fence_off", fence });
+    }
+    expect(double.state.requests).toBe(0);
+    listed = ["relay_owner_clone_private", "relay_owner_business", "relay_owner_memory"];
+    expect(await service.callTool("relay_owner_history", save)).toMatchObject({ ok: true, available: true, status: "saved", topicId: 3 });
+    expect(await service.callTool("relay_owner_history", save)).toMatchObject({ ok: true, available: true, status: "saved" });
+    expect(double.state.effects).toBe(1);
+    expect(double.state.exchanges.at(-1)!.body).toMatchObject({ write_key: ownerChatKey("memory_save", "conversation_worker", "-101", "mcp-save"), topic_id: 3 });
+    const chats = await service.callTool("relay_owner_history", { action: "private_chats", limit: 2 });
+    expect(chats).toMatchObject({ ok: true, available: true, chats: [{ chat: "701" }, { chat: "702" }] });
+    if (!chats.ok || typeof chats.nextCursor !== "string") throw new Error("missing MCP cursor");
+    expect(await service.callTool("relay_owner_history", { action: "private_chats", limit: 2, cursor: chats.nextCursor }))
+      .toMatchObject({ ok: true, available: true, chats: [{ chat: "703" }], nextCursor: null });
+    expect(await service.callTool("relay_owner_history", { action: "memory_list", chat: "-101", since: "2026-12-18T00:00:00Z" }))
+      .toMatchObject({ ok: false, code: "invalid_arguments" });
+  } finally {
+    setCallerConversationResolverForTests(null);
+    for (const spy of spies) spy.mockRestore();
+    await double.close();
+  }
 });

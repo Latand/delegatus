@@ -6491,11 +6491,17 @@ async function relayClones(args: McpToolArgs, control: ViewerControlDependencies
 
 async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDependencies, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   if (ownerRelayCaller(dependencies)) throw new McpToolRefusal("Group history cannot be read while answering in Telegram.", { code: "owner_history_refused" });
-  if (ownerHistoryFilterKeys.some(key => args[key] !== undefined)
-    && (args.action !== "messages" || !ownerHistoryFiltersSchema.safeParse(args).success)) {
-    throw new McpToolRefusal("Use valid filters on action messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
+  // Memory actions take topicId alone; message reads take every filter.
+  const memory = typeof args.action === "string" && args.action.startsWith("memory_");
+  const filterKeys = memory ? ownerHistoryFilterKeys.filter(key => key !== "topicId") : ownerHistoryFilterKeys;
+  if (filterKeys.some(key => args[key] !== undefined)
+    && (!["messages", "private_messages"].includes(String(args.action)) || !ownerHistoryFiltersSchema.safeParse(args).success)) {
+    throw new McpToolRefusal("Use valid filters on action messages or private_messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
   }
-  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", ...ownerHistoryFilterKeys]
+  // C5–C7 actions; the group history route keeps its own strict arguments.
+  const ownerChat = typeof args.action === "string" && /^(private|business|memory)_/.test(args.action);
+  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", ...ownerHistoryFilterKeys,
+    ...ownerChat ? ["q", "content", "file", "filename", "mimeType", "sendAs", "replyId", "kind", "title", "page", "documentId", "clientRequestId"] : []]
     .filter(key => args[key] !== undefined).map(key => [key, args[key]])) };
   const deadline = Math.min(Date.now() + 30_000, context?.deadlineAt ?? Infinity);
   for (;;) {
