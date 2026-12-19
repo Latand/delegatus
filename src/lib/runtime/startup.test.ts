@@ -7170,8 +7170,11 @@ test("D1 records the seat cut before reaping a proven-dead Claude host's survivi
   const native = await orphanWriterTree();
   const nativeIdentity = native.engine;
   const entry = registry.readOnlySnapshot().entries[`claude:${sessionId}`]!;
+  /* Automatic Claude retirement needs whole-tree custody: the engine ran in
+     its own agent scope, which systemd has already collected. */
   registry.upsert({ ...entry, claimOwner: `structured-host:${JSON.stringify({ pid: 2_000_000_001, startIdentity: "dead-viewer" })}`,
-    structuredHost: { ...entry.structuredHost!, process: nativeIdentity } });
+    structuredHost: { ...entry.structuredHost!, process: nativeIdentity,
+      scope: { unit: "delegatus-agent-seat-before-reap.scope", bootEpoch: nativeIdentity.bootEpoch ?? null } } });
   expect(registry.recordStructuredTerminationSurvivors(key, nativeIdentity, [native.tool])).toBeTrue();
   native.child.kill("SIGTERM");
   await waitFor(() => !native.engineAlive(), 5_000);
@@ -7187,7 +7190,7 @@ test("D1 records the seat cut before reaping a proven-dead Claude host's survivi
     adoptClaude: (store, optionsFor, env, shouldAdopt, processed, hooks) => adoptClaudeRegistryHosts(store, optionsFor,
       { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, shouldAdopt, processed, {
         ...hooks,
-        orphanStop: { signal: (identity, signal) => {
+        orphanStop: { scopeLoadState: async () => "not-found", signal: (identity, signal) => {
           reaping.cuts ??= cuts();
           process.kill(identity, signal);
         } },
