@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>A lesson from one fix helps the next Builder avoid the same bug on a new task.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Builders bring relevant lessons from past fixes into new tasks, so you repeat fewer corrections. Hand off a task, and agents build and review it.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Delegatus short film" src="media/film-en.mp4"></video>
@@ -62,7 +62,7 @@
       <ol id="chapters" hidden>
         <li><button type="button" data-start="0">Set up the Orchestrator</button></li>
         <li><button type="button" data-start="11.167">Split work on the Board</button></li>
-        <li><button type="button" data-start="21.483">Legatus picks where to search</button></li>
+        <li><button type="button" data-start="21.483">A delegated search choice</button></li>
         <li><button type="button" data-start="36.567">Build and review</button></li>
         <li><button type="button" data-start="57.067">Nobody has to chase the report</button></li>
         <li><button type="button" data-start="68.583">Verified report and merge</button></li>
@@ -70,39 +70,39 @@
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>What you can hand off to Delegatus</h2>
+      <h2>Where Delegatus cuts out the manual work</h2>
       <article>
-        <h3>Keeping branches ready to merge</h3>
-        <p>In the Delegatus project, agents test compatible changes together and isolate failures. Auto-merge brings branches up to date. A separate Reviewer checks conflict resolutions.</p>
+        <h3>Ready pull requests clear routine conflicts for you</h3>
+        <p>With auto-merge on, ready branches stay current and a separate Reviewer checks conflict fixes. On Delegatus itself, compatible pull requests test together to isolate failures.</p>
       </article>
       <article>
-        <h3>Checking exactly what gets merged</h3>
-        <p>Pick Codex to review Claude’s changes in a fresh session. Auto-merge stops if the branch no longer matches the exact version in the queue.</p>
+        <h3>Fresh eyes in review, and a stop on stray pushes</h3>
+        <p>Pick Codex to check Claude’s changes with a new Reviewer each round. Auto-merge lands the exact queued version and halts if an unexpected push alters the branch.</p>
       </article>
       <article>
-        <h3>Watching for stalled tasks</h3>
-        <p>The Tick checks progress without spending tokens. A stall can wake the Orchestrator. Some tasks resume after Delegatus restarts or a usage limit resets.</p>
+        <h3>Work keeps moving while nobody watches</h3>
+        <p>The Tick checks open work without spending tokens and wakes the Orchestrator on stalls. Interrupted tasks resume after Delegatus restarts or limits reset, until retries run out.</p>
       </article>
       <article>
-        <h3>Cleaning up your agents’ rules</h3>
-        <p>The Curator combines duplicate rules and retires outdated advice for each role.</p>
+        <h3>Agent rules stay pruned without your upkeep</h3>
+        <p>Lessons stay separated by role, so Builders see rules for their work. The Curator combines duplicate rules and retires outdated ones to keep the list useful.</p>
       </article>
       <details>
         <summary>Compare with Claude Code Review</summary>
         <div class="sources">
-          <h3>What gets a second look after a fix?</h3>
-          <p><strong>Delegatus</strong> A fresh Reviewer checks the entire change.</p>
-          <p><a href="https://code.claude.com/docs/en/code-review-pull-requests#what-a-later-review-covers">Claude Code Review</a> An automatic follow-up focuses on the latest edits. You can request a full review.</p>
+          <h3>Follow-up review after a fix</h3>
+          <p><strong>Delegatus</strong> Each new review round gives a fresh Reviewer the whole change.</p>
+          <p><a href="https://code.claude.com/docs/en/code-review-pull-requests#what-a-later-review-covers">Claude Code Review</a> Automatic follow-ups focus on edits since the last review. Request a full review with a comment.</p>
         </div>
       </details>
     </section>
     <section class="interface" id="board">
       <div class="wrap">
-        <div class="section-head"><h2>See what’s holding up work</h2><p>Agents are testing refunds. The invoice migration is on hold until finance confirms the rounding rule for the new ledger.</p></div>
-        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with refund tests in progress and two tasks waiting on finance and merchants.">
+        <div class="section-head"><h2>See what’s holding up work</h2><p>Track live runs and blockers on one screen. Four tasks move ahead in parallel, and the Waiting column flags invoice migration on hold for finance.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with four tasks in progress and two tasks in Waiting depending on finance and merchants.">
       </div>
     </section>
-    <section class="install" id="install"><div class="wrap section-head"><div><h2>Start with one real bug</h2><p>Install Delegatus on your machine in two commands. Hand the Orchestrator a reproducible bug and ask for a fix with a test.</p></div>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Start with one real bug</h2><p>Launch Delegatus locally in two commands. Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.</p></div>
       <pre><code>bun add -g delegatus-cli
 delegatus</code></pre></div>
     </section>

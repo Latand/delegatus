@@ -69,11 +69,11 @@ video::cue { font: 16px "Geologica", sans-serif }
   display: grid;
   grid-template-columns: 36% 1fr;
   gap: 4%;
-  padding: 40px 0;
+  padding: 34px 0;
   border-top: 1px solid var(--edge);
 }
 .merge h3 { font: 560 22px/1.32 var(--display); letter-spacing: -.035em; text-wrap: balance }
-.merge p { line-height: 1.45; text-wrap: pretty; max-width: 66ch }
+.merge p { line-height: 1.45; text-wrap: pretty; max-width: 74ch }
 .merge details { border-top: 1px solid var(--edge); color: var(--muted); font-size: 16px }
 .merge summary { cursor: pointer; padding: 16px 0; width: fit-content }
 .sources { grid-template-columns: 26% 30% 1fr; padding: 10px 0 16px }
