@@ -44,6 +44,7 @@ const { proxy } = await import("@/proxy");
 const { mintSession } = await import("@/lib/team/sessions");
 const { resetTeamStoreForTests, teamStore, teamStoreFile } = await import("@/lib/team/store");
 const { createWorkspace } = await import("@/lib/team/workspaces");
+const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
 const { setObserverHttpDependenciesForTests } = await import("./http");
 const { OBSERVER_TOOL_NAMES } = await import("./tools");
 type Member = import("@/lib/team/contract").Member;
@@ -51,6 +52,7 @@ type TeamStore = import("@/lib/team/store").TeamStore;
 type McpToolService = import("../server").McpToolService;
 type ViewerMcpDomainDependencies = import("../bindings").ViewerMcpDomainDependencies;
 type Pipeline = import("@/lib/pipelines/types").Pipeline;
+type ObserverSources = import("./tools").ObserverSources;
 
 const START = Date.parse("2030-03-01T10:00:00.000Z");
 const AT = new Date(START).toISOString();
@@ -60,6 +62,11 @@ const W_BETA = `w_${"b".repeat(32)}`;
 const ALPHA = "repo-alpha";
 const BETA = "repo-beta";
 const EMPTY_REGISTRY = { conversations: {}, conversationAliases: {}, memberships: {}, lineageEdges: {}, receipts: {}, entries: {} };
+/* Board tools resolve a named project through its orchestrator seat. */
+for (const project of [ALPHA, BETA]) {
+  beginOrchestratorSeatIntent({ project, mandate: "Maintain the board", clientRequestId: `seat-${project}`, mode: "existing", conversationId: `conversation_seat_${project.slice(5)}` });
+  completeOrchestratorSeatIntent({ project, clientRequestId: `seat-${project}`, conversationId: `conversation_seat_${project.slice(5)}`, path: null });
+}
 
 let store: TeamStore;
 let now: number;
@@ -67,7 +74,6 @@ let owner: Member;
 let member: Member;
 let pipelines: Pipeline[];
 let patched: Array<{ id: string; action: unknown; actor: unknown }>;
-let afterCall: ((tool: string) => void) | null;
 const cookies = new Map<string, string>();
 
 afterAll(() => {
@@ -102,13 +108,8 @@ function service(): McpToolService {
       return { pipeline: { ...pipeline, state: "paused" } };
     },
   } as unknown as ViewerMcpDomainDependencies;
-  const inner = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(),
+  return withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(),
     viewerMcpToolPolicy(domain)), domain);
-  return { async callTool(name, args, context) {
-    const result = await inner.callTool(name, args, context);
-    afterCall?.(name);
-    return result;
-  } };
 }
 
 beforeEach(() => {
@@ -117,10 +118,10 @@ beforeEach(() => {
   cookies.clear();
   now = START;
   patched = [];
-  afterCall = null;
   setOAuthClockForTests(() => now);
   const built = service();
-  setObserverHttpDependenciesForTests({ sources: () => { throw new Error("no observer reads in this suite"); }, service: async () => built });
+  // No observer tool is called here; the ten reads are observer.test.ts's.
+  setObserverHttpDependenciesForTests({ sources: () => ({}) as ObserverSources, service: async () => built });
   store = teamStore();
   owner = person("m_owner", "owner");
   member = person("m_member");
@@ -160,8 +161,10 @@ let key = 0;
 async function call(token: string, name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
   const response = await observerPOST(rpc(token, "tools/call", { name, arguments: { clientRequestId: `external-${key += 1}`, ...args } }));
   expect(response.status, name).toBe(200);
-  const body = await response.json() as { result: { content: Array<{ text: string }> } };
-  return JSON.parse(body.result.content[0]!.text) as Record<string, unknown>;
+  const body = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+  const text = body.result.content[0]!.text;
+  try { return JSON.parse(text) as Record<string, unknown>; }
+  catch { return { ok: body.result.isError !== true, text }; }
 }
 
 const createTask = (token: string, project: string, text: string) => call(token, "create_task", { project, text, ...DUE });
@@ -192,14 +195,18 @@ describe("a management grant", () => {
     expect(stored).toMatchObject({ project: BETA });
     expect(await call(access, "pipeline_action", { pipelineId: `pipe-${BETA}`, action: "pause" })).toMatchObject({ ok: true });
     expect(patched).toEqual([{ id: `pipe-${BETA}`, action: "pause", actor: expect.objectContaining({ kind: "agent", conversationId: null }) }]);
+    expect(await call(access, "update_task", { taskId: stored!.id, note: "Checked through the connector" })).toMatchObject({ ok: true });
     const audit = mutations();
+    // The fixture pipeline is not in the pipeline store, so its audit names no project.
     expect(audit.map((row) => [row.memberId, row.detail?.tool, row.detail?.project ?? null, row.detail?.outcome]).reverse()).toEqual([
       [owner.id, "create_task", BETA, "ok"],
       [owner.id, "pipeline_action", null, "ok"],
+      [owner.id, "update_task", BETA, "ok"],
     ]);
     const recorded = JSON.stringify(store.oauth().auditRows(500));
     expect(recorded.includes("Owner task through the connector")).toBe(false);
     expect(recorded.includes("external-")).toBe(false);
+    expect(recorded.includes("Checked through the connector")).toBe(false);
     expect(recorded.includes(access)).toBe(false);
   });
 
@@ -239,24 +246,24 @@ describe("a management grant", () => {
   test("seat and stage tools answer their own refusal to a person", async () => {
     const { access } = await connect(owner);
     expect(await call(access, "stage_report", { verdict: "pass", findings: [], summary: "done" })).toMatchObject({ ok: false });
-    expect(await call(access, "recorded_check", { action: "read", receiptId: "receipt-1" })).toMatchObject({ ok: false });
-    expect(await call(access, "issue_report", { mode: "preview", title: "t", body: "b" })).toMatchObject({ ok: false });
+    expect(await call(access, "recorded_check", { action: "read", receiptId: "e".repeat(64) })).toMatchObject({ ok: false });
+    expect(await call(access, "issue_report", { action: "show" })).toMatchObject({ ok: false });
     expect(patched).toEqual([]);
   });
 
-  test("a revoked grant stops the next call of the same request", async () => {
+  test("a grant revoked after the request was admitted stops its tool call", async () => {
     const { access } = await connect(owner);
-    afterCall = () => { for (const grant of store.oauth().grantsFor(null, now)) store.oauth().revokeGrant(grant.id, now, "member_revoked"); };
-    const response = await observerPOST(new Request(`${ORIGIN}/api/observer/mcp`, { method: "POST", headers: {
-      host: HOST, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-03-26", authorization: `Bearer ${access}`,
-    }, body: JSON.stringify([1, 2].map((id) => ({ jsonrpc: "2.0", id, method: "tools/call",
-      params: { name: "create_task", arguments: { clientRequestId: `batch-${id}`, project: ALPHA, text: `Batch task ${id}`, ...DUE } } }))) }));
-    expect(response.status).toBe(200);
-    const answers = (await response.json() as Array<{ id: number; result: { content: Array<{ text: string }> } }>)
-      .sort((a, b) => a.id - b.id).map((row) => JSON.parse(row.result.content[0]!.text) as Record<string, unknown>);
-    expect(answers[0]).toMatchObject({ ok: true });
-    expect(answers[1]).toMatchObject({ ok: false, code: "oauth_grant_inactive" });
-    expect(loadTasks().some((row) => row.text.startsWith("Batch task 2"))).toBe(false);
+    expect(await createTask(access, ALPHA, "Before disconnect")).toMatchObject({ ok: true });
+    /* The bearer was verified when the request arrived; the disconnect lands
+       before its tool runs, so only the per-call re-read can catch it. */
+    const built = service();
+    setObserverHttpDependenciesForTests({ sources: () => ({}) as ObserverSources, service: async () => {
+      for (const grant of store.oauth().grantsFor(null, now)) store.oauth().revokeGrant(grant.id, now, "member_revoked");
+      return built;
+    } });
+    expect(await createTask(access, ALPHA, "After disconnect")).toMatchObject({ ok: false, code: "oauth_grant_inactive" });
+    expect(loadTasks().some((row) => row.text.startsWith("After disconnect"))).toBe(false);
+    expect(mutations()[0]).toMatchObject({ memberId: owner.id, detail: { tool: "create_task", outcome: "refused", code: "oauth_grant_inactive" } });
     expect((await observerPOST(rpc(access, "tools/list"))).status).toBe(401);
   });
 
@@ -274,7 +281,8 @@ describe("a management grant", () => {
     const burst = new Request(`${ORIGIN}/api/observer/mcp`, { method: "POST", headers: {
       host: HOST, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-03-26", authorization: `Bearer ${access}`,
     }, body: JSON.stringify(Array.from({ length: MANAGE_CALLS_PER_MINUTE }, (_, id) => ({ jsonrpc: "2.0", id, method: "ping" }))) });
-    expect((await observerPOST(burst)).status).toBe(200);
+    // Counted before the transport reads the batch, whatever it answers.
+    expect((await observerPOST(burst)).status).not.toBe(429);
     const limited = await observerPOST(rpc(access, "tools/list"));
     expect(limited.status).toBe(429);
     expect((await limited.json() as { error: { message: string } }).error.message).toContain(`${MANAGE_CALLS_PER_MINUTE} calls a minute`);

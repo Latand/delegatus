@@ -196,9 +196,17 @@ function grantStillManages({ store, records, grant, origin }: ManagedCall): stri
   return null;
 }
 
-/** The project a call names or answers about, for the audit; never another argument. */
-function auditedProject(args: Record<string, unknown>, result: McpToolResult | null): string | null {
-  const named = typeof args.project === "string" ? args.project : result?.ok && typeof result.project === "string" ? result.project : null;
+/** The project a mutation names, answers about, or reaches through the task
+    or pipeline it names, for the audit; no other argument is recorded. */
+async function auditedProject(args: Record<string, unknown>, result: McpToolResult | null): Promise<string | null> {
+  const answered = (value: unknown) => value && typeof value === "object" && typeof (value as { project?: unknown }).project === "string"
+    ? (value as { project: string }).project : null;
+  let named = typeof args.project === "string" ? args.project
+    : result?.ok ? answered(result) ?? answered(result.task) ?? answered(result.pipeline) : null;
+  try {
+    if (!named && typeof args.pipelineId === "string") named = (await import("@/lib/pipelines/store")).findPipelineRecord(args.pipelineId)?.project ?? null;
+    if (!named && typeof args.taskId === "string") named = (await import("@/lib/tasks/store")).taskSelectionSource()?.read(args.taskId)?.project ?? null;
+  } catch { /* An unreadable store costs the audit its project, never the call. */ }
   return named ? named.slice(0, 200) : null;
 }
 
@@ -212,25 +220,28 @@ function managedService(service: McpToolService, call: ManagedCall): McpToolServ
   return { async callTool(name, args, context) {
     const started = performance.now();
     const mutating = VIEWER_TOOL_NAMES.has(name) && isMutatingMcpTool(name as McpToolName);
-    const audit = (outcome: "ok" | "refused" | "failed", result: McpToolResult | null) => records.audit(mutating ? "mutation" : "call", oauthNow(), {
-      grantId: grant.id, clientId: grant.clientId, memberId: grant.memberId,
-      detail: { tool: name, outcome, ...(mutating ? { project: auditedProject(args, result) } : {}),
-        ...(result && !result.ok ? { code: result.code } : {}), ms: Math.round(performance.now() - started) },
-    });
+    const audit = async (outcome: "ok" | "refused" | "failed", result: McpToolResult | null) => {
+      const ms = Math.round(performance.now() - started);
+      const project = mutating ? await auditedProject(args, result) : null;
+      records.audit(mutating ? "mutation" : "call", oauthNow(), {
+        grantId: grant.id, clientId: grant.clientId, memberId: grant.memberId,
+        detail: { tool: name, outcome, ...(mutating ? { project } : {}), ...(result && !result.ok ? { code: result.code } : {}), ms },
+      });
+    };
     const lapsed = grantStillManages(call);
     if (lapsed) {
       const refused: McpToolResult = { ok: false, toolName: name, clientRequestId: typeof args.clientRequestId === "string" ? args.clientRequestId : null,
         replayed: false, code: "oauth_grant_inactive", error: lapsed, retryable: false };
-      audit("refused", refused);
+      await audit("refused", refused);
       return refused;
     }
     let result: McpToolResult;
     try { result = await service.callTool(name, args, context); }
     catch (error) {
-      audit("failed", null);
+      await audit("failed", null).catch(() => undefined);
       throw error;
     }
-    audit(result.ok ? "ok" : "refused", result);
+    await audit(result.ok ? "ok" : "refused", result);
     return result;
   } };
 }
