@@ -775,7 +775,13 @@ test("held pending cursors let the real controller idle and release one successo
   try {
     await controller.tick();
     expect(controller.idle()).toBe(true);
-    expect(cycles).toBe(1);
+    // Provisioning can request one trailing cycle. A settled hold must idle
+    // after a single poll with no further wakeups.
+    expect(cycles).toBeLessThanOrEqual(2);
+    const settled = cycles;
+    await controller.poll();
+    expect(cycles).toBe(settled + 1);
+    expect(controller.idle()).toBe(true);
     expect(h.spawnInputs).toHaveLength(0);
     expect(heartbeats.at(-1)?.state).toBe("idle");
     held = false;
@@ -951,7 +957,6 @@ test("reserved activation rechecks update admission after waiting for the mutati
 test("pipeline account admission retains reserved custody without parking or consuming a new launch key", async () => {
   const h = harness();
   const drain = await import("@/lib/selfUpdate/drain");
-  const mutation = await import("@/lib/accounts/accountMutation");
   const clientModule = await import("@/lib/runtime/client");
   const spawnModule = await import("@/lib/runtime/structuredSpawn");
   const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "legacy-held-admission.json"));
@@ -974,21 +979,16 @@ test("pipeline account admission retains reserved custody without parking or con
   const keys: string[] = [];
   h.ports.drainHold = ports.drainHold;
   h.ports.spawnAgent = (input, reserve) => { keys.push(input.clientAttemptId); return ports.spawnAgent(input, reserve); };
-  let resume!: () => void, entered!: () => void, queued!: () => void;
-  const acquired = new Promise<void>(r => { entered = r; });
-  const gate = new Promise<void>(r => { resume = r; });
-  const waiting = new Promise<void>(r => { queued = r; });
-  const nativeLock = mutation.withAccountMutationLockAsync;
-  let locking: Promise<void> | undefined;
-  let ticking: ReturnType<typeof tickPipelines> | undefined;
-  let lock: ReturnType<typeof spyOn<typeof mutation, "withAccountMutationLockAsync">> | undefined;
+  // Start the drain after account selection, at the actual registry writer.
+  const begin = registry.beginSpawnRequestAsync.bind(registry);
+  const admission = spyOn(registry, "beginSpawnRequestAsync").mockImplementationOnce((...args) => {
+    drain.writeDrain(drain.drainFile(), { id: "legacy-admission", target: "a".repeat(40), since: h.ports.now(), until: 0, persistent: true });
+    return begin(...args);
+  });
   try {
     await create(h.ports); await tickPipelines([], h.ports);
-    locking = nativeLock(async () => { entered(); await gate; }); await acquired;
-    lock = spyOn(mutation, "withAccountMutationLockAsync").mockImplementation((...args) => { queued(); return nativeLock(...args); });
-    ticking = tickPipelines([], h.ports); await waiting;
-    drain.writeDrain(drain.drainFile(), { id: "legacy-admission", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
-    resume(); await locking; await ticking;
+    await tickPipelines([], h.ports);
+    expect(admission).toHaveBeenCalledTimes(1);
     expect(spawn).not.toHaveBeenCalled();
     expect(Object.values(registry.readOnlySnapshot().receipts)).toHaveLength(0);
     // Async Git now always drains a reserved activation outside the mutation
@@ -1008,8 +1008,7 @@ test("pipeline account admission retains reserved custody without parking or con
     expect(keys).toHaveLength(2); expect(keys[1]).toBe(keys[0]);
     expect(Object.values(registry.readOnlySnapshot().receipts)).toHaveLength(1);
   } finally {
-    resume?.(); await locking; await ticking;
-    lock?.mockRestore(); resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); gitHead.mockRestore();
+    admission.mockRestore(); resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); gitHead.mockRestore();
     drain.releaseDrain(drain.drainFile(), "legacy-admission"); setAgentRegistryForTests(null);
   }
 });
