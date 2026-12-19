@@ -208,6 +208,32 @@ test("blocked: the first thing holding the wake back is named, in the operator's
   expect(migration.blocker).toContain("accounting import is blocked");
 });
 
+/* Incomplete child discovery stops nothing while checks deliver known work
+   beside it (#5096 review): the panel names it next to the schedule and calls
+   the wake held only when the newest check stopped on it. */
+test("incomplete child discovery is a hold only when the newest check stopped on it", () => {
+  const sourceGap = { source: "children" as const, gap: "discovery-incomplete", since: "2026-09-18T10:00:00.000Z" };
+  const lastRun = (verdict: "wake" | "quiet" | "error") => ({ at: "2026-09-18T11:57:00.000Z", verdict, reasons: [], delivery: null, detail: null });
+  for (const verdict of ["wake", "quiet"] as const) {
+    const reading = read(answer({ lastRun: lastRun(verdict), state: state({ sourceGap, lastWakeAt: "2026-09-18T11:30:00.000Z" }) }));
+    expect(reading.state).toBe("healthy");
+    expect(reading.blocker).toBeNull();
+    expect(reading.status.detail).not.toContain("held");
+    expect(reading.status.detail).toContain("spawned workers partly unverified since 2h ago (discovery-incomplete)");
+  }
+  const stopped = read(answer({ lastRun: lastRun("error"), state: state({ sourceGap }) }));
+  expect(stopped.state).toBe("blocked");
+  expect(stopped.status.detail).toBe("Next wake held: source gap: spawned workers since 2h ago (discovery-incomplete)");
+  expect(read(answer({ state: state({ sourceGap }) })).state).toBe("blocked");
+  // Other child gaps keep holding the harvest whatever the newest check did.
+  const ledger = read(answer({ lastRun: lastRun("wake"), state: state({ sourceGap: { ...sourceGap, gap: "ledger-gap" } }) }));
+  expect(ledger.blocker).toBe("source gap: spawned workers since 2h ago (ledger-gap)");
+  const uk = seatTickReading({ answer: answer({ lastRun: lastRun("quiet"), state: state({ sourceGap }) }), failed: false }, NOW,
+    ((key: MessageKey, params?: Record<string, string | number>) => translate("uk", key, params)) as never);
+  expect(uk.blocker).toBeNull();
+  expect(uk.status.detail).toContain("запущені воркери: перевірено не повністю");
+});
+
 test("repeated failed checks take precedence over an older source gap", () => {
   const reading = read(answer({
     checkErrorAlarm: { since: "2026-09-18T11:50:00.000Z", detail: "the project check exceeded its deadline" },

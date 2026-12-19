@@ -589,6 +589,9 @@ export interface SeatChildrenAnchor {
 export interface SeatChildrenPage {
   file: RegistryFile;
   keys: string[];
+  /** Each key's `row_order`, so a reader cut inside the page can resume
+      after the last edge it covered. */
+  orders?: number[];
   /** The anchor to continue from. Null only when nothing has been read yet. */
   after: SeatChildrenAnchor | null;
   /** High water captured with this page, including during historical bootstrap. */
