@@ -227,7 +227,7 @@ export async function checkForUpdate({ repo, remote, branch, installed: installe
     const autoSha = green?.auto ? await newestGreen(candidates, green.auto) ?? null : undefined;
     const [available, range, autoTarget] = await Promise.all([
       readRevision(repo, target), updateRange(repo, base, target, target === tip ? behindAll : undefined),
-      autoSha ? readRevision(repo, autoSha) : autoSha,
+      typeof autoSha === "string" ? readRevision(repo, autoSha) : autoSha,
     ]);
     return {
       ok: true,
