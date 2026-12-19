@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { withAgentConfigSandbox } from "../src/lib/runtime/agentConfigSandbox";
 import { applyClaudeSpawnPolicy } from "../src/lib/agent/spawnPolicy";
 import { agentCodexPublicationPolicy } from "../src/lib/git/agentPublicationIdentity";
-import { git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
+import { git, MergeBatch, commandRunner, laneRunsToCancel, report, type CommandRunner, type WorkflowRun } from "./merge-batch";
 import { batchView, cleanupBatchFixtures, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, seedRealTrustedPrivacyFiles, realBodyPrivacyRunner, seedTrustedPrivacyFiles, trustedPrivacyRunner } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
@@ -410,4 +410,81 @@ test("the real main scanner publishes a healthy remainder with a stale branch ho
   }
   expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).toContain("scripts");
+});
+
+const workflow = (name: string) => `.github/workflows/${name}.yml`;
+
+test("only active non-privacy runs for the carried head on the member's own branch are cancelled", () => {
+  const head = "a".repeat(40), newer = "b".repeat(40), lane = { branch: "pipeline/task-0001", head };
+  const run = (id: number, status: string, path: unknown, extra: Partial<WorkflowRun> = {}): WorkflowRun =>
+    ({ id, status, path, head_sha: head, head_branch: lane.branch, ...extra });
+  expect(laneRunsToCancel([
+    run(1, "queued", workflow("bun-runtime")),
+    run(2, "in_progress", workflow("platform-tests")),
+    run(3, "waiting", `${workflow("macos-app")}@refs/pull/1/merge`),
+    run(4, "pending", workflow("docker-image")),
+    run(5, "requested", workflow("memory-selection")),
+    run(1, "queued", workflow("bun-runtime")),
+    // The merge boundary's checks, finished runs, other heads and branches stay.
+    run(6, "queued", workflow("privacy-publication")),
+    run(7, "in_progress", `${workflow("privacy-tracker-audit")}@refs/heads/main`),
+    run(8, "completed", workflow("bun-runtime")),
+    run(9, "queued", workflow("bun-runtime"), { head_sha: newer }),
+    run(10, "queued", workflow("bun-runtime"), { head_branch: "pipeline/task-0002" }),
+    // A run whose workflow or identity cannot be read is kept.
+    run(11, "queued", undefined),
+    run(12, "queued", "dynamic/pages/pages-build-deployment"),
+    run(0, "queued", workflow("bun-runtime")),
+    { ...run(13, "queued", workflow("bun-runtime")), id: "13" },
+  ], lane)).toEqual([1, 2, 3, 4, 5]);
+  expect(laneRunsToCancel([], lane)).toEqual([]);
+});
+
+test("publishing the batch cancels its members' lane runs before the batch PR opens", async () => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "good"), b = f.addPr(13, "b.txt", "good");
+  const runs = [
+    { id: 101, status: "queued", path: workflow("bun-runtime"), head_sha: a, head_branch: "topic-12" },
+    { id: 102, status: "in_progress", path: workflow("platform-tests"), head_sha: a, head_branch: "topic-12" },
+    { id: 103, status: "queued", path: workflow("privacy-publication"), head_sha: a, head_branch: "topic-12" },
+    { id: 104, status: "completed", path: workflow("docker-image"), head_sha: a, head_branch: "topic-12" },
+    { id: 105, status: "queued", path: workflow("macos-app"), head_sha: b, head_branch: "topic-13" },
+    { id: 106, status: "queued", path: workflow("linux-app"), head_sha: b, head_branch: "topic-13" },
+    { id: 107, status: "queued", path: workflow("bun-runtime"), head_sha: a, head_branch: "topic-77" },
+  ];
+  f.workflowRuns.push(...runs.map(run => ({ ...run })));
+  // One run finishes between the read and the cancel; the publication goes on.
+  f.refusedCancels.add(106);
+  await f.batch.build(`12@${a},13@${b}`);
+  const state = await f.batch.land();
+
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  const cancels = f.calls.filter(args => args[0] === "api" && args[1]?.endsWith("/cancel"));
+  expect(cancels.map(args => args[1])).toEqual([101, 102, 105, 106].map(id => `repos/example/fixture/actions/runs/${id}/cancel`));
+  const created = f.calls.findIndex(args => args[0] === "pr" && args[1] === "create");
+  expect(created).toBeGreaterThan(f.calls.indexOf(cancels.at(-1)!));
+  expect(f.workflowRuns.filter(run => run.status !== "completed" || run.conclusion === "cancelled")
+    .map(run => [run.id, run.conclusion ?? run.status])).toEqual([[101, "cancelled"], [102, "cancelled"], [103, "queued"], [105, "cancelled"], [106, "queued"], [107, "queued"]]);
+  expect(state.laneRunCancellations).toHaveLength(1);
+  expect(state.laneRunCancellations![0]!.tip).toBe(state.published!);
+  expect(state.laneRunCancellations![0]!.lanes).toEqual([
+    { number: 12, head: a, cancelled: [101, 102], notCancelled: [] },
+    { number: 13, head: b, cancelled: [105], notCancelled: [106] },
+  ]);
+  expect(report(state)).toContain(`Lane runs cancelled at publication of ${state.published}:\n- #12@${a}: 2 cancelled\n- #13@${b}: 1 cancelled, 1 not cancelled (106)`);
+});
+
+test("lane runs that cannot be read never stop the batch publication", async () => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "good");
+  f.workflowRuns.push({ id: 201, status: "queued", path: workflow("bun-runtime"), head_sha: a, head_branch: "topic-12" });
+  f.setUnreadableRuns(true);
+  await f.batch.build(`12@${a}`);
+  const state = await f.batch.land();
+
+  expect(state.rows.map(row => row.status)).toEqual(["merged"]);
+  expect(f.calls.some(args => args[1]?.endsWith("/cancel"))).toBeFalse();
+  expect(f.workflowRuns[0]!.status).toBe("queued");
+  expect(state.laneRunCancellations![0]!.lanes).toEqual([{ number: 12, head: a, cancelled: [], notCancelled: [], unread: true }]);
+  expect(report(state)).toContain(`- #12@${a}: runs could not be read`);
 });

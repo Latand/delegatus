@@ -50,6 +50,7 @@ concurrency:
 jobs:
   # Journal startup and large-history handoff under the image interpreter.
   journal-startup:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     name: Journal startup
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -129,6 +130,7 @@ jobs:
   # runs here on SQLite 3.39.4 built from the official amalgamation, the 3.39
   # release Apple's build follows (src/lib/state/minimumSqlite.fixture.ts).
   minimum-sqlite:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     name: Minimum macOS SQLite
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -227,6 +229,7 @@ jobs:
             --test-name-pattern 'migrates a version-one|upgrades version two|legacy migration captures|v4 to v5'
 
   scope:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     timeout-minutes: 3
     name: Scope (Windows)
     runs-on: ubuntu-latest
@@ -254,7 +257,7 @@ jobs:
     timeout-minutes: 10
     name: Windows (native)
     needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7

@@ -14,7 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Skipped for a pipeline lane's PR while LANE_PR_CHECKS is privacy-only; the
+  # merge-batch PR that carries the lane to main runs it (docs/batch-branches.md).
   typecheck:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     name: typecheck
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -52,7 +55,7 @@ jobs:
         run: bunx tsc --noEmit
 
   replay:
-    if: github.event_name == 'pull_request'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7

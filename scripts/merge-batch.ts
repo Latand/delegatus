@@ -488,7 +488,30 @@ export type RunState = {
   revalidationExhausted?: true;
   validationHistory?: Pick<Validation, "candidate" | "tip" | "members" | "carried">[];
   testInventories?: { candidate: Candidate; baseline: BatchTestRun; decisions: BatchTestDecision[]; refusal?: string }[];
+  /** Hosted runs on member lanes cancelled once the batch carrying them was pushed. */
+  laneRunCancellations?: LaneRunCancellation[];
 };
+export type LaneRunCancellation = { tip: string; at: string; lanes: { number: number; head: string; cancelled: number[]; notCancelled: number[]; unread?: true }[] };
+export type WorkflowRun = { id?: unknown; status?: unknown; path?: unknown; head_sha?: unknown; head_branch?: unknown };
+
+/** States in which a workflow run still holds or waits for a runner. */
+const ACTIVE_RUN_STATES = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
+/** The merge boundary's own checks keep running on a lane: the merger re-reads
+ * a member's required checks at every republication, and a cancelled privacy
+ * run would read as red there. */
+export const LANE_RUNS_KEPT = new Set([".github/workflows/privacy-publication.yml", ".github/workflows/privacy-tracker-audit.yml"]);
+
+/** The runs a published batch makes redundant: still active, on the member's
+ * own branch, for exactly the head the batch carries, from a workflow other
+ * than the privacy checks. A run whose workflow cannot be named is kept. */
+export function laneRunsToCancel(runs: readonly WorkflowRun[], lane: { branch: string; head: string }): number[] {
+  const ids = runs.filter(run => typeof run.id === "number" && Number.isSafeInteger(run.id) && run.id > 0
+    && run.head_branch === lane.branch && run.head_sha === lane.head
+    && typeof run.status === "string" && ACTIVE_RUN_STATES.has(run.status)
+    && typeof run.path === "string" && run.path.startsWith(".github/workflows/")
+    && !LANE_RUNS_KEPT.has(run.path.replace(/@.*$/, ""))).map(run => run.id as number);
+  return [...new Set(ids)];
+}
 export type CommandResult = { code: number; output: string; report?: string };
 export type CommandRunner = (cwd: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<CommandResult>;
 
@@ -1724,6 +1747,8 @@ export class MergeBatch {
     git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" });
     state.published = state.tip;
     this.save(state);
+    // Before the batch PR's own runs queue, free the runners its members hold.
+    await this.cancelLaneRuns(state, repository);
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
@@ -1736,6 +1761,34 @@ export class MergeBatch {
     }
     this.save(state);
     return true;
+  }
+
+  /** Cancel what the members' own branches still run for the heads this batch
+   * carries: the batch PR runs the full matrix on all of them at once, and
+   * lane runs queued ahead of it held its required checks back. Best effort:
+   * a refusal (a run that finished meanwhile) is recorded and never stops the
+   * publication. */
+  private async cancelLaneRuns(state: RunState, repository: string): Promise<void> {
+    const lanes: LaneRunCancellation["lanes"] = [];
+    for (const row of state.rows.filter(row => row.status === "clean")) {
+      const lane = { branch: row.view.headRefName, head: row.head };
+      const entry: LaneRunCancellation["lanes"][number] = { number: row.number, head: row.head, cancelled: [], notCancelled: [] };
+      lanes.push(entry);
+      let runs: WorkflowRun[];
+      try {
+        const output = await this.gh(["api", `repos/${repository}/actions/runs?branch=${encodeURIComponent(lane.branch)}&head_sha=${lane.head}&per_page=100`,
+          "--paginate", "--jq", ".workflow_runs[] | {id,status,path,head_sha,head_branch}"]);
+        runs = output.split("\n").filter(Boolean).map(line => JSON.parse(line) as WorkflowRun);
+      } catch { entry.unread = true; continue; }
+      for (const id of laneRunsToCancel(runs, lane)) {
+        try {
+          await this.gh(["api", `repos/${repository}/actions/runs/${id}/cancel`, "-X", "POST"]);
+          entry.cancelled.push(id);
+        } catch { entry.notCancelled.push(id); }
+      }
+    }
+    state.laneRunCancellations = [...state.laneRunCancellations ?? [], { tip: state.tip, at: this.now(), lanes }].slice(-MAX_MAIN_REFRESHES - 1);
+    this.save(state);
   }
 
   private async refresh(state: RunState): Promise<boolean> {
@@ -2191,6 +2244,7 @@ export function report(state: RunState): string {
       ...(validation.carried ?? []).map(entry => `  - Carried: main ${entry.main}; tip ${entry.tip}; at ${entry.at}`),
     ]), ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog ?? []),
     ...hostedAttributionReport(state),
+    ...laneRunReport(state),
     ...state.rows.flatMap(row => row.resolutionTests ? [
       "", `Resolution #${row.number}: ${row.resolutionTests.tip}; native main ${row.resolutionTests.main}; per-file comparison:`,
       ...row.resolutionTests.files.map(file => `- ${file}`),
@@ -2204,6 +2258,14 @@ export function report(state: RunState): string {
     ] : []),
     "", "Adapted reviewed detectors:", ...(state.gated?.adapted ?? []).map(entry => `- ${entry.source}: ${entry.file}: ${entry.reason}`),
     "", "Skipped test files:", ...(state.gated?.notApplicable ?? []).map(entry => `- ${entry.source}: ${entry.file}: ${entry.reason}`), ...(state.batch ? ["", state.batch.url] : [])].join("\n");
+}
+
+function laneRunReport(state: RunState): string[] {
+  const latest = state.laneRunCancellations?.at(-1);
+  if (!latest) return [];
+  return ["", `Lane runs cancelled at publication of ${latest.tip}:`, ...latest.lanes.map(lane => `- #${lane.number}@${lane.head}: `
+    + (lane.unread ? "runs could not be read" : `${lane.cancelled.length} cancelled`
+      + (lane.notCancelled.length ? `, ${lane.notCancelled.length} not cancelled (${lane.notCancelled.join(", ")})` : "")))];
 }
 
 function hostedAttributionReport(state: RunState): string[] {

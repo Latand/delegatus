@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   scope:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.scope.outputs.run }}
@@ -44,7 +45,7 @@ jobs:
 
   pack:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (needs.scope.outputs.run == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -93,7 +94,7 @@ jobs:
   build:
     name: Linux app build
     needs: [scope, pack]
-    if: needs.scope.outputs.run == 'true'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (needs.scope.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -150,7 +151,7 @@ jobs:
   smoke:
     name: Linux app smoke (${{ matrix.image }}, ${{ matrix.arch }})
     needs: [scope, build]
-    if: needs.scope.outputs.run == 'true'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (needs.scope.outputs.run == 'true') }}
     strategy:
       fail-fast: false
       matrix:

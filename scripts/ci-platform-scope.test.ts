@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, expect, test } from "bun:test";
 
 import { changedInMergeCommit, executedPaths, platformScope, workflowEntries } from "./ci-platform-scope";
+import { laneGuarded } from "./workflow-lane-guard.fixture";
 
 const repositoryRoot = path.join(import.meta.dir, "..");
 const sandboxes: string[] = [];
@@ -238,7 +239,7 @@ test("each platform job keeps its name and is skipped only on a scope that ran a
     expect(JSON.stringify(workflow.on)).not.toContain("paths");
     expect(workflow.jobs[job]!.name).toBe(name);
     expect(workflow.jobs[job]!.needs).toBe("scope");
-    expect(workflow.jobs[job]!.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}");
+    expect(workflow.jobs[job]!.if).toBe(laneGuarded("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}"));
     expect(workflow.jobs.scope!.outputs).toEqual({ run: "${{ steps.scope.outputs.run }}" });
     expect(workflow.jobs.scope!.steps.some((step) => step.run?.includes(`--workflow .github/workflows/${file}`))).toBe(true);
   }
