@@ -278,7 +278,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     // delivery, but only at the accepted head and with every other field
     // matching. A closed PR needs the batch's own landing proof.
     if (mismatches.length === 1 && mismatches[0]!.startsWith("state (") && pr.headRefOid === acceptedHead) {
-      if (pr.state === "MERGED") return { ok: true, number: pr.number };
+      let landed = pr.state === "MERGED";
       if (pr.state === "CLOSED") {
         const gh: GithubRunner = async ghArgs => {
           const read = await exec("gh", ghArgs, pipeline.worktreeDir, undefined, { timeoutMs });
@@ -286,13 +286,14 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
           return read.stdout;
         };
         try {
-          if (await readBatchLanding(repository, pr.number, pipeline.baseBranch,
-            { head: acceptedHead, repoDir: pipeline.repoDir }, gh)) return { ok: true, number: pr.number };
+          landed = !!await readBatchLanding(repository, pr.number, pipeline.baseBranch,
+            { head: acceptedHead, repoDir: pipeline.repoDir }, gh);
         } catch {
           return { ok: false, number: pr.number,
             error: `the delivery pull request differs in ${mismatches[0]}; its merge-batch landing could not be verified` };
         }
       }
+      if (landed) mismatches.length = 0;
     }
     if (mismatches.length) return { ok: false, number: Number.isSafeInteger(pr?.number) ? pr.number : linked,
       error: `the delivery pull request differs in ${mismatches.join(", ")}`,

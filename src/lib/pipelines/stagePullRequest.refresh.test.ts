@@ -144,6 +144,20 @@ test("a final fix without a result publishes a fixed status and excludes its pri
 });
 
 
+test("a final budget fix refreshes the body of a PR already merged at its head and completes", async () => {
+  const f = await finalBudgetFixFixture();
+  try {
+    const patches = f.calls.filter(isBodyPatch).length;
+    f.setPrShape("merged");
+    const lane = await f.finish(fixSummary, 3);
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(lane.delivery?.pullRequestRefusal).toBeUndefined();
+    expect(f.body()).toContain("Fix result: Fixed the checks.");
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(patches + 1);
+  } finally { f.close(); }
+});
+
+
 test("the final budget PR refresh uses REST when GraphQL Projects classic is unavailable", async () => {
   const f = await finalBudgetFixFixture();
   try {
