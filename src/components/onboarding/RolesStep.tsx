@@ -8,8 +8,9 @@ import { EngineMark } from "@/components/EngineMark";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
+import { AntigravityConfirm, roleWriteRefusal } from "./AntigravityConfirm";
 import {
-  configOf, ENGINE_NAME, engineAbsent, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
+  antigravityMoves, configOf, ENGINE_NAME, engineAbsent, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
   type EngineStatus, type MappingCatalogItem, type MoveReceipt, type RoleMove, type RowKey,
 } from "./AgentMappingTable";
 
@@ -294,6 +295,8 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
   const [saveError, setSaveError] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [openRow, setOpenRow] = useState<string | null>(null);
+  /* Rows Continue would put on Antigravity wait here for the person's confirmation, which names them. */
+  const [confirming, setConfirming] = useState<RowKey[] | null>(null);
   const moreId = useId();
 
   /* The column's own width decides the layout: the guide gives the step some 670 px in a wide window, 514 px in the
@@ -335,19 +338,25 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
   const view = catalog && settled ? rolesView(catalog.roles, statuses, session.edits) : null;
 
   const saving = useRef<Promise<boolean> | null>(null);
-  const write = async (): Promise<boolean> => {
+  const write = async (confirmed = false): Promise<boolean> => {
     if (!catalog || !view) return true;
     const { changes } = rolesWrite(view);
     if (!changes.length) return true;
+    const agy = antigravityMoves(catalog.roles, changes);
+    if (agy.length && !confirmed) {
+      setConfirming(agy);
+      return false;
+    }
+    setConfirming(null);
     setSaveError(null);
     onSaving?.(true);
     try {
       const response = await fetch("/api/roles", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...(catalog.revision ? { expectedRevision: catalog.revision } : {}), overrides: patchBody(changes).overrides }),
+        body: JSON.stringify({ ...(catalog.revision ? { expectedRevision: catalog.revision } : {}), overrides: patchBody(changes).overrides, ...(agy.length ? { confirmAntigravity: agy.map(rowId) } : {}) }),
       });
-      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; revision?: unknown; error?: string } | null;
+      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; revision?: unknown; error?: string; code?: string } | null;
       const answered = body?.roles ? { roles: body.roles, revision: typeof body.revision === "string" ? body.revision : null } : null;
       /* The mapping changed under the step (another window, an agent): the server answers its own catalog. The step
          shows it, and the next press writes against it. */
@@ -356,7 +365,7 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
         setSaveError(t("onboarding.roles.changedElsewhere"));
         return false;
       }
-      if (!response.ok || !answered) throw new Error(body?.error || `HTTP ${response.status}`);
+      if (!response.ok || !answered) throw new Error(roleWriteRefusal(body, response.status, t));
       /* What each written row was before this guide first wrote it: a second Continue adds its rows and keeps the first's.
          Only that is added to the session: a row the person changed while the write was out keeps their change. */
       const before = { ...Object.fromEntries(view.rows.filter((entry) => !sameRuntime(entry.config, entry.stored)).map((entry) => [entry.id, entry.stored])), ...session.before };
@@ -401,6 +410,7 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
 
   const change = (entry: RoleRowView, next: RoleConfig | "reset") => {
     setSaveError(null);
+    setConfirming(null);
     onSession((held) => ({ ...held, edits: { ...held.edits, [entry.id]: next } }));
   };
   const pending = rolesWrite(view).changes.length;
@@ -415,6 +425,18 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
   return (
     <div ref={setRootNode} data-onboarding-roles={any ? "fitted" : "nothing"} data-roles-layout={compact ? "compact" : "table"} className="flex flex-col gap-3">
       <p data-onboarding-roles-lead="" className="text-body leading-[1.45] text-secondary">{rolesLead(view, t)}</p>
+      {confirming ? (
+        <AntigravityConfirm
+          labels={confirming.map((row) => rowLabel(row, t))}
+          onConfirm={() => { void (saving.current ??= writeRef.current(true).finally(() => { saving.current = null; })); }}
+          onCancel={() => {
+            const named = new Set(confirming.map(rowId));
+            setConfirming(null);
+            /* Keep as is takes back the picks that asked for Antigravity; the person's other picks stay. */
+            onSession((held) => ({ ...held, edits: Object.fromEntries(Object.entries(held.edits).filter(([id, edit]) => !(named.has(id) && edit !== "reset" && edit.engine === "antigravity"))) }));
+          }}
+        />
+      ) : null}
       <div data-roles-list="" className="rounded-[12px] border border-border bg-card">
         {/* The columns say what they hold where the rows keep them. */}
         {table ? (
