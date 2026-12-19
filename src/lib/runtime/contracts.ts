@@ -1172,6 +1172,10 @@ export function viewerDeploymentListCursor(startedAt: number, id: string, legacy
   return Buffer.from(JSON.stringify([2, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
 }
 
+/** A v1 cursor carries a key from the rounded julianday ordering; continuing
+    it under exact milliseconds can skip a row, so paging restarts instead. */
+export const VIEWER_DEPLOYMENT_CURSOR_RESTART = "deployment list cursor predates exact-time ordering; restart pagination";
+
 /** The fourth field marks v1 cursors that predate exact-time SQLite ordering. */
 export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean, boolean] | null {
   if (cursor === undefined) return null;

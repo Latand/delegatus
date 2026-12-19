@@ -5,9 +5,8 @@ import { IncompatibleSchemaError, schemaCompileFailure } from "@/lib/state/schem
 import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
-import { fsyncPath } from "@/lib/state/durableJson";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
+import { runtimeIdleKillMatches, VIEWER_DEPLOYMENT_CURSOR_RESTART } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
@@ -172,39 +171,73 @@ function deploymentTimestampMs(field: "createdAt" | "updatedAt"): string {
 export const DEPLOYMENT_LIST_STARTED_AT = `COALESCE(${deploymentTimestampMs("createdAt")}, ${deploymentTimestampMs("updatedAt")}, -8640000000000000)`;
 const deploymentListIndex = `CREATE INDEX deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`;
 
-function backupDeploymentListMigration(filename: string, hasOldIndex: boolean): void {
-  const directory = dirname(filename);
-  const target = `${filename}.before-deployment-list-millis.sqlite`;
-  // Only the writer holding this journal's lock can stage its backup.
-  const staging = `${target}.partial`;
-  fs.rmSync(staging, { recursive: true, force: true });
-  fs.mkdirSync(staging, { mode: 0o700 });
-  const partial = join(staging, "journal.sqlite");
-  try {
-    // The migration holds the writer lock on the WAL database. A second
-    // connection can copy that exact committed state, including its WAL.
-    const source = new Database(filename, { readonly: true });
-    try {
-      source.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
-      source.query("VACUUM INTO ?").run(partial);
-    } finally { source.close(); }
+type DeploymentListMigrationTools = {
+  fs: typeof fs;
+  join: (...parts: string[]) => string;
+  dirname: (filename: string) => string;
+  Database: typeof Database;
+  platform: NodeJS.Platform;
+  busyTimeoutMs: number;
+};
 
-    const backup = new Database(partial, { readwrite: true });
+/* Backs up the journal and replaces the deployment list index in one write
+   transaction. Self-contained on purpose: the off-thread migration evaluates
+   this function's own source in a worker, because packaged installs run the
+   host as one bundled file with no sibling worker module beside it. It may
+   reference only its parameters. */
+function migrateDeploymentListIndex(db: Database, indexSql: string, tools: DeploymentListMigrationTools): void {
+  const { fs, join, dirname, Database, platform, busyTimeoutMs } = tools;
+  const current = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'deployment_list_started'");
+  if (current.get()?.sql === indexSql) return;
+  // Windows cannot open a directory for fsync, and NTFS journals the rename.
+  const sync = (filename: string) => {
+    if (platform === "win32" && fs.statSync(filename).isDirectory()) return;
+    const descriptor = fs.openSync(filename, platform === "win32" ? "r+" : "r");
+    try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+  };
+  const backup = (filename: string, hasOldIndex: boolean) => {
+    const target = `${filename}.before-deployment-list-millis.sqlite`;
+    // Only the writer holding this journal's lock can stage its backup.
+    const staging = `${target}.partial`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { mode: 0o700 });
+    const partial = join(staging, "journal.sqlite");
     try {
-      backup.exec("PRAGMA journal_mode = DELETE");
-      // VACUUM INTO can copy the old keys as-is. Recompute them in the
-      // backup so its old schema is readable on the SQLite taking the copy.
-      if (hasOldIndex) backup.exec("REINDEX deployment_list_started");
-      const result = backup.query<{ integrity_check: string }, []>("PRAGMA integrity_check").all();
-      if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
-        throw new Error(`deployment list migration backup failed its integrity check: ${result[0]?.integrity_check ?? "no result"}`);
-      }
-    } finally { backup.close(); }
-    fs.chmodSync(partial, 0o600);
-    fsyncPath(partial);
-    fs.renameSync(partial, target);
-    fsyncPath(directory);
-  } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+      // The migration holds the writer lock on the WAL database. A second
+      // connection can copy that exact committed state, including its WAL.
+      const source = new Database(filename, { readonly: true });
+      try {
+        source.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+        source.query("VACUUM INTO ?").run(partial);
+      } finally { source.close(); }
+      const copy = new Database(partial, { readwrite: true });
+      try {
+        copy.exec("PRAGMA journal_mode = DELETE");
+        // VACUUM INTO can copy the old keys as-is. Recompute them in the
+        // backup so its old schema is readable on the SQLite taking the copy.
+        if (hasOldIndex) copy.exec("REINDEX deployment_list_started");
+        const result = copy.query<{ integrity_check: string }, []>("PRAGMA integrity_check").all();
+        if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
+          throw new Error(`deployment list migration backup failed its integrity check: ${result[0]?.integrity_check ?? "no result"}`);
+        }
+      } finally { copy.close(); }
+      fs.chmodSync(partial, 0o600);
+      sync(partial);
+      fs.renameSync(partial, target);
+      sync(dirname(filename));
+    } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+  };
+  db.transaction(() => {
+    const index = current.get();
+    if (index?.sql === indexSql) return;
+    if (db.filename !== ":memory:" && (index || db.query("SELECT 1 FROM entities WHERE kind = 'deployment' LIMIT 1").get())) {
+      backup(db.filename, Boolean(index));
+    }
+    // Older readers hint this name. In WAL mode the old index remains
+    // visible to readers until both schema changes commit together.
+    db.exec("DROP INDEX IF EXISTS deployment_list_started");
+    db.exec(indexSql);
+  }).immediate();
 }
 
 function installDeploymentListIndex(db: Database): void {
@@ -212,24 +245,37 @@ function installDeploymentListIndex(db: Database): void {
   if (current.get()?.sql === deploymentListIndex) return;
   assertStateStartupMutation(dirname(db.filename), "runtime journal deployment list index");
   measureBlocking("state-write-lock", "runtime-journal/deployment-list-index", () => {
-    db.transaction(() => {
-      const index = current.get();
-      if (index?.sql === deploymentListIndex) return;
-      if (db.filename !== ":memory:" && (index || db.query("SELECT 1 FROM entities WHERE kind = 'deployment' LIMIT 1").get())) {
-        backupDeploymentListMigration(db.filename, Boolean(index));
-      }
-      // Older readers hint this name. In WAL mode the old index remains
-      // visible to readers until both schema changes commit together.
-      db.exec("DROP INDEX IF EXISTS deployment_list_started");
-      db.exec(deploymentListIndex);
-    }).immediate();
+    migrateDeploymentListIndex(db, deploymentListIndex, {
+      fs, join, dirname, Database, platform: process.platform, busyTimeoutMs: RUNTIME_JOURNAL_BUSY_TIMEOUT_MS,
+    });
   });
 }
+
+const deploymentListMigrationWorkerSource = `
+  const fs = require("node:fs"), path = require("node:path");
+  const { parentPort, workerData } = require("node:worker_threads");
+  const { Database } = require("bun:sqlite");
+  const migrate = (${migrateDeploymentListIndex.toString()});
+  try {
+    const db = new Database(workerData.filename, { create: false, strict: true });
+    try {
+      db.exec("PRAGMA busy_timeout = " + workerData.busyTimeoutMs);
+      migrate(db, workerData.indexSql, { fs, join: path.join, dirname: path.dirname, Database,
+        platform: process.platform, busyTimeoutMs: workerData.busyTimeoutMs });
+    } finally { db.close(); }
+    parentPort.postMessage({ ok: true });
+  } catch (error) {
+    parentPort.postMessage({ error: error instanceof Error ? error.message : String(error),
+      code: typeof error?.code === "string" ? error.code : undefined });
+  }`;
 
 async function migrateDeploymentListIndexOffThread(filename: string): Promise<void> {
   assertStateStartupMutation(dirname(filename), "runtime journal deployment list index");
   await new Promise<void>((resolve, reject) => {
-    const worker = new Worker(new URL("./deploymentListMigration.worker.ts", import.meta.url), { workerData: { filename, indexSql: deploymentListIndex } });
+    const worker = new Worker(deploymentListMigrationWorkerSource, {
+      eval: true,
+      workerData: { filename, indexSql: deploymentListIndex, busyTimeoutMs: RUNTIME_JOURNAL_BUSY_TIMEOUT_MS },
+    });
     let settled = false;
     const finish = (error?: Error) => {
       if (settled) return;
@@ -237,7 +283,8 @@ async function migrateDeploymentListIndexOffThread(filename: string): Promise<vo
       void worker.terminate();
       if (error) reject(error); else resolve();
     };
-    worker.once("message", (message: { error?: string }) => finish(message.error ? new Error(message.error) : undefined));
+    worker.once("message", (message: { error?: string; code?: string }) => finish(message.error === undefined ? undefined
+      : Object.assign(new Error(`deployment list migration failed: ${message.error}`), message.code ? { code: message.code } : {})));
     worker.once("error", finish);
     worker.once("exit", (code) => { if (!settled) finish(new Error(`deployment list migration worker exited with code ${code}`)); });
   });
@@ -610,16 +657,18 @@ export class RuntimeJournal {
     // opens its journal. Run the full-journal backup and index rebuild away
     // from that serving event loop before opening the main connection.
     if (filename !== ":memory:") {
-      const probe = new Database(filename, { create: true, strict: true });
-      let needsMigration = false;
       try {
-        probe.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
-        const index = probe.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='index' AND name='deployment_list_started'").get();
-        const hasEntities = Boolean(probe.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities'").get());
-        const hasDeployments = hasEntities && Boolean(probe.query("SELECT 1 FROM entities WHERE kind='deployment' LIMIT 1").get());
-        needsMigration = index?.sql !== deploymentListIndex && (Boolean(index) || hasDeployments);
-      } finally { probe.close(); }
-      if (needsMigration) await migrateDeploymentListIndexOffThread(filename);
+        const probe = new Database(filename, { create: true, strict: true });
+        let needsMigration = false;
+        try {
+          probe.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
+          const index = probe.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='index' AND name='deployment_list_started'").get();
+          const hasEntities = Boolean(probe.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities'").get());
+          const hasDeployments = hasEntities && Boolean(probe.query("SELECT 1 FROM entities WHERE kind='deployment' LIMIT 1").get());
+          needsMigration = index?.sql !== deploymentListIndex && (Boolean(index) || hasDeployments);
+        } finally { probe.close(); }
+        if (needsMigration) await migrateDeploymentListIndexOffThread(filename);
+      } catch (error) { throw runtimeJournalOpenRefusal(error, filename); }
     }
     const journal = new RuntimeJournal(filename, { ...options, [cooperativeOpen]: true });
     try {
@@ -2119,7 +2168,7 @@ export class RuntimeJournal {
   listViewerDeployments(options: ViewerDeploymentListOptions = {}): ViewerDeploymentList {
     const limit = viewerDeploymentListLimit(options.limit);
     const cursor = parseViewerDeploymentListCursor(options.cursor);
-    if (cursor?.[3]) throw new Error("deployment list cursor predates exact-time ordering; restart pagination");
+    if (cursor?.[3]) throw new Error(VIEWER_DEPLOYMENT_CURSOR_RESTART);
     const projection = options.compact ? `json_object(
       'deploymentId', json_extract(state_json, '$.deploymentId'),
       'phase', json_extract(state_json, '$.phase'),
