@@ -1308,7 +1308,10 @@ export type StartupFallbackSweep = {
 };
 
 type MetaRow = { key: string; value: string };
-type CachedRow = { valueJson: string; parsed: unknown };
+/** `written` orders cache writes, so a whole reload knows which entries
+    another reader or a commit added while it ran. */
+type CachedRow = { valueJson: string; parsed: unknown; written: number };
+let rowCacheWrites = 0;
 /* A cached parse is shared by every snapshot and reader that reads the same
    stored JSON, so nothing may change it in place. Tests freeze each one: a
    write through any path that reaches a cached parse throws there, which is
@@ -3244,6 +3247,8 @@ export class SqliteAgentRegistryStore {
         for (let attempt = 0; attempt < 3; attempt++) {
           const identity = databaseFileIdentity(this.filename);
           beginRegistryTransaction(reader.db);
+          // Cache entries written after this point postdate the read.
+          const cacheWrites = rowCacheWrites;
           const steps = (function* () {
             // Copy immutable projections inside the same bounded, cancellable
             // slices as the loader. Each builder prunes its own map. A peer
@@ -3274,7 +3279,7 @@ export class SqliteAgentRegistryStore {
                 }
               }
             }
-            const hot = yield* reader.loadHotSteps();
+            const hot = yield* reader.loadHotSteps(cacheWrites);
             const stamp = reader.storeStamp();
             const result = yield* reader.rememberReadOnlySteps({ ...hot, stamp }, true, true);
             reader.snapshotChangeId = reader.changeId();
@@ -3549,6 +3554,24 @@ export class SqliteAgentRegistryStore {
     return finishSteps(this.loadHotSteps());
   }
 
+  /** After a whole read of every hot row, drop the parses of rows it did not
+      find. A reader behind the trimmed journal reloads through here, and
+      without this the shared cache kept each generation of rows another store
+      had replaced. It runs in one step once every collection is read, so a
+      read interrupted earlier removes nothing. An entry written after the read
+      began (a commit, another reader's newer view) is kept. Snapshots already
+      handed out hold their own rows and never read the cache. */
+  private pruneRowCache(read: Record<string, unknown>, started: number): void {
+    for (const collection of ROW_COLLECTIONS) {
+      const cache = this.rowCache.get(collection);
+      if (!cache?.size) continue;
+      const live = read[collection] as Record<string, unknown>;
+      for (const [key, entry] of cache) {
+        if (entry.written <= started && !Object.hasOwn(live, key)) cache.delete(key);
+      }
+    }
+  }
+
   /** Normalize every hot row except operation owners, at most 64 rows per
       call. One call over the whole hot registry was a 372 ms slice on retained
       history. Rows normalize independently except two cross-row rules: a
@@ -3623,7 +3646,9 @@ export class SqliteAgentRegistryStore {
     } finally { page.finalize(); }
   }
 
-  private *loadHotSteps(): Generator<void, SqliteRegistrySnapshot> {
+  /** `cacheWrites` is the parse cache's write position when the read
+      transaction began; a caller that yields before this read passes it. */
+  private *loadHotSteps(cacheWrites = rowCacheWrites): Generator<void, SqliteRegistrySnapshot> {
     yield* this.refreshColdKeySteps();
     const input: Record<string, unknown> = { version: 2,entries: {},receipts: {} };
     const hasCold = this.db.query("SELECT 1 FROM registry_cold WHERE collection=? LIMIT 1");
@@ -3659,6 +3684,7 @@ export class SqliteAgentRegistryStore {
       }
       input[collection] = values;
     }
+    this.pruneRowCache(input, cacheWrites);
     for (const field of META_FIELDS) {
       const value = this.meta(field);
       if (value !== null) input[field] = parseSqliteJson(value, this.db);
@@ -3880,9 +3906,10 @@ export class SqliteAgentRegistryStore {
     // Keep that recovery path cooperative too.
     const ownsTransaction = !this.db.inTransaction;
     if (ownsTransaction) beginRegistryTransaction(this.db);
+    const cacheWrites = rowCacheWrites;
     const reload = (function* (store: SqliteAgentRegistryStore) {
       yield* store.refreshColdKeySteps();
-      const hot = yield* store.loadHotSteps();
+      const hot = yield* store.loadHotSteps(cacheWrites);
       const result = yield* store.rememberReadOnlySteps({ ...hot, stamp: store.storeStamp() }, true, true);
       store.snapshotChangeId = store.changeId();
       return result;
@@ -8020,7 +8047,7 @@ export class SqliteAgentRegistryStore {
     if (cached?.valueJson === valueJson) return cached.parsed;
     const parsed = cachedRowParse(parseSqliteJson(valueJson, this.db));
     this.onRowPayloadParse?.(collection, 1);
-    collectionCache.set(key, { valueJson, parsed });
+    collectionCache.set(key, { valueJson, parsed, written: ++rowCacheWrites });
     return parsed;
   }
 
@@ -8039,7 +8066,7 @@ export class SqliteAgentRegistryStore {
         this.localRows.set(grantDecisionKey(collection,key),{ dataVersion: stamps.after.split(":")[0]!,valueJson });
         while (this.localRows.size > 128) this.localRows.delete(this.localRows.keys().next().value!);
         if (valueJson === null) { cache?.delete(key); continue; }
-        cache?.set(key,{ valueJson,parsed: cachedRowParse(parseSqliteJson(valueJson, this.db)) });
+        cache?.set(key,{ valueJson,parsed: cachedRowParse(parseSqliteJson(valueJson, this.db)),written: ++rowCacheWrites });
       }
     }
   }
