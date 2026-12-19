@@ -6,10 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 
-import { activeClaudeAccountId, listClaudeAccounts, listSavedClaudeProviderModels, readClaudeProviderToken, UnsafeClaudeHomeError, type ClaudeAccount } from "@/lib/accounts/claude";
+import { activeClaudeAccountId, listClaudeAccounts, listClaudeAccountsAsync, listSavedClaudeProviderModels, readClaudeProviderToken, UnsafeClaudeHomeError, type ClaudeAccount } from "@/lib/accounts/claude";
 import { realClaudeLoginPorts } from "@/lib/accounts/claudeLogin";
 import { readProviderMessageHealth } from "@/lib/accounts/claudeProviderHealth";
-import { accountProbeIdentity, claudeProbeCredentialIdentity, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
+import { accountProbeIdentity, claudeProbeCredentialIdentityAsync, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { activeCodexAccountId, listCodexAccounts, type CodexAccount } from "@/lib/accounts/codex";
 import { activeCopilotAccountId, copilotSignedInUser, listCopilotAccounts, type CopilotAccount } from "@/lib/accounts/copilot";
 import { activeAntigravityAccountId, listAntigravityAccounts, type AntigravityAccount } from "@/lib/accounts/antigravity";
@@ -23,17 +23,19 @@ import { readCopilotTranscriptLimits } from "@/lib/limits/copilotTranscriptLimit
 import { antigravityObservationEventSec, isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import { readAntigravityTranscriptLimits } from "@/lib/limits/antigravityTranscriptLimits";
 import { recordLimitSamples } from "@/lib/limitsHistoryStore";
+import type { LimitWindow } from "@/lib/types";
 
 import type { DurableQuotaObservation } from "./contracts";
-import type { QuotaEngine, QuotaObservation, QuotaResetCredits } from "./quotaPolicy";
+import { codexSignOutConfirmed, quotaWindowTime, type QuotaEngine, type QuotaObservation, type QuotaResetCredits } from "./quotaPolicy";
 
 type QuotaAccount = ClaudeAccount | CodexAccount | CopilotAccount | AntigravityAccount;
 
 export interface QuotaProbePort {
   list(engine: QuotaEngine): QuotaAccount[];
+  listAsync?(engine: QuotaEngine, only?: ReadonlySet<string>): Promise<QuotaAccount[]> | undefined;
   active(engine: QuotaEngine): string;
   /** Optional backend-aware credential fingerprint; evaluated outside the lease. */
-  credentialIdentity?(engine: QuotaEngine, account: QuotaAccount): string | null;
+  credentialIdentity?(engine: QuotaEngine, account: QuotaAccount): string | null | Promise<string | null>;
   probe(engine: QuotaEngine, account: QuotaAccount, now: number, options?: QuotaProbeOptions): Promise<QuotaObservation>;
 }
 
@@ -88,15 +90,126 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
     engine: observation.engine,
     accountId: observation.accountId,
     authenticated: observation.authenticated,
-    authCheckedAt: new Date(observation.authCheckedAt ?? observation.observedAt).toISOString(),
+    authCheckedAt: observation.authenticated === null
+      ? null
+      : new Date(observation.authCheckedAt ?? observation.observedAt).toISOString(),
+    ...(observation.engine === "codex" && observation.authenticated === false ? { confirmedSignOut: true } : {}),
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: new Date(observation.observedAt).toISOString(),
     bootId,
     resetCredits: observation.resetCredits ?? null,
     ...(observation.limitReached === undefined ? {} : { limitReached: observation.limitReached }),
+    ...(observation.limitReached === undefined ? {} : {
+      limitReachedObservedAt: new Date(observation.observedAt).toISOString(),
+      limitReachedSource: observation.provenance.source,
+    }),
     ...(observation.lastQuotaEventAt === undefined ? {} : { lastQuotaEventAt: observation.lastQuotaEventAt }),
   };
+}
+
+/** An omitted Claude window keeps its own observation time and provenance. */
+export function reconcileClaudeQuota(observation: QuotaObservation, previous: DurableQuotaObservation | undefined,
+  bootId: string): DurableQuotaObservation {
+  const incoming = durableQuotaObservation(observation, bootId);
+  if (!previous?.limits) return incoming;
+  const previousAt = Date.parse(previous.observedAt);
+  if (observation.observedAt < previousAt && observation.authenticated !== false) return previous;
+  if (!incoming.limits || incoming.authenticated === false) return incoming;
+  const windows = { ...incoming.limits };
+  for (const key of ["session", "weekly"] as const) {
+    const retained = previous.limits[key];
+    if (!windows[key] && retained) windows[key] = { ...retained,
+      observedAt: quotaWindowTime(retained, previousAt) / 1000, source: retained.source ?? previous.provenance.source };
+  }
+  return { ...incoming, limits: windows };
+}
+
+type ObservedCodexWindow = LimitWindow & { observedAt: number };
+
+function codexWindow(row: DurableQuotaObservation, key: "session" | "weekly"): ObservedCodexWindow | null {
+  const value = row.limits?.[key];
+  return value ? { ...value, observedAt: quotaWindowTime(value, Date.parse(row.observedAt)) / 1_000,
+    source: value.source ?? row.provenance.source } : null;
+}
+
+function newerCodexWindow(preferred: ObservedCodexWindow | null, alternate: ObservedCodexWindow | null): ObservedCodexWindow | null {
+  if (!preferred || !alternate) return preferred ?? alternate;
+  if (alternate.observedAt > preferred.observedAt
+    || (alternate.observedAt === preferred.observedAt && alternate.source === "live" && preferred.source !== "live")) return alternate;
+  return preferred;
+}
+
+/** Reconcile under writer admission, where both refresh paths can see the latest row. */
+export function reconcileCodexQuota(
+  observation: QuotaObservation,
+  previous: DurableQuotaObservation | undefined,
+  bootId: string,
+): DurableQuotaObservation {
+  const incoming = durableQuotaObservation(observation, bootId);
+  if (!previous) return incoming;
+
+  const hasPreviousQuota = previous.limits || previous.provenance.source === "live" || previous.limitReached === true;
+  const previousQuotaAt = Date.parse(previous.observedAt);
+  const keepQuota = hasPreviousQuota && (observation.observedAt < previousQuotaAt
+    || (observation.observedAt === previousQuotaAt && observation.provenance.source === "transcript"
+      && observation.authenticated === null));
+  const previousAuthAt = Date.parse(previous.authCheckedAt ?? "");
+  const keepAuth = Number.isFinite(previousAuthAt) && typeof previous.authenticated === "boolean"
+    && (incoming.authenticated === null || Date.parse(incoming.authCheckedAt ?? "") < previousAuthAt);
+
+  const auth = keepAuth ? previous : incoming;
+  const quota = keepQuota ? previous : incoming;
+  const alternate = keepQuota ? incoming : previous;
+  const next = {
+    ...quota,
+    authenticated: auth.authenticated,
+    authCheckedAt: auth.authCheckedAt,
+  };
+  if (auth.authenticated === false) next.confirmedSignOut = codexSignOutConfirmed(auth);
+  else delete next.confirmedSignOut;
+
+  // A partial reading can update either window without re-dating its peer.
+  if (quota.limits && (incoming.provenance.source === "live" || incoming.provenance.source === "transcript")) {
+    const session = codexWindow(quota, "session");
+    const weekly = codexWindow(quota, "weekly");
+    const mergedSession = newerCodexWindow(session, codexWindow(alternate, "session"));
+    const mergedWeekly = newerCodexWindow(weekly, codexWindow(alternate, "weekly"));
+    if (mergedSession !== session || mergedWeekly !== weekly) {
+      next.limits = { ...quota.limits, session: mergedSession, weekly: mergedWeekly };
+    }
+  }
+  if (!keepQuota) {
+    const prior = previous.limits && { ...previous.limits,
+      session: codexWindow(previous, "session"), weekly: codexWindow(previous, "weekly") };
+    next.limits = retainCreditGuardEvidence(prior, next.limits,
+      observation.authenticated === true && observation.provenance.source === "live");
+  }
+  if (!keepQuota && observation.provenance.source === "live") {
+    if (incoming.limitReached === undefined) {
+      delete next.limitReached;
+      delete next.limitReachedObservedAt;
+      delete next.limitReachedSource;
+    }
+  } else if (previous.limitReached === true && incoming.limitReached === undefined) {
+    next.limitReached = true;
+    next.limitReachedObservedAt = previous.limitReachedObservedAt ?? previous.observedAt;
+    next.limitReachedSource = previous.limitReachedSource ?? previous.provenance.source;
+  }
+  if (next.limits && (next.limits.session?.observedAt != null || next.limits.weekly?.observedAt != null)) {
+    const times = [next.limits.session, next.limits.weekly].flatMap(window =>
+      window ? [quotaWindowTime(window, Date.parse(next.observedAt)) / 1_000] : []);
+    const capturedAt = Math.min(...times);
+    if (capturedAt !== next.limits.capturedAt) next.limits = { ...next.limits, capturedAt };
+  }
+  return isDeepStrictEqual(next, previous) ? previous : { ...next, bootId };
+}
+
+function carriedQuotaAuth(previous: DurableQuotaObservation | undefined): Pick<QuotaObservation, "authenticated" | "authCheckedAt"> {
+  const checkedAt = Date.parse(previous?.authCheckedAt ?? "");
+  return typeof previous?.authenticated === "boolean" && Number.isFinite(checkedAt)
+    ? { authenticated: previous.authenticated, authCheckedAt: checkedAt }
+    : { authenticated: null };
 }
 
 /**
@@ -175,6 +288,7 @@ const productionProbe: QuotaProbePort = {
       : engine === "copilot"
         ? listCopilotAccounts()
         : listAntigravityAccounts(),
+  listAsync: (engine, only) => engine === "claude" ? listClaudeAccountsAsync(only) : undefined,
   active: (engine) => engine === "claude"
     ? activeClaudeAccountId()
     : engine === "codex"
@@ -183,7 +297,7 @@ const productionProbe: QuotaProbePort = {
         ? activeCopilotAccountId() ?? ""
         : activeAntigravityAccountId(),
   credentialIdentity: (engine, account) => engine === "claude"
-    ? (account as ClaudeAccount).provider ? accountProbeIdentity(account) : claudeProbeCredentialIdentity(account.home)
+    ? (account as ClaudeAccount).provider ? accountProbeIdentity(account) : claudeProbeCredentialIdentityAsync(account.home)
     : engine === "copilot"
       ? copilotProbeIdentity(account as CopilotAccount)
       : engine === "antigravity"
@@ -235,18 +349,22 @@ const productionProbe: QuotaProbePort = {
     } catch (error) {
       // The reader owns redacted server-local detail and returns a closed code
       // suitable for the durable quota registry.
-      const limits = await readCodexLimits({ account: candidate, liveReader: async () => Promise.reject(error) });
+      const { data, source, reason } = await readCodexLimits({ account: candidate, liveReader: async () => { throw error; }, now: () => now });
       /* An empty transcript fallback after a failed live probe observed
          nothing — rethrow so the controller keeps the last known reading. */
-      if (!limits.data) throw error;
+      if (!data || data.capturedAt === null) throw error;
+      const capturedAt = Math.round(data.capturedAt * 1_000);
+      // A rejection can update one window while capturedAt still names the older one.
+      const windowTimes = [data.session, data.weekly].flatMap(window => window ? [quotaWindowTime(window, capturedAt)] : []);
+      // Future transcript evidence cannot supersede a current observation.
+      if (capturedAt > now || windowTimes.some(at => at > now)) throw error;
       return {
         engine,
         accountId: candidate.id,
-        authenticated: false,
-        authCheckedAt: now,
-        limits: limits.data,
-        provenance: { source: limits.source, reason: limits.reason, staleSince: null },
-        observedAt: now,
+        authenticated: null,
+        limits: data,
+        provenance: { source, reason, staleSince: null },
+        observedAt: Math.max(capturedAt, ...windowTimes),
         envelope: null,
       };
     }
@@ -290,6 +408,10 @@ export function probeTimeout(timeoutMs: number): Promise<never> {
 }
 
 export class QuotaController {
+  /** A timed-out provider retains only its own account's probe slot until
+   * it settles, so a held account cannot starve the next readings for spares. */
+  private readonly pendingProbes = new Set<string>();
+
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
     private readonly probe: QuotaProbePort = productionProbe,
@@ -303,112 +425,126 @@ export class QuotaController {
      The carried observation keeps the previous limits and timestamps and is
      marked as cache provenance, which keeps it ineligible for auto-balance
      decisions (those require a fresh live observation). */
-  private carryForward(engine: QuotaEngine, accountId: string, reason: string, now: number): QuotaObservation {
-    const previous = this.registry.quotaObservations(engine).find(row => row.accountId === accountId);
+  private carryForward(engine: QuotaEngine, accountId: string, reason: string, now: number, previous: DurableQuotaObservation | undefined): QuotaObservation {
     const carriedWatermark = engine === "antigravity" ? antigravityObservationEventSec(previous) : null;
-    if (previous?.limits) {
-      return {
-        engine,
-        accountId,
-        authenticated: previous.authenticated,
-        authCheckedAt: Date.parse(previous.authCheckedAt) || now,
-        limits: previous.limits,
-        provenance: {
-          source: "cache",
-          reason,
-          staleSince: previous.provenance.staleSince ?? previous.observedAt,
-        },
-        observedAt: Date.parse(previous.observedAt) || now,
-        envelope: null,
-        resetCredits: previous.resetCredits ?? null,
-        ...(previous.limitReached === undefined ? {} : { limitReached: previous.limitReached }),
-        ...(carriedWatermark === null ? {} : { lastQuotaEventAt: carriedWatermark }),
-      };
-    }
-    if (previous) {
-      return {
-        engine,
-        accountId,
-        authenticated: previous.authenticated,
-        authCheckedAt: Date.parse(previous.authCheckedAt) || now,
-        limits: null,
-        provenance: { source: "unavailable", reason, staleSince: previous.provenance.staleSince ?? null },
-        observedAt: Date.parse(previous.observedAt) || now,
-        envelope: null,
-        resetCredits: previous.resetCredits ?? null,
-        ...(previous.limitReached === undefined ? {} : { limitReached: previous.limitReached }),
-        ...(carriedWatermark === null ? {} : { lastQuotaEventAt: carriedWatermark }),
-      };
-    }
+    const observedAt = Date.parse(previous?.observedAt ?? "");
     return {
       engine,
       accountId,
-      authenticated: false,
-      authCheckedAt: now,
-      limits: null,
-      provenance: { source: "unavailable", reason, staleSince: null },
-      observedAt: now,
+      ...(engine === "codex" ? { authenticated: null }
+        : previous ? carriedQuotaAuth(previous) : { authenticated: false, authCheckedAt: now }),
+      limits: previous?.limits ?? null,
+      provenance: {
+        source: previous?.limits ? "cache" : "unavailable",
+        reason,
+        staleSince: previous?.provenance.staleSince ?? (previous?.limits ? previous.observedAt : null),
+      },
+      observedAt: Number.isFinite(observedAt) ? observedAt : now,
       envelope: null,
+      resetCredits: previous?.resetCredits ?? null,
+      ...(previous?.limitReached === undefined ? {} : { limitReached: previous.limitReached }),
+      ...(carriedWatermark === null ? {} : { lastQuotaEventAt: carriedWatermark }),
     };
   }
 
-  async tick(engine: QuotaEngine): Promise<void> {
+  async tick(engine: QuotaEngine, remainingMs = () => Infinity): Promise<"done" | "deferred"> {
+    if (remainingMs() <= 0) return "deferred";
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
-    const accountsBefore = this.probe.list(engine).map((account) => ({ account, identity: accountProbeIdentity(account) }));
+    const accountsBefore = (await (this.probe.listAsync?.(engine) ?? this.probe.list(engine)))
+      .map((account) => ({ account, identity: accountProbeIdentity(account) }));
     const activeBefore = this.probe.active(engine);
     const snapshot = await withAccountMutationLockAsync(() => {
       if (revision !== accountsCollectionRevision()) return null;
       return { accounts: accountsBefore, revision,
         routing: this.registry.engineRouting(engine).revision, active: activeBefore };
     }, { holder: "quota snapshot" });
-    if (!snapshot) return; // The next tick reads the catalog that won.
+    if (!snapshot || remainingMs() <= 0) return "deferred";
     const now = this.now();
-    const results = await Promise.all(snapshot.accounts.map(async ({ account }) => {
-      const credentialIdentity = this.probe.credentialIdentity?.(engine, account);
+    let evaluated = false;
+    let catalogAfter: QuotaAccount[] | undefined;
+    const results = await Promise.allSettled(snapshot.accounts.map(async ({ account, identity }) => {
+      const owner = JSON.stringify([engine, account.id]);
+      if (this.pendingProbes.has(owner) || remainingMs() <= 0) return false;
+      this.pendingProbes.add(owner);
+      const credential = Promise.resolve().then(() => this.probe.credentialIdentity?.(engine, account));
       let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const observation = await Promise.race([
-          this.probe.probe(engine, account, now),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("quota-probe-timeout")), this.probeTimeoutMs);
-            timer.unref?.();
-          }),
+      const probeMs = Math.min(this.probeTimeoutMs, remainingMs());
+      const probing = credential.then(() => {
+        if (remainingMs() <= 0) throw new Error("quota-probe-timeout");
+        return this.probe.probe(engine, account, now);
+      });
+      const commit = async () => {
+        let observation: QuotaObservation | null = null;
+        let reason: string | null = null;
+        try {
+          observation = await Promise.race([
+            probing,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error("quota-probe-timeout")), probeMs);
+              timer.unref?.();
+            }),
+          ]);
+        } catch (error) {
+          reason = error instanceof Error && error.message === "quota-probe-timeout" ? "quota-probe-timeout" : "quota-probe-failed";
+        } finally {
+          clearTimeout(timer);
+        }
+        if (remainingMs() <= 0) return false;
+        const credentialIdentity = await credential;
+        const currentRevision = accountsCollectionRevision();
+        const [catalog, checkedIdentity] = await Promise.all([
+          this.probe.listAsync?.(engine, new Set([account.id])) ?? (catalogAfter ??= this.probe.list(engine)),
+          this.probe.credentialIdentity?.(engine, account),
         ]);
-        return { account, observation, reason: null, credentialIdentity };
-      } catch (error) {
-        return { account, observation: null, credentialIdentity, reason: error instanceof Error && error.message === "quota-probe-timeout" ? "quota-probe-timeout" : "quota-probe-failed" };
+        const current = catalog.find(candidate => candidate.id === account.id);
+        if (!current || identity !== accountProbeIdentity(current) || credentialIdentity === null || credentialIdentity !== checkedIdentity) return false;
+        const active = this.probe.active(engine);
+        if (remainingMs() <= 0) return false;
+        return this.commitReading(engine, account, observation, reason, now, remainingMs, () =>
+          currentRevision === accountsCollectionRevision() && snapshot.revision === currentRevision
+          && snapshot.routing === this.registry.engineRouting(engine).revision && snapshot.active === active,
+        () => {
+          if (evaluated) return false;
+          evaluated = true;
+          return true;
+        });
+      };
+      try {
+        return await commit();
       } finally {
-        clearTimeout(timer);
+        void probing.then(() => this.pendingProbes.delete(owner), () => this.pendingProbes.delete(owner));
       }
     }));
-    // Keychain reads may start a child; do them before admission. A Viewer
-    // login during admission is also fenced by the collection revision below.
-    const credentialsUnchanged = results.map(({ account, credentialIdentity }) => credentialIdentity !== null
-      && credentialIdentity === this.probe.credentialIdentity?.(engine, account));
-    const currentRevision = accountsCollectionRevision();
-    const current = new Map(this.probe.list(engine).map((account) => [account.id, account]));
-    const active = this.probe.active(engine);
+    const failure = results.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
+    return results.some(result => result.status === "fulfilled" && result.value) ? "done" : "deferred";
+  }
+
+  private async commitReading(engine: QuotaEngine, account: QuotaAccount, observation: QuotaObservation | null,
+    reason: string | null, now: number, remainingMs: () => number, current: () => boolean, evaluate: () => boolean): Promise<boolean> {
     const accepted = await withViewerOperation("registry.write", () => this.registry.accountMutationWrite("quota.commit", () => {
       // A switch (including switch-away-and-back), removal or login mutation
       // invalidates the read. Never let an old probe restore retired state.
-      if (currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
-        || snapshot.routing !== this.registry.engineRouting(engine).revision
-        || snapshot.active !== active) return [];
-      const observations: QuotaObservation[] = [];
-      const previousByAccount = new Map(this.registry.quotaObservations(engine).map(row => [row.accountId, row]));
-      for (const [index, result] of results.entries()) {
-        const account = current.get(result.account.id);
-        if (!credentialsUnchanged[index] || !account || snapshot.accounts[index]!.identity !== accountProbeIdentity(account)) continue;
-        const previous = previousByAccount.get(account.id);
-        // Another read may have committed while this one waited for its provider.
-        if (previous && Date.parse(previous.authCheckedAt) > now) continue;
-        const observation = result.observation;
-        if (engine === "codex" && observation) {
-          observation.limits = retainCreditGuardEvidence(previous?.limits, observation.limits,
-            observation.authenticated && observation.provenance.source === "live");
+      if (remainingMs() <= 0 || !current()) return null;
+      const readings: { probe: QuotaObservation; durable: DurableQuotaObservation }[] = [];
+      const record = (probe: QuotaObservation, durable = durableQuotaObservation({ ...probe, engine }, this.bootId)) => {
+        readings.push({ probe, durable });
+      };
+      const previous = this.registry.quotaObservations(engine).find(row => row.accountId === account.id);
+      const reconcile = () => {
+        if (engine === "codex") {
+          if (observation) record(observation, reconcileCodexQuota(observation, previous, this.bootId));
+          else {
+            // Report this attempt separately and retain the admitted reading as it stood.
+            const failed = this.carryForward(engine, account.id, reason ?? "quota-probe-failed", now, undefined);
+            record(failed, previous ?? durableQuotaObservation(failed, this.bootId));
+          }
+          return;
         }
+        // Another read may have committed while this one waited for its provider.
+        if (Date.parse(previous?.authCheckedAt ?? "") > now) return;
         const providerWithUnknownLimits = engine === "claude" && "provider" in account && Boolean(account.provider);
         const previousObservedMs = previous ? Date.parse(previous.observedAt) : Number.NaN;
         const previousWatermarkSec = engine === "antigravity" ? antigravityObservationEventSec(previous) : null;
@@ -435,9 +571,9 @@ export class QuotaController {
         if (engine === "antigravity" && observation?.authenticated && observation.limits
           && previousWatermarkSec !== null && incomingEventSec !== null && previousWatermarkSec > incomingEventSec) {
           if (previousAntigravityActive) {
-            observations.push(this.carryForward(engine, account.id, "quota-probe-older", now));
+            record(this.carryForward(engine, account.id, "quota-probe-older", now, previous));
           } else {
-            observations.push({
+            record({
               engine,
               accountId: account.id,
               authenticated: observation.authenticated,
@@ -451,33 +587,38 @@ export class QuotaController {
               lastQuotaEventAt: previousWatermarkSec,
             });
           }
-        } else if (!observation || (observation.authenticated && (!observation.limits && engine !== "copilot" && engine !== "antigravity" && !providerWithUnknownLimits
-          || (previous?.limits && engine !== "antigravity" && Date.parse(previous.observedAt) > observation.observedAt)
-          || (engine === "antigravity" && !observation.limits && previousAntigravityActive && !incomingNewerAntigravityReset)))) {
-          observations.push(this.carryForward(engine, account.id, result.reason ?? observation?.provenance.reason ?? (observation?.limits ? "quota-probe-older" : "quota-probe-empty"), now));
+        } else if (!observation
+          || (observation.authenticated !== false && previous?.limits && engine !== "antigravity" && previousObservedMs > observation.observedAt)
+          || (observation.authenticated && !observation.limits && (engine !== "copilot" && engine !== "antigravity" && !providerWithUnknownLimits
+            || (engine === "antigravity" && previousAntigravityActive && !incomingNewerAntigravityReset)))) {
+          record(this.carryForward(engine, account.id, reason ?? observation?.provenance.reason ?? (observation?.limits ? "quota-probe-older" : "quota-probe-empty"), now, previous));
         } else if (engine === "antigravity") {
           const nextWatermark = incomingEventSec !== null
             ? Math.max(previousWatermarkSec ?? 0, incomingEventSec)
             : previousWatermarkSec;
-          observations.push({
+          record({
             ...observation,
             ...(nextWatermark === null ? {} : { lastQuotaEventAt: nextWatermark }),
           });
+        } else if (engine === "claude") {
+          record(observation, reconcileClaudeQuota(observation, previous, this.bootId));
         } else {
-          observations.push(observation);
+          record(observation.authenticated === null ? { ...observation, ...carriedQuotaAuth(previous) } : observation);
         }
-      }
-      if (observations.length) {
-        const durable = observations.map(observation => durableQuotaObservation({ ...observation, engine }, this.bootId));
-        const changed = durable.filter(observation => !isDeepStrictEqual(previousByAccount.get(observation.accountId), observation));
-        if (engine === "copilot" || engine === "antigravity") {
-          this.registry.recordQuotaObservations(changed);
-          return observations;
+      };
+      reconcile();
+      if (remainingMs() <= 0) return null;
+      if (readings.length) {
+        const durable = readings.map(reading => reading.durable);
+        const changed = durable.filter(observation => !isDeepStrictEqual(previous, observation));
+        if (engine === "copilot" || engine === "antigravity" || !evaluate()) {
+          if (changed.length) this.registry.recordQuotaObservations(changed);
+          return readings;
         }
         // A cached provider answer carries its original timestamps. Rewriting
         // it only advances the policy revision and invalidates every reader.
         // An active sustain window still needs its time-based evaluation.
-        if (!changed.length && !this.registry.autoBalancePolicy(engine).sustain) return observations;
+        if (!changed.length && !this.registry.autoBalancePolicy(engine).sustain) return readings;
         this.registry.recordQuotaEvaluation({
           engine,
           observations: durable,
@@ -485,18 +626,20 @@ export class QuotaController {
           now: new Date(now).toISOString(), minimumGapMs: 60_000,
         });
       }
-      return observations;
-    }));
-    if (!accepted.acquired) throw new RegistryWriterBusyError("quota.commit");
-    const observations = accepted.value;
+      return readings;
+    }, undefined, { waitMs: Math.min(2_000, remainingMs()) }));
+    if (!accepted.acquired && remainingMs() > 0) throw new RegistryWriterBusyError("quota.commit");
+    if (!accepted.acquired || accepted.value === null) return false;
+    if (remainingMs() <= 0) return true;
+    const readings = accepted.value;
     if (engine === "codex") {
-      recordLimitSamples("codex", observations.flatMap(observation => observation.authenticated && observation.limits
-        && (observation.provenance.source === "live" || observation.provenance.source === "transcript")
-        ? [{ accountId: observation.accountId, limits: observation.limits, source: observation.provenance.source }] : []), now);
+      recordLimitSamples("codex", readings.flatMap(({ probe, durable }) => probe.authenticated && probe.limits
+        && probe.observedAt === Date.parse(durable.observedAt)
+        && probe.provenance.reason !== "transcript-fallback"
+        && (probe.provenance.source === "live" || probe.provenance.source === "transcript")
+        ? [{ accountId: probe.accountId, limits: probe.limits, source: probe.provenance.source }] : []), now);
     }
-    const accounts = new Map(snapshot.accounts.map(({ account }) => [account.id, account]));
-    observations.forEach((observation) => {
-      const account = accounts.get(observation.accountId)!;
+    readings.forEach(({ probe: observation }) => {
       if (engine === "copilot" || engine === "antigravity") return;
       logQuotaEvent({
         engine,
@@ -512,9 +655,10 @@ export class QuotaController {
        snapshot `/api/limits` answers from; it lands only where it is newer, so
        the footer never shows an older reading than the accounts dialog. */
     if (engine === "claude") {
-      for (const observation of observations) {
+      for (const { probe: observation } of readings) {
         if (observation.limits) adoptClaudeLimitsSnapshot(observation.accountId, observation.limits, observation.observedAt, now);
       }
     }
+    return true;
   }
 }

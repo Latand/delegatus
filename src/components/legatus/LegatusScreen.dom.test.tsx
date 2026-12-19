@@ -52,6 +52,7 @@ beforeEach(() => {
     if (url === "/api/legatus" && method === "POST") return startAnswer();
     if (url === "/api/legatus") return Response.json(screenRead);
     if (url.startsWith("/api/projects/decisions?scope=all")) return Response.json({ project: "*", decisions: [] });
+    if (url.startsWith("/api/legatus/decisions?")) return Response.json({ decisions: [], nextBefore: null });
     return new Response("not found", { status: 404 });
   }) as unknown as typeof fetch;
 });
@@ -439,6 +440,8 @@ test("«Answered for you» carries no count and says nobody answered yet; «Need
   expect(host.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("3");
   await click(host.querySelector('[data-decision-tab="answered"]'));
   expect(host.querySelector('[data-decision-tab="answered"] [data-decision-tab-count]')).toBeNull();
+  await until(() => Boolean(host.querySelector("[data-decision-answered-empty]")));
+  expect(calls.some((call) => call.url === "/api/legatus/decisions?limit=50")).toBe(true);
   expect(host.querySelector("[data-decision-answered-empty]")!.textContent).toBe("Nobody has answered anything for you yet.");
   await click(host.querySelector('[data-decision-tab="reports"]'));
   expect(host.querySelector("[data-legatus-reports-none]")).not.toBeNull();
@@ -547,6 +550,20 @@ function runningLegatus(incident: LegatusScreenRead["incident"]): { read: Legatu
 }
 const INCIDENT = { since: "2026-12-01T11:26:00.000Z", what: "Viewer memory grows 1.2 GB an hour.", doing: "holds two new lanes on that server.", form: { reviewId: FORM, title: "Roll the release back?" } };
 
+test.each([false, true])("the standing quota reason follows recovery and a second episode (phone=%s)", async phone => {
+  const { read, files } = runningLegatus(null);
+  const screen = (quotaWait: LegatusScreenRead["quotaWait"]) => ({ read: { ...read, quotaWait }, failed: false, refresh: async () => {} });
+  const view = (quotaWait: LegatusScreenRead["quotaWait"]) => <LegatusScreen {...screenProps} files={files} phone={phone}
+    screen={screen(quotaWait)} initialSystem={null} />;
+  const host = await render(view("no-candidate"));
+  const reason = () => host.querySelector('[data-legatus-quota-wait][role="status"]');
+  expect(reason()?.textContent).toContain("No allowed account has verified quota headroom");
+  await act(async () => root?.render(view(null)));
+  expect(reason()).toBeNull();
+  await act(async () => root?.render(view("no-candidate")));
+  expect(reason()?.textContent).toContain("No allowed account has verified quota headroom");
+});
+
 test("phone: an open incident is its own section under the card's action, takes the state word, and its link opens the blocking form in the column", async () => {
   const { read, files } = runningLegatus(INCIDENT);
   const host = await render(<LegatusScreen {...screenProps} files={files} waitingCount={2} phone initial={read} initialSystem={null} />);
@@ -613,7 +630,7 @@ test("phone: a seat read that names no seat never turns the Legatus card into a 
   expect(card.querySelector("[data-legatus-needs-action]")!.getAttribute("aria-label")).toBe("Needs you");
 });
 
-test("a workspace member: the screen names the owner, never says Legatus is stopped and offers no start, desktop and phone; their forms still wait in the column", async () => {
+test("a workspace member: the screen names the owner, never says Legatus is stopped and offers no start, desktop and phone; their forms still wait in the column, without «Answered for you»", async () => {
   const member = { project: "legatus:install-1", seat: null, pending: false, owner: false, workers: null, orchestrators: [] };
   for (const phone of [false, true]) {
     const host = await render(<LegatusScreen {...screenProps} waitingCount={2} phone={phone} initial={member} initialSystem={null} />);
@@ -623,6 +640,9 @@ test("a workspace member: the screen names the owner, never says Legatus is stop
     expect(host.textContent).not.toContain("Legatus is not running");
     expect(host.querySelector("[data-legatus-owner-runs]")!.textContent).toBe("The owner runs LegatusThe owner of this installation starts Legatus and reads its chat. The forms of your projects wait in the column below.");
     expect(host.querySelector('[data-legatus-column] [data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("2");
+    /* Legatus's decisions are the owner's: a member is not offered the tab, and nothing reads the log. */
+    expect([...host.querySelectorAll("[data-legatus-column] [data-decision-tab]")].map((tab) => tab.getAttribute("data-decision-tab"))).toEqual(["decisions", "reports"]);
+    expect(calls.some((call) => call.url.startsWith("/api/legatus/decisions"))).toBe(false);
     await act(async () => { root?.unmount(); });
     root = null;
   }

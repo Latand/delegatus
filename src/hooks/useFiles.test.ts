@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import { createFilesClientCache, filesApiUrl, filesPollCadence, filesRequestHeaders, type FilesData } from "./useFiles";
 import { memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import { buildPipeline } from "@/lib/pipelines/store";
+import { laneRouteKey, laneRouteNow } from "@/lib/attention/routeTypes";
+import type { Pipeline } from "@/lib/pipelines/types";
 
 const creationPipeline = (id: string) => buildPipeline({ id, project: "project-a", task: "Accepted work",
   taskIds: [], repoDir: "/fixture/repo", srcPath: null, srcConversationId: null,
@@ -267,6 +269,22 @@ test("global client cache serves stale rows while revalidation patches changed f
   expect(second.pipelines).toBe(first.pipelines);
   expect(second.workflows).toBe(first.workflows);
   expect(second.tasks).toBe(first.tasks);
+});
+
+test("a lane's PATCH echo keeps who answers it until the next scan, and only for the wait the scan named", async () => {
+  const lane = { id: "lane", project: "p", task: "Lane", taskIds: [], state: "needs_decision", createdAt: "2026-10-01T00:00:00.000Z", stages: [{ id: "build", kind: "run" }], runs: [], cursor: { stageId: "build" } } as unknown as Pipeline;
+  const routed = { ...lane, attentionRoute: { key: laneRouteKey(lane, "lane-decision"), owner: "seat" as const, seat: "conversation_seat" } };
+  const cache = createFilesClientCache(async () => new Response(JSON.stringify({ files: [], pipelines: [routed] }), { headers: { ETag: '"lane"' } }));
+  try {
+    await cache.revalidate();
+    const shown = () => cache.read().pipelines[0]!;
+    /* The PATCH route answers with the stored row, which carries no route. */
+    cache.applyPipeline({ ...lane, task: "Lane renamed" }, true);
+    expect(shown().task).toBe("Lane renamed");
+    expect(laneRouteNow(shown())?.owner).toBe("seat");
+    cache.applyPipeline({ ...lane, runs: [{ stageId: "build", attempts: [{ n: 1, state: "needs_decision", startedAt: "2026-10-01T01:00:00.000Z", completedAt: "2026-10-01T01:05:00.000Z" }] }] } as unknown as Pipeline, true);
+    expect(laneRouteNow(shown())).toBeNull();
+  } finally { cache.dispose(); }
 });
 
 test("an unfetched scope is answered by the global rows, uncertified and identity-stable, until its own fetch lands (#1432)", async () => {

@@ -44,12 +44,15 @@ function source(t: TFunction, decision: OperatorDecisionView): string {
 }
 
 /** The cross-project list's line above a form's title: its author badge and
-    where it comes from, «project · task». Absent outside that list. */
+    where it comes from, «project · task», or the project alone when the title
+    is the task's own name. Absent outside that list. */
 function OriginLine({ decision, origin }: { decision: OperatorDecisionView; origin: DecisionOrigin }) {
   const { t } = useLocale();
   const author = decisionAuthor(decision);
   const where = author === "legatus" ? null : origin.projectName(decision.project);
-  const task = decision.taskId === null ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+  /* A round named after its task says that name once, as its title; the line then names the project alone. */
+  const same = (text: string) => text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  const task = decision.taskId === null || same(decision.taskTitle ?? "") === same(decision.title) ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
   return (
     <span data-decision-origin={decision.project} className="flex min-w-0 items-center gap-1.5">
       {author ? <AuthorBadge author={author} /> : null}

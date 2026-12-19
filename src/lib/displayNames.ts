@@ -68,14 +68,48 @@ export function projectTitle(project: string, liveName?: string, cachedName?: st
 }
 
 /**
- * Rail-filter predicate: a query matches a project when it matches the
- * canonical key OR the presented name, so typing what the row shows works
- * while key-based muscle memory keeps working. An empty query matches all.
+ * Where each of several same-named projects lives (#37): two folders called
+ * `new-chat` are two projects, and their rows would read alike. The answer is
+ * the shortest end of the project's path that none of its namesakes shares,
+ * without the folder's own name when that is the name shown. A project whose
+ * name is its own, or whose folder is unknown, gets none.
  */
-export function projectMatchesQuery(project: string, query: string, displayName?: string): boolean {
+export function projectNamesakePlaces(
+  projects: readonly { project: string; displayName: string }[],
+  roots: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const same = (name: string) => name.normalize("NFC").toLowerCase();
+  const namesakes = new Map<string, { project: string; parts: string[] }[]>();
+  for (const { project, displayName } of projects) {
+    const parts = (roots.get(project) ?? "").split(/[\\/]+/).filter(Boolean);
+    if (parts.length && same(parts.at(-1)!) === same(displayName)) parts.pop();
+    const group = namesakes.get(same(displayName)) ?? [];
+    group.push({ project, parts });
+    namesakes.set(same(displayName), group);
+  }
+  const places = new Map<string, string>();
+  for (const group of namesakes.values()) {
+    if (group.length < 2) continue;
+    for (const { project, parts } of group) {
+      const end = (of: string[], depth: number) => of.slice(-depth).join("/");
+      let depth = 1;
+      while (depth < parts.length && group.some((other) => other.project !== project && end(other.parts, depth) === end(parts, depth))) depth += 1;
+      if (parts.length) places.set(project, end(parts, depth));
+    }
+  }
+  return places;
+}
+
+/**
+ * Rail-filter predicate: a query matches a project when it matches the
+ * canonical key OR the presented name OR the place drawn beside a shared name,
+ * so typing what the row shows works while key-based muscle memory keeps
+ * working. An empty query matches all.
+ */
+export function projectMatchesQuery(project: string, query: string, displayName?: string, place?: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
-  return project.toLowerCase().includes(q) || projectDisplayName(project, displayName).toLowerCase().includes(q);
+  return [project, projectDisplayName(project, displayName), place ?? ""].some((text) => text.toLowerCase().includes(q));
 }
 
 /** Built-in role names (lib/roles/defaults) accepted even when a legacy

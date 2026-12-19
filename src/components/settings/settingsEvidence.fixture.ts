@@ -29,10 +29,14 @@ const MAIN = { name: "Delegatus Atlas", username: "atlas_delegatus_bot", receivi
 const SENDING = { name: "Atlas Reports", username: "atlas_reports_bot", receiving: false, tokenState: "ok" as const };
 const chatBot = (over: Record<string, unknown>) => ({ name: MAIN.name, username: MAIN.username, assigned: false, member: true, status: "member", canPost: true, canSendPhotos: true, canSendDocuments: true, canManageTopics: false, reason: null, checkedAt: iso(9), ...over });
 const clone = chatBot({ name: "Nova", username: null, clone: { relay: "Celestia" }, status: null, canSendPhotos: false, canSendDocuments: false, reason: null, checkedAt: null });
-const chat = (over: Record<string, unknown>) => ({
-  chatId: "-1000000000101", title: "Atlas team", type: "supergroup", username: null, isForum: false, member: true, alias: "atlas-team", postAllowed: true, postable: true, seesAllMessages: false, readdToApply: false,
-  lastMessageAt: iso(12), lastPostAt: iso(40), lastPostBy: { conversationId: "conv_fixture", title: L("the atlas orchestrator", "оркестратор atlas") }, storedMessages: 12, ...over,
-});
+const chat = (over: Record<string, unknown>) => {
+  const row: Record<string, unknown> = {
+    chatId: "-1000000000101", title: "Atlas team", type: "supergroup", username: null, isForum: false, member: true, alias: "atlas-team", postAllowed: true, postable: true, seesAllMessages: false, readdToApply: false,
+    lastMessageAt: iso(12), lastPostAt: iso(40), lastPostBy: { conversationId: "conv_fixture", title: L("the atlas orchestrator", "оркестратор atlas") }, storedMessages: 12, ...over,
+  };
+  /* The service gives every group its intake switch, off until the operator turns it on. */
+  return row.type === "private" || row.intake ? row : { ...row, intake: { enabled: false, lastReadAt: null, reason: null } };
+};
 const senderOk = { at: iso(40), state: "sent", bot: { name: MAIN.name, username: MAIN.username }, refusals: [] };
 const CHATS = () => [
   chat({ bots: [chatBot({}), chatBot({ name: SENDING.name, username: SENDING.username })], lastDelivery: senderOk, isForum: true, seesAllMessages: true, reports: [{ name: "Atlas" }] }),
@@ -55,6 +59,8 @@ const SCENES: Record<string, () => Record<string, unknown>> = {
   "telegram-none": () => none,
   "telegram-clone": () => ({ ...none, chats: [chat({ chatId: "-1000000000202", title: L("Atlas support", "Підтримка Atlas"), alias: "atlas-support", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null }), chat({ chatId: "-1000000000707", title: L("Customer pilots", "Пілоти клієнтів"), alias: "customer-pilots", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null })] }),
   "telegram-rest": () => connected(),
+  "telegram-intake": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(1), reason: null } } : row) }),
+  "telegram-intake-refused": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(14), reason: "rate_limited" } } : row) }),
   "telegram-rejected": () => connected({ receiving: "token_rejected", bots: [{ ...MAIN, tokenState: "rejected" }, SENDING] }),
   "telegram-webhook": () => connected({ receiving: "webhook_elsewhere" }),
   "telegram-sending-rejected": () => connected({ bots: [MAIN, { ...SENDING, tokenState: "rejected" }] }),
@@ -90,11 +96,18 @@ const VOICE_SCENES: Record<string, Record<string, unknown>> = {
   "voice-timer": { timerTelegram: true },
 };
 const voice: Record<string, unknown> = { ...voiceBase, ...(VOICE_SCENES[SETTINGS_SCENE ?? ""] ?? {}) };
+const REMOTE_PLAN_PORT = 53682;
+const REMOTE_PLAN_PAGE = `https://auth.openai.com/api/accounts/authorize?redirect_uri=${encodeURIComponent(`http://127.0.0.1:${REMOTE_PLAN_PORT}/auth/callback`)}`;
+const REMOTE_PLAN_WAITING: PlanStatus = { state: "connecting", awaitingCallback: true, callbackPort: REMOTE_PLAN_PORT, pendingAuthorizeUrl: REMOTE_PLAN_PAGE };
 const PLAN_SCENES: Record<string, PlanStatus> = {
   disconnected: { state: "not_connected" },
   connecting: { state: "connecting" },
   waiting: { state: "connecting", awaitingCallback: true },
   refused: { state: "connecting", awaitingCallback: true },
+  remote: { state: "not_connected" },
+  "remote-denied": { state: "not_connected" },
+  // The page was reloaded or Settings reopened while the attempt waited.
+  "remote-returned": REMOTE_PLAN_WAITING,
   ended: { state: "connecting", awaitingCallback: true },
   connected: { state: "connected", account: { email: "Example account" }, acknowledged: true },
   firstUse: { state: "connected", acknowledged: false },
@@ -188,8 +201,9 @@ const KEYS = () => ({ staging: planScene === "staging", owner: planScene !== "me
    `mapping-loading`: the read never answers; `mapping-failed`: it is refused; `mapping-connected`: Claude and the four
    Codex accounts of the operator's case are signed in, their limits stale and used up; `mapping-arrive`: the reads wait
    for the page's `mapping-answer` event, then find the same Codex accounts and a current Claude reading;
-   `mapping-codex-absent`: the read answered and no Codex account is signed in. Antigravity's `agy` is missing in every
-   scene but `mapping-loading`, where its read is out too. */
+   `mapping-codex-absent`: the read answered and no Codex account is signed in, and Claude's reading is current, so the
+   banner offers its move; `mapping-codex-absent-stale`: the same, with Claude's reading stale, so the banner is withheld.
+   Antigravity's `agy` is missing in every scene but `mapping-loading`, where its read is out too. */
 const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_DEFAULTS.map((role) => {
   const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, unknown> | undefined;
   return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
@@ -215,7 +229,7 @@ function mappingRoute(url: URL, method: string): Promise<Response> | Response | 
   const accounts = () => SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json({ claude: CLAUDE_CURRENT, codex: CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} }))
     : SETTINGS_SCENE === "mapping-loading" ? never()
     : SETTINGS_SCENE === "mapping-failed" ? json({ error: "accounts unavailable" }, 503)
-      : json({ claude: CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });
+      : json({ claude: SETTINGS_SCENE === "mapping-codex-absent" ? CLAUDE_CURRENT : CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" || SETTINGS_SCENE === "mapping-codex-absent-stale" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });
   if (url.pathname === "/api/accounts" && method === "GET") return accounts();
   if (url.pathname === "/api/accounts/cli") return SETTINGS_SCENE === "mapping-loading" ? never() : json({ claude: "found", codex: "found", antigravity: "missing", cliInstalls: {} });
   if (url.pathname === "/api/accounts/antigravity" && method === "GET") return SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json(AGY_MISSING)) : SETTINGS_SCENE === "mapping-loading" ? never() : SETTINGS_SCENE === "mapping-failed" ? json({}, 503) : json(AGY_MISSING);
@@ -244,6 +258,10 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     if (method === "DELETE") {
       planStatus = { state: "not_connected", revocationConfirmed: true };
       return json({ revocationConfirmed: true });
+    }
+    if (body.action === "sign-in" && planScene.startsWith("remote")) {
+      planStatus = REMOTE_PLAN_WAITING;
+      return json({ authorizeUrl: REMOTE_PLAN_PAGE, callbackPort: REMOTE_PLAN_PORT });
     }
     if (body.action === "cancel") planStatus = { state: "not_connected" };
     // A pasted address from another attempt is refused and the attempt keeps waiting.
@@ -282,9 +300,10 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     return json({ enabled: consent, source: "stored" });
   }
   if (url.pathname === "/api/telegram/bot") {
-    if (write && REFUSE) return json({ code: body.action === "test" ? "forbidden" : "storage_unsafe" }, 400);
+    if (write && REFUSE) return json({ code: body.action === "test" ? "forbidden" : body.action === "intake" ? "intake_not_owner_group" : "storage_unsafe" }, 400);
     const action = body.action;
     if (action === "chat") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, alias: body.alias || null, postAllowed: body.postAllowed, postable: Boolean(body.postAllowed && body.alias && row.member) } : row) };
+    if (action === "intake") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, intake: { ...(row.intake as object), enabled: body.enabled } } : row) };
     if (action === "chat_bot") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, assignedBot: body.bot } : row) };
     if (action === "documents") bot = { ...bot, documents: (body.roots as string[]).length ? { roots: body.roots, custom: true } : { roots: ["/srv/atlas/documents/delegatus"], custom: false } };
     if (action === "remove_bot") bot = { ...bot, bots: (bot.bots as { username: string }[]).filter((row) => row.username !== body.bot) };

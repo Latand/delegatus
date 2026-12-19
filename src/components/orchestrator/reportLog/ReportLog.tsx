@@ -8,24 +8,20 @@ import { DoneSection } from "@/components/attention/DoneSection";
 import { useDoneItems } from "@/components/attention/doneItems";
 import { roleNameById } from "@/components/builderCopy";
 import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
-import type { ReportLogAsk } from "@/lib/asks/types";
 import type { ReportLogEntry, ReportLogPage, ReportLogQuestions } from "@/lib/bridge/reportLog";
 import type { BridgeReportClass } from "@/lib/bridge/types";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import type { TFunction } from "@/lib/i18n";
 
 import { BridgeReportsRow } from "../../BridgeReportsRow";
 import { useBridgeReportsSetting } from "./bridgeReportsSetting";
-import { askHref, bodySegments, entryTime, readSeenSeq, reportLogRows, writeSeenSeq } from "./reportLogModel";
+import { bodySegments, entryTime, readSeenSeq, reportLogRows, writeSeenSeq } from "./reportLogModel";
 import { useReportLog } from "./useReportLog";
 
 /*
  * The orchestrator's report log (#2146): this project's bridge reports, newest
  * first, beside the seat's chat. Each entry is its local time, its class as a
  * word and its body as written, with `#123` and the board's card ids linked.
- * Between them, by time, the Viewer's own "Asks you" lines: an agent that
- * asked the operator, linked to its conversation (docs/research/attention-classifier.md
- * §7.4). Nothing else lives here: no lanes, no deploys, no groups. Entries
+ * Nothing else lives here: no lanes, no deploys, no groups. Entries
  * that arrived since the operator last looked carry a quiet «new». One project
  * per mount: callers key it by the project.
  *
@@ -135,13 +131,8 @@ export function ReportLog({ project, active = true, variant, headless = false, i
 
   const column = variant === "column";
   const rows = useMemo(
-    () => reportLogRows(log.entries, log.asks, { reports: !log.olderReports, asks: !log.olderAsks }),
-    [log.entries, log.asks, log.olderReports, log.olderAsks],
-  );
-  const askLines = (asks: readonly ReportLogAsk[]) => (
-    <ol className="flex flex-col" data-report-log-asks="">
-      {asks.map((ask) => <AskLine key={ask.id} ask={ask} t={t} locale={locale} now={now} />)}
-    </ol>
+    () => reportLogRows(log.entries),
+    [log.entries],
   );
   const olderButton = (
     <div className="px-3 py-2">
@@ -221,16 +212,11 @@ export function ReportLog({ project, active = true, variant, headless = false, i
   let body: React.ReactNode;
   if (off) {
     body = (
-      <>
-        <div className={column ? "flex flex-col gap-2 px-3 py-3" : "flex flex-col gap-1 py-3"} data-report-log-off="">
-          <p className={`text-body text-secondary${column ? "" : " px-4"}`}>{t("reportLog.off")}</p>
-          {/* The phone's switch is 44 px, as in its ⋯ sheet. */}
-          <BridgeReportsRow project={project} variant={column ? "inline" : "sheet"} />
-        </div>
-        {/* The asks are the Viewer's, not the orchestrator's: its switch does not hide them. */}
-        {log.asks.length ? askLines(log.asks) : null}
-        {log.olderAsks ? olderButton : null}
-      </>
+      <div className={column ? "flex flex-col gap-2 px-3 py-3" : "flex flex-col gap-1 py-3"} data-report-log-off="">
+        <p className={`text-body text-secondary${column ? "" : " px-4"}`}>{t("reportLog.off")}</p>
+        {/* The phone's switch is 44 px, as in its ⋯ sheet. */}
+        <BridgeReportsRow project={project} variant={column ? "inline" : "sheet"} />
+      </div>
     );
   } else if (!log.loaded) {
     body = (
@@ -244,7 +230,7 @@ export function ReportLog({ project, active = true, variant, headless = false, i
     body = (
       <>
         <ol ref={listRef} className="flex flex-col" data-report-log-entries="">
-          {rows.filter((row) => !(hideResolved && row.kind === "report" && states.get(row.entry.seq) === "resolved")).map((row) => row.kind === "ask" ? <AskLine key={row.key} ask={row.ask} t={t} locale={locale} now={now} /> : (
+          {rows.filter((row) => !(hideResolved && row.kind === "report" && states.get(row.entry.seq) === "resolved")).map((row) => (
             <ReportEntry
               project={project}
               key={row.key}
@@ -282,39 +268,6 @@ export function ReportLog({ project, active = true, variant, headless = false, i
       {off ? null : questionBar}
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain">{body}</div>
     </section>
-  );
-}
-
-/** Who asked, in the board's words: the agent's role, else its title. */
-function askAgent(t: TFunction, ask: ReportLogAsk): string {
-  return ask.role ? roleNameById(t, ask.role) : ask.title?.trim() || t("reportLog.askAgent");
-}
-
-/**
- * One "Asks you" line: «‹agent› asks you: ‹the sentence that asks›». The agent
- * is the link, and it opens that agent's conversation.
- */
-function AskLine({ ask, t, locale, now }: { ask: ReportLogAsk; t: TFunction; locale: string; now?: Date }) {
-  const agent = askAgent(t, ask);
-  return (
-    <li className="flex flex-col gap-1 border-b border-border px-3 py-2.5" data-report-ask={ask.id}>
-      <div className="flex items-baseline gap-2 text-caption">
-        <time dateTime={ask.at} className="tabular-nums text-muted">{entryTime(ask.at, locale, now)}</time>
-        <span className="font-semibold text-accent" data-report-class-label="">{t("reportLog.class.ask")}</span>
-      </div>
-      <p className="break-words text-body text-primary [overflow-wrap:anywhere]">
-        <a
-          href={askHref(ask)}
-          data-report-link="conversation"
-          aria-label={t("reportLog.askOpen", { agent })}
-          className="font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-        >
-          {agent}
-        </a>
-        {" "}
-        {ask.gist ? t("reportLog.askLine", { gist: ask.gist }) : t("reportLog.askBare")}
-      </p>
-    </li>
   );
 }
 

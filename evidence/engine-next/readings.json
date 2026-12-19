@@ -1,0 +1,800 @@
+{
+  "source": "engine-next case of src/components/kanban/kanbanBoard.browser.test.tsx",
+  "capturedAt": "2026-12-17T07:31:26.215Z",
+  "legend": "lines: each line of the open card's pass chain, left to right, «→» where an arrow is drawn before a stage; need/room: CSS px the chain needs on one line and the row's width; tailLine: the line the age and the way into the stages stand on (1 = beside the chain)",
+  "summary": [
+    {
+      "surface": "open-1440-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 2
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 2
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-1x",
+      "dpr": 1,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-1x",
+      "dpr": 1,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 2
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1440-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 428,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 428,
+          "tailLine": 2
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify",
+            "audit → merge"
+          ],
+          "need": 537.2,
+          "room": 428
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "closed-1440-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "open-1000-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": "codex",
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "chain": {
+        "before": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 240.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "after": {
+          "lines": [
+            "build → verify → merge"
+          ],
+          "need": 322.9,
+          "room": 676,
+          "tailLine": 1
+        },
+        "long": {
+          "lines": [
+            "plan → build → check → verify → audit → merge"
+          ],
+          "need": 537.3,
+          "room": 676
+        }
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "light",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-2x",
+      "dpr": 2,
+      "lang": "en",
+      "scheme": "dark",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "light",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    },
+    {
+      "surface": "phone-390-2x",
+      "dpr": 2,
+      "lang": "uk",
+      "scheme": "dark",
+      "next": {
+        "build": null,
+        "verify": "opus",
+        "merge": "opus"
+      },
+      "paused": "waiting"
+    }
+  ],
+  "failures": []
+}

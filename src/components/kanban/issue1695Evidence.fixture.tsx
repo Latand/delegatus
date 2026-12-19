@@ -5,6 +5,7 @@ import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { directReviewFlows } from "@/components/flows/directReviewGroups";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
+import { MERGE_REASONS } from "@/lib/forge/mergeReasons";
 import { createChecksFixtureRoute, type ChecksFixtureMode } from "@/components/pipelines/pipelineChecksFixture";
 import { RelayChatsView } from "@/components/externalRelay/RelayChats";
 import type { RelayChatsPayload } from "@/lib/externalRelay/relayChats";
@@ -62,7 +63,7 @@ import { reconnectEvidence } from "@/components/voiceCompanion/reconnectEvidence
 import { cancelArrivalPulse, startArrivalPulse } from "@/components/attention/arrivalPulse";
 import { focusHandoffBus } from "@/components/attention/focusHandoffBus";
 import { runFocusTransaction } from "@/components/attention/navigate";
-import { asksYouFixtureLines, asksYouFixtureSetting, reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
+import { reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
 import { writeProfile } from "@/components/runtimeProfile";
 import { Viewer } from "@/components/Viewer";
 import { orchestratorLinks } from "./orchestratorArrows";
@@ -518,6 +519,18 @@ const MERGE_STATES = SCENARIO === "merge-states" || AUTO_REFRESH;
    `passStage` turns the critic's attempt to `passed`, which the next files poll carries to the real planner and
    from there through the real cue player. */
 const SOUND_CAPTIONS = SCENARIO === "sound-captions";
+/* What a stage's model mark says after an engine override (`engine-next`): a
+   running lane whose Verify ran on Astra and whose Merge never ran, both still
+   configured for Astra until `engineNextFixture.override()` moves them to Opus
+   (and the passed Build to GPT-5.5, a model with no glyph, so the next mark's
+   engine-mark fallback is drawn once) the way override-stage does and tells
+   the board, which reads the change on
+   its next files poll with no reload; and a lane paused a day ago whose Build
+   attempt still says running over a transcript left on an open turn, with no
+   host behind it. A third lane has six stages, more than an open card's row
+   holds, so its chain genuinely wraps and the driver reads where each arrow
+   lands. */
+const ENGINE_NEXT = SCENARIO === "engine-next";
 /* #2187 §5.3, §6 (mockup D4): a lane marked as finishing its task, running;
    a task whose marked lane merged while a second lane still runs, so its move
    to Done waits; and a Done task its marked lane finished. */
@@ -533,7 +546,6 @@ const REPORT_AUTHOR_LONG_ROLE = new URLSearchParams(location.search).get("report
    log carries that ask and an older one. Every other scene answers the switch
    off. */
 const ASKS_YOU = SCENARIO === "asks-you";
-const ASKS_YOU_SETTING = { enabled: ASKS_YOU };
 /* The seat's header at its fullest: a mandate a version behind the default,
    so the stale chip draws, a designated incumbent with its effort, account and
    a context past the rotation line, twenty previous seats and a running host
@@ -721,6 +733,63 @@ if (SCENARIO === "true-activity") {
       agentActivity: { lastRecordAt: (now - age) * 1000, checking: state === "checking", check: state === "checking" ? "privacy-publication-gate-with-an-extremely-long-check-name".repeat(3) : null },
     })));
   }
+}
+
+
+const NEXT_ASTRA = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null });
+const NEXT_OPUS = (roleId: string) => ({ roleId, engine: "claude", model: "opus", effort: "high", access: "read-write", promptScaffold: null });
+/* A model with no glyph (docs/design/model-glyphs.md), so the next mark falls back to its engine's mark. */
+const NEXT_PLAIN = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-5.5", effort: "high", access: "read-write", promptScaffold: null });
+const codexFile = (id: string, title: string, over: Record<string, unknown> = {}) =>
+  add(conversation(id, title, { engine: "codex", fmt: "codex", root: "codex-sessions", model: "gpt-6.3-astra", ...over }));
+const engineNextPipelines: Pipeline[] = [];
+if (ENGINE_NEXT) {
+  const build = codexFile("engine-build", L("Wait only for launches that are alive", "Чекати лише живих запусків"), { mtime: now - 50 * MIN });
+  const verify = codexFile("engine-verify", L("Rehearse the deploy with a dead launch", "Відрепетирувати деплой з мертвим запуском"), working({ mtime: now - 20 }));
+  /* The pause killed this host a day ago; the transcript still ends on an open turn. */
+  const paused = codexFile("engine-paused-build", L("Roll back through the queue", "Відкотити через чергу"), {
+    activity: "live", proc: null, pid: null, mtime: now - 20 * 60 * MIN,
+    lastTurn: { startedAt: (now - 21 * 60 * MIN) * 1_000, endedAt: null },
+  });
+  const longPlan = codexFile("engine-long-plan", L("Plan the release hand-over", "Спланувати передачу релізу"), { mtime: now - 55 * MIN });
+  const longBuild = codexFile("engine-long-build", L("Wait for the next host's answer", "Чекати відповіді наступного хоста"), { mtime: now - 32 * MIN });
+  const longCheck = codexFile("engine-long-check", L("Check the hand-over under load", "Перевірити передачу під навантаженням"), working({ mtime: now - 25 }));
+  engineNextPipelines.push(
+    pipeline("p-engine", L("Deploy does not wait for a dead launch", "Деплой не чекає мертвого запуску"), "t-engine", "running",
+      [stage("build", "builder", "verify", { effectiveRole: NEXT_ASTRA("builder") }), stage("verify", "verifier", "merge", { effectiveRole: NEXT_ASTRA("verifier") }), stage("merge", "cleaner", null, { effectiveRole: NEXT_ASTRA("cleaner") })],
+      [
+        { stageId: "build", attempts: [attempt(1, "passed", build, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(40 * MIN) })] },
+        { stageId: "verify", attempts: [attempt(1, "running", verify, { effectiveRole: NEXT_ASTRA("verifier"), startedAt: iso(35 * MIN), activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
+      ],
+      { stageId: "verify", state: "running", input: null, activatedBy: null }),
+    pipeline("p-engine-paused", L("Ready publication fix does not roll back through the queue", "Готове виправлення публікації не відкочується через чергу"), "t-engine-paused", "paused",
+      [stage("build", "builder", "review", { effectiveRole: NEXT_OPUS("builder") }), stage("review", "verifier", null, { effectiveRole: NEXT_OPUS("verifier") })],
+      [{ stageId: "build", attempts: [attempt(1, "running", paused, { effectiveRole: NEXT_ASTRA("builder"), startedAt: iso(21 * 60 * MIN) })] }],
+      { stageId: "build", state: "running", input: null, activatedBy: null },
+      { pausedAt: iso(20 * 60 * MIN), pausedState: "running" }),
+    pipeline("p-engine-long", L("Hand the release to the next host only after it answers", "Передати реліз наступному хосту лише після його відповіді"), "t-engine-long", "running",
+      [
+        stage("plan", "builder", "build", { effectiveRole: NEXT_ASTRA("builder") }), stage("build", "builder", "check", { effectiveRole: NEXT_ASTRA("builder") }),
+        stage("check", "verifier", "verify", { effectiveRole: NEXT_OPUS("verifier") }), stage("verify", "verifier", "audit", { effectiveRole: NEXT_OPUS("verifier") }),
+        stage("audit", "verifier", "merge", { effectiveRole: NEXT_OPUS("verifier") }), stage("merge", "cleaner", null, { effectiveRole: NEXT_OPUS("cleaner") }),
+      ],
+      [
+        { stageId: "plan", attempts: [attempt(1, "passed", longPlan, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(50 * MIN) })] },
+        { stageId: "build", attempts: [attempt(1, "passed", longBuild, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(30 * MIN) })] },
+        { stageId: "check", attempts: [attempt(1, "running", longCheck, { effectiveRole: NEXT_ASTRA("verifier"), startedAt: iso(25 * MIN), activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
+      ],
+      { stageId: "check", state: "running", input: null, activatedBy: null }),
+  );
+  Object.assign(window, { engineNextFixture: {
+    /** Verify and Merge move to Opus, and Build to a model with no glyph, as accepted override-stage calls write them. */
+    override() {
+      for (const entry of engineNextPipelines[0]!.stages) {
+        const roleId = entry.role?.roleId ?? "builder";
+        entry.effectiveRole = (entry.id === "build" ? NEXT_PLAIN(roleId) : NEXT_OPUS(roleId)) as never;
+      }
+      window.dispatchEvent(new Event("llv:pipelines-changed"));
+    },
+  } });
 }
 
 
@@ -1438,6 +1507,13 @@ const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
   ];
 })() : [];
 
+const draftChecks = MERGE_STATES && new URLSearchParams(location.search).has("pending") ? [
+  ["pending", "waiting for runtime-gate"],
+  ["failed", 'check "runtime-gate" failed'],
+  ["unknown", MERGE_REASONS.requiredUnknown],
+  ["unconfigured", MERGE_REASONS.requiredEmpty],
+] as const : [];
+
 const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
   const readOnly = { ...role("reviewer", "codex"), access: "read-only" };
   const pass = { status: "pass", findings: [] };
@@ -1456,13 +1532,16 @@ const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
       { stageId: "review", attempts: [attempt(1, "passed", conv(`merge-${key}-review`, "Review pass 1", from), { effectiveRole: readOnly, startedAt: iso(from + 18 * MIN), completedAt: iso(from), verdict: pass, activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
     ], null, { lastPassedCommit: HEAD, closedAt: iso(from), stateDetail: "completed", merge: mergeRecord });
   return [
-    lane("wait", L("Deploy failure notifies the seat and the phone", "Невдалий деплой сповіщає сесію і телефон"), "t-merge-wait", 12 * MIN, merge("waiting-checks", 12 * MIN)),
+    lane("wait", L("Deploy failure notifies the seat and the phone", "Невдалий деплой сповіщає сесію і телефон"), "t-merge-wait", 12 * MIN, merge("waiting-checks", 12 * MIN,
+      { reason: new URLSearchParams(location.search).has("pending") ? "waiting for runtime-gate" : null })),
     lane("update", L("Composer model pills: one width at 390", "Кнопки моделі в композері: одна ширина на 390"), "t-merge-update", 20 * MIN,
       merge("updating", 20 * MIN, { updates: [{ requestedAt: iso(2 * MIN), head: null }] })),
     lane("stop", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "t-merge-stop", 45 * MIN,
       merge("blocked", 45 * MIN, { reason: 'check "privacy-publication" failed', blockedAt: iso(30 * MIN) })),
     lane("done", L("Conversation: wider agent replies", "Розмова: ширші відповіді агентів"), "t-merge-done", 90 * MIN,
       merge("merged", 90 * MIN, { by: "auto-merge", ...(new URLSearchParams(location.search).get("optional") === "1" ? { optionalFailedChecks: ["Minimum macOS SQLite", "Windows (native)", "build"] } : {}), mergedHead: HEAD, mergeCommit: "e0d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a6f7e8d9", method: "squash", mergedAt: iso(70 * MIN) })),
+    ...draftChecks.map(([key, detail]) => lane(key, L("Review draft checks", "Перевірити чернетку"), `t-merge-${key}`, 30 * MIN,
+      merge("blocked", 30 * MIN, { reason: `${MERGE_REASONS.draft}: ${detail}`, blockedAt: iso(20 * MIN) }))),
   ];
 })() : [];
 
@@ -1961,6 +2040,7 @@ const pipelines: Pipeline[] = [
   ...reviewStopPipelines,
   ...mergeStatePipelines,
   ...soundCaptionPipelines,
+  ...engineNextPipelines,
   ...taskFinishPipelines,
   ...balancePipelines,
   ...arcPipelines,
@@ -2237,6 +2317,11 @@ const tasks: BoardTask[] = [
   ] : []),
   ...(STAGE_SHAPES ? shapeTasks() : []),
   ...(SOUND_CAPTIONS ? [task("t-captions", "assigned", L("Sound captions: say what each sound means", "Підписи до звуків: що означає кожен"), "", 3 * MIN)] : []),
+  ...(ENGINE_NEXT ? [
+    task("t-engine", "assigned", L("Deploy does not wait for a dead launch", "Деплой не чекає мертвого запуску"), "", 1 * MIN),
+    task("t-engine-paused", "assigned", L("Ready publication fix does not roll back through the queue", "Готове виправлення публікації не відкочується через чергу"), "", 2 * MIN),
+    task("t-engine-long", "assigned", L("Hand the release to the next host only after it answers", "Передати реліз наступному хосту лише після його відповіді"), "", 3 * MIN),
+  ] : []),
   ...(MANY ? [task("t-many", "assigned", "Kanban: say what each pipeline of a task does", "Five pipelines on one card: two running, three finished.", 5 * MIN)] : []),
   ...(MARKS ? [task("t-marks", "assigned", "Say who runs each stage, and how often an edge fired", "Two pipelines: one fail edge fired twice of three, one with its budget spent.", 4 * MIN)] : []),
   ...(GLYPHS ? [
@@ -2328,6 +2413,7 @@ const tasks: BoardTask[] = [
     task("t-merge-update", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), "", 20 * MIN),
     task("t-merge-stop", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "", 30 * MIN),
     task("t-merge-done", AUTO_REFRESH ? "assigned" : "done", L("Conversation: wider agent replies", "Ширші відповіді агентів"), "", 70 * MIN),
+    ...draftChecks.map(([key]) => task(`t-merge-${key}`, "assigned", L("Review draft checks", "Перевірити чернетку"), "", 20 * MIN)),
   ] : []),
   ...(TASK_FINISH ? [
     task("t-finish-marked", "assigned", L("Pipelines that finish their task", "Пайплайни, що завершують задачу"), "", 25 * MIN),
@@ -4411,7 +4497,7 @@ const workerAnswer = (project: string | null) => ({
   project: project ? { key: project, value: workerProject, effective: workerProject ?? workerMachine, source: workerSource() } : null,
   running: { here: project ? workerRunning : null, machine: WORKER_SCENE ? 19 : 0 },
 });
-const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/memory/settings", "/api/memory/source", "/api/asks-you/key", "/api/team", "/api/stop-all"];
+const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/memory/settings", "/api/memory/source", "/api/team", "/api/stop-all"];
 /* Team workspaces (docs/design/workspaces.md §13.9): `?scenario=workspaces` is the Viewer over the rail's
    projects (`&rail=1`) on a team install; `workspaces-team` and `workspaces-page` mount the Team page's
    Workspaces tab and one workspace's page. `&member=1` signs the member in, `&ws=client|research|long|all`
@@ -4728,14 +4814,20 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
     && ["/api/files", "/api/tasks", "/api/board/work-time"].includes(url.pathname)) return serverFetch(input, init);
 
+  /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
+  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   // #4273's rendered driver owns the board window, the seat reads and the
   // transcript feed, so its loading/opened/missing states come from its response map.
-  if (SCENARIO === "seat-head" && params.get("seat-driver") === "1"
-    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat"))) {
+  // `seat-driver=host-gone` hands the gone-host replacement case the same reads, plus the
+  // runtime snapshot that confirms the host gone and the rotate route whose requests it counts.
+  const seatDriver = SCENARIO === "seat-head" ? params.get("seat-driver") : null;
+  if ((seatDriver === "1" || seatDriver === "host-gone")
+    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat")
+      || (seatDriver === "host-gone" && ["/api/orchestrator/rotate", "/api/runtime/snapshot"].includes(url.pathname)))) {
     return serverFetch(url.pathname + url.search, init);
   }
   if (FIRST_RUN) {
@@ -4840,7 +4932,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
   if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}) }, shipped: { config: role.config } })) });
-  if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings", "/api/asks-you/key", "/api/asks-you"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
+  if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (HEADER_MENU && HEADER_ROUTES.includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   /* The installation's memory source (memory-source-switch.md §3.4): not chosen, unless the driver answers it under `&header=1`. */
   if (url.pathname === "/api/memory/source") return json({ choice: null, phase: null });
@@ -4849,9 +4941,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (SCENARIO === "keys" && url.pathname === "/api/transcribe/backend") return serverFetch(url.pathname + url.search, init);
   /* What the OpenAI key serves (docs/design/openai-key-services.md): `&openai=1` hands the provider routes to the driver's real handlers. */
   if (SCENARIO === "keys" && new URLSearchParams(location.search).has("openai")
-    && (url.pathname === "/api/openai-services" || url.pathname === "/api/voice-companion/settings" || url.pathname === "/api/asks-you")) return serverFetch(url.pathname + url.search, init);
+    && (url.pathname === "/api/openai-services" || url.pathname === "/api/voice-companion/settings")) return serverFetch(url.pathname + url.search, init);
   /* Role memory (docs/design/role-memory.md §3.1): `&rolememory=1` hands the rules window and the card's lesson line to the driver's real routes. */
-  if (ROLE_MEMORY && url.pathname.startsWith("/api/role-memory")) return serverFetch(url.pathname + url.search, init);
+  if (ROLE_MEMORY && (url.pathname.startsWith("/api/role-memory") || url.pathname.startsWith("/api/memory-profile"))) return serverFetch(url.pathname + url.search, init);
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   /* The tick panel the notice card opens reads these two; the driver answers them. */
   if (url.pathname === "/api/board/maintenance/worktrees") return serverFetch(url.pathname, init);
@@ -5233,24 +5325,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     /* A seat created a moment ago (the walk's scene) has filed nothing yet. */
     const page = reportLogFixturePage(url, {
       project: PROJECT, github: "acme/atlas", enabled: BRIDGE_SETTING.enabled, knownCards: known, empty: REPORTS_EMPTY || ORCH_WALK,
-      asks: ASKS_YOU ? asksYouFixtureLines(now * 1_000, [
-        { conversationId: exportExplore.conversationId!, path: exportExplore.path, role: "architect", title: exportExplore.title, gist: EXPORT_ASK_GIST, minutesAgo: 7 },
-        { conversationId: searchImpl1.conversationId!, path: searchImpl1.path, role: "builder", title: searchImpl1.title, gist: "Лишити старий індекс ще на добу чи прибрати його одразу після перемикання?", minutesAgo: 170 },
-      ]) : [],
     });
     if (REPORT_AUTHOR_LONG_ROLE && page.entries[0]) {
       page.entries[0].author = { kind: "agent", conversationId: searchImpl1.conversationId!, role: "LongCustomRole".repeat(12) };
     }
     return json(page);
-  }
-  /* "Asks you": the installation's switch and this month's spend. */
-  if (url.pathname === "/api/asks-you") {
-    if (method === "PUT") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { enabled?: unknown };
-      evidence.settingWrites.push({ asksYou: body.enabled });
-      if (typeof body.enabled === "boolean") ASKS_YOU_SETTING.enabled = body.enabled;
-    }
-    return json({ ok: true, ...asksYouFixtureSetting(ASKS_YOU_SETTING.enabled) });
   }
   if (url.pathname === "/api/tasks" && method === "GET") launchAdvance();
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks: OVERVIEW_EMPTY || ORCH_FIRST || (FM_SEAT && !fm.confirmed) || ORCH_WALK ? [] : tasks });
@@ -6276,7 +6355,7 @@ createRoot(document.getElementById("root")!).render(SCENARIO === "link-authorize
     <OrchestratorDock project={PROJECT} projectName="Atlas" files={files} onClose={() => {}} />
     <div className="min-w-0 flex-1"><Viewer /></div>
   </div>
-) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project="garden" focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
+) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
   <div className="bg-panel" style={{ width: diskDensity === "full" ? "100%" : 248, marginTop: "auto" }}>
     <ResourcesFooter density={diskDensity === "full" ? "full" : diskDensity === "detail" ? "detail" : "line"} />
   </div>

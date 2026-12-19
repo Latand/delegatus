@@ -1,6 +1,6 @@
 import { modelTierWindows } from "@/lib/types";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 
 /**
  * The per-account block `GET /api/accounts` sends for one durable quota
@@ -13,7 +13,7 @@ import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migrat
 export function currentObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   if (!observation) return false;
   const observedAge = now - Date.parse(observation.observedAt);
-  const authAge = now - Date.parse(observation.authCheckedAt);
+  const authAge = now - Date.parse(observation.authCheckedAt ?? "");
   return Number.isFinite(observedAge) && Number.isFinite(authAge)
     && observedAge >= 0 && authAge >= 0
     && observedAge <= AUTO_BALANCE_FRESH_MS && authAge <= AUTO_BALANCE_FRESH_MS;
@@ -22,7 +22,8 @@ export function currentObservation(observation: DurableQuotaObservation | undefi
 export function currentLiveObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   return (observation?.provenance.source === "live"
     || ((observation?.engine === "copilot" || observation?.engine === "antigravity") && observation.provenance.source === "transcript"))
-    && currentObservation(observation, now);
+    && currentObservation(observation, now)
+    && (observation.engine !== "codex" || codexWindowsAreLive(observation.limits, Date.parse(observation.observedAt), now));
 }
 
 export function liveFreshObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
@@ -53,7 +54,15 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
   const authCurrent = currentObservation(observation, now);
   const reauthenticationRequired = authCurrent && observation?.provenance.reason === "oauth-reauthentication-required";
   let authState: AccountAuthState = "unknown";
-  if (eligible) authState = "authenticated";
+  if (observation?.engine === "codex") {
+    const authAge = now - Date.parse(observation.authCheckedAt ?? "");
+    if (!authPresent) authState = "signed_out";
+    else if (authAge >= 0 && authAge <= AUTO_BALANCE_FRESH_MS && observation.authenticated !== null) {
+      if (observation.authenticated) authState = "authenticated";
+      else if (codexSignOutConfirmed(observation)) authState = "signed_out";
+      else if (authCurrent) authState = "error";
+    }
+  } else if (eligible) authState = "authenticated";
   else if (!authPresent || reauthenticationRequired) authState = "signed_out";
   else if (authCurrent && observation?.authenticated === false) {
     authState = observation.provenance.source === "live" ? "signed_out" : "error";
@@ -65,7 +74,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: Date.parse(observation.observedAt),
-    authCheckedAt: Date.parse(observation.authCheckedAt),
+    authCheckedAt: Date.parse(observation.authCheckedAt ?? ""),
   }, now) : null;
   const creditTime = observation?.limits?.credits?.observedAt;
   return {

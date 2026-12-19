@@ -14,6 +14,8 @@ import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { fsyncPath, writeJsonDurably } from "@/lib/state/durableJson";
 import { captureProcessIdentity, processIdentityProvenDead, type ProcessIdentity } from "@/lib/processIdentity";
 import { hostCommandArgs, openHostTempRoots, stageHostNamespace } from "@/lib/state/hostTempViews";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { inspectTree, mountPointsUnder, removeTreeViaTrash, finishTreeTrash, isOwnedTempName, ownTempRoots, resolvePhysicalPath, scanProcesses, discoverSweepRoots, type ProcessScan, type TempSweepRoot } from "@/lib/tempSweep";
 import type { ExecResult } from "@/lib/workflows/provision";
 
@@ -205,13 +207,15 @@ export type WorktreeKeptReason =
   | "retention"
   | "local-only-commits"
   | "self-update-release"
+  /** The protected-path list holds the checkout or something inside it. */
+  | "skipped-protected"
   | "recent-writes" | "mount-boundary" | "entry-limit" | "unreadable-tree" | "changed-during-inspection" | "interrupted-removal";
 
 /** Kept rows whose verdict can change with no registration change and no
     other deadline: live holders, an unanswered forge, and failed reads or
     removals. Each is rechecked by the next hourly sweep. */
 const RETRIED_REASONS: ReadonlySet<WorktreeKeptReason> = new Set<WorktreeKeptReason>(["in-use", "live-conversation",
-  "forge-unavailable", "unreadable-tree", "changed-during-inspection", "map-write-failed", "remove-failed"]);
+  "skipped-protected", "forge-unavailable", "unreadable-tree", "changed-during-inspection", "map-write-failed", "remove-failed"]);
 /** A retry with no deadline earlier than the next hourly sweep. */
 const NEXT_SWEEP = Number.POSITIVE_INFINITY;
 const HEAD_UNREADABLE = "HEAD unreadable";
@@ -245,10 +249,13 @@ export type WorktreeSweepReport = {
         (retention ends, recent writes age past the floor, a live holder is
         rechecked); a later slice enqueues it then. */
     due?: Record<string, number>; visited: number; complete: boolean; paused?: true;
-    pass?: { startedAt: string; slices: number; visited: number; discoveryMs: number; freedBytes: number } };
+    pass?: { startedAt: string; slices: number; visited: number; discoveryMs: number; freedBytes: number;
+      removedCount?: number; errorCount?: number } };
   timings?: { fullPassDurationMs: number; discoveryMs: number; sliceDiscoveryMs: number; checksMs: number; accountingMs: number;
     worktreesPerSlice: number; slices: number; completedAt?: string; freedBytes: number };
   mode: WorktreeSweepMode;
+  /** The deletion plan this slice recorded before deleting: its ledger and run. */
+  plan?: { pass: string; run: string };
   repositories: string[];
   /** In a dry run, what the sweep would have removed. */
   removed: WorktreeRemoval[];
@@ -279,7 +286,7 @@ export type WorktreeSweepPorts = {
   discovery?: WorktreeSweepDiscovery;
   inspect?: typeof inspectTree;
   mountPoints?: (directory: string) => string[];
-  removeTree?: (directory: string) => Promise<void>;
+  removeTree?: (directory: string, mutationStarted: () => void) => Promise<void>;
   /** Release a borrowed host filesystem view after the sweep, even on failure. */
   close?: () => Promise<void>;
   git: GitRun;
@@ -380,7 +387,7 @@ function bytecodeInput(file: string): boolean {
 /** Inspect collapsed ignored containers without following links. Established
     outputs still keep nested evidence and Git metadata, including bare repos.
     Unknown containers require source-backed bytecode for every file. */
-function onlyRebuildableContents(directory: string, generated = false): boolean {
+function onlyRebuildableContents(directory: string, generated = false, media = false): boolean {
   const pending = [directory];
   let visited = 0;
   try {
@@ -393,7 +400,7 @@ function onlyRebuildableContents(directory: string, generated = false): boolean 
       for (const entry of entries) {
         if (++visited > MEASURE_ENTRY_LIMIT) return false;
         const child = path.join(current, entry.name);
-        if (entry.name === ".git" || entry.name === ".artifacts" || isPreservedMedia(entry.name)) return false;
+        if (entry.name === ".git" || entry.name === ".artifacts" || !media && isPreservedMedia(entry.name)) return false;
         if (entry.isSymbolicLink()) { if (generated) continue; return false; }
         if (entry.isDirectory()) pending.push(child);
         else if (!entry.isFile() || !generated && (!entry.name.endsWith(".pyc") || !bytecodeInput(child))) return false;
@@ -420,6 +427,21 @@ function disposableIgnored(worktree: string, ignored: string): boolean {
 /** Release cleanup uses the same bounded proof before dropping generated output. */
 export function disposableIgnoredPath(worktree: string, ignored: string): boolean {
   return disposableIgnored(worktree, ignored);
+}
+
+/** What a release build writes at the top of a self-update release checkout:
+    the installed dependencies and the Next build. Packages ship images and
+    SVGs, which the evidence rule would otherwise preserve, so no release
+    checkout could ever be retired. Git metadata or an `.artifacts` tree
+    inside still holds it. */
+const RELEASE_BUILD_OUTPUTS: ReadonlySet<string> = new Set(["node_modules", ".next"]);
+export function releaseBuildOutput(release: string, ignored: string): boolean {
+  const name = ignored.replace(/\/+$/, "");
+  if (!RELEASE_BUILD_OUTPUTS.has(name)) return false;
+  try {
+    const stat = fs.lstatSync(path.join(release, name));
+    return stat.isSymbolicLink() || stat.isDirectory() && onlyRebuildableContents(path.join(release, name), true, true);
+  } catch { return false; }
 }
 
 /** Recheck a quarantined generated directory after rename and during replay. */
@@ -1102,9 +1124,11 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
     try { return JSON.parse(fs.readFileSync(intentFile(directory), "utf8")); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : { path: "", root: "", head: "", preservation: "", at: "" }; }
   };
+  const plan = new DeletionPlan("worktree-sweep", { mode: ports.mode, now });
   const report: WorktreeSweepReport = {
     at: new Date(now()).toISOString(),
     mode: ports.mode,
+    plan: { pass: plan.pass, run: plan.run },
     repositories: [],
     removed: [],
     removedBytes: 0,
@@ -1173,6 +1197,9 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
     };
   };
   const heldBy = (guards: ReturnType<typeof readGuards>, directory: string, branch: string | null = null): WorktreeKept | null => {
+    // The protected-path list, read again at every guard read.
+    const protectedHold = plan.hold(directory) ?? (accessible(directory) !== directory ? plan.hold(accessible(directory)) : null);
+    if (protectedHold) return { path: directory, reason: "skipped-protected", detail: skippedProtectedReason(protectedHold) };
     const destinations = paths([directory]);
     const holds = (candidate: string) => destinations.some(destination => inside(candidate, destination));
     if (guards.open.some(holds)) return { path: directory, reason: "open-pipeline" };
@@ -1211,10 +1238,10 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
      or candidate must leave a small minimum of progress in each slice. */
   let started: number | undefined;
   const spent = () => {
-    if (ports.pause?.()) { progress.paused = true; return true; }
+    if (progress.paused || ports.pause?.()) { progress.paused = true; return true; }
     return progress.visited >= minimum && started !== undefined && budgetClock() - started >= timeBudget;
   };
-  const priorProgress = ports.previous?.progress;
+  const priorProgress = ports.previous?.mode === ports.mode ? ports.previous.progress : undefined;
   const progress: NonNullable<WorktreeSweepReport["progress"]> = { cursor: priorProgress?.cursor ?? "", pending: [] as string[],
     cursors: { ...priorProgress?.cursors }, repositoryCursor: priorProgress?.repositoryCursor,
     fingerprints: {} as Record<string, string>, processed: priorProgress?.complete === false ? { ...priorProgress.processed } : {},
@@ -1355,11 +1382,21 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
       .concat(fairPool.filter(entry => resolve(entry.path) <= fairCursor));
     const dirty = ordered.filter(entry => pending.has(resolve(entry.path))).slice(0, Math.floor(minimum / 2));
     const candidates = [...new Set([...dirty, ...fair])];
+    // This slice's deletion plan: the checkouts it may remove or trim,
+    // recorded before any of them is touched.
+    plan.admit(candidates.map(entry => resolve(entry.path)));
+    /* A memory pause inside one candidate's proof keeps that candidate queued
+       and ends the slice here, so the report records the cursor and what this
+       slice already did. Discarding the slice instead restarted it from the
+       same cursor and hit the same pause again. */
+    let inFlight: { directory: string; cursor: string; rootCursor?: string; repositoryCursor?: string; dirty: boolean } | undefined;
+    try {
     for (const entry of candidates) {
       if (progress.visited >= candidateLimit || spent()) break;
       started ??= budgetClock();
-      progress.visited++;
       const directory = resolve(entry.path);
+      inFlight = { directory, cursor: progress.cursor, rootCursor: progress.cursors![root], repositoryCursor: progress.repositoryCursor, dirty: dirty.includes(entry) };
+      progress.visited++;
       progress.repositoryCursor = root;
       if (!dirty.includes(entry)) {
         progress.cursor = directory;
@@ -1443,7 +1480,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
           && classifyStatus(status.stdout, true).changed.length === 0 && ignored.length === 0) return false;
         if (report.removed.length >= maxRemovals) { keep({ ...base, reason: "deferred" }); return true; }
         const bytes = await measure(worktree);
-        const guard = () => !heldBy(readGuards(), worktree, entry.branch)
+        const guard = () => plan.allows(worktree) && !heldBy(readGuards(), worktree, entry.branch)
           && ownersOf(ownershipPipelines(), worktree).length === owners.length
           && owners.every(owner => ownersOf(ownershipPipelines(), worktree).some(current => current.id === owner.id))
           && ownersOf(ownershipPipelines(), worktree).every(staleTerminal) && !inspect(worktree);
@@ -1698,6 +1735,11 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
           remaining.delete(worktree);
           continue;
         }
+        if (!plan.allows(worktree)) {
+          const hold = plan.hold(worktree);
+          keep({ ...base, reason: hold ? "skipped-protected" : "deferred", detail: hold ? skippedProtectedReason(hold) : "absent from the recorded deletion plan" });
+          continue;
+        }
         /* Only a journaled deletion-only checkout at the proven HEAD can force recovery. */
         writeJsonDurably(intentFile(worktree), { path: worktree, root, head: proof.head, preservation: proof.preservation, at: report.at });
         /* Git's own dirty-worktree check is the last guard against a write
@@ -1712,6 +1754,23 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         report.removed.push(removal);
         report.removedBytes += bytes;
       } finally { releaseHead(); }
+    }
+    } catch (error) {
+      if (!(error instanceof SweepWalkDeferred)) throw error;
+      progress.paused = true;
+      if (inFlight) {
+        const { directory } = inFlight;
+        delete progress.processed![directory];
+        pending.add(directory);
+        visited.delete(directory);
+        progress.visited = Math.max(0, progress.visited - 1);
+        if (!inFlight.dirty) {
+          progress.cursor = inFlight.cursor;
+          if (inFlight.rootCursor === undefined) delete progress.cursors![root];
+          else progress.cursors![root] = inFlight.rootCursor;
+        }
+        progress.repositoryCursor = inFlight.repositoryCursor;
+      }
     }
 
     // Retained, settled lanes release ignored dependency/build/cache bulk and
@@ -1833,6 +1892,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         const finalQuiet = inspect(next, true);
         if (finalQuiet) { keep({ path: next, reason: finalQuiet, pipelineId: owner.id }); continue; }
         try {
+          if (!plan.allows(next)) continue;
           if (!dryRun) {
             const journal = statePath("worktree-sweep-trash", randomUUID() + ".json");
             fs.mkdirSync(path.dirname(journal), { recursive: true });
@@ -1910,9 +1970,24 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         } catch { /* Missing entries contribute no allocated blocks. */ }
       }
       const stamp = ports.cache ? stamps.get(kept.path) ?? allocationStamp(kept.path) : null;
-      kept.bytes = rootBytes + await measureKeptWorktreeAllocation(accessible(kept.path), nested.map(row => accessible(row.path)), seenKept,
-        ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); });
-      if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
+      let measuredBytes: number | null = null;
+      try {
+        measuredBytes = await measureKeptWorktreeAllocation(accessible(kept.path), nested.map(row => accessible(row.path)), seenKept,
+          ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); });
+      } catch (error) {
+        // Accounting is advisory: a pause keeps the earlier figure and the
+        // slice's progress, which the next slice resumes from.
+        if (!(error instanceof SweepWalkDeferred)) throw error;
+        progress.paused = true;
+      }
+      if (measuredBytes === null) {
+        kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
+        const before = previouslyKept.get(kept.path)?.allocation;
+        if (before) kept.allocation = before;
+      } else {
+        kept.bytes = rootBytes + measuredBytes;
+        if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
+      }
     } else {
       kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
       const before = previouslyKept.get(kept.path)?.allocation;
@@ -1925,6 +2000,8 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
   pass.visited += progress.visited;
   pass.discoveryMs += sliceDiscoveryMs;
   pass.freedBytes += dryRun ? 0 : report.removedBytes + report.trimmedBytes;
+  pass.removedCount = (pass.removedCount ?? 0) + (dryRun ? 0 : report.removed.length + report.trimmed.length);
+  pass.errorCount = (pass.errorCount ?? 0) + report.errors.length;
   report.timings = { fullPassDurationMs: Math.max(0, now() - Date.parse(pass.startedAt)),
     discoveryMs: pass.discoveryMs, sliceDiscoveryMs, checksMs, accountingMs: budgetClock() - accountingStart,
     worktreesPerSlice: progress.visited, slices: pass.slices, freedBytes: pass.freedBytes,
@@ -1963,7 +2040,9 @@ export function worktreeSweepStatus(report: WorktreeSweepReport | null = readWor
   const waiting = report.kept.filter((row) => DECISION_REASONS.has(row.reason));
   return {
     at: report.at, mode: report.mode, summary: summarizeWorktreeSweep(report),
-    removed: report.removed.length, removedBytes: report.removedBytes, trimmedBytes: report.trimmedBytes ?? 0,
+    removed: report.mode === "dry-run" ? 0 : report.removed.length,
+    removedBytes: report.mode === "dry-run" ? 0 : report.removedBytes,
+    trimmedBytes: report.mode === "dry-run" ? 0 : report.trimmedBytes ?? 0,
     keptCounts: report.keptCounts, keptBytes: report.keptBytes ?? {}, timings: report.timings ?? null,
     waitsForDecision: waiting.length,
     waitsForDecisionBytes: waiting.reduce((sum, row) => sum + (row.bytes ?? 0), 0),
@@ -2106,7 +2185,14 @@ export function productionMergedPullRequests(sources: {
   };
 }
 
-function withArchived(hot: readonly Pipeline[], archived: readonly SweptPipeline[]): SweptPipeline[] {
+export function sweepOwner(row: Pipeline): SweptPipeline {
+  const { id, state, repoDir, worktreeDir, branch, task } = row;
+  return { id, state, repoDir, worktreeDir, branch, task, delivery: undefined,
+    archiveFacts: { activitySettled: pipelineActivitySettled(row), terminalAt: latestTerminalTime([row]),
+      ...pipelinePrCandidates([row]) } };
+}
+
+function withArchived(hot: readonly SweptPipeline[], archived: readonly SweptPipeline[]): SweptPipeline[] {
   const ids = new Set(hot.map((pipeline) => pipeline.id));
   return [...hot, ...archived.filter((pipeline) => !ids.has(pipeline.id))];
 }
@@ -2114,9 +2200,12 @@ function withArchived(hot: readonly Pipeline[], archived: readonly SweptPipeline
 let archivedOwners: { key: string; owners: SweptPipeline[] } | undefined;
 async function loadArchivedOwners(store: typeof import("./store")) {
   const key = () => {
+    // On first use the store imports legacy owners and establishes the
+    // database. Bind its identity only after the owner has opened it.
+    const revision = store.archivedPipelinesRevision();
     const file = statePath("state.sqlite");
     const stat = fs.statSync(file, { bigint: true });
-    return `${file}:${stat.dev}:${stat.ino}:${store.archivedPipelinesRevision()}`;
+    return `${file}:${stat.dev}:${stat.ino}:${revision}`;
   };
   const before = key();
   if (archivedOwners?.key === before) return archivedOwners.owners;
@@ -2127,9 +2216,9 @@ async function loadArchivedOwners(store: typeof import("./store")) {
   // existing paged decoder and keep only the facts the sweep actually needs.
   await store.selectArchivedPipelines(row => {
     const { id, state, repoDir, worktreeDir, branch, task } = row;
-    const { heads, numbers } = pipelinePrCandidates([row]);
-    const archiveFacts = { activitySettled: pipelineActivitySettled(row), terminalAt: latestTerminalTime([row]), heads, numbers };
-    owners.push({ id, state, repoDir, worktreeDir, branch, task, delivery: undefined, archiveFacts });
+    const owner = sweepOwner(row);
+    const { heads, numbers } = owner.archiveFacts!;
+    owners.push(owner);
     weight += (id.length + repoDir.length + worktreeDir.length + (branch?.length ?? 0) + task.length) * 2 + 384
       + [...heads].reduce((sum, head) => sum + head.length * 2 + 32, 0) + numbers.size * 24;
     return false;
@@ -2153,7 +2242,9 @@ export async function productionWorktreeSweepPorts(
     import("@/lib/recordedChecks/store"),
     import("@/lib/state/sqliteStateStore"),
   ]);
-  const pipelines = withArchived(await store.loadPipelinesForListAsync(), await loadArchivedOwners(store));
+  const currentPipelines = store.worktreeOwnerReader(sweepOwner);
+  const archived = await loadArchivedOwners(store);
+  const pipelines = withArchived(currentPipelines(), archived);
   const repositories = projectCurationSnapshot().manualProjects.map((project) => project.root);
   const view = await openHostTempRoots(discoverSweepRoots([...ownTempRoots(), statePath("scratch")]));
   const temp = view.roots;
@@ -2171,7 +2262,7 @@ export async function productionWorktreeSweepPorts(
     /* Settled lanes move to the archive after a while; their delivered PR
        numbers are what find a PR whose head is not the lane branch. */
     pipelines,
-    currentPipelines: () => store.loadPipelinesForList(),
+    currentPipelines,
     repositories,
     conversationCwds: () => conversationCwdStatus(agentRegistry().worktreeProtectionSnapshot()),
     scan: () => scanProcesses(),
@@ -2256,6 +2347,7 @@ export function startWorktreeSweep(ports: {
   const completedAt = Date.parse(prior?.timings?.completedAt ?? "");
   let pressureAfter = prior?.timings?.freedBytes === 0 && Number.isFinite(completedAt) ? completedAt + interval : 0;
   let continuing = prior?.progress?.complete === false;
+  let retryInterrupted = continuing;
   let pressureQueued = false;
   let running = false;
   const arm = (delayMs: number) => {
@@ -2266,7 +2358,13 @@ export function startWorktreeSweep(ports: {
       let deferred = false;
       void sweep().then(result => {
         const progress = result && typeof result === "object" && "progress" in result ? (result as WorktreeSweepReport).progress : undefined;
+        if (!progress && continuing && retryInterrupted) {
+          retryInterrupted = false;
+          deferred = true;
+          return;
+        }
         deferred = progress?.paused === true;
+        retryInterrupted = progress?.complete === false && progress.visited > 0;
         // A slice that visited nothing (discovery alone outlasted its budget)
         // waits the normal interval instead of repeating discovery every 5 s.
         continuation = progress?.complete === false && (progress.visited ?? 0) > 0;
@@ -2277,7 +2375,13 @@ export function startWorktreeSweep(ports: {
       })
         .catch((error) => {
           if (error instanceof SweepWalkDeferred) deferred = true;
-          else console.error("[worktree sweep] failed", error instanceof Error ? error.message : String(error));
+          else {
+            // Give an interrupted continuation one early wake. The worker
+            // still enforces the recorded cap/back-off before any real walk.
+            deferred = continuing && retryInterrupted;
+            retryInterrupted = false;
+            console.error("[worktree sweep] failed", error instanceof Error ? error.message : String(error));
+          }
         })
         .finally(() => {
           running = false;

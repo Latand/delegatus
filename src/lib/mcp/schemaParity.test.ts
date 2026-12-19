@@ -82,6 +82,33 @@ async function withProtocolClient<T>(
   }
 }
 
+test("relay_owner_history advertises and dispatches optional message filters through MCP", async () => {
+  const received: unknown[] = [];
+  await withProtocolClient(inertBindings({ relay_owner_history: async args => { received.push(args); return {}; } }), async client => {
+    const tool = (await client.listTools()).tools.find(tool => tool.name === "relay_owner_history")!;
+    const properties = tool.inputSchema.properties;
+    const id = { type: "integer", minimum: 1, maximum: 2147483647 };
+    expect(properties).toMatchObject({ since: { type: "string", maxLength: 32 }, sinceMessageId: id, topicId: id,
+      order: { enum: ["oldest-first", "newest-first"] }, cursor: { maxLength: 400 } });
+    expect(tool.inputSchema.required).toEqual(["action"]);
+
+    const args = { action: "messages", chat: "-101" };
+    const timestamp = { ...args, since: "2026-10-12T09:00:00.123456+03:00", topicId: 1, order: "newest-first" };
+    const message = { ...args, sinceMessageId: 2147483647, topicId: 2147483647, order: "oldest-first" };
+    const call = (arguments_: Record<string, unknown>) => client.callTool({ name: "relay_owner_history", arguments: arguments_ });
+    for (const input of [timestamp, message, args]) expect((await call(input)).isError).not.toBe(true);
+    expect(received).toEqual([timestamp, message, args]);
+
+    for (const invalid of [
+      { since: "2026-10-12T06:00:00" }, { since: "2026-10-12 06:00:00Z" }, { since: "2026-02-30T06:00:00Z" },
+      { since: "2026-10-12T06:00:00+00:60" }, { since: "2026-10-12T06:00:00.1234567Z" }, { since: "0001-01-01T00:00:00+01:00" },
+      { sinceMessageId: 0 }, { sinceMessageId: 2147483648 }, { sinceMessageId: 1.5 },
+      { topicId: -1 }, { topicId: 2147483648 }, { topicId: "5" }, { order: "latest" },
+    ]) expect((await call({ ...args, ...invalid })).isError).toBe(true);
+    expect(received).toHaveLength(3);
+  });
+});
+
 test.each([
   "2026-10-26T09:00Z",
   "2026-10-26T09:00+02:00",

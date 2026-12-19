@@ -188,7 +188,10 @@ export function withWorkspaceMcpFence(
       if (!store) denied("team-store");
       const seatTelegram = SEAT_TELEGRAM_TOOLS.has(tool);
       const recordedRead = tool === "recorded_check" && input.action === "read";
-      if (!recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
+      const unconfirmedDelivery = tool === "dismiss_attention"
+        && (input.target as { kind?: unknown } | undefined)?.kind === "unconfirmed-delivery";
+      // The binding checks the caller's exact current seat before exposing or clearing its rows.
+      if (!unconfirmedDelivery && !recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
       if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
       let allowed = liveAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
@@ -243,7 +246,7 @@ export function withWorkspaceMcpFence(
         return source ? source.read(id)?.project : (dependencies.listTaskRecords?.() ?? dependencies.loadTasks()).find(row => row.id === id)?.project;
       };
       const pipeline = (id: string) => {
-        const source = dependencies.pipelineSelectionSource?.();
+        const source = dependencies.pipelineSelectionSource?.(true);
         if (source) return source.read(id)?.project;
         return dependencies.readPipelineRecord ? dependencies.readPipelineRecord(id)?.project
           : (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines).find(row => row.id === id)?.project;

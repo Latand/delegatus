@@ -82,6 +82,47 @@ function state(overrides: Partial<NonNullable<SeatTickSettingsAnswer["state"]>> 
 
 const read = (value: SeatTickSettingsAnswer | null, failed = false) => seatTickReading({ answer: value, failed }, NOW, t);
 
+test("a queued wake waits for confirmation for one check, even if the reading is cached", () => {
+  const preparedAt = new Date(NOW - 27_000).toISOString();
+  const confirmingUntil = new Date(Date.parse(preparedAt) + 300_000).toISOString();
+  const outstandingWake = { preparedAt, dispatch: "returned" as const, confirmingUntil };
+  const value = answer({
+    effective: { ...answer().effective, wakeIntervalMinutes: 40, isDefault: false },
+    state: state({ lastCheckAt: preparedAt, outstandingWake }),
+  });
+  const pending = read(value);
+  expect(pending.state).toBe("confirming");
+  expect(pending.tone).toBe("pending");
+  expect(pending.blocker).toBeNull();
+  expect(pending.line).toBe("Tick: every 40 min · sent 27s ago, awaiting confirmation");
+  expect(pending.wakeLine).toBe(pending.status.headline);
+  expect(pending.status.headline).toContain("awaiting confirmation");
+  expect(pending.status.detail).toBeNull();
+  expect(pending.sentence).toContain("confirmation");
+  const later = (now: number) => seatTickReading({ answer: value, failed: false }, now, t);
+  expect(later(Date.parse(confirmingUntil) - 1).state).toBe("confirming");
+  expect(later(Date.parse(confirmingUntil)).state).toBe("blocked");
+  expect(later(NOW + 3 * 3_600_000).tone).toBe("warn");
+  expect(later(NOW + 3 * 3_600_000).blocker).toBe("delivery unconfirmed for the wake attempted 3h ago");
+});
+
+test("pending delivery never hides an independent blocker, stale checks or a pause", () => {
+  const preparedAt = new Date(NOW - 27_000).toISOString();
+  const outstandingWake = { preparedAt, dispatch: "returned" as const, confirmingUntil: new Date(NOW + 60_000).toISOString() };
+  const base = state({ outstandingWake });
+  expect(read(answer({ state: { ...base, sourceGap: { source: "children", gap: "unreadable", since: preparedAt } } })).blocker).toContain("unreadable");
+  expect(read(answer({ state: base, checkErrorAlarm: { since: preparedAt, detail: "failure" } })).tone).toBe("warn");
+  expect(read(answer({ state: { ...base, lastCheckAt: null } })).state).toBe("stale");
+  expect(read(answer({ state: base, effective: { ...answer().effective, enabled: false } })).state).toBe("paused");
+  for (const wake of [
+    { preparedAt, dispatch: "returned" as const },
+    { ...outstandingWake, dispatch: "refused" as const },
+    { ...outstandingWake, preparedAt: null },
+    { ...outstandingWake, preparedAt: new Date(NOW + 1).toISOString() },
+    { ...outstandingWake, confirmingUntil: "unknown" },
+  ]) expect(read(answer({ state: state({ outstandingWake: wake }) })).state).toBe("blocked");
+});
+
 test("an interval collapses only where it collapses exactly", () => {
   expect(seatTickIntervalWord(5, t)).toBe("every 5 min");
   /* Not «1 h»: one unit is no clearer than the number the operator typed. */

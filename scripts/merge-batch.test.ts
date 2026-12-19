@@ -223,10 +223,11 @@ test("(a) native main's own file faults and failures are pre-existing; the same 
   expect(compareBatchTests(recorded([assertion, mainError]), recorded([assertion, candidateError])))
     .toEqual({ preExisting: [assertion, candidateError], introduced: [], uncompared: [] });
   expect(compareBatchTests(recorded([], [assertion]), recorded([candidateError])).introduced).toEqual([candidateError]);
-  // Missing confirmations are no passing evidence: attribution cannot be proven.
+  // Missing confirmations are neither passing nor failing evidence: the case
+  // stays unclassified, so nothing is attributed and the batch is not gated.
   const failure = site("failure");
   await expect(attributeBatchTests(recorded(), recorded([failure]), [12], async () => recorded(),
-    async () => recorded())).rejects.toThrow("Cannot establish attribution");
+    async () => recorded())).rejects.toThrow("Candidate confirmation budget exhausted with unclassified failures: example.test.ts > suite > failure; batch not gated");
 });
 
 test("(a) a file native main cannot complete is compared only on the cases both sides completed", async () => {

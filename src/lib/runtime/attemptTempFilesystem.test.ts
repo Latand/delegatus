@@ -8,7 +8,7 @@ import { statePath } from "@/lib/configDir";
 import { reportMediaRoot } from "@/lib/reportMedia/lookup";
 import { execFile } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
+import { attemptProcessScanComplete, attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
   RETAINED_CHECKOUT_BYTES_LIMIT, RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
 import { SWEEP_RECYCLE_RSS_BYTES, SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
@@ -24,6 +24,39 @@ const roots: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { removeKeepMarkers(); for (const cleanup of cleanups.splice(0)) await cleanup(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(reportMediaRoot(), { recursive: true, force: true }); });
 const root = () => { const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-filesystem-")); roots.push(directory); return directory; };
+
+test.skipIf(process.platform !== "linux")("only verified manager children in the expected service can be opaque", () => {
+  const proc = root(), uid = process.getuid!();
+  const service = "0::/user.slice/user-" + uid + ".slice/user@" + uid + ".service/";
+  function observe(pid: number, name: string, parent: number, session: number, group: string, args: string) {
+    const base = path.join(proc, String(pid));
+    fs.mkdirSync(base, { recursive: true });
+    const fields = ["S", parent, pid, session, ...Array(15).fill("0"), pid];
+    fs.writeFileSync(path.join(base, "stat"), pid + " (" + name + ") " + fields.join(" "));
+    fs.writeFileSync(path.join(base, "comm"), name);
+    fs.writeFileSync(path.join(base, "cmdline"), args);
+    fs.writeFileSync(path.join(base, "cgroup"), service + group);
+    return { pid, namespace: null, paths: [], stamped: false, uninspectable: name };
+  }
+  const manager = observe(10, "systemd", 1, 10, "init.scope", "/usr/lib/systemd/systemd\0--user\0");
+  const helper = observe(11, "(sd-pam)", 10, 10, "init.scope", "(sd-pam)\0");
+  const unit = "app.slice/gpg-agent.service";
+  const agent = observe(12, "gpg-agent", 10, 12, unit, "/usr/bin/gpg-agent\0--supervised\0");
+  const card = observe(13, "scdaemon", 12, 12, unit, "scdaemon\0--multi-server\0");
+  const sshUnit = "app.slice/gcr-ssh-agent.service";
+  observe(14, "gcr-ssh-agent", 10, 14, sshUnit, "/usr/lib/gcr-ssh-agent\0");
+  const ssh = observe(15, "ssh-agent", 14, 14, sshUnit, "/usr/bin/ssh-agent\0-D\0-a\0/run/user/" + uid + "/gcr/.ssh\0");
+  const scan = { ownNamespace: "fixture", processes: [manager, helper, agent, card, ssh] };
+  expect(attemptProcessScanComplete(scan, proc)).toBeTrue();
+  expect(attemptProcessScanComplete({ ...scan, unverified: true }, proc)).toBeFalse();
+  expect(attemptProcessScanComplete({ ...scan, processes: [{ ...ssh, stamped: true }] }, proc)).toBeFalse();
+  observe(15, "ssh-agent", 14, 14, sshUnit, "/other/ssh-agent\0");
+  expect(attemptProcessScanComplete(scan, proc)).toBeFalse();
+  observe(12, "gpg-agent", 10, 12, "app.slice/another.service", "/usr/bin/gpg-agent\0--supervised\0");
+  expect(attemptProcessScanComplete({ ...scan, processes: [card] }, proc)).toBeFalse();
+  observe(10, "systemd", 2, 10, "init.scope", "/usr/lib/systemd/systemd\0--user\0");
+  expect(attemptProcessScanComplete({ ...scan, processes: [helper] }, proc)).toBeFalse();
+});
 
 test.skipIf(process.platform === "win32")("a missing operand does not discard completed allocation measurements", async () => {
   const parent = root(), healthy = path.join(parent, "healthy"), missing = path.join(parent, "missing");

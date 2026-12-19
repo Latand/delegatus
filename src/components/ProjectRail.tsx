@@ -9,7 +9,7 @@ import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
-import { projectMatchesQuery } from "@/lib/displayNames";
+import { projectMatchesQuery, projectNamesakePlaces } from "@/lib/displayNames";
 import { PRODUCT_NAME } from "@/lib/brand";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
@@ -186,9 +186,16 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
       byWorkspace: new Map(groupAll(summaries, workspace.view).flatMap((section) => (section.workspace ? [[section.workspace.id, section.rows.length] as const] : []))),
     };
   }, [summaries, workspace]);
+  const roots = useMemo(() => {
+    const known = new Map<string, string>();
+    for (const entry of projectCatalog) if (entry.projectRoot) known.set(entry.project, entry.projectRoot);
+    for (const [project, cwd] of Object.entries(projectCwds ?? {})) if (!known.has(project)) known.set(project, cwd);
+    return known;
+  }, [projectCatalog, projectCwds]);
+  const places = useMemo(() => projectNamesakePlaces(summaries, roots), [summaries, roots]);
   const visible = useMemo(() => {
-    return scoped.filter((summary) => projectMatchesQuery(summary.project, query, summary.displayName));
-  }, [scoped, query]);
+    return scoped.filter((summary) => projectMatchesQuery(summary.project, query, summary.displayName, places.get(summary.project)));
+  }, [scoped, query, places]);
   const activeRows = useMemo(() => visible.filter((summary) => !archivedProjects.has(summary.project)), [visible, archivedProjects]);
   const archivedRows = useMemo(() => visible.filter((summary) => archivedProjects.has(summary.project)), [visible, archivedProjects]);
   /* Crowned rows float in their own pinned section; both halves keep the
@@ -227,12 +234,6 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
   const rows = useRef(new Map<string, HTMLDivElement>());
   const refocus = (project: string) => requestAnimationFrame(() => triggers.current.get(project)?.focus());
   const working = useMemo(() => new Set(files.filter((file) => file.proc === "running" || file.activity === "live").map((file) => projectKey(file))), [files]);
-  const roots = useMemo(() => {
-    const known = new Map<string, string>();
-    for (const entry of projectCatalog) if (entry.projectRoot) known.set(entry.project, entry.projectRoot);
-    for (const [project, cwd] of Object.entries(projectCwds ?? {})) if (!known.has(project)) known.set(project, cwd);
-    return known;
-  }, [projectCatalog, projectCwds]);
   const targetOf = (project: string): ProjectMenuTarget | null => {
     const summary = summaries.find((entry) => entry.project === project);
     if (!summary) return null;
@@ -271,6 +272,7 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
     <RailRow
       key={summary.project}
       summary={summary}
+      place={places.get(summary.project) ?? null}
       pinnedMark={pinnedMark}
       active={selected === summary.project}
       now={now}
@@ -564,10 +566,14 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
  * right of the first line only; a name longer than what is left of that line
  * goes on under them across the whole row and is cut after two lines, with the
  * whole name in the tooltip. The conversation count is in the tooltip too.
+ * A name another project shares gets one more line: the part of the path that
+ * tells the two apart, whole, because it is all that does.
  * A row is the same height selected or not, so choosing a project moves nothing.
  */
-function RailRow({ summary, pinnedMark = false, active, now, columns, menuOpen, error, rowRef, triggerRef, onSelect, onMenu }: {
+function RailRow({ summary, place, pinnedMark = false, active, now, columns, menuOpen, error, rowRef, triggerRef, onSelect, onMenu }: {
   summary: ProjectSummary;
+  /** Where the project lives, when another one has the same name (#37). */
+  place: string | null;
   /** In the All view a pinned row stands under its workspace, so its name carries the crown the Pinned heading carried. */
   pinnedMark?: boolean;
   active: boolean;
@@ -586,13 +592,14 @@ function RailRow({ summary, pinnedMark = false, active, now, columns, menuOpen, 
   const age = shortAge(summary.smt, now, t);
   const title = [
     summary.displayName,
+    place,
     pinnedMark ? t("rail.pinned") : null,
     summary.attentionCount ? t("rail.rowNeedsYou", { count: summary.attentionCount }) : null,
     summary.liveCount ? t("rail.rowWorking", { count: summary.liveCount }) : null,
     t("rail.rowConversations", { count: summary.conversations }),
     age ? t("rail.rowUpdated", { age }) : null,
   ].filter(Boolean).join(" · ");
-  const actionsLabel = t("rail.row.actions", { name: summary.displayName });
+  const actionsLabel = t("rail.row.actions", { name: place ? `${summary.displayName}, ${place}` : summary.displayName });
   /* A row at rest carries no control, selected or not (docs/design/project-rail-context-menu/README.md).
      The ⋯ stands where the age stands: on the desktop it shows while the pointer is on the row, the
      keyboard is on it or its menu is open, and the age steps aside for exactly as long. */
@@ -633,6 +640,7 @@ function RailRow({ summary, pinnedMark = false, active, now, columns, menuOpen, 
             {summary.displayName}
           </span>
         </span>
+        {place ? <span data-rail-place="" className="-mt-1 mb-1.5 block break-words text-[11px] leading-[15px] text-muted">{place}</span> : null}
       </button>
       <button
         ref={triggerRef}
