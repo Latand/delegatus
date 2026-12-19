@@ -14,7 +14,7 @@ import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
-import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
+import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, legacyAcceptedRules, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
@@ -32,7 +32,7 @@ import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
   type LessonInput, type LessonRequestRow, type RoleMemoryProjectView, type RoleMemoryRow,
   type RoleMemoryRule, type RoleMemoryScopeRow, type RuleSource, type StageRuleSource, type SeatRuleSource, type OperatorRuleSource, type RuleView, type ScopeView, type StageLessonView,
-  type RewriteInput, type RuleRevision, type RuleRevisionView, type RulePrivacyHint, type ProblemInput,
+  type RewriteInput, type RuleRevision, type RuleRevisionView, type OperatorQuote, type DecisionProvenanceView, type RulePrivacyHint, type ProblemInput,
 } from "./roleTypes";
 
 /* One collection in state.sqlite, so role memory inherits the state store's
@@ -439,6 +439,8 @@ interface LessonWriteInput {
   lessons: readonly LessonInput[];
   none: string | null;
   rewrite?: RewriteInput;
+  /** Only a seat's rewrite carries it: the operator's verified word. */
+  operatorQuote?: OperatorQuote;
   problem?: ProblemInput;
   applied?: string[];
   misled?: string[];
@@ -446,7 +448,7 @@ interface LessonWriteInput {
 }
 
 /** Stage answers retain the request's one-answer budget. */
-export function leaveLessons(input: Omit<LessonWriteInput, "source"> & { source: StageRuleSource; request: Pick<LessonRequestRow, "pipelineId" | "stageId" | "attempt"> }) {
+export function leaveLessons(input: Omit<LessonWriteInput, "source" | "operatorQuote"> & { source: StageRuleSource; request: Pick<LessonRequestRow, "pipelineId" | "stageId" | "attempt"> }) {
   return writeLessonAnswer(input);
 }
 
@@ -456,15 +458,47 @@ export function leaveSeatLessons(input: Omit<LessonWriteInput, "source" | "none"
 }
 
 /** Correction lessons do not spend the stage's closing request. */
-export function leaveCorrectionLessons(input: Omit<LessonWriteInput, "none" | "rewrite" | "problem" | "applied" | "misled">) {
+export function leaveCorrectionLessons(input: Omit<LessonWriteInput, "none" | "rewrite" | "problem" | "applied" | "misled" | "operatorQuote">) {
   return writeLessonAnswer({ ...input, correction: true, none: null });
 }
 
 /** The operator's own root conversation in Delegatus mode: project and machine
     rules only, with the seat's text guards and no request to consume. */
-export function leaveOperatorLessons(input: Omit<LessonWriteInput, "source" | "none" | "problem"> & { source: OperatorRuleSource }) {
+export function leaveOperatorLessons(input: Omit<LessonWriteInput, "source" | "none" | "problem" | "operatorQuote"> & { source: OperatorRuleSource }) {
   if (input.lessons.some(lesson => lesson.scope === "role")) throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "an operator conversation leaves project or machine rules; a role's practice is its seat's or its stages'");
   return writeLessonAnswer({ ...input, none: null });
+}
+
+/** The refusal names why the rule is the operator's, so a wrong attribution
+    can be traced to its form or message and corrected. It reads only the
+    rule's own record: walking old merge ancestry here would spend the write's
+    bounded row budget; the rules window shows the full ancestry. */
+function operatorGuidanceRefusal(rule: RoleMemoryRule, seat: boolean): string {
+  const provenance = decisionProvenance(rule);
+  const why = [
+    provenance?.legacyForm ? "confirmed on an operator form before forms were recorded with rules" : "",
+    provenance?.reviewId ? `adopted from the operator's answer to form ${provenance.reviewId}` : "",
+    provenance?.messageRef ? `adopted from the operator's message ${provenance.messageRef}` : "",
+    provenance?.acceptedDecisionIds?.length ? `carries operator decisions ${provenance.acceptedDecisionIds.join(", ")}` : "",
+    rule.keptByOperatorAt ? `kept by the operator at ${rule.keptByOperatorAt}` : "",
+  ].filter(Boolean).join("; ");
+  return `only the operator can amend this guidance${why ? ` (${why})` : ""}${seat
+    ? "; a project seat can rewrite it with operatorQuote set to the operator's own words, copied exactly from the operator's message to this seat"
+    : ""}`;
+}
+
+/** Which form or message made a rule the operator's decision. */
+export function decisionProvenance(rule: RoleMemoryRule): DecisionProvenanceView | undefined {
+  const own = rule.source.origin === "decision" ? rule.source : null;
+  const inherited = (rule.acceptedDecisionIds ?? []).filter(id => id !== rule.id);
+  const legacy = legacyAcceptedRules.some(id => id === rule.id);
+  if (!own && !inherited.length && !legacy) return undefined;
+  return {
+    ...(legacy ? { legacyForm: true as const } : {}),
+    ...(own?.reviewId ? { reviewId: own.reviewId } : {}),
+    ...(own?.messageRef ? { messageRef: own.messageRef } : {}),
+    ...(inherited.length ? { acceptedDecisionIds: inherited } : {}),
+  };
 }
 
 function formFromProject(rule: RoleMemoryRule, project: string): boolean {
@@ -529,12 +563,15 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
         const closest = closestReadableRuleIds(input.rewrite.id, candidates);
         throw new RoleMemoryRefusal("RULE_NOT_READABLE", `rewrite must name an active readable rule of this stage${closest.length ? `; closest readable rule${closest.length > 1 ? "s" : ""}: ${closest.join(", ")}. Retry with an exact id` : ""}`);
       }
-      if ((operatorAccepted(target) || target.keptByOperatorAt) && input.source.origin !== "operator") {
-        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", "only the operator can amend this guidance");
+      // A project seat may amend the operator's guidance on the operator's own
+      // quoted word, which the caller verified against a delivered message.
+      const seatQuote = input.source.origin === "seat" && input.operatorQuote ? input.operatorQuote : undefined;
+      if ((operatorAccepted(target) || target.keptByOperatorAt) && input.source.origin !== "operator" && !seatQuote) {
+        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(target, input.source.origin === "seat"));
       }
       if (sameRule(target.rule, input.rewrite.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "rewrite must change the rule text");
       const by = input.source.origin === "operator" ? "operator" : "agent";
-      const { updated, version } = versionedRule(tx, target, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by, at: now, source: { ...input.source, project } });
+      const { updated, version } = versionedRule(tx, target, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by, at: now, source: { ...input.source, project }, ...(seatQuote ? { operatorQuote: seatQuote } : {}) });
       const order = !target.curatedAt && !target.keptByOperatorAt ? [...held.active.filter(id => id !== target.id), target.id] : held.active;
       const active = order.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
       const retained = retainWithPolicy(active, now, new Set([target.id]), ROLE_MEMORY_BOUND, policyFor(scope));
@@ -691,8 +728,10 @@ export function revertRule(versionId: string, now = new Date().toISOString()): R
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function revisionView(revision: RuleRevision): RuleRevisionView {
+  const quote = revision.operatorQuote;
   return { by: revision.by, at: revision.at, ...(revision.revertedTo ? { revertedTo: revision.revertedTo } : {}),
-    ...(revision.source ? { roleId: revision.source.roleId, fixRound: revision.source.fixRound } : {}) };
+    ...(revision.source ? { roleId: revision.source.roleId, fixRound: revision.source.fixRound } : {}),
+    ...(quote ? { operatorQuote: { text: quote.text, messageRef: quote.messageRef, at: quote.at } } : {}) };
 }
 
 /** Request answers retain task provenance even when a curator replaces revisedBy.
@@ -803,7 +842,11 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
   });
   return {
     ...ruleViewDetails(row, now), tasks,
-    ...(operatorAccepted(withDecisionAncestry(row, id => byId.get(id))) ? { operatorAccepted: true } : {}),
+    ...(() => {
+      const ancestry = withDecisionAncestry(row, id => byId.get(id));
+      const decision = decisionProvenance(ancestry);
+      return { ...(operatorAccepted(ancestry) ? { operatorAccepted: true as const } : {}), ...(decision ? { decision } : {}) };
+    })(),
     awaitingCuration: !!awaitingCuration,
     ...(row.mergedFrom ? { mergedFrom: row.mergedFrom } : {}),
     ...(earlier.length ? { versions: earlier } : {}),
