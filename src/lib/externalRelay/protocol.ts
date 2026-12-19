@@ -195,6 +195,8 @@ export const relayAttachmentLimitsSchema = z.object({ max_items: z.number().int(
   max_total_bytes: z.number().int().positive().max(67108864), kinds: z.array(mediaKindSchema).min(1).max(4) });
 export const inputSchema = z.object({
   format: relayFormatSchema.optional().catch(undefined),
+  // An absent map keeps legacy validation. A malformed declaration permits no mentions.
+  mentionable: z.array(id).optional().catch([]),
   instructions: boundedString(32000),
   owner_instructions: boundedString(16000).nullable(),
   documents: z
@@ -227,6 +229,7 @@ export const inputSchema = z.object({
 });
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
+export const RELAY_MENTIONABLE = "relay_mentionable";
 export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);

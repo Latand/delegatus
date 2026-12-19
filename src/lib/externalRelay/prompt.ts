@@ -24,7 +24,8 @@ export function promptConversationMessage(message: ConversationMessage, clock?: 
   const local = clock ? relayLocalTime(stored.sent_at, clock) : undefined;
   const row: typeof stored & { sent_at_local?: string } = local === undefined ? stored
     : Object.fromEntries(Object.entries(stored).flatMap(([key, value]) => key === "sent_at" ? [[key, value], ["sent_at_local", local]] : [[key, value]])) as typeof stored;
-  const rendered = { ...row, ...promptReplyContext({ quote, external_reply_context }) };
+  const author = row.author.self ? { ...row.author, name: "self" } : row.author;
+  const rendered = { ...row, author, ...promptReplyContext({ quote, external_reply_context }) };
   if (row.kind !== "sticker") return rendered;
   const label = row.sticker_emoji ? `sticker ${row.sticker_emoji}` : "sticker";
   const description = row.media_description ? `${label}: ${row.media_description}` : label;
