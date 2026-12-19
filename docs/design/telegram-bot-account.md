@@ -148,7 +148,9 @@ requirement's "existing credential file pattern" option is the one that exists.
   untouched.
 - The token lives in one module, `src/lib/telegram/bot/transport.ts`, which
   reads the file and holds the token in a closure. Everything else receives a
-  `BotTransport` whose only method is `call(method, params, signal)`. It exposes
+  `BotTransport` whose methods are `call(method, params, signal)` and
+  `download(filePath, { maxBytes })`, which reads a `getFile` path from the
+  Bot API's file endpoint under a byte bound. It exposes
   no property, getter or `toJSON` that can reach the token, so
   `JSON.stringify(transport)` and `util.inspect(transport)` show nothing.
 - **The URL is the leak.** The Bot API puts the token in the request path, so
