@@ -51,6 +51,16 @@ export function pipelinePublishesRemoteBranch(pipeline: Pick<Pipeline, "publicat
 export const MISSING_DELIVERY_REMOTE = "this lane publishes its branch (publication remote-branch), but its delivery target has no remote. Add a remote to the repository and run pipeline_action set-delivery-remote, or close the lane.";
 export const LOCAL_DELIVERY_PUBLISH_REFUSAL = "this lane's delivery target has no remote, so there is nothing to publish to; add a remote and run set-delivery-remote";
 
+/** The comparator prints this for every green head file it kept for a later
+ * retry of the same tree, as a local checkpoint or a test machine carry
+ * (scripts/local-gate-tests.ts, scripts/dg-run-step.ts). */
+export const HEAD_KEPT_PREFIX = "touched-tests: kept green head file ";
+/** How many distinct green head files a hook's output kept for a retry: the
+ * progress a deadline retry of the same head starts from. */
+export function keptHeadFiles(output: string): number {
+  return new Set(output.split("\n").map(line => line.trim()).filter(line => line.startsWith(HEAD_KEPT_PREFIX))).size;
+}
+
 /** A deadline without a decisive refusal is a capacity retry.
  * Inspect the complete captured output before publication keeps a bounded tail.
  * A test assertion, another failed check or failed cleanup always wins. */

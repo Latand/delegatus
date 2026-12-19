@@ -75,6 +75,18 @@
  *
  * The argument @DG_RUN_ROOT@ in COMMAND names the remote copy's directory.
  *
+ *   --carry-green    COMMAND is the touched-test comparator. A job starts from
+ *                    an empty checkout and cache, so the comparator there
+ *                    prints each complete green head file as a carry record;
+ *                    this wrapper keeps the records here, in the checkout's
+ *                    gate cache under the captured tree, the base, the dg-run
+ *                    project and the command, and sends the ones it holds for
+ *                    the same four with the next job, whose comparator reuses
+ *                    those files instead of running them again. A publication
+ *                    retry after a deadline therefore starts where the last
+ *                    job stopped. Each kept file is reported as one
+ *                    `touched-tests: kept green head file` line.
+ *
  * FILE receives one JSON object: the job id, the remote exit status, the
  * status line, the seconds queued, the trees, the left-out paths and, without
  * a verdict, its kind and cause, or the privacy gate's refusal.
@@ -85,6 +97,8 @@ import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
+import { cacheDirectory, GateCache } from "./gate-cache";
+import { HEAD_CARRY_PREFIX, HEAD_KEPT_PREFIX, singleTestLine } from "./touched-test-output";
 import { cpuBudgetTimer } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuWaitRoots, reportCpuWait } from "../src/lib/runtime/cpuWaitReporter";
 
@@ -121,6 +135,23 @@ export const FINISH_MARGIN_MS = 15_000;
 export const RETRY_PAUSES_MS = [10_000, 30_000];
 /** The copy's transfer directory. The remote side removes it before anything reads the tree. */
 export const TRANSFER = ".delegatus-gate";
+/** The carried head records inside the transfer directory. */
+export const CARRY_FILE = "head-carry.json";
+/** One green head file the comparator on the test machine finished. Its key
+    is the comparator's own; only the comparator judges a record. */
+export interface CarryRecord { key: string; run: { completed: string[] } & Record<string, unknown> }
+const isCarryRecord = (value: unknown): value is CarryRecord => {
+  const record = value as Partial<CarryRecord> | null;
+  return !!record && typeof record === "object" && typeof record.key === "string" && !!record.run && typeof record.run === "object"
+    && Array.isArray(record.run.completed) && record.run.completed.length === 1 && typeof record.run.completed[0] === "string";
+};
+/** Kept a day, as the comparator's own head checkpoints are. */
+export const carryStore = (root: string) => new GateCache<CarryRecord>(cacheDirectory(root, "remote-head-files"), isCarryRecord,
+  24 * 60 * 60_000, { entries: 8192, bytes: 256 * 1024 * 1024 });
+/** One record per file, under everything the job it came from was given. */
+export const carryKey = (project: string, tree: string, base: string | undefined, command: readonly string[], file: string) =>
+  JSON.stringify(["remote-head-carry", 1, project, tree, base ?? "", command, path.posix.normalize(file).replace(/^\.\//, "")]);
+const testArgument = (arg: string) => /\.test\.[cm]?[jt]sx?$/.test(arg) && !arg.startsWith("-");
 
 export type NoVerdictKind = "remote-runner-unavailable" | "remote-runner-queue-timeout" | "remote-runner-deadline";
 export type SlotClass = "regular" | "light";
@@ -129,7 +160,7 @@ export interface Receipt { job?: string; exit?: number; status?: string; queueSe
   queueBasis?: string; queueCredited?: boolean;
   kind?: NoVerdictKind; cause?: string; privacy?: string; attempts: number; leftOut?: string[] }
 export interface Options { dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[];
-  bun?: string; codex?: string; build?: { mode: BuildMode; token: string } }
+  bun?: string; codex?: string; build?: { mode: BuildMode; token: string }; carry?: true }
 type PrivacyVerdict = { ok: true } | { ok: false; line: string; unfinished?: true };
 export interface Dependencies {
   privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv): Promise<PrivacyVerdict>;
@@ -144,7 +175,7 @@ export function parseArguments(argv: readonly string[]): Options {
   const flags = at < 0 ? argv : argv.slice(0, at), command = at < 0 ? [] : argv.slice(at + 1);
   const value = (name: string) => { const index = flags.indexOf(name); return index < 0 ? undefined : flags[index + 1]; };
   const dgRun = value("--dg-run") ?? "", project = value("--project"), report = value("--report"), base = value("--base");
-  if (!project || !report || !command.length) throw new Error("usage: dg-run-step.ts --dg-run PATH --project NAME [--light] [--base COMMIT] [--bun VERSION] [--codex VERSION] [--build save|use|last:TOKEN] --report FILE -- COMMAND...");
+  if (!project || !report || !command.length) throw new Error("usage: dg-run-step.ts --dg-run PATH --project NAME [--light] [--base COMMIT] [--bun VERSION] [--codex VERSION] [--build save|use|last:TOKEN] [--carry-green] --report FILE -- COMMAND...");
   if (base !== undefined && !/^[0-9a-f]{40,64}$/.test(base)) throw new Error("--base takes a full commit id");
   const bun = value("--bun"), codex = value("--codex"), build = value("--build");
   for (const version of [bun, codex]) if (version !== undefined && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("--bun and --codex take a release version");
@@ -157,7 +188,8 @@ export function parseArguments(argv: readonly string[]): Options {
   const pauses = value("--pauses")?.split(",").map(Number) ?? RETRY_PAUSES_MS;
   if (pauses.some(pause => !Number.isFinite(pause) || pause < 0)) throw new Error("--pauses takes milliseconds");
   return { dgRun, project, light: flags.includes("--light"), report, ...(base ? { base } : {}), ...(deadline !== undefined ? { deadline } : {}), reserveMs, pauses, command,
-    ...(bun ? { bun } : {}), ...(codex ? { codex } : {}), ...(buildMatch ? { build: { mode: buildMatch[1] as BuildMode, token: buildMatch[2]! } } : {}) };
+    ...(bun ? { bun } : {}), ...(codex ? { codex } : {}), ...(buildMatch ? { build: { mode: buildMatch[1] as BuildMode, token: buildMatch[2]! } } : {}),
+    ...(flags.includes("--carry-green") ? { carry: true as const } : {}) };
 }
 
 /** One slot class as the runner reported it: its slots, the jobs running in
@@ -209,14 +241,19 @@ export function launchBudgets(options: Pick<Options, "deadline" | "reserveMs">, 
     $2 and $3 the expected head and base trees ($3 empty without a base), $4
     the base commit as this machine names it, $5 and $6 the pinned Bun and
     Codex versions (empty when the step needs none), $7 the build hand-off
-    (`MODE:TOKEN` or empty); the rest is the command. */
+    (`MODE:TOKEN` or empty), $8 `carry` when the comparator prints and reads
+    carried head files (--carry-green); the rest is the command. */
 export const REMOTE_SCRIPT = String.raw`
-marker=$1 head_tree=$2 base_tree=$3 local_base=$4 bun_pin=$5 codex_pin=$6 build=$7; shift 7
+marker=$1 head_tree=$2 base_tree=$3 local_base=$4 bun_pin=$5 codex_pin=$6 build=$7 carry=$8; shift 8
 fail() { echo "$marker setup-failed: $*"; exit 75; }
 patch=$(mktemp)
 if [ -n "$base_tree" ]; then
   [ -f "${TRANSFER}/base.patch" ] || fail "the base patch did not arrive"
   cp "${TRANSFER}/base.patch" "$patch" || fail "the base patch could not be read"
+fi
+carry_in=""
+if [ "$carry" = carry ] && [ -f "${TRANSFER}/${CARRY_FILE}" ]; then
+  carry_in=$(mktemp) && cp "${TRANSFER}/${CARRY_FILE}" "$carry_in" || fail "the carried head files could not be read"
 fi
 rm -rf "${TRANSFER}" .git
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=gate GIT_AUTHOR_EMAIL=gate@invalid GIT_COMMITTER_NAME=gate GIT_COMMITTER_EMAIL=gate@invalid GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000'
@@ -300,10 +337,12 @@ echo "$marker started"
   unset GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_DATE
   export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" XDG_CACHE_HOME="$scratch/home/.cache" XDG_STATE_HOME="$scratch/home/.local/state" XDG_DATA_HOME="$scratch/home/.local/share"
   export TMPDIR="$scratch/tmp" LLV_STATE_DIR="$scratch/state" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0
+  if [ "$carry" = carry ]; then export LLV_GATE_HEAD_CARRY_OUT=1; [ -n "$carry_in" ] && export LLV_GATE_HEAD_CARRY_IN="$carry_in"; fi
   [ -n "$pinned_bun" ] && export PATH="${"$"}{pinned_bun%/*}:$PATH"
   exec "$@"
 ); status=$?
 rm -rf "$scratch"
+[ -n "$carry_in" ] && rm -f "$carry_in"
 if [ "$build_mode" = save ] && [ "$status" -eq 0 ]; then
   # What the build added or changed, less the dependency cache and the
   # compiler's own cache, which no consumer reads. Builds older
@@ -366,7 +405,8 @@ function gitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** The copy dg-run sends: a repository whose objects are the capture's and
  * whose index is the scanned tree less what dg-run leaves out, its files copies
  * of the checkout's, proven to hold that tree. */
-export function prepareCopy(root: string, scratch: string, shipment: Shipment, listed: string[], tracked: string[], base: string | undefined, env: NodeJS.ProcessEnv) {
+export function prepareCopy(root: string, scratch: string, shipment: Shipment, listed: string[], tracked: string[], base: string | undefined, env: NodeJS.ProcessEnv,
+  carry?: readonly CarryRecord[]) {
   const clean = gitEnv(env);
   const sent = new Set(listed);
   // The head is exactly what dg-run sends. The base leaves out the tracked
@@ -417,7 +457,12 @@ export function prepareCopy(root: string, scratch: string, shipment: Shipment, l
     writeFileSync(path.join(copy, TRANSFER, "base.patch"), patch);
     must("indexing the base patch", inCopy(["update-index", "--add", "--", `${TRANSFER}/base.patch`]));
   }
-  return { copy, headTree, baseTree };
+  if (carry?.length) {
+    mkdirSync(path.join(copy, TRANSFER), { recursive: true });
+    writeFileSync(path.join(copy, TRANSFER, CARRY_FILE), JSON.stringify(carry));
+    must("indexing the carried head files", inCopy(["update-index", "--add", "--", `${TRANSFER}/${CARRY_FILE}`]));
+  }
+  return { copy, headTree, baseTree, carried: carry?.length ?? 0 };
 }
 
 type Attempt = { verdict: true; receipt: Receipt } | { verdict: false; receipt: Receipt; retry: boolean };
@@ -435,7 +480,7 @@ function creditWait(env: NodeJS.ProcessEnv): (() => void) | undefined {
 }
 
 async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number,
-  credit: Credit, progressMs: number): Promise<Attempt> {
+  credit: Credit, progressMs: number, carried?: (line: string) => void): Promise<Attempt> {
   const receipt: Receipt = { attempts, headTree: trees.head, ...(trees.base ? { baseTree: trees.base } : {}) };
   const slotClass: SlotClass = options.light ? "light" : "regular";
   const queue = queueBudget(runnerLoad(readStatus(options, env, STATUS_TIMEOUT_MS).record, options.light), options.light);
@@ -461,7 +506,7 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   const args = ["-C", copy, "-p", options.project, "--json", "--tracked-only", "--net", "--cache", "node_modules", ...(options.light ? ["--light"] : []),
     "--queue-timeout", String(budgets.queueSeconds), "--timeout", String(budgets.timeoutSeconds),
     "--", "bash", "-c", REMOTE_SCRIPT, "dg-run-step", marker, trees.head, trees.base ?? "", options.base ?? "", options.bun ?? "", options.codex ?? "",
-    options.build ? `${options.build.mode}:${options.build.token}` : "", ...options.command];
+    options.build ? `${options.build.mode}:${options.build.token}` : "", options.carry ? "carry" : "", ...options.command];
   const child = spawn(options.dgRun, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined, position: string | undefined;
   // The deadline holds even if dg-run's own clocks would let the job go on.
@@ -488,6 +533,7 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   const flushOut = lines(child.stdout!, line => {
     if (line === `${marker} started`) { started = true; return; }
     if (line.startsWith(`${marker} setup-failed: `)) { setupFailure = line.slice(marker.length + " setup-failed: ".length); return; }
+    if (carried && started && line.startsWith(HEAD_CARRY_PREFIX)) { carried(line); return; }
     out(`${line}\n`);
   });
   const flushErr = lines(child.stderr!, line => {
@@ -559,6 +605,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   };
   if (!options.dgRun) return finish({ attempts: 0, cause: "dg-run is not installed on this machine" }, NO_VERDICT);
   const scratch = mkdtempSync(path.join(env.TMPDIR || tmpdir(), "dg-run-step-"));
+  // Green head files the comparator finished in an earlier job of the same
+  // tree, base, project and command (--carry-green).
+  let carried: ((line: string) => void) | undefined;
   try {
     let prepared: ReturnType<typeof prepareCopy>;
     try {
@@ -584,9 +633,26 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       const inputs = checkInputsLeftOut(leftOut, options.command);
       if (inputs.length) throw new NoVerdict(`dg-run leaves out ${inputs.length} tracked ${inputs.length === 1 ? "path" : "paths"} this check could read, so the test machine would check a different tree: ${inputs.slice(0, 5).join(", ")}${inputs.length > 5 ? ", …" : ""}`);
       if (leftOut.length) err(`gate-runner: dg-run leaves out ${leftOut.length} tracked ${leftOut.length === 1 ? "path" : "paths"} no check reads (first ${leftOut[0]}); the receipt lists them\n`);
-      prepared = prepareCopy(tree.root, scratch, shipment, listed, trackedFiles, options.base, env);
+      let carry: CarryRecord[] | undefined;
+      if (options.carry) {
+        const store = carryStore(tree.root);
+        const key = (file: string) => carryKey(options.project, shipment.tree, options.base, options.command, file);
+        carry = [...new Set(options.command.filter(testArgument))].flatMap(file => store.read(key(file)) ?? []);
+        if (carry.length) err(`gate-runner: sending ${carry.length} green head ${carry.length === 1 ? "file" : "files"} an earlier test machine job finished for this tree\n`);
+        carried = line => {
+          let record: unknown;
+          try { record = JSON.parse(line.slice(HEAD_CARRY_PREFIX.length)); } catch { return; }
+          if (!isCarryRecord(record)) return;
+          const file = record.run.completed[0]!;
+          // Only a record this store did not hold yet is progress.
+          if (store.read(key(file))?.key === record.key) return;
+          store.write(key(file), record);
+          out(`${HEAD_KEPT_PREFIX}${singleTestLine(file)} for a retry of this tree\n`);
+        };
+      }
+      prepared = prepareCopy(tree.root, scratch, shipment, listed, trackedFiles, options.base, env, carry);
       const sent = sh(options.dgRun, ["-C", prepared.copy, "--tracked-only", "--list"], { env });
-      const expected = [...listed, ...(prepared.baseTree ? [`${TRANSFER}/base.patch`] : [])].sort().join("\n");
+      const expected = [...listed, ...(prepared.baseTree ? [`${TRANSFER}/base.patch`] : []), ...(prepared.carried ? [`${TRANSFER}/${CARRY_FILE}`] : [])].sort().join("\n");
       if (!sent.ok || sent.out.split("\n").filter(Boolean).sort().join("\n") !== expected) throw new NoVerdict("the copy's file list differs from the checkout's");
     } catch (error) {
       if (error instanceof NoVerdict) return finish({ attempts: 0, cause: error.message }, NO_VERDICT);
@@ -596,7 +662,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     const credit: Credit = { ms: 0 };
     for (let attempts = 1; ; attempts++) {
       result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now,
-        credit, dependencies.progressMs ?? PROGRESS_MS);
+        credit, dependencies.progressMs ?? PROGRESS_MS, carried);
       if (result.verdict) return finish(result.receipt, result.receipt.exit!);
       const status = runnerStatus(options, env);
       err(`gate-runner: dg-run attempt ${attempts} had no verdict: ${result.receipt.cause}; ${status}\n`);

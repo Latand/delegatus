@@ -72,11 +72,57 @@ The comparison shares a 40-minute ceiling across phases, including baseline
 setup and confirmations. Each file retains its five-minute limit.
 A phase cutoff leaves its unfinished file without a comparison verdict.
 The publisher gives retries of the same accepted head one fixed 45-minute
-push budget after a recorded deadline, including one minute for the pack.
-CPU admission is credited separately. A persistent assertion failure still
-blocks publication after unrelated green files are reused.
+push budget after a recorded deadline, including one minute for the pack, in
+every repository. A first attempt that changes more than 30 source and test
+files gets that phase allowance plus the pack, within the same 45 minutes
+(`src/lib/pipelines/gateBudget.ts`). CPU admission is credited separately.
+A persistent assertion failure still blocks publication after unrelated green
+files are reused.
+
+## Test machine jobs
+
+A step routed through dg-run (`docs/design/remote-gate-runner.md` §8.15) runs
+in a job that starts from an empty checkout, cache and home, on a machine with
+no user service manager. Nothing above survives from one job to the next, so
+before this carry every publication retry of a large selection ran its files
+from the start and stopped at the same deadline again. On 2026-12-18 one lane
+ran its selection five times under the 45-minute budget, 2150 to 2470 s each,
+and the same first files ran every time.
+
+`scripts/dg-run-step.ts --carry-green`, which the gate passes for the
+comparator steps, closes that gap:
+
+- In the job the comparator prints one `touched-tests: carry green head file`
+  record for each complete green head file whose owned runner confirmed its
+  cleanup receipt. The record's key
+  binds the rebuilt base and head commits (which the job derives from the two
+  trees alone), the selection, the file limit, the runner cap and the Bun
+  runtime.
+- The wrapper takes those lines out of the output, keeps each record in the
+  checkout's gate cache (`remote-head-files`, one entry per file, a day at
+  most) under the captured tree, the base, the dg-run project and the command,
+  and prints `touched-tests: kept green head file` for each record it did not
+  hold yet.
+- The next job of the same four receives the records in its transfer
+  directory, which the job removes before it checks the tree. The comparator
+  reuses a record only when its key matches and it is still a complete green
+  head file; anything else runs again. Neither variable reaches a test.
+
+The publisher counts the kept lines of a deadline refusal (`keptHeadFiles`).
+A deadline retry that kept new files is recorded with that progress and is
+not counted toward the three automatic retries, for at most eight such
+retries of one head (`PROGRESS_RETRY_LIMIT` in
+`src/lib/pipelines/publicationHistory.ts`). Each must keep at least one more
+file, so a finite selection converges or parks.
 
 ## Verification
+
+`scripts/local-gate.checkpoints.retry.test.ts` stops a slow selection at its
+phase budget, then runs the next job in a fresh clone that has only the
+carried records: it runs only the files the first job never finished, and a
+record for another head is not reused. `scripts/local-gate.runner.test.ts`
+sends the records through the wrapper and a stub dg-run that runs the real
+remote script, and checks that a new tree starts empty.
 
 `scripts/local-gate.checkpoints.test.ts` uses separate comparator processes and
 synthetic repositories. It demonstrates retained green files beside an

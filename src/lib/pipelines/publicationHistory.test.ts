@@ -1,7 +1,7 @@
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, test } from "bun:test";
 import { pipelineCorpus } from "./fixtures/corpus";
-import { APP_PUSH_RETRY_WINDOW_MS, isPublicationRecovery, mergePublicationRecovery, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, isPublicationRecovery, PROGRESS_RETRY_LIMIT, mergePublicationRecovery, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import { formatPrivacyReport } from "../../../scripts/privacy-publication-gate";
 import { isStoredPipeline, loadPipelines, savePipelines } from "./store";
 import { pipelineCompactRow } from "./listProjection";
@@ -238,6 +238,57 @@ function fixture() {
   delete attempt.publicationRetry;
   return { pipeline, attempt };
 }
+
+// A deadline retry whose hook kept new green test files resumes from them, so
+// it moves the check forward: it is not counted toward parking, up to a bound.
+// A retry that kept nothing still counts, and the record survives a reload.
+test("deadline retries that keep new green files are not counted toward parking, within a bound", () => {
+  const { pipeline, attempt } = fixture();
+  let n = 0;
+  const deadline = (kept: number) => {
+    const id = `operation-${++n}`;
+    const operation = pipeline.delivery!.operation!;
+    operation.id = id;
+    operation.result = { ok: false, error: "a check reached its execution deadline without a verdict", outcome: "not-landed",
+      failure: { step: "publishing the pipeline branch", code: 75, signal: null, durationMs: 1, outputTail: "gate-runner: no verdict: remote-runner-deadline",
+        retryableDeadline: true, ...(kept ? { keptHeadFiles: kept } : {}) } };
+    const at = new Date(Date.parse("2026-12-19T09:00:00.000Z") + n * 3_600_000).toISOString();
+    const record = recordPublicationFailure(pipeline, attempt, { operationId: id, epoch: 1, at, cause: "infrastructure-deadline",
+      detail: "a check reached its execution deadline without a verdict", recoverable: recoverablePublication(operation.result) }, DELAYS);
+    return { record, at, failures: pipeline.publicationRecovery![SHA]!.failures };
+  };
+  const progressing = Array.from({ length: PROGRESS_RETRY_LIMIT }, (_, index) => deadline(index + 1));
+  progressing.forEach(({ record, at, failures }, index) => {
+    expect(record.progress).toBe(index + 1);
+    expect(record.retryAt).toBe(new Date(Date.parse(at) + DELAYS[Math.min(index, DELAYS.length - 1)]!).toISOString());
+    expect(failures).toBe(0);
+  });
+  // Past the bound, progress counts like any other deadline.
+  expect(deadline(9)).toMatchObject({ failures: 1, record: { progress: 9 } });
+  // Without progress the usual three retries remain, then the lane parks.
+  expect(deadline(0)).toMatchObject({ failures: 2 });
+  expect(deadline(0)).toMatchObject({ failures: 3 });
+  const parked = deadline(0);
+  expect(parked).toMatchObject({ failures: 4, record: { retryAt: null } });
+  expect(parked.record.progress).toBeUndefined();
+  const reloaded = JSON.parse(JSON.stringify(pipeline));
+  expect(isStoredPipeline(reloaded)).toBe(true);
+  expect(isPublicationRecovery(reloaded.publicationRecovery)).toBe(true);
+  expect(isPublicationRecovery({ [SHA]: { ...reloaded.publicationRecovery[SHA], history: [{ ...parked.record, progress: 0 }] } })).toBe(false);
+});
+
+test("a deadline retry that kept nothing new is counted as before", () => {
+  const { pipeline, attempt } = fixture();
+  for (let n = 1; n <= 4; n++) {
+    pipeline.delivery!.operation!.id = `operation-${n}`;
+    pipeline.delivery!.operation!.result = { ok: false, error: "deadline", outcome: "not-landed",
+      failure: { step: "publishing the pipeline branch", code: 75, signal: null, durationMs: 1, outputTail: "", retryableDeadline: true } };
+    const record = recordPublicationFailure(pipeline, attempt, { operationId: `operation-${n}`, epoch: 1, at: "2026-12-19T10:00:00.000Z",
+      cause: "infrastructure-deadline", detail: "deadline", recoverable: true }, DELAYS);
+    expect(record.retryAt === null).toBe(n === 4);
+    expect(pipeline.publicationRecovery![SHA]!.failures).toBe(n);
+  }
+});
 
 test("per-head failure history records causes, retry times and the terminal bound exactly once", () => {
   const { pipeline, attempt } = fixture();
