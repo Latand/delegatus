@@ -439,8 +439,9 @@ test.each(ADMITTED_LESSONS)("%s: the stage MCP closing answer stores its working
   expect(answer).toMatchObject({ ok: true, left: [{ state: "active" }] });
   const storedId = (answer.left as { id: string }[])[0].id;
   const expectedScope = scope === "machine" ? "machine" : scope === "project" ? `project:${PROJECT}` : `role:${PROJECT}:builder`;
-  expect(projectView(PROJECT).scopes.flatMap(entry => entry.active).find(entry => entry.id === storedId))
-    .toMatchObject({ scope: expectedScope, rule });
+  const holder = projectView(PROJECT).scopes.find(entry => entry.active.some(rule => rule.id === storedId));
+  expect(holder?.scope).toBe(expectedScope);
+  expect(holder!.active.find(entry => entry.id === storedId)).toMatchObject({ rule, state: "active" });
   expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ ruleIds: [storedId] });
 });
 
