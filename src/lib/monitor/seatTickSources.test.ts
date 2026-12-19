@@ -915,7 +915,12 @@ test("a project's cursor stands while only other projects emit, and its own lane
   const verdict = event(71, { type: "stage_failed", state: "failed", summary: "review attempt 1: changes requested" });
   const next = await gather({ events: [...others, verdict] }, idle.state);
   expect(next.events.map(entry => [entry.seq, entry.type])).toEqual([[71, "stage_failed"]]);
-  expect(seatTickDecision(next).state.eventsThrough).toBe(71);
+  /* The verdict is owed: it wakes the seat, and the wake that lands carries
+     the cursor past it, as the controller commits a delivered wake. */
+  const decision = seatTickDecision(next);
+  expect(decision.verdict.kind).toBe("wake");
+  const plan = seatTickWakeCommitPlan(decision.verdict, { fingerprint: next.changeFingerprint, eventsThrough: next.events.at(-1)!.seq })!;
+  expect(seatTickWakeCommit(decision.state, plan, NOW).eventsThrough).toBe(71);
 });
 
 /* ------------------------------------------------------------------------- *
