@@ -418,7 +418,11 @@ export type PipelineRuntimeSwitch = {
   rollback?: boolean;
   reconfigureNoop?: boolean;
   /** Withdraws this attempt's execution authority before any teardown. */
-  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string };
+  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string;
+    /** Cleanup could not be proven within its budget, or an operator stop
+        withdrew it. The old attempt stays fenced and nothing polls it; only an
+        explicit retry-stage opens a fresh cleanup window. */
+    blockedAt?: string };
   continuationKey?: string;
   continuationDispatch?: { key: string; at: string };
   launch?: { clientAttemptId: string; launchId: string | null; conversationId: string | null };
