@@ -1,6 +1,6 @@
-import { expect, test, spyOn, harness, PROJECT, CONVERSATION, OPEN_LANE, FINISHED_LANE, OVERDUE, runSeatTickCheck, fs, path, spawn, SANDBOX } from "./seatTickController.fixture";
+import { expect, test, spyOn, harness, PROJECT, CONVERSATION, OPEN_LANE, FINISHED_LANE, OVERDUE, RECENT, NOW, MINUTE, runSeatTickCheck, stopSeatTick, fs, path, spawn, SANDBOX } from "./seatTickController.fixture";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
-import { guardedSeatTickPort, seatTickWorkSignal } from "./seatTickWork";
+import { guardedSeatTickPort, seatTickOwedSources, seatTickWorkSignal } from "./seatTickWork";
 import type { DeadlineScheduler } from "@/lib/deadline";
 import { deepFreeze } from "@/lib/deepFreeze";
 
@@ -154,7 +154,11 @@ test("a repeatedly overflowing source leaves other sources a turn on every check
       rig.deps.writeState!(PROJECT, { ...rig.deps.readState!(PROJECT), ...OVERDUE });
       checking = runSeatTickCheck(PROJECT, rig.deps);
       await entered.promise;
-      time.advance(100);
+      // The first check cuts liveness at its eighth; every later check owes it
+      // and gives it a quarter, which still leaves the other sources a turn.
+      time.advance(check === 1 ? 100 : 199);
+      expect(signal?.aborted).toBe(check === 1);
+      time.advance(check === 1 ? 0 : 1);
       expect(signal?.aborted).toBe(true);
       expect((await checking)?.verdict).toBe("wake");
       expect(reads).toBe(check);
@@ -164,6 +168,84 @@ test("a repeatedly overflowing source leaves other sources a turn on every check
       expect(time.timers.size).toBe(0);
     }
   } finally { release.resolve(); time.advance(800); await checking; }
+});
+
+/* Busy seats lost their routed asks on about half their checks: the read waits
+   behind board builds in the shared worker queue and its five-second share ran
+   out there, check after check, ten checks in a row at worst. A source cut on
+   one check is owed on the next, which reads it first among the optional
+   sources with a quarter of the check. */
+test.each(["workerAsks", "liveness"] as const)("a %s read cut for budget is owed and read on the next check, never two in a row", async source => {
+  const rig = harness({ pipelines: OPEN_LANE, state: RECENT });
+  const time = clock();
+  Object.assign(rig.deps, { workBudgetMs: 800, workClock: time.now, workScheduler: time.scheduler });
+  let reads = 0;
+  const ask = { id: "review-r1", key: "review-r1:verdict", label: "Review round 1 finished: read its verdict", sinceMs: NOW - MINUTE };
+  // Every read waits 150 ms in the queue: past the plain eighth (100 ms) and
+  // inside the owed quarter (200 ms).
+  const slow = async <T>(value: T): Promise<T> => { reads++; time.advance(150); return value; };
+  if (source === "workerAsks") rig.deps.sources!.workerAsks = () => slow([ask]);
+  else rig.deps.sources!.liveness = () => slow([]);
+  const outcomes: string[] = [];
+  for (let check = 1; check <= 4; check++) {
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    const skipped = !!record?.detail?.includes(`Skipped sources (budget): ${source}`);
+    outcomes.push(skipped ? "skipped" : "read");
+    expect(seatTickOwedSources(PROJECT).has(source)).toBe(skipped);
+    if (source === "workerAsks" && check <= 2) {
+      // The ask the cut check could not see wakes the seat on the next check.
+      expect(record?.verdict).toBe(check === 1 ? "quiet" : "wake");
+      if (check === 2) expect(record?.reasons).toContain("worker-ask");
+    }
+    expect(time.timers.size).toBe(0);
+  }
+  expect(outcomes).toEqual(["skipped", "read", "skipped", "read"]);
+  expect(reads).toBeGreaterThanOrEqual(4);
+});
+
+test("a check that overflows before reaching an owed source keeps it owed", async () => {
+  const rig = harness({ pipelines: OPEN_LANE, state: RECENT });
+  const time = clock();
+  Object.assign(rig.deps, { workBudgetMs: 800, workClock: time.now, workScheduler: time.scheduler });
+  rig.deps.sources!.workerAsks = async () => { time.advance(150); return []; };
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(seatTickOwedSources(PROJECT)).toEqual(new Set(["workerAsks"]));
+  const settings = rig.deps.sources!.settings;
+  rig.deps.sources!.settings = (...args) => { time.advance(900); return settings(...args); };
+  expect((await runSeatTickCheck(PROJECT, rig.deps))?.verdict).toBe("error");
+  expect(seatTickOwedSources(PROJECT)).toEqual(new Set(["workerAsks"]));
+  rig.deps.sources!.settings = settings;
+  const record = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(record?.detail ?? "").not.toContain("Skipped sources");
+  expect(seatTickOwedSources(PROJECT).size).toBe(0);
+});
+
+test("the owed set belongs to the running process: a restarted tick starts without debt", async () => {
+  const rig = harness({ pipelines: OPEN_LANE, state: RECENT });
+  const time = clock();
+  Object.assign(rig.deps, { workBudgetMs: 800, workClock: time.now, workScheduler: time.scheduler });
+  rig.deps.sources!.workerAsks = async () => { time.advance(150); return []; };
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(seatTickOwedSources(PROJECT).has("workerAsks")).toBe(true);
+  stopSeatTick();
+  expect(seatTickOwedSources(PROJECT).size).toBe(0);
+  // Without the debt the read has its plain eighth again.
+  expect((await runSeatTickCheck(PROJECT, rig.deps))?.detail).toContain("Skipped sources (budget): workerAsks");
+});
+
+test.each([
+  ["stretched", 8, "Check interval stretched: 480 s since this project's previous check, interval 300 s"],
+  ["on time", 5, null],
+  ["first check", null, null],
+] as const)("a check reports a stretched interval on its own line (%s)", async (_case, minutesAgo, note) => {
+  const rig = harness({ pipelines: OPEN_LANE, state: { ...RECENT, lastCheckAt: minutesAgo === null ? null : new Date(NOW - minutesAgo * MINUTE).toISOString() } });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    if (note) expect(record?.detail).toContain(note);
+    else expect(record?.detail ?? "").not.toContain("interval stretched");
+    expect(errors.mock.calls.some(call => String(call[0]).includes("interval-stretched"))).toBe(!!note);
+  } finally { errors.mockRestore(); }
 });
 
 test("repeated liveness calls share one allocation within a check", async () => {

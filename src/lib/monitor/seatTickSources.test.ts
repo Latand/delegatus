@@ -901,6 +901,23 @@ test("events are read past the tick's own cursor, and reading acknowledges nothi
   expect(again.events.map((entry) => entry.seq)).toEqual([11, 12]);
 });
 
+/* A seat's cursor stood still for two days while the journal head moved by
+   hundreds: every one of those events belonged to other projects. A cursor is
+   only frozen when its own project's events pass it unread, so the case holds
+   both halves: other projects' events leave it standing, and the project's own
+   lane verdict after it is offered on the very next check, with the look
+   moving the cursor past it. */
+test("a project's cursor stands while only other projects emit, and its own lane verdict is offered at once", async () => {
+  const others = Array.from({ length: 30 }, (_, index) => event(41 + index, { project: "repo-another", pipelineId: "pipeline_other" }));
+  const idle = await gather({ events: others }, withCursor(40, OVERDUE));
+  expect(idle.events).toEqual([]);
+  expect(idle.state.eventsThrough).toBe(40);
+  const verdict = event(71, { type: "stage_failed", state: "failed", summary: "review attempt 1: changes requested" });
+  const next = await gather({ events: [...others, verdict] }, idle.state);
+  expect(next.events.map(entry => [entry.seq, entry.type])).toEqual([[71, "stage_failed"]]);
+  expect(seatTickDecision(next).state.eventsThrough).toBe(71);
+});
+
 /* ------------------------------------------------------------------------- *
  * #1262: where the cursor starts.
  *
