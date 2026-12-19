@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
 import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
@@ -57,7 +58,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
        the projection below copies each task it returns and only reads the
        pipelines. */
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
-    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), rows).filter((task) => !isLegatusProject(task.project) && (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status)));
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
     // Agents read prototype contents through the project-scoped review tool.

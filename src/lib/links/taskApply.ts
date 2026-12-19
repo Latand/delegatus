@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { sharedLinkState } from "./runtimeState";
 /**
  * The apply, one function on both sides (docs/design/linked-installs.md M.5):
@@ -135,7 +136,7 @@ export function applyTaskRows(rows: readonly WireRow[], link: ApplyLink, options
     let byId = index();
     for (const row of rows) {
       // Unsharing on either side stops that project at the next call.
-      if (!link.projects.has(row.project) || !write.linked.has(row.project)) continue;
+      if (isLegatusProject(row.project) || !link.projects.has(row.project) || !write.linked.has(row.project)) continue;
       const position = byId.get(row.id);
       const local = position === undefined ? null : tasks[position]!;
       if (local && local.project !== row.project) throw new MalformedRow("id-in-another-project");

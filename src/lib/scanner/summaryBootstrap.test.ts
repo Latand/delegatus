@@ -55,7 +55,7 @@ test("a scoped v2 summary round trips with a separate body integrity hash", asyn
   expect(await readSummaryBootstrap(root)).toBeNull();
 });
 
-test("the reader still accepts the old manifest without a separate body hash", async () => {
+test("the summary reader refuses legacy artifacts whose catalogs need rebuilding", async () => {
   const root = await directory();
   const saved = summary();
   const body = Buffer.from(saved.body);
@@ -66,13 +66,6 @@ test("the reader still accepts the old manifest without a separate body hash", a
   prefix.writeUInt32BE(metadata.length);
   const file = path.join(root, SUMMARY_BOOTSTRAP_FILE);
   await fs.writeFile(file, Buffer.concat([prefix, metadata, body, gzip]));
-  const restored = await readSummaryBootstrap(root);
-  expect(restored?.etag).toBe(saved.etag);
-  expect(Buffer.from(restored!.body).toString()).toBe(saved.body);
-  expect(gunzipSync(restored!.gzip).toString()).toBe(saved.body);
-  const corrupted = await fs.readFile(file);
-  corrupted[4 + metadata.length + 5] ^= 1;
-  await fs.writeFile(file, corrupted);
   expect(await readSummaryBootstrap(root)).toBeNull();
 });
 
@@ -101,7 +94,7 @@ test("missing, truncated, incompatible and corrupted artifacts explicitly fall b
   const corruptGzip = Buffer.from(original);
   corruptGzip[corruptGzip.length - 1] ^= 1;
   const incompatible = Buffer.from(original);
-  const metadata = incompatible.subarray(4, 4 + metaSize).toString().replace('"version":1', '"version":9');
+  const metadata = incompatible.subarray(4, 4 + metaSize).toString().replace(/"version":[0-8]/, '"version":9');
   incompatible.write(metadata, 4);
   for (const bytes of [original.subarray(0, 2), original.subarray(0, original.length - 1), corruptBody, corruptGzip, incompatible]) {
     await fs.writeFile(file, bytes);

@@ -6,6 +6,8 @@ import os from "node:os";
 import Ajv2020 from "ajv/dist/2020";
 import addFormats from "ajv-formats";
 import type { StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
+import { bridgeDirectiveId } from "@/lib/bridge/directive";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { ExternalRelayAnswer, ExternalRelayCompletion } from "./protocol";
 import type { PairedRelay } from "./store";
@@ -300,6 +302,25 @@ function dmFiles(directory: "dm-tasks" | "dm-task-pending") {
   try { return fs.readdirSync(dir).filter(name => name.endsWith(".json")).sort().map(name => path.join(dir, name)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
 }
+
+test("a service create receipt with the same request key leaves DM task admission available", async () => {
+  const trigger = "shared-request";
+  const request = claim(owner, "Fix Atlas build output", trigger);
+  const identity = createHash("sha256").update(JSON.stringify([paired.id, request.target_id, chatKey, trigger])).digest("hex");
+  const clientRequestId = bridgeDirectiveId(`telegram_dm_${identity}`, 0);
+  const serviceProject = legatusProjectKey("fixture");
+  const serviceTask: BoardTask = { id: "service-task", project: serviceProject, text: "Check service work",
+    status: "inbox", placement: "unplaced", assignments: [], createdAt: stamp, updatedAt: stamp };
+  const serviceReceipt = { clientRequestId, taskId: serviceTask.id,
+    scope: JSON.stringify([serviceProject, "conversation_fixture", 1]) };
+  saveTasksFile({ tasks: [...startingTasks, serviceTask], recentCreates: [serviceReceipt] });
+  const answer = await reply(request);
+  expect(answer.text).toContain("Task created and submitted to the orchestrator.");
+  const board = loadTasksFile();
+  const ordinaryTask = board.tasks.find(task => task.project === atlas && task.text.startsWith("Fix Atlas build output"));
+  expect(ordinaryTask?.status).toBe("assigned");
+  expect(board.recentCreates).toEqual([serviceReceipt, { clientRequestId, taskId: ordinaryTask!.id }]);
+});
 
 test("an owner gets one assigned card and one owner directive on the inferred project across claim IDs and a process restart", async () => {
   const first = claim(owner, "Fix Beacon build output");

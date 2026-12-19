@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 /**
  * Pages of linked tasks out of this machine's own store
  * (docs/design/linked-installs.md M.5). One reader serves B's answer and A's
@@ -268,7 +269,7 @@ function resumeOmittedTasks(source: NonNullable<ReturnType<typeof taskFeedSource
   const resumed: string[] = [];
   const removed: string[] = [];
   for (const row of batch) {
-    if (!filter.projects.has(row.project)) continue;
+    if (isLegatusProject(row.project) || !filter.projects.has(row.project)) continue;
     const task = source.get(row.id);
     if (!task) removed.push(row.id);
     else if (eligible(task)) resumed.push(row.id);
@@ -369,11 +370,11 @@ function logPage(after: Position, filter: FeedFilter, source: FeedSource, export
           // A key changed again later reappears at its later pair.
           if (entry.valueJson !== null && entry.rowRevision === entry.revision) {
             const task = source.parse(entry.valueJson);
-            if (task && filter.projects.has(task.project) && task.sync?.o !== filter.skipPrefix && omitted.admits(task)) row = { ...encoded(task, filter), id };
+            if (task && !isLegatusProject(task.project) && filter.projects.has(task.project) && task.sync?.o !== filter.skipPrefix && omitted.admits(task)) row = { ...encoded(task, filter), id };
           }
         } else {
           const tomb = tombstones?.get(tombstoneKey(id));
-          if (isTombstone(tomb) && filter.projects.has(tomb.project) && tomb.o !== filter.skipPrefix) {
+          if (isTombstone(tomb) && !isLegatusProject(tomb.project) && filter.projects.has(tomb.project) && tomb.o !== filter.skipPrefix) {
             const gone = { id, project: tomb.project, gone: tomb.gone };
             row = { row: gone, bytes: Buffer.byteLength(JSON.stringify(gone)), stub: false, id };
           }
@@ -443,7 +444,7 @@ function scanPage(after: string, filter: FeedFilter, source: FeedSource, omitted
       const batch = source.keyRange(from, "t:\uffff", SCAN_BATCH);
       for (const task of batch) {
         read++;
-        if (filter.projects.has(task.project) && omitted.admits(task)) {
+        if (!isLegatusProject(task.project) && filter.projects.has(task.project) && omitted.admits(task)) {
           const row = encoded(task, filter);
           if (!page.add(row.row, row.bytes, task.id, row.stub)) return { rows: page.rows, next: continuation, withheld: page.withheld };
         }
@@ -461,7 +462,7 @@ function scanPage(after: string, filter: FeedFilter, source: FeedSource, omitted
     const batch = tombstones.keyRange(cursor, "g:\uffff", SCAN_BATCH);
     for (const tomb of batch) {
       read++;
-      if (isTombstone(tomb) && filter.projects.has(tomb.project)) {
+      if (isTombstone(tomb) && !isLegatusProject(tomb.project) && filter.projects.has(tomb.project)) {
         const gone = { id: tomb.id, project: tomb.project, gone: tomb.gone };
         if (!page.add(gone, Buffer.byteLength(JSON.stringify(gone)), tomb.id, false)) return { rows: page.rows, next: continuation, withheld: page.withheld };
       }

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusTaskAuthority, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { saveSeatText, seatTextPath, seatTextLink } from "@/lib/orchestrator/seatText";
 import { orchestratorSeatFor, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
@@ -121,7 +121,13 @@ const agendaRowsById = `SELECT id, target, source_project, kind, sender, seq, ur
 type AgendaAuthorityRow = Pick<SeatAgendaEntry, "id" | "target" | "source_project" | "kind" | "sender" | "seq" | "urgent">;
 
 /** Recheck the rows carried by the frozen payload at transport admission. */
-export function seatAgendaAuthorized(project: string, recipient: string, versions: readonly string[]): boolean {
+export function seatTaskRemindersAuthorized(project: string, recipient: string, versions: readonly string[], taskAuthority?: string): boolean {
+  return !isLegatusProject(project) || !versions.some(version => version.startsWith("reminder:"))
+    || Boolean(taskAuthority && legatusTaskAuthority(currentLegatusSeat(recipient), project) === taskAuthority);
+}
+
+export function seatAgendaAuthorized(project: string, recipient: string, versions: readonly string[], taskAuthority?: string): boolean {
+  if (!seatTaskRemindersAuthorized(project, recipient, versions, taskAuthority)) return false;
   const ids = agendaIds(versions);
   if (!ids.length) return true;
   const db = readableAgenda();
