@@ -52,19 +52,27 @@
 video:focus-visible { outline-offset: -3px }
 video::cue { font: 16px "Geologica", sans-serif }
 
-.merge { border-top: 1px solid var(--edge); padding: 40px 0 26px }
+.merge { border-top: 1px solid var(--edge); padding: 40px 0 54px }
 .merge h2 { margin-bottom: 32px }
 .merge article, .sources {
   display: grid;
-  grid-template-columns: 24% 31% 37%;
+  grid-template-columns: 36% 1fr;
   gap: 4%;
-  padding: 21px 0;
+  padding: 23px 0;
   border-top: 1px solid var(--edge);
 }
 .merge h3 { font: 560 22px/1.32 var(--display); letter-spacing: -.035em; text-wrap: balance }
-.merge p { font-size: 17px; line-height: 1.45; text-wrap: pretty }
+.merge p { line-height: 1.45; text-wrap: pretty; max-width: 66ch }
 .merge details { border-top: 1px solid var(--edge); color: var(--muted); font-size: 16px }
 .merge summary { cursor: pointer; padding: 16px 0; width: fit-content }
-.sources { grid-template-columns: repeat(4, 1fr) }
-.sources p { font-size: 16px }
-.sources cite { display: block; color: var(--fg); font-style: normal; font-weight: 600; margin-bottom: 6px }
+.sources { grid-template-columns: 26% 30% 1fr; padding: 10px 0 16px }
+.sources h3 { font-size: 18px; color: var(--fg); padding-top: 10px }
+.sources strong, .sources a {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 44px;
+  color: var(--fg);
+  font-weight: 600;
+}
+.sources a { text-decoration: underline; text-underline-offset: 4px }

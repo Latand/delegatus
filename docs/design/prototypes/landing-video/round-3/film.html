@@ -13,7 +13,7 @@
   <a class="skip" href="#main">Skip to content</a>
   <header class="mast wrap">
     <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
-    <nav aria-label="Navigation"><a href="#merge">Merging</a><a href="#board">Interface</a><a href="#install">Install</a>
+    <nav aria-label="Navigation"><a href="#merge">Why Delegatus</a><a href="#board">Board</a><a href="#install">Install</a>
       <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
   </header>
   <main id="main">
@@ -70,44 +70,44 @@
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>When several pull requests are ready</h2>
+      <h2>Get changes merged without constant follow-up</h2>
       <article>
-        <h3>Merge a batch into main</h3>
-        <p>Delegatus checks every pair of candidate PRs for conflicts. One local test run can cover the batch. If a check fails, Git bisect can help identify the PR that caused it.</p>
-        <p>With auto-merge on, Delegatus can start a separate task to merge main into a branch that fell behind or has conflicts. A Reviewer checks just the resolution. If it would change behaviour, the agent stops and shows you the exact lines.</p>
+        <h3>Agents handle routine merge conflicts</h3>
+        <p>With auto-merge on, Delegatus can update a branch and have a separate Reviewer check how the conflict was resolved. In the Delegatus project, we also test compatible changes in batches.</p>
       </article>
       <article>
-        <h3>Review the latest commit</h3>
-        <p>Each round starts a fresh Reviewer on the latest commit, without the Builder’s chat or earlier reviews. Codex can review Claude’s code. If the PR no longer matches the queued commit, auto-merge stops.</p>
-        <p>The default is three rounds. You can set up to nine. After the last fix, your policy can allow the change through without another review, wait for your approval or require one last review.</p>
+        <h3>A second model can review your code</h3>
+        <p>Codex can start each review of Claude’s latest code in a fresh session. An unexpected change to a branch in the merge queue stops auto-merge.</p>
       </article>
       <article>
-        <h3>Keep work moving unattended</h3>
-        <p>The Tick checks saved state without calling a model. It can wake the Orchestrator for 23 reasons, including a stalled task or a PR left open. If one source goes offline, the other signals still get through.</p>
-        <p>After a restart, an interrupted stage can try again in the same worktree. If it hits a usage limit, it can resume after the reset. You can set the Orchestrator to hand over to a fresh session at half its context window.</p>
+        <h3>Stalled work can resume without you</h3>
+        <p>The Tick checks progress without calling a model. If a task stalls, it can wake the Orchestrator to follow up.</p>
       </article>
       <article>
-        <h3>Keep role memory current</h3>
-        <p>A separate Curator periodically combines duplicates and archives stale rules by role, project or machine. You can undo a pass. Reviewers and verifiers start without these rules.</p>
-        <p>Delegatus can import Claude and Codex notes. The Curator can turn your answers on decision forms into preferences for Legatus.</p>
+        <h3>The Curator keeps team rules current</h3>
+        <p>The Curator can combine duplicate lessons from different Builders into one rule and archive advice that no longer applies.</p>
       </article>
       <details>
         <summary>Compare with Claude Code</summary>
         <div class="sources">
-          <p><cite lang="en">Projects · Overview</cite> The Landing group includes PRs queued to merge and approved PRs with auto-merge on.</p>
-          <p><cite lang="en">Code Review</cite> Claude posts review comments with read-only access to the repository.</p>
-          <p><cite lang="en">Dynamic workflows</cite> After you exit, Claude must relaunch the workflow to resume it.</p>
-          <p><cite lang="en">Auto memory</cite> At startup, Claude loads up to 200 lines or 25 KB of its memory index, whichever comes first.</p>
+          <h3>Who fixes a bug found in review?</h3>
+          <p><strong>Delegatus</strong> A Reviewer can send the bug straight back to the Builder for a fix.</p>
+          <p><a href="https://code.claude.com/docs/en/code-review#what-a-review-can-access">Claude Code Review</a> Claude posts comments on the pull request. The review has read-only access to the code.</p>
+        </div>
+        <div class="sources">
+          <h3>What happens when I leave?</h3>
+          <p><strong>Delegatus</strong> Agents can keep working after you close the browser tab if you leave Delegatus running.</p>
+          <p><a href="https://code.claude.com/docs/en/workflows#resume-after-you-leave-the-session">Claude Code dynamic workflows</a> If you exit the session during a run, Claude must relaunch the workflow to resume it.</p>
         </div>
       </details>
     </section>
     <section class="interface" id="board">
       <div class="wrap">
-        <div class="section-head"><h2>The project Board</h2><p>Inbox, In progress and Waiting show where each task stands. Cards show the pipeline stages and what a task is waiting for.</p></div>
-        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Board with refund tasks in Inbox, In progress and Waiting. The refunds card shows its build, review and verification stages.">
+        <div class="section-head"><h2>See where you’re needed</h2><p>Ask finance to confirm the rounding rule so invoices can move to the new ledger. Agents are already testing refunds.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with invoice migration waiting on finance and refund verification in progress.">
       </div>
     </section>
-    <section class="install" id="install"><div class="wrap section-head"><div><h2>Install Delegatus</h2><p>Install the CLI with Bun, then start Delegatus.</p></div>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Install Delegatus</h2><p>Give the Orchestrator steps to reproduce a bug in your project. Ask for a fix and a test that catches it.</p></div>
       <pre><code>bun add -g delegatus-cli
 delegatus</code></pre></div>
     </section>

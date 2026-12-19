@@ -13,11 +13,6 @@ const track = document.createElement("track");
 track.kind = "captions";
 track.srclang = document.documentElement.lang;
 track.label = track.srclang === "uk" ? "Українська" : "English";
-// Leave both result rows clear when the native controls are visible.
-const timed = captions.replace(/^.*-->.*$/gm, "$& line:0%");
-track.src = URL.createObjectURL(new Blob([timed + "\n"], { type: "text/vtt" }));
-track.default = true;
-video.append(track);
 
 const paragraphs = chapters.map(button => {
   const start = Math.round(Number(button.dataset.start));
@@ -31,14 +26,22 @@ const paragraphs = chapters.map(button => {
   return paragraph;
 });
 
+// Let the player wrap the source subtitles at the actual video width.
+// The top band keeps the captions clear of the results and native controls.
+const cues = ["WEBVTT"];
 for (const block of captions.split(/\n\n+/).slice(1)) {
-  const [, timing, ...lines] = block.split("\n");
+  const [id, timing, ...lines] = block.split("\n");
+  const text = lines.join(" ");
+  cues.push(`${id}\n${timing} line:0%\n${text}`);
   const [hours, minutes, seconds] = timing.split(" ")[0].split(":").map(Number);
   const start = hours * 3600 + minutes * 60 + seconds;
   const index = chapters.findLastIndex(button => Number(button.dataset.start) <= start);
   const paragraph = paragraphs[index];
-  paragraph.append((paragraph.textContent ? " " : "") + lines.join(" "));
+  paragraph.append((paragraph.textContent ? " " : "") + text);
 }
+track.src = URL.createObjectURL(new Blob([cues.join("\n\n") + "\n"], { type: "text/vtt" }));
+track.default = true;
+video.append(track);
 
 toggle.addEventListener("click", () => {
   list.hidden = !list.hidden;
