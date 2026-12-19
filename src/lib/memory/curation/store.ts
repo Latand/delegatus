@@ -365,7 +365,14 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   const version = `${sourceVersion}:${aliases}`;
   let scopeKeys: string[] | undefined;
   const readKeys = () => curationReadScopeKeys(canonical, projectOnly);
-  const selectedKeys = () => scopeKeys ??= readKeys();
+  // Fence the membership when it is first read: a scope created during a later
+  // pause must fail validation even before the inputs are read.
+  const selectedKeys = () => {
+    if (scopeKeys) return scopeKeys;
+    scopeKeys = readKeys();
+    fence?.value("scopes:" + project, readKeys, scopeKeys);
+    return scopeKeys;
+  };
   let rowStamp: string | undefined;
   const stampFor = function* (ruleKeys: string[]) {
     rowStamp = yield* curationRowRevisionSteps([...selectedKeys(), ...ruleKeys]);
@@ -393,7 +400,6 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
     const changedScopes = new Set<string>();
     const activeByCanonicalScope = new Map<string, Map<string, ReturnType<typeof curationRuleInputs>[number]>>();
     const inputs = scopeRows ? [] : yield* curationScopeInputs(selectedKeys(), held ?? {}, undefined, fence?.row);
-    if (!scopeRows) fence?.value("scopes:" + project, readKeys, selectedKeys());
     if (scopeRows) for (const row of scopeRows) {
       if (!projectOnly || scopeProject(canonicalScope(row.scope)) === canonical) inputs.push(yield* curationScopeInputSteps(row, held ?? {}));
     }
