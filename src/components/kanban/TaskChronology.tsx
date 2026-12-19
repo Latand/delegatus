@@ -101,8 +101,10 @@ export function chronologyEntryText(t: TFunction, entry: ChronologyEntry, pipeli
   }
 }
 
-export function TaskChronology({ entries, pipelines, nowMs, onOpen, onStopMenu, stopLinks, onStopLink, linksBusy, phone = false }: {
+export function TaskChronology({ entries, checkLane, pipelines, nowMs, onOpen, onStopMenu, stopLinks, onStopLink, linksBusy, phone = false }: {
   entries: readonly ChronologyEntry[];
+  /** Keep the stop time and actions when the header already names the checks. */
+  checkLane?: string | null;
   pipelines: readonly Pipeline[];
   nowMs: number;
   /** Opens an attempt's or a round's kept conversation. */
@@ -179,7 +181,8 @@ export function TaskChronology({ entries, pipelines, nowMs, onOpen, onStopMenu, 
         ) : null}
         {shown.map((entry) => {
           const pipeline = entry.pipelineId ? byId.get(entry.pipelineId) : undefined;
-          const text = chronologyEntryText(t, entry, pipeline);
+          const text = checkLane && entry.pipelineId === checkLane && entry.kind === "merge-stopped"
+            ? t("cardState.whyShort.merge") : chronologyEntryText(t, entry, pipeline);
           const conversation = entry.conversation;
           const links = entry.stop && entry.pipelineId && onStopLink ? stopLinks?.(entry.pipelineId) ?? [] : [];
           return (

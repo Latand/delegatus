@@ -1,5 +1,6 @@
 import { relayImages, relayImageGuard, relayImageNote, withRelayImages, MAX_RELAY_IMAGE_CONTENT_BYTES, RELAY_IMAGE_LIMIT_NOTE } from "@/lib/externalRelay/ownerToolContent";
 import { declaredClassSchema, repeatReasonSchema } from "@/lib/pipelines/accounting";
+import { LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
 import { taskDeclarationSchema, acceptTaskSchema } from "@/lib/tasks/accounting";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { FLOW_RETIREMENT } from "@/lib/flows/retirement";
@@ -16,7 +17,7 @@ import { blockingWaitRole } from "@/lib/blockingWaits";
 import { shortIdsInAnswer, shortenHashesInText } from "@/lib/shortIds";
 import { normalizeShortIdArgs } from "./shortIdArgs";
 import { withMcpPageCursors, bindMcpPageCursorResult, mcpPageCursorCaller, MCP_PAGE_CURSOR_TOOLS, MCP_PAGE_CURSOR_DESCRIPTION, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS } from "./pageCursors";
-import { relayAnswerDescription, relayAnswerSchema } from "@/lib/externalRelay/protocol";
+import { ownerHistoryFiltersSchema, relayAnswerDescription, relayAnswerSchema } from "@/lib/externalRelay/protocol";
 import { relayServiceToolsSchema } from "@/lib/externalRelay/ownerServiceTools";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { runWithNativeCallProof } from "@/lib/attention/nativeCallProof";
@@ -37,6 +38,7 @@ import { codePointText, normalizedUtf16Text, storedUtf16Text, utf16Text } from "
 import { recordedCheckInput } from "@/lib/recordedChecks/input";
 import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
+import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
@@ -89,6 +91,29 @@ import { MCP_TOOL_CATALOG_CAPABILITY } from "./toolCatalog";
 import { proposalSchema as voiceToolProposalSchema } from "@/lib/voiceTools/contracts";
 
 export const MCP_SERVER_NAME = "viewer";
+
+/** Durable MCP replies can predate receipt scrubbing. Re-project Telegram
+    failure details on fresh answers and receipt replays alike. */
+function safePrototypeTelegramReceipts(value: unknown, seen = new WeakMap<object, unknown>(), depth = 0): unknown {
+  if (!value || typeof value !== "object" || depth > 32) return value;
+  const prior = seen.get(value);
+  if (prior) return prior;
+  if (Array.isArray(value)) {
+    const output: unknown[] = [];
+    seen.set(value, output);
+    for (const item of value) output.push(safePrototypeTelegramReceipts(item, seen, depth + 1));
+    return output;
+  }
+  const source = value as Record<string, unknown>;
+  const output: Record<string, unknown> = {};
+  seen.set(value, output);
+  for (const [key, item] of Object.entries(source)) {
+    output[key] = key === "telegramPost" && item && typeof item === "object"
+      ? safeTelegramPost(item as import("@/lib/prototypeReview/types").PrototypeTelegramPost)
+      : safePrototypeTelegramReceipts(item, seen, depth + 1);
+  }
+  return output;
+}
 
 /** Flow tools left the tool list with the flow engine. A session that still
     holds the old list gets one clear answer naming the tools that replace
@@ -365,15 +390,33 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
  * never received once (#3786). The cached unknown used to answer every
  * repeat, so the caller never learned what the route already knew.
  *
- * Seat rotation stays out: its project is named by a display name that can
- * come to mean another project between the two calls, so a second dispatch
- * could rotate a seat the first call never addressed.
+ * Seat rotation is not listed: its project is named by a display name that
+ * can come to mean another project between the two calls. It recovers through
+ * {@link rotationOutcomeOpen} instead, where the repeat carries the canonical
+ * project its first answer recorded and the rotation route refuses a key that
+ * already names another project's seat change.
  */
 const VIEWER_CLAIMED_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   "telegram_bot_send",
   "telegram_bot_send_media",
   "telegram_bot_send_document",
 ]);
+
+/**
+ * A rotate_orchestrator answer that settled no rotation yet: an accepted launch
+ * whose successor has not seated, or an interrupted or unknown outcome. Its
+ * same-key repeat asks the Viewer again instead of answering from the cache.
+ * The rotation route replays the durable seat intent under the same key, and
+ * refuses a key that already names another project, so the repeat reaches the
+ * seat the first call addressed or nothing. A refusal and a finished rotation
+ * stay cached; a stuck-intent close is idempotent in the route itself.
+ */
+function rotationOutcomeOpen(args: McpToolArgs, result: McpToolResult): boolean {
+  if (args.closeStuckIntent !== undefined) return false;
+  if (result.ok) return result.pending === true || result.code === "rotation_launch_pending";
+  return result.code === "call_interrupted"
+    || result.code === "outcome_unknown" && isRecord(result.details) && result.details.outcome === "unknown";
+}
 
 function interruptedCallIsRecoverable(toolName: McpToolName, args: McpToolArgs): boolean {
   if (INTERRUPTED_RECOVERABLE_TOOLS.has(toolName)) return true;
@@ -3040,7 +3083,10 @@ export function createMcpToolService(
       const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
       const liveHistory = Boolean(context.workspaceTranscript)
         && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
+      const dismissalTarget = typedTool === "dismiss_attention" && isRecord(effectiveArgs.target) ? effectiveArgs.target : null;
       const bypassReceipt = liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+        || (typedTool === "get_orchestrator" && effectiveArgs.seatTextPath !== undefined)
+        || (dismissalTarget?.kind === "unconfirmed-delivery" && dismissalTarget.operationId === undefined)
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
         || recordedRead
@@ -3071,6 +3117,14 @@ export function createMcpToolService(
         ? undefined
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
+        if (typedTool === "read_prototype_review" || typedTool === "resend_prototype_review_telegram") {
+          result = safePrototypeTelegramReceipts(result) as McpToolResult;
+        }
+        // Retained answers may predate the linked seat's destination fields.
+        if (result.ok && (typedTool === "send_message_to_orchestrator" || typedTool === "message_receipt")
+          && typeof result.operationId === "string" && result.operationId.startsWith("seatmsg_")) {
+          result = { ...result, ...LINKED_SEAT_RECEIPT_SCOPE };
+        }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
         // A hints receipt carries locations. Only the original request can
@@ -3095,7 +3149,7 @@ export function createMcpToolService(
         // Media SHA-256 is content verification data used by the caller.
         const exactHistoryMedia = typedTool === "relay_service_tools" || typedTool === "relay_owner_history" && effectiveArgs.action === "media";
         const exactForm = typedTool === "read_prototype_review" && effectiveArgs.reviewId !== undefined;
-        if (effectiveArgs.full !== true && !exactForm && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && typedTool !== "relay_clones" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
+        if (effectiveArgs.full !== true && !exactForm && dismissalTarget?.kind !== "unconfirmed-delivery" && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && typedTool !== "relay_clones" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
         if (rawRelayResults && result && typeof result === "object") {
           Object.defineProperty(result, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS, { value: rawRelayResults });
         }
@@ -3885,14 +3939,18 @@ export function createMcpToolService(
         const appendBinding = claim.kind === "fresh" ? localBinding
           : claim.kind === "pending" && claim.record?.stage === "dispatching" ? claim.record.binding : undefined;
         const appendGeneration = appendCaller && appendBinding?.taskAppendCaller === appendCaller ? appendBinding.claimGeneration : undefined;
-        if (claim.kind === "pending" && !appendGeneration && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
+        // An unsettled rotation recovers through the Viewer under its original
+        // project and seat key; see rotationOutcomeOpen.
+        const rotationRecovery = typedTool === "rotate_orchestrator" && effectiveArgs.closeStuckIntent === undefined
+          && (claim.kind === "pending" || claim.kind === "replay" && rotationOutcomeOpen(effectiveArgs, claim.result));
+        if (claim.kind === "pending" && !appendGeneration && !rotationRecovery && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
           outcome = "pending";
           unfinishedAgeMs = claim.unfinishedAgeMs;
           return interruptedAnswer();
         }
         // Historical interruption answers establish no execution outcome, even
         // when an older adapter persisted the answer itself.
-        if (claim.kind === "replay" && !claim.result.ok && claim.result.code === "call_interrupted") {
+        if (claim.kind === "replay" && !claim.result.ok && claim.result.code === "call_interrupted" && !rotationRecovery) {
           outcome = "pending";
           return interruptedAnswer();
         }
@@ -3927,7 +3985,8 @@ export function createMcpToolService(
             "This legacy file-send approval receipt is retired. Inspect the destination before starting a new send; this replay will not send the file.",
             false, true, { outcome: "unknown", nextAction: "inspect-destination" });
         }
-        if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport) {
+        if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport
+          && !rotationRecovery) {
           const replayStartedAt = performance.now();
           const replayed = { ...claim.result, replayed: true };
           phaseDurations.replay = performance.now() - replayStartedAt;
@@ -4018,7 +4077,11 @@ export function createMcpToolService(
             }
             return boardReadFailure(typedTool, effectiveArgs, error);
           }
-          const payload = await bindings[typedTool](effectiveArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
+          /* The repeat of an accepted rotation addresses the canonical project
+             its first answer recorded, whatever the name resolves to now. */
+          const dispatchArgs = rotationRecovery && claim.kind === "replay" && claim.result.ok && typeof claim.result.project === "string"
+            ? { ...effectiveArgs, project: claim.result.project } : effectiveArgs;
+          const payload = await bindings[typedTool](dispatchArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
             ? { ...context, priorAttemptUncertain: true,
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
                 && typeof claim.result.deploymentId === "string" && typeof claim.result.revision === "string"
@@ -4298,11 +4361,15 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     RECOVERY_CONTRACT_DESCRIPTION,
   ].join(" "),
   message_receipt: [
-    "Answer what became of one accepted send, by the `operationId` `send_message` returned. Copy that exact id; pipelineId, launchId and clientRequestId are different families. OPERATION_UNKNOWN is a non-retryable lookup refusal: check the send acknowledgement and original-key recovery; a missing receipt does not prove that the send had no effect.",
-    "`state` is `delivered`, `failed` or `in-flight`, read from the durable delivery record and reconciled against the delivery journal's current answer rather than from what the send call reported at the time. Asking is also what ENDS an accepted send that was dropped: `in-flight` means it is still progressing — the recipient may be mid-turn — and asking again later reaches `delivered` or `failed`.",
+    "Answer what became of one accepted send by the exact `operationId` from the send acknowledgement. OPERATION_UNKNOWN is a non-retryable lookup refusal. Check the original acknowledgement and recover under its original key.",
+    "For a linked `seatmsg_` operation, the destination is the remote project seat. State `queued` means it is waiting in the link outbox. State `accepted` confirms remote admission for delivery to that seat. To reach Legatus, use the local Legatus channel.",
+    "For a direct conversation send, `state` is `delivered`, `failed` or `in-flight`, reconciled against the durable delivery journal. A later receipt can resolve an in-flight send to delivered or failed.",
     "`resend` says what is safe to do next: `not-needed` (it arrived), `safe` (the record proves it never executed and it is fenced, so the same instruction may be sent again), or `verify-first` (`duplicateRisk` is true — delivery began, or nothing proves it did not, so check the recipient before sending again).",
     "A resend is a NEW `send_message` under a NEW `clientRequestId`: the settled operation is fenced, so repeating the original `clientRequestId` replays that settled answer instead of delivering anything.",
     "`delivery: \"interrupt-then-turn-started\"` with `interruptedTurnId` means the recipient's engine cannot steer (Copilot), so your message interrupted its running turn and started the next one; it is present while that delivery is in flight and after it settles, and absent on every other send.",
+    "`closedAs: { outcome: \"superseded-by-rotation\" }` means the send was never confirmed and its recipient was a seat conversation a rotation replaced a day or more earlier, so its alarm closed; the state stays unconfirmed, never delivered.",
+    "An open send's `progress` names its `waitReason` with a `detail`, `ageMs` since admission and `waitingForMs` in that reason; `awaiting-turn` means it starts the recipient's next turn, and its `detail` names a recipient turn the send cannot join and why.",
+    "The `operationId` a `conversation_action` returned (interrupt, kill, compact, answer) answers here too, with `control: true`, its journal `status` and `reason`, and `state` `settled` or `in-flight`.",
   ].join(" "),
   create_task: [
     "Compact acknowledgement by default with ids, revision and changedFields; full:true includes the complete record.",
@@ -4382,13 +4449,13 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   backfill_worktree_projects: "Read-only diagnostic for the automatic worktree project recovery that runs at Viewer startup and after full catalog rescans. dryRun defaults to true and writes nothing, including no MCP receipt. dryRun:false is refused. Optional project narrows the target repository. Reports corroborated folded candidates and leftAlone entries with reasons.",
   search_memory: "Search Claude and Codex memories, global instructions, single-fact skills and active learned role rules. Role rules use their exact r_ ids and are read live from the role-memory store. Supply query with optional project and kind; results rank by text relevance and include source paths, kinds, scopes and dates, bounded to 16 KB. Omit project for cross-project search. Supply a hit id in a second call to open its bounded body and record an opened outcome. Background information may be stale; verify the source before relying on it. The engines remain the only writers of their memory stores.",
   get_conversation: "Read a conversation summary and its recent messages and tools, newest kept within an answer budget: each record keeps its first maxChars characters with truncated:true when cut, and omitted counts the older records left out. full:true returns complete records and tail lines. With tailLines, conversationId or selectedContext uses the bounded identity path, while transcriptPath uses the validated pinned reader; both return a bounded raw tail without a corpus scan. For normalized, filtered, paged messages use conversation_messages.",
-  conversation_deliverability: "Read whether one conversation currently has a deliverable host from the durable registry record. An accepted resume stays synchronizing until the current generation records a claimed process; reclaimed, orphaned (the engine runs but its recorded owner process is gone), synchronizing, superseded, and unknown are distinct conditions.",
+  conversation_deliverability: "Read whether one conversation currently has a deliverable host from the durable registry record. An accepted resume stays synchronizing until the current generation records a claimed process; reclaimed, orphaned (the engine runs but its recorded owner process is gone), synchronizing, superseded, and unknown are distinct conditions. `queue` lists accepted sends that are not settled; a deliverable host can still have sends waiting behind an unclaimed `headOperationId`.",
   conversation_messages: "Read one conversation newest-first as engine-normalized records; Claude and Codex return the same shape, while hook attachments and usage envelopes are omitted. Identity accepts conversationId, transcriptPath, or selectedContext and resolves through the same bounded paths as get_conversation. kinds is a non-empty subset of message | reasoning | tool_call | tool_result | trace (default message). roles is a non-empty subset of user | assistant | system | tool (default all). since is an inclusive ISO timestamp lower bound. limit clamps to 1..200 (default 20); maxChars clamps to 1..16000 (default 4000), and truncated marks cut text after secret redaction. Records are newest-first. Pass the opaque cursor unchanged with an omitted or fresh clientRequestId for each next-older page while hasMore is true; cursors are bound to the transcript and filters. A normal empty page returns records: []. File work is bounded by the page, so a 100 MB rollout is never parsed in full.",
   deploy_exact_sha: "Deploy the serving Delegatus application by commit SHA or unique prefix of at least 7 characters on the tracked branch. Never a branch name. Its server-attributed designated seat can deploy. A deployer launched by the seat or by the operator’s session can deploy its approved SHA while its launch and grant are active. Idempotent by clientRequestId; deployments serialize at admission. Green means the tracked branch's required checks passed on the requested SHA. A not-green refusal gives outcome:not-executed, the green state and check names; retry the same key once green. A permanently closed key gives outcome:not-executed and nextAction:new-request-permitted. Checkout admission has a ten-second work budget plus admission-lock settlement, and waits up to one second for a transient holder at each custody observation. Busy names a live deployment, retention, update or pending restart, without a finished deployment id; it is not executed and the same key can be retried after its holder settles. A control timeout gets a separate five-second admission reconciliation budget: accepted names the deployment id; a fenced absence gives not-executed. If the reconciliation source itself is unavailable, preserve the original key for recovery. A matching SHA already deploying joins that deployment; a different SHA stays busy. An accepted seat deploy records wakeOnSettle:true. End the turn and the next wake reports the terminal phase and paused lanes. A deployer receives wakeOnSettle:false and polls deployment_status.",
   get_pipeline: "Read one pipeline by durable id, with stageDigests and graphDigest for a guarded graph edit. Use full:true for delivery ownership, closeReport, work links and retained bodies. Compact by default; full:true or compact:false returns the whole record, prompts, role scaffolds and attempt transcripts included. `stageId` narrows the answer to that stage and one attempt (the latest by default, or `attempt`): its verdict, findings, reported summary, conversation and error, with no prompts or transcripts. `compact: true` answers the list_pipelines compact row plus the digests.",
   board_snapshot: "Read a bounded, redacted snapshot of the Delegatus board, durable placement, and the selected project's hidden conversation count.",
   list_pipelines: "Accepts a project key, display name or repository folder in any letter case; omission uses the caller's existing board scope. List durable pipelines newest-created first, compact by default, with cursor pagination and a 24 KB page budget. Follow nextCursor with the same filters. full:true reads complete records; compact:false restores the previous bounded board cards: id, task, project, branch/worktree, state and stateDetail, cursor stage, task links, and a per-stage summary (role, engine, attempt count, latest attempt's state and verdict). Deliberately carries no bodies — the spec, stage prompts, role scaffolds and every attempt's input/output transcript are read with get_pipeline, which still returns the whole record. hasSpec tells you a spec exists; long free text is truncated. `state: \"open\"` selects every state a lane can still move from (everything but completed and closed). `compact: true` shrinks each row to id, the title's first line, state, cursor, a clamped stateDetail and per stage its id and latest attempt {n, state, verdict}; get_pipeline with `stageId` then reads one stage's conclusion.",
-  conversation_action: "Control or archive Delegatus conversations. speed applies serviceTier in place without cutting a turn; stage conversations use the stage runtime switch. interrupt, kill, resume, compact and permission accept one conversation by id, transcript path, or selected-card reference. A host's tool permission requests are answered with permission and decision allow (once) or deny, optionally naming requestId, and its native question or plan with answer, requestId (the question's reason id) and answers, text, or approve. archive and unarchive also accept up to 100 targets; they update the existing board hidden placement without requiring a live host or readable transcript. Each archive or unarchive target expands to every registered generation path while preserving an exact transcriptPath and a spawn:<launchId> placeholder. Each per-target outcome lists the paths actually written by this call; already-archived means the full expanded set was already hidden. Archive execution requires the operator root or a designated orchestrator seat and retains conversation_action's existing cross-project reach.",
+  conversation_action: "Control or archive Delegatus conversations. speed applies serviceTier in place without cutting a turn; stage conversations use the stage runtime switch. interrupt, kill, resume, compact and permission accept one conversation by id, transcript path, or selected-card reference. An interrupt answers once its receipt settles, usually within seconds: `interrupted` stopped the running turn, including a running tool call, and `failed` carries its reason (`no-running-turn` when the host was idle); `settled: false` means read message_receipt with its operationId. Messages queued for that conversation then start its next turn. A host's tool permission requests are answered with permission and decision allow (once) or deny, optionally naming requestId, and its native question or plan with answer, requestId (the question's reason id) and answers, text, or approve. archive and unarchive also accept up to 100 targets; they update the existing board hidden placement without requiring a live host or readable transcript. Each archive or unarchive target expands to every registered generation path while preserving an exact transcriptPath and a spawn:<launchId> placeholder. Each per-target outcome lists the paths actually written by this call; already-archived means the full expanded set was already hidden. Archive execution requires the operator root or a designated orchestrator seat and retains conversation_action's existing cross-project reach.",
   operator_snapshot: "Read the bounded, secret-redacted Delegatus state currently visible to the operator.",
   list_tasks: "Accepts a project key, display name or repository folder in any letter case; omission uses the caller's existing board scope. List durable board tasks, newest updatedAt first, compact by default: id, project, status, first line of text, updatedAt, revision, pipelineIds, assignmentCount, detailsLength. Filter by status set, openOnly, updatedSince, ids, query and placement. Pages stop at the row limit or 24 KB (one explicit full record can exceed it). Follow nextCursor with the same filters, including after an empty page with a continuation. Partial answers name deferred fields in omissions. full:true reads complete records; compact:false restores the previous truncated-details projection. get_task reads one complete record; never write a truncated value back.",
   get_task: "Read one durable board task, including the whole agent-facing `details`.",
@@ -4406,7 +4473,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "A draft target also needs the top-level project argument; region and point accept intent \"show\" only. A rejected target names the kind it read and the fields that kind expects.",
   ].join(" "),
   set_form_deadline: "For the current Legatus seat only. Set or move the answer deadline of a waiting local form Legatus can settle: questions only, exactly one recommended option per question, no native association and no question that needs the operator's own answer, while the installation's Legatus switch is on. at is an ISO 8601 instant between 5 minutes and 7 days from now; basis says in 1–300 characters why this deadline. At the deadline Legatus takes the recommended answers under its own name, unless the operator answered first. A timer the operator cancelled is refused until the operator restores it. The operator can add 30 minutes, cancel and restore.",
-  publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
+  publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show and issueReportRecommend, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
   resend_prototype_review_telegram: "Resend a saved round to the paired owner as a rich Telegram carousel by reviewId. Resends are limited to the caller’s project. The same clientRequestId sends once; a new key intentionally sends another copy. The answer includes durable telegramPost state and a reason code on failure or uncertainty. This does not choose a variant or send the operator’s answer to the seat.",
   /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
   "request_secret": "Ask the operator for a secret (a password, token or key) that Delegatus writes to a file for you; you never see the value. Never ask for a secret in chat. Only this project's orchestrator and the agents it launched may ask. The operator types the value in Delegatus (Decisions, desktop and phone) and sees who asks, the purpose and the exact destination. destination: {kind:\"file\", path, replace?, trailingNewline?} writes a file holding the value (and by default one newline), or {kind:\"env\", path, key} adds or replaces one KEY=value line in a .env file. Use an absolute path (~/ expands) inside a registered folder of the calling project or an operator-allowed folder, for example /workspace/project/.env.local if /workspace/project is an allowed root. The parent directory must exist. In a Git worktree the file must be untracked and ignored. The file ends at mode 600. format: line (default, one line of text) or token (printable ASCII, no spaces); minLength optional; expiresInMinutes 5–10080, default 1440. The answer is pending with the resolved destination; when the request is saved, declined or expires you get one message with the destination and the value's length, and read_secret_request reads its state. cancelRequestId with clientRequestId alone withdraws your own pending request. Do not print, copy or commit the written file.",
@@ -4414,6 +4481,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id. Local decisions expose decision.decidedBy.kind (operator, member, agent, or legatus). decision.skipped:true means the author took the recommendations. An answer's skipped:true (no options) means the author set that question aside as already decided or no longer relevant; do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. The current Legatus seat can pass the full reviewId alone to read one form in its reach. Read the full form before deciding. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
   legatus_decide: "The current Legatus seat can answer a waiting local seat form when the installation's Legatus decision setting is enabled. Read ordinary forms with read_prototype_review using the full reviewId from the wake. Pass the same reviewId with skip:true to take every recommendation, or answers with one entry per question and zero-based option indexes. Consult role memory for the project and optionally cite one ruleId you received or opened. For a Delegatus issue-report form, review the exact preview and explicitly select the first option to approve. The operator must have enabled the separate issue-report policy. Leave hinted reports for the operator. The saved answer is authored by Legatus and delivered through the usual seat decision path. Native associations, secret requests, variant reviews and previously settled forms are ineligible.",
   dismiss_attention: [
+    'Use target {kind:"unconfirmed-delivery",conversationId} to read the current unconfirmed message list. Add an operationId from that list to acknowledge that one row. The installation owner or the recipient seat (including Legatus) may do this. Acknowledgement records the caller and time, clears the row from the alarm count and keeps its delivery outcome. Supply a clientRequestId on either form. This target takes no undo, reason, escalate or separate acknowledge argument.',
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',
     "Omit target to read exactly this project's Waiting-for-you panel, with each row's clear target and server evidence as hints. project defaults to your seat or maintenance run; the operator names one. Compact by default: 40 rows, 24 KB, nextCursor for more; kinds selects sources before reading; count is the open forms waiting on the operator and rowCount every matching row. Reads use a 3.5-second gathering budget within the caller's deadline. partial:true names omissions, and countIsLowerBound means missing sources may add rows. Full evidence is available. Use a fresh clientRequestId for each observation.",
     "With target, clear one conversation reason, parked lane, report question or waiting prototype round, including taskless forms and saved answers whose delivery needs attention; task targets include the waiting round. Only the operator's root/gateway session and this project's designated seat may clear. Its maintainer may read and cannot clear; workers and unidentified callers are refused. Update decisions stay answer-only.",
@@ -4432,11 +4500,12 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   get_orchestrator: "Read a project's designated orchestrator: designation, health and activity, model and prompt version, transcript size, message/tool/compaction counts, context usage against its model's configured window (clearly labelled when estimated), predecessor lineage, and a bounded rotation recommendation — STRONGLY_RECOMMEND_ROTATION once usage reaches the configured threshold. Compact by default: the seat record without its mandate and role table, and counts for intentHistory and lineage; full:true returns them whole. Words only: it never rotates, creates, or interrupts anything itself.",
   create_orchestrator: "Create a project's orchestrator or adopt one eligible registered conversation: designate it as the project's selected orchestrator and deliver the approved versioned mandate (editable). Idempotent by clientRequestId.",
   send_message_to_orchestrator: [
-    "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to queue the delivery as the wake.",
+    "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary. Messages over 1200 UTF-16 units or 1400 JSON-encoded units arrive as a preview with a full text file path.",
     "A designated orchestrator seat may relay to another project's designated seat. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. Ask one short question for an unresolved ambiguous approval before creating work. Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
     "Only a live owner-tier relay may omit project. The Viewer uses the project configured for the relay target and requires its designated seat. For explicit cross-project requests or report replies, pass the intended project. When the project cannot be resolved, ask the owner which project should receive the request.",
-    "For a shared project, pass machine as the linked machine label, install id or prefix; get_orchestrator names linkedSeats. Both machines must support seat messages. Unshared, revoked, unreachable and older peers are refused with project_not_linked, link_revoked, peer_unreachable or peer_cannot_relay. Only the shared project's seat sends remotely. Replies use the same tool back to the sending machine. A remote operationId has prefix seatmsg_; message_receipt reports queued, accepted or refused.",
-    "Deliver a message to the project's selected orchestrator, resolved server-side. A dead selected conversation is resumed; with none designated, one is created first. A message still queued when the seat rotates is carried to the new seat; recovery under the same key never sends twice. The answer reports acceptance: ask message_receipt what became of the operationId.",
+    "For a shared project, its designated seat can pass machine as a linked machine label, installation id or prefix from get_orchestrator.linkedSeats. The link ends at the remote project seat. A seatmsg_ receipt in state accepted confirms remote admission for delivery to that seat. The receiver treats quoted Legatus decisions as foreign and labels missing source evidence as unverified. Use the local Legatus channel to reach Legatus. A linked Legatus target is refused with linked_legatus_unreachable.",
+    "Both installations must support seat messages. The link can refuse with project_not_linked, link_revoked, peer_unreachable or peer_cannot_relay. Project seats can reply over the same link.",
+    "For local delivery, the server resolves the project's selected orchestrator. A dead selected conversation is resumed. Auto-creation of a missing seat requires operator authority. A message still queued when the seat rotates is carried to the new seat. Recovery under the same key does not resend. Use message_receipt with the returned operationId to check the outcome.",
     RECOVERY_CONTRACT_DESCRIPTION,
   ].join(" "),
   ask_orchestrator_in_parallel: "While the project's orchestrator seat is busy with a turn, start its parallel self for one side ask: a fork of the seat's conversation that answers this one message with the seat's authority (no deploy, no rotation), shows live in the seat's own feed, and queues a note to the seat when it ends. For the voice gateway (the operator's root session) relaying the operator; any other agent is refused with asker_refused and sends to the orchestrator instead. Claude seats only; refused with seat_not_busy when the seat is idle (send to it directly then) and with deputy_limit while another parallel self is running. Idempotent by clientRequestId.",
@@ -4467,7 +4536,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`overrides` writes, in the shape of the PUT: `{ [roleId]: { config?, variants? } }`, where a full `{ engine, model, effort }` sets a row and `null` resets it to the shipped default; an absent key is left alone, and `promptScaffold: null` restores the shipped prompt text (a scaffold cannot be set from here). Example: `{ builder: { config: { engine: \"claude\", model: \"claude-sonnet-5-5\", effort: \"high\" } }, reviewer: { config: null } }`.",
     "Only the designated orchestrator seat and the operator's own session write; any other caller reads, and its write is refused with `role_presets_write_refused` before anything else is checked.",
     "The whole write is refused, and nothing is stored, when a row names an engine, model or effort outside the launch catalogue (`role_presets_invalid`, with the offending `violations` and `choices`) or when `expectedRevision` is not the current revision (`role_presets_stale_revision`, carrying the current registry to resend against). `expectedRevision` is optional.",
-    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it; running agents keep the runtime they started on.",
+    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write, from this tool, from the Settings mapping and from the startup retirement pass, is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it; running agents keep the runtime they started on.",
+    "No role or variant moves onto the Antigravity engine (Gemini) on its own say-so: a write that would is refused whole with `role_presets_antigravity_unconfirmed`, naming the rows. Ask the operator; only after they confirm that move for those rows, resend with `confirmAntigravity` listing them. A row already on Antigravity may change its model or effort without it; moves between Claude and Codex need nothing.",
   ].join(" "),
   voice_tools: "Manage proposed voice-only MCP servers: list, status, propose or remove. Every agent, delegated workers included, may propose. Proposals execute nothing. Credentials are entered only in the voice settings. Only the operator browser may dry-run, approve, reject, configure or remove; MCP remove always refuses with voice_tools_operator_required. After proposing, direct the operator to the voice settings to run and review the probe. Commands are bun or uv; environment variables may not choose the launch (PATH, HOME, LD_*, NODE_OPTIONS, BUN_*, UV_*, PYTHON*, XDG_*); a package launch (bun x, uv tool run) sets no cwd and accepts only a registry package name with an optional version (npm @version or @tag, Python ==version); local scripts require an entryFile pin; HTTP URLs are loopback or HTTPS. Pinned changes return an approved server to pending.",
   grant_agent_browser_access: "Place Delegatus's saved agent browser-check member in the workspace holding your designated seat's own project, with role member, on the operator's authority. Only the currently designated seat itself may call. Identity comes from the server's saved browser login; missing, expired or revoked logins refuse. Omit workspaceId to resolve it automatically, or assert that exact workspace. Another member, workspace or role is refused. Repeats are idempotent and changes are recorded in team activity. Existing workspace managers can reverse the grant through the usual membership controls.",
@@ -4509,10 +4579,10 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_document: [
-    "Post a file or long report as a Telegram document (sendDocument) to an allowlisted chat.",
+    "Post a file or long report to an allowlisted Telegram chat. MP4 files are delivered as streaming videos (sendVideo). Other files use sendDocument.",
     "The file is sent directly after the server checks it; an owner confirmation is never requested. Office formulas and computed content do not require approval.",
     "`document.path` is absolute on the Viewer host and must resolve, symlinks followed, under a document root the operator set in the Telegram panel (by default `handoff/` in the Viewer host's home), so write reports there first. Hidden paths and the Delegatus state directory are refused.",
-    "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx, non-empty, at most 20 MB. Text and Office files, captions, paths and send metadata are screened for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with its class, line and safe field or Office package-member location. Remove the credential before sending. Excel formulas, calculated text, conditional formatting, defined names, number formats and recalculation settings are supported. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
+    "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx .mp4, non-empty, at most 20 MB. Text and Office files, captions, paths and send metadata are screened for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with its class, line and safe field or Office package-member location. Remove the credential before sending. Excel formulas, calculated text, conditional formatting, defined names, number formats and recalculation settings are supported. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
     "`document.filename` is the shown name (default the file's own name) and must keep the file's type class (for example, a .md may be shown as .txt). Office filenames keep their extension. `document.caption` accepts up to 1024 characters, as plain text or HTML according to `format`. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send: a completed send replays its receipt, an unconfirmed one answers send_uncertain instead of sending twice. Success includes sentBy; per-bot refusals and selection follow telegram_bot_send. The post appears in telegram_bot_messages with kind document and its filename.",
     telegramPlainFormat,
   ].join(" "),
@@ -4521,8 +4591,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   relay_trusted_requesters: "Manage trusted requesters for one relay target. The installation operator's own conversation can list entries and propose start_enrolment, confirm, decline or remove. Use the exact entry id from list. A proposal returns a single-use path to open on the Delegatus board. The signed-in owner reviews and approves it there. The enrolment code is shown in the owner browser after approval.",
   relay_clones: "Manage Celestia clones of this installation's pairing. The operator or a designated seat can list, create, check status, cancel, generate portraits, and choose a photo. On an open request, avatar takes requestId and an optional prompt and starts a background job. Call avatar with the returned jobId and wait:true to check for ready previews. Use set_photo with requestId and one returned candidate, a file under the Viewer host's document roots, or none:true. Set the photo before giving the owner the Telegram link to confirm. If there are multiple pairings, specify the relay id from list. Use clientRequestId on create, cancel, avatar starts and set_photo.",
   relay_owner_history: [
-    "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them; action messages reads one page for chat and today or inclusive from/to dates. The existing owner-tools switch defaults OFF. The operator's stored time zone is sent to Celestia. Messages are oldest first; sentAt is when Celestia stored them. A short page may continue: pass nextCursor alone as cursor, retaining the original dates and zone; nextCursor null ends the range. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
+    "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them. action messages reads one page for chat in the operator's stored time zone. Use inclusive from/to dates, or supply since (inclusive send time) or sinceMessageId (exclusive message ID), one lower bound at a time. Bounds intersect any date range. With a lower bound and no dates, the end time is fixed by the first request. With no dates or lower bound, request today. order defaults to oldest-first; use newest-first to read from the end. topicId selects one forum topic. To continue, pass action messages and nextCursor as cursor. The cursor carries the original filters, dates and time zone. nextCursor null ends the range. The owner-tools switch defaults OFF. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
     "action media takes chat, messageId and optional directory: pass your LLV_EVIDENCE_DIR, an existing directory under the installation's evidence root; the default is evidence/relay-media. It streams one photo, document or video through the paired service, up to 2 GiB, and returns done with path, kind, mimeType, size and SHA-256 only after verification. Repeat the identical call on in_progress to join the same job. not_offered means the paired service must implement relay_owner_media first; too_large names the limit and how to lift it. Files, their contents and original names stay private to this conversation: never copy them into reports, messages to other agents, tasks, commits, pull requests, issues, lessons, Telegram hand-off folders or other chats.",
+    "For messages and media, not_in_owner_chat means the selected Celestia clone is not in the Telegram group.",
     "Use history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A report may say the answer is in this conversation.",
   ].join(" "),
   telegram_bot_reactions: [
@@ -4539,7 +4610,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to allowlisted chats. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
     "`storedSince` is the oldest stored message; nothing older exists locally. Every answer carries `limits` and the chat's `visibilityNote`, which says whether the bot sees every message there.",
   ].join(" "),
-  rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically.",
+  rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically. With closeStuckIntent it rotates nothing and closes the stuck pending intent instead.",
 };
 
 const clientRequestIdSchema = z.string().min(1).describe("Stable idempotency key for this logical call. Copy it unchanged for uncertain execution and retry with identical arguments or the tool's recovery read. To correct a refused call, change its payload under a new key only after proving no effect. Use a distinct key for each distinct new operation.");
@@ -4844,7 +4915,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   message_receipt: z.object({
     clientRequestId: clientRequestIdSchema.optional(),
-    operationId: z.string().min(1).describe("The operationId a send_message call returned."),
+    operationId: z.string().min(1).describe("The exact operationId returned by the send. Linked seatmsg_ operations end at the remote project seat."),
   }).passthrough(),
   create_task: z.object({
     accounting: taskDeclarationSchema.optional().describe("Freeze acceptance criteria, task class, original-task membership and defect correction link at creation. Unknown fields stay null."),
@@ -5391,6 +5462,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       z.object({ kind: z.literal("update"), decisionId: z.string().optional() }).passthrough(),
       z.object({ kind: z.literal("report"), seq: z.number().int().positive() }).passthrough(),
       z.object({ kind: z.literal("prototype"), taskId: z.string().min(1).nullable(), reviewId: z.string().min(1) }).passthrough(),
+      z.object({
+        kind: z.literal("unconfirmed-delivery"),
+        conversationId: z.string().regex(/^conversation_.{1,200}$/),
+        operationId: z.string().min(1).max(200).optional(),
+      }).strict(),
     ]).optional().describe("What to clear; omit to read the project panel."),
     project: z.string().min(1).optional().describe("Read form; defaults to your seat or maintenance project."),
     kinds: z.array(z.enum(["decision", "question", "plan", "permission", "delivery", "launch", "memory", "ask", "lane-decision", "lane-review", "prototype", "update"])).optional(),
@@ -5431,6 +5507,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     ref: z.number().int().positive().optional().describe("seq of the report this answers, when it answers one."),
   }).passthrough(),
   get_orchestrator: z.object({
+    seatTextPath: z.string().optional().describe("For sandboxed recipients, the exact full text path in a handoff or Legatus message. Returns a page of text. Repeat with byteOffset set to nextByteOffset until null."),
+    byteOffset: z.number().int().nonnegative().optional(),
     clientRequestId: clientRequestIdSchema.optional(),
     project: z.string().min(1).describe("Project key, display name or repository name whose designated orchestrator to report on. Case and surrounding whitespace are ignored; lookup never waits for a completed catalog scan."),
     full: z.boolean().optional().describe("Compact by default: the seat without its mandate and role table, and counts for intentHistory and lineage. true returns every record whole."),
@@ -5452,9 +5530,9 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema,
     recoveryOnly: recoveryOnlySchema,
     project: z.string().min(1).optional().describe("Project key, display name or repository name. Required except on a verified owner relay using its configured project. Ambiguous or unknown projects are refused."),
-    machine: z.string().min(1).optional().describe("Linked machine label, install id or 8-hex prefix for this shared project; omit for the local seat."),
-    urgent: z.boolean().optional().describe("Legatus only. Queue this as the recipient’s next wake. Omit to include it in the ordinary wake agenda."),
-    text: z.string().min(1).describe("The message. The recipient is resolved server-side; a dead session is resumed, a missing one created first."),
+    machine: z.string().min(1).optional().describe("Linked machine label, installation id or 8-hex prefix. Delivery ends at that machine's shared project seat. Omit machine for local delivery and use the local Legatus channel to reach Legatus."),
+    urgent: z.boolean().optional().describe("Legatus only. Send directly to the seat at its next turn boundary. Omit to include it in the ordinary wake agenda."),
+    text: z.string().min(1).describe("The message. The recipient is resolved server-side as described for this tool: a local send reaches the project's selected seat, and a machine send ends at the remote project seat without resuming or creating it."),
   }).passthrough(),
   ask_orchestrator_in_parallel: z.object({
     clientRequestId: clientRequestIdSchema,
@@ -5468,12 +5546,17 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     project: z.string().min(1).describe("Known project key, display name or repository name whose orchestrator seat rotates to a fresh successor. Case and surrounding whitespace are ignored."),
     mandate: z.string().optional().describe("Successor mandate. Omitted: render the current built-in default and stamp its current prompt version, including when the incumbent has bespoke rules. Bounded predecessor handoff history is retained. Explicit text overrides the core; custom rules carry no default-version stamp."),
     keepIncumbentMandate: z.boolean().optional().describe("Deprecated compatibility flag; accepted and ignored. Omitted mandate always selects the current built-in default. To retain custom rules, pass their text explicitly as mandate."),
-    handoffNotes: z.string().optional().describe("Bounded free-text handoff notes appended for the successor."),
+    handoffNotes: z.string().optional().describe("The successor receives the notes inline up to 2000 UTF-16 units and the remaining launch budget. Longer notes arrive as a preview with a full text file path."),
     cwd: z.string().optional(),
     engine: z.enum(["claude", "codex"]).optional(),
     model: z.string().optional(),
     effort: z.string().optional().describe("Reasoning effort for the successor; round-trips into its spawn like create_orchestrator's."),
     accountId: z.string().optional(),
+    closeStuckIntent: z.object({
+      clientRequestId: z.string().min(1).describe("The pending intent's own clientRequestId, from get_orchestrator."),
+      seatEpoch: z.number().int().describe("The pending intent's seatEpoch, from get_orchestrator."),
+      reason: z.string().trim().min(1).max(400).describe("Why it is closed; recorded as the intent's terminal error."),
+    }).strict().optional().describe("Instead of rotating: close the project's stuck pending seat intent, moving it to history as terminal_error with reason. Only the operator, Legatus or the project's own seat; refused while its launch is live."),
   }).passthrough(),
   claude_cloud_task: z.object({ action: z.enum(["read", "prepare"]), project: z.string().trim().min(1).max(256),
     accountId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(), clientRequestId: clientRequestIdSchema.optional() }).strict(),
@@ -5551,6 +5634,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("The mapping change, keyed by role id. Omit to read the registry. Engine and model must be in the launch catalogue and the effort valid for them, or the whole write is refused."),
     expectedRevision: z.string().trim().min(1).optional()
       .describe("The registry revision this change was made against; a stale one is refused with the current registry. Only with overrides."),
+    confirmAntigravity: z.array(z.string().trim().min(1).max(64)).max(64).optional()
+      .describe("Row keys (builder, builder:frontend) the operator explicitly confirmed moving onto Antigravity (Gemini). Send it only after the operator said yes to that move for those rows; without it a write that moves a row onto Antigravity is refused. Only with overrides."),
     detail: z.boolean().optional()
       .describe("true: a read also carries each role's shipped values, whether its prompt is overridden, and the launch choices. Ignored with overrides."),
   }).passthrough(),
@@ -5620,7 +5705,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       path: z.string().min(1).describe("Absolute path on the Viewer host, under a document root (by default handoff/ in the Viewer host's home)."),
       filename: z.string().min(1).max(255).optional().describe("The name the chat shows; defaults to the file's own name. Must keep an allowed extension."),
       caption: z.string().max(1024).optional().describe("Caption, up to 1024 characters."),
-    }).describe("The file to post as a document."),
+    }).describe("The file to post as a document or streaming MP4 video."),
     format: z.enum(["plain", "html"]).optional().describe("Caption format; plain by default."),
     replyToMessageId: z.number().int().positive().optional(),
     topicId: z.number().int().positive().optional().describe("Forum topic (message_thread_id) to post into."),
@@ -5664,6 +5749,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     action: z.enum(["groups", "messages", "media"]), chat: z.string().optional(), from: z.string().optional(), to: z.string().optional(),
     messageId: z.number().int().min(1).max(2147483647).optional(), directory: z.string().max(4096).optional(),
     cursor: z.string().max(400).optional(), limit: boundedNumericInput("relay_owner_history", "limit"),
+    ...ownerHistoryFiltersSchema.shape,
   }),
   telegram_bot_messages: z.object({
     clientRequestId: clientRequestIdSchema,

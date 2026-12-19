@@ -20,3 +20,17 @@ test("minimum SQLite regressions run in an isolated process without changing the
     expect(native.query("SELECT sqlite_version() AS version").get()).toEqual({ version });
   } finally { native.close(); }
 }, 300_000);
+
+test("standalone Bun children use the minimum SQLite through all three loaders", () => {
+  const child = Bun.spawnSync([process.execPath, "--preload", path.join(import.meta.dir, "minimumSqlite.preload.ts"), "-e", `
+    import { Database } from "bun:sqlite";
+    const versions = [Database, require("bun:sqlite").Database, process.getBuiltinModule("bun:sqlite").Database].map(Open => {
+      const db = new Open(":memory:");
+      try { return db.query("SELECT sqlite_version() AS version").get().version; }
+      finally { db.close(); }
+    });
+    console.log(JSON.stringify(versions));
+  `]);
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toEqual(["3.39.4", "3.39.4", "3.39.4"]);
+}, 300_000);

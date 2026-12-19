@@ -10,6 +10,8 @@
 
 import type { FileLinkTarget } from "@/lib/artifact/linkTarget";
 
+import type { FileGrant } from "./artifactResource";
+
 export interface ArtifactPreviewRequest {
   /** The linked local path exactly as the transcript spelled it (may carry a
       `:line` suffix and a `~/` prefix; the host normalizes for transport). */
@@ -24,6 +26,8 @@ export interface ArtifactPreviewRequest {
   source?: ArtifactPreviewSource;
   /** `overlay` paints the sheet above a modal dialog that opened it. */
   layer?: "overlay";
+  /** The task the link's feed or document reads its files for. */
+  grant?: FileGrant;
 }
 
 export interface ArtifactPreviewSource {
@@ -35,8 +39,8 @@ type Listener = (request: ArtifactPreviewRequest) => void;
 
 const listeners = new Set<Listener>();
 
-export function openArtifactPreview(path: string, target?: FileLinkTarget, options: { source?: ArtifactPreviewSource; layer?: "overlay" } = {}): void {
-  const request: ArtifactPreviewRequest = { path, ...(target ? { target } : {}), ...(options.source ? { source: options.source } : {}), ...(options.layer ? { layer: options.layer } : {}) };
+export function openArtifactPreview(path: string, target?: FileLinkTarget, options: { source?: ArtifactPreviewSource; layer?: "overlay"; grant?: FileGrant | null } = {}): void {
+  const request: ArtifactPreviewRequest = { path, ...(target ? { target } : {}), ...(options.source ? { source: options.source } : {}), ...(options.layer ? { layer: options.layer } : {}), ...(options.grant ? { grant: options.grant } : {}) };
   for (const listener of [...listeners]) listener(request);
 }
 

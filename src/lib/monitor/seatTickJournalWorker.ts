@@ -34,10 +34,12 @@ const ANSWER_TIMEOUT_MS = 10_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 let answerTimeoutMs = ANSWER_TIMEOUT_MS;
 let repliesToDrop = 0;
+let testEntry: string | undefined;
 
-type Pending = { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+type Pending = { post(): void; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 interface Held {
   worker: Worker;
+  ready: boolean;
   pending: Map<number, Pending>;
   next: number;
   detach(): void;
@@ -93,7 +95,7 @@ function settle(state: Held, message: Done): void {
 function worker(): Held | null {
   if (held) return held;
   if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return null;
-  const entry = seatTickJournalWorkerPath();
+  const entry = testEntry ?? seatTickJournalWorkerPath();
   if (!entry) return null;
   let created: Worker;
   try {
@@ -105,8 +107,16 @@ function worker(): Held | null {
   }
   started += 1;
   created.unref();
-  const state: Held = { worker: created, pending: new Map(), next: 0, detach: attachReadAttributionWorker(created, "seat-tick-journal") };
+  const state: Held = { worker: created, ready: false, pending: new Map(), next: 0, detach: attachReadAttributionWorker(created, "seat-tick-journal") };
   created.on("message", (message: unknown) => {
+    // Other listeners may already consume messages while the journal loads.
+    // Startup stays within each pending request's original timeout.
+    if (message && typeof message === "object" && "type" in message && message.type === "seat-tick-journal-ready") {
+      if (state.ready || held !== state) return;
+      state.ready = true;
+      for (const pending of state.pending.values()) pending.post();
+      return;
+    }
     if (message && typeof message === "object" && (message as Done).type === "seat-tick-journal-done") {
       if (repliesToDrop > 0) { repliesToDrop--; return; }
       settle(state, message as Done);
@@ -148,15 +158,15 @@ export function appendThroughSeatTickJournalWorker(
     timer.unref?.();
     // A pending append keeps the process alive until it is answered.
     if (state.pending.size === 0) state.worker.ref();
-    state.pending.set(id, { resolve, reject, timer });
-    try {
-      state.worker.postMessage({ type: "seat-tick-journal-append", id, record, filePath, options });
-    } catch (error) {
-      state.pending.delete(id);
-      clearTimeout(timer);
-      retire(state, error instanceof Error ? error : new Error(String(error)));
-      reject(error instanceof Error ? error : new Error(String(error)));
-    }
+    const post = () => {
+      try {
+        state.worker.postMessage({ type: "seat-tick-journal-append", id, record, filePath, options });
+      } catch (error) {
+        retire(state, error instanceof Error ? error : new Error(String(error)));
+      }
+    };
+    state.pending.set(id, { post, resolve, reject, timer });
+    if (state.ready) post();
   });
 }
 
@@ -165,12 +175,13 @@ export function seatTickJournalWorkersStartedForTests(): number {
   return started;
 }
 
-/** Test seam for exercising an append whose worker committed but reply vanished. */
-export function configureSeatTickJournalWorkerForTests(options: { timeoutMs?: number; dropReplies?: number }): () => void {
-  const previous = { answerTimeoutMs, repliesToDrop };
+/** Test seam for delayed startup and a missing reply after commit. */
+export function configureSeatTickJournalWorkerForTests(options: { timeoutMs?: number; dropReplies?: number; entry?: string }): () => void {
+  const previous = { answerTimeoutMs, repliesToDrop, testEntry };
+  if (options.entry !== undefined) testEntry = options.entry;
   if (options.timeoutMs !== undefined) answerTimeoutMs = options.timeoutMs;
   if (options.dropReplies !== undefined) repliesToDrop = options.dropReplies;
-  return () => { answerTimeoutMs = previous.answerTimeoutMs; repliesToDrop = previous.repliesToDrop; };
+  return () => { answerTimeoutMs = previous.answerTimeoutMs; repliesToDrop = previous.repliesToDrop; testEntry = previous.testEntry; };
 }
 
 /** Test seam: stop the worker and forget its failures. */

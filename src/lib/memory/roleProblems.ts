@@ -12,6 +12,15 @@ import { lessonText, lessonTextLength, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_C
 /** The other way out of a LESSON_IS_PROBLEM refusal, so a working way is kept. */
 export const WORKING_WAY_STEER = "If an attempt failed and another way then worked, put the way that works in rule as an instruction, which may name the script or file it uses, and put what failed in why.";
 
+/** Check both source wording and wording joined across inline Markdown markers. */
+export function machineRuleNamesProject(rule: string): boolean {
+  const normalized = rule.normalize("NFKC");
+  const namesProject = (text: string) => /\b(?:this|our|the current)\s+(?:project|repository|repo)\b/iu.test(text)
+    || /(?<!\p{L})(?:цей|цього|цьому|цим)\s+(?:про[єе]кт(?:у|і|ом|ові|а)?|репозиторі(?:й|ю|ї|єм|єві))(?!\p{L})/iu.test(text)
+    || /(?:у|в)\s+этом\s+проекте/iu.test(text);
+  return namesProject(normalized) || namesProject(normalized.replaceAll(/[*_`~]/gu, ""));
+}
+
 /** Structural hints catch statements about a file, home paths and defect
     statements; a file named as the instrument of an instruction passes. The agent
     and curator still judge whether the remaining imperative holds on other tasks. */
@@ -35,10 +44,10 @@ export function assertGenericRule(rule: string, scope: ScopeKind): void {
   const defect = !conditional && (/\b(?:is|are|was|were)\s+(?:broken|mismatched|missing|incorrect|inconsistent|failing|wrong)\b/iu.test(normalized)
     || /^(?:the|this|our)\s.+\b(?:fails?|omits?|accepts?|rejects?|disagrees?|requires?|uses?|supports?|lists?)\b/iu.test(normalized)
     || /(?:зламан|не\s+збіга|несумісн|сломан|не\s+совпада)/iu.test(normalized));
-  if (aboutFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", `this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
-  if (scope === "machine" && /\b(?:in|for|on|within)\s+(?:this|our|the current)\s+(?:project|repository|repo)\b|\b(?:this|our)\s+(?:project|repository|repo)(?:['’]s)?\s+(?:uses|requires|has|runs|supports|is)\b|(?:у|в)\s+(?:цьому|этом)\s+(?:проєкті|проекте)/iu.test(normalized)) {
+  if (scope === "machine" && machineRuleNamesProject(normalized)) {
     throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "a machine rule must hold across projects; use the narrowest role/project level for a generic check, or problem {statement, evidence} for a concrete inconsistency");
   }
+  if (aboutFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", `this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
 }
 
 /** Concrete evidence belongs to the seat's agenda; it never becomes a rule. */

@@ -473,7 +473,21 @@ test("the packaged stdio host publishes and invokes the expanded read surface", 
   }
 });
 
+const VIEWER_RESTART_TEST_TIMEOUT_MS = 40_000;
+
 test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answers unknown and nothing is re-POSTed", async () => {
+  /* Every wait below ends inside this test's own timeout, with room left for
+     the bounded cleanup in `finally`. A fixed wait that outlived the timeout
+     rejected after the test had ended, and a slow cold start then reported it
+     as an error between tests, after this test's own timeout failure. */
+  const waitDeadline = Date.now() + VIEWER_RESTART_TEST_TIMEOUT_MS - 5_000;
+  const withinTest = <T,>(work: Promise<T>, capMs: number, failure: () => string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(failure())), Math.max(0, Math.min(capMs, waitDeadline - Date.now())));
+    });
+    return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+  };
   /* #1490: this used to be the reconnect-and-repeat test. A spawn whose
      response is lost after the Viewer may hold the request is now reported as
      `unknown` with the original key as the only permitted next step, and the
@@ -508,7 +522,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       .toMatchObject({ ok: true, conversationId: "conversation_before_restart" });
 
     const inFlight = callSpawn(session.client, "restart-during");
-    await blockedRequestReached;
+    await withinTest(blockedRequestReached, 15_000, () => `the held spawn request never reached the first Viewer\n${session.stderr()}`);
     void firstViewer.stop(false);
     restartedViewer = Bun.serve({
       hostname: "127.0.0.1",
@@ -534,10 +548,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
     });
     expect(restartedViewer.port).toBe(viewerPort);
 
-    const lost = await Promise.race([
-      inFlight,
-      Bun.sleep(15_000).then(() => { throw new Error(`MCP call did not settle after the Viewer restart\n${session.stderr()}`); }),
-    ]);
+    const lost = await withinTest(inFlight, 15_000, () => `MCP call did not settle after the Viewer restart\n${session.stderr()}`);
     expect(lost.isError).toBe(true);
     expect(lost.structuredContent).toMatchObject({
       ok: false,
@@ -597,7 +608,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       Bun.sleep(1_500),
     ]);
   }
-}, 25_000);
+}, VIEWER_RESTART_TEST_TIMEOUT_MS);
 
 test("a packaged MCP tool falls back from a retired launch port to the stable Viewer resolver", async () => {
   const sandbox = sandboxDir("llv-mcp-dead-launch-port-");
@@ -2139,7 +2150,7 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
     const executable = path.join(sandbox, "claude"); fs.symlinkSync(process.execPath, executable);
     const parent = ownFixtureChild(Bun.spawn([executable, parentScript], { cwd: process.cwd(), env: environment, stdin: "pipe", stdout: "ignore", stderr: "pipe" }));
     const parentErrors = new Response(parent.stderr).text();
-    const descendants: { pid: number; identity: string | null }[] = [];
+    const descendants: { pid: number; startIdentity: string | null }[] = [];
     try {
       const until = Date.now() + 10_000;
       while (!fs.existsSync(ready)) {
@@ -2149,16 +2160,16 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
       }
       const child = JSON.parse(fs.readFileSync(ready, "utf8"));
       if (entry === "bundle") expect(child.parent).toBe(parent.pid);
-      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, identity: procBackend.processIdentity(child.parent) }); }
-      descendants.push({ pid: child.pid, identity: procBackend.processIdentity(child.pid) });
+      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, startIdentity: procBackend.processIdentity(child.parent) }); }
+      descendants.push({ pid: child.pid, startIdentity: procBackend.processIdentity(child.pid) });
       parent.kill(9); await parent.exited;
       const deadline = Date.now() + 5_000;
-      const alive = ({ pid, identity }: { pid: number; identity: string | null }) => identity !== null && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid);
+      const alive = ({ pid, startIdentity }: { pid: number; startIdentity: string | null }) => startIdentity !== null && procBackend.processIdentity(pid) === startIdentity && !procBackend.processExited(pid);
       while (descendants.some(alive) && Date.now() < deadline) await Bun.sleep(10);
       expect(descendants.filter(alive)).toEqual([]);
     } finally {
       parent.stdin?.end(); if (parent.exitCode === null) parent.kill(9);
-      for (const { pid, identity } of descendants) if (identity && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid)) process.kill(pid, "SIGKILL");
+      for (const entry of descendants) if (entry.startIdentity && procBackend.processIdentity(entry.pid) === entry.startIdentity && !procBackend.processExited(entry.pid)) process.kill(entry.pid, "SIGKILL");
       await parent.exited;
     }
   }, 20_000);

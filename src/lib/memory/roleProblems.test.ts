@@ -90,6 +90,13 @@ test("the production controller credits a landed problem before losing the seat 
   expect(sources.memoryProblems!(PROJECT, [], base.seat)).toEqual([]);
 });
 
+test("the instrumental project reference belongs to project scope", () => {
+  const rule = "Перед роботою з цим проєктом звіряйте порядок зразків.";
+  expect(() => problems.assertGenericRule(rule, "project")).not.toThrow();
+  expect(() => problems.assertGenericRule(rule, "machine")).toThrow(/machine rule must hold across projects/);
+  expect(() => problems.assertGenericRule("Звіряйте порядок зразків перед роботою з кожним проєктом.", "machine")).not.toThrow();
+});
+
 test("statements about a file are steered to problem on Unix and Windows", () => {
   const paths = ["config/locales.js", ["", "workspace", "config", "locales.js"].join("/"), ["C:", "workspace", "config", "locales.js"].join("\\")];
   for (const file of paths) expect(() => problems.assertGenericRule(`${file} omits two languages from the translation picker.`, "project")).toThrow(/answer problem/);

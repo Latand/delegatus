@@ -5,7 +5,8 @@ import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ENGINE_MODELS, validateLaunchModel } from "@/lib/agent/models";
 import { effortScale } from "@/lib/agent/efforts";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
-import { loadRoleRegistrySnapshot, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, ROLE_OVERRIDES_SCHEMA_VERSION, saveRoleMapping } from "@/lib/roles/store";
+import { OPERATOR_SETTINGS_WRITER, RoleAuditError } from "@/lib/roles/audit";
+import { changeRoleMapping, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, ROLE_OVERRIDES_SCHEMA_VERSION } from "@/lib/roles/store";
 import type { RoleRegistrySnapshot } from "@/lib/roles/types";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -54,6 +55,13 @@ export async function GET(): Promise<NextResponse> {
  * restores the shipped prompt text. It merges into the stored file, so a
  * prompt-scaffold override survives a runtime edit, and answers the merged
  * catalog so the editor re-renders from the server's truth.
+ *
+ * Every write is appended, with the operator as its actor and each row's
+ * before and after, to the role audit log in the same step under the registry
+ * lock; a write whose record cannot be stored is refused (503). A row moves
+ * onto Antigravity (Gemini) only when `confirmAntigravity` names it (row keys
+ * such as `builder` or `builder:frontend`); otherwise the whole write is refused
+ * with 428 and nothing is stored.
  */
 export async function PUT(req: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(req);
@@ -69,6 +77,10 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
   if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !expectedRevision || expectedRevision.length > 128)) {
     return NextResponse.json({ error: "expectedRevision must be a non-empty revision string" }, { status: 400 });
   }
+  const confirmed = (body as { confirmAntigravity?: unknown }).confirmAntigravity;
+  if (confirmed !== undefined && (!Array.isArray(confirmed) || confirmed.length > 64 || confirmed.some((row) => typeof row !== "string" || !row || row.length > 64))) {
+    return NextResponse.json({ error: "confirmAntigravity must be a list of row keys such as builder or builder:frontend" }, { status: 400 });
+  }
   const patch = parseRoleMappingPatch((body as { overrides?: unknown }).overrides);
   if (typeof patch === "string") return NextResponse.json({ error: patch }, { status: 400 });
   for (const override of Object.values(patch)) {
@@ -81,14 +93,27 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
   }
   try {
     return await waitForStateLock("roles.mapping", () => {
-      const current = loadRoleRegistrySnapshot();
-      if (expectedRevision !== undefined && expectedRevision !== current.revision) {
-        return NextResponse.json(catalog(current), { status: 409 });
+      /* The revision check, the consent check, the write and its audit record share one registry transaction. */
+      const change = changeRoleMapping(patch, {
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        writer: OPERATOR_SETTINGS_WRITER,
+        ...(confirmed !== undefined ? { confirmedAntigravity: confirmed as string[] } : {}),
+      });
+      if (change.state === "stale") return NextResponse.json(catalog(change.current), { status: 409 });
+      if (change.state === "antigravity_unconfirmed") {
+        const rows = change.rows.map((row) => row.row);
+        return NextResponse.json({
+          error: `Moving ${rows.join(", ")} onto Antigravity (Gemini) needs the operator's explicit confirmation for each row. Nothing was written. Confirm the move in Settings, Agent mapping.`,
+          code: "antigravity_unconfirmed",
+          rows,
+        }, { status: 428 });
       }
-      saveRoleMapping(patch);
-      return NextResponse.json(catalog(loadRoleRegistrySnapshot()));
+      return NextResponse.json(catalog(change.after));
     });
   } catch (error) {
+    if (error instanceof RoleAuditError) {
+      return NextResponse.json({ error: "The role mapping was not changed: its audit record could not be stored.", code: "role_presets_audit_unavailable" }, { status: 503 });
+    }
     if (error instanceof RoleStoreError) return NextResponse.json({ error: error.message }, { status: 400 });
     return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
   }
