@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
+import { suggestChatAlias, type TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
 
 /**
  * Client state for the Bot section of the Telegram panel
@@ -114,7 +114,12 @@ export function useTelegramBot(enabled: boolean): TelegramBotState {
     pendingRef.current.add(chatId);
     setPending(new Set(pendingRef.current));
     await drawn(
-      (held) => ({ ...held, chats: held.chats.map((chat) => chat.chatId === chatId ? { ...chat, alias: alias || null, postAllowed, postable: postAllowed && alias !== "" && chat.member } : chat) }),
+      /* Posting on with no alias is the server's to name; draw its likely pick until the answer corrects it. */
+      (held) => ({ ...held, chats: held.chats.map((chat) => {
+        if (chat.chatId !== chatId) return chat;
+        const shown = alias || (postAllowed ? suggestChatAlias(chat.title) || `chat-${chatId.replace(/^-/, "").slice(-6)}` : "");
+        return { ...chat, alias: shown || null, postAllowed, postable: postAllowed && chat.member };
+      }) }),
       (current, before) => ({ ...current, chats: current.chats.map((chat) => chat.chatId === chatId ? before.chats.find((held) => held.chatId === chatId) ?? chat : chat) }),
       { action: "chat", chatId, alias, postAllowed },
     );
