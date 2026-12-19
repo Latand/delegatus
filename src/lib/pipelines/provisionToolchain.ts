@@ -65,7 +65,7 @@ export async function runProvisionToolchain(request: ToolchainRequest): Promise<
       if (/^(?:LLV|DELEGATUS)_(?:STATE|INBOX|HELPER_LEASE)/.test(key)) delete env[key];
     }
     child = spawnLeasedHelper("provision-toolchain", { command, args: ["--no-env-file", entry, "prepare"], cwd, env },
-      request.root, { input: true, stdout: "pipe", followRelease: true });
+      request.root, { input: true, stdout: "pipe", stderr: "inherit", followRelease: true });
     child.on("error", stop);
     request.track(child);
     request.signal.addEventListener("abort", stop, { once: true });
