@@ -3,6 +3,8 @@ import { roleNameById } from "@/components/builderCopy";
 import { clearedByText, laneStageLabel, needLabel } from "@/components/attention/decision";
 import { laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
 import { laneMergeWord, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
+import { laneAnswerDelivery, laneQuestion } from "@/components/pipelines/laneQuestion";
+import { stageDisplayName } from "@/components/pipelines/pipelineModel";
 import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeTypes";
 import { draftDetail, timedOutChecks } from "@/lib/forge/mergeReasons";
 import type { TFunction } from "@/lib/i18n";
@@ -40,6 +42,9 @@ export interface LaneState {
   retryAtMs: number | null;
   /** Since when the lane stands where it is, epoch ms. */
   sinceMs: number | null;
+  /** The operator's answer to a stage's question (#5088): the question waits
+      on the lane's own form, or the accepted answer waits for its launch. */
+  answer?: "question" | "delivery";
 }
 
 const parseMs = (stamp: string | null | undefined): number | null => {
@@ -66,13 +71,18 @@ export function laneState(pipeline: Pipeline): LaneState {
   if (route?.owner === "form") return { ...base, owner: "you", sinceMs: stoppedAt };
   if (route?.owner === "seat") return { ...base, owner: "seat", sinceMs: stoppedAt };
   if (route?.owner === "system") return { ...base, owner: "waiting", retryAtMs: automaticRetryAt(pipeline), sinceMs: stoppedAt };
-  /* A stop no form and no seat answers (a project without a seat) waits on
-     its card in grey: «Needs you» holds forms only (operator, 2026-12-04), so
-     a stopped lane never owes the operator an answer. */
+  /* A stage's question with no seat routed to it is the operator's: the
+     lane's own form takes the answer (#5088). A cleared one stays cleared. */
+  if (!found?.cleared && laneQuestion(pipeline)) return { ...base, owner: "you", answer: "question", sinceMs: stoppedAt };
+  /* Any other stop no form and no seat answers (a project without a seat)
+     waits on its card in grey: «Needs you» holds forms only (operator,
+     2026-12-04), and a stage's question above is answered in a form. */
   if (found) return { ...base, owner: "waiting", cleared: found.cleared, sinceMs: stoppedAt };
   switch (pipeline.state) {
     case "running":
       if (currentProviderWait(pipeline)) return { ...base, owner: "waiting", retryAtMs: currentProviderWait(pipeline)!.retryCancelled ? null : automaticRetryAt(pipeline), sinceMs: moved };
+      /* An accepted answer whose stage has not launched yet: nothing works on it. */
+      if (laneAnswerDelivery(pipeline)?.state === "waiting") return { ...base, owner: "waiting", answer: "delivery", sinceMs: parseMs(pipeline.decisionAnswers?.at(-1)?.at) ?? moved };
       return { ...base, owner: "working", sinceMs: moved };
     case "provisioning":
       return { ...base, owner: pipeline.stateDetail?.startsWith("waiting for disk space:") ? "waiting" : "working", sinceMs: moved };
@@ -141,6 +151,8 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
   const fault = card.reasons.find((need): need is Extract<NeedReason, { subject: "conversation" }> => need.subject === "conversation" && !needOwesAnswer(need));
   if (fault) return { owner: "waiting", subject: { kind: "fault", need: fault }, lanes, sinceMs: fault.since * 1000 };
   const lead = URGENCY.map((owner) => lanes.find((lane) => lane.owner === owner)).find(Boolean) ?? null;
+  /* A stage's question the lane's own form answers (#5088). */
+  if (lead?.owner === "you") return { owner: "you", subject: { kind: "lane", lane: lead }, lanes, sinceMs: lead.sinceMs };
   if (lead?.owner === "seat") return { owner: "seat", subject: { kind: "lane", lane: lead }, lanes, sinceMs: lead.sinceMs };
   const seatMember = card.members.find((member) => attentionReason(member.file, nowSeconds)?.route?.owner === "seat");
   if (seatMember) {
@@ -151,7 +163,7 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
     return { owner: "working", subject: lead?.owner === "working" && card.motion.key !== "working" ? { kind: "lane", lane: lead } : { kind: "motion" }, lanes, sinceMs: motionSince ?? lead?.sinceMs ?? null };
   }
   /* A lane that waits on something it names (a retry's time, a clearing, a stop, a merge's checks) says it. */
-  const namedWait = lanes.find((lane) => lane.owner === "waiting" && (lane.retryAtMs !== null || lane.cleared || lane.stop || laneMergeWord(lane.pipeline) === "waiting"));
+  const namedWait = lanes.find((lane) => lane.owner === "waiting" && (lane.retryAtMs !== null || lane.cleared || lane.stop || lane.answer === "delivery" || laneMergeWord(lane.pipeline) === "waiting"));
   if (namedWait) return { owner: "waiting", subject: { kind: "lane", lane: namedWait }, lanes, sinceMs: namedWait.sinceMs };
   switch (card.motion.key) {
     case "needs-you":
@@ -236,6 +248,16 @@ export function cardStateText(t: TFunction, state: CardState, clock: (ms: number
   }
   if (subject.kind === "motion") return null;
   const lane = subject.lane;
+  /* The stage under its own name, as the lane's form and chronology write it. */
+  const stageOf = (stageId: string | null) => {
+    const stage = stageId ? lane.pipeline.stages.find((entry) => entry.id === stageId) : null;
+    return stage ? stageDisplayName(t, stage) : null;
+  };
+  if (state.owner === "you" && lane.answer === "question" && lane.stop) return t("cardState.you.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop, false, stageOf) });
+  if (state.owner === "waiting" && lane.answer === "delivery") {
+    const stage = stageOf(lane.pipeline.decisionAnswers?.at(-1)?.stageId ?? null);
+    return stage ? t("cardState.waiting.answer", { stage }) : t("cardState.waiting.answerPlain");
+  }
   if (state.owner === "you") return lane.stop ? t("cardState.you.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.you.plain");
   if (state.owner === "seat") return lane.stop ? t("cardState.seat.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.seat.plain");
   if (state.owner === "waiting" && lane.retryAtMs !== null) return t("cardState.waiting.retry", { time: clock(lane.retryAtMs) });

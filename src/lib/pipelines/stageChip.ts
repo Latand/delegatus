@@ -76,6 +76,9 @@ export function stageChipState(pipeline: Pipeline, stage: PipelineStage): StageC
   const onCursor = pipeline.cursor?.stageId === stage.id;
   if (onCursor && pipelineCursorActive(pipeline)) {
     if (currentProviderWait(pipeline)) return "pending";
+    /* The continuation an accepted answer created (#5088) waits for its
+       launch: nothing runs on the stage until it spawns. */
+    if (attempt?.state === "pending" && attempt.decisionAnswerId) return "pending";
     if (pipeline.cursor?.state === "committing" || attempt?.state === "committing") return "committing";
     if (stage.kind === "review-loop" || pipeline.cursor?.state === "reviewing" || attempt?.state === "reviewing") return "reviewing";
     return "running";
