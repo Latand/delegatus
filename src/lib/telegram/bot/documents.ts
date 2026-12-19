@@ -56,6 +56,7 @@ const MIME: Record<(typeof DOCUMENT_EXTENSIONS)[number], string> = {
   ".csv": "text/csv",
   ".html": "text/html",
   ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -71,7 +72,7 @@ const OFFICE_MAIN_PART = {
   docx: "word/document.xml",
   pptx: "ppt/presentation.xml",
 } as const;
-type DocumentKind = "text" | "pdf" | "image" | keyof typeof OFFICE_MAIN_PART;
+type DocumentKind = "text" | "pdf" | "image" | "video" | keyof typeof OFFICE_MAIN_PART;
 const TYPE_CLASS: Record<(typeof DOCUMENT_EXTENSIONS)[number], DocumentKind> = {
   ".md": "text",
   ".markdown": "text",
@@ -81,6 +82,7 @@ const TYPE_CLASS: Record<(typeof DOCUMENT_EXTENSIONS)[number], DocumentKind> = {
   ".csv": "text",
   ".html": "text",
   ".pdf": "pdf",
+  ".mp4": "video",
   ".png": "image",
   ".jpg": "image",
   ".jpeg": "image",
@@ -562,6 +564,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   }, resolved => assertSafeDocumentMetadataAt([{ location: "document.resolved path", value: resolved }]));
 
   const signature = extension === ".pdf" ? bytes.subarray(0, 5).toString("latin1") === "%PDF-"
+    : extension === ".mp4" ? bytes.subarray(4, 8).toString("latin1") === "ftyp"
     : extension === ".png" ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
       : extension === ".jpg" || extension === ".jpeg" ? bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
         : true;

@@ -155,3 +155,24 @@ test("the new sections' fallback text is the English copy", () => {
     expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
   }
 });
+
+test("both app downloads link to one official release and name their platform and file", () => {
+  const { en, uk } = strings();
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const links = Object.fromEntries([...html.matchAll(/data-download="(\w+)" href="([^"]+)"/g)].map((match) => [match[1]!, match[2]!]));
+  expect(Object.keys(links).sort()).toEqual(["deb", "mac"]);
+  const shown = /\/releases\/download\/v(\d+\.\d+\.\d+)\//.exec(links.mac ?? "")?.[1];
+  expect(shown).toMatch(/^\d+\.\d+\.\d+$/);
+  const release = `https://github.com/Latand/delegatus/releases/download/v${shown}/`;
+  /* The names publish.yml attaches; a copy of an installer elsewhere would break the prefix. */
+  expect(links.mac).toBe(`${release}Delegatus-${shown}-mac.dmg`);
+  expect(links.deb).toBe(`${release}delegatus_${shown}_all.deb`);
+  /* A no-break space keeps each format with its platform when the label wraps. */
+  expect(en["app.mac"]).toBe("Download for macOS\u00a0(.dmg)");
+  expect(en["app.deb"]).toBe("Download for Debian/Ubuntu\u00a0(.deb)");
+  expect(uk["app.mac"]).toEndWith(" macOS\u00a0(.dmg)");
+  expect(uk["app.deb"]).toEndWith(" Debian/Ubuntu\u00a0(.deb)");
+  for (const key of ["app.lead", "app.mac", "app.macNeeds", "app.deb", "app.debNeeds", "app.firstOpen"]) {
+    expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
+  }
+});
