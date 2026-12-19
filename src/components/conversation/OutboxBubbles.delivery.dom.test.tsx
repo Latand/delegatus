@@ -650,9 +650,12 @@ test("operator delivery evidence follows adoption and a late check only reads th
     methods.push([init?.method ?? "GET", url.searchParams.get("submissionId")].join(" "));
     return Response.json({ operatorMessages: [{ conversationId, submissionId, operationId: url.searchParams.get("operationId") ?? undefined, ...reading }] });
   }) as typeof fetch;
-  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {} };
+  let interrupts = 0;
+  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {}, async onInterruptQueue() { interrupts++; } };
+  /* Adoption keeps the submission beside its record, as the feed binds it;
+     the submission's send time is what places it in the queue. */
   const draw = (canonical: boolean) => act(async () => root.render(<OperatorMessageRow conversationId={conversationId}
-    entry={canonical ? null : local} submissionId={submissionId} actions={actions}
+    entry={local} submissionId={submissionId} actions={actions}
     canonical={canonical ? { text: local.text } : null} />));
   try {
     await draw(false);
@@ -665,6 +668,15 @@ test("operator delivery evidence follows adoption and a late check only reads th
     await draw(true);
     expect(host.querySelector("[data-message-row]")).toBe(node);
     expect(host.querySelector("[data-operator-delivery=accepted]")).not.toBeNull();
+    expect(host.querySelector("[data-waiting-turn]")).not.toBeNull();
+    expect(host.querySelector("[data-outbox-status]")?.closest(".sr-only")).not.toBeNull();
+    const interrupt = () => host.querySelector<HTMLButtonElement>("[data-outbox-interrupt]")!;
+    await act(async () => interrupt().click());
+    expect(interrupts).toBe(1);
+    reading = { state: "confirmed", proof: "claude-input" };
+    await act(async () => interrupt().click());
+    expect(interrupts).toBe(1);
+    expect(interrupt()).toBeNull();
     reading = { state: "unknown" };
     await draw(false);
     reading = { state: "confirmed", proof: "claude-input" };
@@ -672,8 +684,52 @@ test("operator delivery evidence follows adoption and a late check only reads th
     expect(host.querySelectorAll("[data-operator-delivery=confirmed]")).toHaveLength(1);
     expect(host.querySelector("[data-delivery-evidence]")?.textContent).toContain("Claude");
     expect(host.querySelector("[data-outbox-check], [data-outbox-operation-retry]")).toBeNull();
-    expect(methods).toEqual(Array(5).fill("GET key-1213"));
+    expect(methods).toEqual(Array(9).fill("GET key-1213"));
   } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
+});
+
+/* The queue hands the next turn to the oldest waiting message, so «interrupt
+   and send» is offered there only: on a later message it would release an
+   earlier one, and a second press would stop that message's own turn. */
+test("only the oldest waiting message offers the interrupt, and pressing it interrupts once", async () => {
+  const { OperatorMessageRow } = await import("./OperatorMessageRow");
+  const original = globalThis.fetch;
+  const conversationId = "conversation_queue_head";
+  const states: Record<string, object> = { "key-first": { state: "accepted", wait: "awaiting-turn" }, "key-second": { state: "accepted", wait: "awaiting-turn" } };
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    const keys = url.searchParams.getAll("submissionId"), operations = url.searchParams.getAll("operationId");
+    return Response.json({ operatorMessages: keys.map((submissionId, index) => ({ conversationId, submissionId,
+      operationId: operations[index], ...states[submissionId] })) });
+  }) as typeof fetch;
+  let interrupts = 0;
+  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {}, async onInterruptQueue() { interrupts++; } };
+  const queued = (id: string, at: number) => entry({ id, at, operationId: `${id}-op`, deliveryReceipt: {
+    operationId: `${id}-op`, idempotencyKey: id, conversationId, kind: "send", status: "queued",
+    resend: "not-needed", at: new Date(at).toISOString(), revision: 1,
+  } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  /* The later message is drawn first, so order on screen cannot decide it. */
+  const rows = [queued("key-second", SUBMITTED_AT + 1_000), queued("key-first", SUBMITTED_AT)];
+  const offered = () => [...host.querySelectorAll("[data-outbox-interrupt]")].map(button => button.getAttribute("data-outbox-interrupt"));
+  try {
+    await act(async () => root.render(<>{rows.map(row => <OperatorMessageRow key={row.id} conversationId={conversationId}
+      submissionId={row.id} entry={row} canonical={null} actions={actions} />)}</>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(host.querySelectorAll("[data-waiting-turn]")).toHaveLength(2);
+    expect(offered()).toEqual(["key-first"]);
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-interrupt=key-first]")!.click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(interrupts).toBe(1);
+    /* The turn the interrupt ended handed itself to the first message. */
+    states["key-first"] = { state: "confirmed", proof: "claude-input" };
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-interrupt=key-first]")?.click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(interrupts).toBe(1);
+    expect(offered()).toEqual(["key-second"]);
+  } finally { await act(async () => root.unmount()); host.remove(); globalThis.fetch = original; }
 });
 
 test("a revision change keeps the last reported state drawn until the new answer arrives", async () => {
@@ -739,3 +795,42 @@ test("a revision change keeps the last reported state drawn until the new answer
     globalThis.fetch = original;
   }
 });
+
+test("a team member's failed message names that member, and its retry stays on the original key", async () => {
+  const { OperatorMessageRow } = await import("./OperatorMessageRow");
+  const { MessageProvenanceProvider, provenanceLookupFor } = await import("@/components/feed/messageProvenance");
+  const original = globalThis.fetch;
+  const conversationId = "conversation_peer", submissionId = "key-peer";
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    return Response.json({ operatorMessages: [{ conversationId, submissionId, operationId: url.searchParams.get("operationId") ?? undefined,
+      state: "lost", proof: "journal-fence" }] });
+  }) as typeof fetch;
+  const peer = { memberId: "m_peer", name: "Member B", color: "teal", initials: "MB" } as const;
+  const lookup = provenanceLookupFor({ senders: { [submissionId]: peer } }, []);
+  const retried: string[] = [];
+  const failed = entry({ id: submissionId, state: "failed", operationId: "peer-op", deliveryReceipt: {
+    operationId: "peer-op", idempotencyKey: submissionId, conversationId, kind: "send", status: "failed",
+    resend: "safe", at: new Date(SUBMITTED_AT).toISOString(), revision: 2,
+  } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<MessageProvenanceProvider value={lookup}>
+      <OperatorMessageRow conversationId={conversationId} submissionId={submissionId} entry={failed} canonical={null}
+        actions={{ onCancel() {}, onRetry() {}, onRetryOperation(e) { retried.push(`${e.id}:${messageRowOperationIdOf(e)}`); } }} />
+    </MessageProvenanceProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(host.querySelector("[data-operator-delivery=lost]")).not.toBeNull();
+    const sender = host.querySelector("[data-message-sender]");
+    expect(sender?.getAttribute("data-message-sender")).toBe("m_peer");
+    expect(sender?.textContent).toBe("Member B");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-operation-retry]")!.click());
+    expect(retried).toEqual(["key-peer:peer-op"]);
+  } finally { await act(async () => root.unmount()); host.remove(); globalThis.fetch = original; }
+});
+
+function messageRowOperationIdOf(value: { operationId?: string; deliveryReceipt?: { operationId: string } }) {
+  return value.operationId ?? value.deliveryReceipt?.operationId ?? null;
+}
