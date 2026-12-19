@@ -3,7 +3,7 @@
     "face": "5.6-Sol · High",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -12,7 +12,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -109,7 +127,7 @@
     "face": "5.6-Sol · High",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -118,7 +136,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -215,7 +251,7 @@
     "face": "5.6-Sol · Високі",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -224,7 +260,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -321,7 +375,7 @@
     "face": "5.6-Sol · Високі",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -330,7 +384,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -427,7 +499,7 @@
     "face": "5.6-Sol · High",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -436,7 +508,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -533,7 +623,7 @@
     "face": "5.6-Sol · High",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -542,7 +632,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -639,7 +747,7 @@
     "face": "5.6-Sol · Високі",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -648,7 +756,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -745,7 +871,7 @@
     "face": "5.6-Sol · Високі",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -754,7 +880,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -851,7 +995,7 @@
     "face": "5.6-Sol · high",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -860,7 +1004,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -957,7 +1119,7 @@
     "face": "5.6-Sol · high",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -966,7 +1128,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1063,7 +1243,7 @@
     "face": "5.6-Sol · high",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1072,7 +1252,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1169,7 +1367,7 @@
     "face": "5.6-Sol · high",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1178,7 +1376,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1275,7 +1491,7 @@
     "face": "6.1-Terra · Ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1284,7 +1500,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1372,7 +1606,7 @@
     "face": "6.1-Terra · Ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1381,7 +1615,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1469,7 +1721,7 @@
     "face": "6.1-Terra · Ультра",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1478,7 +1730,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1566,7 +1836,7 @@
     "face": "6.1-Terra · Ультра",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1575,7 +1845,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1663,7 +1951,7 @@
     "face": "6.1-Terra · Ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1672,7 +1960,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1760,7 +2066,7 @@
     "face": "6.1-Terra · Ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1769,7 +2075,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1857,7 +2181,7 @@
     "face": "6.1-Terra · Ультра",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1866,7 +2190,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1954,7 +2296,7 @@
     "face": "6.1-Terra · Ультра",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -1963,7 +2305,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2051,7 +2411,7 @@
     "face": "6.1-Terra · ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2060,7 +2420,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2148,7 +2526,7 @@
     "face": "6.1-Terra · ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2157,7 +2535,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2245,7 +2641,7 @@
     "face": "6.1-Terra · ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2254,7 +2650,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2342,7 +2756,7 @@
     "face": "6.1-Terra · ultra",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2351,7 +2765,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2439,7 +2871,7 @@
     "face": "6-Luna · Max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2448,7 +2880,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2527,7 +2977,7 @@
     "face": "6-Luna · Max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2536,7 +2986,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2615,7 +3083,7 @@
     "face": "6-Luna · Максимальні",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2624,7 +3092,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2703,7 +3189,7 @@
     "face": "6-Luna · Максимальні",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2712,7 +3198,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2791,7 +3295,7 @@
     "face": "6-Luna · Max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2800,7 +3304,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2879,7 +3401,7 @@
     "face": "6-Luna · Max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2888,7 +3410,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2967,7 +3507,7 @@
     "face": "6-Luna · Максимальні",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -2976,7 +3516,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3055,7 +3613,7 @@
     "face": "6-Luna · Максимальні",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3064,7 +3622,25 @@
         "width": 226
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 28,
+        "width": 226
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3143,7 +3719,7 @@
     "face": "6-Luna · max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3152,7 +3728,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3231,7 +3825,7 @@
     "face": "6-Luna · max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3240,7 +3834,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3319,7 +3931,7 @@
     "face": "6-Luna · max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3328,7 +3940,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3407,7 +4037,7 @@
     "face": "6-Luna · max",
     "models": [
       {
-        "text": "GPT-6-Astra",
+        "text": "GPT-6.3-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,
@@ -3416,7 +4046,25 @@
         "width": 366
       },
       {
-        "text": "GPT-6.1-Sol",
+        "text": "GPT-6.2-Sol",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6.2-Astra",
+        "checked": false,
+        "lines": 1,
+        "clipped": false,
+        "inView": true,
+        "height": 44,
+        "width": 366
+      },
+      {
+        "text": "GPT-6-Astra",
         "checked": false,
         "lines": 1,
         "clipped": false,

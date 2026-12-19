@@ -11,7 +11,7 @@ import { X } from "@/components/icons";
 import type { StageSlot } from "@/components/scheme/layout";
 import { engineTintOf } from "@/components/utils";
 import { isEngineEffort } from "@/lib/agent/efforts";
-import { ENGINE_MODELS } from "@/lib/agent/models";
+import { ENGINE_MODELS, modelForLaunch } from "@/lib/agent/models";
 import type { FlowEngine } from "@/lib/flows/types";
 import { useLocale } from "@/lib/i18n";
 import type { PatchPipelineRequest, Pipeline, PipelineRoleId } from "@/lib/pipelines/types";
@@ -107,7 +107,9 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
      a stage's config at its first attempt (same guard as the builder panel). */
   const editable = interactive && stageConfigurable(pipeline, stage.id);
 
-  const effectiveModel = stage.effectiveRole.model ?? "";
+  /* A stage saved on a retired model launches on its replacement, so the
+     controls show and compare against the model the stage will run. */
+  const effectiveModel = modelForLaunch(stage.effectiveRole.engine, stage.effectiveRole.model ?? "");
   const effectiveEffort = stage.effectiveRole.effort ?? "";
   const [engine, setEngine] = useState<FlowEngine>(stage.effectiveRole.engine);
   /* The stage's runtime draft rides the SAME RuntimeControlsView the live
