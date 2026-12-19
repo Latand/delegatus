@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:delegatus:relay:v1",
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "OwnerHistoryCursor": {
+      "type": "string",
+      "maxLength": 62,
+      "pattern": "^(?:[1-9][0-9]{0,9}|h1\\.[A-Za-z0-9_-]{59})$",
+      "description": "An opaque continuation up to 62 characters. Queries with any of since, since_message_id, order, message_thread_id or changed_since use h1. continuations. Other queries use decimal message IDs."
+    },
+    "OwnerHistoryGroups": {
+      "type": "object",
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "chat_id": {
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "present_targets": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Id"
+                },
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "chat_id",
+              "title",
+              "present_targets"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "groups"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryMessage": {
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "type": "integer"
+        },
+        "sent_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "edited_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "author": {
+          "type": "object",
+          "properties": {
+            "user_id": {
+              "type": "integer"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "user_id",
+            "name",
+            "username"
+          ],
+          "additionalProperties": false
+        },
+        "from_assistant": {
+          "type": "boolean"
+        },
+        "thread_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reply_to_message_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "media": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 1000
+                },
+                "file_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                },
+                "mime_type": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 100
+                },
+                "size": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "duration": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "width": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "height": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "fetch": {
+                  "description": "Eligibility from stored media and group binding. Download checks live membership and upstream availability.",
+                  "enum": [
+                    "available",
+                    "too_large",
+                    "protected",
+                    "unsupported_kind",
+                    "unavailable"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "description"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "change": {
+          "$ref": "#/$defs/OwnerHistoryChange",
+          "description": "Present only in change mode; kind is new or edited."
+        }
+      },
+      "required": [
+        "message_id",
+        "sent_at",
+        "author",
+        "from_assistant",
+        "thread_id",
+        "reply_to_message_id",
+        "text",
+        "media",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryChange": {
+      "type": "object",
+      "description": "A change Celestia recorded. new: a message Celestia stored. edited: an edit Telegram reported for a received message that Celestia saved. deleted: a stored row Celestia marked deleted. Never reported: deletions by users or other admins in Telegram (no Bot API update), Celestia deletions that skip the deletion marker (the row stays new with content), edits of Celestia's own messages (stored text is replaced without an edit record, so the item stays new at its original time), and rows removed by retention. Re-reading a window with the other modes recovers only the current stored text of Celestia's own edited messages. Unrecorded deletions cannot be discovered through either mode: the row stays stored with its content and both keep returning it. oldest_stored_at is the earliest stored row that is neither deleted nor a system notice and carries no retention boundary; a message missing from a later re-read may have been removed by retention or marked deleted by Celestia, and absence alone cannot tell them apart. A deleted tombstone from change mode is the positive evidence of a recorded deletion.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "new",
+            "edited",
+            "deleted"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "UTC change time: the latest of Celestia's write time of the message or of its last tracked edit, Celestia's deletion time and the Telegram edit time (whole seconds). Messages stored before Celestia recorded write times use their Telegram send time in place of the write time."
+        }
+      },
+      "required": [
+        "kind",
+        "at"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryTombstone": {
+      "type": "object",
+      "description": "Change mode only: a stored message that Celestia recorded as deleted. Carries no text, media or author.",
+      "properties": {
+        "message_id": {
+          "type": "integer"
+        },
+        "sent_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "thread_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "change": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/OwnerHistoryChange"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "deleted"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "message_id",
+        "sent_at",
+        "thread_id",
+        "change"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryPage": {
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Start of the calendar window, or the UTC timestamp bound when both dates are omitted. An ID-only bound with both dates omitted uses 0001-01-01T00:00:00+00:00 for the start. In change mode, changed_since in UTC."
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Exclusive calendar window end, or the first request's current UTC time when using a lower bound with both dates omitted. In change mode, this response's read time; it is informational and the cursor carries no end bound."
+        },
+        "oldest_stored_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OwnerHistoryMessage"
+              },
+              {
+                "$ref": "#/$defs/OwnerHistoryTombstone"
+              }
+            ]
+          }
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerHistoryCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opaque continuation, or null at the end. Requests using the original query parameters receive a legacy decimal cursor."
+        }
+      },
+      "required": [
+        "chat_id",
+        "title",
+        "timezone",
+        "start",
+        "end",
+        "oldest_stored_at",
+        "messages",
+        "next_cursor"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
