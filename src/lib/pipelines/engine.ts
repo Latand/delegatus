@@ -7917,7 +7917,10 @@ export function interruptedTurnRecoveryParkDetail(step: "termination" | "reserva
 
 /** The turn evidence a replacement was decided on. `cut` marks a turn a
     recorded restart cut, which is replaced whatever shape the cut left it in. */
-type InterruptedTurnEvidence = { kind: "idle" | "dead" | "stalled"; restarted: boolean; cut?: boolean };
+/** `orphaned`: the delivery layer named this turn's host an orphan (its owner
+    gone with the release) and its stop time has passed, so what that host wrote
+    after the cut is the orphan's own work, which no prompt reached. */
+type InterruptedTurnEvidence = { kind: "idle" | "dead" | "stalled"; restarted: boolean; cut?: boolean; orphaned?: boolean };
 
 /** What the lane says when the automatic replacement is interrupted in the
     boot that created it. The words describe the replacement's own
@@ -8045,7 +8048,7 @@ async function replaceInterruptedStageAttempt(
   if (await cancelForOperatorPrompt(before)) return true;
   if (restartCutHoldsStageRecovery(attempt, ports)) return true;
   if (attempt.report || attempt.providerWait?.retryCancelled || newerExternalProviderPrompt(attempt, before)
-    || interruption.cut && before && !await restartCutOf(attempt, before, ports)) return false;
+    || interruption.cut && !interruption.orphaned && before && !await restartCutOf(attempt, before, ports)) return false;
   /* A second interruption in the same boot keeps the bounded recovery policy.
      Each new service boot or recorded deploy cut owes its own replacement. */
   if (previous?.bootId === bootId) {
@@ -8137,7 +8140,7 @@ async function replaceInterruptedStageAttempt(
   if (attempt.report || attempt.providerWait?.retryCancelled || newerExternalProviderPrompt(attempt, latest)
     || (!interruption.cut && providerRecoveryOwnsTurn(attempt, latest)) || attempt.state !== "running") return false;
   if (interruption.cut
-    ? !await restartCutOf(attempt, latest, ports)
+    ? !interruption.orphaned && !await restartCutOf(attempt, latest, ports)
     : latest?.turn !== "busy" || latest.launchOnly || (!ended && (latest.lastRecordAt ?? null) !== lastRecordAt)) {
     return false;
   }
@@ -8412,7 +8415,7 @@ async function continueRestoredClaudeStage(
       && (!durable.snapshot || stageTurnEvidenceCurrent(durable) === true) && !durable.hasUndatedExternalPrompt
       && !durable.prompts?.some(prompt => prompt.origin === "external" && prompt.ts <= 0) && !external(durable);
     if (!recovery.acceptedAt && !outstanding && evidenceAdmitsRetry
-      && await recoverRestartCutStage(pipeline, stage, attempt, durable, ports, persist)) return true;
+      && await recoverRestartCutStage(pipeline, stage, attempt, durable, ports, persist, orphanStopDue())) return true;
     if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore("no stage report arrived after the restart");
     recovery.count += 1;
@@ -8504,6 +8507,7 @@ async function continueRestoredClaudeStage(
 async function recoverRestartCutStage(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   durable: StageTurnEvidence | null | undefined, ports: PipelinePorts, persist: () => void | Promise<void>,
+  orphaned = false,
 ): Promise<boolean> {
   /* The restart's recorded cut takes precedence over a saved provider wait.
      Keep that wait until termination is confirmed and the replacement is
@@ -8511,7 +8515,7 @@ async function recoverRestartCutStage(
   const epoch = await ports.runtimeHostEpoch?.() ?? "unknown";
   const bootId = `${ports.restartRecoveryBootId?.() ?? PIPELINE_RECOVERY_BOOT_ID}:${epoch}`;
   return replaceInterruptedStageAttempt(pipeline, stage, attempt, ports, persist, bootId, durable?.lastRecordAt ?? null,
-    { kind: "dead", restarted: true, cut: true });
+    { kind: "dead", restarted: true, cut: true, ...(orphaned ? { orphaned } : {}) });
 }
 
 /** Restart and stall recovery share the same durable evidence and identity
@@ -20404,7 +20408,14 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
   if (!generation || generation.engine !== attempt.effectiveRole.engine
     || generation.sessionId !== attempt.sessionId || generation.agentPath !== attempt.agentPath) return null;
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
-  if (receipt && (receipt.currentGeneration === false || receipt.conversationId !== attempt.conversationId
+  /* Structured recovery of the same session (a send that resumed the host
+     after the park) reserves its own launch, so the original receipt stops
+     naming the current host operation while the conversation, its session and
+     its transcript stay this attempt's. That agent's late report still counts
+     (2026-12-19: a seat's send resumed a parked stage, the agent finished and
+     its report was refused as settled). A retry claim still refuses it. */
+  const recoveredSameSession = kind === "restore" && receipt?.currentGeneration === false && !receipt.retryClaimId;
+  if (receipt && ((receipt.currentGeneration === false && !recoveredSameSession) || receipt.conversationId !== attempt.conversationId
     || receipt.sessionId !== attempt.sessionId)) return null;
   return kind;
 }

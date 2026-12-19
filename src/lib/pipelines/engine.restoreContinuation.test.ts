@@ -634,14 +634,26 @@ test.each(["gone", "gone on dead row", "cleared host exits", "unknown at reset",
   } finally { await r.f.end(); }
 });
 
-test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
+test.each(["legacy timeout", "successor", "other park", "generation changed during report",
+  "host recovered by a later send", "launch claimed for retry"] as const)(
   "a resumed report checks the persisted restore timeout and current owner (%s)", async scenario => {
     const r = await restoredStage();
     try {
       const lane = await parkAtRestoreDeliveryDeadline(r);
       const run = lane.runs[0]!;
       const attempt = run.attempts[0]!;
-      if (scenario === "legacy timeout") {
+      if (scenario === "host recovered by a later send" || scenario === "launch claimed for retry") {
+        /* 2026-12-19: a send resumed the parked stage's host through structured
+           recovery, which reserves its own launch, so the stage's own receipt no
+           longer names the current host operation. */
+        const spawnReceipt = r.ports.spawnReceipt;
+        r.ports.spawnReceipt = launchId => launchId !== attempt.launchId ? spawnReceipt(launchId) : {
+          ...(spawnReceipt(launchId) ?? { state: "completed", launchId, conversationId: attempt.conversationId!,
+            sessionId: attempt.sessionId ?? null, transcript: attempt.agentPath ?? null, paneId: null }),
+          currentGeneration: false,
+          ...(scenario === "launch claimed for retry" ? { retryClaimId: `${lane.id}:build:${launchId}` } : {}),
+        };
+      } else if (scenario === "legacy timeout") {
         attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
       } else if (scenario === "successor") {
         run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" });
@@ -654,7 +666,7 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
       const before = loadPipelines();
       const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
         { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
-      if (scenario === "legacy timeout") {
+      if (scenario === "legacy timeout" || scenario === "host recovered by a later send") {
         expect(report.report?.verdict.status).toBe("pass");
       } else {
         expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
@@ -1167,5 +1179,49 @@ test("2026-12-19 case: an orphaned host still holding an open turn past its stop
     await tickPipelines([], r.ports);
     expect(resumes).toBe(2);
     expect(loadPipelines()[0]!.state).toBe("running");
+  } finally { await r.f.end(); }
+});
+
+test("2026-12-19 follow-up: a stopped orphan whose host recovery never establishes a deliverable host retries the stage", async () => {
+  const r = await restoredStage();
+  try {
+    const worktree = loadPipelines()[0]!.worktreeDir;
+    const stopAt = new Date(Date.parse(r.ports.now()) + 60_000).toISOString();
+    let resumes = 0;
+    r.ports.resumeSeveredTurn = async input => {
+      if (input.continuationAllowed && !await input.continuationAllowed()) return false;
+      resumes++;
+      if (Date.parse(r.ports.now()) < Date.parse(stopAt)) {
+        input.onRefused?.(`automatic continuation unavailable: host recovery failed: the orphaned host still has in-flight work (an open turn); it is stopped at ${stopAt} unless it settles first`,
+          "refused", { code: CONTINUATION_ORPHAN_GRACE_CODE, retryAt: stopAt });
+      } else {
+        input.onRefused?.("conversation host was reclaimed; automatic resume did not establish a deliverable host", "refused");
+      }
+      return false;
+    };
+    await tickPipelines([], r.ports);
+    // The orphan wrote its own tool work after the cut, then was stopped.
+    r.advance(30_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test", content: [
+      { type: "tool_use", id: "orphan-command", name: "Bash", input: { command: "long check" } },
+    ] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    r.advance(31_000);
+    await tickPipelines([], r.ports);
+    expect(resumes).toBeGreaterThanOrEqual(2);
+    let lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    expect(lane.stateDetail).toContain("did not establish a deliverable host");
+    expect(lane.runs[0]!.attempts).toHaveLength(1);
+    // No host ever takes it: by the deadline the controller retries the stage itself.
+    r.advance(WAIT);
+    await tickPipelines([], r.ports);
+    lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    expect(lane.runs[0]!.attempts.map(attempt => attempt.state)).toEqual(["failed", "running"]);
+    expect(lane.runs[0]!.attempts[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "restart" });
+    expect(lane.worktreeDir).toBe(worktree);
+    expect(r.sends).toEqual([]);
   } finally { await r.f.end(); }
 });
