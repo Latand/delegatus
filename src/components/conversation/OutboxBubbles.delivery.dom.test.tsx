@@ -650,7 +650,8 @@ test("operator delivery evidence follows adoption and a late check only reads th
     methods.push([init?.method ?? "GET", url.searchParams.get("submissionId")].join(" "));
     return Response.json({ operatorMessages: [{ conversationId, submissionId, operationId: url.searchParams.get("operationId") ?? undefined, ...reading }] });
   }) as typeof fetch;
-  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {} };
+  let interrupts = 0;
+  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {}, async onInterruptQueue() { interrupts++; } };
   const draw = (canonical: boolean) => act(async () => root.render(<OperatorMessageRow conversationId={conversationId}
     entry={canonical ? null : local} submissionId={submissionId} actions={actions}
     canonical={canonical ? { text: local.text } : null} />));
@@ -665,6 +666,15 @@ test("operator delivery evidence follows adoption and a late check only reads th
     await draw(true);
     expect(host.querySelector("[data-message-row]")).toBe(node);
     expect(host.querySelector("[data-operator-delivery=accepted]")).not.toBeNull();
+    expect(host.querySelector("[data-waiting-turn]")).not.toBeNull();
+    expect(host.querySelector("[data-outbox-status]")?.closest(".sr-only")).not.toBeNull();
+    const interrupt = () => host.querySelector<HTMLButtonElement>("[data-outbox-interrupt]")!;
+    await act(async () => interrupt().click());
+    expect(interrupts).toBe(1);
+    reading = { state: "confirmed", proof: "claude-input" };
+    await act(async () => interrupt().click());
+    expect(interrupts).toBe(1);
+    expect(interrupt()).toBeNull();
     reading = { state: "unknown" };
     await draw(false);
     reading = { state: "confirmed", proof: "claude-input" };
@@ -672,7 +682,7 @@ test("operator delivery evidence follows adoption and a late check only reads th
     expect(host.querySelectorAll("[data-operator-delivery=confirmed]")).toHaveLength(1);
     expect(host.querySelector("[data-delivery-evidence]")?.textContent).toContain("Claude");
     expect(host.querySelector("[data-outbox-check], [data-outbox-operation-retry]")).toBeNull();
-    expect(methods).toEqual(Array(5).fill("GET key-1213"));
+    expect(methods).toEqual(Array(9).fill("GET key-1213"));
   } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
 });
 

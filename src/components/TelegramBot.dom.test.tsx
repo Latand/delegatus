@@ -165,13 +165,20 @@ test("switching on a chat with no alias adopts the suggested one in a single sav
   expect(saves).toEqual([["700000303", "person-a", true]]);
 });
 
+test("a Cyrillic chat can be enabled without typing any alias", async () => {
+  const { saves, section } = await mount();
+  await openChat(section, "-1000000000505");
+  await act(async () => switchOf(section).click());
+  expect(saves).toEqual([["-1000000000505", "chat-g1000000000505", true]]);
+});
+
 test("an alias typed for a chat that suggests none, then the switch, is one save that allows posting", async () => {
   const { saves, section } = await mount();
   await openChat(section, "-1000000000505");
   const input = fieldFor(section, "Реліз")!;
   const button = switchOf(section);
-  expect(button.disabled).toBe(true);
-  expect(section.textContent).toContain("Set an alias to allow posting");
+  expect(button.disabled).toBe(false);
+  expect(section.textContent).toContain("Optional");
   await type(input, "Release");
   expect(button.disabled).toBe(false);
   await tapAfterTyping(input, button);

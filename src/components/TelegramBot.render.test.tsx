@@ -134,7 +134,7 @@ test("a chat's page: its switch, the alias only where posting is on, a visibilit
   const html = chatPage(connected());
   expect(html).toContain('role="switch" aria-checked="true" aria-label="Agents may post"');
   expect(html).toContain('value="team-reports"');
-  expect(html).not.toContain("Set an alias to allow posting");
+  expect(html).not.toContain("Optional");
   expect(html).toContain("Weekly report writer");
   expect(html).toContain("Sees all messages: admin here");
   expect(html.match(/Sees all messages/g)).toHaveLength(1);
@@ -199,12 +199,12 @@ test("a rejected token shows the key row with an amber dot in place of a field",
   expect(html).not.toMatch(/<input[^>]*type="password"/);
 });
 
-test("a chat whose title suggests no alias shows the field while off and says it needs one", () => {
+test("a chat whose title suggests no alias offers an optional override", () => {
   const html = chatPage(connected({ chats: [chat({ chatId: "-1000000000505", title: "Реліз", type: "group" })] }), "-1000000000505");
   expect(html).toContain('aria-label="Alias agents use: Реліз"');
-  expect(html).toContain("Set an alias to allow posting");
+  expect(html).toContain("Optional");
   expect(html).toMatch(/<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*aria-label="Agents may post"[^>]*>/);
-  expect(html.match(/<button[^>]*data-telegram-chat-switch[^>]*>/)?.[0] ?? "").toContain('disabled=""');
+  expect(html.match(/<button[^>]*data-telegram-chat-switch[^>]*>/)?.[0] ?? "").not.toContain('disabled=""');
 });
 
 test("with privacy mode off, a group that still needs the bot re-added says so, and the rest say nothing", () => {

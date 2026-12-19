@@ -269,12 +269,21 @@ test("the terminal action copies a command and says so, in both locales", () => 
   }
 });
 
+test("the running host keeps a manual interrupt while the board still says idle", async () => {
+  const { host, root } = await mount({ working: true });
+  try {
+    await settle(() => root.render(<ConversationComposer file={file(false)} />));
+    expect(host.querySelector("[data-composer-interrupt]")).not.toBeNull();
+  } finally { flushSync(() => root.unmount()); }
+});
+
 test("three failed sends are one chip in the bottom row; the list waits behind it and opens above the field", async () => {
   const { host, root } = await mount({ receipts: THREE_UNDELIVERED });
   try {
     const chip = rowControls(host)!.querySelector<HTMLButtonElement>("[data-receipts-chip]");
     expect(chip).not.toBeNull();
-    expect(chip!.textContent).toContain(translate("en", "runtime.receipt.chip", { count: 3 }));
+    expect(chip!.querySelector(".sr-only")?.textContent).toContain(translate("en", "runtime.receipt.chip", { count: 3 }));
+    expect(chip!.className).not.toContain("text-danger");
     expect(chip!.getAttribute("aria-expanded")).toBe("false");
     /* Nothing above the field: the list and the region it would take are hidden. */
     const stack = host.querySelector("[data-runtime-receipt-stack]")!;
@@ -484,12 +493,11 @@ test("an unconfirmed delivery says so in the open list and on the chip, once, in
     const { host, root } = await mount({ receipts: ONE_UNCONFIRMED });
     try {
       const chip = rowControls(host)!.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
-      /* The chip is yellow because the fate is unknown, so its words say that
-         too instead of claiming the message was not delivered. */
+      /* The neutral counter retains an accessible label for uncertain receipts. */
       expect(chip.textContent).toContain(translate(locale, "runtime.receipt.chipUnconfirmed", { count: 1 }));
       expect(chip.textContent).not.toContain(translate(locale, "runtime.receipt.chip", { count: 1 }));
       expect(chip.getAttribute("aria-label")).toBe(translate(locale, "runtime.receipt.chipUnconfirmedAria", { count: 1 }));
-      expect(chip.className).toContain("text-warning");
+      expect(chip.className).toContain("text-secondary");
 
       await settle(() => chip.click());
       const card = host.querySelector<HTMLElement>("[data-runtime-receipt-stack] [data-delivery-check-card]")!;

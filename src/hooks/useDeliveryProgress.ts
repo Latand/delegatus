@@ -173,6 +173,7 @@ interface MessageWatch {
   operationId?: string;
   value: OperatorMessageState;
   pending?: symbol;
+  retries?: number;
   listeners: Set<() => void>;
 }
 
@@ -231,6 +232,18 @@ function queryMessages(rows: MessageWatch[], poll = false) {
           if (!row.listeners.size || row.pending !== request) continue;
           row.pending = undefined;
           const matches = messages.filter(m => m?.conversationId === conversation && m.submissionId === row.key && m.operationId === row.operationId);
+          // A missed read cannot revoke an arrival. Retry a missing batch
+          // twice, bounded even when the transport remains unavailable.
+          if (!matches.length && messages.length === 0 && (row.retries ?? 0) < 2) {
+            row.retries = (row.retries ?? 0) + 1;
+            const previous = row.retries;
+            setTimeout(() => {
+              if (row.listeners.size && !row.pending && row.retries === previous) queryMessages([row]);
+            }, previous * DELIVERY_PROGRESS_POLL_MS);
+            continue;
+          }
+          if (matches.length) row.retries = 0;
+          if (!matches.length && row.value.state === "confirmed") continue;
           row.value = matches.length === 1 ? parseOperatorState(matches[0]) : unconfirmed;
           remember(row);
           if (poll && matches.length === 1 && row.value.state === "unknown") closed.push(row);
@@ -278,6 +291,21 @@ export function useOperatorMessage(conversation: string | undefined, key: string
           }
         };
       },
+      async stillWaiting() {
+        const row = watched.get(identity);
+        if (!row || !conversation || !key) return false;
+        const params = new URLSearchParams({ conversationId: conversation, submissionId: key, poll: "1" });
+        if (operationId) params.set("operationId", operationId);
+        try {
+          const response = await fetch(`/api/runtime/delivery-progress?${params}`, { cache: "no-store", signal: AbortSignal.timeout(6000) });
+          if (!response.ok || watched.get(identity) !== row) return false;
+          const body = await response.json() as { operatorMessages?: OperatorMessage[] };
+          const result = body.operatorMessages?.[0];
+          return watched.get(identity) === row && row.value.state === "accepted" && row.value.wait === "awaiting-turn"
+            && body.operatorMessages?.length === 1 && result?.conversationId === conversation && result.submissionId === key
+            && result.operationId === operationId && result.state === "accepted" && result.wait === "awaiting-turn";
+        } catch { return false; }
+      },
       check() {
         const row = watched.get(identity);
         if (row) queryMessages([row]);
@@ -286,5 +314,5 @@ export function useOperatorMessage(conversation: string | undefined, key: string
         ?? (conversation && key ? answered.get(answerKey(conversation, key)) : undefined) ?? unconfirmed,
     };
   }, [conversation, key, revision, operationId]);
-  return { delivery: useSyncExternalStore(selection.subscribe, selection.read, () => unconfirmed), check: selection.check };
+  return { delivery: useSyncExternalStore(selection.subscribe, selection.read, () => unconfirmed), check: selection.check, stillWaiting: selection.stillWaiting };
 }

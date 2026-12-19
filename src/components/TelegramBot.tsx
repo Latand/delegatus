@@ -60,7 +60,7 @@ const roomyButton = "min-h-9 shrink-0 rounded-control border border-border bg-ca
  * A chat's posting switch and alias, shared by every surface that draws a chat.
  * Switching on a chat with no alias adopts the one suggested from its title, so
  * allowing a chat is one tap. The field appears once posting is on, to rename,
- * or while off when the title suggests nothing.
+ * or as an optional override when the title has no usable slug.
  */
 export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: string, alias: string, postAllowed: boolean) => void) {
   const saved = chat.alias ?? "";
@@ -78,7 +78,7 @@ export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: strin
   const draft = alias.trim().toLowerCase();
   const suggestion = suggestChatAlias(chat.title);
   const posting = chat.postAllowed && saved !== "";
-  const adopt = draft || suggestion;
+  const adopt = draft || suggestion || `chat-${chat.chatId.replace(/^-/, "g")}`;
   const showField = (chat.member || posting) && (posting || suggestion === "");
   const toggle = () => {
     if (posting) onSave(chat.chatId, validChatAlias(draft) ? draft : saved, false);

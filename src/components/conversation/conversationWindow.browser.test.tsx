@@ -8202,7 +8202,7 @@ describe("operator delivery evidence", () => {
           expect(await page.locator("[data-outbox-operation-retry]").count()).toBe(1);
           for (const index of [2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
           await page.locator("[data-outbox-check]").click();
-          await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ timeout: 5000 });
+          await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
           expect(await page.locator("[data-method=GET]").count()).toBe(1);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }

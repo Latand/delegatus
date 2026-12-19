@@ -1137,14 +1137,12 @@ export function RuntimeComposerReceipts({
           if (!detailsOpen && isMobile) phoneFocus.current = "enter";
           setDetailsOpen((open) => !open);
         }}
-        className={`inline-flex shrink-0 items-center gap-1 rounded-control border px-2 text-label font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11 sm:h-7 ${
-          noticeUnknown ? "border-warning/45 bg-warning-soft text-warning" : "border-danger/45 bg-danger-soft text-danger"
-        }`}
+        title={t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}
+        className="inline-flex shrink-0 items-center gap-1 rounded-control px-2 text-label font-semibold text-secondary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11 sm:h-7"
       >
         <CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        {/* In a narrow composer row the count alone; the button's name keeps the words. */}
-        <span className="whitespace-nowrap tabular-nums @max-[36rem]:hidden">{t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}</span>
-        <span aria-hidden className="hidden tabular-nums @max-[36rem]:inline">{decisionCount}</span>
+        <span className="sr-only">{t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}</span>
+        <span aria-hidden className="tabular-nums">{decisionCount}</span>
         <ChevronRight className={`h-3 w-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-90" : "-rotate-90"}`} aria-hidden />
       </button>
       {behindChip ? statusRegion : null}
@@ -2654,8 +2652,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      composer mounted with no feed behind it is the only status surface there
      is, and must keep speaking for every one of them. */
   const rowOwnedKeys = useRenderedMessageRows(cardId);
+  const interruptibleTurn = structuredSession?.session.conversationId === cardId
+    && structuredSession.session.turn === "running" && caps.controls.stop.state === "enabled"
+    && !agentActions.stopBusy && !isRetiredRecipient && !slotBusy
+    ? structuredSession.session.activeTurnId ?? structuredSession.session.liveTurn?.turnId ?? null : null;
   const rowRecovery = useRef<{
     check?: (key: string) => void;
+    interruptQueue?: (turn: string) => Promise<void>;
     retryOperation?: (key: string) => void;
     discard?: (key: string) => void;
     editContext?: (key: string) => void;
@@ -2663,11 +2666,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   }>({});
   useEffect(() => publishMessageRowRecovery(cardId, {
     check: (key) => rowRecovery.current.check?.(key),
+    interruptQueue: interruptibleTurn ? async () => rowRecovery.current.interruptQueue?.(interruptibleTurn) : undefined,
     retryOperation: (key) => rowRecovery.current.retryOperation?.(key),
     discard: (key) => rowRecovery.current.discard?.(key),
     editContext: (key) => rowRecovery.current.editContext?.(key),
     takeBack: (key) => rowRecovery.current.takeBack?.(key),
-  }), [cardId]);
+  }), [cardId, interruptibleTurn]);
   const displayedRuntimeReceiptsRef = useRef(displayedRuntimeReceipts);
   useLayoutEffect(() => {
     displayedRuntimeReceiptsRef.current = displayedRuntimeReceipts;
@@ -5031,6 +5035,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
    * runtime and reconciles the same key. Nothing here sends a message.
    */
   rowRecovery.current = {
+    interruptQueue: async (turn) => {
+      if (interruptibleTurn === turn && !effectiveSendBlockedReason) await stopTurn();
+    },
     takeBack: (key) => {
       const entry = readOutbox(cardId).find((candidate) => candidate.id === key);
       if (!entry || entry.deliveryUncertain) return;
@@ -5788,7 +5795,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      phone surface reads (`chatState`), so the slot and the bar's meta line can
      never disagree about what the conversation is doing. Desktop passes no slot
      and keeps its plain send. */
-  const phoneState = chatState(file);
+  const phoneState = structuredSession?.session.turn === "running" ? "working" : chatState(file);
   const composerHasDraft = composer.hasText || attachments.images.length > 0 || attachments.files.length > 0;
   const slotKind = composerSlotKind({
     offline: runtimeOffline && !contextOffline,
@@ -6091,11 +6098,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       rowControls={rowControls}
       stopControl={stopControl}
       statusLine={phoneStatusLine}
-      /* The recovery row states a retained message's actual diagnostic, so the
-         generic timeout line is not repeated beside it. Without that row the
-         line is the only instruction and stays. */
-      composer={{ ...composer, status: payloadDiagnostics && composer.status && ([t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed")].includes(composer.status.text)
-        || displayedRuntimeReceipts.some(receipt => receipt.reason === composer.status!.text)) ? null : composer.status }}
+      composer={{ ...composer, status: composer.status && (
+        ((payloadDiagnostics || outbox.some(item => rowOwnedKeys.has(item.id) && (item.deliveryUncertain || item.state === "failed")))
+          && [t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed"), t("composer.admissionLookupUnknown"),
+            t("composer.admissionLookupRunning"), t("composer.admissionLookupNotExecuted")].includes(composer.status.text))
+        || (payloadDiagnostics && displayedRuntimeReceipts.some(receipt => receipt.reason === composer.status!.text))
+      ) ? null : composer.status }}
       placeholder={contextShown && !(isMobile && phonePlaceholder) ? t("composer.context.placeholder") : placeholder ?? (isMobile && phonePlaceholder
         ? phonePlaceholder
         : unresolvedOwnership
@@ -6286,6 +6294,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       imageDisabled={structuredImagesDisabled}
       imageDisabledReason={structuredImagesReason}
       sendPayloadAvailable={replayGenerationAvailable}
+      sendBlockOnMessage={reconcilingSend && !deadHostBlocksSend && !contextBlocked && !contextOffline
+        && outbox.some(item => rowOwnedKeys.has(item.id) && (item.deliveryUncertain || item.state === "delivering"))}
       sendDisabledReason={deadHostBlocksSend
         ? t("deadHost.sendBlocked")
         : contextBlocked
