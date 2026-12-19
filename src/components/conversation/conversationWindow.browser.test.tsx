@@ -8367,7 +8367,7 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
           const name = `${lang}-${device.name}-${theme}-${index + 1}-${state}`;
           const count = state === "waiting" || state === "interrupt" ? 0 : state === "one" ? 1 : 3;
           const { context, page, pageErrors } = await openFixture(browser,
-            `${served.base}?case=unconfirmed-delivery&lang=${lang}&count=${count}`,
+            `${served.base}?case=unconfirmed-delivery&lang=${lang}&count=${count}${state === "counter" ? "&long=1" : ""}`,
             { width: device.width, height: device.height }, theme, lang, "reduce", device.touch);
           const fail = (why: string) => failures.push(`${name}: ${why}`);
           try {
@@ -8385,7 +8385,12 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               await page.locator("[data-unconfirmed-indicator='unconfirmed-m3']").click();
               await open.waitFor();
             } else if (state === "counter") {
+              /* The reader has scrolled away: the counter brings the oldest
+                 message back, and its own scroll must not close the menu. */
+              await page.evaluate(() => { document.querySelector("[data-log-feed-scroller]")!.scrollTop = 0; });
+              await page.waitForTimeout(100);
               await page.locator("[data-unconfirmed-counter]").click();
+              await page.waitForTimeout(500);
               await page.locator(`${MENU}[data-message-menu-for='unconfirmed-m1-key']`).waitFor({ state: "visible" });
             } else if (state === "interrupt") {
               await page.locator("[data-waiting-turn]").click();

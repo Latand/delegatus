@@ -1961,7 +1961,10 @@ function UnconfirmedDeliveryFixture() {
   const settle = (receipt: RuntimeReceipt, next: Partial<RuntimeReceipt>) =>
     setReceipts((current) => current.map((candidate) => candidate.operationId === receipt.operationId
       ? { ...candidate, ...next, revision: candidate.revision + 1 } : candidate));
-  const history = [...copy.history.map(([kind, text]) => ({ kind, text })), ...delivered.map((text) => ({ kind: "user" as const, text }))];
+  /* `?long=1` repeats the earlier history, so the feed overflows at every
+     width and the counter has to scroll to the message it opens. */
+  const earlier = params.get("long") === "1" ? [...copy.history, ...copy.history, ...copy.history] : copy.history;
+  const history = [...earlier.map(([kind, text]) => ({ kind, text })), ...delivered.map((text) => ({ kind: "user" as const, text }))];
   const owed = receipts.filter((receipt) => receipt.status !== "delivered" && receipt.reason !== "delivery-discarded").length;
   const steps = ownStepsAt(history.filter((row) => row.kind === "user").length + owed + 1);
   return (
