@@ -538,6 +538,46 @@ for (const [kind, title] of [
   }
 }, 40_000);
 
+test.skipIf(process.platform !== "linux")("a wrapper whose command runs on the gate runner is no legacy holder for a local entrant", async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "entrant-stderr");
+  const env = { ...f.env, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", DELEGATUS_CPU_PRESSURE: "off", CPU_SLOT_RELEASE: release };
+  const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  try {
+    // An earlier admission arms the legacy holder scan; no slot is held now.
+    const first = await realExec("bash", f.command("first").slice(1), process.cwd(), env, { timeoutMs: 15_000 });
+    expect(first.code, first.stderr).toBe(0);
+    expect(f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last).not.toBeNull();
+    // The current wrapper, whose runner client keeps the command remote.
+    const routed = path.join(f.dir, "routed");
+    fs.mkdirSync(path.join(routed, "scripts", "gate-runner"), { recursive: true });
+    for (const name of ["gate-slot.sh", "cpu-admission.ts"]) fs.symlinkSync(path.resolve("scripts", name), path.join(routed, "scripts", name));
+    fs.writeFileSync(path.join(routed, "scripts", "gate-runner", "client.ts"), `import fs from "node:fs";
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-start\\n");
+      while (!fs.existsSync(process.env.CPU_SLOT_RELEASE)) await Bun.sleep(20);
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-end\\n");`);
+    pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", "exit 0"], routed,
+      { ...env, LLV_GATE_RUNNER: "fixture", NODE_ENV: "production" }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output() === "first\nremote-start\n", 10_000, () => new Error("routed wrapper did not start: " + output()));
+    pending.push(realExec("/bin/bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "local-entrant", ...f.command("entrant")],
+      process.cwd(), { ...env, CPU_SLOT_STDERR: stderr }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output().includes("entrant\n"), 10_000, () => new Error("local entrant did not start: " + log()));
+    expect(output()).toBe("first\nremote-start\nentrant\n");
+    expect(log()).not.toContain("legacy heavy commands");
+    fs.writeFileSync(release, "release");
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), JSON.stringify(results)).toEqual([0, 0]);
+    expect(output()).toBe("first\nremote-start\nentrant\nremote-end\n");
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled(pending);
+    f.close();
+  }
+}, 40_000);
+
 test.skipIf(process.platform !== "linux")("an aged gate respects the strictest active cap under sustained pressure", async () => {
   const f = fixture(), control = new AbortController();
   const pending: ReturnType<typeof realExec>[] = [];

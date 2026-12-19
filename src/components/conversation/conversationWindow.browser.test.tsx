@@ -8213,3 +8213,100 @@ describe("operator delivery evidence", () => {
     }
   }, 180_000);
 });
+
+describe("an acknowledged unconfirmed delivery leaves the composer chip", () => {
+  /*
+   * The `unconfirmed-acknowledged` fixture: the production composer bar and
+   * receipt list over two sends whose fate nobody confirmed, behind the
+   * «Unconfirmed: 2» chip in the pane's own slot. First a Discard whose repeats
+   * were refused: the row says so in its own sentence and keeps Discard. Then
+   * the settlement record's acknowledgement for one operation, then for the
+   * other: the chip counts one, then is gone. Readings go to
+   * `evidence/unconfirmed-acknowledged/frames.json`; frames to
+   * `$LLV_EVIDENCE_DIR/unconfirmed-acknowledged/` (or `.artifacts/`), which is
+   * not committed.
+   */
+  const VIEWPORTS = [
+    { name: "desktop-1440", width: 1440, height: 900, touch: false },
+    { name: "phone-390", width: 390, height: 844, touch: true },
+  ] as const;
+
+  browserTest("before, with a refused Discard, and after each acknowledgement, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "unconfirmed-acknowledged");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=unconfirmed-acknowledged&lang=${lang}`,
+          { width: viewport.width, height: viewport.height }, scheme, lang, "reduce", viewport.touch);
+        const key = `${viewport.name}-${lang}-${scheme}`;
+        try {
+          await page.locator("[data-receipts-chip]").waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          const read = () => page.evaluate(() => {
+            const chip = document.querySelector<HTMLElement>("[data-receipts-chip]");
+            const failed = document.querySelector<HTMLElement>("[data-receipt-discard-failed]");
+            const card = failed?.closest("[data-delivery-check-card]") ?? null;
+            const discard = card?.querySelector<HTMLButtonElement>("[data-receipt-discard]") ?? null;
+            const inView = (element: Element | null) => {
+              if (!element) return null;
+              const box = element.getBoundingClientRect();
+              return box.width > 0 && box.height > 0 && box.left >= -0.5 && box.right <= innerWidth + 0.5
+                && box.top >= -0.5 && box.bottom <= innerHeight + 0.5;
+            };
+            return {
+              chip: chip ? chip.textContent?.trim() ?? "" : null,
+              chipLabel: chip?.getAttribute("aria-label") ?? null,
+              cards: document.querySelectorAll("[data-delivery-check-card]").length,
+              failedText: failed?.textContent?.trim() ?? null,
+              failedRole: failed?.getAttribute("role") ?? null,
+              failedColor: failed ? getComputedStyle(failed).color : null,
+              failedInView: inView(failed),
+              discardEnabled: discard ? !discard.disabled : null,
+              discardInView: inView(discard),
+              overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+            };
+          });
+          const before = await read();
+          await page.screenshot({ path: path.join(out, `${key}-1-before.png`) });
+          await page.locator("[data-receipts-chip]").click();
+          await page.evaluate(() => (document.querySelector("[data-fail-discard]") as HTMLButtonElement).click());
+          await page.locator("[data-receipt-discard-failed]").waitFor();
+          const failed = await read();
+          await page.screenshot({ path: path.join(out, `${key}-2-discard-failed.png`) });
+          await page.evaluate(() => (document.querySelector("[data-acknowledge]") as HTMLButtonElement).click());
+          await page.waitForSelector("[data-evidence-case][data-acknowledged='1']");
+          const one = await read();
+          await page.screenshot({ path: path.join(out, `${key}-3-one-acknowledged.png`) });
+          await page.evaluate(() => (document.querySelector("[data-acknowledge]") as HTMLButtonElement).click());
+          await page.waitForSelector("[data-evidence-case][data-acknowledged='2']");
+          await page.waitForFunction(() => !document.querySelector("[data-runtime-receipt-stack]"));
+          const after = await read();
+          await page.screenshot({ path: path.join(out, `${key}-4-after.png`) });
+          readings[key] = { before, failed, one, after };
+
+          expect(pageErrors).toEqual([]);
+          expect(before.chip).toContain(translate(lang, "runtime.receipt.chipUnconfirmed", { count: 2 }));
+          expect(before.overflowX).toBe(0);
+          expect(failed.failedText).toBe(translate(lang, "composer.deliveryDiscardFailed"));
+          expect(failed.failedRole).toBe("alert");
+          expect(failed.discardEnabled).toBe(true);
+          expect(failed.failedInView).toBe(true);
+          expect(failed.discardInView).toBe(true);
+          expect(failed.overflowX).toBe(0);
+          /* The first acknowledgement takes the row with the refused Discard. */
+          expect(one.failedText).toBeNull();
+          expect(one.cards).toBe(1);
+          expect(after.chip).toBeNull();
+          expect(after.cards).toBe(0);
+          expect(after.overflowX).toBe(0);
+        } finally { await context.close(); }
+      }
+      const file = "evidence/unconfirmed-acknowledged/frames.json";
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); served.stop(); }
+  }, 300_000);
+});
