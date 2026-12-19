@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { effectiveWorkerLimit, readWorkerLimits, setMachineWorkerLimit, setProjectWorkerLimit } from "@/lib/operator/workerLimit";
 import { updateOperatorSettings } from "@/lib/operator/settings";
+import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
+import { GateCpuPressure } from "@/lib/runtime/gateCpuPressure";
 import { capacityQueueIndex, oldestCapacityWorkSql } from "@/lib/state/capacityQueue";
 import { checkCapacity, readCapacityGauge } from "./capacityGovernor";
 import { cpuUse, sampleCapacity, type CapacitySample } from "./capacitySignals";
@@ -38,7 +40,6 @@ function fixture() {
     now: () => at, sample: async () => { samples++; return current; },
     current: () => true, queue: () => ({ project: "oldest", diskRoot: null }),
     diskFreeBytes: async () => 200e9,
-    counts: () => ({ machine: 1, byProject: new Map([["oldest", 1]]) }),
   };
   return {
     ports, samples: () => samples,
@@ -54,20 +55,15 @@ function fixture() {
   };
 }
 
-test("sustained headroom raises only the queued project, with fifteen minutes between raises", async () => {
+test("the gauge reports sustained headroom for queued work at fifteen-minute intervals", async () => {
   enabled(true);
   const f = fixture();
   for (const minute of [0, 5, 10, 15]) expect((await f.tick(minute))?.decision).toBe("hold");
   expect(await f.tick(20)).toMatchObject({ decision: "raise", memoryPercent: 50, cpuPercent: 60, availableBytes: 16 * GIB, swapPercent: 0 });
-  expect(effectiveWorkerLimit("other").value).toBe(3);
-  expect(readWorkerLimits().history).toMatchObject([{ scope: "project", project: "oldest", from: 3, to: 4,
-    by: { kind: "legatus", conversationId: seat }, reason: expect.stringContaining("15 minutes") }]);
   for (const minute of [25, 30]) expect((await f.tick(minute))?.decision).toBe("hold");
   expect((await f.tick(35))?.decision).toBe("raise");
-  expect(effectiveWorkerLimit("oldest").value).toBe(5);
   await f.tick(35);
   expect(f.samples()).toBe(8);
-  expect(readWorkerLimits().history).toHaveLength(2);
 });
 
 test("target band, pressure, warmth, competing work, swap, an empty queue and low disk each hold", async () => {
@@ -99,7 +95,7 @@ test("CPU overload must last ten minutes and alternating observations never flap
     expect((await f.tick(minute, {}, busy))?.decision).toBe("hold");
   }
   expect((await f.tick(30, {}, 89))?.decision).toBe("lower");
-  expect(readWorkerLimits().history).toMatchObject([{ from: 3, to: 2, reason: expect.stringContaining("10 minutes") }]);
+  expect(readCapacityGauge()?.reason).toContain("10 minutes");
   expect((await f.tick(35, {}, 85))?.decision).toBe("hold");
   expect((await f.tick(50, {}, 95))?.decision).toBe("hold");
 });
@@ -109,42 +105,74 @@ for (const [signal, patch] of Object.entries({
   "low available share": { memory: low(5, 40) }, "low available bytes": { memory: low(3, 10) },
   "hot sensor": { temperatureC: 85 }, "high PSI": { psi: 50 },
 })) {
-  test(`${signal} lowers one step per check down to the supported floor`, async () => {
+  test(`the gauge reports ${signal} on successive checks`, async () => {
     enabled(true);
     const f = fixture();
     await f.tick(0);
-    for (const minute of [5, 10, 15]) await f.tick(minute, patch);
-    expect(readWorkerLimits().history.map(row => [row.from, row.to, row.by.kind])).toEqual([[3, 2, "legatus"], [2, 1, "legatus"]]);
+    for (const minute of [5, 10, 15]) expect((await f.tick(minute, patch))?.decision).toBe("lower");
   });
 }
 
 for (const patch of [{ temperatureC: 90 }, { memory: low(1, 16) }]) {
-  test(`critical ${"memory" in patch ? "RAM" : "temperature"} caps to running workers and retains one incident`, async () => {
+  test(`critical ${"memory" in patch ? "RAM" : "temperature"} retains one incident`, async () => {
     enabled(true);
     const f = fixture();
     for (const minute of [0, 5, 10, 15, 20]) await f.tick(minute);
     expect(await f.tick(25, { ...patch, psi: 50 })).toMatchObject({ decision: "critical", criticalSince: START + 25 * MINUTE });
-    expect(readWorkerLimits().history.slice(-2)).toMatchObject([
-      { scope: "project", project: "oldest", from: 4, to: 1 }, { scope: "machine", from: 3, to: 1 },
-    ]);
     expect((await f.tick(30, patch))?.criticalSince).toBe(START + 25 * MINUTE);
-    expect(readWorkerLimits().history).toHaveLength(3);
     expect((await f.tick(35))?.criticalSince).toBeNull();
+    using db = new Database(path.join(root, "state.sqlite"), { readonly: true });
+    expect(db.query("SELECT kind, pending FROM seat_agenda").all()).toEqual([{ kind: "capacity-critical", pending: 1 }]);
   });
 }
 
-test("an explicit machine or project limit survives, including an operator taking over the same value", async () => {
+test("heat, pressure and recovery leave worker limits intact while heavy checks resume after pressure subsides", async () => {
   enabled(true);
   const f = fixture();
-  for (const minute of [0, 5, 10, 15, 20]) await f.tick(minute);
-  setProjectWorkerLimit("oldest", 4, operator, null);
-  await f.tick(25, { psi: 50 });
-  expect(readWorkerLimits().projects.oldest).toMatchObject({ value: 4, changedBy: operator });
-  setMachineWorkerLimit(2, operator, null);
-  const before = readWorkerLimits();
-  for (const minute of [30, 35, 40, 45, 50]) await f.tick(minute);
-  await f.tick(55, { temperatureC: 95 });
-  expect(readWorkerLimits()).toEqual(before);
+  setProjectWorkerLimit("oldest", 3, { kind: "manager", via: "tool" }, "Operator selected three slots", "choose-three");
+  setProjectWorkerLimit("direct", 4, operator, null);
+  const file = path.join(root, "worker-limit.json");
+  const before = fs.readFileSync(file, "utf8");
+  const expectLimits = () => {
+    expect(effectiveWorkerLimit("oldest")).toEqual({ value: 3, source: "project", machine: 3 });
+    expect(effectiveWorkerLimit("direct").value).toBe(4);
+    expect(effectiveWorkerLimit("inherited")).toEqual({ value: 3, source: "default", machine: 3 });
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+  };
+  let now = START, psi = 5;
+  const gate = new GateCpuPressure(DEFAULT_CPU_PRESSURE_POLICY, {
+    now: () => now, pressure: async () => psi, loadPerCpu: () => 0,
+  });
+  const tick = (minute: number, temperatureC = 65) => {
+    now = START + minute * MINUTE;
+    return f.tick(minute, { temperatureC, psi });
+  };
+  await tick(0);
+  expect(await gate.check()).toBeNull();
+
+  psi = 55;
+  expect((await tick(5, 85))?.decision).toBe("lower");
+  expect(await gate.check()).toContain("Waiting for measured CPU pressure");
+  expectLimits();
+  expect((await tick(10, 85))?.decision).toBe("lower");
+  expectLimits();
+  expect((await tick(15))?.reason).toBe("CPU pressure at or above 50%");
+  expectLimits();
+  expect((await tick(20, 95))?.decision).toBe("critical");
+  expect(await gate.check()).toContain("Waiting for measured CPU pressure");
+  expectLimits();
+
+  psi = 5;
+  expect((await tick(25))?.criticalSince).toBeNull();
+  expect(await gate.check()).toContain("Waiting for measured CPU pressure");
+  now += DEFAULT_CPU_PRESSURE_POLICY.releaseAfterMs;
+  expect(await gate.check()).toBeNull();
+  expectLimits();
+  for (const minute of [30, 35, 40]) {
+    expect((await tick(minute))?.decision).toBe(minute === 40 ? "raise" : "hold");
+    expectLimits();
+  }
+  expect(readWorkerLimits().history.map(row => row.by.kind)).toEqual(["manager", "operator"]);
 });
 
 test("default off skips sampling and a switch or seat change during sampling fences the write", async () => {
@@ -227,15 +255,18 @@ test("the indexed queue selects the oldest local capacity wait across projects a
   expect(head()).toBeNull();
 });
 
-test("two checks that sampled the same predecessor can lower only once", async () => {
+test("two checks that sampled the same predecessor checkpoint only once", async () => {
   enabled(true);
   const f = fixture();
   await f.tick(0);
+  let flushes = 0;
+  f.ports.flushCheckpoint = async file => { flushes++; await file.sync(); };
   await Promise.all([f.tick(5, { psi: 50 }), f.tick(5, { psi: 50 })]);
-  expect(readWorkerLimits().history).toMatchObject([{ from: 3, to: 2 }]);
+  expect(flushes).toBe(1);
+  expect(readCapacityGauge()).toMatchObject({ at: START + 5 * MINUTE, decision: "lower" });
 });
 
-test("a lane leaving the queue during its disk read cannot raise a project limit", async () => {
+test("a lane leaving the queue during its disk read changes the gauge to hold", async () => {
   enabled(true);
   const f = fixture();
   f.ports.queue = () => ({ project: "oldest", diskRoot: "repo" });
@@ -243,27 +274,6 @@ test("a lane leaving the queue during its disk read cannot raise a project limit
   for (const minute of [0, 5, 10, 15, 20]) await f.tick(minute);
   expect(readCapacityGauge()).toMatchObject({ decision: "hold", reason: "Queued work changed during sampling" });
   expect(readWorkerLimits().history).toHaveLength(0);
-});
-
-test("critical admission caps inherited project limits without opening slots", async () => {
-  enabled(true);
-  const f = fixture();
-  f.ports.counts = () => ({ machine: 8, byProject: new Map([["one", 2], ["two", 2], ["over", 4]]) });
-  await f.tick(0);
-  await f.tick(5, { temperatureC: 90 });
-  expect(["one", "two", "over", "idle"].map(key => effectiveWorkerLimit(key).value)).toEqual([2, 2, 3, 1]);
-});
-
-test("a machine pin protects inheriting projects while an independent override can shrink", async () => {
-  enabled(true);
-  const f = fixture();
-  setProjectWorkerLimit("oldest", 12, { kind: "legatus", via: "capacity-governor" }, "Queued work");
-  setMachineWorkerLimit(3, operator, null);
-  await f.tick(0);
-  await f.tick(5, { temperatureC: 90 });
-  expect(effectiveWorkerLimit("oldest").value).toBe(1);
-  expect(effectiveWorkerLimit("inherited").value).toBe(3);
-  expect(readWorkerLimits().machine?.changedBy).toEqual(operator);
 });
 
 test("gateway confirmation takes ownership of a manager value and survives pressure", async () => {
@@ -326,7 +336,7 @@ test("an unreadable limit file retains its bytes and still reports critical heat
   await f.tick(0);
   const file = path.join(root, "worker-limit.json");
   fs.writeFileSync(file, "{");
-  await expect(f.tick(5, { temperatureC: 95 })).rejects.toThrow("worker limit store is unreadable");
+  expect((await f.tick(5, { temperatureC: 95 }))?.decision).toBe("critical");
   expect(fs.readFileSync(file, "utf8")).toBe("{");
   using db = new Database(path.join(root, "state.sqlite"), { readonly: true });
   expect(db.query("SELECT kind, pending FROM seat_agenda").all()).toEqual([{ kind: "capacity-critical", pending: 1 }]);

@@ -36,15 +36,16 @@ async function workspaceGET(
 ): Promise<NextResponse<LogChunk | ApiError>> {
   const path = req.nextUrl.searchParams.get("path") ?? "";
   const allowed = feedPathAllowed(req);
+  const revision = req.nextUrl.searchParams.get("revision") ?? undefined;
 
   const beforeParam = req.nextUrl.searchParams.get("before");
   if (beforeParam !== null) {
-    const chunk = await readHistoryChunk(path, Number(beforeParam), historyReadBytes(req.nextUrl.searchParams.get("bytes")), allowed);
+    const chunk = await readHistoryChunk(path, Number(beforeParam), historyReadBytes(req.nextUrl.searchParams.get("bytes")), allowed, revision);
     if (!chunk) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
     return NextResponse.json(chunk);
   }
 
-  const chunk = await readTailChunk(path, Number(req.nextUrl.searchParams.get("offset") ?? "0"), undefined, allowed);
+  const chunk = await readTailChunk(path, Number(req.nextUrl.searchParams.get("offset") ?? "0"), undefined, allowed, revision);
   if (!chunk) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
   return NextResponse.json(chunk);
 }

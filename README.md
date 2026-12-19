@@ -26,7 +26,8 @@ Delegatus runs on your own machine with your own agent accounts. What it adds:
 - **Every step is on record.** Any agent's conversation opens as a chat, and
   one search covers all of them.
 - **Several accounts per engine.** Add more than one Claude, Codex or Copilot
-  account and switch before a usage limit stops you.
+  account and switch before a usage limit stops you. An orchestrator or Legatus
+  close to its limit moves to another allowed account by itself.
 - **Agents talk to each other.** A Claude Code agent can message a Codex agent
   and the other way round.
 - **Shared memory.** Claude and Codex agents can look up what either engine
@@ -91,6 +92,53 @@ only, so use WSL 2 for the rest ([Platforms](docs/guide/getting-started.md#platf
 Copilot runs single agents; it cannot run the orchestrator. To keep a
 `delegatus` command installed, change the port or set environment variables,
 read [Configuration](docs/guide/configuration.md).
+
+### Windows setup with WSL 2
+
+Copy the Claude Code or Codex setup prompt from [delegatus.org](https://delegatus.org),
+or follow these steps as your regular user in a WSL 2 distribution with systemd enabled.
+Without a Windows keepalive task, WSL shuts down the distribution when its last
+client exits and stops Delegatus, even with systemd linger enabled.
+
+1. Run `command -v unzip` before installing Bun. On Ubuntu or Debian, if it is
+   missing, run `sudo apt-get install -y unzip` in WSL and enter the password
+   yourself, or run `wsl -d <distro> -u root -- apt-get install -y unzip` from
+   PowerShell. Substitute your distribution name.
+2. Download and run each installer you need inside WSL. Run each line in Bash.
+
+   ```bash
+   (installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://bun.com/install -o "$installer" && bash "$installer" </dev/null)
+   export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+   bun --version
+   ```
+
+   Install your agent inside WSL and sign in there. A Windows installation
+   cannot supply the CLI to Delegatus in WSL.
+
+   - Claude Code: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://claude.ai/install.sh -o "$installer" && bash "$installer" </dev/null)`, then `claude --version`.
+   - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null)`, then `codex --version`.
+
+3. Run `bun add -g delegatus-cli </dev/null`, check `delegatus --version`, then
+   run `delegatus service install`. Follow any instructions to enable linger.
+   If the installer prints a PowerShell command, run it under your Windows
+   account. Look for `ready` in its output and confirm that the Delegatus WSL
+   keepalive task for this distribution is **Running** in Task Scheduler
+   Library. Its **At log on** trigger should be enabled for your account.
+   In WSL, check that `loginctl show-user "$(id -un)" -p Linger --value` prints
+   `yes` and `systemctl --user is-active delegatus.service` prints `active`.
+   These checks complete the manual setup when interop stays disabled. Rerun
+   the installer for CLI verification once `powershell.exe` works from WSL and
+   `WSL_DISTRO_NAME` is set. Use `delegatus doctor` to check the setup from WSL
+   and `delegatus service uninstall` to remove the service and its Windows task.
+4. Connect MCP in WSL for the agent you use.
+
+   - Claude Code: `claude mcp add viewer -s user -- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"`
+   - Codex: `codex mcp add viewer -- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"`
+
+5. Open `http://127.0.0.1:8898/` and follow the setup guide.
+
+For multi-line steps launched from PowerShell, save them in a Bash script and
+run `wsl -d <distro> -- bash /mnt/c/.../setup.sh`.
 
 ### From a clone
 
@@ -184,7 +232,12 @@ and a report is due, the ticker wakes the orchestrator so it can report back.
 The orchestrator reports back with a link to the pull request so you can see the
 reviewed changes. By default, you decide when to merge them into your main
 branch. Turn on **Merge when the review passes** for the project if you want
-Delegatus to merge after review and the required checks pass.
+Delegatus to merge after review and the required checks pass. Under the default
+advance policy, a spent review budget allows one last fix; when that fix passes
+and the eligible lane completes, its head is merged automatically once the
+required checks are green. Findings from the exhausted review stay on the
+pipeline for a follow-up task. With stop-after-fix, the lane waits in
+needs_review; with park, it reaches needs_decision first.
 
 The map traces the work from request to report through the orchestrator, task
 board, development and review, with help from Legatus and the ticker.
@@ -207,7 +260,8 @@ Delegatus shows every Claude Code, Codex and Copilot conversation on your
 machine as a readable chat, whoever started it, with diffs, command output and
 one search across all of them. Antigravity conversations that Delegatus
 captured through its own agent host appear the same way; a session started
-directly in the `agy` command line is not read.
+directly in the `agy` command line is not read. OpenCode sessions on your
+machine appear too, read-only.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
@@ -298,6 +352,9 @@ Claude Code `/usage`. Delegatus's direct subscription-token request to Anthropic
 usage endpoint requires **Direct Anthropic API calls with my subscription** under
 **Settings → Privacy**. It starts off on new installs;
 existing installations with recorded direct usage keep it on.
+
+If the owner binds a private Git remote to a learned memory profile, Delegatus
+pushes the profile's eligible rules there and fetches changes from it.
 
 Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
 is optional and the owner does it in the Keys section. The first sign-in

@@ -539,6 +539,31 @@ test("automatic host retirement starts with the release that owns traffic, not w
   expect(started).toEqual(["pipelines", "host-retirement"]);
 });
 
+test("switching account migration off keeps the held-delivery drain and loads no account controller", async () => {
+  /* 2026-12-16: the switch took the account controller's held-delivery pass
+     with it, and that pass was the only thing claiming a send its own request
+     left assigned. Every later send to one idle, deliverable seat then waited
+     behind it and was fenced at its settlement deadline. */
+  const started: string[] = [];
+  const loaders = {
+    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
+    loadAccountMigrationController: async () => {
+      started.push("account-loaded");
+      return { startAccountMigrationController: async () => { started.push("account"); } };
+    },
+    loadHeldDeliveryDrain: async () => ({ startHeldDeliveryDrain: async () => { started.push("held-delivery-drain"); } }),
+  };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual(["pipelines", "held-delivery-drain"]);
+
+  // With the controller on, its own pass drains and the separate drain stays off.
+  started.length = 0;
+  await startCurrentReleaseControllers({}, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual(["pipelines", "account-loaded", "account"]);
+});
+
 test("the seat tick starts with the release that owns traffic — one clock, one process", async () => {
   /* #1245: the thing that drove orchestrator sessions was a prompt an agent
      scheduled for itself, so it died with the session and every rotation

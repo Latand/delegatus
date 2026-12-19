@@ -425,33 +425,42 @@ esac
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-test("Dependabot follow-up admits only a successful same-repository privacy run and its current bot PR", () => {
+const followupRefusals: Array<[string, (event: FollowupFixture["event"], pr: FollowupFixture["pr"]) => void]> = [
+  ["wrong trigger", event => { event.workflow_run.event = "workflow_dispatch"; }],
+  ["failed privacy run", event => { event.workflow_run.conclusion = "failure"; }],
+  ["different workflow", event => { event.workflow_run.path = ".github/workflows/other.yml"; }],
+  ["forked source repository", event => { event.workflow_run.head_repository.full_name = "fixture/fork"; }],
+  ["no associated PR", event => { event.workflow_run.pull_requests = []; }],
+  ["multiple associated PRs", event => { event.workflow_run.pull_requests.push({ number: 8 }); }],
+  ["closed PR", (_event, pr) => { pr.state = "closed"; }],
+  ["maintainer-authored PR", (_event, pr) => { pr.user.login = "fixture"; }],
+  ["fork PR", (_event, pr) => { pr.head.repo.full_name = "fixture/fork"; }],
+  ["wrong bot branch", (_event, pr) => { pr.head.ref = "other"; }],
+  ["stale PR head", (_event, pr) => { pr.head.sha = "b".repeat(40); }],
+  ["wrong base branch", (_event, pr) => { pr.base.ref = "other"; }],
+];
+
+test("Dependabot follow-up admits a successful same-repository privacy run and its current bot PR", () => {
   expect(dependabot.concurrency.group).toBe("dependabot-lockfile-${{ github.event.workflow_run.head_sha }}");
   expect(dependabot.concurrency["cancel-in-progress"]).toBe(false);
   expect(dependabotProbe().output).toContain("ready=true");
   // A maintainer can reopen a bot-authored PR; the fresh PR author is authority.
   expect(dependabotProbe(e => { e.workflow_run.actor.login = "fixture"; }).output).toContain("ready=true");
-  const refusals = [
-    (e: FollowupFixture["event"]) => { e.workflow_run.event = "workflow_dispatch"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.conclusion = "failure"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.path = ".github/workflows/other.yml"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.head_repository.full_name = "fixture/fork"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.pull_requests = []; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.pull_requests.push({ number: 8 }); },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.state = "closed"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.user.login = "fixture"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.head.repo.full_name = "fixture/fork"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.head.ref = "other"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.head.sha = "b".repeat(40); },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.base.ref = "other"; },
-  ];
-  for (const mutate of refusals) {
-    const result = dependabotProbe(mutate);
-    expect(result.code).toBe(0); expect(result.output).toBe(""); expect(result.calls).toBe("");
-  }
-  for (const mutate of [(_e: FollowupFixture["event"], _p: FollowupFixture["pr"], b: FollowupFixture["branch"]) => { b.protected = true; }, (_e: FollowupFixture["event"], _p: FollowupFixture["pr"], b: FollowupFixture["branch"]) => { b.commit.sha = "b".repeat(40); }]) {
-    expect(dependabotProbe(mutate).code).toBe(1);
-  }
+});
+
+test.each(followupRefusals)("Dependabot follow-up refuses %s before invoking Git", (_name, mutate) => {
+  const result = dependabotProbe(mutate);
+  expect(result.code).toBe(0); expect(result.output).toBe(""); expect(result.calls).toBe("");
+});
+
+test.each([
+  ["a protected branch", (_event: FollowupFixture["event"], _pr: FollowupFixture["pr"], branch: FollowupFixture["branch"]) => { branch.protected = true; }],
+  ["a branch that moved", (_event: FollowupFixture["event"], _pr: FollowupFixture["pr"], branch: FollowupFixture["branch"]) => { branch.commit.sha = "b".repeat(40); }],
+] as const)("Dependabot follow-up reports %s as an API refusal", (_name, mutate) => {
+  expect(dependabotProbe(mutate).code).toBe(1);
+});
+
+test("Dependabot follow-up reports an unavailable API", () => {
   expect(dependabotProbe(undefined, false, true).code).not.toBe(0);
 });
 

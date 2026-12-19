@@ -172,3 +172,20 @@ test("the owner sees the last capacity sample and a member never opens the machi
   expect(legatusScreenRead(() => true, true, local).capacity).toEqual(gauge);
   expect(reads).toBe(1);
 });
+
+test("Legatus's own recovery alarm rides the owner's read for that very seat, and a member's read carries none", () => {
+  const alarm = {
+    kind: "replacement-failed" as const, role: "legatus" as const, projectName: "", conversationId: `conversation_${LEGATUS}`, seatEpoch: 1,
+    since: "2026-12-05T09:23:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+  };
+  const asked: Array<[string, string | null]> = [];
+  const withAlarm = sources({ recoveryAlarm: (project, held) => { asked.push([project, held.conversationId]); return alarm; } });
+  expect(legatusScreenRead(() => true, true, withAlarm).recoveryAlarm).toEqual(alarm);
+  expect(asked).toEqual([[LEGATUS, `conversation_${LEGATUS}`]]);
+  /* A member never sees Legatus's seat, so the alarm's source is not even read for them. */
+  expect("recoveryAlarm" in legatusScreenRead(() => true, false, withAlarm)).toBe(false);
+  expect(asked).toHaveLength(1);
+  /* No seat, no alarm; an unreadable alarm leaves the read answering without one. */
+  expect("recoveryAlarm" in legatusScreenRead(() => true, true, sources({ ...withAlarm, seatFor: () => ({ active: null, pending: null }) }))).toBe(false);
+  expect(legatusScreenRead(() => true, true, sources({ recoveryAlarm: () => { throw new Error("tick state unreadable"); } })).recoveryAlarm).toBeNull();
+});

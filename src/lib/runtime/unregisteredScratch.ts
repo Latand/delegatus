@@ -10,9 +10,9 @@ import { FileTransactionBusyError, withFileTransactionAsync } from "@/lib/state/
 import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { mountPointsUnder, type ProcessScan } from "@/lib/tempSweep";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
-import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
-import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
-  readContainerMounts, RepositoryLinkInventory, warmCheckoutInventory, type ContainerMount, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import { AttemptTempBudgetDeferred, attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
+import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, attemptUnixSocketReferenced, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
+  readContainerMounts, RepositoryLinkInventory, warmCheckoutInventory, type CheckoutLinkProgress, type ContainerMount, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import { attemptTempRootWindow, type AttemptTempStore } from "./attemptTempRetention";
 import { openLaneUseCheck, scratchRootUseCheck } from "./attemptScratchLanes";
@@ -66,7 +66,9 @@ export type UnregisteredScratchPorts = {
   now?: () => number;
   /** Milliseconds on a monotonic clock, for the pass's time budget. */
   monotonic?: () => number;
+  budgetMs?: number;
   checkoutReads?: RetainedCheckoutReads;
+  checkoutProgress?: CheckoutLinkProgress;
   /** Entries one pass reads of one tree before it saves its place; tests lower it. */
   walkEntryLimit?: number;
   journal?: OrdinaryJournal;
@@ -253,7 +255,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     trigger: null as UnregisteredTrigger, freeBytes: null as number | null, lossBytes: 0, spaceError: null as string | null,
     limits: UNREGISTERED_ORDINARY_LIMITS as UnregisteredLimits,
     found: 0, registered: 0, waiting: 0, examined: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0,
-    observedFreedBytes: 0, finishedInterrupted: 0, kept: {} as Record<string, number>, errors: 0, deferred: null as string | null, elapsedMs: 0,
+    observedFreedBytes: 0, finishedInterrupted: 0, held: 0, deferredRoots: 0, kept: {} as Record<string, number>, errors: 0, deferred: null as string | null, elapsedMs: 0,
     journal: null as string | null,
     totals: { removedRoots: 0, removedBytes: 0 }, last: null as UnregisteredPassSummary | null,
     keptByReason: [] as Array<{ code: string; count: number; bytes: number }>,
@@ -302,7 +304,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       ledger.recordSample({ at: started, freeBytes: report.freeBytes }, UNREGISTERED_LOSS_WINDOW_MS);
     } catch (error) { report.spaceError = attemptTempFailureDetail(error); }
     const limits = report.limits = report.trigger ? UNREGISTERED_PRESSURE_LIMITS : UNREGISTERED_ORDINARY_LIMITS;
-    const deadline = monotonic() + attemptTempRemaining(limits.budgetMs);
+    const deadline = monotonic() + attemptTempRemaining(Math.min(limits.budgetMs, ports.budgetMs ?? Infinity));
     const remainingMs = () => deadline - monotonic();
     const freeBefore = report.spaceError ? null : report.freeBytes;
     if (!dry) report.journal = path.relative(statePath(), ordinaryJournalFile(new Date(started).toISOString().slice(0, 10)));
@@ -312,26 +314,37 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     type Entry = { name: string; directory: string; stat: fs.Stats };
     const roots: Entry[] = [], leftovers: Entry[] = [];
     const begun = new Map(ledger.removals().map(row => [row.identity, row.name]));
+    const unreadable = new Map<string, string>();
     for (const name of fs.readdirSync(scratch)) {
       // A claim tombstone is this pass's only when it recorded that identity first.
       const claim = TRASH_NAME.exec(name);
       const kind = ROOT_NAME.test(name) ? roots : claim && begun.has(`${claim[1]}:${claim[2]}`) ? leftovers : null;
       if (!kind) continue;
       const directory = path.join(scratch, name);
-      const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
-      if (stat) kind.push({ name, directory, stat });
+      try {
+        const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+        if (stat) kind.push({ name, directory, stat });
+      } catch (error) {
+        const detail = attemptTempFailureDetail(error);
+        if (!attemptTempPermissionRefused(detail)) throw error;
+        unreadable.set(name, detail);
+      }
     }
     const byAge = (a: Entry, b: Entry) => a.stat.mtimeMs - b.stat.mtimeMs || (a.name < b.name ? -1 : 1);
     roots.sort(byAge); leftovers.sort(byAge);
     // An intent whose tombstone is gone finished, or never began: nothing is left to finish.
     if (!dry) {
       const tombstones = new Set(leftovers.map(entry => TRASH_NAME.exec(entry.name)!).map(match => `${match[1]}:${match[2]}`));
+      for (const name of unreadable.keys()) {
+        const claim = TRASH_NAME.exec(name);
+        if (claim) tombstones.add(`${claim[1]}:${claim[2]}`);
+      }
       for (const identity of begun.keys()) if (!tombstones.has(identity)) ledger.endRemoval(identity);
     }
-    if (!dry) { const present = new Set([...roots, ...leftovers].map(entry => entry.name)); ledger.retainSkips(present); ledger.retainWalks(present); }
+    if (!dry) { const present = new Set([...roots.map(entry => entry.name), ...leftovers.map(entry => entry.name), ...unreadable.keys()]); ledger.retainSkips(present); ledger.retainWalks(present); }
     const waiting = ledger.waiting(started);
     const inventory = new RepositoryLinkInventory({ now, budgetMs: Math.min(30_000, Math.max(1, remainingMs())), retained: ports.checkoutReads,
-      validationReuseMs: ports.checkoutReads ? 5_000 : 0, trustFreshReads: true });
+      validationReuseMs: ports.checkoutReads ? 5_000 : 0, trustFreshReads: !ports.checkoutProgress, progress: ports.checkoutProgress });
     // One read of every lane, taken only when a root reaches that proof.
     let laneCheck: ((directory: string) => boolean) | undefined;
     const lanes = (directory: string) => (laneCheck ??= ports.lanes ? ports.lanes() : openLaneUseCheck())(directory);
@@ -344,13 +357,39 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (attributable(directory, identity)) return "attributable_owner";
       return recordedRootHeld(directory) ? "recorded_check_hold" : null;
     };
+    const evidenceHold = (directory: string) => {
+      try { return ledgerLinkedEvidence(directory).length ? "linked_evidence" : null; }
+      catch { return "evidence_unreadable"; }
+    };
     const remove = ports.remove ?? removeTreeWithinAttemptBudget;
-    const keep = (entry: Entry, code: string, reason: string, bytes: number, retryAt = started + retryAfter(code)) => {
+    const keep = (entry: Pick<Entry, "name" | "directory">, code: string, reason: string, bytes: number, retryAt = started + retryAfter(code)) => {
+      if (["walk_in_progress", "inventory_deferred", "activity_unproven"].includes(code)) report.deferredRoots++;
+      else report.held++;
       report.kept[code] = (report.kept[code] ?? 0) + 1;
       if (dry) return;
       if (ledger.skip({ name: entry.name, reason, code, retryAt: Math.max(retryAt, started + MINUTE), at: started, bytes }))
         try { journal("skipped", entry.directory, bytes, reason, { code, kind: "scratch", scope: "unregistered", trigger: report.trigger }); }
         catch { /* A kept root changes nothing on disk; its row in the ledger still reports it. */ }
+    };
+
+    for (const [name, detail] of unreadable) {
+      const directory = path.join(scratch, name);
+      const owner = store.owner(directory);
+      if (owner && !(owner.pipelineId === null && owner.launchId === "adopted")) continue;
+      if (waiting.has(name)) { report.waiting++; continue; }
+      report.errors++;
+      keep({ name, directory }, "unremovable_permissions", detail, 0);
+    }
+
+    const restat = (entry: Entry) => {
+      try { return fs.lstatSync(entry.directory, { throwIfNoEntry: false }); }
+      catch (error) {
+        const detail = attemptTempFailureDetail(error);
+        if (!attemptTempPermissionRefused(detail)) throw error;
+        report.errors++;
+        keep(entry, "unremovable_permissions", detail, 0);
+        return null;
+      }
     };
 
     // Share scans during examination. Refresh after awaited proofs, before
@@ -375,9 +414,32 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     // checkout that needs more than one tick is finished across ticks.
     let warmed: Promise<{ checkouts: number; incomplete: number }> | undefined;
 
-    const unreferenced = (directory: string, scan: ProcessScan, hold: { code: string }) => ports.references
-      ? ports.references(directory, directory, scan)
-      : attemptReferencesClear(directory, directory, scan, containers, inventory, code => { hold.code = code; });
+    const unreferenced = (original: string, current: string, scan: ProcessScan, hold: { code: string }) => ports.references
+      ? ports.references(original, current, scan)
+      : attemptReferencesClear(original, current, scan, containers, inventory, code => { hold.code = code; });
+
+    const finalHold = (original: string, target: string, identity: string, boundaryInventory: RepositoryLinkInventory) => {
+      const inUse = ports.lanes?.() ?? currentLane;
+      const holdAt = (directory: string) => inUse(directory) ? "open_lane" : custodyHold(directory, identity) ?? evidenceHold(directory);
+      const hold = holdAt(original) ?? (target !== original ? holdAt(target) : null);
+      if (hold) return hold;
+      const scan = refreshScan();
+      const live = processHold(original, target, scan);
+      if (live) return live;
+      if (attemptUnixSocketReferenced(original, target)) return "unix_socket_reference";
+      if (!boundaryInventory.unchangedAll(scan)) return "checkout_changed";
+      if (mountPointsUnder(target).length) return "mount_boundary";
+      // The leaf can keep its inode when scratch is moved and its old path
+      // becomes a symlink. Require the same physical parent and leaf together.
+      const currentParent = fs.lstatSync(scratch, { throwIfNoEntry: false });
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (!currentParent?.isDirectory() || currentParent.isSymbolicLink() || currentParent.dev !== parent.dev
+        || currentParent.ino !== parent.ino || currentParent.birthtimeMs !== parent.birthtimeMs || currentParent.uid !== parent.uid
+        || !stat?.isDirectory() || stat.isSymbolicLink() || `${stat.dev}:${stat.ino}` !== identity
+        || (process.getuid && stat.uid !== process.getuid()) || !admitted(target)) return "changed_before_removal";
+      if (fs.lstatSync(path.join(target, ".delegatus-keep"), { throwIfNoEntry: false })) return "keep_marker";
+      return null;
+    };
 
     /** Removal of a root already proven expired, or of a tombstone left by an
      * interrupted removal. Returns whether the tree is gone; otherwise it
@@ -385,15 +447,38 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     const retire = async (entry: Entry, original: string, identity: string, bytes: number, why: string) => {
       const window = Math.min(attemptTempRootWindow(bytes), Math.max(1, remainingMs()));
       const attempt = async (target: string) => {
-        const inUse = ports.lanes?.() ?? currentLane;
-        const holdAt = (directory: string) => inUse(directory) ? "open_lane" : custodyHold(directory, identity);
-        const hold = holdAt(original) ?? (target !== original ? holdAt(target) : null);
-        const dispatch = hold ? null : store.withUnattributedRoot(original, identity, () => ({
-          removal: withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
-            () => remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds)),
-        }));
-        if (!dispatch) {
-          const code = hold ?? "attributable_owner";
+        // A cached negative inventory may have been valid when this root was
+        // examined and stale by the time a different root reaches deletion.
+        // Re-read every current process checkout at the destructive boundary,
+        // including when replaying a tombstone left by an earlier helper.
+        const scan = refreshScan();
+        const boundaryInventory = new RepositoryLinkInventory({ budgetMs: Math.min(remainingMs(), 30_000) });
+        let referenceHold: string | null = null;
+        if (!attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
+        else {
+          try {
+            const warmed = await warmCheckoutInventory(scan, boundaryInventory);
+            if (warmed.incomplete) referenceHold = "checkout_unreadable";
+            else {
+              const why = { code: "process_reference" };
+              const clear = await attemptReferencesClear(original, target, scan, containers, boundaryInventory, code => { why.code = code; });
+              if (!clear) referenceHold = why.code === "process_reference" ? "checkout_link_reference" : why.code;
+              const holdState = { code: "process_reference" };
+              if (!referenceHold && !await unreferenced(original, target, scan, holdState)) referenceHold = holdState.code;
+            }
+          } catch (error) {
+            if (error instanceof AttemptTempBudgetDeferred) throw error;
+            referenceHold = "checkout_unreadable";
+          }
+        }
+        const dispatch = referenceHold ? null : store.withUnattributedRoot(original, identity, () =>
+          withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS, () => {
+            // The production remover claims synchronously, before its first await.
+            const hold = finalHold(original, target, identity, boundaryInventory);
+            return hold ? { hold } : { removal: remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds) };
+          }));
+        if (!dispatch?.removal) {
+          const code = referenceHold ?? dispatch?.hold ?? "attributable_owner";
           keep({ ...entry, name: path.basename(target), directory: target }, code, describeHold(code), bytes);
           if (target === original) ledger.endRemoval(identity);
           return false;
@@ -420,18 +505,31 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       } catch (error) {
         const claimed = (error as { claimedDirectory?: unknown }).claimedDirectory;
         const tombstone = typeof claimed === "string" ? claimed : current !== entry.directory ? current : null;
-        const found = tombstone ?? (fs.lstatSync(entry.directory, { throwIfNoEntry: false }) ? entry.directory
-          : fs.readdirSync(scratch).map(name => path.join(scratch, name)).find(name => path.basename(name).startsWith(`${UNREGISTERED_CLAIM_PREFIX}-${identity.replace(":", "-")}-`)) ?? null);
+        let found = tombstone ?? entry.directory;
+        if (!tombstone) {
+          try {
+            if (!fs.lstatSync(entry.directory, { throwIfNoEntry: false })) {
+              const claim = fs.readdirSync(scratch).find(name => name.startsWith(`${UNREGISTERED_CLAIM_PREFIX}-${identity.replace(":", "-")}-`));
+              if (claim) found = path.join(scratch, claim);
+            }
+          } catch (observationError) {
+            if (!attemptTempPermissionRefused(attemptTempFailureDetail(observationError))) throw observationError;
+            // Keep the known name and intent for the next admitted listing.
+          }
+        }
         // Leave the intent for the next full directory listing. A replacement
         // at the original path can coexist with our interrupted claim.
         const deferred = error instanceof AttemptTempBudgetDeferred;
         const code = deferred ? "removal_interrupted" : ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") ? "unremovable_permissions" : "failed";
-        if (!deferred) report.errors++;
-        else report.deferred ??= "removal exceeded its window; the tombstone is finished by the next pass";
+        if (!deferred) { report.errors++; report.held++; }
+        else {
+          report.deferredRoots++;
+          report.deferred ??= "removal exceeded its window; the tombstone is finished by the next pass";
+        }
         const reason = `${describeHold(code)}: ${attemptTempFailureDetail(error)}`.slice(0, 512);
         if (!dry) {
           try { journal("refused", entry.directory, bytes, reason, { code, reason: why, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity }); } catch { /* The intent stays visible as uncertain. */ }
-          if (found) ledger.skip({ name: path.basename(found), reason, code, retryAt: started + (deferred ? MINUTE : retryAfter(code)), at: started, bytes });
+          ledger.skip({ name: path.basename(found), reason, code, retryAt: started + (deferred ? MINUTE : retryAfter(code)), at: started, bytes });
         }
         report.kept[code] = (report.kept[code] ?? 0) + 1;
         return false;
@@ -448,7 +546,8 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (remainingMs() <= 0 || dry) break;
       if (waiting.has(entry.name)) { report.waiting++; continue; }
       const match = TRASH_NAME.exec(entry.name)!;
-      const stat = fs.lstatSync(entry.directory, { throwIfNoEntry: false });
+      const stat = restat(entry);
+      if (stat === null) continue;
       if (!stat?.isDirectory() || stat.isSymbolicLink() || `${stat.dev}-${stat.ino}` !== `${match[1]}-${match[2]}`
         || process.getuid && stat.uid !== process.getuid() || stat.dev !== parent.dev) {
         keep(entry, "path_not_admitted", "the tombstone is not the directory its name records", 0); continue;
@@ -534,7 +633,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
           const warm = await (warmed ??= warmCheckoutInventory(scan, inventory));
           if (warm.incomplete) return { kind: "stop", reason: `checkout link inventory is incomplete (${warm.incomplete} of ${warm.checkouts} checkouts still unread); the reads that finished are kept for the next pass` };
         }
-        clear = await unreferenced(directory, scan, hold);
+        clear = await unreferenced(directory, directory, scan, hold);
       } catch (error) {
         // One checkout that changed while it was read defers this root only;
         // the pass goes on while its time lasts.
@@ -560,23 +659,28 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (owner && !(owner.pipelineId === null && owner.launchId === "adopted")) { report.registered++; continue; }
       report.found++;
       if (waiting.has(entry.name)) { report.waiting++; continue; }
-      if (report.examined >= limits.examine || report.removed + report.wouldRemove >= limits.remove) { report.deferred ??= "per-pass bound reached; the rest waits for the next pass"; continue; }
+      if (report.examined >= limits.examine || report.removed + report.wouldRemove >= limits.remove) {
+        report.deferredRoots++;
+        report.deferred ??= "per-pass bound reached; the rest waits for the next pass";
+        continue;
+      }
       report.examined++;
       const hold = { code: "process_reference" };
       let verdict: Verdict;
       try { verdict = await judge(entry, hold); }
       catch (error) {
-        if (error instanceof AttemptTempBudgetDeferred) { report.deferred ??= attemptTempFailureDetail(error); break; }
+        if (error instanceof AttemptTempBudgetDeferred) { report.deferredRoots++; report.deferred ??= attemptTempFailureDetail(error); break; }
         report.errors++;
         keep(entry, "failed", `examination failed: ${attemptTempFailureDetail(error)}`.slice(0, 512), 0);
         continue;
       }
-      if (verdict.kind === "stop") { report.deferred ??= verdict.reason; break; }
+      if (verdict.kind === "stop") { report.deferredRoots++; report.deferred ??= verdict.reason; break; }
       if (verdict.kind === "keep") { keep(entry, verdict.code, verdict.reason, verdict.bytes, verdict.retryAt); continue; }
       if (dry) { report.wouldRemove++; report.wouldRemoveBytes += verdict.bytes; continue; }
-      // The last synchronous proofs before the first mutation: the same inode,
-      // the same admission, and a fresh process scan.
-      const recheck = fs.lstatSync(entry.directory, { throwIfNoEntry: false });
+      // Keep changes we already see out of the removal journal. The claim
+      // revalidates these and the other holds after its asynchronous reads.
+      const recheck = restat(entry);
+      if (recheck === null) continue;
       if (!recheck?.isDirectory() || recheck.isSymbolicLink() || `${recheck.dev}:${recheck.ino}` !== verdict.identity || !admitted(entry.directory)
         || fs.existsSync(path.join(entry.directory, ".delegatus-keep"))) {
         keep(entry, "changed_before_removal", describeHold("changed_before_removal"), verdict.bytes); continue;

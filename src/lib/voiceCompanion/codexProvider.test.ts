@@ -30,7 +30,7 @@ async function releaseHolder(root: string) {
   const file = path.join(root, "holder-pid");
   if (fs.existsSync(file)) await until(() => gone(Number(fs.readFileSync(file, "utf8"))));
 }
-function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[]; recorded?: boolean } = {}) {
+function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[]; recorded?: boolean; version?: string } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-codex-")); roots.push(root);
   const binary = path.join(root, "codex");
   fs.writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dir, "codexProvider.fixture.mjs")}' "$@"\n`, { mode: 0o700 });
@@ -39,7 +39,7 @@ function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[];
   // `recorded` hands the pick what this provider recorded, as the registry would.
   const options = { accounts: () => accounts.ids.map(id => ({ id, kind: "managed" as const, authPresent: true, home: root })),
     observations: () => picks.recorded ? observations.map(observation => durableQuotaObservation(observation, "fixture")) : [], bindings: () => [], recordObservation: (observation: QuotaObservation) => { observations.push(observation); }, now,
-    environment: { ...process.env, LLV_CODEX_BINARY: binary, VOICE_STUB_ROOT: root, VOICE_STUB_MODE: mode, OPENAI_API_KEY: "synthetic", OTHER_API_KEY: "synthetic" } };
+    environment: { ...process.env, LLV_CODEX_BINARY: binary, VOICE_STUB_ROOT: root, VOICE_STUB_MODE: mode, VOICE_STUB_VERSION: picks.version, OPENAI_API_KEY: "synthetic", OTHER_API_KEY: "synthetic" } };
   // `fresh` is the provider a restarted Viewer builds: it knows only what was recorded.
   return { root, binary, provider: new CodexLiveProvider(options), fresh: () => new CodexLiveProvider(options), observations, accounts };
 }
@@ -63,6 +63,18 @@ function codexUsage(storage: CompanionStorage, id: string) {
   return usage;
 }
 const wire = (root: string) => fs.readFileSync(path.join(root, "wire"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+
+test.each(["0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0"])("the companion starts its voice session with Codex %s", async version => {
+  const f = fixture("sdp", undefined, { version });
+  fs.writeFileSync(path.join(f.root, "sdp"), "ready");
+  const { service } = sessions(f.root, f.provider);
+  const session = await service.start({ project: "fixture", locale: "en", sdp: "v=0" });
+  try {
+    expect(session.sdp).toBe("v=0\r\nanswer\r\n");
+    const params = wire(f.root).find(row => row.method === "thread/realtime/start")!.params!;
+    expect(params.voice).toBe(version === "0.173.0" ? "cove" : undefined);
+  } finally { await service.close(session.sessionId); }
+});
 
 test("usage carries the call's seconds on the server clock, the plan type and both windows, and keeps sparse updates' earlier values", async () => {
   let clock = Date.UTC(2026, 9, 11, 12);
@@ -609,18 +621,18 @@ test.if(process.platform === "linux")("the leased app-server ends when its Viewe
   const entry = path.join(f.root, "viewer.ts");
   fs.writeFileSync(entry, `import { CodexLiveProvider } from ${JSON.stringify(path.join(import.meta.dir, "codexProvider.ts"))};\nconst provider = new CodexLiveProvider({accounts:()=>[{id:"account-a",kind:"managed",authPresent:true,home:${JSON.stringify(f.root)}}],observations:()=>[],bindings:()=>[]});\nawait provider.create("","en","v=0","Fixture","fixture");\nawait Bun.write(${JSON.stringify(path.join(f.root,"viewer-ready"))},"ready");\nsetInterval(()=>{},1000);\n`);
   const viewer = spawn(process.execPath, [entry], { cwd: path.resolve(import.meta.dir, "../../.."), env: { ...process.env, LLV_STATE_DIR: path.join(f.root,"state"), LLV_CODEX_BINARY: f.binary, VOICE_STUB_ROOT: f.root }, stdio: "ignore" });
-  const viewerPid = viewer.pid!;
   try {
     await until(() => fs.existsSync(path.join(f.root, "viewer-ready")));
     const helperPid = Number(fs.readFileSync(path.join(f.root, "pid"), "utf8"));
     expect(gone(helperPid)).toBe(false);
-    process.kill(viewerPid, "SIGKILL");
+    // The stand-in is this test's own child: end it through its handle.
+    viewer.kill("SIGKILL");
     await until(() => gone(helperPid));
     await until(() => fs.readdirSync(path.join(f.root, "state/helpers")).filter(name => name.endsWith(".json")).length === 0);
     const records = fs.readdirSync(path.join(f.root, "state/helpers")).filter(name => name.endsWith(".json"));
     expect(records).toEqual([]);
   } finally {
-    if (!gone(viewerPid)) process.kill(viewerPid, "SIGKILL");
+    if (viewer.exitCode === null && viewer.signalCode === null) viewer.kill("SIGKILL");
     if (viewer.exitCode === null && viewer.signalCode === null) await new Promise(resolve => viewer.once("exit", resolve));
   }
 }, 15000);
