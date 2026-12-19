@@ -97,7 +97,7 @@ import { delegatusOriginForRecipient } from "./agentMessageAuthor";
 import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
 import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
-import { holdRestartCutRow, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
+import { holdRestartCutRow, markRestartCutRecognitionComplete, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
 import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
@@ -3762,6 +3762,16 @@ async function adoptStructuredHostsPass(
   /* A queued message's on-demand recovery waits for these rows as well, until
      the re-probe decides them or reaches its cap. */
   for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
+  /* Recognition ends here; the release handoff is about nothing else. The
+     rest of the pass can outlast the protected-work deadline on a large
+     install: on 2026-12-19 recognition finished 2 min 11 s after the cut and
+     the pass 5 min 50 s after it, so a seal written only at the end of the
+     pass missed the deadline and every owed row stayed owed. A row whose
+     evidence is still undecided keeps discovery open until the pass ends. */
+  if (!rowRetry && !resumeDeferred) {
+    markRestartCutRecognitionComplete();
+    if (!heldHostKeys.size) dependencies.deploymentHandoff?.close(true);
+  }
   const stamps = recognition.stamps;
   const self = captureProcessIdentity(process.pid);
   const withdrawMovedProposals = (key: string, stamp: RestartCutStamp): void => {

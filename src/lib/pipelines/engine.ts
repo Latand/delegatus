@@ -123,7 +123,7 @@ import { conversationTurnLiveness, outstandingDeliverySince, readHostProcessEvid
 import { structuredDeliveryPublicationState } from "@/lib/runtime/structuredDeliveryController";
 import { tierCutState as tierCutStateSync } from "@/lib/runtime/tierSwitch";
 import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "@/lib/runtime/structuredDeliveryQueue";
-import { enqueueStructuredMessage, idleContinuationDeliveryRetryable } from "@/lib/runtime/structuredMessageDelivery";
+import { CONTINUATION_ORPHAN_GRACE_CODE, enqueueStructuredMessage, idleContinuationDeliveryRetryable } from "@/lib/runtime/structuredMessageDelivery";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { InterruptionJournalBusyError, interruptionObligationDirectory, readInterruptionObligations, submittedContinuationOutcome, withInterruptionObligationAdmission, type InterruptionObligation } from "@/lib/runtime/interruptionObligations";
 import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
@@ -534,7 +534,9 @@ export interface PipelinePorts {
   publicationRepairProducerState?(conversationId: string): Promise<"active" | "idle" | "gone" | "blocked" | "unknown">;
   /** Whether a delivery for this conversation is still waiting to land. A
       continuation is never added on top of one (#1747). */
-  conversationDeliveryOutstanding?(conversationId: string): boolean;
+  /** `exceptClientMessageId` leaves out the caller's own send, for a guard
+      that runs again after that send was reserved. */
+  conversationDeliveryOutstanding?(conversationId: string, exceptClientMessageId?: string): boolean;
   /** Settles the repair's own send by its durable key, never by conversation activity. */
   stageRepairDelivery?(conversationId: string, clientMessageId: string, deadline: number): Promise<import("./types").PipelineRepairDelivery>;
   /** Whether the transcript artifact a launch receipt named exists. A delivery
@@ -555,8 +557,9 @@ export interface PipelinePorts {
     turnId?: null;
     /** Recheck the cut after delivery preflight; the runtime also fences its idle revision. */
     continuationAllowed?: () => Promise<boolean>;
-    /** The delivery layer's refusal, retained by provider recovery when it parks. */
-    onRefused?: (reason: string, admission?: "refused") => void;
+    /** The delivery layer's refusal, retained by provider recovery when it parks.
+        `detail` carries the refusal's structured kind, never read from its text. */
+    onRefused?: (reason: string, admission?: "refused", detail?: { code?: string; retryAt?: string }) => void;
     project?: string;
     cwd?: string;
     /** Admission time of the attempt this message continues. An update drain
@@ -2967,8 +2970,8 @@ export function defaultPipelinePorts(
         return null;
       }
     },
-    conversationDeliveryOutstanding: (conversationId) =>
-      outstandingDeliverySince(currentSnapshot(), conversationId) !== null,
+    conversationDeliveryOutstanding: (conversationId, exceptClientMessageId) =>
+      outstandingDeliverySince(currentSnapshot(), conversationId, exceptClientMessageId) !== null,
     stageRepairDelivery: async (conversationId, clientMessageId, deadline) => {
       try { return await stageRepairDelivery(registry, conversationId, clientMessageId, deadline, { client: runtimeHostClient() }); }
       finally { invalidateRegistryProjection(); }
@@ -2990,7 +2993,8 @@ export function defaultPipelinePorts(
       }, { ...(input.continuationAllowed ? { idleContinuationAllowed: input.continuationAllowed } : {}),
         authorizeDispatch: () => assertProactiveTaskExecution(proactiveConversationTaskIds([input.conversationId]), undefined, () => proactiveConversationContext(input.conversationId)) });
       if (result?.ok !== true) {
-        input.onRefused?.(result?.error ?? "structured delivery is disabled or the conversation uses a legacy host", result?.admission);
+        input.onRefused?.(result?.error ?? "structured delivery is disabled or the conversation uses a legacy host", result?.admission,
+          result ? { ...(result.code ? { code: result.code } : {}), ...(result.retryAt ? { retryAt: result.retryAt } : {}) } : undefined);
         if (result?.transportUncertain === true) input.onUncertain?.();
       }
       return result?.ok === true;
@@ -8366,6 +8370,14 @@ async function continueRestoredClaudeStage(
   const external = (evidence: StageTurnEvidence) => recovery.promptBoundary === null
     ? externalSinceCut(evidence, recovery.cutAt)
     : (evidence.lastExternalPromptIndex ?? -1) >= recovery.promptBoundary;
+  /* An orphaned host (its owner process gone with the release) can keep
+     writing its transcript, but nothing can reach it and its turn can never
+     take the continuation. Its writes are work only until the stop time the
+     delivery layer named; after that the continuation goes ahead and its
+     recovery stops the orphan by its recorded identity (2026-12-19: two
+     stages sat behind such an orphan for nine minutes past that time). */
+  const orphanStopDue = () => !recovery.acceptedAt && recovery.orphanStopAt !== undefined
+    && unixMs(ports.now()) >= unixMs(recovery.orphanStopAt);
   if (durable && external(durable)) return parkRestore("newer operator input requires a decision");
   if (recovery.promptBoundary === null && durable?.promptCount !== undefined) {
     recovery.promptBoundary = durable.promptCount;
@@ -8387,9 +8399,16 @@ async function continueRestoredClaudeStage(
   if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
   // A real running turn keeps working. Idle/dead runtime evidence also covers
   // the busy transcript Claude leaves after its synthetic no-response record.
-  if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
-  if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)) return true;
+  if (!outstanding && active === true && !interrupted && durable?.turn === "busy" && !orphanStopDue()) return true;
+  if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)
+    && !orphanStopDue()) return true;
   if (unixMs(ports.now()) >= unixMs(recovery.deadline)) {
+    /* No host ever took the continuation: the stage has no agent. The
+       controller retries it itself, in a fresh attempt on the same worktree,
+       rather than parking for a person to press retry-stage. Work after the
+       cut, or anything else replacement refuses, still parks below. */
+    if (!recovery.acceptedAt && !outstanding
+      && await recoverRestartCutStage(pipeline, stage, attempt, durable, ports, persist)) return true;
     if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore("no stage report arrived after the restart");
     recovery.count += 1;
@@ -8397,6 +8416,7 @@ async function continueRestoredClaudeStage(
     recovery.requestedAt = ports.now();
     recovery.deadline = new Date(unixMs(recovery.requestedAt) + RESTORE_CONTINUATION_WAIT_MS).toISOString();
     delete recovery.acceptedAt;
+    delete recovery.orphanStopAt;
     await persist();
   }
   if (outstanding || recovery.acceptedAt) return true;
@@ -8424,23 +8444,38 @@ async function continueRestoredClaudeStage(
     const latestActive = await ports.conversationAgentActive(conversationId);
     if (!current() || await operatorStopped()) return false;
     const deployCut = await deployCutOf(attempt, ports);
+    /* This runs again at actuation, after the delivery layer reserved this
+       very continuation: that reservation is not another send. Counting it
+       cancelled every restore continuation as "newer stage activity" from
+       2026-11-26 on, and the lane parked at the deadline. */
     return current() && !restartCutHoldsStageRecovery(attempt, ports)
       && !deployCutHoldsAttempt(deployCut, ports)
-      && !ports.conversationDeliveryOutstanding?.(conversationId)
-      && (latestActive !== true || !!latestInterrupted)
-      && (latest.turn !== "busy" || (latest.lastAgentOutputAt ?? 0) <= unixMs(recovery.cutAt) || idleTurnSilent(latest, ports))
+      && !ports.conversationDeliveryOutstanding?.(conversationId, recovery.clientMessageId)
+      && (latestActive !== true || !!latestInterrupted || orphanStopDue())
+      && (latest.turn !== "busy" || (latest.lastAgentOutputAt ?? 0) <= unixMs(recovery.cutAt) || idleTurnSilent(latest, ports)
+        || orphanStopDue())
       && (!latest.snapshot || stageTurnEvidenceCurrent(latest) === true)
       && !stageAccountBlocked(pipeline, attempt, ports);
   };
   let refusal = "continuation was refused";
+  let orphanStopAt: string | undefined;
   try {
     if (!await continuationAllowed()) return true;
     const accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
       clientMessageId: recovery.clientMessageId, text: RESTORE_CONTINUATION_TEXT, policy: "queue", continuationAllowed,
-      onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
+      onRefused: (reason, _admission, detail) => {
+        refusal = reason;
+        if (detail?.code === CONTINUATION_ORPHAN_GRACE_CODE && detail.retryAt && Number.isFinite(unixMs(detail.retryAt))) orphanStopAt = detail.retryAt;
+      }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
       ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
     if (!current()) return true;
     if (accepted) recovery.acceptedAt = ports.now();
+    else if (orphanStopAt && recovery.orphanStopAt !== orphanStopAt) {
+      /* The continuation's own window starts when the orphan can be stopped. */
+      recovery.orphanStopAt = orphanStopAt;
+      const resumeBy = unixMs(orphanStopAt) + RESTORE_CONTINUATION_WAIT_MS;
+      if (resumeBy > unixMs(recovery.deadline)) recovery.deadline = new Date(resumeBy).toISOString();
+    }
     pipeline.stateDetail = accepted ? `continuing Claude stage ${stage.id} after a restart (${recovery.count} of ${RESTORE_CONTINUATION_LIMIT})`
       : `Claude restart continuation is pending: ${redactBounded(refusal, 300)}`;
   } catch (error) {

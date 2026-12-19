@@ -5,6 +5,8 @@ import type { PipelinePorts } from "./engine";
 import { driveRuntimeSwitch, switchOperationKey } from "./runtimeSwitch";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
+import { outstandingDeliverySince } from "@/lib/runtime/liveness";
+import { CONTINUATION_ORPHAN_GRACE_CODE } from "@/lib/runtime/structuredMessageDelivery";
 
 const WAIT = 3 * 60_000;
 
@@ -279,7 +281,7 @@ test.each(["text", "tool_use", "thinking", "prompt", "pipeline prompt"] as const
   } finally { await r.f.end(); }
 });
 
-test.each(["deliver", "operator input", "unknown input", "queued operator input", "queued unknown input", "queued agent input", "task attachment", "operator stop", "report", "control", "identity", "lost ACK"] as const)
+test.each(["deliver", "deliver through the registry outstanding view", "operator input", "unknown input", "queued operator input", "queued unknown input", "queued agent input", "task attachment", "operator stop", "report", "control", "identity", "lost ACK"] as const)
 ("restore continuation uses durable structured admission: %s", async scenario => {
   const r = await restoredStage();
   const { RuntimeJournal } = await import("@/runtime-host/journal");
@@ -346,6 +348,12 @@ test.each(["deliver", "operator input", "unknown input", "queued operator input"
       return result;
     },
   } as unknown as RuntimeHostClient;
+  /* The controller's real outstanding view reads the registry the delivery
+     layer reserves the continuation in, so actuation sees that reservation. */
+  if (scenario === "deliver through the registry outstanding view") {
+    r.ports.conversationDeliveryOutstanding = (conversationId, except) =>
+      outstandingDeliverySince(r.f.registry.readOnlySnapshot(), conversationId, except) !== null;
+  }
   r.ports.resumeSeveredTurn = async input => {
     const result = await enqueueStructuredMessage({ path: input.transcriptPath, conversationId: input.conversationId,
       clientMessageId: input.clientMessageId, text: input.text, policy: input.policy,
@@ -359,7 +367,7 @@ test.each(["deliver", "operator input", "unknown input", "queued operator input"
   try {
     await tickPipelines([], r.ports);
     if (scenario === "lost ACK") await tickPipelines([], r.ports);
-    const allowed = ["deliver", "lost ACK", "queued agent input", "task attachment"].includes(scenario);
+    const allowed = ["deliver", "deliver through the registry outstanding view", "lost ACK", "queued agent input", "task attachment"].includes(scenario);
     expect(changed).toBe(true);
     expect({ commands, deliveries }).toEqual({ commands: scenario === "lost ACK" ? 2 : allowed ? 1 : 0, deliveries: allowed ? 1 : 0 });
     if (scenario === "lost ACK") expect(commandInputs[1]).toEqual(commandInputs[0]);
@@ -1032,5 +1040,133 @@ test.each(["no input", "plain", "queued", "undated"] as const)("large restore hi
     await tickPipelines([], r.ports);
     expect(r.sends).toHaveLength(shape === "no input" ? 1 : 0);
     if (shape !== "no input") expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.acceptedAt).toBeUndefined();
+  } finally { await r.f.end(); }
+});
+
+/* The four ways the 2026-12-19 deploy (e1ef727a) left a running stage with a
+   pending continuation and no agent. Each stage must continue on its own or
+   be retried by the controller, without a person pressing retry-stage. */
+
+test("2026-12-19 case: a continuation is not cancelled as newer stage activity by its own reservation", async () => {
+  const r = await restoredStage();
+  try {
+    let reserved: string | null = null;
+    let rechecks = 0;
+    r.ports.conversationDeliveryOutstanding = (_conversationId, except) => reserved !== null && reserved !== except;
+    r.ports.resumeSeveredTurn = async input => {
+      if (!await input.continuationAllowed!()) return false;
+      // The delivery layer reserves the send, then rechecks eligibility at actuation.
+      reserved = input.clientMessageId;
+      rechecks++;
+      if (!await input.continuationAllowed!()) { reserved = null; return false; }
+      r.sends.push(input);
+      return true;
+    };
+    await tickPipelines([], r.ports);
+    const lane = loadPipelines()[0]!;
+    expect(rechecks).toBe(1);
+    expect(r.sends.map(send => send.clientMessageId)).toEqual([lane.runs[0]!.attempts[0]!.restoreContinuation!.clientMessageId]);
+    expect(lane.runs[0]!.attempts[0]!.restoreContinuation!.acceptedAt).toBe(r.ports.now());
+    expect(lane.state).toBe("running");
+    // Any other send in flight still holds the continuation.
+    reserved = "operator-send";
+    expect(r.ports.conversationDeliveryOutstanding!(lane.runs[0]!.attempts[0]!.conversationId!,
+      lane.runs[0]!.attempts[0]!.restoreContinuation!.clientMessageId)).toBe(true);
+  } finally { await r.f.end(); }
+});
+
+test.each([
+  ["no durable structured owner", "automatic continuation unavailable: no durable structured owner is available for recovery"],
+  ["continuation cancelled after newer stage activity", "automatic continuation unavailable: earlier continuation failed: automatic continuation cancelled after newer stage activity"],
+  ["continuation delivery missing its deadline", "automatic continuation unavailable: runtime host is unreachable"],
+] as const)("2026-12-19 case: %s retries the stage in a fresh attempt on its worktree at the continuation deadline", async (_kind, refusal) => {
+  const r = await restoredStage();
+  try {
+    const worktree = loadPipelines()[0]!.worktreeDir;
+    expect(worktree).toBeTruthy();
+    let refusals = 0;
+    r.ports.resumeSeveredTurn = async input => {
+      if (input.continuationAllowed && !await input.continuationAllowed()) return false;
+      refusals++;
+      input.onRefused?.(refusal, "refused");
+      return false;
+    };
+    await tickPipelines([], r.ports);
+    let lane = loadPipelines()[0]!;
+    expect(refusals).toBe(1);
+    expect(lane.state).toBe("running");
+    expect(lane.stateDetail).toContain(refusal);
+    expect(lane.runs[0]!.attempts).toHaveLength(1);
+    r.advance(WAIT - 1000);
+    await tickPipelines([], r.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    r.advance(1000);
+    await tickPipelines([], r.ports);
+    lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    expect(lane.runs[0]!.attempts).toHaveLength(2);
+    expect(lane.runs[0]!.attempts[0]).toMatchObject({ state: "failed",
+      error: "interrupted by a Delegatus restart; replaced by a fresh stage attempt" });
+    expect(lane.runs[0]!.attempts[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "restart" });
+    expect(lane.worktreeDir).toBe(worktree);
+    expect(r.h.calls).toContain(`stop-host:${lane.stages[0]!.id}:1:${lane.runs[0]!.attempts[0]!.conversationId}`);
+    expect(r.sends).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+test("2026-12-19 case: an orphaned host still holding an open turn past its stop time gets the continuation", async () => {
+  const r = await restoredStage();
+  try {
+    const stopAt = new Date(Date.parse(r.ports.now()) + 60_000).toISOString();
+    let orphanStopped = false;
+    let resumes = 0;
+    r.ports.resumeSeveredTurn = async input => {
+      if (input.continuationAllowed && !await input.continuationAllowed()) return false;
+      resumes++;
+      if (!orphanStopped) {
+        input.onRefused?.(`automatic continuation unavailable: host recovery failed: the orphaned host still has in-flight work (an open turn); it is stopped at ${stopAt} unless it settles first`,
+          "refused", { code: CONTINUATION_ORPHAN_GRACE_CODE, retryAt: stopAt });
+        return false;
+      }
+      r.sends.push(input);
+      return true;
+    };
+    await tickPipelines([], r.ports);
+    let recovery = loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation!;
+    expect(resumes).toBe(1);
+    expect(recovery.orphanStopAt).toBe(stopAt);
+    expect(Date.parse(recovery.deadline)).toBe(Date.parse(stopAt) + WAIT);
+    // The orphan keeps writing its transcript: its own tool work, which nothing can reach.
+    let call = 0;
+    const orphanWrites = () => {
+      call++;
+      r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test", content: [
+        { type: "tool_use", id: `orphan-command-${call}`, name: "Bash", input: { command: "long check" } },
+      ] } });
+      r.write();
+    };
+    r.advance(30_000);
+    orphanWrites();
+    await tickPipelines([], r.ports);
+    expect(resumes).toBe(1);
+    expect(loadPipelines()[0]!.state).toBe("running");
+    // Past the stop time the same attempt's continuation goes ahead; its recovery stops the orphan.
+    r.advance(31_000);
+    orphanWrites();
+    orphanStopped = true;
+    await tickPipelines([], r.ports);
+    const lane = loadPipelines()[0]!;
+    recovery = lane.runs[0]!.attempts[0]!.restoreContinuation!;
+    expect(resumes).toBe(2);
+    expect(r.sends.map(send => send.clientMessageId)).toEqual([recovery.clientMessageId]);
+    expect(recovery.acceptedAt).toBe(r.ports.now());
+    expect(lane.state).toBe("running");
+    expect(lane.runs[0]!.attempts).toHaveLength(1);
+    // Accepted, the continued turn's own writes are work again.
+    r.advance(10_000);
+    orphanWrites();
+    await tickPipelines([], r.ports);
+    expect(resumes).toBe(2);
+    expect(loadPipelines()[0]!.state).toBe("running");
   } finally { await r.f.end(); }
 });

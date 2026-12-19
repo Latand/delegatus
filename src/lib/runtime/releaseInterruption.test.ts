@@ -25,7 +25,8 @@ import { durableRuntimeEventTailSeq, FileRuntimeEventStore, readHostTurnRecord }
 import { createFakeDeliveryLedger, FakeEngineHost, type FakeDeliveryLedger } from "./fixtures/fakeEngineHost";
 import { bindClaudeHostPersistence, type StructuredHostAdoptionFilter } from "./registry";
 import type { ClaudeStreamBrokerHost } from "./claudeStreamBrokerHost";
-import { InterruptionJournalBusyError, interruptionObligationDirectory, interruptionObligationStore, initializeRecipientInterruptionIndex, readInterruptionObligations } from "./interruptionObligations";
+import { InterruptionJournalBusyError, interruptionObligationDirectory, interruptionObligationStore, initializeRecipientInterruptionIndex, readInterruptionObligations, type InterruptionObligation } from "./interruptionObligations";
+import { restartCutRecognitionComplete } from "./restartCutHold";
 import { INTERRUPTED_CODEX_CONTINUATION_TEXT } from "./recoveryNotices";
 import { recoverDeadStructuredConversation, StructuredRecoveryHeldForUpdateError } from "./structuredRecovery";
 import {
@@ -291,6 +292,7 @@ async function successorBoot(
     beforeDelivery?: () => Promise<void>;
     onRelease?: (key: string) => void;
     client?: RuntimeHostClient;
+    deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; close: (complete: boolean) => void };
   } = {},
 ): Promise<{ adopted: string[]; error: unknown }> {
   const registry = options.registry ?? new AgentRegistry(registryFile);
@@ -373,6 +375,7 @@ async function successorBoot(
         return { unref() {} };
       },
       ...(options.readHostTurnRecord ? { readHostTurnRecord: options.readHostTurnRecord } : {}),
+      ...(options.deploymentHandoff ? { deploymentHandoff: options.deploymentHandoff } : {}),
       adopt: async (received, _optionsFor, _env, shouldAdopt = () => true) =>
         adoptThenRun("codex", received, shouldAdopt) as never,
       adoptClaude: async (received, _optionsFor, _env, shouldAdopt = () => true) =>
@@ -1652,6 +1655,38 @@ test("a pipeline stage a restart cut gets no continuation: its cut is recorded f
     } finally {
       setAgentRegistryForTests(null);
     }
+  } finally {
+    journal.close();
+  }
+});
+
+/* 2026-12-19 (deploy e1ef727a): recognition ended 2 min 11 s after the cut
+   and the whole pass 5 min 50 s after it. The protected-work deadline is
+   five minutes, so a seal written only when the pass ends never confirmed
+   the handoff and every watched row stayed owed. */
+test("the successor seals the release handoff when cut recognition ends, before adoption and the rest of the pass", async () => {
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  try {
+    const cut = incumbentConversation("claude", cutSessionId(34), deadEngine(2_000_001_134));
+    const ledger = createFakeDeliveryLedger();
+    const events: string[] = [];
+    const boot = await successorBoot(cut.registryFile, journal, ledger, {
+      deploymentHandoff: {
+        onCut: obligation => events.push(`cut:${obligation.conversationId}`),
+        close: complete => events.push(`close:${complete}`),
+      },
+      duringAdoption: async () => {
+        events.push("adoption");
+        expect(restartCutRecognitionComplete()).toBe(true);
+      },
+    });
+    expect(boot.error).toBeNull();
+    expect(boot.adopted).toEqual([cut.hostKey]);
+    expect(events).toContain(`cut:${cut.conversationId}`);
+    expect(events.indexOf(`cut:${cut.conversationId}`)).toBeLessThan(events.indexOf("close:true"));
+    expect(events.indexOf("close:true")).toBeLessThan(events.indexOf("adoption"));
+    // The end of the pass may seal again; the handoff ignores a second seal.
+    expect(new Set(events.filter(event => event.startsWith("close:")))).toEqual(new Set(["close:true"]));
   } finally {
     journal.close();
   }
