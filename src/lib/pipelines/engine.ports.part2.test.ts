@@ -761,7 +761,12 @@ test("held pending cursors let the real controller idle and release one successo
   let cycles = 0;
   const heartbeats: import("./controller").FlowPipelineControllerHeartbeat[] = [];
   h.ports.drainHold = () => held ? { id: "hold", target: "a".repeat(40), since: "2026-01-01T00:00:00Z", until: Number.MAX_SAFE_INTEGER } : null;
-  await create(h.ports);
+  // Provisioning emits its own checkpoint wakes. Measure only the held cursor.
+  const lane = await create(h.ports);
+  await tickPipelines([], h.ports);
+  expect(loadPipelines().find(row => row.id === lane.id)).toMatchObject({
+    state: "running", cursor: { state: "pending" },
+  });
   const controller = new FlowPipelineController({
     tickPipelines: (entries) => tickPipelines(entries, h.ports),
     scan: async () => ({ files: [], complete: true }),
@@ -775,13 +780,7 @@ test("held pending cursors let the real controller idle and release one successo
   try {
     await controller.tick();
     expect(controller.idle()).toBe(true);
-    // Provisioning can request one trailing cycle. A settled hold must idle
-    // after a single poll with no further wakeups.
-    expect(cycles).toBeLessThanOrEqual(2);
-    const settled = cycles;
-    await controller.poll();
-    expect(cycles).toBe(settled + 1);
-    expect(controller.idle()).toBe(true);
+    expect(cycles).toBe(1);
     expect(h.spawnInputs).toHaveLength(0);
     expect(heartbeats.at(-1)?.state).toBe("idle");
     held = false;
