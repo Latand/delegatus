@@ -814,9 +814,9 @@ export const accountManager: AccountManager = {
     return { kind: "available", account: contextForSpawn(engine, selected.accountId ?? undefined, request.project),
       ...(engine === "claude" && selected.accountId ? { accountSelection: claudeSelectionSnapshot(observations, selected.accountId, request.model, selectionNow) } : {}) };
   },
-  resolveTranscriptOwner(engine, transcript) {
+  resolveTranscriptOwner(engine, transcript, registry = agentRegistry()) {
     if (engine === "antigravity") {
-      const recorded = agentRegistry().transcriptAccountId("antigravity", transcript);
+      const recorded = registry.transcriptAccountId("antigravity", transcript);
       const accounts = listAntigravityAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return antigravityAccountContext(byRecord);
@@ -825,7 +825,7 @@ export const accountManager: AccountManager = {
       return byHome ? antigravityAccountContext(byHome) : null;
     }
     if (engine === "copilot") {
-      const recorded = agentRegistry().transcriptAccountId("copilot", transcript);
+      const recorded = registry.transcriptAccountId("copilot", transcript);
       const accounts = listCopilotAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return copilotAccountContext(byRecord);
@@ -837,7 +837,7 @@ export const accountManager: AccountManager = {
        names the owning account directly. Path-layout derivation below stays
        as recovery for artifacts the registry never saw — it collapses once
        transcript roots stop being account-scoped. */
-    const recorded = agentRegistry().transcriptAccountId(engine, transcript);
+    const recorded = registry.transcriptAccountId(engine, transcript);
     if (recorded) {
       if (engine === "claude") {
         const item = listClaudeAccounts().find((candidate) => candidate.id === recorded);

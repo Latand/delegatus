@@ -46,7 +46,7 @@ import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText
 import { CardDrafts } from "./KanbanDrafts";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
-import { cardAnswers, cardState, laneState, type CardState } from "./cardState";
+import { cardAnswers, cardCheckLane, cardState, laneState, type CardState } from "./cardState";
 import { laneAnswerItems, stopLinkAnswers, type LaneAnswerItem } from "./laneAnswerMenu";
 import { CardStateLine, PriorityMark } from "./CardStateLine";
 import { TaskSpendMarks } from "./TaskSpend";
@@ -489,6 +489,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const dismissable = card.reasons.length > 0 || (!card.needsYou && card.cleared.length > 0);
   /* Who has the card now (§5): the state line, the dot and «Answer» read it. */
   const state = cardState(card, nowMs / 1000);
+  const checkLane = cardCheckLane(state);
   const answers = collapsed && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
   /* What is happening now, never a status, at the foot of the open card: who
      is working, and how many conversations it holds or that nothing is on it.
@@ -539,6 +540,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       key={summary.pipeline.id}
       summary={summary}
       density="task"
+      checksInHeader={checkLane === summary.pipeline.id}
       nowMs={nowMs}
       taskTitle={card.titlePending ? null : card.title}
       taskId={card.task?.id ?? null}
@@ -883,6 +885,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {chronology.length ? (
         <TaskChronology
           entries={chronology}
+          checkLane={checkLane}
           pipelines={card.pipelines.map((summary) => summary.pipeline)}
           nowMs={nowMs}
           onOpen={props.onOpenAttempt}

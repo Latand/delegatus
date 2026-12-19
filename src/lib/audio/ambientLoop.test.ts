@@ -546,3 +546,64 @@ describe("who is speaking, read from the call's own transcript", () => {
     expect(speakingFromLines([line("user", false, "a"), line("progress", false, "b")])).toBe("operator");
   });
 });
+
+describe("moving the bed to another transport", () => {
+  /** A transport whose voices know where they are. */
+  function positioned(position: number, refuse = false) {
+    const sink = recorder({ refuse });
+    const transport: LoopTransport = {
+      start(request) {
+        const voice = sink.transport.start(request);
+        return voice ? { ...voice, position: () => position } : null;
+      },
+    };
+    return { ...sink, transport };
+  }
+
+  test("a sounding voice continues on the new transport at its position, crossfaded", () => {
+    const here = positioned(9.5);
+    const there = positioned(0);
+    const { bed } = loop(enabled({ loopVolume: 1 }), here);
+    bed.setVoiceConnected(true);
+
+    expect(bed.useTransport(there.transport, 0.3)).toBe(true);
+
+    expect(there.starts).toEqual([{ src: AMBIENT_LOOP_ASSET as string, gain: 0, offsetSeconds: 9.5 }]);
+    expect(there.last()).toEqual({ gain: loopGain(1), seconds: 0.3, voice: 1 });
+    expect(here.stops).toEqual([0.3]);
+    expect(bed.transport()).toBe(there.transport);
+    /* Later ducks land on the voice that moved. */
+    bed.setSpeaking("agent");
+    expect(there.last()?.gain).toBeCloseTo(loopGain(1) * SPEECH_DUCK, 9);
+  });
+
+  test("a voice that cannot say where it is stays put", () => {
+    const here = recorder();
+    const there = positioned(0);
+    const { bed } = loop(enabled(), here);
+    bed.setVoiceConnected(true);
+    expect(bed.useTransport(there.transport, 0.3)).toBe(false);
+    expect(there.starts).toEqual([]);
+    expect(here.stops).toEqual([]);
+  });
+
+  test("a transport that will not play now changes nothing", () => {
+    const here = positioned(4);
+    const there = positioned(0, true);
+    const { bed } = loop(enabled(), here);
+    bed.setVoiceConnected(true);
+    expect(bed.useTransport(there.transport, 0.3)).toBe(false);
+    expect(here.stops).toEqual([]);
+    expect(bed.transport()).toBe(here.transport);
+  });
+
+  test("with nothing sounding, only the next start moves", () => {
+    const here = positioned(0);
+    const there = positioned(0);
+    const { bed } = loop(enabled(), here);
+    expect(bed.useTransport(there.transport, 0.3)).toBe(true);
+    bed.setVoiceConnected(true);
+    expect(here.starts).toEqual([]);
+    expect(there.starts).toHaveLength(1);
+  });
+});

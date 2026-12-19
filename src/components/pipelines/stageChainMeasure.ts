@@ -110,7 +110,9 @@ export const measureStageChain = (selector: string) => `(() => {
     const arrow = step.querySelector(":scope > .pb-arrow");
     return sum + step.querySelector(".pb-pill").getBoundingClientRect().width + (arrow ? arrow.getBoundingClientRect().width + parseFloat(getComputedStyle(arrow).marginInlineEnd || "0") : 0);
   }, 0) + 4 * Math.max(0, main.length - 1);
-  const pass = { room: row.clientWidth, need };
+  /* A wide row starts early by the room of the arrow its first unit does not draw, and that unit gives it back. */
+  const first = row.querySelector(":scope > .pb-unit");
+  const pass = { room: row.clientWidth - (first ? parseFloat(getComputedStyle(first).marginInlineStart) || 0 : 0), need };
   return { width: block.getBoundingClientRect().width, direction: getComputedStyle(row).flexDirection, steps, overlaps, beside, pass };
 })()`;
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { DELEGATUS_MECHANICS, OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
+import { clearRoleOverrides, saveRoleOverrides } from "@/lib/roles/store";
 
 import { convertNewLegacyReviewStages } from "./legacyReviewDefinition";
 import { buildPipeline } from "./store";
@@ -336,5 +337,64 @@ test("retained stage scaffolds receive the correction duty and its write excepti
     expect(prompt).not.toContain("Change role memory only through curate_rules.");
     expect(prompt).not.toContain("the only write is issue_report");
     expect(role.promptScaffold).toStartWith("A stored scaffold.");
+  }
+});
+
+test("stage input supplies the same correction duty with or without a role scaffold", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-correction-"));
+  const unassigned = resolvePipelineRole({}, "run", pipelineRoleLookup).role!;
+  const named = { ...unassigned, roleId: "builder" as const, promptScaffold: OPERATOR_CORRECTION_RULE };
+  const stage: PipelineStage = { id: "work", kind: "run", prompt: "Handle the request", next: null, effectiveRole: unassigned };
+  const pipeline = buildPipeline({ id: "stage-correction", task: "Handle the request", project: "fixture",
+    repoDir: root, stages: [stage], srcPath: null, srcConversationId: null, now: "2026-11-30T12:00:00.000Z" });
+  const assemble = (role: PipelineStage["effectiveRole"]) => composeStageInput(pipeline, { ...stage, effectiveRole: role }, role,
+    "The operator clarified the expected result.", root);
+  try {
+    const withPreset = await assemble(named);
+    const withoutPreset = withPreset.replace(/\nRole preset:[^\n]+\n\nRole prompt scaffold:\n/u, "\n");
+    expect(withoutPreset).not.toBe(withPreset);
+    expect(await assemble(unassigned)).toBe(withoutPreset);
+    expect((await assemble(unassigned)).split(OPERATOR_CORRECTION_RULE)).toHaveLength(2);
+    expect(await assemble({ ...named, promptScaffold: "" })).toBe(withPreset);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("stage delivery carries one correction duty for default, overridden, retained and role-less stages", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-orchestrator-correction-"));
+  const state = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const copies = (text: string) => text.split(OPERATOR_CORRECTION_RULE).length - 1;
+    const definition = (roleId?: "orchestrator" | "builder") => {
+      const role = roleId ? { roleId } : undefined;
+      const effectiveRole = resolvePipelineRole(role ? { role } : {}, "run", pipelineRoleLookup, "fixture").role!;
+      return buildPipeline({ id: "stage-correction-copies", task: "Review assignments", project: "fixture", repoDir: root,
+        srcPath: null, srcConversationId: null, now: "2026-11-30T12:00:00.000Z",
+        stages: [{ id: "work", kind: "run", prompt: "Check the result", next: null, ...(role ? { role } : {}), effectiveRole }] });
+    };
+    const deliver = (pipeline: ReturnType<typeof definition>) => {
+      const stage = pipeline.stages[0];
+      return composeStageInput(pipeline, stage, stage.effectiveRole, "", root);
+    };
+    for (const roleId of ["orchestrator", "builder", undefined] as const) {
+      expect({ roleId, copies: copies(await deliver(definition(roleId))) }).toEqual({ roleId, copies: 1 });
+    }
+
+    const custom = "Review the outstanding assignments.";
+    saveRoleOverrides({ orchestrator: { promptScaffold: `${custom}\n\n${OPERATOR_CORRECTION_RULE}` } });
+    const snapshot = definition("orchestrator");
+    clearRoleOverrides();
+    // The override and the working rules appended after it each carry the duty.
+    expect(copies(snapshot.stages[0].effectiveRole.promptScaffold ?? "")).toBe(2);
+    const delivered = await deliver(snapshot);
+    const retained: ReturnType<typeof definition> = JSON.parse(JSON.stringify(snapshot));
+    expect(await deliver(retained)).toBe(delivered);
+    expect(delivered).toContain(custom);
+    expect(copies(delivered)).toBe(1);
+  } finally {
+    clearRoleOverrides();
+    if (state === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = state;
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

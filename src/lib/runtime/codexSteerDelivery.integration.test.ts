@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
@@ -8,10 +8,18 @@ import os from "node:os";
 import path from "node:path";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { FileRuntimeEventStore } from "./eventStore";
 import { parseRuntimeCommand } from "./commands";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import { decodeCodexStructuredUserText } from "./codexStructuredUserText.server";
+
+/* The real interpreter refuses `app-server --disable` for a feature it does
+   not report, so its launches read its own inventory, never the preload's
+   fake one (codexSpawnPolicyTestFixtures.ts). */
+let restoreFeatureReader = () => {};
+beforeEach(() => { restoreFeatureReader = setCodexFeatureReaderForTest(undefined); });
+afterEach(() => restoreFeatureReader());
 
 const binary = process.env.NATIVE_CODEX_QUEUE_TEST_BINARY;
 

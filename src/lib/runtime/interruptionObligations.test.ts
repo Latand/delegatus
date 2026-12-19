@@ -1180,6 +1180,9 @@ for (const change of ["second database volume", "second journal volume", "same b
         if (change === "second journal volume") fixture.disk.pending = BigInt(43);
         if (change === "new inode") fixture.disk.inode = BigInt(13);
         if (change === "rewritten journal") fs.appendFileSync(fixture.pending, "{}\n");
+        // A whole state directory on a new device is a copy once the database
+        // proves it is this cut's; one cut before that witness cannot.
+        if (change === "same boot" || change === "unknown boot" || change === "new inode") dropCutWitness(obligations);
       }
       expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
         .toThrow("source marker missing or mismatched");
@@ -1217,4 +1220,119 @@ test.skipIf(process.platform !== "linux")("recipient evidence rechecks the live 
     fixture.moveAll(BigInt(42));
     expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
   } finally { fixture.restore(); }
+});
+
+// A source cut before the database recorded its epoch witness.
+function dropCutWitness(obligations: string) {
+  sourceSql(obligations, db => db.query("DELETE FROM state_collections WHERE collection GLOB 'interruption_source:*'").run());
+}
+
+// Copies a state directory byte for byte, as a host move or a restore does:
+// every file gets a new inode. A live SQLite shared-memory index is rebuilt
+// by its first reader, so it is left behind like an rsync of a stopped host.
+function copyStateDirectory(from: string, to: string, preserveTimes: boolean) {
+  fs.mkdirSync(to);
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const source = path.join(from, entry.name), target = path.join(to, entry.name);
+    if (entry.isDirectory()) copyStateDirectory(source, target, preserveTimes);
+    else if (entry.isFile() && !entry.name.endsWith("-shm")) {
+      fs.writeFileSync(target, fs.readFileSync(source), { mode: fs.statSync(source).mode });
+      if (preserveTimes) { const { atime, mtime } = fs.statSync(source); fs.utimesSync(target, atime, mtime); }
+    }
+  }
+}
+
+// Reports one device number for every file under the copy, as a new disk does.
+function onNewDevice(root: string, device: bigint) {
+  const stat = fs.statSync;
+  const spy = spyOn(fs, "statSync").mockImplementation(((file: unknown, ...args: unknown[]) => {
+    const status = Reflect.apply(stat, fs, [file, ...args]) as fs.Stats | fs.BigIntStats | undefined;
+    if (status && "ctimeNs" in status && typeof file === "string" && file.startsWith(`${root}${path.sep}`)) status.dev = device;
+    return status;
+  }) as typeof fs.statSync);
+  return () => spy.mockRestore();
+}
+
+async function cutInStateDirectory(name: string) {
+  const state = path.join(directory, name);
+  fs.mkdirSync(state);
+  const obligations = path.join(state, "interruption-obligations");
+  await initializeRecipientInterruptionIndex(obligations);
+  const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+  return { state, obligations, cut };
+}
+
+for (const device of ["same filesystem", "new filesystem"] as const)
+for (const preserveTimes of [false, true])
+test(`state dir copied to a ${device} still adopts its cuts, times preserved=${preserveTimes}`, async () => {
+  const origin = await cutInStateDirectory("origin");
+  const originMarker = fs.readFileSync(origin.obligations, "utf8");
+  const moved = path.join(directory, "moved");
+  copyStateDirectory(origin.state, moved, preserveTimes);
+  const obligations = path.join(moved, "interruption-obligations");
+  const restore = device === "new filesystem" ? onNewDevice(moved, BigInt(4_242)) : () => {};
+  try {
+    const copied = fs.readFileSync(obligations, "utf8");
+    const marker = JSON.parse(copied);
+    const database = fs.statSync(path.join(moved, "state.sqlite"), { bigint: true });
+    expect(marker.databaseIdentity).not.toBe(`${database.dev}:${database.ino}`);
+    // Readers accept the copy without writing; the fenced startup rebinds it.
+    expect(recipientInterruptionEvidence(obligations, [origin.cut.conversationId]).records).toEqual([origin.cut]);
+    expect(interruptionObligationStore(obligations).list()).toEqual([origin.cut]);
+    expect(fs.readFileSync(obligations, "utf8")).toBe(copied);
+    await initializeRecipientInterruptionIndex(obligations);
+    expectRetainedGenerationCanRead(obligations);
+    expect(JSON.parse(fs.readFileSync(obligations, "utf8"))).toMatchObject({ epoch: marker.epoch, backup: marker.backup });
+    recipientInterruptionObligationStore(obligations, [origin.cut.conversationId])
+      .update(origin.cut.id, { state: "discharged", resolution: "resumed after the move" });
+    expect(recipientInterruptionEvidence(obligations, [origin.cut.conversationId]).records)
+      .toMatchObject([{ id: origin.cut.id, state: "discharged" }]);
+  } finally { restore(); }
+  // The original directory keeps its own binding and its owed cut.
+  expect(fs.readFileSync(origin.obligations, "utf8")).toBe(originMarker);
+  expect(recipientInterruptionEvidence(origin.obligations, [origin.cut.conversationId]).records).toEqual([origin.cut]);
+});
+
+for (const mismatch of ["database of another installation", "database swapped on its own", "journal grew", "cut before the witness"] as const)
+test(`a copied state dir with a ${mismatch} still refuses without rebinding the marker`, async () => {
+  const origin = await cutInStateDirectory("origin");
+  if (mismatch === "cut before the witness") dropCutWitness(origin.obligations);
+  let obligations = path.join(directory, "moved", "interruption-obligations");
+  if (mismatch === "database swapped on its own") {
+    // Same content under a new inode, while the journal stays where it was.
+    obligations = origin.obligations;
+    const database = path.join(origin.state, "state.sqlite");
+    fs.copyFileSync(database, `${database}.restored`);
+    fs.renameSync(`${database}.restored`, database);
+  } else copyStateDirectory(origin.state, path.dirname(obligations), false);
+  if (mismatch === "database of another installation") {
+    // Same basename, same collection name, its own cutover epoch.
+    const other = await cutInStateDirectory("other");
+    for (const suffix of ["", "-wal"]) {
+      const from = path.join(other.state, `state.sqlite${suffix}`);
+      const to = path.join(path.dirname(obligations), `state.sqlite${suffix}`);
+      fs.rmSync(to, { force: true });
+      if (fs.existsSync(from)) fs.copyFileSync(from, to);
+    }
+  }
+  if (mismatch === "journal grew") fs.appendFileSync(`${obligations}.pending.jsonl`, JSON.stringify(origin.cut) + "\n");
+  const before = fs.readFileSync(obligations, "utf8");
+  expect(() => recipientInterruptionEvidence(obligations, [origin.cut.conversationId]))
+    .toThrow("source marker missing or mismatched");
+  expect(() => recipientInterruptionObligationStore(obligations, [origin.cut.conversationId]).update(origin.cut.id, { state: "discharged" }))
+    .toThrow("source marker missing or mismatched");
+  expect(() => interruptionObligationStore(obligations).update(origin.cut.id, { state: "discharged" })).toThrow("unavailable or incomplete");
+  await expect(initializeRecipientInterruptionIndex(obligations)).rejects.toThrow("unavailable or incomplete");
+  expect(fs.readFileSync(obligations, "utf8")).toBe(before);
+});
+
+test("a startup records the witness for a source cut before it, so a later copy adopts", async () => {
+  const origin = await cutInStateDirectory("origin");
+  dropCutWitness(origin.obligations);
+  await initializeRecipientInterruptionIndex(origin.obligations);
+  copyStateDirectory(origin.state, path.join(directory, "moved"), false);
+  const obligations = path.join(directory, "moved", "interruption-obligations");
+  expect(recipientInterruptionEvidence(obligations, [origin.cut.conversationId]).records).toEqual([origin.cut]);
+  await initializeRecipientInterruptionIndex(obligations);
+  expectRetainedGenerationCanRead(obligations);
 });

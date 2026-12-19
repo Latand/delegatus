@@ -1,5 +1,6 @@
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import fs from "node:fs";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { CleanerJournal } from "@/lib/cleaner/diskJournal";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
@@ -7,7 +8,9 @@ import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
-import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
+import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type CheckoutLinkProgress, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
@@ -243,14 +246,41 @@ export class AttemptTempStore implements CheckoutLinkProgress {
     } catch (error) { this.db.close(); this.releaseMemoryTracking(); this.releaseMemoryTracking = undefined; throw error; }
   }
   loadCheckoutLinks(repository: string, now: number): ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> {
-    const chunks = this.db.query<{ reads: string }, [string, number, number]>(
+    // A single checkout may exceed the aggregate eviction target. Keep only
+    // one encoded chunk beside its decoded entries, never the entire result
+    // set, a flattened copy and a Map at the same time.
+    const reads: ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> = new Map();
+    const empty: string[] = [];
+    const append = (encoded: string) => {
+      // Older readers rebuild this disposable cache on unknown encoding.
+      // Never inflate a corrupt chunk beyond the writer's page bound.
+      const json = encoded.startsWith("z1:")
+        ? inflateRawSync(Buffer.from(encoded.slice(3), "base64"), { maxOutputLength: 512 * 1024 }).toString("utf8")
+        : encoded;
+      for (const [key, row] of JSON.parse(json)) {
+        if (typeof key !== "string" || key !== row.version.path || !Array.isArray(row.children)
+          || !Array.isArray(row.links)) throw new Error("invalid checkout checkpoint");
+        row.version.path = key;
+        if (!row.links.length) row.links = empty;
+        if (!row.children.length) row.children = empty;
+        reads.set(key, row);
+        checkoutMemoryCheckpoint(reads.size);
+      }
+    };
+    let loaded = false;
+    for (const chunk of this.db.query<{ reads: string }, [string, number, number]>(
       "SELECT reads FROM checkout_link_progress_chunks WHERE repository=? AND at>=? AND at<=? ORDER BY chunk"
-    ).all(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    const legacy = chunks.length ? null : this.db.query<{ reads: string }, [string, number, number]>(
-      "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
-    ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    try { return new Map((chunks.length ? chunks.flatMap(chunk => JSON.parse(chunk.reads)) : legacy ? JSON.parse(legacy.reads) : [])); }
-    catch { return new Map(); } // A rebuildable cache whose bytes could not be decoded.
+    ).iterate(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now)) {
+      try { append(chunk.reads); } catch { return new Map(); }
+      loaded = true;
+    }
+    if (!loaded) {
+      const legacy = this.db.query<{ reads: string }, [string, number, number]>(
+        "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
+      ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
+      if (legacy) try { append(legacy.reads); } catch { return new Map(); }
+    }
+    return reads;
   }
   saveCheckoutLinks(repository: string, now: number, reads: Parameters<CheckoutLinkProgress["saveCheckoutLinks"]>[2]) {
     try {
@@ -260,17 +290,23 @@ export class AttemptTempStore implements CheckoutLinkProgress {
         this.db.query("DELETE FROM checkout_link_progress_chunks WHERE at<? OR at>? OR repository=?")
           .run(now - CHECKOUT_PROGRESS_MAX_AGE_MS, now, repository);
         const insert = this.db.query("INSERT INTO checkout_link_progress_chunks VALUES(?,?,?,?,?)");
-        let rows: Array<[string, unknown]> = [], size = 2, chunk = 0;
+        let rows: string[] = [], size = 2, chunk = 0;
         const flush = () => {
           if (!rows.length) return;
-          const encoded = JSON.stringify(rows), batchBytes = Buffer.byteLength(encoded);
-          insert.run(repository, chunk++, now, batchBytes, encoded);
+          const json = "[" + rows.join(",") + "]";
+          // Long directory prefixes repeat in every edge. Charge persisted
+          // bytes so one large consumer need not evict all its neighbours.
+          const encoded = size >= 4096 && size <= 512 * 1024
+            ? "z1:" + deflateRawSync(json, { level: 1 }).toString("base64") : json;
+          insert.run(repository, chunk++, now, Buffer.byteLength(encoded), encoded);
           rows = []; size = 2;
         };
+        let written = 0;
         for (const row of reads) {
+          checkoutMemoryCheckpoint(++written);
           const encodedRow = JSON.stringify(row), rowBytes = Buffer.byteLength(encodedRow) + (rows.length ? 1 : 0);
           if (rows.length && size + rowBytes > 512 * 1024) flush();
-          rows.push(row as [string, unknown]); size += rowBytes;
+          rows.push(encodedRow); size += rowBytes;
         }
         flush();
         const total = this.db.query<{ bytes: number }, []>("SELECT COALESCE(SUM(bytes),0) AS bytes FROM checkout_link_progress_chunks").get()!.bytes;
@@ -1020,7 +1056,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     rootBudgetMs: pressure || options.scheduledOnly ? ATTEMPT_TEMP_ROOT_BUDGET_MS : null,
     rootPageLimit: pressure ? null : budget,
     /** Every root the ledger holds for the operator, not only this page's. */
-    blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] } };
+    blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] },
+    /** The deletion plan recorded before this call deleted anything. */
+    plan: { pass: "attempt-temp", run: "" } };
+  const plan = new DeletionPlan("attempt-temp", { mode: options.mode ?? "on", now, ...(options.cleaner ? { via: "disk-cleaner" } : {}) });
+  report.plan.run = plan.run;
   const partiallyRead = new Set<string>();
   const recordedAllocation = new Set<string>();
   const outcome = (directory: string, disposition: Outcome["disposition"], bytes: number, reason: string,
@@ -1157,6 +1197,17 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const refused = options.selection.refusal?.(owner)
           ?? { reason: "approved manifest binding or root identity changed", reasonCode: "approved_binding_changed" };
         outcome(owner.directory, "held", bytes, refused.reason, refused.reasonCode); return;
+      }
+      // The protected-path list and the recorded plan come before every proof.
+      const protectedHold = plan.hold(owner.directory);
+      if (protectedHold || !plan.allows(owner.directory)) {
+        if (!options.selection) {
+          try { store.defer(owner.directory, Math.max(owner.checkedAt, now() + EXPIRED_HOLD_RETRY_MS)); }
+          catch (error) { if (!stateDatabaseBusy(error)) throw error; }
+        }
+        if (protectedHold) outcome(owner.directory, "held", bytes, skippedProtectedReason(protectedHold), "skipped_protected");
+        else outcome(owner.directory, "held", bytes, "absent from the recorded deletion plan", "not_planned");
+        return;
       }
       if (!cleaner) store.defer(owner.directory, now() + 60_000);
       requiredExpiry = store.requiredRootExpiry(owner.directory);
@@ -1635,7 +1686,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       let beforeRemoval: number | null = null;
       if (cleaner && options.mode !== "dry-run") cleaner.journal("intent", owner.directory, bytes, cleanerProof());
       const result = await sweepStaleTempDirs({
-        roots: [{ path: path.dirname(owner.directory), via: "" }], onlyDirectories: [owner.directory],
+        roots: [{ path: path.dirname(owner.directory), via: "" }], onlyDirectories: [owner.directory], plan,
         eligible, maxAgeMs: 0, maxRemovals: 1, mode: options.mode, disposable: true, keepRefusedTrash: recoveredTrash,
         ...(cleaner?.overCap ? { idleRequiredMs: cleaner.idleMs } : {}),
         dispatchGuard: dispatchEligible,
@@ -1820,6 +1871,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   };
   if (recoveredIntent && remaining() > 0) {
     const owner = recoveredIntent;
+    plan.admit([owner.directory]);
     const window = Math.min(remaining(), ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS);
     await withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS, () => visit(owner, "root_budget"));
   }
@@ -1827,6 +1879,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   if (options.selection) {
     // Exact input order, bounded to one page. Neither a missing row nor a
     // deferred row admits another directory from the ordinary sweep.
+    plan.admit(options.selection.directories.slice(0, 32));
     for (const directory of options.selection.directories.slice(0, 32)) {
       const owner = store.owner(directory);
       if (!owner) { outcome(directory, "held", 0, "approved root absent from registry", "registry_missing"); continue; }
@@ -1838,7 +1891,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
     }
   } else if (!pressure && options.scheduledOnly) {
-    for (const owner of store.routineDue(now(), budget)) {
+    const page = store.routineDue(now(), budget);
+    plan.admit(page.map(owner => owner.directory));
+    for (const owner of page) {
       const rootWindow = scheduledRootWindow(owner);
       const window = Math.min(rootWindow, remaining());
       // Keep a root at the head of the continuation when the preceding work
@@ -1852,7 +1907,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
     }
   } else if (!pressure) {
-    for (const owner of store.due(now(), budget)) {
+    const page = store.due(now(), budget);
+    plan.admit(page.map(owner => owner.directory));
+    for (const owner of page) {
       if (remaining() <= 0) { outcome(owner.directory, "deferred", owner.bytes, "run budget exhausted; retry next tick", "tick_budget"); continue; }
       await visit(owner);
     }
@@ -1884,6 +1941,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       }
       pass.visited++;
       store.savePressurePass(pass);
+      // The pressure inventory is fixed at its start; each root enters the
+      // recorded plan as the pass reaches it.
+      plan.admit([owner.directory]);
       const rootWindow = (options.scheduledOnly && !owner.bytes) || AttemptProtectionInventory.exists(owner.directory)
         ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : attemptTempRootWindow(owner.bytes);
       const window = Math.min(rootWindow, remaining());

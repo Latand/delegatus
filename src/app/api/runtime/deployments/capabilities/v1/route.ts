@@ -60,6 +60,7 @@ export function GET(): Response {
       admissionFence: true,
       registryBackendMode: sqliteModeFromEnvironment(),
       releaseReady,
+      servingActivationReady: startup.servesTraffic && releaseReady,
       structuredDeliveryController,
       structuredHostStartup,
     },

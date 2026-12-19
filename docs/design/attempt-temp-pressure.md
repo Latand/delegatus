@@ -4,7 +4,7 @@ Two things start retirement ahead of the ordinary clock:
 
 | Pressure | Owner | Reach |
 | --- | --- | --- |
-| Free space (a warning reading or less than `LLV_CLEANER_FREE_GB` free) | The serving Viewer's [Cleaner](cleaner-agent.md#automatic-pressure-pass) | Roots of the Cleaner pass's project, 16 per slice in directory order |
+| Free space (a warning reading, less than `LLV_CLEANER_FREE_GB` free or less than `LLV_CLEANER_FREE_PERCENT` of capacity free) | The serving Viewer's [Cleaner](cleaner-agent.md#automatic-pressure-pass) | Roots of the Cleaner pass's project, 16 per slice in directory order |
 | Ledger allocation over its effective cap | The minute worker ([Over-cap reclaim](#over-cap-reclaim)) | Registered lane roots of every project, oldest finish first |
 
 The minute timer keeps its ordinary expiry page and reports the working reserve

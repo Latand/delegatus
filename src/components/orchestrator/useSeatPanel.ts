@@ -117,6 +117,7 @@ export function useSeatPanel(input: {
     file,
     surface,
     incumbent,
+    incumbentFresh: !readStale,
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
   });
