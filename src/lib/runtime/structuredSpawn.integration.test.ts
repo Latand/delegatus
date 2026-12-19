@@ -13,10 +13,9 @@ import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { ResumeSpec } from "@/lib/agent/cli";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
-import { AgentRegistry, type ProcessIdentity } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError, type ProcessIdentity } from "@/lib/agent/registry";
 import { spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { procBackend } from "@/lib/proc";
-import { stopAgentScope } from "./agentScope";
 import { captureProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { conversationTurnLiveness } from "./liveness";
 import { resolveSpawnRole } from "@/lib/roles/registry";
@@ -25,7 +24,8 @@ import { RuntimeHost } from "@/runtime-host/host";
 import { serveRuntimeHost } from "@/runtime-host/socket";
 
 import { RuntimeHostUnavailableError, UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
-import { terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import { FileClaudeDeliveryLedger, terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import type { ClaudeNativeInput } from "./claudeNativeDelivery";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { StructuredHostAdoptionCleanupError, type DeliveryReceipt, type HostState, type QueueEntry, type RuntimeEvent } from "./engineHost";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost } from "./structuredDeliveryController";
@@ -49,6 +49,7 @@ import { writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { OperationLease } from "@/lib/operationLease";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 
 type UnsequencedEvent = RuntimeEvent extends infer Event
   ? Event extends RuntimeEvent ? Omit<Event, "seq"> : never
@@ -1020,9 +1021,17 @@ test("a real host's empty Viewer catalog persists as a failed launch card withou
   } finally { journal.close(); }
 });
 
-test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", async transport => {
-  const id = crypto.randomUUID();
-  const root = path.join(sandbox, `effective-transport-${id}`);
+test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", transport =>
+  exerciseTransportLaunch(transport));
+
+test.each(["released", "busy", "replaced"] as const)("finalization contention preserves delivery for replay with owner %s", owner =>
+  exerciseTransportLaunch("stdio", owner));
+
+async function exerciseTransportLaunch(transport: "stdio" | "http", owner?: "released" | "busy" | "replaced") {
+  const busy = owner !== undefined;
+  const refuseRelease = owner === "busy" || owner === "replaced";
+  const id = ["10000000", "0000", "4000", "8000", busy ? "000000000091" : transport === "http" ? "000000000092" : "000000000093"].join("-");
+  const root = path.join(sandbox, `effective-transport-${id}-${owner ?? transport}`);
   fs.mkdirSync(root, { recursive: true });
   const artifactPath = path.join(root, "sessions", `${id}.jsonl`);
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -1032,8 +1041,29 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
   if (begun.kind !== "created") throw new Error("fixture admission failed");
   const host = Object.assign(new RoundTripHost("codex", artifactPath, id), { viewerMcpTransport: transport });
   await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
+  const { launchId, conversationId } = begun.receipt;
+  const message = `spawn_message_${launchId}`;
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let refused = false;
+  const admit = registry.deliveryWrite.bind(registry);
+  let releases = 0;
+  if (refuseRelease) registry.deliveryWrite = async (tag, action, correlate) => {
+    if (refused && tag.label === "spawn.admission.release") {
+      releases++;
+      return { acquired: false };
+    }
+    return admit(tag, action, correlate);
+  };
+  if (busy) registry.deliveryWriteOrBusy = async (tag, action) => {
+    if (tag.label === "registry.finalizeStructuredSpawn") {
+      expect(journal.operationResult(message)?.receipt).toMatchObject({ status: "delivered", conversationId });
+      refused = true;
+      throw new RegistryWriterBusyError(tag.label, "inventory.reconcile");
+    }
+    return write(tag, action);
+  };
   try {
-    await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
+    const response = await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
       spec: { command: "codex", cwd: root, engine: "codex", windowName: "transport" },
       account: { engine: "codex", accountId: "fixture-account", kind: "legacy", home: root, transcriptRoot: path.join(root, "sessions"), env: { NODE_ENV: "test" } },
       registry, client, prompt: "Fixture turn",
@@ -1049,9 +1079,52 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
       },
       processIdentity: () => ({ pid: process.pid, startIdentity: "test-process" }),
     });
+    if (busy) {
+      expect(refused).toBe(true);
+      expect(response).toMatchObject({ launchId, conversationId, retrySafe: false, state: "path-pending" });
+      expect(host.releaseCount).toBe(0);
+      expect(journal.operationResult(launchId)?.receipt.status).toBe("delivered");
+      registry.deliveryWriteOrBusy = write;
+      const pending = registry.spawnReceipt(launchId)!;
+      const recovery = stagedLaunchRecovery(pending)!;
+      expect(recovery.phase).toBe("delivered");
+      if (refuseRelease) {
+        expect(releases).toBe(1);
+        expect(pending.admissionOwner).toEqual(begun.receipt.admissionOwner);
+        const held = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+        expect(held.state).toBe("path-pending");
+        expect(stagedLaunchRecovery(held)).toEqual(recovery);
+        expect(releases).toBe(2);
+        registry.deliveryWrite = admit;
+        if (owner === "replaced") {
+          const replacement = { ...begun.receipt.admissionOwner!, startIdentity: null };
+          registry.deliveryWrite = async (tag, action, correlate) => {
+            if (tag.label === "spawn.admission.release") {
+              const before = registry.snapshot();
+              const after = structuredClone(before);
+              after.receipts[launchId]!.admissionOwner = replacement;
+              registry.restoreSnapshot(before, after);
+            }
+            return admit(tag, action, correlate);
+          };
+          const blocked = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+          expect(blocked).toMatchObject({ state: "path-pending", admissionOwner: replacement });
+          expect(stagedLaunchRecovery(blocked)).toEqual(recovery);
+          expect(host.sent.map(row => row.id)).toEqual([message]);
+          expect(host.releaseCount).toBe(0);
+          registry.deliveryWrite = admit;
+          expect(registry.releaseStructuredSpawnAdmissionOwner(launchId, replacement).released).toBe(true);
+        }
+      }
+      const replay = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+      expect(replay).toMatchObject({ state: "completed", conversationId, artifactPath, key: { engine: "codex", sessionId: id } });
+      expect(replay.admissionOwner).toBeNull();
+      expect(host.sent.map(row => row.id)).toEqual([message]);
+      expect(host.releaseCount).toBe(0);
+    }
     expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "completed", viewerMcpTransport: transport });
   } finally { await host.release(); journal.close(); }
-});
+}
 
 test.each([false, true])("structured Claude symlink materialization with precomputed transcript=%s", async (precomputed) => {
   const id = crypto.randomUUID();
@@ -1224,9 +1297,7 @@ test.each(["off", "sqlite"] as const)("the next send recovers an idle host with 
           unverifiableAdmissionDelivery = await conversationDeliverabilityFromRecord(unverifiableSnapshot, { conversationId: response.conversationId });
           resumeAdmissionEvidence.hostState = (await health()).conversations[0]?.host.state ?? null;
           return spawnStructuredConversation(input, { startHost: async () => { starts += 1; return host; },
-            orphanStop: { stopScope: (scope, options) => stopAgentScope(scope, {
-              ...options, command: async () => "not-found",
-            }) } });
+            orphanStop: { scopeLoadState: async () => "not-found" } });
         },
       }), kick: () => {} } satisfies NonNullable<Parameters<typeof enqueueStructuredMessage>[1]>;
     const delivered = await enqueueStructuredMessage(request, dependencies);
@@ -1513,6 +1584,124 @@ class RoundTripHost implements SpawnedStructuredHost {
     });
   }
 }
+
+test.skipIf(process.platform !== "linux").each(["stalled", "late transcript", "late receipt"] as const)(
+  "explicit Claude stall resume fences the recorded process before replacement (%s)", async control => {
+    const cwd = path.join(sandbox, `claude-api-resume-${control}`);
+    fs.mkdirSync(cwd);
+    const uuid = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const sessionId = uuid(control === "late receipt" ? 338 : 337);
+    const key = { engine: "claude" as const, sessionId };
+    const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
+    const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    ownedFixtureCleanup.push(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await child.exited;
+    });
+    const predecessor = captureProcessIdentity(child.pid);
+    const owner = captureProcessIdentity(process.pid);
+    let opened = Date.now() + 1_000;
+    const now = () => opened + DEFAULT_STALL_AFTER_MS;
+    const apiRequest = () => ({ type: "api-request", id: "fixture-open-api", timestamp: new Date(opened).toISOString() });
+    fs.writeFileSync(artifactPath, JSON.stringify(apiRequest()) + "\n");
+    const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+    const client = runtimeClient(journal);
+    const accountId = "fixture-claude";
+    const conversation = registry.ensureConversation("claude", artifactPath, accountId);
+    const broker = new class extends RoundTripHost {
+      override async health(): Promise<HostState> {
+        return { ...await super.health(), status: "active", activeTurnRef: "fixture-incumbent",
+          pid: predecessor.pid, processStartIdentity: predecessor.startIdentity };
+      }
+      agentStateMemory() {
+        return { activeTurnRef: "fixture-incumbent", eventCursor: 0, pendingAttention: [] };
+      }
+    }("claude", artifactPath, sessionId);
+    const claimOwner = `structured-host:${JSON.stringify(owner)}`;
+    registry.upsert({ key, artifactPath, cwd, accountId, launchProfile: emptyLaunchProfile({ cwd }),
+      claimOwner, claimEpoch: 1, status: "live", pendingAction: null, host: null,
+      structuredHost: { kind: "claude-broker", endpoint: "fake:stdio", process: predecessor,
+        eventCursor: 0, writerClaimEpoch: 1, protocolVersion: null, activeTurnRef: "fixture-incumbent",
+        pendingAttention: [], activeFlags: [] },
+    });
+    const capture = registry.captureStructuredTerminationSurvivors.bind(registry);
+    const write = spyOn(registry, "captureStructuredTerminationSurvivors").mockImplementation((...args) => {
+      const receipt = capture(...args);
+      if (receipt && control === "late transcript") fs.appendFileSync(artifactPath, JSON.stringify({
+        type: "assistant", timestamp: new Date(now()).toISOString(),
+        message: { role: "assistant", content: [{ type: "text", text: "Fixture late response." }] },
+      }) + "\n");
+      return receipt;
+    });
+    const ledger = new FileClaudeDeliveryLedger();
+    const inputUuid = uuid(339);
+    const native: ClaudeNativeInput = { sessionId, process: { pid: child.pid, startIdentity: predecessor.startIdentity! },
+      writerId: uuid(340), inputUuid, version: 1, intent: "may-have-written" };
+    const admit = registry.deliveryWriteOrBusy.bind(registry);
+    let terminalWritten = false;
+    const admission = spyOn(registry, "deliveryWriteOrBusy").mockImplementation(async (correlation, action) => {
+      const result = await admit(correlation, action);
+      if (control === "late receipt" && correlation.label === "claude-api-stall-recovery" && result === true && !terminalWritten) {
+        expect(await ledger.confirmNativeResult(sessionId, { ...native, turnId: "fixture-incumbent", status: "completed",
+          resultUuid: uuid(341), inputUuids: [inputUuid] })).toBe("accepted");
+        terminalWritten = true;
+      }
+      return result;
+    });
+    let launches = 0;
+    try {
+      if (control === "late receipt") {
+        const text = "Fixture prompt.";
+        await ledger.recordNativeIntent(sessionId, { id: "fixture-incumbent", text }, "turn-started", native);
+        opened = Date.now() + 1_000;
+        fs.writeFileSync(artifactPath, [
+          { type: "user", sessionId, uuid: inputUuid, timestamp: new Date(opened - 500).toISOString(), message: { role: "user", content: text } },
+          apiRequest(),
+        ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      }
+      await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
+      await publishStructuredDeliveryHost({ key, host: broker });
+      const result = await dispatchStructuredControl({
+        path: artifactPath, conversationId: conversation.id, action: "resume", operationId: "fixture-claude-resume",
+      }, {
+        registry, client, enabled: () => true, now, kick: () => {}, onResumed: () => {},
+        recover: (request, dependencies) => recoverDeadStructuredConversation(request, {
+          ...dependencies, client, transportAvailable: () => true, park: () => null,
+          resolveAccount: () => ({ engine: "claude", accountId, kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
+          requestDeliveryDrain: () => {},
+          spawn: async input => {
+            launches++;
+            expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+            expect(input.receipt.conversationId).toBe(conversation.id);
+            expect(input.receipt.purpose).toBe("resume-successor");
+            return { ...spawnResponseForReceipt(input.receipt, null), path: artifactPath, state: "settled" };
+          },
+        }),
+      });
+      if (control !== "stalled") {
+        if (control === "late transcript") expect(result).toMatchObject({ status: 503 });
+        else {
+          expect(terminalWritten).toBeTrue();
+          expect(result).toMatchObject({ status: 200, body: { target: conversation.id, outcome: "resumed", spawned: false } });
+        }
+        expect(child.exitCode).toBeNull();
+        expect(child.signalCode).toBeNull();
+        expect(registry.hostEntry(key)?.structuredTerminationSurvivors ?? []).toEqual([]);
+      } else {
+        expect(result).toMatchObject({ status: 200, body: { target: conversation.id, outcome: "resumed", spawned: true } });
+      }
+      expect(write).toHaveBeenCalled();
+      expect(launches).toBe(control === "stalled" ? 1 : 0);
+    } finally {
+      admission.mockRestore();
+      write.mockRestore();
+      await releaseStructuredDeliveryHost(key, broker);
+      await bindStructuredDeliveryQueue([], { client: null });
+      journal.close();
+      registry.close();
+    }
+  }, 30_000);
 
 test.each(["codex", "claude"] as const)("%s stale-live recovery converges registry and runtime on one durable conversation", async (engine) => {
   const sessionId = crypto.randomUUID();
@@ -5809,7 +5998,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
     },
   });
   try {
-    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client, liveness: severedLiveness }).catch(error => {
+    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client }).catch(error => {
       expect(String(error)).toContain("the kill was refused");
     });
     for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -5875,7 +6064,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
 
     refuseChildSignals = false;
     await Bun.sleep(1_100);
-    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client, liveness: severedLiveness });
+    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client });
     await kickStructuredDeliveryQueue();
 
     expect(procBackend.pidAlive(childPid!)).toBeFalse();

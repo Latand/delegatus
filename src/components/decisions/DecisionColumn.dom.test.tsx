@@ -103,7 +103,7 @@ test("the Decisions tab and the strip count the waiting forms and leave out an a
   expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
 });
 
-test("an answer whose delivery is stuck counts nothing and stays in the Decisions list as its record with Retry", async () => {
+test("an answer whose delivery is stuck counts nothing, leaves «Needs you», and stands with Retry among the saved answers", async () => {
   publishPrototypeNotices([{ id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT, title: "Deploy tonight?",
     createdAt: "2026-10-11T14:42:00.000Z", undelivered: true, target: { kind: "seat-decision", project: "project-a", reviewId: SEAT } }]);
   const held = seatDecision({ decision: { chosen: [], comment: "", answers: [{ questionId: "when", options: [0] }, { questionId: "why", options: [0] }], at: "2026-10-16T08:00:00Z", delivery: { state: "failed", retryable: true } } });
@@ -111,13 +111,34 @@ test("an answer whose delivery is stuck counts nothing and stays in the Decision
   function Column() {
     const count = DecisionColumn.useOpenDecisionCount("project-a");
     return <><output>{count}</output><DecisionColumn.DecisionTabs count={count} tab="decisions" onTab={() => {}} />
-      <DecisionList project="project-a" initial={[held]} /></>;
+      <DecisionList project="project-a" initial={[held]} /><DecisionList project="project-a" initial={[held]} records /></>;
   }
   const host = await render(<Column />);
   expect(host.querySelector("output")!.textContent).toBe("0");
   expect(host.querySelector("[data-decision-tab-count]")).toBeNull();
-  expect(host.querySelector('[data-decision-card="answered"] [data-decision-delivery="failed"]')).not.toBeNull();
+  /* «Needs you» lists the same set it counts: nothing. */
+  const needs = host.querySelector("[data-decision-list]")!;
+  expect(needs.getAttribute("data-decision-list")).toBe("0");
+  expect(needs.querySelector("[data-decision-list-empty]")).not.toBeNull();
+  expect(needs.querySelector("[data-decision-card]")).toBeNull();
+  /* The record and its Retry stand in the saved answers. */
+  const saved = host.querySelector("[data-decision-records]")!;
+  expect(saved.getAttribute("data-decision-records")).toBe("1");
+  expect(saved.querySelector('[data-decision-card="answered"] [data-decision-delivery="failed"]')).not.toBeNull();
   expect(host.querySelectorAll("[data-decision-retry]")).toHaveLength(1);
+});
+
+test("the saved answers draw nothing while no record is held, and only the records when forms wait beside them", async () => {
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "project-a", decisions: [] }))) as unknown as typeof fetch;
+  const empty = await render(<DecisionList project="project-a" initial={[seatDecision()]} records />);
+  expect(empty.querySelector("[data-decision-records]")).toBeNull();
+  expect(empty.textContent).toBe("");
+  await act(async () => { root?.unmount(); });
+  root = null;
+  const mixed = await render(<DecisionList project="project-a" initial={[seatDecision(), { ...failedRecord(), id: "pr_saved" }]} records />);
+  expect(mixed.querySelector("[data-decision-records]")!.getAttribute("data-decision-records")).toBe("1");
+  expect(mixed.querySelector('[data-decision-card="open"]')).toBeNull();
+  expect(mixed.querySelector('[data-decision-card="answered"]')).not.toBeNull();
 });
 
 test("rejecting variants in a decision form requires corrections and keeps the rejected draft after a refused write", async () => {
@@ -439,7 +460,7 @@ test("a request for a form opens it again after the operator folded the column",
 test("an answer's record in the column folds to its row as well; the feed's record has nothing to fold", async () => {
   const held = seatDecision({ decision: { chosen: [], comment: "Keep the recommendation.", answers: [{ questionId: "when", options: [0] }, { questionId: "why", options: [0] }], at: "2026-10-16T08:00:00Z", delivery: { state: "failed", retryable: true } } });
   globalThis.fetch = (async () => new Response(JSON.stringify({ project: "project-a", decisions: [] }))) as unknown as typeof fetch;
-  const host = await render(<DecisionList project="project-a" initial={[held]} />);
+  const host = await render(<DecisionList project="project-a" initial={[held]} records />);
   const fold = host.querySelector('[data-decision-card="answered"] header > [data-decision-collapse]')!;
   expect(fold.getAttribute("aria-expanded")).toBe("true");
   expect(fold.getAttribute("aria-label")).toBe("Collapse «Deploy tonight?»");
@@ -716,7 +737,7 @@ for (const touch of [false, true]) test(`a native association can be revoked in 
     posts.push(JSON.parse(String(init?.body)));
     return new Response(JSON.stringify(refuse ? { error: "association store busy" } : { project: "project-a", decisions: [] }), { status: refuse ? 409 : 200 });
   }) as typeof fetch;
-  const host = await render(<DecisionList project="project-a" touch={touch} initial={[active]} />);
+  const host = await render(<DecisionList project="project-a" touch={touch} initial={[active]} records />);
   expect(host.textContent).toContain("Access approved"); expect(host.textContent).not.toContain("waiting for an orchestrator");
   await click(host.querySelector("[data-native-association-revoke]"));
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("association store busy");
@@ -735,7 +756,7 @@ test("C: an undelivered answer is shown as a record and retry uses the saved ans
     if (init?.method === "POST") posts.push(JSON.parse(String(init.body)));
     return new Response(JSON.stringify({ project: "project-a", decisions: [] }));
   }) as typeof fetch;
-  const host = await render(<DecisionList project="project-a" initial={[held]} />);
+  const host = await render(<DecisionList project="project-a" initial={[held]} records />);
   expect(host.querySelector('[data-decision-card="answered"]')).not.toBeNull();
   expect(host.querySelector("[data-decision-send]")).toBeNull();
   expect(host.textContent).toContain("Keep the recommendation.");
@@ -760,7 +781,7 @@ const failedRecord = () => seatDecision({ decision: { chosen: [], answers: [{ qu
 
 test("the column's Retry keeps the record in place as sending while the request is held, sends once, and a refusal restores it with the reason", async () => {
   const server = heldPosts(() => new Response(JSON.stringify({ error: "prototype decision is busy" }), { status: 409 }));
-  const host = await render(<DecisionList project="project-a" initial={[failedRecord()]} />);
+  const host = await render(<DecisionList project="project-a" initial={[failedRecord()]} records />);
   await click(host.querySelector("[data-decision-retry]"));
   expect(host.querySelector('[data-decision-card="answered"]')).not.toBeNull();
   expect(host.querySelector("[data-decision-delivery]")?.getAttribute("data-decision-delivery")).toBe("pending");
@@ -777,7 +798,7 @@ test("the column's Revoke reads as refused at once and a refusal brings the appr
   const active = seatDecision({ nativeAssociationState: "approved", source: { conversationId: null },
     decision: { chosen: [], answers: [{ questionId: "when", options: [1] }, { questionId: "why", options: [1] }], comment: "", at: "2026-10-15T09:00:00Z", delivery: { state: "no-orchestrator", retryable: true } } });
   const server = heldPosts(() => new Response(JSON.stringify({ error: "association store busy" }), { status: 409 }));
-  const host = await render(<DecisionList project="project-a" initial={[active]} />);
+  const host = await render(<DecisionList project="project-a" initial={[active]} records />);
   await click(host.querySelector("[data-native-association-revoke]"));
   expect(host.textContent).toContain("Access refused");
   expect(host.querySelector("[data-native-association-revoke]")).toBeNull();
@@ -806,6 +827,31 @@ test("the pointer's Retry draws the message on its way at once, sends once, and 
 });
 
 
+test("a form whose one question is its title says it once: the options stand under the header, and the group keeps the question as its name", async () => {
+  const one = seatDecision({ title: "Deploy tonight?", questions: [{ id: "deploy", text: " Deploy  tonight? ", options: [{ label: "Yes", recommended: true }, { label: "No" }] }] });
+  const host = await render(<DecisionList project="project-a" initial={[one]} />);
+  const card = host.querySelector('[data-decision-card="open"]')!;
+  expect(card.querySelector("[data-prototype-question-number]")).toBeNull();
+  expect([...card.querySelectorAll("p, span")].filter((node) => !node.children.length && node.textContent?.replace(/\s+/g, " ").trim() === "Deploy tonight?")).toHaveLength(1);
+  expect(card.querySelector('[role="radiogroup"]')!.getAttribute("aria-label")).toBe(" Deploy  tonight? ");
+  expect(card.querySelectorAll('[data-prototype-option^="deploy:"]')).toHaveLength(2);
+  /* Another question, or a second one, is drawn with its number. */
+  await act(async () => { root!.render(<DecisionList key="two" project="project-a" initial={[seatDecision()]} />); });
+  expect(host.querySelectorAll("[data-prototype-question-number]")).toHaveLength(seatDecision().questions!.length);
+});
+
+test("«Withdraw form» is the last line of the open card's own footer, for a form, a saved record and a round with no questions", async () => {
+  for (const decision of [seatDecision(), failedRecord(), { ...taskDecision(), questions: undefined }]) {
+    const host = await render(<DecisionList project="project-a" initial={[decision]} records={Boolean(decision.decision)} />);
+    const withdraw = host.querySelector("[data-decision-withdraw]")!;
+    const footer = withdraw.closest("footer")!;
+    expect(footer.closest("[data-decision-card]")).not.toBeNull();
+    expect(footer.lastElementChild!.contains(withdraw)).toBe(true);
+    await act(async () => { root?.unmount(); });
+    root = null;
+  }
+});
+
 for (const lang of ["en", "uk"] as const) for (const decided of [false, true]) {
   test(`withdraws a ${decided ? "saved answer" : "taskless form"} with local errors and retry (${lang})`, async () => {
     setLocale(lang);
@@ -818,19 +864,22 @@ for (const lang of ["en", "uk"] as const) for (const decided of [false, true]) {
       if (mode === "offline") throw new Error("private server detail");
       return new Response(JSON.stringify({ ok: mode === "ok", error: "private server detail" }), { status: mode === "server" ? 503 : mode === "conflict" ? 409 : mode === "forbidden" ? 403 : 200 });
     }) as typeof fetch;
-    const host = await render(<DecisionList project="project-a" initial={[decision]} />);
+    const host = await render(<DecisionList project="project-a" initial={[decision]} records={decided} />);
+    const list = decided ? "data-decision-records" : "data-decision-list";
     for (const failure of ["offline", "server", "conflict", "forbidden"] as const) {
       mode = failure;
       await click(host.querySelector("[data-decision-withdraw]"));
       expect(host.querySelector("[data-decision-withdraw-error]")?.textContent).toContain(lang === "uk" ? "Спробуйте ще раз" : "Try again");
       expect(host.textContent).not.toContain("private server detail");
-      expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("1");
+      expect(host.querySelector(`[${list}]`)!.getAttribute(list)).toBe("1");
     }
     mode = "ok";
     await click(host.querySelector("[data-decision-withdraw]"));
     expect(posts).toHaveLength(5);
     expect(posts[4]).toEqual({ project: "project-a", target: { kind: "prototype", taskId: null, reviewId: SEAT } });
-    expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("0");
+    /* The last saved answer withdrawn: the section leaves with it. */
+    if (decided) expect(host.querySelector(`[${list}]`)).toBeNull();
+    else expect(host.querySelector(`[${list}]`)!.getAttribute(list)).toBe("0");
   });
 }
 
@@ -876,6 +925,10 @@ test("the cross-project list reads every project's forms, names each one's autho
   expect(origin(legatusForm.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("legatus");
   expect(origin(legatusForm.id).textContent).toBe("Legatus");
   expect(origin(otherSeat.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("orchestrator");
+  /* Legatus's badge carries its helmet, 14 px; an orchestrator's keeps its glyph. */
+  const legatusMark = origin(legatusForm.id).querySelector("[data-author-badge] img[data-role-avatar]")!;
+  expect([legatusMark.getAttribute("data-role-avatar"), legatusMark.getAttribute("width")]).toEqual(["legatus", "14"]);
+  expect(origin(otherSeat.id).querySelector("[data-author-badge] img[data-role-avatar]")).toBeNull();
   expect(origin(otherSeat.id).textContent).toBe("OrchestratorBeta");
   expect(origin(TASK).querySelector("[data-author-badge]")).toBeNull();
   expect(origin(TASK).textContent).toBe("Alpha · task: Self-update window");
@@ -890,4 +943,19 @@ test("the cross-project list reads every project's forms, names each one's autho
   await click(host.querySelector(`[data-decision-review="${otherSeat.id}"] [data-decision-send]`));
   expect(posts[1]).toMatchObject({ project: "project-b", reviewId: otherSeat.id });
   expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("2");
+});
+
+test("a task round named after its task names only its project above its title, so the title says the name once", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const { DecisionOriginProvider } = await import("./decisionOrigin");
+  const named = { ...taskDecision(), title: "Self-update  window" };
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "*", decisions: [named] }))) as unknown as typeof fetch;
+  const host = await render(
+    <DecisionOriginProvider value={{ projectName: () => "Alpha" }}>
+      <DecisionList project={ALL_DECISIONS} />
+    </DecisionOriginProvider>,
+  );
+  await act(async () => { await Bun.sleep(20); });
+  const origin = host.querySelector(`[data-decision-row="${TASK}"] [data-decision-origin], [data-decision-review="${TASK}"] [data-decision-origin]`)!;
+  expect(origin.textContent).toBe("Alpha");
 });

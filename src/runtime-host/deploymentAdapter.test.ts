@@ -51,7 +51,11 @@ test("artifact candidates need matching evidence and every local pass, including
   expect(await adapter({ ...probes, artifactPerformance, localChecks: { ...localChecks, board: undefined }, runtimeHost }).verifyCandidate(candidate)).toMatchObject({
     ok: false, detail: expect.stringContaining("all required local checks"),
   });
-  expect((await adapter({ ...probes, artifactPerformance, localChecks, runtimeHost }).verifyCandidate(candidate)).ok).toBeTrue();
+  const notes = [{ metric: "browser board drawn", class: "wait", base: 16_886, candidate: 18_412, ratio: 18_412 / 16_886, increase: 1_526 }];
+  const measured = await adapter({
+    ...probes, artifactPerformance: { ...artifactPerformance, notes }, localChecks, runtimeHost,
+  }).verifyCandidate(candidate);
+  expect(measured).toMatchObject({ ok: true, artifactPerformance: { notes } });
   expect(await adapter(probes).verifyPromoted(candidate)).toMatchObject({ ok: false, detail: expect.stringContaining("live-work handoff") });
   expect(await adapter({ ...probes, localChecks: { handoff: { ok: false, completed: 1, total: 2, detail: "live-work handoff incomplete" } } }).verifyPromoted(candidate)).toMatchObject({
     ok: false, detail: "live-work handoff incomplete",
@@ -965,6 +969,28 @@ test("issue 1482: phases that only recur, as a startup retry loop reports them, 
   const started = Date.now();
   await expect(adapter.verifyPromoted(promotedCandidate)).rejects.toThrow("no new progress for 1s");
   expect(Date.now() - started).toBeLessThan(5_000);
+});
+
+test("handoff diagnostics name blocking marker keys without extending the stall window", async () => {
+  const phase = "waiting for live-work handoff - adopted 1 of 1 - resolved 0 of 3 prior markers - blocking marker keys";
+  const keys = [1, 2, 3].map(n => `claude:00000000-0000-4000-8000-${String(n).padStart(12, "0")}`).join(" ");
+  const fixture = progressingAdapter(`
+i=1
+while true; do
+  printf '{"action":"verify-promoted","phase":"${phase} ${keys} codex:marker-%s"}' "$i" > "$LLV_DEPLOYMENT_ADAPTER_PHASE_FILE.tmp"
+  mv "$LLV_DEPLOYMENT_ADAPTER_PHASE_FILE.tmp" "$LLV_DEPLOYMENT_ADAPTER_PHASE_FILE"
+  sleep 0.03
+  i=$((i+1))
+done
+`);
+  const adapter = HostCommandViewerDeploymentAdapter.fromExecutable(fixture.executable, {
+    stateFile: fixture.stateFile, phaseLogIntervalMs: 5, log: () => {},
+    timeouts: { "verify-promoted": 250 },
+    progressCeilings: { "verify-promoted": 1_500 },
+  });
+  await expect(adapter.verifyPromoted(promotedCandidate)).rejects.toThrow(
+    new RegExp(`${phase} ${keys} codex:marker-\\d+; no new progress for 1s`),
+  );
 });
 
 test("issue 1482: a promoted Viewer that keeps progressing is still bounded by the ceiling", async () => {

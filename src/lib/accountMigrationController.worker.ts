@@ -11,13 +11,10 @@ if (quotaBootId) {
   const code = await withQuotaRefreshOwnership(async () => {
     const registry = agentRegistry();
     const controller = new QuotaController(registry, undefined, quotaBootId);
-    const results = await Promise.allSettled((["claude", "codex", "copilot", "antigravity"] as const)
-      .map(engine => controller.refresh(engine, viewerWorkerOwnsRelease)));
+    const { runQuotaPass } = await import("./accounts/migration/controller");
+    const results = await runQuotaPass(registry, controller);
     // The rollback mirror of the "read" backend mode; a no-op on sqlite.
     if (viewerWorkerOwnsRelease()) registry.checkpointRollbackMirror();
-    for (const result of results) {
-      if (result.status === "rejected") console.error("[account limits] quota pass failed", result.reason instanceof Error ? result.reason.message : String(result.reason));
-    }
     return quotaWorkerExitCode(results);
   });
   process.exit(code);

@@ -325,7 +325,7 @@ test("credential-bearing accounts project a fresh negative auth observation as s
   }));
 });
 
-test("credential-bearing accounts project a fresh failed auth check as an error", async () => {
+test("credential-bearing Codex accounts project a legacy failed quota check as unknown auth", async () => {
   const account = createManagedCodexAccount("Auth error");
   authenticateCodex(account);
   const observedAt = new Date().toISOString();
@@ -352,7 +352,7 @@ test("credential-bearing accounts project a fresh failed auth check as an error"
   };
   expect(body.codex.accounts.find((item) => item.id === account.id)).toEqual(expect.objectContaining({
     authPresent: true,
-    auth: expect.objectContaining({ state: "error" }),
+    auth: expect.objectContaining({ state: "unknown", checkedAt: null }),
   }));
 });
 
@@ -909,13 +909,13 @@ test("three failed quota passes are visible until a successful pass, and a silen
     for (let minuteIndex = 0; minuteIndex < 3; minuteIndex++) {
       const now = start + minuteIndex * minute;
       clock.mockReturnValue(now);
-      recordPass("account-quota", { at: new Date(now).toISOString(), outcome: "time-cap", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
+      recordPass("account-quota-refresh", { at: new Date(now).toISOString(), outcome: "time-cap", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
       expect(await status()).toMatchObject({ consecutiveFailures: minuteIndex + 1, stalled: minuteIndex === 2 });
     }
     const last = start + 3 * minute;
     clock.mockReturnValue(last);
     // A committed pass in which one account kept its old evidence.
-    recordPass("account-quota", { at: new Date(last).toISOString(), outcome: "done", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
+    recordPass("account-quota-refresh", { at: new Date(last).toISOString(), outcome: "done", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
     expect(await status()).toMatchObject({ consecutiveFailures: 0, stalled: false, last: { outcome: "done", errors: 1 } });
     clock.mockReturnValue(last + 3 * minute + 1);
     expect(await status()).toMatchObject({ stalled: true, last: { outcome: "done" } });

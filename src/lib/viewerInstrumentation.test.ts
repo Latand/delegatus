@@ -326,6 +326,25 @@ test("a seat-channel startup failure leaves saved-answer delivery running", asyn
   expect(started).toEqual(["pipeline", "answers"]);
 });
 
+test("the answer-timer clock starts at boot beside saved-answer delivery, and its failure stops neither", async () => {
+  const started: string[] = [];
+  const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }),
+    loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+    loadFormDeadlineClock: async () => ({ startFormDeadlineClock: () => { started.push("deadlines"); } }) });
+  expect(started).toEqual(["pipeline", "answers", "deadlines", "secrets"]);
+  started.length = 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+      loadFormDeadlineClock: async () => ({ startFormDeadlineClock: () => { throw new Error("deadline store refused"); } }) });
+    expect(errors.mock.calls.some(call => String(call[0]).includes("[form deadline] clock start failed"))).toBe(true);
+  } finally { errors.mockRestore(); }
+  expect(started).toEqual(["pipeline", "answers", "secrets"]);
+});
+
 test("the secret request sweep starts at boot, and its failure stops no other controller", async () => {
   const started: string[] = [];
   const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),

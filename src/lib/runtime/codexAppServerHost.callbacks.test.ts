@@ -6,6 +6,8 @@ import { spawn } from "node:child_process";
 import { describe, expect, test } from "bun:test";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { procBackend } from "@/lib/proc";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { projectEngineHostEvent } from "./engineHostEvents";
@@ -274,6 +276,7 @@ test("a hard Viewer process restart in the middle of an answer keeps the fsynced
   const directory = path.join(metadataState, "events");
   const children: ReturnType<typeof spawn>[] = [];
   let enginePid: number | null = null;
+  let engineIdentity: ProcessIdentity | null = null;
   const launch = (mode: string) => {
     const child = spawn(process.execPath, [fixture, mode, directory, writeLog], { cwd: process.cwd(), env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] });
     children.push(child);
@@ -296,12 +299,14 @@ test("a hard Viewer process restart in the middle of an answer keeps the fsynced
     expect(first.child.exitCode).toBeNull();
     const ready = JSON.parse(first.output().trim());
     enginePid = ready.enginePid;
+    engineIdentity = captureProcessIdentity(ready.enginePid);
     await waitFor(() => fs.existsSync(writeLog) && fs.readFileSync(writeLog, "utf8").includes("accept"), first.errors);
     first.child.kill("SIGKILL");
     await waitFor(() => first.child.signalCode !== null, () => "fixture Viewer did not exit");
     // Its stdio app-server exits on EOF. Only this fixture's recorded child is observed.
     await waitFor(() => enginePid !== null && !procBackend.pidAlive(enginePid), () => "fixture app-server did not exit on EOF");
     enginePid = null;
+    engineIdentity = null;
     const second = launch("resume");
     await waitFor(() => second.child.exitCode !== null, second.errors);
     if (second.child.exitCode !== 0) throw new Error(second.errors() || "fixture successor failed");
@@ -312,7 +317,7 @@ test("a hard Viewer process restart in the middle of an answer keeps the fsynced
     expect(fs.readFileSync(writeLog, "utf8").trim().split("\n")).toHaveLength(1);
   } finally {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (enginePid !== null && procBackend.pidAlive(enginePid)) process.kill(enginePid, "SIGKILL");
+    if (engineIdentity !== null) signalFixtureIdentity(engineIdentity, "SIGKILL");
     for (const child of children) if (child.exitCode === null && child.signalCode === null) await new Promise<void>(resolve => child.once("close", () => resolve()));
   }
 }, 30_000);

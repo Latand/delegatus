@@ -22,6 +22,7 @@ import { readForgeCache, resetForgeCacheForTests, type ForgeCacheFile } from "@/
 import { sweepForgeLinks } from "@/lib/forge/sweep";
 import type { GithubRunner } from "@/lib/monitor/githubEvidence";
 import { withSweepWalk } from "./sweepWalkAdmission";
+import { SWEEP_RECYCLE_RSS_BYTES, SWEEP_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { RunState as MergeBatchState } from "../../../scripts/merge-batch";
 
@@ -46,6 +47,7 @@ import {
   startWorktreeSweep,
   stopWorktreeSweep,
   sweepMergedWorktrees,
+  sweepOwner,
   measureKeptWorktreeAllocation,
   worktreeSweepForeign,
   worktreeSweepMode,
@@ -57,8 +59,15 @@ import {
 } from "./worktreeSweep";
 import { readWorktreeProvenance, recordWorktreeProvenance, WORKTREE_PROVENANCE_FILE } from "./worktreeProvenance";
 import { WorktreeSweepCache } from "./worktreeSweepCache";
-import { archiveSettledPipelines, savePipelines } from "./store";
+import { archiveSettledPipelines, savePipelines, worktreeOwnerReader } from "./store";
 import { finishedLane } from "../runtime/attemptTempRetention.testSupport";
+import { readDeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathsFile } from "@/lib/maintenance/protectedPaths";
+
+function writeProtectedPaths(value: unknown) {
+  fs.mkdirSync(path.dirname(protectedPathsFile()), { recursive: true });
+  fs.writeFileSync(protectedPathsFile(), JSON.stringify(value));
+}
 
 /* Every repository here is a throwaway under the test's temp root, and the
    state directory is the test's own: nothing reads or removes the operator's
@@ -172,6 +181,20 @@ test("retained worktree accounting waits for a root change or its bounded audit"
   } finally { read.mockRestore(); }
 });
 
+test("the compact sweep projection reloads a changed owner before dispatch", () => {
+  const repo = repository();
+  const owner = finishedLane(repo, "2031-01-01T00:00:00Z");
+  savePipelines([owner]);
+  const read = worktreeOwnerReader(sweepOwner);
+  const first = read();
+  expect(first[0]?.archiveFacts?.activitySettled).toBeTrue();
+  expect(first[0]?.runs).toBeUndefined();
+  expect(read()).toBe(first);
+  savePipelines([{ ...owner, state: "paused", pausedState: "running", closedAt: null }]);
+  expect(read()[0]?.state).toBe("paused");
+  expect(first[0]?.state).not.toBe("paused");
+});
+
 test("production worktree sweeps read archived ownership without retaining attempt history", async () => {
   const repo = repository();
   const closed = "2031-01-01T00:00:00Z";
@@ -250,6 +273,43 @@ test("a completed squash-merged lane releases its checkout and retains its local
   expect(map[dir]?.repo).toBe(fs.realpathSync(root));
 });
 
+test("a merged lane's checkout that the protected-path list names stays, and an unnamed one goes by its recorded plan", async () => {
+  const root = repository();
+  const kept = lane(root, path.join(caseDir, "widgets-pipeline-kept"), "pipeline/kept");
+  const free = lane(root, path.join(caseDir, "widgets-pipeline-free"), "pipeline/free");
+  const named = path.join(kept.dir, "node_modules", "dep");
+  writeProtectedPaths({ migrationHold: false, paths: [{ path: named, reason: "named by a migration" }] });
+  let atRemoval: ReturnType<typeof readDeletionPlan> | null = null;
+  const base = ports({});
+  const report = await sweepMergedWorktrees(ports({
+    pipelines: [pipeline({ repoDir: root, worktreeDir: kept.dir, branch: "pipeline/kept" }), pipeline({ repoDir: root, worktreeDir: free.dir, branch: "pipeline/free" })],
+    prs: [merged(21, "pipeline/kept", kept.tip), merged(22, "pipeline/free", free.tip)],
+    git: async (args, cwd) => {
+      if (args[0] === "worktree" && args[1] === "remove") atRemoval ??= readDeletionPlan("worktree-sweep");
+      return base.git(args, cwd);
+    },
+  }));
+  expect(report.removed.map(row => row.path)).toEqual([free.dir]);
+  expect(fs.existsSync(free.dir)).toBe(false);
+  expect(fs.readFileSync(path.join(named, "index.js"), "utf8")).toBe("module.exports = 42;\n");
+  expect(report.kept).toEqual([expect.objectContaining({ path: kept.dir, reason: "skipped-protected", detail: `skipped-protected: named by a migration (${named})` })]);
+  expect(atRemoval).not.toBeNull();
+  const line = atRemoval!.find(row => row.run === report.plan?.run)!;
+  expect(line.planned).toEqual([free.dir]);
+  expect(line.protected).toEqual([{ path: kept.dir, protectedBy: named, reason: "named by a migration" }]);
+});
+
+test("a dry-run worktree sweep records the checkouts it would remove", async () => {
+  const root = repository();
+  const { dir, tip } = lane(root, path.join(caseDir, "widgets-pipeline-dry"), "pipeline/dry");
+  writeProtectedPaths({ migrationHold: false });
+  const report = await sweepMergedWorktrees(ports({ mode: "dry-run",
+    pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pipeline/dry" })], prs: [merged(23, "pipeline/dry", tip)] }));
+  expect(report.removed.map(row => row.path)).toEqual([dir]);
+  expect(fs.existsSync(dir)).toBe(true);
+  expect(readDeletionPlan("worktree-sweep")).toEqual([expect.objectContaining({ mode: "dry-run", run: report.plan!.run, planned: [dir], protected: [] })]);
+});
+
 test("memory pressure after registration Git yields discovery and the retry builds fresh removal proofs", async () => {
   const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "widgets-pressure-yield"), "pressure/yield");
   let pressured = false, gitReads = 0;
@@ -270,17 +330,36 @@ test("memory pressure after registration Git yields discovery and the retry buil
   expect(fs.existsSync(dir)).toBe(false);
 });
 
-test("memory pressure inside the recursive candidate audit interrupts it and retries with fresh proofs", async () => {
+test("memory pressure inside a candidate audit keeps the slice and its cursor; the next slice resumes with fresh proofs", async () => {
   const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "widgets-pressure-inspect"), "pressure/inspect");
+  const lanes = [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/inspect" })];
   let pressured = false;
-  await expect(sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/inspect" })],
-    prs: [merged(72, "pressure/inspect", tip)], pause: () => pressured,
-    phase: phase => { if (phase === "candidate") pressured = true; } }))).rejects.toMatchObject({ reason: "memory" });
+  // Discarding the slice restarted it from the same cursor into the same
+  // pause; the paused slice is recorded instead, with the candidate queued.
+  const paused = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [merged(72, "pressure/inspect", tip)], pause: () => pressured,
+    phase: phase => { if (phase === "candidate") pressured = true; } }));
   expect(fs.existsSync(dir)).toBe(true);
-  const resumed = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/inspect" })],
-    prs: [merged(72, "pressure/inspect", tip)] }));
+  expect(paused.removed).toEqual([]);
+  expect(paused.progress).toMatchObject({ paused: true, complete: false, visited: 0 });
+  expect(paused.progress!.pending).toContain(path.resolve(dir));
+  expect(paused.progress!.processed?.[path.resolve(dir)]).toBeUndefined();
+  const resumed = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [merged(72, "pressure/inspect", tip)], previous: paused }));
   expect(resumed.removed).toEqual([expect.objectContaining({ path: dir, pr: expect.objectContaining({ number: 72 }) })]);
   expect(fs.existsSync(dir)).toBe(false);
+});
+
+test("memory pressure during retained accounting keeps the slice's report and earlier figures", async () => {
+  const root = repository(), { dir } = lane(root, path.join(caseDir, "widgets-pressure-accounting"), "pressure/accounting");
+  for (let index = 0; index < 2048; index++) fs.writeFileSync(path.join(dir, `kept-${index}.txt`), "retained bytes");
+  const lanes = [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/accounting", state: "running", closedAt: null })];
+  // The slice's own budget poll passes; pressure arrives inside the walk.
+  let accounting = false, polls = 0;
+  const report = await sweepMergedWorktrees(ports({ pipelines: lanes, prs: [], accountingEntryLimit: 4096,
+    pause: () => accounting && polls++ > 0, phase: phase => { if (phase === "accounting") accounting = true; } }));
+  expect(polls).toBeGreaterThan(1);
+  expect(report.kept).toContainEqual(expect.objectContaining({ path: dir, bytes: 0 }));
+  expect(report.progress).toMatchObject({ paused: true });
+  expect(fs.existsSync(dir)).toBe(true);
 });
 
 test("retained-worktree accounting yields at its traversal checkpoint and can restart cleanly", async () => {
@@ -3478,7 +3557,14 @@ test("an interrupted trim leaves a trash name the next sweep finishes", async ()
   fs.appendFileSync(path.join(dir, ".gitignore"), ".next/\n");
   const cache = path.join(dir, ".next"); fs.mkdirSync(cache); fs.writeFileSync(path.join(cache, "output"), "disposable");
   const options = ports({ pipelines: [owner] });
-  const interrupted = await sweepMergedWorktrees({ ...options, removeTree: async () => { throw new Error("interrupted"); } });
+  const refused = await sweepMergedWorktrees({ ...options, removeTree: async () => { throw new Error("before dispatch"); } });
+  expect(refused.errors.length).toBeGreaterThan(0);
+  expect(fs.readFileSync(path.join(cache, "output"), "utf8")).toBe("disposable");
+  expect(fs.readdirSync(dir).some(name => name.startsWith(".delegatus-trash-"))).toBeFalse();
+  const interrupted = await sweepMergedWorktrees({ ...options, removeTree: async (_directory, started) => {
+    started();
+    throw new Error("interrupted");
+  } });
   expect(interrupted.errors.length).toBeGreaterThan(0); expect(fs.existsSync(cache)).toBeFalse();
   expect(fs.readdirSync(dir).some(name => name.startsWith(".delegatus-trash-"))).toBeTrue();
   const mounted = await sweepMergedWorktrees({ ...options, mountPoints: target => target === dir ? [path.join(dir, ".next")] : [] });
@@ -3694,6 +3780,17 @@ test.each([false, true])("sweep continuation uses the persisted completion flag 
   expect(delays).toEqual([100, complete ? 60_000 : 5000]);
 });
 
+
+test("a missing continuation reply retries once without restarting a tight loop", async () => {
+  const callbacks: Array<() => void> = [], delays: number[] = [];
+  let calls = 0;
+  startWorktreeSweep({ env: {}, previous: null, firstDelayMs: 100, intervalMs: 60_000,
+    schedule: (callback, delay) => { callbacks.push(callback); delays.push(delay); return { unref() {} } as ReturnType<typeof setTimeout>; },
+    sweep: async () => ++calls === 1 ? { progress: { complete: false, visited: 4 } } : null,
+  });
+  for (let i = 0; i < 3; i++) { callbacks[i]!(); await new Promise(resolve => setImmediate(resolve)); }
+  expect(delays).toEqual([100, 5000, 30_000, 60_000]);
+});
 
 test("repository rotation and independent cursors prevent unchanged repositories starving peers", async () => {
   const roots = [path.join(caseDir, "repo-a"), path.join(caseDir, "repo-b")];
@@ -4264,3 +4361,65 @@ test("an unmerged index retains its checkout and conflict stages", async () => {
   expect(git(["ls-files", "--stage"], f.dir)).toBe(before);
   expect(git(["rev-parse", `refs/heads/${f.branch}`], f.root)).toBe(f.checkout.tip);
 });
+
+test("an installation-sized backlog of merged lanes drains over successive slices in a child process under the helper's memory cap", async () => {
+  // 120 merged lanes and 60 open ones, each with dependency bulk, swept the
+  // way the helper sweeps them: its own process, sixteen candidates a slice,
+  // each slice resuming from the cursor the last one recorded.
+  const root = repository(), removable: SweptPipeline[] = [], open: SweptPipeline[] = [], prs: MergedPullRequest[] = [];
+  for (let index = 0; index < 180; index++) {
+    const branch = `installation/lane-${index}`, { dir, tip } = lane(root, path.join(caseDir, `widgets-lane-${index}`), branch);
+    for (let file = 0; file < 100; file++) fs.writeFileSync(path.join(dir, "node_modules/dep", `part-${file}.js`), `module.exports = ${file};\n`);
+    if (index < 120) {
+      removable.push(pipeline({ repoDir: root, worktreeDir: dir, branch }));
+      prs.push(merged(1000 + index, branch, tip));
+    } else open.push(pipeline({ repoDir: root, worktreeDir: dir, branch, state: "running", closedAt: null }));
+  }
+  // The helper replaces itself after a reply once its RSS passes the recycle
+  // mark, and the next process resumes from the recorded report; this does
+  // the same, so the peak is what one helper process reaches: its own VmHWM,
+  // since getrusage keeps a forked parent's peak across exec.
+  const script = path.join(caseDir, "slices.ts"), input = path.join(caseDir, "input.json"), saved = path.join(caseDir, "previous.json");
+  fs.writeFileSync(input, JSON.stringify({ pipelines: [...removable, ...open], prs, repository: REPOSITORY }));
+  fs.writeFileSync(script, `import fs from "node:fs";
+    import { inspectTree } from ${JSON.stringify(path.join(import.meta.dir, "../tempSweep.ts"))};
+    import { realGit, sweepMergedWorktrees } from ${JSON.stringify(path.join(import.meta.dir, "worktreeSweep.ts"))};
+    const [input, saved, recycleAt] = process.argv.slice(2);
+    const { pipelines, prs, repository } = JSON.parse(fs.readFileSync(input, "utf8"));
+    const remote = "https://github.com/" + repository + ".git";
+    let previous = fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, "utf8")) : undefined, slices = 0, removed = 0, done = false;
+    const rss = [];
+    while (!done) {
+      const report = await sweepMergedWorktrees({ mode: "on", timeBudgetMs: 60_000, pipelines, previous, mergedPullRequests: () => prs,
+        conversationCwds: () => [], scan: () => ({ ownNamespace: null, processes: [] }), recordResolution: () => true,
+        inspect: (dir, settings) => inspectTree(dir, { ...settings, stat: file => { const stat = fs.lstatSync(file); stat.mtimeMs = 1; stat.ctimeMs = 1; return stat; } }),
+        git: async (args, cwd) => {
+          if (args[0] === "ls-remote" && (args.at(-1) === remote || (await realGit(["remote", "get-url", args.at(-1)], cwd)).stdout.trim() === remote))
+            return { code: 1, stdout: "", stderr: "fixture remote unavailable" };
+          return realGit(args, cwd);
+        } });
+      slices++; removed += report.removed.length;
+      previous = JSON.parse(JSON.stringify(report));
+      fs.writeFileSync(saved, JSON.stringify(previous));
+      done = report.progress?.complete !== false && report.removed.length === 0;
+      rss.push(Math.round(process.memoryUsage.rss() / 1048576));
+      if (process.memoryUsage.rss() >= Number(recycleAt)) break;
+    }
+    console.log(JSON.stringify({ slices, removed, done, rss, peakRss: Number(/^VmHWM:\\s+(\\d+) kB/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? process.resourceUsage().maxRSS) * 1024 }));`);
+  const helpers: { slices: number; removed: number; done: boolean; rss: number[]; peakRss: number }[] = [];
+  for (let helper = 0; helper < 30 && !helpers.at(-1)?.done; helper++) {
+    const child = Bun.spawn([process.execPath, script, input, saved, String(SWEEP_RECYCLE_RSS_BYTES)], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited, error).toBe(0);
+    helpers.push(JSON.parse(out.trim().split("\n").at(-1)!));
+  }
+  const result = { helpers: helpers.length, slices: helpers.reduce((sum, row) => sum + row.slices, 0),
+    removed: helpers.reduce((sum, row) => sum + row.removed, 0), peakRss: Math.max(...helpers.map(row => row.peakRss)) };
+  console.log(`worktree sweep, installation-sized: ${JSON.stringify(result)} ${JSON.stringify(helpers.map(row => row.rss))}`);
+  expect(helpers.at(-1)!.done).toBeTrue();
+  expect(result.removed).toBe(120);
+  expect(result.slices).toBeGreaterThanOrEqual(Math.ceil(120 / 16));
+  expect(removable.every(owner => !fs.existsSync(owner.worktreeDir))).toBeTrue();
+  expect(open.every(owner => fs.existsSync(owner.worktreeDir))).toBeTrue();
+  expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+}, 300_000);

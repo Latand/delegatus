@@ -271,7 +271,7 @@ export async function recoverSeatAuthentication(
     };
     try {
       choice = incident.accountId ? accountManager.resolveProjectSpawn(incident.engine, {
-        project: input.project, model: current.model ?? undefined, unavailableIds: [incident.accountId],
+        project: input.project, model: current.model ?? undefined, unavailableIds: [incident.accountId], ranking: "seat-recovery",
       }) : null;
     } catch (error) { refused(error); choiceFailed = true; }
     if (choice?.kind === "available" && choice.account.accountId !== incident.accountId) {
@@ -289,13 +289,17 @@ export async function recoverSeatAuthentication(
           handoffNotes: `Automatic rotation after authentication failure on ${incident.engine} account ${failedLabel}`,
         }, undefined, null, {
           autonomous: true,
+          // An accepted launch seats provisionally, so its launch credential
+          // baseline and rollback carry the incident until it materializes.
+          automaticReplacement: { conversationId: incident.conversationId, seatEpoch: incident.seatEpoch, recheckCapacity: true, capacityPolicy: "headroom",
+            provisional: true },
           assertAccount: (accountId) => {
             if (accountId !== targetAccountId) throw new Error("automatic authentication recovery target changed");
             // A target selected before the handoff is still an automatic pick.
             // Restrict the shared capacity selector to it at each admission.
             const admitted = accountManager.resolveProjectSpawn(incident!.engine, {
               project: input.project, model: current.model ?? undefined,
-              unavailableIds: seatAuthAccounts(incident!.engine).filter((row) => row.id !== accountId).map((row) => row.id),
+              requestedId: accountId, requireCapacity: true, ranking: "seat-recovery",
             });
             if (admitted.kind !== "available") throw new ProjectAccountRefusedError(admitted, incident!.engine, input.project);
             if (admitted.account.accountId !== accountId) throw new Error("automatic authentication recovery target changed");
@@ -305,6 +309,7 @@ export async function recoverSeatAuthentication(
           incident.rotation.state = "held";
           return `${incident.id}: held`;
         }
+        if (result.body.code === "rotation_launch_pending") return `${incident.id}: launch pending`;
         if (result.status === 409 && (result.body.code === "incumbent_changed" || sources.seatFor(input.project).active?.seatEpoch !== incident.seatEpoch)) {
           close(); return null;
         }
@@ -333,5 +338,6 @@ export async function recoverSeatAuthentication(
     close();
     if (!incident) return recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, ports);
   }
-  return `${incident.id}: ${incident.rotation.state}`;
+  return incident.rotation.state === "none-allowed" ? `${incident.id}: no other allowed account has capacity`
+    : `${incident.id}: ${incident.rotation.state}`;
 }

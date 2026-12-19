@@ -13,6 +13,7 @@ import type { FileEntry } from "@/lib/types";
 import { activeCardMigration, cardMigrationState, migrationTargetName, postConversationMigration } from "@/lib/accounts/migration";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { accountIdFromPath } from "@/lib/accounts/badge";
+import { seatKey } from "@/lib/seatWords";
 
 import { AccountBadge } from "./AccountBadge";
 import { registerLinkTarget } from "./AgentLink";
@@ -218,7 +219,8 @@ export function BranchPane(props: Props) {
   );
 }
 
-function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
+function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly: requestedReadOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
+  const readOnly = requestedReadOnly || file.engine === "opencode";
   const neverStarted = file.path.startsWith("spawn:") && file.spawn?.state === "failed";
   const noComposer = hideComposer || readOnly;
   const { t } = useLocale();
@@ -257,7 +259,7 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
      retired round takes no input unless the operator explicitly forks it. */
   const superseded = caps.surface === "superseded";
   const sendCap = caps.controls.send;
-  const sendBlockedReason = retiredOrchestrator ? t("retiredOrchestrator.sendBlocked")
+  const sendBlockedReason = retiredOrchestrator ? t(seatKey(file.project, "retiredOrchestrator.sendBlocked"))
     : !deadHost && sendCap.state === "disabled" ? t(sendCap.reason) : null;
   /* A surface whose Send is hidden exposes no composer at all (it stands
      down by itself), so the agent's controls stay in their strip there. */
@@ -454,16 +456,15 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
                 {/* Account badge (issue #229): the third meta-chip, after ctx and
                     the branch chip. Shell tasks carry no account, so they skip it;
                     the id is read from the live transcript path so a migrated
-                    conversation reflects its current account. OpenClaw skips it
-                    for the same reason: the Viewer owns no OpenClaw account. */}
-                {readOnly || file.engine === "shell" || file.engine === "openclaw" || file.engine === "copilot" || file.engine === "antigravity" ? null : (
+                    conversation reflects its current account. */}
+                {!readOnly && (file.engine === "claude" || file.engine === "codex") ? (
                   <AccountBadge
                     engine={file.engine}
                     accountId={runtime?.session.accountId ?? file.spawn?.accountId ?? accountIdFromPath(file.path)}
                     file={file}
                     runtimeSession={runtime?.session ?? null}
                   />
-                )}
+                ) : null}
                 {file.plan ? <PlanChip plan={file.plan} /> : null}
                 {file.goal ? <GoalChip goal={file.goal} /> : null}
                 {isRoot ? null : (
@@ -494,7 +495,7 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
           />
         ) : null}
         {banner ?? null}
-        {retiredOrchestrator ? <RetiredOrchestratorBanner retirement={retiredOrchestrator} /> : null}
+        {retiredOrchestrator ? <RetiredOrchestratorBanner project={file.project} retirement={retiredOrchestrator} /> : null}
         {/* Superseded-round banner (issue #383): same slot family; it swaps
             the composer for navigation to the live successor plus the
             explicit fork. */}

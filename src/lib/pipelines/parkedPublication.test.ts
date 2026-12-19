@@ -191,35 +191,26 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
         expect(startPipelineControllerJob(`held-publication-${n}`, () => held, async () => "unchanged")).toBe(true);
         expect(startPipelineControllerJob(`held-publisher-${n}`, () => held, async () => "unchanged", "publication")).toBe(true);
       }
-      // The first refusal starts admission's clock. A replacement controller
-      // retains all three retry windows before the preserved pass parks.
+      await tickPipelinesController([], ports);
+      clock = "2026-10-21T11:22:00.000Z";
       await tickPipelinesController([], ports);
       expect(h.current().state).toBe("running");
-      clock = "2026-10-20T10:15:00.000Z";
-      const admissionTimes = [clock, "2026-10-20T10:16:00.000Z", "2026-10-20T10:32:00.000Z",
-        "2026-10-20T10:52:00.000Z", "2026-10-20T11:22:00.000Z"];
-      const script = `const { defaultPipelinePorts } = await import(${JSON.stringify(path.join(import.meta.dir, "engine.ts"))});
-        const { tickPipelinesController } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerPass.ts"))});
-        const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerJobs.ts"))});
-        const { findPipelineRecord } = await import(${JSON.stringify(path.join(import.meta.dir, "store.ts"))});
-        const { registerPipelineTick } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerSignal.ts"))});
-        registerPipelineTick(async () => {});
-        let release; const held = new Promise(resolve => { release = resolve; });
-        try {
-          for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) {
-            startPipelineControllerJob('held-' + n, () => held, async () => 'unchanged');
-            startPipelineControllerJob('held-publisher-' + n, () => held, async () => 'unchanged', 'publication');
-          }
-          for (const [index, now] of ${JSON.stringify(admissionTimes)}.entries()) {
-            await tickPipelinesController([], { ...defaultPipelinePorts(), now: () => now,
-              conversationAgentActive: async () => false, stageHostResident: async () => false, paneAgentAlive: async () => false });
-            if (index < 4 && findPipelineRecord(${JSON.stringify(h.lane.id)}).state !== 'running') throw new Error('admission parked before its retry bound');
-          }
-        } finally { release(); await settlePipelineControllerJobs(); }`;
-      const restarted = await realExec(process.execPath, ["-e", script], process.cwd(), process.env, { timeoutMs: 30_000 });
-      expect(restarted.code, restarted.stderr).toBe(0);
-      clock = admissionTimes.at(-1)!;
-      expect(h.current().state).toBe("needs_decision");
+      expect(h.current().stateDetail).toContain("settlement pool since");
+      expect(h.current().delivery?.operation).toEqual(queued.delivery?.operation);
+      // Exercise manual recovery from a decision written by an older controller.
+      const legacy = h.current();
+      legacy.state = "needs_decision";
+      legacy.stateDetail = "settling the stage push: no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
+      const parked = legacy.runs[0]!.attempts[0]!;
+      parked.state = "needs_decision";
+      parked.error = legacy.stateDetail;
+      parked.settlementAdmissionRetry = { retryAt: now, failures: 3 };
+      const operation = legacy.delivery!.operation;
+      if (operation?.state === "pending") {
+        operation.state = "settled";
+        operation.result = { ok: false, error: "publication admission superseded by the passed-stage settlement decision" };
+      }
+      savePipelines([legacy]);
       expect(h.current().lastPassedCommit).toBe(previous);
       expect(h.current().publishedCommit).toBe(previous);
       expect(h.current().stateDetail).toContain("settling the stage push:");
@@ -252,7 +243,7 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
   } finally { release(); await settlePipelineControllerJobs(); h.cleanup(); }
 });
 
-test("admission expiry preserves an executing publisher and an owned settlement job", async () => {
+test("a capacity wait preserves an executing publisher and an owned settlement job", async () => {
   const h = fixture();
   const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
   const { tickPipelinesController } = await import("./controllerPass");
@@ -293,10 +284,11 @@ test("admission expiry preserves an executing publisher and an owned settlement 
     expect(h.current().delivery!.operation!.state).toBe("running");
     release();
     expect(await publication).toMatchObject({ ok: true, remote: "published" });
+    expect(h.pushes()).toBe(1);
   } finally { release(); await publication; await settlePipelineControllerJobs(); h.cleanup(); }
 });
 
-for (const change of ["epoch", "pause"] as const) test(`admission expiry refuses a lane changed before its mutation (${change})`, async () => {
+for (const change of ["epoch", "pause"] as const) test(`a capacity wait preserves a lane changed before its mutation (${change})`, async () => {
   const h = fixture();
   const store = await import("./store");
   const mutate = store.withPipelineMutation;
@@ -311,19 +303,14 @@ for (const change of ["epoch", "pause"] as const) test(`admission expiry refuses
     const attempt = h.lane.runs[0]!.attempts[0]!;
     attempt.state = "committing"; attempt.startedAt = "2026-10-20T10:00:00.000Z"; attempt.completedAt = null;
     savePipelines([h.lane]);
-    let now = Date.parse("2026-10-20T11:00:00.000Z");
-    const ports = { ...h.ports, now: () => new Date(now).toISOString() };
+    const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     expect((await patchPipeline(h.lane.id, { action: "publish" }, ports)).error).toBeUndefined();
     const reservation = h.current().delivery!.operation!.id;
     for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) {
       expect(startPipelineControllerJob(`racing-job-${n}`, () => held, async () => "unchanged")).toBe(true);
       expect(startPipelineControllerJob(`racing-publication-${n}`, () => held, async () => "unchanged", "publication")).toBe(true);
     }
-    await tickPipelinesController([], ports);
-    expect(h.current().runs[0]!.attempts[0]!.settlementAdmissionRetry?.failures).toBe(0);
-    now += 15 * 60_000;
-    // Interpose a real peer write after selection and before the expiry's
-    // mutation lease. The expiry must retain that writer's epoch or pause.
+    // Change the selected row before the capacity wait acquires its mutation lease.
     mutation = spyOn(store, "withPipelineMutation").mockImplementationOnce(async (apply, observe) => {
       await mutate(async (rows, persist) => {
         const lane = rows.find(row => row.id === h.lane.id)!;
@@ -2141,12 +2128,17 @@ test("a signal-ended publisher keeps its signal and tail through remote reconcil
     expect(h.current().delivery!.operation!.result).toMatchObject({ outcome: "not-landed", failure: { code: null, signal: "SIGTERM" } });
   } finally { h.cleanup(); }
 });
-async function capacityRefusalHook(kind: "execution" | "admission"): Promise<string> {
+async function capacityRefusalHook(kind: "execution" | "admission", cloudFallback = false): Promise<string> {
   const lines = kind === "execution"
     ? ["pre-push: touched tests: failed (124)", "owned runner: deadline expired"]
     : ["pre-push: privacy", "pre-push: CPU admission for publication checks",
       "gate-slot: Waiting for the CPU queue · 8th · waited 7 min · high priority"];
-  if (kind === "admission") {
+  if (cloudFallback) {
+    const unavailable = "pre-push: Cloud checks refused [connect/transport]: Cloud checks returned no valid verdict";
+    lines.splice(1, 0, "PRIVACY GATE: PASS", "pre-push: Cloud checks", unavailable, unavailable,
+      "pre-push: Cloud unavailable after confirmation; running the same checks locally once");
+    lines.push("gate-slot: publication CPU admission expired before checks started", "admitted checks exited 76");
+  } else if (kind === "admission") {
     const { admissionLockWait } = await import("../../../scripts/cpu-admission-lock");
     let now = 0;
     const wait = admissionLockWait(undefined, line => lines.push(line), {
@@ -2155,7 +2147,7 @@ async function capacityRefusalHook(kind: "execution" | "admission"): Promise<str
     try { await wait(() => { throw Object.assign(new Error("queue busy"), { code: "SQLITE_BUSY" }); }); }
     catch (error) { lines.push(`gate-slot: ${(error as Error).message}`); }
   }
-  return `#!/bin/sh\ncat >&2 <<'CAPACITY_REFUSAL'\n${lines.join("\n")}\nCAPACITY_REFUSAL\nexit 1\n`;
+  return `#!/bin/sh\ncat >&2 <<'CAPACITY_REFUSAL'\n${lines.join("\n")}\nCAPACITY_REFUSAL\nexit ${cloudFallback ? 76 : 1}\n`;
 }
 
 for (const stop of ["execution", "admission"] as const)
@@ -2164,7 +2156,7 @@ for (const failsAfterWait of [false, true]) test(`${stop === "admission" ? "pre-
   try {
     const head = trailingLane(h, 2, { "src/work.ts": "export const work = 1;\n" });
     if (failsAfterWait) exhaustProducerRepairs(h);
-    fs.writeFileSync(h.hook, await capacityRefusalHook(stop), { mode: 0o700 });
+    fs.writeFileSync(h.hook, await capacityRefusalHook(stop, stop === "admission" && !failsAfterWait), { mode: 0o700 });
     let clock = Date.parse("2026-10-16T10:00:00.000Z");
     const ports = { ...h.ports, now: () => new Date(clock).toISOString(), scheduleTick: () => {} };
     expect((await patchPipeline(h.lane.id, { action: "publish" }, ports)).error).toBeUndefined();
@@ -2173,9 +2165,9 @@ for (const failsAfterWait of [false, true]) test(`${stop === "admission" ? "pre-
     expect(h.current().delivery!.operation!.result!.failure?.admissionDeadline).toBe(stop === "admission" ? true : undefined);
     expect(h.current().delivery!.operation!.result!.failure?.changedFiles).toBeGreaterThan(0);
     expect(h.current().runs[0]!.attempts[0]!.publicationRepair).toBeUndefined();
-    expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toMatchObject({ failures: 1, retryAt: "2026-10-16T10:01:00.000Z" });
-    expect(h.current().publicationRecovery?.[head]).toMatchObject({ failures: 1, totalAttempts: 1,
-      history: [{ cause: "infrastructure-deadline", retryAt: "2026-10-16T10:01:00.000Z" }] });
+    expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toMatchObject({ failures: stop === "admission" ? 0 : 1, retryAt: "2026-10-16T10:01:00.000Z" });
+    expect(h.current().publicationRecovery?.[head]).toMatchObject({ failures: stop === "admission" ? 0 : 1, totalAttempts: 1,
+      history: [{ cause: stop === "admission" ? "cpu-admission" : "infrastructure-deadline", retryAt: "2026-10-16T10:01:00.000Z" }] });
     const engine = path.join(import.meta.dir, "engine.ts");
     const restart = async () => {
       const script = `const { realExec } = await import(${JSON.stringify(path.join(import.meta.dir, "../workflows/provision.ts"))});
@@ -2191,7 +2183,7 @@ for (const failsAfterWait of [false, true]) test(`${stop === "admission" ? "pre-
     };
     // A new controller process sees the durable future retry and does no push.
     await restart();
-    expect(h.current().runs[0]!.attempts[0]!.publicationRetry!.failures).toBe(1);
+    expect(h.current().runs[0]!.attempts[0]!.publicationRetry!.failures).toBe(stop === "admission" ? 0 : 1);
     expect(h.current().publicationRecovery?.[head]!.history).toHaveLength(1);
     // A transient overload clears before the bounded retry budget is spent.
     clock += 60_000; await restart();
@@ -2228,7 +2220,7 @@ test("owned-runner cleanup refusal parks despite a deadline marker", async () =>
 });
 
 for (const stop of ["execution", "admission"] as const)
-test(`permanent ${stop === "admission" ? "pre-run CPU admission failures" : "capacity deadlines"} stop after three retries across controller restarts`, async () => {
+test(`a persistent ${stop} deadline keeps its retry policy across controller restarts`, async () => {
   const h = fixture();
   try {
     trailingLane(h, 2, { "src/work.ts": "export const work = 1;\n" });
@@ -2253,6 +2245,16 @@ test(`permanent ${stop === "admission" ? "pre-run CPU admission failures" : "cap
     await restart();
     for (const wait of [60_000, 5 * 60_000, 15 * 60_000]) { clock += wait; await restart(); }
     expect(fs.readFileSync(attempts, "utf8").trim().split("\n")).toHaveLength(4);
+    if (stop === "admission") {
+      expect(h.current().state).toBe("running");
+      expect(h.current().stateDetail).toContain("waiting for CPU admission for publication checks");
+      expect(h.current().publicationRecovery?.[h.current().lastPassedCommit]).toMatchObject({ failures: 0, totalAttempts: 4 });
+      expect(h.current().runs[0]!.attempts[0]!.publicationRepair).toBeUndefined();
+      fs.writeFileSync(h.hook, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      clock += 15 * 60_000; await restart();
+      expect(h.current().state).toBe("completed");
+      return;
+    }
     expect(h.current().state).toBe("needs_decision");
     const head = h.current().lastPassedCommit;
     expect(h.current().publicationRecovery?.[head]).toMatchObject({ failures: 4, totalAttempts: 4 });
@@ -2261,7 +2263,6 @@ test(`permanent ${stop === "admission" ? "pre-run CPU admission failures" : "cap
     ]);
     expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toMatchObject({ failures: 3, exhausted: true });
     expect(h.current().stateDetail!.split("\n")[0]).toContain("after 3 automatic retries");
-    if (stop === "admission") expect(h.current().stateDetail!.split("\n")[0]).toContain("CPU admission");
     clock += 60 * 60_000;
     await restart();
     expect(fs.readFileSync(attempts, "utf8").trim().split("\n")).toHaveLength(4);

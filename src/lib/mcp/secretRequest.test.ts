@@ -211,9 +211,38 @@ test("the seat (stdio) and an agent it launched (HTTP) may ask; an agent the ope
 
   const refused = await call(manual, "request_secret", { purpose: "Hand-started ask", destination: { kind: "file", path: path.join(projectDir, "manual") } });
   expect(refused).toMatchObject({ ok: false, code: "secret_caller_not_allowed", retryable: false });
-  const outside = await call(worker, "request_secret", { purpose: "Outside the roots", destination: { kind: "file", path: path.join(root, "outside") } });
-  expect(outside).toMatchObject({ ok: false, code: "secret_destination_outside_roots" });
+  expect(String(refused.error)).not.toContain(projectDir);
   expect((await secretRequestRecords()).map(row => row.requester.conversationId).sort()).toEqual([SEAT, WORKER]);
+});
+
+test("the caller can submit the example from an outside-roots refusal", async () => {
+  const extra = path.join(root, "extra");
+  fs.mkdirSync(extra);
+  const previous = process.env.LLV_SECRET_ROOTS!;
+  process.env.LLV_SECRET_ROOTS = [projectDir, extra].join(":");
+  try {
+    for (const [client, kind] of [[seat, "file"], [worker, "env"]] as const) {
+      const occupied = path.join(projectDir, ".env.local");
+      if (kind === "env") fs.writeFileSync(occupied, "");
+      const request = { purpose: "Service credential", destination: { kind, ...(kind === "env" && { key: "SERVICE_KEY" }) } };
+      const outside = path.join(root, "outside");
+      const refused = await call(client, "request_secret", { ...request, destination: { ...request.destination, path: outside } });
+      expect(refused).toMatchObject({ ok: false, code: "secret_destination_outside_roots" });
+      const message = String(refused.error);
+      for (const allowed of [projectDir, extra]) expect(message).toContain(JSON.stringify(allowed));
+      expect(message).not.toContain(outside);
+      const example = /Use destination\.path ("(?:[^"\\]|\\.)*")/.exec(message);
+      expect(example).not.toBeNull();
+      const filename = JSON.parse(example![1]) as string;
+      if (kind === "env") expect(filename).not.toBe(occupied);
+      const created = await call(client, "request_secret", { ...request, destination: { ...request.destination, path: filename } });
+      const resolved = path.join(fs.realpathSync(path.dirname(filename)), path.basename(filename));
+      expect(created).toMatchObject({ ok: true, state: "pending", destination: { kind, path: resolved } });
+      expect((await call(client, "request_secret", { cancelRequestId: created.requestId })).ok).toBe(true);
+    }
+  } finally {
+    process.env.LLV_SECRET_ROOTS = previous;
+  }
 });
 
 test("a random canary entered by the operator reaches only the destination file; agents learn saved, where and length", async () => {

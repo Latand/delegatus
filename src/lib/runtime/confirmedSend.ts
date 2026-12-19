@@ -9,7 +9,7 @@ import type { RegistryFile } from "@/lib/agent/registry";
 async function legacyConfirmedSend(file: RegistryFile, operationId: string, consumeCanonicalTurn = true,
   preloaded?: { ledger: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger; states: import("./claudeStreamBrokerHost").ClaudeDeliveryState[] }): Promise<boolean> {
   const owner = file.deliveryOperationOwners[operationId];
-  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer")) return false;
+  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")) return false;
   if (owner.terminalReason === "delivery-discarded"
     || owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return false;
   const delivery = file.heldDeliveries[owner.deliveryId];
@@ -118,7 +118,7 @@ export interface ConfirmedSendEvidence {
 export async function readConfirmedSendEvidence(file: RegistryFile, operationId: string,
   consumeCanonicalTurn = true): Promise<ConfirmedSendEvidence | null> {
   const owner = file.deliveryOperationOwners[operationId];
-  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer")
+  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")
     || owner.terminalReason === "delivery-discarded"
     || owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return null;
   const conversation = file.conversations[owner.conversationId];
@@ -165,7 +165,8 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
       return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn, { ledger, states }) ? { source: "canonical", turnId: null } : null;
     } catch { return null; }
   }
-  return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn) ? { source: "canonical", turnId: null } : null;
+  return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn)
+    ? { source: "canonical", turnId: null, sessionId: generation.id } : null;
 }
 
 /** Compatibility for arrival-only observers. This never admits a send. */

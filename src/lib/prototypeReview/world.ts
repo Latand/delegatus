@@ -46,10 +46,13 @@ export const prototypeWorld: PrototypeWorld = {
       seat.project && canonicalProject(seat.project) === canonicalProject(project))?.conversationId ?? null;
   },
 };
+export class PrototypeProjectAccessError extends PrototypeError {
+  constructor() { super("prototype access is limited to the caller's project", 403); }
+}
 export function taskForPrototype(taskId: string, caller: PrototypeCaller, write = false) {
   const task = loadPrototypeTask(taskId);
   if (!task) throw new PrototypeError("task not found",404);
-  if (caller.conversationId && (!caller.project || canonicalProject(task.project) !== canonicalProject(caller.project))) throw new PrototypeError("prototype access is limited to the caller's project",403);
+  if (caller.conversationId && (!caller.project || canonicalProject(task.project) !== canonicalProject(caller.project))) throw new PrototypeProjectAccessError();
   if (write && runsElsewhere(task)) throw new PrototypeError("this task's prototypes are owned by another installation",409);
   return task;
 }

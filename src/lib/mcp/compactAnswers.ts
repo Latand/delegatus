@@ -35,7 +35,8 @@ export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
-      state: pipeline.remoteAction.state, ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
+      state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
+      ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.publicationAdmission ? { publicationAdmission: { id: pipeline.publicationAdmission.id, state: pipeline.publicationAdmission.state,
       ...(pipeline.publicationAdmission.error ? { error: clampChars(pipeline.publicationAdmission.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id,
@@ -274,6 +275,9 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
         tries: selected.providerWait.tries,
         resumeAt: selected.providerWait.resumeAt,
         lastError: clampChars(selected.providerWait.text, ERROR_CHARS),
+        ...(selected.providerWait.hostRetirementBlockedBy ? {
+          hostRetirementBlockedBy: clampChars(selected.providerWait.hostRetirementBlockedBy, ERROR_CHARS),
+        } : {}),
       } : undefined,
       providerRecoveries: selected.providerRecoveries?.map(({ at, action, condition, summary }) => ({
         at, action, condition: condition.label, summary: clampChars(summary, ERROR_CHARS + 100),
@@ -309,6 +313,7 @@ export function compactDeployment(deployment: ViewerDeploymentStatus) {
     startedAt: deployment.createdAt ?? null,
     finishedAt: deployment.terminal ? deployment.updatedAt ?? null : null,
     error: clampChars(deployment.error, ERROR_CHARS),
+    ...(deployment.protectedWork ? { protectedWork: deployment.protectedWork } : {}),
     ...(deployment.servingProgress ? { servingProgress: clampChars(deployment.servingProgress, ERROR_CHARS)! } : {}),
   };
 }
@@ -328,7 +333,9 @@ function compactLivenessRow(row: AgentLivenessRecord) {
         }
       : row.reason === "question" && row.question
         ? { reason: row.reason, question: row.question }
-      : {}),
+        : row.reason === "claude_api_request_stalled"
+          ? { reason: row.reason, apiRequestAt: row.apiRequestAt }
+          : {}),
     verified: row.verified ?? row.evidenceSource === "transcript",
     ...(row.activity ? { activity: row.activity } : {}),
     ...(row.verified === false || row.evidenceSource !== "transcript" ? {} : { silentForMs: row.silentForMs, stalledForMs: row.stalledForMs }),

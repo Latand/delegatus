@@ -1,6 +1,7 @@
 import { constants, promises as fs, lstatSync, readlinkSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { Pipeline } from "./types";
+import { createDependencyScratch } from "./dependencyScratch";
 import { prepareLockedDependencies } from "./lockedDependencies";
 
 export const worktreeDependencyInputs = ["package.json", "bun.lock", "bun.lockb", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", ".npmrc", ".yarnrc.yml"] as const;
@@ -98,8 +99,8 @@ export async function prepareWorktreeDependencies(pipeline: Pick<Pipeline, "repo
   if (!(await entry(source)) || !await matchingDependencyInputs(pipeline.repoDir, pipeline.worktreeDir)) return "private-install";
   const platform = options.platform ?? process.platform;
   if (platform === "darwin" || platform === "linux") {
-    const scratch = await fs.mkdtemp(path.join(pipeline.worktreeDir, ".delegatus-dependencies-"));
-    const cloned = path.join(scratch, "node_modules");
+    const lease = await createDependencyScratch(pipeline.worktreeDir);
+    const cloned = path.join(lease.scratch, "node_modules");
     try {
       const root = await fs.realpath(source);
       await cloneTree(root, cloned, root, cloned, options.copyFile ?? fs.copyFile, options.signal);
@@ -113,13 +114,13 @@ export async function prepareWorktreeDependencies(pipeline: Pick<Pipeline, "repo
       // Stages receive full filesystem access. Even a nominally read-only
       // verification command can write generated clients and caches beside a
       // package, so a fallback link would expose the source installation.
-    } finally { await fs.rm(scratch, { recursive: true, force: true }); }
+    } finally { await lease.dispose(); }
   }
   // Without CoW, make a private writable tree instead of a link. Verification
   // commands can generate package files even in a read-only role stage.
   options.signal?.throwIfAborted();
-  const scratch = await fs.mkdtemp(path.join(pipeline.worktreeDir, ".delegatus-dependencies-"));
-  const copied = path.join(scratch, "node_modules");
+  const lease = await createDependencyScratch(pipeline.worktreeDir);
+  const copied = path.join(lease.scratch, "node_modules");
   try {
     const root = await fs.realpath(source);
     try {
@@ -133,5 +134,5 @@ export async function prepareWorktreeDependencies(pipeline: Pick<Pipeline, "repo
       if (unsupported.has((error as NodeJS.ErrnoException).code ?? "")) return "private-install";
       throw error;
     }
-  } finally { await fs.rm(scratch, { recursive: true, force: true }); }
+  } finally { await lease.dispose(); }
 }

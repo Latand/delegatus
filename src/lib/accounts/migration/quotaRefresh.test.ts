@@ -84,15 +84,15 @@ test("one account that always fails leaves the refresh healthy; three passes wit
     const at = Date.now();
     const record = (workers: Parameters<typeof fakeWorker>[0][]) => passes(workers, { durable: true });
     await record([{ exit: 65 }, { exit: 65 }, { exit: 65 }]);
-    const healthy = passState("account-quota");
+    const healthy = passState("account-quota-refresh");
     expect(healthy).toMatchObject({ failures: 0, notBefore: null, last: { outcome: "done", errors: 1 } });
     expect(quotaRefreshHealth(healthy, at).stalled).toBe(false);
     await record([{ exit: 1 }, {}, { exit: 1 }]);
-    const stalled = passState("account-quota");
+    const stalled = passState("account-quota-refresh");
     expect(stalled).toMatchObject({ failures: 3, notBefore: null });
     expect(quotaRefreshHealth(stalled, at).stalled).toBe(true);
     await record([{ exit: 0 }]);
-    expect(quotaRefreshHealth(passState("account-quota"), at).stalled).toBe(false);
+    expect(quotaRefreshHealth(passState("account-quota-refresh"), at).stalled).toBe(false);
   } finally { resetPassLedgerForTests(); }
 });
 

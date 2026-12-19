@@ -1,7 +1,20 @@
 import { afterEach, describe, expect, test, spyOn } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { CPU_WAIT_MAX_ENTRIES, CPU_WAIT_MAX_TOTAL_BYTES, cpuWaitConfirmedElapsed, cpuInheritedWaitMs, cpuWaitBudget, cpuWaitElapsed, reportCpuWait } from "./cpuAdmissionBudget";
 import { realExec } from "../workflows/provision";
+
+test("a child wait budget uses its configured absolute pool", () => {
+  expect(() => cpuWaitBudget({ NODE_ENV: "test", LLV_GATE_LOCK_DIR: "locks" }))
+    .toThrow("LLV_GATE_LOCK_DIR must be an absolute path");
+  const pool = fs.mkdtempSync(path.join(os.tmpdir(), "wait-pool-"));
+  try {
+    const budget = cpuWaitBudget({ NODE_ENV: "test", LLV_GATE_LOCK_DIR: pool });
+    try { expect(path.dirname(budget.directory)).toBe(pool); }
+    finally { budget.close(); }
+  } finally { fs.rmSync(pool, { recursive: true, force: true }); }
+});
 
 test("bounded wait observations stop at their entry limit and retain interval union accounting", () => {
   const budget = cpuWaitBudget({ NODE_ENV: "test" });

@@ -11,6 +11,7 @@ import { grantedMcpServers } from "@/lib/agent/mcpAllowlist";
 import { grantedPlugins } from "@/lib/agent/pluginAllowlist";
 import { operatorTelegramCodexEntry } from "@/lib/runtime/telegramConnectorEnv";
 import { codexSubagentConfig, type CodexFeature } from "@/lib/agent/codexSpawnPolicy";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 
 type JsonObject = Record<string, unknown>;
 const MCP_APPROVAL_MODES = new Set(["auto", "prompt", "writes", "approve"]);
@@ -78,6 +79,7 @@ export function headlessCodexThreadConfig(
   /** A clean launch (src/lib/memory/eligibility.ts): Codex's memories off for this thread. */
   cleanMemory = false,
   omitSkillsInstructions = false,
+  viewerInitializeDeadline?: string,
 ): JsonObject {
   const config = record(record(configRead)?.config);
   const servers = record(config?.mcp_servers);
@@ -131,7 +133,10 @@ export function headlessCodexThreadConfig(
            carries this agent's capability instead. */
         ...(name === "viewer" && viewerStdio
           ? {
-            env: viewerMcpServerEnv(process.env, record(record(server)?.env) ?? {}),
+            env: {
+              ...viewerMcpServerEnv(process.env, record(record(server)?.env) ?? {}),
+              ...(viewerInitializeDeadline ? { [MCP_INITIALIZE_DEADLINE_ENV]: viewerInitializeDeadline } : {}),
+            },
             /* Codex filters the stdio child's environment. Forward the
                app-server's current launch capability by name so the launcher
                writes the receipt's liveness record, including after re-host.

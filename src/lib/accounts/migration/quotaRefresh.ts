@@ -71,7 +71,7 @@ export function quotaRefreshHealth(state: PassState, now: number, startedAt = qu
 /** Passes in a row without a commit count toward `stalled`; accounts that
     kept their previous evidence in a committed pass are its `errors`. */
 export function recordQuotaPass(outcome: PassOutcome, durationMs: number, failedAccounts: number): void {
-  recordPass("account-quota", {
+  recordPass("account-quota-refresh", {
     at: new Date().toISOString(), outcome, durationMs, removed: 0, errors: outcome === "done" ? failedAccounts : 1,
   }, { backoff: false, countFailures: true });
 }

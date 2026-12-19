@@ -26,7 +26,7 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts } from "./roleViewSource";
+import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
@@ -419,6 +419,7 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
 export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
   const version = newRuleId(tx);
   const prior: RoleMemoryRule = { ...recoverCuratorWording(tx, current), id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
+  prior.snapshotHash = ruleWordingHash(prior.rule);
   delete prior.versions;
   delete prior.mergedInto;
   tx.put(prior);
@@ -557,7 +558,8 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const outcome = appendWithPolicy(active, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope));
       for (const changed of outcome.changed) tx.put(changed);
       const revision = current.revision + 1;
-      tx.put(scopeRowWithEntry(current, { revision, active: outcome.active.map((entry) => entry.id) }, { revision, revisionScope: current.revisionScope ?? scope, at: now, by: "agent" as const, added: outcome.added, merged: outcome.merged, archived: outcome.archived }));
+      const merged = outcome.merged.map(edge => ({ ...edge, operatorCorrection: !!incoming.operatorCorrection }));
+      tx.put(scopeRowWithEntry(current, { revision, active: outcome.active.map((entry) => entry.id) }, { revision, revisionScope: current.revisionScope ?? scope, at: now, by: "agent" as const, added: outcome.added, merged, archived: outcome.archived }));
       const stored = outcome.changed.find((entry) => entry.id === incoming.id)!;
       left.push({ action: "lesson", id: incoming.id, scope, state: stored.state, ...(stored.mergedInto ? { mergedInto: stored.mergedInto } : {}), scopeChars: scopeChars(outcome.active), archived: outcome.archived, hints });
     }
@@ -589,6 +591,41 @@ export function deleteRule(ruleId: string, now = new Date().toISOString()): Role
   });
 }
 
+/** Legacy agent duplicates were created in their merged state. Only that
+ * original state can supply evidence for a history edge with no marker. */
+function originalCorrectionMerge(rule?: RoleMemoryRule): RoleMemoryRule["originalCorrectionMerge"] {
+  if (rule?.originalCorrectionMerge) return rule.originalCorrectionMerge;
+  if (rule?.operatorCorrection && rule.state === "merged" && rule.reason === "duplicate" && rule.mergedInto
+    && rule.mergedAt === rule.createdAt && rule.changedAt === rule.createdAt && !rule.keptByOperatorAt) {
+    return { into: rule.mergedInto, at: rule.createdAt };
+  }
+  return undefined;
+}
+
+/** «It's mine» on a Legatus decision keeps the active rule it cited, as a
+    restored rule is kept: retention and curation leave it whole. A rule that
+    already left, a version or an unknown id stays as it is. */
+export function keepRuleForOperator(ruleId: string, now = new Date().toISOString()): RoleMemoryRule | null {
+  if (!rule(ruleId)) return null;
+  return roleMemoryCollection(true)!.boundedPatch(2, (tx) => {
+    const held = tx.get(`r:${ruleId}`);
+    if (held?.kind !== "rule" || held.versionOf || held.state !== "active") return null;
+    if (held.keptByOperatorAt) return held;
+    const kept: RoleMemoryRule = { ...held, keptByOperatorAt: now };
+    tx.put(kept);
+    return kept;
+  });
+}
+
+/** The words and date of the rule a Legatus decision cited, for the operator's own log read. */
+export function citedRuleForOperator(ruleId: string, hash?: string): { id: string; text: string; at: string; state: RoleMemoryRule["state"] } | null {
+  const held = rule(ruleId);
+  if (!held) return null;
+  const text = hash === undefined ? held.rule : retainedRuleWording(held, hash);
+  if (text === undefined) return null;
+  return { id: held.id, text, at: held.createdAt, state: held.state };
+}
+
 /** Undo, and the way back for any rule that left: it returns to its scope using the same retention policy as an append. */
 export function restoreRule(ruleId: string, now = new Date().toISOString()): RoleMemoryRule {
   joinMovedScopes(now);
@@ -603,7 +640,9 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
     const scope = canonicalScope(rule.scope);
     const held = tx.get(`s:${scope}`);
     const current: RoleMemoryScopeRow = held?.kind === "scope" ? held : { kind: "scope", scope, revision: 0, active: [], history: [] };
-    const restored: RoleMemoryRule = { ...rule, scope, state: "active", changedAt: now, keptByOperatorAt: now };
+    const correctionMerge = originalCorrectionMerge(rule);
+    const restored: RoleMemoryRule = { ...rule, scope, state: "active", changedAt: now, keptByOperatorAt: now,
+      ...(correctionMerge ? { originalCorrectionMerge: correctionMerge } : {}) };
     delete restored.reason;
     delete restored.mergedInto;
     delete restored.mergedAt;
@@ -712,30 +751,38 @@ function taskCounter(all: readonly RoleMemoryRow[], byId: ReadonlyMap<string, Ro
 }
 
 type AgentRuleChange = { revision: number; at: string; order: number };
+type CuratorRuleReview = { revision: number; order: number };
 
 /** Curation records agent edits by rule and keeps the latest scope review. */
-function curationRevisions(history: RoleMemoryScopeRow["history"]) {
+function curationRevisions(history: RoleMemoryScopeRow["history"], rules: ReadonlyMap<string, RoleMemoryRule>) {
   let curator = 0;
   const agent = new Map<string, AgentRuleChange>();
-  const curatorByRule = new Map<string, number>();
+  const curatorByRule = new Map<string, CuratorRuleReview>();
   const changed = (id: string, { revision, at, order }: AgentRuleChange) => {
     const previous = agent.get(id);
     agent.set(id, { revision: Math.max(previous?.revision ?? 0, revision), at: previous && previous.at > at ? previous.at : at, order });
   };
   for (const [order, change] of history.entries()) {
-    if (change.by === "curator" && !change.revertedAt) {
-      curator = Math.max(curator, change.revision);
+    if (change.by === "curator") {
+      const skipped = change.revertedAt ? new Set(change.undoSkipped ?? []) : null;
+      if (skipped?.size === 0) continue;
+      if (!skipped) curator = Math.max(curator, change.revision);
       const reviewed = new Set([
         ...(change.before ?? []), ...(change.created ?? []),
         ...change.added, ...change.archived, ...(change.restored ?? []), ...(change.rewritten ?? []).map(row => row.id),
         ...(change.moved ?? []).map(row => row.id), ...(change.split ?? []).flatMap(row => [row.id, ...row.parts]),
         ...change.merged.flatMap(row => [row.from, row.into]),
       ]);
-      for (const id of reviewed) curatorByRule.set(id, order);
+      const review = { revision: change.revision, order };
+      for (const id of reviewed) if (!skipped || skipped.has(id)) curatorByRule.set(id, review);
     }
     if (change.by !== "agent") continue;
     for (const id of change.added) changed(id, { ...change, order });
-    for (const merge of change.merged) changed(merge.into, { ...change, order });
+    for (const merge of change.merged) {
+      const original = merge.operatorCorrection === undefined ? originalCorrectionMerge(rules.get(merge.from)) : undefined;
+      const correction = merge.operatorCorrection ?? (original?.into === merge.into && original?.at === change.at);
+      if (correction || !rules.get(merge.into)?.operatorCorrection) changed(merge.into, { ...change, order });
+    }
     for (const rewrite of change.rewritten ?? []) changed(rewrite.id, { ...change, order });
   }
   return { agent, curator, curatorByRule };
@@ -752,29 +799,39 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
   /* A text equal to the one in force is not an earlier text: returning to it would change nothing. */
   const earlier = (row.versions ?? []).flatMap(id => {
     const prior = byId.get(id);
-    return prior && !(prior.rule === row.rule && prior.why === row.why)
-      ? [{ id: prior.id, rule: prior.rule, why: prior.why, hints: prior.hints, createdAt: prior.createdAt,
-        ...(prior.source.origin === "decision" && !prior.wordingRevision && prior.revisedBy?.by !== "agent" ? { decisionAuthor: prior.source.author } : {}),
-        ...((prior.source.origin === "decision" ? prior.wordingRevision ?? prior.revisedBy : prior.revisedBy)
-          ? { revisedBy: revisionView(prior.source.origin === "decision" ? prior.wordingRevision ?? prior.revisedBy! : prior.revisedBy!) } : {}) }] : [];
+    return prior && !(prior.rule === row.rule && prior.why === row.why) ? [ruleVersionView(prior)] : [];
   });
   return {
-    id: row.id, rule: row.rule, why: row.why, state: row.state, hints: row.hints, tasks,
+    ...ruleViewDetails(row, now), tasks,
     ...(operatorAccepted(withDecisionAncestry(row, id => byId.get(id))) ? { operatorAccepted: true } : {}),
+    awaitingCuration: !!awaitingCuration,
+    ...(row.mergedFrom ? { mergedFrom: row.mergedFrom } : {}),
+    ...(earlier.length ? { versions: earlier } : {}),
+  };
+}
+
+export function ruleVersionView(row: RoleMemoryRule): NonNullable<RuleView["versions"]>[number] {
+  const revisedBy = row.source.origin === "decision" ? row.wordingRevision ?? row.revisedBy : row.revisedBy;
+  return {
+    id: row.id, rule: row.rule, why: row.why, hints: row.hints, createdAt: row.createdAt,
+    ...(row.source.origin === "decision" && !row.wordingRevision && row.revisedBy?.by !== "agent" ? { decisionAuthor: row.source.author } : {}),
+    ...(revisedBy ? { revisedBy: revisionView(revisedBy) } : {}),
+  };
+}
+
+/** Details shared by the history view and the bounded panel. */
+export function ruleViewDetails(row: RoleMemoryRule, now: number): RuleView {
+  return {
+    ...ruleVersionView(row), state: row.state,
     ...(row.operatorCorrection ? { operatorCorrection: true as const } : {}),
     ...(row.reason ? { reason: row.reason } : {}), ...(row.mergedInto ? { mergedInto: row.mergedInto } : {}),
     roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === "seat" ? "seat" : row.source.origin === "operator" ? "operator" : row.source.origin === "import" ? "import" : row.source.origin === "conversation" ? "conversation" : row.source.origin === "decision" ? "decision" : row.source.stageId,
-    ...(row.source.origin === "decision" && !row.wordingRevision && row.revisedBy?.by !== "agent" ? { decisionAuthor: row.source.author } : {}),
     ...(row.source.origin === "import" ? { importSource: { candidate: row.source.candidate, occurrences: row.source.occurrences, engine: row.source.engine, sha256: row.source.sha256, importId: row.source.importId } } : {}),
-    fresh: now - Date.parse(row.createdAt) < DAY_MS, createdAt: row.createdAt, changedAt: row.changedAt,
-    ...((row.source.origin === "decision" ? row.wordingRevision ?? row.revisedBy : row.revisedBy)
-      ? { revisedBy: revisionView(row.source.origin === "decision" ? row.wordingRevision ?? row.revisedBy! : row.revisedBy!) } : {}),
+    fresh: now - Date.parse(row.createdAt) < DAY_MS, changedAt: row.changedAt,
     ...(row.curatedAt ? { curatedAt: row.curatedAt } : {}),
-    awaitingCuration: !!awaitingCuration,
     ...(row.keptByOperatorAt ? { keptByOperatorAt: row.keptByOperatorAt } : {}),
     ...(row.note ? { note: row.note } : {}), ...(row.where ? { where: row.where } : {}), ...(row.against ? { against: row.against } : {}),
-    ...(row.mergedFrom ? { mergedFrom: row.mergedFrom } : {}), ...(row.movedFrom ? { movedFrom: row.movedFrom } : {}), ...(row.splitFrom ? { splitFrom: row.splitFrom } : {}),
-    ...(earlier.length ? { versions: earlier } : {}),
+    ...(row.movedFrom ? { movedFrom: row.movedFrom } : {}), ...(row.splitFrom ? { splitFrom: row.splitFrom } : {}),
   };
 }
 
@@ -929,8 +986,12 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
     const active = (held?.active ?? []).flatMap((id) => { const found = rulesById.get(id); return found ? [found] : []; });
     const left = (leftByScope.get(scope) ?? [])
       .sort((a, b) => b.changedAt.localeCompare(a.changedAt));
-    const revisions = curationRevisions(active.length || left.length ? held?.history ?? [] : []);
-    const render = (row: RoleMemoryRule) => view(row, now, rulesById, ruleTasks(row.id), revisions.agent.get(row.id), revisions.curator, revisions.curatorByRule.get(row.id));
+    const revisions = curationRevisions(active.length || left.length ? held?.history ?? [] : [], rulesById);
+    const render = (row: RoleMemoryRule) => {
+      const review = revisions.curatorByRule.get(row.id);
+      return view(row, now, rulesById, ruleTasks(row.id), revisions.agent.get(row.id),
+        Math.max(revisions.curator, review?.revision ?? 0), review?.order);
+    };
     return {
       scope, kind: scopeKind(scope), roleId: scopeRole(scope), revision: held?.revision ?? 0,
       chars: scopeChars(active), bound: ROLE_MEMORY_BOUND,

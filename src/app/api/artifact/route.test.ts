@@ -347,11 +347,104 @@ test("direct evidence reads serve raster images only", async () => {
   fs.writeFileSync(outside, PNG_BYTES);
   const link = path.join(evidence, "link.png");
   fs.symlinkSync(outside, link);
-  for (const p of [notes, svg, outside, link, path.join(evidence, "..", path.basename(elsewhere), "secret.png")]) {
+  for (const p of [outside, link, path.join(evidence, "..", path.basename(elsewhere), "secret.png")]) {
     const res = await GET(request({ path: p }));
     expect(res.status).toBe(403);
     expect(await errorCode(res)).toBe("access-denied");
   }
+  /* A type this root does not serve is named as a type, not as a root problem. */
+  for (const p of [notes, svg]) {
+    const res = await GET(request({ path: p }));
+    expect(res.status).toBe(415);
+    expect(await errorCode(res)).toBe("unsupported");
+  }
+});
+
+test("a document in the seat's evidence directory is refused as a type, never served", async () => {
+  const seat = "state/evidence/agents/fixture-seat";
+  const files = {
+    markdown: write(`${seat}/report.md`, "# Seat report\n"),
+    text: write(`${seat}/notes.txt`, "plain notes\n"),
+    nested: write(`${seat}/nested/audit.markdown`, "# Audit\n"),
+    script: write(`${seat}/run.sh`, "#!/bin/sh\necho hi\n"),
+    executable: write(`${seat}/tool.exe`, Buffer.from("MZ")),
+    missing: path.join(home, seat, "never-written.md"),
+  };
+  for (const file of Object.values(files)) {
+    for (const params of [{ path: file }, { path: file, mode: "meta" }, { path: file, download: "1" }] as Record<string, string>[]) {
+      const res = await GET(request(params));
+      expect(res.status).toBe(415);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      const body = await res.json() as { code: string; error: string };
+      expect(body.code).toBe("unsupported");
+      expect(body.error).not.toContain(home);
+      expect(body.error).toContain("images only");
+    }
+  }
+  /* The answer is the same whether or not the file exists: no existence oracle. */
+  const present = await (await GET(request({ path: files.markdown }))).text();
+  const absent = await (await GET(request({ path: files.missing }))).text();
+  expect(absent).toBe(present);
+});
+
+test("an evidence document that is a link, hidden, or reached by traversal keeps the root refusal", async () => {
+  const seat = "state/evidence/agents/fixture-seat";
+  const secret = write("state/private/secret.md", "# Private fixture\n");
+  const link = path.join(home, seat, "linked.md");
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(secret, link);
+  const hidden = write(`${seat}/.notes.md`, "# Hidden\n");
+  const inHiddenDirectory = write(`${seat}/.local/report.md`, "# Hidden directory\n");
+  const traversal = `${home}/${seat}/../../../private/secret.md`;
+  const sibling = write("state/evidence-notes/report.md", "# Sibling of the evidence root\n");
+  const outside = write("elsewhere/report.md", "# Not under any evidence root\n");
+
+  /* A link is judged by its own name before any file is read, so the private
+     target is never opened; the answer is the type refusal, with no bytes. */
+  const linked = await GET(request({ path: link }));
+  expect(linked.status).toBe(415);
+  expect(await linked.text()).not.toContain("Private fixture");
+
+  for (const file of [hidden, inHiddenDirectory, traversal, sibling]) {
+    for (const params of [{ path: file }, { path: file, mode: "meta" }] as Record<string, string>[]) {
+      const res = await GET(request(params));
+      expect(res.status).toBe(403);
+      expect(await errorCode(res)).toBe("access-denied");
+    }
+  }
+  /* The project folder holding the fixture keeps serving documents. */
+  expect((await GET(request({ path: outside }))).status).toBe(200);
+});
+
+test("an evidence image link that leaves the evidence root is still denied", async () => {
+  const outside = write("state/private/secret.png", PNG_BYTES);
+  const link = path.join(home, "state/evidence/agents/fixture-seat/shot.png");
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(outside, link);
+  const res = await GET(request({ path: link }));
+  expect(res.status).toBe(403);
+  expect(await errorCode(res)).toBe("access-denied");
+});
+
+test("documents the preview does serve: stage scratch and the project checkout", async () => {
+  const scratchDocument = path.join(process.env.LLV_STATE_DIR!, "scratch", "llv-stage-fixture", "tmp", "report.md");
+  fs.mkdirSync(path.dirname(scratchDocument), { recursive: true });
+  fs.writeFileSync(scratchDocument, "# Scratch report\n");
+  const checkoutDocument = write("checkout/docs/report.txt", "checkout report\n");
+  for (const [file, text] of [[scratchDocument, "# Scratch report\n"], [checkoutDocument, "checkout report\n"]] as const) {
+    const res = await GET(request({ path: file }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await res.text()).toBe(text);
+  }
+});
+
+test("an oversize document is refused by the byte bound where the preview serves it", async () => {
+  const big = write("checkout/docs/big.md", "x".repeat(64));
+  process.env.LLV_ARTIFACT_MAX_BYTES = "16";
+  const res = await GET(request({ path: big }));
+  expect(res.status).toBe(413);
+  expect(await errorCode(res)).toBe("too-large");
 });
 
 test("evidence HTML metadata never exposes a direct body or download", async () => {
@@ -405,11 +498,14 @@ test("evidence metadata refuses escapes, hidden reports, the picture store and o
   fs.mkdirSync(path.dirname(pictureStore), { recursive: true });
   fs.writeFileSync(pictureStore, "<p>Private fixture</p>");
 
-  for (const file of [`${home}/state/evidence/../private/index.html`, alias, hidden, markdown, pictureStore]) {
+  for (const file of [`${home}/state/evidence/../private/index.html`, alias, hidden, pictureStore]) {
     const res = await GET(request({ path: file, mode: "meta" }));
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ code: "access-denied" });
   }
+  const unsupported = await GET(request({ path: markdown, mode: "meta" }));
+  expect(unsupported.status).toBe(415);
+  expect(await unsupported.json()).toMatchObject({ code: "unsupported" });
 });
 
 test("a same-directory evidence HTML alias opens and a missing report returns not found", async () => {

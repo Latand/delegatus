@@ -345,9 +345,10 @@ test("managed scratch and evidence keep their admission while the rest of state 
     }
   }
   // Evidence stays raster-only and scratch keeps the hidden-component rule.
-  for (const file of [notes, hidden]) {
+  // A document there is refused as a type; the hidden scratch file as a root.
+  for (const [file, status] of [[notes, 415], [hidden, 403]] as const) {
     const response = await artifact(request("artifact", file));
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(status);
     await response.json();
   }
   const roots = lexicalAllowedRoots();
@@ -396,8 +397,8 @@ for (const placement of ["containing config folder", "cwd inside evidence"] as c
     for (const file of [verdict, log, nested]) {
       expect(admittedAs(file, roots)).toBeNull();
       const response = await artifact(request("artifact", file));
-      expect(response.status).toBe(403);
-      expect(await response.json()).toMatchObject({ code: "access-denied" });
+      expect(response.status).toBe(415);
+      expect(await response.json()).toMatchObject({ code: "unsupported" });
     }
     for (const response of [await image(request("image", shot)), await artifact(request("artifact", shot))]) {
       expect(response.status).toBe(200);

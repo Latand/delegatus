@@ -1,5 +1,40 @@
 # Publication gate recovery under load
 
+## CPU admission and project policy
+
+Concurrent prepared publications use the shared machine queue. A container
+publication that needs compiler memory reserves slot one. Kernel locks release
+on exit and the next queue observation reclaims stale grants. Queue order and
+priority aging apply while a slot is occupied. The portable guardian uses its
+supervisor's execution allowance and CPU wait ledger. Its cleanup grace starts
+after the execution allowance. Isolated comparators inherit the same timing
+rules through their own supervisors.
+
+The queue saves the FIFO sequence and wait start when it registers a lane and
+accepted head. A hook deadline, a queue writer lock timeout or a timeout waiting
+for a legacy holder releases the worker. Other lanes can use the slot during backoff.
+The next wrapper resumes that position under its own process identity, checks
+current priority and capacity, and claims a slot. An unclaimed position expires
+after 24 hours. The controller shows “waiting for CPU admission for publication
+checks” and retries the accepted head after one minute, five minutes, then
+every fifteen minutes. A wait consumes no check-failure or producer-repair
+allowance. This also applies when Cloud checks exhaust their availability
+retries and the local fallback queues. A failed check or unconfirmed cleanup retains its diagnostic.
+
+Projects use the full local publication plan by default. On a project using
+the repository publication hook, an operator can set `githubCiDecides` to
+`true` through `PUT /api/projects/settings` with the project key in `project`.
+The publisher reads this choice before preparing dependencies. In CI mode a
+cold checkout can load the privacy scanner's dependencies from the publisher's
+installation. The publication verifies pushed commits with the privacy gate and runs
+`git diff --check` from the merge base to the accepted head. The native
+transport verifies the receipt and scans privacy inputs again. GitHub CI
+judges types, tests and the other heavy checks. Set the switch to `false`
+to restore the full plan. `GET /api/projects/settings?project=…` returns
+the effective switch with its server-recorded actor and change time. After a
+verified project rename, existing and new lanes inherit the recorded choice.
+An explicit setting on the current project key takes precedence.
+
 ## Measurements before implementation
 
 The retained logs and one controlled run on 2026-11-11 (UTC) gave these
