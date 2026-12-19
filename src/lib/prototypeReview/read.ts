@@ -8,6 +8,7 @@ import { prototypeRoot, storedMediaPath } from "./store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { runsElsewhere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
+import { withoutOperatorQuote } from "@/lib/tasks/operatorRequest";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeDecision, PrototypeDecisionAuthor, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
@@ -50,9 +51,11 @@ export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]
     the review's summary for the operator's interface, and nothing of the
     review for a caller that presents a capability. A route that hands back a
     task after a write passes it through here, so no acknowledgement carries
-    the rounds, the comment or the message sent to the orchestrator. */
+    the rounds, the comment, the message sent to the orchestrator or the words
+    of an operator request. */
 export function taskForResponse<T extends BoardTask>(request: { headers: Headers }, task: T): BoardTask {
-  return request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) ? withoutPrototypeReviews([task])[0]! : withPrototypeReviewSummaries([task])[0]!;
+  const shown = withoutOperatorQuote(task);
+  return request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) ? withoutPrototypeReviews([shown])[0]! : withPrototypeReviewSummaries([shown])[0]!;
 }
 /** A round a later decision retired names that decision's round; it stays in
     the history and can still be decided, but nothing waits on it. */

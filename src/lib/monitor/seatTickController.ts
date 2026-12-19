@@ -1797,6 +1797,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       items: renderedVerdict.kind === "wake" ? renderedVerdict.items : [],
       seatOwnedLanes: verdict.seatOwnedLanes,
       taskPage: verdict.taskPage,
+      requestPage: verdict.requestPage,
       lanePage: verdict.lanePage,
       formPage: verdict.formPage,
       deferred: verdict.deferred,

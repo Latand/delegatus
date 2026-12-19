@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
 
+import type { BoardTask } from "@/lib/tasks/types";
+
+import { seatTickRequestPage, withOperatorRequests } from "./operatorRequests";
+import { emptySeatTickState, type SeatTickCheckInput, type SeatTickTaskInput } from "./types";
 import { seatTickProposalRef } from "./cards";
 import { ORCHESTRATOR_SEAT_TICK_CONTRACT, ORCHESTRATOR_VIEWER_CLOCK_HEADING } from "@/lib/orchestrator/prompt";
 
@@ -423,4 +427,47 @@ test("proposal forms remain complete beside a long issue list", () => {
   expect(text.split("\n")).toContain(line);
   expect(text).toContain(`monitor-ref: ${seatTickProposalRef("20693")}`);
   expect(text.length).toBeLessThanOrEqual(4000 + formPage.lines.join("\n").length + 2);
+});
+
+test("the operator requests section precedes the task page, stays bounded and never carries the quote", () => {
+  const now = Date.parse("2026-10-25T06:00:00Z");
+  const day = 24 * 3_600_000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const quote = "words only get_task returns";
+  const rows = new Map<string, BoardTask>();
+  const tasks: SeatTickTaskInput[] = Array.from({ length: 12 }, (_, index) => {
+    const id = `request-${String(index).padStart(2, "0")}-fixture-task`;
+    const hold = index === 0 ? { kind: "worker" as const, note: "after the merge", since: iso(now - 20 * day), by: "agent" as const }
+      : index === 1 ? { kind: "postponed" as const, note: "next window", since: iso(now - 19 * day), until: iso(now - day), by: "agent" as const } : undefined;
+    const askedAt = iso(now - (20 - index) * day);
+    rows.set(id, { id, project: PROJECT, status: "inbox", text: `Request ${index}`, placement: "unplaced", assignments: [], createdAt: askedAt, updatedAt: askedAt,
+      ...(hold ? { hold } : {}), operatorRequest: { askedAt, via: "seat-chat", quote, markedBy: { kind: "operator" }, markedAt: askedAt } });
+    return { id, title: `Request ${index} ${"long title ".repeat(20)}`, status: "inbox" as const, owned: false, updatedAt: askedAt, ...(hold ? { hold } : {}) };
+  });
+  const input = { project: PROJECT, now, state: emptySeatTickState(), workerAsksObserved: true, decisionForms: { rows: [], count: 0 },
+    tasks: withOperatorRequests([...tasks].reverse(), rows, () => [], now) } as unknown as SeatTickCheckInput;
+  const requestPage = seatTickRequestPage(input)!;
+  const [header, ...lines] = requestPage.lines;
+  expect(header).toStartWith("Operator requests: 12 without movement over 48 h and no choice, 0 queued, 0 waiting for the operator, 0 moving.");
+  expect(lines.length).toBeGreaterThan(0);
+  expect(lines.length).toBeLessThanOrEqual(8);
+  /* The bound covers the whole section, its header included. */
+  expect(requestPage.lines.join("\n").length).toBeLessThanOrEqual(1_200);
+  expect(requestPage.rows.map(row => row.item.id)).toEqual(tasks.slice(0, lines.length).map(task => task.id));
+  expect(lines[0]).toStartWith(`- ${tasks[0]!.id} | asked 2026-10-05 via seat-chat | no movement 20d | inbox | hold: worker, no date: after the merge | a date no longer counts | Request 0`);
+  expect(lines[1]).toContain("| hold: postponed, until 2026-10-24: next window |");
+
+  const taskPage = { due: 1, lines: ["Tasks: waiting 1", "- task-fixture | waiting 3d | due none | hold: none | Review"], rows: [] };
+  const base = { project: PROJECT, now, reasons: [{ kind: "operator-request" as const, detail: "12 operator requests" }], items: [], deferred: 0, signals: [], taskPage };
+  const text = seatTickWakePayload({ ...base, requestPage }).text;
+  const written = text.split("\n");
+  for (const line of requestPage.lines) expect(written).toContain(line);
+  expect(written.indexOf(header!)).toBeLessThan(written.indexOf(taskPage.lines[0]!));
+  expect(text).not.toContain(quote);
+
+  /* A project with no marked task gets the wake it got before. */
+  const unmarked = withOperatorRequests(tasks, new Map(), () => [], now);
+  expect(unmarked).toBe(tasks);
+  expect(seatTickRequestPage({ ...input, tasks: unmarked })).toBeUndefined();
+  expect(seatTickWakeMessage({ ...base, requestPage: undefined })).toBe(seatTickWakeMessage(base));
 });

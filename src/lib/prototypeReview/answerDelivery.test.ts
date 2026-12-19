@@ -21,6 +21,8 @@ import { persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projec
 import { resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests, sweepPrototypeDeliveries } from "./deliveryWorker";
 import { clearSeatRoundsForTests, insertSeatRound, findSeatRound, loadSeatRounds, mutateSeatRound, SEAT_ROUNDS_LIMIT } from "./seatRounds";
 import { telegramPostSignals } from "./telegramPostSignals";
+import { operatorRequestAgeing } from "@/lib/monitor/operatorRequests";
+import { createWorkspace } from "@/lib/team/workspaces";
 import { prototypeWorld } from "./world";
 import type { PrototypeDecision, PrototypeReviewRound } from "./types";
 import { isPrototypeReplica } from "./replica";
@@ -178,6 +180,68 @@ test.each(["recommended", "explicit"])("B: verified Telegram member is persisted
   await settlePrototypeDeliveriesForTests();
   expect(actor).toEqual({ kind: "member", memberId: MEMBER });
   expect(findSeatRound(ID)!.decision!.decidedBy).toEqual(actor);
+});
+
+test.each(["web owner", "web colleague", "telegram owner", "telegram colleague"])("an answer moves an operator request only when the owner gave it: %s", async kind => {
+  const [surface, who] = kind.split(" ");
+  const at = new Date(NOW).toISOString();
+  const askedAt = new Date(NOW - 5 * 24 * 3_600_000).toISOString();
+  const colleague = "m_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const actor = who === "owner" ? MEMBER : colleague;
+  const person = (id: string, role: "owner" | "member") => ({ id, name: role, role, status: "active" as const, color: "sky" as const,
+    telegram: surface === "telegram" && id === actor ? { userId: OWNER, username: null, firstName: null, linkedAt: at } : null,
+    createdAt: at, createdBy: "claim" as const, revokedAt: null });
+  teamStore().insertMember(person(MEMBER, "owner"));
+  teamStore().insertMember(person(colleague, "member"));
+  const workspace = `w_${"b".repeat(32)}`;
+  createWorkspace(teamStore(), person(MEMBER, "owner"), { id: workspace, name: "Answers", projects: ["project-a"] });
+  teamStore().putWorkspaceMember(workspace, colleague, "member", MEMBER, at);
+  saveTasks([{ ...task(), operatorRequest: { askedAt, via: "board", quote: null, markedBy: { kind: "server" }, markedAt: askedAt } }]);
+  const input = { reviewId: ID, chosen: [], comment: "", answers: [{ questionId: "where", options: [1] }] };
+  if (surface === "web") {
+    const cookie = mintSession(teamStore(), actor, "claim", { surface: "desktop", browser: "chrome" }, NOW).value;
+    decidePrototype(new NextRequest("http://localhost", { headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${cookie}` } }), "task-a", input, world);
+  } else {
+    const p = ports();
+    p.delivery.send = async () => ({ state: "sent" });
+    expect((await runPrototypeAnswer({ round: round("task-a"), input }, "message-a", () => {}, { world, delivery: p.delivery, telegramUserId: OWNER }).done).status).toBe("done");
+    await settlePrototypeDeliveriesForTests();
+  }
+  const held = loadTasks()[0]!;
+  expect(held.prototypeReviews![0]!.decision!.decidedBy).toEqual({ kind: "member", memberId: actor });
+  expect(operatorRequestAgeing(held, [], null, NOW + 60_000)!.movedAt).toBe(who === "owner" ? at : askedAt);
+});
+
+test.each(["current", "older"])("a colleague's amendment keeps the owner's answer time on an operator request: %s owner record", async kind => {
+  const at = new Date(NOW).toISOString();
+  const askedAt = new Date(NOW - 5 * 24 * 3_600_000).toISOString();
+  const colleague = "m_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const person = (id: string, role: "owner" | "member") => ({ id, name: role, role, status: "active" as const, color: "sky" as const,
+    telegram: null, createdAt: at, createdBy: "claim" as const, revokedAt: null });
+  teamStore().insertMember(person(MEMBER, "owner"));
+  teamStore().insertMember(person(colleague, "member"));
+  const workspace = `w_${"b".repeat(32)}`;
+  createWorkspace(teamStore(), person(MEMBER, "owner"), { id: workspace, name: "Answers", projects: ["project-a"] });
+  teamStore().putWorkspaceMember(workspace, colleague, "member", MEMBER, at);
+  saveTasks([{ ...task(), operatorRequest: { askedAt, via: "board", quote: null, markedBy: { kind: "server" }, markedAt: askedAt } }]);
+  const answerAs = (member: string, option: number) => {
+    const cookie = mintSession(teamStore(), member, "claim", { surface: "desktop", browser: "chrome" }, Date.now()).value;
+    decidePrototype(new NextRequest("http://localhost", { headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${cookie}` } }), "task-a",
+      { reviewId: ID, chosen: [], comment: "", answers: [{ questionId: "where", options: [option] }] }, world);
+  };
+  answerAs(MEMBER, 0);
+  /* A record from before answers carried the owner's role. */
+  if (kind === "older") saveTasks(loadTasks().map(row => {
+    const next = structuredClone(row);
+    delete next.prototypeReviews![0]!.decision!.byOwner;
+    return next;
+  }));
+  setSystemTime(NOW + 3_600_000);
+  answerAs(colleague, 1);
+  await settlePrototypeDeliveriesForTests();
+  const held = loadTasks()[0]!;
+  expect(held.prototypeReviews![0]!.decision!).toMatchObject({ decidedBy: { kind: "member", memberId: colleague }, ownerAnsweredAt: at });
+  expect(operatorRequestAgeing(held, [], null, NOW + 7_200_000)!.movedAt).toBe(at);
 });
 
 test("B: the real conversation ingress keeps its member gate for legacy and revoked actors", async () => {
@@ -365,6 +429,7 @@ test("B: an authenticated member can recover a legacy saved reply without changi
   decidePrototype(req, null, { reviewId: ID, retry: true }, world);
   const adopted = findSeatRound(ID)!.decision!;
   expect(adopted.decidedBy).toEqual({ kind: "member", memberId: MEMBER });
+  expect(adopted.byOwner).toBe(true);
   expect(adopted.delivery.clientMessageId).toBe(saved.delivery.clientMessageId);
   expect(adopted.delivery.text).toBe(saved.delivery.text);
   expect(adopted.comment).toBe(saved.comment);

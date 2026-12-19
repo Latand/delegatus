@@ -66,6 +66,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "autonomy-ended": "seatTick.reason.autonomyEnded",
   "unstarted-task": "seatTick.reason.unstartedTask",
   "overdue-task": "seatTick.reason.overdueTask",
+  "operator-request": "seatTick.reason.operatorRequest",
   interval: "seatTick.reason.interval",
   "child-terminal": "seatTick.reason.childTerminal",
   "own-lane-settled": "seatTick.reason.ownLaneSettled",

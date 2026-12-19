@@ -47,6 +47,7 @@ import { tombstoneCollection, tombstoneRowKey, type TombstoneRow } from "@/lib/l
 
 import { snapshotTasks, stampTaskRevisions, taskFingerprint, taskRevision } from "./revision";
 import { storedTaskHold } from "./hold";
+import { isTaskOperatorRequest } from "./operatorRequest";
 import { storedTaskSteps } from "./steps";
 import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
@@ -193,7 +194,8 @@ export function isTaskAssignment(value: unknown): value is TaskAssignment {
     (assignment.statusBeforeLink === undefined || isTaskStatus(assignment.statusBeforeLink)) &&
     isAssignmentState(assignment.state) &&
     (typeof assignment.error === "string" || assignment.error === null) &&
-    typeof assignment.at === "string"
+    typeof assignment.at === "string" &&
+    (assignment.startedAt === undefined || typeof assignment.startedAt === "string")
   );
 }
 
@@ -310,6 +312,7 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
   if (task.summary !== undefined && !isTaskSummary(task.summary)) delete task.summary;
   if (task.progress !== undefined && !isTaskProgress(task.progress)) delete task.progress;
   if (task.statusBy !== undefined && !isTaskStatusBy(task.statusBy)) delete task.statusBy;
+  if (task.operatorRequest !== undefined && !isTaskOperatorRequest(task.operatorRequest)) delete task.operatorRequest;
   // A rejected checklist must not survive the raw extension spread above.
   if (!steps) delete task.steps;
   const dueHistory = task.dueAt ? storedDueHistory(raw.dueHistory) : undefined;

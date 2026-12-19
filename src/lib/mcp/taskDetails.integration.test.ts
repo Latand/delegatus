@@ -8,7 +8,7 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
  * clear — plus the truncation `list_tasks` applies to keep its already large
  * answer bounded, and the guidance the tools publish about which is which.
  */
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -165,4 +165,168 @@ test("the HTTP surface accepts details on create and on patch, on the same terms
   const refused = await PATCH(json({ details: 17 }, "PATCH"), { params: Promise.resolve({ id: createdBody.task.id }) });
   expect(refused.status).toBe(400);
   expect(await refused.json()).toMatchObject({ field: "details" });
+});
+
+/* The operator request mark through the MCP SDK client: who may write it, what
+   the server stamps, the close rule and what a list answers. */
+const SEAT = "conversation-details-project";
+const REQUEST = { askedAt: "2026-10-01T08:00:00.000Z", quote: "Add the export button" };
+type Answer = TaskAnswer & { code?: string; details?: { field?: string } };
+type Caller = import("./bindings").CallerAttribution;
+
+async function as(caller: Caller) {
+  const { viewerMcpBindings: bind, productionDomainDependencies } = await import("./bindings");
+  const receipts = new SqliteMcpReceiptStore(path.join(sandbox, `receipts-${Math.random().toString(36).slice(2)}.sqlite`));
+  const server = createViewerMcpServer(createMcpToolService(bind(undefined, undefined, {
+    ...productionDomainDependencies,
+    callerAttribution: () => caller,
+    attentionAuthority: () => caller.conversationId
+      ? { kind: "worker" as const, conversationId: caller.conversationId, role: caller.role }
+      : { kind: "unidentified" as const },
+    authorizedSeats: () => [
+      { conversationId: SEAT, path: "seat.jsonl", project: "details-project" },
+      { conversationId: "conversation-details-list", path: "other.jsonl", project: "details-list" },
+    ],
+  } as never), receipts));
+  const client = new Client({ name: "task-request-test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(a), server.connect(b)]);
+  return {
+    call: async (name: string, args: Record<string, unknown>) =>
+      (await client.callTool({ name, arguments: { clientRequestId: `request-${Math.random().toString(36).slice(2)}`, ...args } })).structuredContent as Answer,
+    close: async () => { await client.close(); await server.close(); receipts.close(); },
+  };
+}
+
+const seatCaller: Caller = { kind: "manager", conversationId: SEAT, role: "orchestrator" };
+const stored = (id: string) => loadTasks().find(task => task.id === id)!;
+
+test("only the project's seat, Legatus and the operator's own session may declare the mark", async () => {
+  const seat = await as(seatCaller);
+  let id = "";
+  try {
+    id = (await seat.call("create_task", withTaskDue({ project: "details-project", text: "A request to mark" }))).task.id;
+  } finally {
+    await seat.close();
+  }
+  const refusedCallers: Caller[] = [
+    { kind: "agent", conversationId: "conversation_worker", role: "builder" },
+    { kind: "agent", conversationId: "conversation_stage", role: "reviewer" },
+    { kind: "manager", conversationId: SEAT, role: "orchestrator", via: { deputy: "conversation_deputy" } },
+    { kind: "manager", conversationId: "conversation-details-list", role: "orchestrator" },
+    { kind: "unidentified", conversationId: null, role: null },
+  ];
+  for (const caller of refusedCallers) {
+    const p = await as(caller);
+    try {
+      const before = JSON.stringify(stored(id));
+      expect(await p.call("update_task", { taskId: id, operatorRequest: REQUEST }))
+        .toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", details: { field: "operatorRequest" } });
+      expect(JSON.stringify(stored(id))).toBe(before);
+    } finally {
+      await p.close();
+    }
+  }
+
+  const { ensureLegatusProject } = await import("@/lib/orchestrator/legatusSeat");
+  const legatusProject = ensureLegatusProject();
+  beginOrchestratorSeatIntent({ project: legatusProject, mandate: "installation agenda", clientRequestId: "request-legatus", mode: "existing", conversationId: "conversation_legatus" });
+  completeOrchestratorSeatIntent({ project: legatusProject, clientRequestId: "request-legatus", conversationId: "conversation_legatus", path: null });
+  const accepted: Array<[Caller, string, object]> = [
+    [seatCaller, "seat-chat", { kind: "seat", conversationId: SEAT }],
+    [{ kind: "manager", conversationId: "conversation_legatus", role: "legatus" }, "legatus", { kind: "legatus", conversationId: "conversation_legatus" }],
+    [{ kind: "gateway", conversationId: "conversation_root", role: null }, "seat-chat", { kind: "operator" }],
+  ];
+  for (const [caller, via, markedBy] of accepted) {
+    const p = await as(caller);
+    try {
+      const task = (await p.call("create_task", withTaskDue({ project: "details-project", text: `Declared by ${via}`, operatorRequest: REQUEST }))).task;
+      expect(stored(task.id).operatorRequest).toMatchObject({ askedAt: REQUEST.askedAt, quote: REQUEST.quote, via, markedBy });
+    } finally {
+      await p.close();
+    }
+  }
+});
+
+test("a verified owner relay's create is stamped; a trusted requester's and an ordinary agent's are not", async () => {
+  const { externalRelayFile, writeRelayFile } = await import("@/lib/externalRelay/store");
+  const { openRequesterLease, requesterLeaseWriter } = await import("@/lib/externalRelay/requesterLease");
+  const { liveOwnerRelayConversation } = await import("@/lib/externalRelay/ownerAuthority");
+  const { procBackend } = await import("@/lib/proc");
+  const owner = { namespace: "telegram", id: "101" };
+  const trusted = { id: "requester", kind: "requester" as const, key: "u1", project: "details-project", label: "Trusted person", addedAt: "2026-10-01T00:00:00.000Z", source: "board" as const };
+  /* A frozen clock keeps the trusted requester's lease live for every call, so
+     only its tier can keep the mark off. */
+  const clock = Date.now();
+  setSystemTime(clock);
+  const deadlineAt = clock + 60_000;
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "requester-lease-"));
+  const lease = { requestId: "trusted-request", leaseId: "lease", relayId: "relay-trusted", targetId: "target-trusted", runDir, deadlineAt, stallMs: 45_000 };
+  await openRequesterLease(lease);
+  requesterLeaseWriter(lease).acknowledge(clock);
+  writeRelayFile(externalRelayFile("relays"), { v: 1, relays: [
+    { id: "relay", paused: false, owner, targets: [{ id: "target", enabled: true, ownerTier: true, project: null }] },
+    { id: "relay-trusted", paused: false, owner, targets: [{ id: "target-trusted", enabled: true, project: trusted.project, requesters: { revision: 1, entries: [trusted] } }] },
+  ] });
+  const live = { ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid) };
+  writeRelayFile(externalRelayFile("runs"), { v: 1, runs: [
+    { requestId: "owner-request", relayId: "relay", targetId: "target", conversationId: "conversation_owner_relay", ...live,
+      ownerTurn: { request: { text: "File this", requestText: null } } },
+    { requestId: lease.requestId, leaseId: lease.leaseId, relayId: lease.relayId, targetId: lease.targetId, runDir, conversationId: "conversation_trusted_relay", ...live,
+      ownerTurn: { request: { text: "File this", requestText: null }, leaseDeadlineAt: deadlineAt,
+        entry: { id: trusted.id, kind: trusted.kind, project: trusted.project, label: trusted.label, tier: "requester" } } },
+  ] });
+  try {
+    expect(liveOwnerRelayConversation("conversation_trusted_relay")).toBe(true);
+    for (const [conversationId, via, status] of [["conversation_owner_relay", "owner-relay", "assigned"],
+      ["conversation_trusted_relay", undefined, "assigned"], ["conversation_ordinary", undefined, "inbox"]] as const) {
+      const p = await as({ kind: "agent", conversationId, role: null });
+      try {
+        const task = (await p.call("create_task", withTaskDue({ project: "details-project", text: `Filed by ${conversationId}` }))).task;
+        /* Assigned shows the call itself was answered as a live relay's. */
+        expect(stored(task.id).status).toBe(status);
+        expect(stored(task.id).operatorRequest?.via).toBe(via);
+        if (via) expect(stored(task.id).operatorRequest).toMatchObject({ markedBy: { kind: "server" }, askedAt: stored(task.id).createdAt });
+      } finally {
+        await p.close();
+      }
+    }
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("a marked task closes only with a note, and lists show when and how without the words", async () => {
+  const p = await as(seatCaller);
+  try {
+    const marked = (await p.call("create_task", withTaskDue({ project: "details-project", text: "Marked for the list", operatorRequest: REQUEST }))).task.id;
+    const cleared = (await p.call("create_task", withTaskDue({ project: "details-project", text: "Cleared later", operatorRequest: REQUEST }))).task.id;
+    const plain = (await p.call("create_task", withTaskDue({ project: "details-project", text: "Never marked" }))).task.id;
+    expect(await p.call("update_task", { taskId: cleared, operatorRequest: null }))
+      .toMatchObject({ ok: false, details: { field: "operatorRequestClearReason" } });
+    await p.call("update_task", { taskId: cleared, operatorRequest: null, operatorRequestClearReason: "my own idea" });
+
+    expect(await p.call("update_task", { taskId: marked, status: "done" }))
+      .toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", details: { field: "note" } });
+    expect(stored(marked).status).not.toBe("done");
+    await p.call("update_task", { taskId: marked, status: "done", note: "Shipped." });
+    expect(stored(marked)).toMatchObject({ status: "done", operatorRequest: { askedAt: REQUEST.askedAt } });
+    await p.call("update_task", { taskId: marked, status: "inbox" });
+    expect(stored(marked).operatorRequest?.cleared).toBeUndefined();
+
+    for (const mode of [{}, { compact: false }, { full: true }]) {
+      const listed = await p.call("list_tasks", { project: "details-project", operatorRequest: true, ...mode });
+      const ids = listed.tasks!.map(task => task.id);
+      expect(ids).toContain(marked);
+      expect(ids).not.toContain(cleared);
+      expect(ids).not.toContain(plain);
+      expect(listed.tasks!.every(task => task.operatorRequest && !task.operatorRequest.cleared)).toBe(true);
+      expect(JSON.stringify(listed)).not.toContain(REQUEST.quote);
+      if (!Object.keys(mode).length) expect(listed.tasks!.find(task => task.id === marked)!.operatorRequest).toEqual({ askedAt: REQUEST.askedAt, via: "seat-chat" } as never);
+    }
+    expect((await p.call("get_task", { taskId: marked })).task.operatorRequest)
+      .toMatchObject({ quote: REQUEST.quote, via: "seat-chat", markedBy: { kind: "seat", conversationId: SEAT } });
+  } finally {
+    await p.close();
+  }
 });

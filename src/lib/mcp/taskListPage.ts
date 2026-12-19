@@ -6,6 +6,7 @@ import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import { taskListFields, taskListIndex, taskListIndexCurrent, taskListSeekSql } from "@/lib/state/taskListIndexes";
 import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
+import { activeOperatorRequest } from "@/lib/tasks/operatorRequest";
 import { taskPriority, type BoardTask } from "@/lib/tasks/types";
 import { yieldToRuntime } from "@/lib/cooperative";
 import type { BoardScope, Source } from "./boardSelection";
@@ -22,7 +23,7 @@ type Partition = { key: string; state: string };
 type Batch = { partition: Partition; rows: Candidate[]; hasMore: boolean };
 type ReferenceTask = Pick<BoardTask, "id" | "project" | "text" | "workLinks">;
 export type TaskReferenceMatcher = (task: ReferenceTask) => boolean | undefined;
-type Metadata = { text?: string; placement?: string; priority?: string; workLinks?: string };
+type Metadata = { text?: string; placement?: string; priority?: string; workLinks?: string; marked?: number };
 const compare = (a: Position, b: Position) => Buffer.compare(Buffer.from(b.time), Buffer.from(a.time))
   || Buffer.compare(Buffer.from(b.id), Buffer.from(a.id));
 
@@ -90,6 +91,7 @@ export async function indexedTaskPage<Row>(
   const matchesTask = (task: BoardTask) => (!scope.project || canonicalProject(task.project) === scope.project)
     && statuses.includes(task.status) && (!scope.placement || task.placement === scope.placement)
     && (!scope.priorities?.length || scope.priorities.includes(taskPriority(task)))
+    && (!scope.operatorRequest || !!activeOperatorRequest(task))
     && task.updatedAt >= scope.updatedSince && matchesText(task);
 
   let started = now();
@@ -168,7 +170,7 @@ export async function indexedTaskPage<Row>(
     return "complete";
   };
 
-  const hasMetadataFilters = Boolean(scope.placement || scope.priorities?.length || scope.query);
+  const hasMetadataFilters = Boolean(scope.placement || scope.priorities?.length || scope.query || scope.operatorRequest);
   const matchCandidate = (candidate: Candidate) => {
     if (!hasMetadataFilters) return true;
     const db = sharedStateReadonlyDatabase(source.filename);
@@ -176,11 +178,13 @@ export async function indexedTaskPage<Row>(
       SELECT ${scope.placement ? "CASE WHEN COALESCE(json_extract(value_json,'$.placement'),'pinned')='pinned' AND json_type(value_json,'$.pos.x') IN ('real','integer') AND json_type(value_json,'$.pos.y') IN ('real','integer') THEN 'pinned' ELSE 'unplaced' END" : "NULL"} AS placement,
         ${scope.priorities?.length ? "json_extract(value_json,'$.priority')" : "NULL"} AS priority,
         ${scope.query ? "json_extract(value_json,'$.text')" : "NULL"} AS text,
-        ${matchesReference ? "json_extract(value_json,'$.workLinks')" : "NULL"} AS workLinks
+        ${matchesReference ? "json_extract(value_json,'$.workLinks')" : "NULL"} AS workLinks,
+        ${scope.operatorRequest ? "json_type(value_json,'$.operatorRequest')='object' AND json_type(value_json,'$.operatorRequest.cleared') IS NULL" : "NULL"} AS marked
       FROM state_rows WHERE collection='tasks' AND row_key=? AND ${time}=? AND ${storedProject}=? AND ${status}=?
     `).get("t:" + candidate.id, candidate.time, candidate.project, candidate.status);
     return !!row && (!scope.placement || row.placement === scope.placement)
       && (!scope.priorities?.length || scope.priorities.includes(taskPriority(row)))
+      && (!scope.operatorRequest || !!row.marked)
       && matchesText({ id: candidate.id, project: candidate.project, text: typeof row.text === "string" ? row.text : "",
         ...(row.workLinks ? { workLinks: parseSqliteJson(row.workLinks, db) } : {}) });
   };
