@@ -114,7 +114,7 @@ function pairing(origin: string, targetProject: string | null = project): Paired
 
 function turn(id: string, key: string, parent: string | null = null, guest = false) {
   return requestSchema.parse({
-    ...contextRequest, request_id: id, claimed_at: new Date(now).toISOString(), chat: { key: "fixture-chat" },
+    ...contextRequest, request_id: id, claimed_at: new Date(now).toISOString(), chat: { key: "fixture_chat_key_0001" },
     ...(guest ? { delivery: "guest", answer: { ...contextRequest.answer, progress: "none" } } : {}),
     input: { ...contextRequest.input, tools: [], respond_to: id,
       requester: { ...contextRequest.input.requester, key, is_admin: false, can_restrict_members: false },
