@@ -101,7 +101,7 @@ test("a team owner also needs independent proof to enable the report policy", as
   store.insertMember(owner);
   store.insertMember(member);
   const credentials = (id: string) => ({
-    cookie: `${MEMBER_COOKIE}=${mintSession(store, id, "passkey", { surface: "desktop", browser: "other" }).value}`,
+    cookie: `${MEMBER_COOKIE}=${mintSession(teamStore(), id, "passkey", { surface: "desktop", browser: "other" }).value}`,
   });
   const credential = createHash("sha256").update("team proof fixture").digest("hex");
   const prior = process.env.DELEGATUS_OPERATOR_TOKEN;

@@ -465,7 +465,8 @@ export function answerJoinRequest(store: TeamStore, owner: Member, id: string, a
       revokedAt: null,
     };
     store.insertMember(member);
-    challenge.result = { ...result, memberId: member.id };
+    /* The new member's link is the generation this request's proof names. */
+    challenge.result = { ...result, memberId: member.id, linkGeneration: member.telegram!.linkedAt };
     store.updateChallenge(challenge);
     appendTeamEvent(store, { actor: { kind: "member", memberId: owner.id }, action: "join.approved", subject: { kind: "member", id: member.id, title: member.name }, detail: { via: "telegram" } }, nowMs);
     appendTeamEvent(store, { actor: { kind: "member", memberId: member.id }, action: "member.joined", subject: { kind: "member", id: member.id, title: member.name }, detail: { via: "telegram" } }, nowMs);
