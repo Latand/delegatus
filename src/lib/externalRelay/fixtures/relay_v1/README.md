@@ -329,3 +329,15 @@ final validation. A missing delivery field keeps the prior defaults.
 | Guest capture | Bytes | SHA-256 |
 |---|---:|---|
 | `install_guest_loop.json` | 845 | `3397b1f7c5bdf32f195fc2534a562413bebf5d3fba446d15cbda742b28a5ab41` |
+
+## Owner group history
+
+`owner-history-schemas.json` holds the unchanged `OwnerHistoryGroups` and
+`OwnerHistoryPage` definitions, with every definition they reference, from
+`apps/backend/api/schemas/relay_v1.json` at Celestia revision `81c2b8bf`.
+`ownerHistory.test.ts` validates its synthetic groups and page samples against
+them, so the Viewer parser and the contract are checked on the same bytes.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `owner-history-schemas.json` | 10224 | `64d2fb5e913c2d05d5501965abdd1c831064b3db11e6aee8cddd0954d92318ca` |

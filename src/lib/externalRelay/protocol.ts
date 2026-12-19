@@ -604,8 +604,11 @@ export const compactCompletionSchema = z.union([
 ]);
 
 // Celestia H1–H3: strict wire objects reject undocumented private fields.
+// present_targets (relay_v1 OwnerHistoryGroups) names the paired targets seen in the group;
+// services older than it omit the field.
 export const ownerHistoryGroupsSchema = z.object({ groups: z.array(z.object({
   chat_id: z.number().int(), title: z.string(),
+  present_targets: z.array(id).refine(targets => new Set(targets).size === targets.length).optional(),
 }).strict()) }).strict();
 const ownerHistoryFilterId = z.number().int().min(1).max(2147483647);
 export const ownerHistoryFiltersSchema = z.object({
