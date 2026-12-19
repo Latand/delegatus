@@ -3,14 +3,22 @@ import { PassThrough } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
+import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { FileRuntimeEventStore } from "./eventStore";
 import { structuredContent } from "./structuredContent";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import { TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "./telegramConnectorEnv";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { clearTelegramConnection } from "@/lib/telegram/sessionStore";
+
+/* The real interpreter refuses `app-server --disable` for a feature it does
+   not report, so its launches read its own inventory, never the preload's
+   fake one (codexSpawnPolicyTestFixtures.ts). */
+let restoreFeatureReader = () => {};
+beforeEach(() => { restoreFeatureReader = setCodexFeatureReaderForTest(undefined); });
+afterEach(() => restoreFeatureReader());
 
 // Real Codex protocol and real canonical history. Only account/read is shimmed:
 // the Viewer requires a subscription account, while this local Responses

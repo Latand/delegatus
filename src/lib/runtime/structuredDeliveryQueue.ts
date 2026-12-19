@@ -23,7 +23,7 @@ import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
 import { MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { evidenceAgrees, readEvidence, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
+import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
 import { NATIVE_INJECT_CAPABILITY } from "./codexCapabilityFlags";
 import { hostSupportsCompact, hostSupportsInject, StructuredDispatchDeferredError, StructuredAnswerError, StructuredCompactError, StructuredInjectError, StructuredSendRefusedError } from "./engineHost";
@@ -202,6 +202,9 @@ export interface StructuredDeliveryQueueTiming {
   reconcileReadMs: number;
   now: () => number;
 }
+
+/** An interrupt that found the host running no turn: nothing was written to the engine. */
+export const NO_RUNNING_TURN_REASON = "no-running-turn";
 
 export const STRUCTURED_DELIVERY_TIMING: StructuredDeliveryQueueTiming = {
   passBudgetMs: 5_000,
@@ -1001,7 +1004,7 @@ export class StructuredDeliveryQueue {
         caller here treats as a reason to keep waiting — and so is a read that
         could not be made at all, which {@link readSeveredHostReason} keeps
         separate rather than letting it out as a thrown drain pass (#1131). */
-    private readonly severedHostReason: (conversationId: string) => Promise<string | null> = async () => null,
+    private readonly severedHostReason: (conversationId: string) => string | null | Promise<string | null> = () => null,
     /** Refuses historical branch kills during recovery before host resolution. */
     private readonly killRefusal: StructuredKillRefusal = () => null,
     timing: Partial<StructuredDeliveryQueueTiming> = {},
@@ -2593,9 +2596,20 @@ export class StructuredDeliveryQueue {
         && effect.origin?.role !== "owner-relay" && !legatusRelay
         && (effect.policy === "queue" || steerOrQueue || waitsForTurn)
         && health.status === "active" && Boolean(health.turnId);
-      const joinsRunningTurn = nativeJoinsRunningTurn || (waitsForTurn && host.acceptsInputDuringTurn === true && effect.kind === "send"
+      /* A `steer-or-queue` send asks to reach the running turn. Where the
+         engine has no steer but reads input at a tool boundary and native
+         admission is off (a CLI version outside the verified set), the same
+         bounded one-input join an operator's send takes is that turn's only
+         way in. Without it a seat's direction change waited for the end of a
+         stage-long turn (2026-12-17: nine messages over 90 minutes). Seat
+         recipients keep their combined inbox and relays keep their hold. */
+      const followUpJoinsRunningTurn = steerOrQueue && host.supportsQueuedSend !== true
+        && host.sendWaitsForRunningTurn === true && host.acceptsInputDuringTurn === true
+        && effect.origin?.role !== "owner-relay" && !legatusRelay;
+      const joinsRunningTurn = nativeJoinsRunningTurn || ((waitsForTurn && effect.origin?.kind === "operator" || followUpJoinsRunningTurn)
+        && host.acceptsInputDuringTurn === true && effect.kind === "send"
         && effect.policy !== "context-or-queue"
-        && effect.origin?.kind === "operator" && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
+        && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
         && health.status === "active" && Boolean(health.turnId));
       const queuesDuringTurn = joinsRunningTurn || (host.supportsQueuedSend === true && effect.kind === "send"
         && host.sendWaitsForRunningTurn !== true && effect.turnId !== null && !legatusRelay
@@ -2632,7 +2646,8 @@ export class StructuredDeliveryQueue {
         const interrupted = replacementIsActive && this.interruptAcknowledged.has(effect.operationId);
         const reconciled = interrupted ? await this.reconcileStalledInterrupt(effect) : "wait";
         if (reconciled === "delivered") continue;
-        if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", { lane: interrupted ? lane : undefined });
+        if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", interrupted ? { lane }
+          : { detail: awaitingTurnDetail(effect, host, health, { seatInbox: canCoalesce(effect), relay: legatusRelay || effect.origin?.role === "owner-relay" }) });
         blockRest("awaiting-turn");
         return true;
       }
@@ -3467,24 +3482,15 @@ export class StructuredDeliveryQueue {
     throw new StructuredSendRefusedError("stale-turn");
   }
 
-  /**
-   * Whether the evidence says this conversation's turn is severed, when a
-   * control has no host left to resolve (#1281).
-   *
-   * The liveness decision behind it already refuses to answer `severed` from
-   * anything it could not read — that is the whole of what it is for — so a
-   * null here means only "not shown to be severed". The read reaching it can
-   * still fail, though: it goes to the registry snapshot and to a transcript on
-   * disk, and letting that failure out would abort the drain pass for every
-   * other conversation sharing it. Unreadable joins `unknown` on the side that
-   * settles nothing, which is the same answer both this fence and the liveness
-   * decision give the question separately.
-   */
-  private readSeveredHostReason(conversationId: string): Promise<Evidence<string | null>> {
-    return readEvidence(
-      () => this.severedHostReason(conversationId),
-      "structured host liveness evidence is unavailable",
-    );
+  /** Keep a synchronous registry decision in the same turn as settlement. */
+  private readSeveredHostReason(conversationId: string): Evidence<string | null> | Promise<Evidence<string | null>> {
+    const unavailable = "structured host liveness evidence is unavailable";
+    const evidence = readEvidenceSync(() => this.severedHostReason(conversationId), unavailable);
+    if (!evidence.readable) return evidence;
+    const reason = evidence.value;
+    return typeof reason === "string" || reason === null
+      ? { readable: true, value: reason }
+      : readEvidence(() => reason, unavailable);
   }
 
   /** A blocked control may produce no journal or host event of its own. Keep
@@ -4307,7 +4313,8 @@ export class StructuredDeliveryQueue {
          nothing left to answer. Evidence is also all it is: `unknown` and a
          read that could not be made both leave the control held, which is what
          this queue does with every other unreadable fence (#1131). */
-      const severed = await this.readSeveredHostReason(effect.conversationId);
+      const evidence = this.readSeveredHostReason(effect.conversationId);
+      const severed = "readable" in evidence ? evidence : await evidence;
       if (!severed.readable) {
         this.retrySoon();
         return { blocked: true, terminated: false };
@@ -4417,7 +4424,10 @@ export class StructuredDeliveryQueue {
         await this.transitionUnlessSettled(effect.operationId, "answered");
       } else {
         if (!turnId || (health.turnId && health.turnId !== turnId)) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-turn" });
+          /* An interrupt aimed at no turn, on a host running none, found
+             nothing to stop: say so rather than call it a stale fence. */
+          await this.transitionUnlessSettled(effect.operationId, "failed",
+            { reason: !turnId && !health.turnId && health.idle ? NO_RUNNING_TURN_REASON : "stale-turn" });
           return { blocked: false, terminated: false };
         }
         hostCallStarted = true;
@@ -4461,4 +4471,30 @@ export class StructuredDeliveryQueue {
 
 function confirmationDetails(evidence: boolean | ConfirmedSendEvidence | null): { turnId?: string } {
   return evidence && typeof evidence === "object" && evidence.turnId ? { turnId: evidence.turnId } : {};
+}
+
+/** Why a message waits for the running turn to end, in the words its receipt
+    carries. Stable per turn and reason, so a repeated pass rewrites nothing. */
+function awaitingTurnDetail(effect: DeliveryEffect, host: EngineHost, health: HostControlFacts,
+  route: { seatInbox: boolean; relay: boolean }): string {
+  const turn = health.turnId ? `running turn ${health.turnId}` : "the running turn";
+  const why = health.status === "attention" ? "that turn awaits an answer"
+    : effect.kind === "send" && effect.turnId === null ? "the sender asked for the next turn"
+    : route.seatInbox ? "a seat takes its inbox together when its turn ends"
+    : route.relay ? "a relayed message keeps its hold until the turn ends"
+    : host.acceptsInputDuringTurn !== true ? "this engine host reads no input during a turn"
+    : effect.kind === "send" && effect.policy === "queue" ? "it was queued for the next turn"
+    : effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind !== "operator"
+      ? "only an operator's message joins a running turn without interrupting it"
+    : "it starts the next turn";
+  /* A send this host would read at its next tool boundary, had it the
+     capability, also names what keeps the host from it: a stage can stay in
+     one turn for hours, and its sender reads this on the receipt. Waits the
+     route itself explains (an answer, an explicit next turn, a seat inbox, a
+     relay hold) keep their own reason alone. */
+  const hostHold = health.status !== "attention" && !route.seatInbox && !route.relay
+    && effect.kind === "send" && effect.turnId !== null && effect.policy !== "context-or-queue" && !effect.onlyIfIdle
+    && host.sendWaitsForRunningTurn === true && typeof host.midTurnInputUnavailable === "string" && host.midTurnInputUnavailable
+    ? `; ${host.midTurnInputUnavailable}` : "";
+  return `waits for ${turn} to end: ${why}${hostHold}; an interrupt ends the turn sooner`;
 }

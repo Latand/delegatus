@@ -2406,6 +2406,25 @@ describe("operationsToReconcile", () => {
       .map((item) => item.operationId)).toEqual(["op-abandoned"]);
   });
 
+  test("an acknowledged operation of unknown fate is not read again, whichever source holds it", () => {
+    const acknowledged = new Set(["op-held", "op-shown", "op-copy", "op-moving-ack"]);
+    // Only the queue holds it: a parked uncertain send whose receipt left every other list.
+    const held = row("row-held", { deliveryUncertain: true, deliveryReceipt: receipt("op-held", { idempotencyKey: "row-held", status: "uncertain" }) });
+    // The queue flags it uncertain while its own receipt still reads as moving.
+    const copy = row("row-copy", { deliveryUncertain: true, deliveryReceipt: receipt("op-copy", { idempotencyKey: "row-copy" }) });
+    const shown = receipt("op-shown", { status: "failed", resend: "verify-first" });
+    // An acknowledged operation whose shown receipt is still moving and not unknown is read as before.
+    const moving = receipt("op-moving-ack");
+    const read = (set?: ReadonlySet<string>) => operationsToReconcile([held, copy], [shown, moving], [], () => true, now, set)
+      .map((item) => item.operationId).sort();
+    expect(read(acknowledged)).toEqual(["op-moving-ack"]);
+    // Without the acknowledgement every one of them is read.
+    expect(read()).toEqual(["op-copy", "op-held", "op-moving-ack", "op-shown"]);
+    // A queue row the composer also shows under its operation is skipped by the shown receipt's fate.
+    const shownHeld = receipt("op-held", { idempotencyKey: "row-held", status: "failed", resend: "verify-first" });
+    expect(operationsToReconcile([held], [shownHeld], [], () => true, now, acknowledged)).toEqual([]);
+  });
+
   test("a shown receipt of unknown fate is read even without a local row", () => {
     const uncertain = receipt("op-uncertain", { status: "uncertain" });
     const verifyFirst = receipt("op-verify", { status: "failed", resend: "verify-first" });
@@ -2497,6 +2516,34 @@ describe("readOperationShared", () => {
     expect(await arrived.result).toMatchObject({ status: "delivered" });
     arrived.release();
     expect(operationReadDue("op-unknown", at + OPERATION_RECONCILE_INTERVAL_MS)).toBe(true);
+  });
+
+  test("an acknowledged unconfirmed delivery is answered in any state, with the record's acknowledgement time", async () => {
+    const acknowledgedAt = new Date(now - 5_000).toISOString();
+    const uncertain: RuntimeReceipt = { ...delivered("op-ack"), status: "uncertain" };
+    const answers: Response[] = [
+      // Before the acknowledgement: readable, unknown, nothing to settle.
+      Response.json({ receipt: uncertain, send: { operationId: "op-ack", state: "in-flight" } }),
+      Response.json({ receipt: uncertain, send: { operationId: "op-ack", state: "in-flight", acknowledgedAt } }),
+      // An acknowledgement named for another operation settles nothing here.
+      Response.json({ receipt: uncertain, send: { operationId: "op-other", acknowledgedAt } }),
+      Response.json({ receipt: uncertain, send: { operationId: "op-ack", acknowledgedAt: "not a time" } }),
+    ];
+    const { fetchImpl } = server(() => answers.shift()!);
+    const first = readOperationShared("op-ack", now, { fetchImpl })!;
+    expect(await first.result).toBeNull();
+    first.release();
+    // A readable unknown answer is not a failure: the next read is due at the normal interval.
+    expect(operationReadDue("op-ack", now + OPERATION_RECONCILE_INTERVAL_MS)).toBe(true);
+    const second = readOperationShared("op-ack", now + OPERATION_RECONCILE_INTERVAL_MS, { fetchImpl })!;
+    expect(await second.result).toEqual({ ...uncertain, acknowledgedAt });
+    second.release();
+    for (let read = 2; read <= 3; read += 1) {
+      const at = now + read * OPERATION_RECONCILE_INTERVAL_MS;
+      const shared = readOperationShared("op-ack", at, { fetchImpl })!;
+      expect(await shared.result).toBeNull();
+      shared.release();
+    }
   });
 
   test("the last holder's release aborts the request, which is not counted as a failure", async () => {

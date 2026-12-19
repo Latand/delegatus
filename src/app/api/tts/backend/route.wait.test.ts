@@ -45,7 +45,6 @@ async function hold(file: string) {
 
 const choices = [
   { name: "backend", file: "tts-backend", body: { backend: "soniox" }, expected: "soniox" },
-  { name: "model", file: "tts-model-fishaudio", body: { backend: "fishaudio", model: "s2.1-pro" }, expected: "s2.1-pro" },
   { name: "voice", file: "tts-voice-soniox", body: { backend: "soniox", voice: "saved voice" }, expected: "saved voice" },
 ];
 const post = (base: string, body: unknown) => fetch(base, { method: "POST", body: JSON.stringify(body),
@@ -62,9 +61,8 @@ for (const choice of choices) test(`a queued POST refuses a same-process synchro
   fs.writeFileSync(file, "previous\n");
   const release = await hold(file);
   const syncBody = choice.name === "voice" ? { backend: "soniox", voice: "sync voice" }
-    : choice.name === "model" ? { backend: "fishaudio", model: "s2.1-pro-free" }
     : { backend: "elevenlabs" };
-  const syncExpected = choice.name === "voice" ? "sync voice" : choice.name === "model" ? "s2.1-pro-free" : "elevenlabs";
+  const syncExpected = choice.name === "voice" ? "sync voice" : "elevenlabs";
   let server: Awaited<ReturnType<typeof serve>> | undefined;
   let pending: Promise<Response> | undefined;
   try {

@@ -1169,24 +1169,29 @@ export function viewerDeploymentListLimit(limit?: number): number {
 
 /** Stable keyset cursor; creation time is immutable across deployment updates. */
 export function viewerDeploymentListCursor(startedAt: number, id: string, legacySnapshot = false): string {
-  return Buffer.from(JSON.stringify([1, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
+  return Buffer.from(JSON.stringify([2, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
 }
 
-export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean] | null {
+/** A v1 cursor carries a key from the rounded julianday ordering; continuing
+    it under exact milliseconds can skip a row, so paging restarts instead. */
+export const VIEWER_DEPLOYMENT_CURSOR_RESTART = "deployment list cursor predates exact-time ordering; restart pagination";
+
+/** The fourth field marks v1 cursors that predate exact-time SQLite ordering. */
+export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean, boolean] | null {
   if (cursor === undefined) return null;
   try {
     if (typeof cursor !== "string" || cursor.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw new Error();
     const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString());
-    if (!Array.isArray(value) || (value.length !== 3 && !(value.length === 4 && value[3] === "snapshot")) || value[0] !== 1 || !Number.isSafeInteger(value[1])
+    if (!Array.isArray(value) || (value.length !== 3 && !(value.length === 4 && value[3] === "snapshot")) || (value[0] !== 1 && value[0] !== 2) || !Number.isSafeInteger(value[1])
       || typeof value[2] !== "string" || !value[2] || value[2].length > 512) throw new Error();
-    return [value[1], value[2], value[3] === "snapshot"];
+    return [value[1], value[2], value[3] === "snapshot", value[0] === 1];
   } catch { throw new Error("deployment list cursor is invalid"); }
 }
 
 /** One keyset page of an in-memory ledger, newest first: the snapshot of an
     older host and the ledger of a checkout install page the way the host's
     journal does. */
-export function viewerDeploymentPage(rows: ViewerDeploymentStatus[], limit: number, cursor: [number, string, boolean] | null,
+export function viewerDeploymentPage(rows: ViewerDeploymentStatus[], limit: number, cursor: [number, string, boolean, boolean] | null,
   compact = false, legacySnapshot = false): Pick<ViewerDeploymentList, "deployments" | "nextCursor" | "hasMore"> {
   const after = rows.slice()
     .sort((a, b) => viewerDeploymentStartedAt(b) - viewerDeploymentStartedAt(a) || b.deploymentId.localeCompare(a.deploymentId))

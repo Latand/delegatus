@@ -13,10 +13,9 @@ import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { ResumeSpec } from "@/lib/agent/cli";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
-import { AgentRegistry, type ProcessIdentity } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError, type ProcessIdentity } from "@/lib/agent/registry";
 import { spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { procBackend } from "@/lib/proc";
-import { stopAgentScope } from "./agentScope";
 import { captureProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { conversationTurnLiveness } from "./liveness";
 import { resolveSpawnRole } from "@/lib/roles/registry";
@@ -1022,9 +1021,17 @@ test("a real host's empty Viewer catalog persists as a failed launch card withou
   } finally { journal.close(); }
 });
 
-test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", async transport => {
-  const id = crypto.randomUUID();
-  const root = path.join(sandbox, `effective-transport-${id}`);
+test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", transport =>
+  exerciseTransportLaunch(transport));
+
+test.each(["released", "busy", "replaced"] as const)("finalization contention preserves delivery for replay with owner %s", owner =>
+  exerciseTransportLaunch("stdio", owner));
+
+async function exerciseTransportLaunch(transport: "stdio" | "http", owner?: "released" | "busy" | "replaced") {
+  const busy = owner !== undefined;
+  const refuseRelease = owner === "busy" || owner === "replaced";
+  const id = ["10000000", "0000", "4000", "8000", busy ? "000000000091" : transport === "http" ? "000000000092" : "000000000093"].join("-");
+  const root = path.join(sandbox, `effective-transport-${id}-${owner ?? transport}`);
   fs.mkdirSync(root, { recursive: true });
   const artifactPath = path.join(root, "sessions", `${id}.jsonl`);
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -1034,8 +1041,29 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
   if (begun.kind !== "created") throw new Error("fixture admission failed");
   const host = Object.assign(new RoundTripHost("codex", artifactPath, id), { viewerMcpTransport: transport });
   await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
+  const { launchId, conversationId } = begun.receipt;
+  const message = `spawn_message_${launchId}`;
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let refused = false;
+  const admit = registry.deliveryWrite.bind(registry);
+  let releases = 0;
+  if (refuseRelease) registry.deliveryWrite = async (tag, action, correlate) => {
+    if (refused && tag.label === "spawn.admission.release") {
+      releases++;
+      return { acquired: false };
+    }
+    return admit(tag, action, correlate);
+  };
+  if (busy) registry.deliveryWriteOrBusy = async (tag, action) => {
+    if (tag.label === "registry.finalizeStructuredSpawn") {
+      expect(journal.operationResult(message)?.receipt).toMatchObject({ status: "delivered", conversationId });
+      refused = true;
+      throw new RegistryWriterBusyError(tag.label, "inventory.reconcile");
+    }
+    return write(tag, action);
+  };
   try {
-    await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
+    const response = await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
       spec: { command: "codex", cwd: root, engine: "codex", windowName: "transport" },
       account: { engine: "codex", accountId: "fixture-account", kind: "legacy", home: root, transcriptRoot: path.join(root, "sessions"), env: { NODE_ENV: "test" } },
       registry, client, prompt: "Fixture turn",
@@ -1051,9 +1079,52 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
       },
       processIdentity: () => ({ pid: process.pid, startIdentity: "test-process" }),
     });
+    if (busy) {
+      expect(refused).toBe(true);
+      expect(response).toMatchObject({ launchId, conversationId, retrySafe: false, state: "path-pending" });
+      expect(host.releaseCount).toBe(0);
+      expect(journal.operationResult(launchId)?.receipt.status).toBe("delivered");
+      registry.deliveryWriteOrBusy = write;
+      const pending = registry.spawnReceipt(launchId)!;
+      const recovery = stagedLaunchRecovery(pending)!;
+      expect(recovery.phase).toBe("delivered");
+      if (refuseRelease) {
+        expect(releases).toBe(1);
+        expect(pending.admissionOwner).toEqual(begun.receipt.admissionOwner);
+        const held = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+        expect(held.state).toBe("path-pending");
+        expect(stagedLaunchRecovery(held)).toEqual(recovery);
+        expect(releases).toBe(2);
+        registry.deliveryWrite = admit;
+        if (owner === "replaced") {
+          const replacement = { ...begun.receipt.admissionOwner!, startIdentity: null };
+          registry.deliveryWrite = async (tag, action, correlate) => {
+            if (tag.label === "spawn.admission.release") {
+              const before = registry.snapshot();
+              const after = structuredClone(before);
+              after.receipts[launchId]!.admissionOwner = replacement;
+              registry.restoreSnapshot(before, after);
+            }
+            return admit(tag, action, correlate);
+          };
+          const blocked = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+          expect(blocked).toMatchObject({ state: "path-pending", admissionOwner: replacement });
+          expect(stagedLaunchRecovery(blocked)).toEqual(recovery);
+          expect(host.sent.map(row => row.id)).toEqual([message]);
+          expect(host.releaseCount).toBe(0);
+          registry.deliveryWrite = admit;
+          expect(registry.releaseStructuredSpawnAdmissionOwner(launchId, replacement).released).toBe(true);
+        }
+      }
+      const replay = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+      expect(replay).toMatchObject({ state: "completed", conversationId, artifactPath, key: { engine: "codex", sessionId: id } });
+      expect(replay.admissionOwner).toBeNull();
+      expect(host.sent.map(row => row.id)).toEqual([message]);
+      expect(host.releaseCount).toBe(0);
+    }
     expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "completed", viewerMcpTransport: transport });
   } finally { await host.release(); journal.close(); }
-});
+}
 
 test.each([false, true])("structured Claude symlink materialization with precomputed transcript=%s", async (precomputed) => {
   const id = crypto.randomUUID();
@@ -1226,9 +1297,7 @@ test.each(["off", "sqlite"] as const)("the next send recovers an idle host with 
           unverifiableAdmissionDelivery = await conversationDeliverabilityFromRecord(unverifiableSnapshot, { conversationId: response.conversationId });
           resumeAdmissionEvidence.hostState = (await health()).conversations[0]?.host.state ?? null;
           return spawnStructuredConversation(input, { startHost: async () => { starts += 1; return host; },
-            orphanStop: { stopScope: (scope, options) => stopAgentScope(scope, {
-              ...options, command: async () => "not-found",
-            }) } });
+            orphanStop: { scopeLoadState: async () => "not-found" } });
         },
       }), kick: () => {} } satisfies NonNullable<Parameters<typeof enqueueStructuredMessage>[1]>;
     const delivered = await enqueueStructuredMessage(request, dependencies);
@@ -5929,7 +5998,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
     },
   });
   try {
-    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client, liveness: severedLiveness }).catch(error => {
+    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client }).catch(error => {
       expect(String(error)).toContain("the kill was refused");
     });
     for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -5995,7 +6064,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
 
     refuseChildSignals = false;
     await Bun.sleep(1_100);
-    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client, liveness: severedLiveness });
+    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client });
     await kickStructuredDeliveryQueue();
 
     expect(procBackend.pidAlive(childPid!)).toBeFalse();

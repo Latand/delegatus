@@ -13,7 +13,7 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { primeContextUsage } from "@/lib/scanner/context";
 import { primePersistedLineageFacts } from "@/lib/scanner/links";
 import { QUESTION_CACHE_NAME } from "@/lib/scanner/questions";
-import { fileScanPaused, type ScanTrigger } from "./fileScanPass";
+import { fileScanPaused, fileScanWarning, type ScanTrigger } from "./fileScanPass";
 import { FileScanIncompleteError, isFileScanIncompleteError } from "@/lib/scanner/incompleteScan";
 import { coordinatedFileScan, resetFileScanCoordinatorForTests, runFileCatalogScan } from "@/lib/scanner/scanCoordinator";
 import { catalogMembershipMatchesOpenCode } from "@/lib/scanner/catalogMembership";
@@ -96,6 +96,7 @@ export type CachedFileScan = {
   generation: number;
   targetGeneration: number;
   cacheStatus: "hit" | "stale" | "miss";
+  warning?: "memory-cap" | "time-cap";
   requestCount: number;
   cloneDurationMs: number;
   refreshedAt?: number;
@@ -788,6 +789,8 @@ function completedScan(
   copySnapshot = true,
 ): CachedFileScan {
   const cloneStartedAt = performance.now();
+  const warning = fileScanWarning();
+  const diagnostic = warning ? { warning, cacheStatus: "stale" as const } : {};
   const pinned = pinnedPath ? cachedPinnedSnapshot(slot, pinnedPath) : undefined;
   if (pinned) {
     const value = {
@@ -804,6 +807,7 @@ function completedScan(
       ...completed,
       epoch: slot.epoch,
       cacheStatus: cacheStatus ?? (completed.generation < targetGeneration ? "stale" : "hit"),
+      ...diagnostic,
       requestCount: slot.requestCount ?? 0,
       cloneDurationMs: copySnapshot ? performance.now() - cloneStartedAt : 0,
       refreshedAt: pinned.refreshedAt,
@@ -817,6 +821,7 @@ function completedScan(
     generation: slot.snapshotGeneration,
     targetGeneration,
     cacheStatus: cacheStatus ?? (slot.snapshotGeneration < targetGeneration ? "stale" : "hit"),
+    ...diagnostic,
     requestCount: slot.requestCount ?? 0,
     cloneDurationMs: copySnapshot ? performance.now() - cloneStartedAt : 0,
     refreshedAt: slot.completedAt ?? slot.refreshedAt,
@@ -973,15 +978,30 @@ async function membershipFileScanRefresh(
 async function waitForCatalogMembership(
   slot: FileScanCacheSlot,
   signal?: AbortSignal | null,
-): Promise<void> {
+  allowStaleOnCap = true,
+): Promise<"checked" | "retained"> {
   /* A read may first join work that started before a member appeared. Recheck
      once after that generation and allow one coalesced trailing scan so this
-     read can return a catalog that covers its observed membership. */
+     read can return a catalog that covers its observed membership. After a
+     known cap an eligible reader serves the retained generation at once; the
+     shared retry runs on without it. */
+  const retains = () => allowStaleOnCap && slot.snapshot !== undefined && fileScanWarning() !== undefined;
   for (let pass = 0; pass < 2; pass += 1) {
-    const refresh = await membershipFileScanRefresh(slot);
-    if (!refresh) return;
-    await waitForFileScanRefresh(refresh, signal);
+    const refresh = await membershipFileScanRefresh(slot, retains());
+    if (!refresh) return "checked";
+    if (retains()) {
+      if (signal?.aborted) throw scanAbortError(signal.reason);
+      continueRefreshInBackground(waitForFileScanRefresh(refresh));
+      return "retained";
+    }
+    try {
+      await waitForFileScanRefresh(refresh, signal);
+    } catch (error) {
+      if (retains() && !signal?.aborted && slot.lastScanError?.error === error) return "retained";
+      throw error;
+    }
   }
+  return "checked";
 }
 
 /** The HTTP conversation catalog has the same discovery fence as files and
@@ -1148,24 +1168,40 @@ export async function cachedFileScan(
     or starts the shared cold generation. Non-waiting callers keep that work
     alive in the background and receive a typed incomplete-inventory refusal. */
 export async function completedFileScan(
-  { revalidate = true, signal, wait = true }: { revalidate?: boolean; signal?: AbortSignal | null; wait?: boolean } = {},
+  { revalidate = true, signal, wait = true, allowStaleOnCap = true }: {
+    revalidate?: boolean; signal?: AbortSignal | null; wait?: boolean; allowStaleOnCap?: boolean;
+  } = {},
 ): Promise<CachedFileScan> {
   if (signal?.aborted) throw scanAbortError(signal.reason);
   const slot = globalFileScanSlot();
   slot.requestCount = (slot.requestCount ?? 0) + 1;
   if (fileScanPaused()) {
+    // A read-only reader keeps the last completed catalog through the pause.
+    if (!wait && slot.snapshot && revalidate && fileScanWarning()) {
+      if (!allowStaleOnCap) throw new FileScanIncompleteError();
+      return completedScan(slot, undefined, slot.requestedGeneration, "stale");
+    }
     if (!wait && (revalidate || !slot.snapshot)) return deferFileScan(slot);
     if (!slot.snapshot) throw new FileScanIncompleteError();
   }
   if (slot.snapshot) {
     if (revalidate) {
-      if (wait) await waitForCatalogMembership(slot, signal);
-      else {
+      if (wait) {
+        if (await waitForCatalogMembership(slot, signal, allowStaleOnCap) === "retained") {
+          return completedScan(slot, undefined, slot.requestedGeneration, "stale");
+        }
+      } else {
         const refresh = await membershipFileScanRefresh(slot);
         if (signal?.aborted) throw scanAbortError(signal.reason);
         // A completed inventory from before a new member appeared cannot
         // establish absence in the caller's observed catalog scope.
-        if (refresh) return deferFileScan(slot, refresh);
+        if (refresh) {
+          if (fileScanWarning()) {
+            if (!allowStaleOnCap) throw new FileScanIncompleteError();
+            return completedScan(slot, undefined, refresh.generation, "stale");
+          }
+          return deferFileScan(slot, refresh);
+        }
       }
     }
     const now = Date.now();
@@ -1184,7 +1220,7 @@ export async function completedFileScan(
   const refresh = slot.refresh ?? beginFileScanRefresh(slot, targetGeneration, "cold");
   if (!wait) return deferFileScan(slot, refresh);
   await waitForFileScanRefresh(refresh, signal);
-  if (revalidate) await waitForCatalogMembership(slot, signal);
+  if (revalidate) await waitForCatalogMembership(slot, signal, allowStaleOnCap);
   return completedScan(slot, undefined, targetGeneration, "miss");
 }
 

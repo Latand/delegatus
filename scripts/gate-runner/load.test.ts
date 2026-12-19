@@ -101,6 +101,7 @@ test.skipIf(process.platform !== "linux")("local sampling requires readable pres
     expect(localAdmission({ ...env, DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_SLOTS: "" })).toEqual(headroom);
     for (const slots of ["0", "1.5", "NaN", "01", "1.0", "+1", "1e0", " 1", "1\n", "1\r\n"]) expect(localAdmission({ ...env, LLV_GATE_SLOTS: slots })).toBeNull();
     const noPressure = { ...env, DELEGATUS_CPU_PRESSURE: "off" };
+    expect(localAdmission({ ...noPressure, LLV_GATE_LOCK_DIR: "locks" })).toBeNull();
     expect(localAdmission({ ...noPressure, LLV_GATE_LOCK_DIR: path.join(root, "missing") })?.slotReady).toBeFalse();
     const holder = Bun.spawn(["flock", "-x", path.join(root, "llv-heavy-gate.slot1.lock"), "/bin/sh", "-c", "printf ready; read -r release"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     try {

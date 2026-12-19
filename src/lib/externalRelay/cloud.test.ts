@@ -334,7 +334,8 @@ test.each([false, true])(`Cloud WebSocket sends the selected model ${model ?? "d
   }, async () => "/workspace/fixture");
   try {
     expect(await transport({ model, effort: "max", prompt: "exact composed input", environmentId: "repo-env", fullAccess, timeoutMs: 1000, signal: new AbortController().signal })).toBe("answer");
-    expect(sent.find(call => call.method === "thread/start")?.params).toMatchObject({ model: model ?? "gpt-6.1-sol", approvalPolicy: "never", serviceTier: model === "gpt-6.3-astra" ? "priority" : "ultrafast", environments: [{ environmentConfigId: "repo-env", cwd: "/workspace/fixture" }], sandbox: fullAccess ? "danger-full-access" : "read-only" });
+    expect(sent.find(call => call.method === "thread/start")?.params).toMatchObject({ model: model ?? "gpt-6.1-sol", approvalPolicy: "never", environments: [{ environmentConfigId: "repo-env", cwd: "/workspace/fixture" }], sandbox: fullAccess ? "danger-full-access" : "read-only" });
+    expect(sent.find(call => call.method === "thread/start")?.params).not.toHaveProperty("serviceTier");
     const config = sent.find(call => call.method === "thread/start")!.params.config as Record<string, unknown>;
     expect(config.model_reasoning_effort).toBe("max");
     expect(config["skills.include_instructions"]).toBe(fullAccess ? undefined : false);
@@ -434,6 +435,10 @@ test.each([
   ["digit-only", `error: "request failed {"password":"${cloudPin}"}`],
   ["nested truncated", JSON.stringify({ detail: `{"password":"${cloudSecret}` })],
   ["button label", "buttons"],
+  ["compound number", `error: "request failed {"api_key":{"value":${cloudPin}}}`],
+  ["spaced separator", `error: "request failed {"password"${" ".repeat(70)}:"${cloudSecret}"}`],
+  ["long key", `{"${"x".repeat(300)}_password":"${cloudSecret}"}`],
+  ["pin key", `{"pin":"${cloudSecret}"}`],
 ] as const)("owner Cloud reply with a credential the scrub cannot prove gone posts no answer (%s)", async (name, text) => {
   const completions: unknown[] = [];
   const server = await startTestRelay((req, body) => {
