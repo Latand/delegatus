@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Builders bring relevant lessons from past fixes into new tasks, so you repeat fewer corrections. Hand off a task, and agents build and review it.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Hand Delegatus a task. Coding agents build it, review it and report back. Lessons from earlier fixes reach the next agent before it starts, so you repeat fewer corrections.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Delegatus short film" src="media/film-en.mp4"></video>
@@ -62,7 +62,7 @@
       <ol id="chapters" hidden>
         <li><button type="button" data-start="0">Set up the Orchestrator</button></li>
         <li><button type="button" data-start="11.167">Split work on the Board</button></li>
-        <li><button type="button" data-start="21.483">A delegated search choice</button></li>
+        <li><button type="button" data-start="21.483">You let it pick where to search</button></li>
         <li><button type="button" data-start="36.567">Build and review</button></li>
         <li><button type="button" data-start="57.067">Nobody has to chase the report</button></li>
         <li><button type="button" data-start="68.583">Verified report and merge</button></li>
@@ -70,22 +70,22 @@
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>Where Delegatus cuts out the manual work</h2>
+      <h2>Work you stop doing by hand</h2>
       <article>
-        <h3>Ready pull requests clear routine conflicts for you</h3>
-        <p>With auto-merge on, ready branches stay current and a separate Reviewer checks conflict fixes. On Delegatus itself, compatible pull requests test together to isolate failures.</p>
+        <h3>A correction you give once reaches the next agent</h3>
+        <p>When you correct a result, or an agent fixes its own mistake, the lesson goes into shared memory. The next Builder starts with rules for its task, and the Curator merges duplicates and retires stale ones.</p>
       </article>
       <article>
-        <h3>Fresh eyes in review, and a stop on stray pushes</h3>
-        <p>Pick Codex to check Claude’s changes with a new Reviewer each round. Auto-merge lands the exact queued version and halts if an unexpected push alters the branch.</p>
+        <h3>Finished work merges without you rebasing it</h3>
+        <p>Turn on auto-merge and Delegatus keeps branches current with main, holding the merge if someone pushes after checks pass. A separate Reviewer checks conflict fixes, and you decide any behaviour change.</p>
+      </article>
+      <article>
+        <h3>A second model checks the code, fresh each round</h3>
+        <p>Have Codex review what Claude wrote. Each round a new Reviewer reads the whole change with no memory of the last one.</p>
       </article>
       <article>
         <h3>Work keeps moving while nobody watches</h3>
-        <p>The Tick checks open work without spending tokens and wakes the Orchestrator on stalls. Interrupted tasks resume after Delegatus restarts or limits reset, until retries run out.</p>
-      </article>
-      <article>
-        <h3>Agent rules stay pruned without your upkeep</h3>
-        <p>Lessons stay separated by role, so Builders see rules for their work. The Curator combines duplicate rules and retires outdated ones to keep the list useful.</p>
+        <p>The Tick checks running work for free and wakes the Orchestrator when a task stalls. After a restart or a usage-limit pause, the task picks up again on its own and asks you only if it keeps failing.</p>
       </article>
       <details>
         <summary>Compare with Claude Code Review</summary>
@@ -98,7 +98,7 @@
     </section>
     <section class="interface" id="board">
       <div class="wrap">
-        <div class="section-head"><h2>See what’s holding up work</h2><p>Track live runs and blockers on one screen. Four tasks move ahead in parallel, and the Waiting column flags invoice migration on hold for finance.</p></div>
+        <div class="section-head"><h2>See what’s holding up work</h2><p>Each card shows whether an agent is on it or it waits on someone, so you see at a glance which tasks need you.</p></div>
         <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with four tasks in progress and two tasks in Waiting depending on finance and merchants.">
       </div>
     </section>
