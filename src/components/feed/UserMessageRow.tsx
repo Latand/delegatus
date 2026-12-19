@@ -36,7 +36,8 @@ import { tr } from "./parse";
  * width, opacity, padding, type size, markdown, the long-message disclosure
  * and the action gutter are written once.
  *
- * The row is a column: the message line, which is identical in every state,
+ * Projected messages keep their actions in the bubble. For other rows,
+ * the row is a column: the message line, which is identical in every state,
  * and an optional slot under it that only a proven failure fills. The action
  * gutter is a fixed-size box — the copy control's own geometry — so swapping
  * the pending affordance for the copy control moves nothing. The row places
@@ -79,7 +80,7 @@ export function UserMessageRow({
   const delivery = useContext(MessageDeliveryPresentation);
   if (delivery) {
     action = undefined;
-    below = delivery.below;
+    below = undefined;
     sender = delivery.sender ?? sender;
     rowAttributes = {
       ...rowAttributes,
@@ -114,11 +115,12 @@ export function UserMessageRow({
         className="group/msg flex w-full items-start justify-end gap-1.5"
         data-mobile-message={isMobile ? "user" : undefined}
       >
-        {isMobile ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
+        {isMobile || delivery ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
         {/* Mobile v2 (#1439, lane 4): the user keeps the bubble, at 86% and
             15 px on the phone (README §2.6). */}
         <div
           data-user-bubble
+          style={delivery ? { position: "relative", paddingRight: isMobile ? 44 : 36, minHeight: isMobile ? 44 : 36 } : undefined}
           className={`${isMobile
             ? "max-w-[86%] whitespace-pre-wrap break-words rounded-surface bg-user px-3 py-[9px] text-title leading-[1.45]"
             : `${BUBBLE_MEASURE} whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5`}${tone === "context" ? " border border-dashed border-info/45" : ""}`}
@@ -166,11 +168,12 @@ export function UserMessageRow({
               </a>
             </span>
           ) : bubbleFooter}
+          {delivery?.controls(copyText ?? body)}
         </div>
       </div>
       {/* The 44 px target keeps its size; the negative margins hand the part
           of it past the text back to the gaps around the row. */}
-      {isMobile ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
+      {isMobile && !delivery ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
       {below}
     </div>
   );

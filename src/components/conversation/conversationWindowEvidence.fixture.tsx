@@ -2608,13 +2608,13 @@ else if (root && requested === "operator-delivery") {
       ...records[Number(submissionId.slice(5))] })) });
   }) as typeof fetch;
   const texts = params.get("lang") === "uk"
-    ? ["Перевір чергу", "Покажи звіт", "Підсумуй зміни", "Перевір збірку"]
-    : ["Check the queue", "Show the report", "Summarize changes", "Check the build"];
+    ? ["Перевір чергу", "Покажи звіт", "Перевір, будь ласка, чому зникла кнопка зупинки. Додаю скриншот із телефона.", "Перевір збірку"]
+    : ["Check the queue", "Show the report", "Please check why the stop button disappeared. I attached a screenshot from my phone.", "Check the build"];
   createRoot(root).render(<main className="flex min-h-dvh flex-col gap-4 bg-canvas p-4 text-primary">
     {texts.map((text, index) => {
       const id = "item-" + index;
       return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
-        entry={index === 1 ? null : { id, text, at: 1, images: 0, operationId: id, state: index === 3 ? "failed" : "delivered",
+        entry={index === 1 ? null : { id, text, at: 1, images: index === 2 ? 1 : 0, operationId: id, state: index === 3 ? "failed" : "delivered",
           deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
             revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
         canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {},

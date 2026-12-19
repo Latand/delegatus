@@ -55,7 +55,7 @@ export async function copyText(text: string): Promise<boolean> {
     It is a ghost at rest (#2148): no fill, frame or shadow competing with the
     text it copies, and a sunken ground on hover. The border stays, transparent,
     because the 22 px fine-pointer size `ACTION_SIZE_FINE_PX` counts it. */
-export function CopyButton({ text, label, className = "" }: { text: string; label?: string; className?: string }) {
+export function CopyButton({ text, label, className = "", showLabel }: { text: string; label?: string; className?: string; showLabel?: boolean }) {
   const coarse = useCoarsePointer();
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
@@ -82,9 +82,10 @@ export function CopyButton({ text, label, className = "" }: { text: string; labe
           timer.current = window.setTimeout(() => setCopied(false), 1_400);
         });
       }}
-      className={`inline-flex shrink-0 items-center justify-center rounded-[6px] border border-transparent text-muted hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${coarse ? "h-11 w-11" : "p-1"} ${className}`}
+      className={showLabel ? className : `inline-flex shrink-0 items-center justify-center rounded-[6px] border border-transparent text-muted hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${coarse ? "h-11 w-11" : "p-1"} ${className}`}
     >
       {copied ? <Check className={coarse ? "h-4 w-4 text-success" : "h-3 w-3 text-success"} aria-hidden /> : <Copy className={coarse ? "h-4 w-4" : "h-3 w-3"} aria-hidden />}
+      {showLabel && title}
     </button>
   );
 }

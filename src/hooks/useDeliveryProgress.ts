@@ -140,7 +140,7 @@ function selection(ids: string[]) {
  * that row. Keeping the provider mounted preserves the open message body. */
 export const MessageDeliveryPresentation = createContext<{
   state: OperatorMessageState["state"];
-  below: ReactNode;
+  controls: (text: string) => ReactNode;
   local: boolean;
   sender: MessageSender | null;
 } | null>(null);
