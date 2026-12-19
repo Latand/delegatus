@@ -2734,6 +2734,37 @@ function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt, proof?: SetupExi
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
 
+/** Receipts of one transcript read per page while looking for its resume
+    fence, and the pages read before the answer becomes unknown. Claim
+    refusals carry no setup and are skipped, so they cannot hide a fence
+    unless a transcript gathers thousands of them. */
+const RESUME_FENCE_PAGE = 128;
+const RESUME_FENCE_PAGE_LIMIT = 64;
+
+/** Whether this resume holds its predecessor's writer claim until the machine
+    boots again. Its admitting process must still hold exactly that claim, its
+    recorded processes must all be gone, and its tree must be unprovable on
+    this boot: no captured launch scope, and roots recorded on the current
+    boot. The resume may have failed, or runtime evidence may have settled it
+    afterwards (route recovery) while its setup cleanup stayed unverified,
+    which is the shape the 2026-12-16 seat left. A scope proof that may still
+    arrive, or a root that may still run, is not such a fence. */
+function resumeSetupFencedUntilReboot(receipt: SpawnReceipt, entry: AgentRegistryEntry, holder: ProcessIdentity, boot: string): boolean {
+  const setup = receipt.hostSetup;
+  const admitted = receipt.admissionOwner;
+  if (!setup || !admitted || receipt.engine !== entry.key.engine || receipt.resumeSourcePath !== entry.artifactPath) return false;
+  const recovered = receipt.purpose === "resume-successor" && receipt.transport === "structured" && receipt.state === "completed"
+    && !!receipt.key && sessionKeyId(receipt.key) === sessionKeyId(entry.key) && receipt.artifactPath === entry.artifactPath
+    && setup.adoptionClaimEpoch === undefined;
+  if (!failedResumeSetup(receipt) && !recovered) return false;
+  // Writers since #5133 record the claim epoch; older and recovered receipts may not.
+  return (setup.resumeClaimEpoch === undefined || setup.resumeClaimEpoch === entry.claimEpoch)
+    && admitted.pid === holder.pid && admitted.startIdentity === holder.startIdentity && admitted.bootEpoch === holder.bootEpoch
+    && !setup.cleanupConfirmed && setup.cleanupTreeUnverified === true && !setup.cleanupScope
+    && setup.processes.length > 0 && setup.processes.every(root => root.bootEpoch === boot)
+    && setupProcessesGone(setup);
+}
+
 interface LaunchSetupVerdict {
   launchId: string;
   roots: { pid: number; status: ReturnType<typeof processIdentityStatus> }[];
@@ -3208,7 +3239,7 @@ const LIVE_CHILD_RECEIPT_STATES = new Set<SpawnReceipt["state"]>([
   "prompt-delivered",
   "path-pending",
 ]);
-const LIVE_CHILD_HOST_STATES = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
+export const LIVE_CHILD_HOST_STATES: ReadonlySet<AgentHostStatus> = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
 export const SPAWN_STARTING_ADMISSION_LEASE_MS = 2 * 60_000;
 
 function childEntries(
@@ -8915,6 +8946,49 @@ export class AgentRegistry {
       if (keys.length > LAUNCH_SETUP_CLEANUP_BATCH) return file.receipts[keys[LAUNCH_SETUP_CLEANUP_BATCH]!]?.launchId ?? keys[LAUNCH_SETUP_CLEANUP_BATCH]!;
       return null;
     }, { skipColdKeyInitialization: true });
+  }
+
+  /** Why resuming this session cannot take its writer claim until the
+      machine boots again, or null. A resume whose setup failed keeps the
+      predecessor's claim until its setup tree is proven gone, and a tree
+      whose roots died before any census, with no captured launch scope, is
+      proven gone only by a new boot. While the process that admitted it
+      lives, every claim of this boot is refused as writer-owned, so a seat is
+      replaced instead of retried. A live host, a claim held by anyone else, a
+      dead holder (its claim is granted), an operation still open on this
+      transcript, or an incomplete read all answer null. */
+  resumeFencedUntilReboot(key: SessionKey): string | null {
+    const boot = systemBootEpoch();
+    if (!boot) return null;
+    return this.readKeyed(file => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.host || host.process || !entry.claimOwner || entry.pendingAction
+        || host.writerClaimEpoch !== entry.claimEpoch || entry.structuredTerminationSurvivors?.length
+        || (entry.status !== "dead" && entry.status !== "unhosted")) return null;
+      const holder = structuredClaimIdentity(entry.claimOwner);
+      if (!holder || !this.ownerAlive(holder)) return null;
+      let fenced = false;
+      let after = "";
+      for (let page = 0; page < RESUME_FENCE_PAGE_LIMIT; page++) {
+        const keys = registryCollectionPage(file, "receipts", after, RESUME_FENCE_PAGE, { field: "artifactPath", value: entry.artifactPath });
+        for (const id of keys) {
+          const receipt = file.receipts[id];
+          if (!receipt) continue;
+          // An operation still in flight on this transcript may be the claim's user.
+          if (CLAIMABLE_RECEIPT_STATES.has(receipt.state)) return null;
+          if (!fenced && resumeSetupFencedUntilReboot(receipt, entry, holder, boot)) fenced = true;
+        }
+        if (keys.length < RESUME_FENCE_PAGE) {
+          return fenced ? "an earlier resume of this session failed and its processes cannot be proven gone until the machine restarts" : null;
+        }
+        after = keys.at(-1)!;
+      }
+      console.error("[agent registry] resume fence unknown: the transcript's receipts exceed the read bound", {
+        key: sessionKeyId(key), receipts: RESUME_FENCE_PAGE * RESUME_FENCE_PAGE_LIMIT,
+      });
+      return null;
+    });
   }
 
   /** Advance even past live and unverifiable receipts so a later dead setup
