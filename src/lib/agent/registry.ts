@@ -9221,7 +9221,7 @@ export class AgentRegistry {
         : !row.setup.processes.length || missingSetupProcess(row.setup) ? "missing process evidence"
         : row.setup.cleanupTreeUnverified && !row.rootsGone ? "live or unresolved process"
         : Date.now() >= waitDeadlineAt ? "deadline expired"
-        : !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
+        : !setupTreeProvenGone({ key: row.key, admissionOwner: row.owner }, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
       if (mode !== "deploy") verdicts.set(row.launchId, {
         launchId: row.launchId, proof: row.proof,
         roots: row.setup.processes.map(root => ({ pid: root.pid, status: processIdentityStatus(root) })),

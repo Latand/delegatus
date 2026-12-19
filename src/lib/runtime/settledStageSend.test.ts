@@ -227,8 +227,10 @@ test.each(["deploy-cut", "ordinary-stop"] as const)("the drain handles an active
   } satisfies Partial<RuntimeHostClient>;
   const identity = captureProcessIdentity(process.pid);
   const prior = { ...identity, startIdentity: "previous-stage-engine" };
-  const host = new FakeEngineHost(undefined, { ...await new FakeEngineHost().health(),
-    sessionKey: key.sessionId, pid: identity.pid, processStartIdentity: identity.startIdentity });
+  // The controller observes published hosts; this fixture never changes state.
+  const host = Object.assign(new FakeEngineHost(undefined, { ...await new FakeEngineHost().health(),
+    sessionKey: key.sessionId, pid: identity.pid, processStartIdentity: identity.startIdentity }),
+  { onStateChange: () => () => {} });
   let recoveries = 0;
   const dependencies = {
     registry: f.registry, client: client as RuntimeHostClient, progress: f.progress,
