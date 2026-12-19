@@ -336,8 +336,8 @@ test("the backfill indexes every original into both stores, reports coverage per
   const report = await backfillTranscripts({ roots, resolveProject: () => "backfilled", batchSize: 2 });
   expect(report.failures).toEqual([]);
   const expected = [
-    { engine: "claude", originalsSeen: 2, bytesSeen: expect.any(Number), messagesIndexed: 2, analyticsIndexed: 2, archivedInIndex: 0 },
-    { engine: "codex", originalsSeen: 2, bytesSeen: expect.any(Number), messagesIndexed: 2, analyticsIndexed: 2, archivedInIndex: 0 },
+    { engine: "claude" as const, originalsSeen: 2, bytesSeen: expect.any(Number), messagesIndexed: 2, analyticsIndexed: 2, archivedInIndex: 0 },
+    { engine: "codex" as const, originalsSeen: 2, bytesSeen: expect.any(Number), messagesIndexed: 2, analyticsIndexed: 2, archivedInIndex: 0 },
   ];
   expect(report.coverage).toEqual(expected);
   expect(analytics.transcriptAnalyticsCoverage()).toEqual([
