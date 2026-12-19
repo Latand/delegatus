@@ -243,8 +243,12 @@ test("a second ask of an unchanged file parses no bytes; a file replaced under a
   // The same size and a different file: a new inode, so nothing of the old read is trusted.
   const replacement = [user(200), tool(203), done(205)].join("\n") + "\n";
   expect(Buffer.byteLength(replacement)).toBe(entry.size);
-  fs.rmSync(entry.path);
-  fs.writeFileSync(entry.path, replacement);
+  const original = fs.statSync(entry.path).ino;
+  // Written beside the old file while that one still exists, then renamed over it, so the inode is new on every filesystem:
+  // a remove before the write lets a filesystem hand the freed inode straight back within one timestamp tick.
+  fs.writeFileSync(`${entry.path}.next`, replacement);
+  fs.renameSync(`${entry.path}.next`, entry.path);
+  expect(fs.statSync(entry.path).ino).not.toBe(original);
   const stat = fs.statSync(entry.path);
   const replaced = await transcriptWork({ ...entry, mtime: stat.mtimeMs / 1000 });
   expect(replaced.windows).toEqual([[ms(200), ms(205)]]);
