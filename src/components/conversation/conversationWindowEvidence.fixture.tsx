@@ -2617,7 +2617,12 @@ else if (root && requested === "operator-delivery") {
         entry={index === 1 ? null : { id, text, at: 1, images: 0, operationId: id, state: index === 3 ? "failed" : "delivered",
           deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
             revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
-        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {} }} />;
+        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {},
+          async onInterruptQueue() {
+            root.dataset.interrupted = id;
+            records[0] = { state: "confirmed", proof: "claude-input" };
+          },
+        }} />;
     })}
   </main>);
 }

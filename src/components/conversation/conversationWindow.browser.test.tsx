@@ -8200,7 +8200,10 @@ describe("operator delivery evidence", () => {
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
           expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
           expect(await page.locator("[data-outbox-operation-retry]").count()).toBe(1);
-          for (const index of [2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          for (const index of [0, 2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          await page.locator("[data-outbox-interrupt=item-0]").click();
+          await page.locator("[data-interrupted=item-0]").waitFor({ state: "attached", timeout: 5000 });
+          await page.locator("[data-outbox-interrupt]").waitFor({ state: "detached", timeout: 5000 });
           await page.locator("[data-outbox-check]").click();
           await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
           expect(await page.locator("[data-method=GET]").count()).toBe(1);
