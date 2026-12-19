@@ -23,7 +23,7 @@ const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, merg
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
 const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
-const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
+const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineArtifactsDir, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
 const { mergeOnReviewSetting, resetProjectSettingsForTests, setMergeOnReview } = await import("@/lib/projects/settings");
 const { laneNeed } = await import("@/components/attention/needReason");
 const { pipelineAnswers } = await import("@/components/pipelines/pipelineBlockModel");
@@ -189,6 +189,7 @@ test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pa
     throw new Error("unexpected PR refresh command");
   };
   try {
+    fs.mkdirSync(pipelineArtifactsDir(lane.id), { recursive: true, mode: 0o700 });
     expect(await ensureStagePullRequest(lane, review, exec)).toEqual({ ok: true });
     expect(body).toBe(scenario === "lost-reply" ? refreshed : original);
     lane.state = "completed";
