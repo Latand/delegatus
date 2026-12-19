@@ -6168,8 +6168,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       rowControls={rowControls}
       stopControl={stopControl}
       statusLine={phoneStatusLine}
+      /* The recovery row states a retained message's actual diagnostic, so the
+         generic timeout line is not repeated beside it; a message whose own
+         bubble reads unconfirmed or failed also carries the lookup's answer.
+         A lookup answer for a message with no feed row stays here: it is the
+         only place it is said. */
       composer={{ ...composer, status: composer.status && (
-        ((payloadDiagnostics || outbox.some(item => rowOwnedKeys.has(item.id) && (item.deliveryUncertain || item.state === "failed")))
+        (payloadDiagnostics && [t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed")].includes(composer.status.text))
+        || (outbox.some(item => rowOwnedKeys.has(item.id) && (item.deliveryUncertain || item.state === "failed"))
           && [t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed"), t("composer.admissionLookupUnknown"),
             t("composer.admissionLookupRunning"), t("composer.admissionLookupNotExecuted")].includes(composer.status.text))
         || (payloadDiagnostics && displayedRuntimeReceipts.some(receipt => receipt.reason === composer.status!.text))

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type ComponentProps } from "react";
-import { CheckCheck, CircleAlert, Clock3, Hourglass, Pencil, RefreshCw, SkipForward, CircleHelp, RotateCcw } from "lucide-react";
+import { CheckCheck, CircleAlert, Clock3, Hourglass, Pencil, RefreshCw, SkipForward, CircleHelp, RotateCcw, Undo2, X } from "lucide-react";
 import { Trash2 } from "@/components/icons";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { MessageDeliveryPresentation, useOperatorMessage } from "@/hooks/useDeliveryProgress";
@@ -73,7 +73,20 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-retry": key }, onSelect: () => actions.onRetry(entry.id) });
     else if (row?.failure?.action === "edit" && actions.onEdit) actionsList.push({ id: "edit", label: t("outbox.action.edit"),
       icon: Pencil, attrs: { "data-outbox-edit": key }, onSelect: () => actions.onEdit?.(entry.id) });
+    else if (row?.failure?.action === "check" && actions.onCheck) actionsList.push({ id: "check", label: t("outbox.action.checkStatus"),
+      icon: RefreshCw, attrs: { "data-outbox-check": key }, onSelect: () => { actions.onCheck?.(entry); check(); } });
+    else if (row?.failure?.action === "return" && actions.onClear) actionsList.push({ id: "return",
+      label: t(entry.needsReattach ? "outbox.action.attachAgain" : "outbox.action.takeBack"), icon: Undo2,
+      attrs: { "data-outbox-clear": key }, onSelect: () => actions.onClear?.(entry.id) });
+    // A settled failure still in this browser can be dropped from here.
+    if (row?.cancellable) actionsList.push({ id: "cancel", label: t("outbox.cancel"), icon: X, danger: true,
+      attrs: { "data-outbox-cancel": key }, onSelect: () => actions.onCancel(entry.id) });
   }
+  /* A proven failure says its reason in the interface language; the
+     runtime's own sentence is one tap behind it, in the menu. */
+  const failure = delivery.state === "lost" ? row?.failure ?? null : null;
+  const label = failure ? failure.reason : copy.label;
+  const detail = failure ? (failure.selfExplaining ? undefined : failure.detail ?? undefined) : copy.detail || undefined;
   if (!readOnly && entry && actions?.onDiscard && row?.discardable && delivery.state === "accepted") actionsList.push({
     id: "discard", label: t("runtime.receipt.discard"), icon: Trash2, danger: true, disabled: handover,
     note: handover ? t("composer.deliveryDiscardHandover") : undefined,
@@ -83,7 +96,7 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       iconClassName={waiting ? "text-accent" : delivery.state === "lost" ? "text-danger" : delivery.state === "unknown" ? "text-warning"
         : delivery.state === "confirmed" ? "opacity-65" : ""}
       indicatorAttrs={{ "data-waiting-turn": waiting ? "" : undefined }}
-      label={copy.label} detail={copy.detail || undefined} actions={actionsList} />
+      label={label} detail={detail} actions={actionsList} />
   );
   const presentation = projected || localRetry ? {
     controls, state: delivery.state, sender: provenance.senderForSubmission(key),

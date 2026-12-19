@@ -139,7 +139,7 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
         <MobileSheet name="row" title={label} onClose={close}
           pinned={<div className="px-4 pb-1.5">
             <p data-message-excerpt className="truncate text-label text-muted">{firstLine(text)}</p>
-            {detail ? <p className="text-caption text-muted">{detail}</p> : null}
+            {detail ? <p data-menu-detail className="text-caption text-muted">{detail}</p> : null}
           </div>}>
           <div role="menu" aria-label={t("composer.unconfirmed.actions")} data-message-menu="" data-message-menu-for={messageKey}>
             {entries.map((entry) => (
@@ -157,7 +157,7 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
             if (event.newState === "open") place();
           }}
           className="fixed inset-auto m-0 w-max max-w-[min(20rem,calc(100vw-16px))] whitespace-normal rounded-xl border border-border bg-card p-1 shadow-lg">
-          <p className="px-3 pb-1 pt-1.5 text-caption text-muted">{hint}</p>
+          <p className="px-3 pb-1 pt-1.5 text-caption text-muted">{label}{detail ? <> · <span data-menu-detail>{detail}</span></> : null}</p>
           {entries.map((entry) => (
             <button key={entry.id} type="button" role="menuitem" {...entry.attrs} disabled={entry.disabled || entry.busy}
               title={entry.note} className={`${ROW_ACTION} ${entry.danger ? "font-semibold text-danger" : "text-primary"}`}
