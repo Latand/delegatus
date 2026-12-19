@@ -1132,8 +1132,9 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     }
   }
 
-  append(threadId: string, event: RuntimeEvent): void {
-    this.appendRecords(threadId, [event]);
+  /** A recovery writer can reuse a validated scan under the session operation lock. */
+  append(threadId: string, event: RuntimeEvent, verifiedTail?: { identity: string; lastSeq: number }): void {
+    this.appendRecords(threadId, [event], verifiedTail);
   }
 
   appendPinnedBatch(threadId: string, events: readonly RuntimeEvent[]): void {
@@ -1141,12 +1142,12 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     if (events.length) this.appendRecords(threadId, events);
   }
 
-  private appendRecords(threadId: string, events: readonly RuntimeEvent[]): void {
+  private appendRecords(threadId: string, events: readonly RuntimeEvent[], verifiedTail?: { identity: string; lastSeq: number }): void {
     for (const event of events) if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
     const pin = this.pins.get(threadId);
     const filename = this.filename(threadId);
-    // A ledger pinned with records must still exist at open time.
-    const required = pin && pin.prefixBytes + pin.appendedBytes > 0;
+    // A ledger pinned with records, or one a recovery writer scanned, must still exist at open time.
+    const required = verifiedTail !== undefined || pin && pin.prefixBytes + pin.appendedBytes > 0;
     if (!required) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     let fd: number;
     try { fd = fs.openSync(filename, required ? fs.constants.O_RDWR | fs.constants.O_APPEND : "a+", 0o600); }
@@ -1158,6 +1159,14 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const beforeStat = fs.fstatSync(fd);
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
+      if (verifiedTail) {
+        if (ledgerIdentityStamp(beforeIdentity) !== verifiedTail.identity) throw new Error("runtime event ledger changed before recovery append");
+        const trailingByte = Buffer.alloc(1);
+        if (!beforeStat.size || fs.readSync(fd, trailingByte, 0, 1, beforeStat.size - 1) !== 1 || trailingByte[0] !== 0x0a) {
+          throw new Error("runtime event ledger has a partial recovery tail");
+        }
+        tail = { lastSeq: verifiedTail.lastSeq, bytes: beforeStat.size, identity: beforeIdentity };
+      }
       if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity) || pin && tail.racy && !this.ownTailHolds(fd, pin, tail, beforeStat)) {
         tail = pin ? this.reconcilePinnedTail(threadId, filename, fd, pin) : this.reconcileTail(threadId, filename, fd);
         beforeIdentity = tail.identity;
