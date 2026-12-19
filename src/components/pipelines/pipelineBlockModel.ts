@@ -6,7 +6,7 @@ import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/type
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
 import { pipelineActionOptions } from "@/components/kanban/stagesModel";
 import { stageAccess, type StageChipState } from "./pipelineModel";
-import { currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
+import { currentHeavyQueue, currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
 
 const provisionWaitCause: Partial<Record<string, Parameters<TFunction>[0]>> = {
@@ -339,6 +339,15 @@ export function screenCurrentStageId(summary: KanbanPipeline): string | null {
   const { pipeline, chips } = summary;
   if (pipelineEnded(pipeline)) return null;
   return parkedStage(pipeline)?.id ?? (currentProviderWait(pipeline) ? pipeline.cursor?.stageId : null) ?? chips[currentChipIndex(chips)]?.stage.id ?? null;
+}
+
+/** A running stage waiting in the machine's heavy check queue, and how many
+    runs wait ahead of it; null for any other lane. It waits in grey: nobody
+    owes it an answer and its agent is doing nothing. */
+export function heavyQueueText(t: TFunction, pipeline: Pipeline): string | null {
+  const queued = currentHeavyQueue(pipeline);
+  if (!queued) return null;
+  return queued.ahead > 0 ? t("kanban.progress.heavyQueue", { ahead: queued.ahead }) : t("kanban.progress.heavyQueueNext");
 }
 
 /**

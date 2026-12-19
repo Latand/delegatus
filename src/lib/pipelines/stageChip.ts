@@ -49,6 +49,31 @@ export function currentProviderWait(pipeline: Pipeline): NonNullable<PipelineSta
   return wait && wait.turnTs > 0 && !wait.actionAt ? wait : null;
 }
 
+/** The running stage's run waiting in the machine's heavy check queue, as the
+ * controller last read it. Only the cursor attempt's own conversation counts,
+ * so a pause, a report or a replacement host ends it at once. */
+export function currentHeavyQueue(pipeline: Pipeline): { conversationId: string; ahead: number; since: string } | null {
+  if (pipeline.state !== "running" || !pipeline.cursor) return null;
+  const attempt = latestAttempt(pipeline, pipeline.cursor.stageId);
+  const queue = attempt?.heavyQueue;
+  if (!attempt || attempt.state !== "running" || attempt.report || !queue || !attempt.conversationId
+    || queue.conversationId !== attempt.conversationId || !Number.isSafeInteger(queue.ahead) || queue.ahead < 0) return null;
+  return queue;
+}
+
+/** Conversation ids and transcript paths of stages waiting in the heavy check
+ * queue. The board counts none of them as a working agent. */
+export function heavyQueuedConversations(pipelines: readonly Pipeline[]): Set<string> {
+  const queued = new Set<string>();
+  for (const pipeline of pipelines) {
+    if (!currentHeavyQueue(pipeline)) continue;
+    const attempt = latestAttempt(pipeline, pipeline.cursor!.stageId)!;
+    queued.add(attempt.conversationId!);
+    if (attempt.agentPath) queued.add(attempt.agentPath);
+  }
+  return queued;
+}
+
 /**
  * Resolves a stage's chip state from its latest attempt and the pipeline cursor,
  * following the state matrix: a terminal attempt state wins; otherwise a stage
@@ -75,7 +100,7 @@ export function stageChipState(pipeline: Pipeline, stage: PipelineStage): StageC
   }
   const onCursor = pipeline.cursor?.stageId === stage.id;
   if (onCursor && pipelineCursorActive(pipeline)) {
-    if (currentProviderWait(pipeline)) return "pending";
+    if (currentProviderWait(pipeline) || currentHeavyQueue(pipeline)) return "pending";
     if (pipeline.cursor?.state === "committing" || attempt?.state === "committing") return "committing";
     if (stage.kind === "review-loop" || pipeline.cursor?.state === "reviewing" || attempt?.state === "reviewing") return "reviewing";
     return "running";

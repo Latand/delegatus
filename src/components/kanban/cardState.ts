@@ -7,7 +7,7 @@ import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeType
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
-import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { currentHeavyQueue, currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import type { FileEntry } from "@/lib/types";
@@ -72,6 +72,7 @@ export function laneState(pipeline: Pipeline): LaneState {
   switch (pipeline.state) {
     case "running":
       if (currentProviderWait(pipeline)) return { ...base, owner: "waiting", retryAtMs: currentProviderWait(pipeline)!.retryCancelled ? null : automaticRetryAt(pipeline), sinceMs: moved };
+      if (currentHeavyQueue(pipeline)) return { ...base, owner: "waiting", sinceMs: parseMs(currentHeavyQueue(pipeline)!.since) ?? moved };
       return { ...base, owner: "working", sinceMs: moved };
     case "provisioning":
       return { ...base, owner: pipeline.stateDetail?.startsWith("waiting for disk space:") ? "waiting" : "working", sinceMs: moved };

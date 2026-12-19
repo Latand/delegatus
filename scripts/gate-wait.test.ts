@@ -238,6 +238,42 @@ test.skipIf(process.platform !== "linux")("one native completion hold spans queu
   expect((await waitForGateCompletion(f.log)).code).toBe(37);
 }, 30_000);
 
+test.skipIf(process.platform !== "linux")("a command queued behind a machine queue wrapper is recorded before it queues, so one wait covers the queue", async () => {
+  const f = fixture(), env = portableEnvironment(f);
+  const queue = path.join(f.root, "machine-queue.lock");
+  // A wrapper shaped like delegatus-heavy: its own queue, then this checkout's gate.
+  fs.writeFileSync(path.join(f.root, "bin", "machine-queue"),
+    `#!/bin/bash\nexec 8>>${JSON.stringify(queue)}\n/usr/bin/flock -w 30 8 || exit 1\nexec /bin/bash ${JSON.stringify(wrapper)} "$@"\n`, { mode: 0o700 });
+  const holder = spawn("/bin/bash", ["-c", 'exec 9>>"$1"; /usr/bin/flock 9; echo ready; read -r release', "holder", queue], { stdio: ["pipe", "pipe", "ignore"] });
+  children.push(holder); const holderClosed = once(holder, "close");
+  await once(holder.stdout!, "data");
+  const recording = background(["--record", f.log, "--queue", "machine-queue", "/bin/bash", "-c", 'printf "done\\n"; exit 37'], env);
+  await recording.ticketReady;
+  const runId = recording.output().stdout.match(/runId=([a-f0-9]{64})/)?.[1];
+  expect(runId).toHaveLength(64);
+  let settled = false;
+  const held = runGateCheckTool({ runId, reason: "check queued behind the machine queue" }, bindGateCheckRoot(f.root),
+    new AbortController().signal).then(result => { settled = true; return result; });
+  // Still in the machine queue: the gate itself has not started.
+  await new Promise(resolve => setTimeout(resolve, 200));
+  expect(settled).toBe(false);
+  expect(fs.existsSync(path.join(f.dir, "running"))).toBe(false);
+  expect(fs.readFileSync(f.log, "utf8")).not.toContain("done");
+  holder.stdin!.end("release\n"); await holderClosed;
+  expect(await recording.closed).toBe(37);
+  const answer = await held;
+  expect(JSON.parse(answer.contentItems[0].text)).toMatchObject({ terminal: true, code: 37, runId });
+  expect(gateSnapshot(f.log).tail).toContain("done");
+}, 30_000);
+
+test.each([["no command", ["--queue", "machine-queue"]], ["no wrapper", ["--queue", "--", "/bin/true"]]])("a queue wrapper with %s refuses before recording", async (_, args) => {
+  const f = fixture(), env = portableEnvironment(f);
+  const refused = background(["--record", f.log, ...args], env);
+  expect(await refused.closed).toBe(2);
+  expect(refused.output().stderr).toContain("--queue requires a wrapper and a command");
+  expect(fs.existsSync(f.log)).toBe(false);
+});
+
 test("an unregistered gate cannot supply a completion result", async () => {
   const f = fixture(); ticket(f);
   await expect(waitForGateCompletion(f.log)).rejects.toThrow();

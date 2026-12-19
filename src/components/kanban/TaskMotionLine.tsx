@@ -12,11 +12,11 @@ export function TaskMotionLine({ laneShown = false, motion, working, nowMs, plai
   const recurred = finding && finding.count > 1 ? finding : null;
   /* A stopped task with no declared reason and a lane row under it: the row
      says how the work ended, so «no reason given» would only contradict it. */
-  const quiet = motion.key === "not-started" || motion.key === "done" || (laneShown && motion.key === "stopped" && !motion.reason) || (cpuWaiting && motion.key === "working");
+  const quiet = motion.key === "not-started" || motion.key === "done" || (laneShown && motion.key === "stopped" && !motion.reason) || (cpuWaiting && (motion.key === "working" || motion.key === "waiting" && !motion.reason));
   if (quiet && !recurred) return null;
   const hold = typeof motion.reason === "object" ? motion.reason : null;
   const date = hold?.until ? new Date(hold.until).toLocaleString(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-  const label = motion.key === "not-started" || motion.key === "done" || (cpuWaiting && motion.key === "working") ? "" : hold ? t(`kanban.hold.${hold.kind}`, { note: hold.note, ref: taskTitle ?? hold.ref?.match(/\/(?:pull|issues)\/(\d+)/)?.[1] ?? hold.ref ?? "?", date })
+  const label = motion.key === "not-started" || motion.key === "done" || (cpuWaiting && (motion.key === "working" || motion.key === "waiting" && !motion.reason)) ? "" : hold ? t(`kanban.hold.${hold.kind}`, { note: hold.note, ref: taskTitle ?? hold.ref?.match(/\/(?:pull|issues)\/(\d+)/)?.[1] ?? hold.ref ?? "?", date })
     : motion.reason === "paused" ? t("kanban.motion.paused")
       : motion.key === "working" && working ? t("kanban.motion.workingN", { count: working }) : t(`kanban.motion.${motion.key}`);
   const note = hold && !["operator", "external", "postponed", "unstated"].includes(hold.kind) ? hold.note : "";

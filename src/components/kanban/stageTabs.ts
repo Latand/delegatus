@@ -1,4 +1,4 @@
-import { pipelineEnded, pipelineReason, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
+import { heavyQueueText, pipelineEnded, pipelineReason, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { failEdgeExhaustion, failEdgeMaxRounds } from "@/lib/pipelines/failEdgeBudget";
 import { stageFailEdgeRoundsUsed } from "@/components/pipelines/pipelineModel";
@@ -242,6 +242,8 @@ export function laneWaitsOn(t: TFunction, summary: KanbanPipeline, model: StageT
   if (lane.owner === "waiting" && lane.stop && lane.retryAtMs === null && !lane.cleared) {
     return said(t("cardState.waiting.stop", { why: laneStopWhy(t, pipeline, lane.stop, false, stopName) }));
   }
+  const queued = heavyQueueText(t, pipeline);
+  if (queued) return said(lead(queued), queued);
   const provider = currentProviderWait(pipeline);
   if (provider) {
     const reason = pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");

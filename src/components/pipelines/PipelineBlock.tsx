@@ -39,10 +39,10 @@ import {
   stageCloudTaskUrl,
 } from "./pipelineModel";
 import {
-  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
+  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, heavyQueueText, laneMergeWord, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
-import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { currentHeavyQueue, currentProviderWait } from "@/lib/pipelines/stageChip";
 import { laneState } from "@/components/kanban/cardState";
 import { attachPipelineCreationLink, dismissPipelineCreation, retryPipelineCreationRead, type CreationCard } from "@/hooks/useFiles";
 
@@ -660,7 +660,8 @@ export function PipelineBlock(props: PipelineBlockProps) {
   const title = pipelineTitle(t, pipeline);
   const providerReason = currentProviderWait(pipeline)?.condition.kind === "transient" ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
   const progress = providerReason ?? pipelineProgress(t, summary, nameOf);
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  /* The CPU queue and the machine's heavy check queue both say their place in grey. */
+  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail) || !!currentHeavyQueue(pipeline);
   const answers = props.managedOn ? null : pipelineAnswers(pipeline, nameOf);
   const root = {
     "data-pipeline": pipeline.id,
@@ -855,7 +856,7 @@ export function PipelineStateLine({ summary, nowMs }: { summary: KanbanPipeline;
     pipelineEnded(pipeline) ? null : position.charAt(0).toLocaleLowerCase() + position.slice(1),
     moved === null ? null : humanizeDuration(blockAgeSeconds((nowMs - moved) / 1000)),
   ].filter((part): part is string => Boolean(part));
-  const waiting = pipeline.state === "running" && Boolean(currentProviderWait(pipeline));
+  const waiting = pipeline.state === "running" && Boolean(currentProviderWait(pipeline) || currentHeavyQueue(pipeline));
   const head = (
     <>
       <span className="pstate-word" data-pstate={waiting ? "waiting" : pipeline.state}>{waiting ? t("pipelinePresentation.waiting") : pipelineStateLabel(t, pipeline.state)}</span>
@@ -960,6 +961,8 @@ function ScreenBlock(props: PipelineBlockProps & {
     if (pipeline.cursor?.stageId === chip.stage.id && currentProviderWait(pipeline)?.condition.kind === "transient") {
       return <p className="stage-report" data-stage-now={chip.stage.id}>{pipelineReason(t, pipeline, nameOf, nowMs)}</p>;
     }
+    const queued = pipeline.cursor?.stageId === chip.stage.id ? heavyQueueText(t, pipeline) : null;
+    if (queued) return <p className="stage-report" data-stage-now={chip.stage.id} data-heavy-queue>{queued}</p>;
     const live = ATTEMPT_LIVE.has(attempt.state);
     const at = Date.parse((live ? attempt.startedAt : attempt.completedAt ?? attempt.startedAt) ?? "");
     const age = Number.isFinite(at) ? (live ? humanizeDuration(blockAgeSeconds((nowMs - at) / 1000)) : ago(at)) : "";
@@ -1112,7 +1115,8 @@ function ScreenBlock(props: PipelineBlockProps & {
   const hasFlag = finishFlagShown(pipeline, props.taskId);
   const provisioning = pipeline.state === "provisioning" || pipeline.provisioningStep?.status === "parked"
     ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  /* The CPU queue and the machine's heavy check queue both say their place in grey. */
+  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail) || !!currentHeavyQueue(pipeline);
   return (
     <section className="pblock" aria-label={t("kanban.pipelineAria", { title: pipelineTitle(t, pipeline), progress: pipelineProgress(t, summary, nameOf) })} {...props.root}>
       {props.embedded ? null : <h2 className="pb-heading" ref={props.headingRef} data-pipeline-heading={pipeline.id}>{pipelineTitle(t, pipeline)}</h2>}
