@@ -2,6 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "../src/lib/processIdentity";
+import { procBackend } from "../src/lib/proc";
+import { descendantPids } from "../src/lib/proc/memory";
+import { signalFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { createPublicationFixtures } from "./publicationHook.fixture";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -21,6 +25,44 @@ test("prepared checks are consumed once by a fresh native hook, with fresh priva
   expect(hook.stderr).not.toContain("CPU admission");
   expect(fs.existsSync(f.receipt)).toBeFalse();
   expect(f.run(false).status).not.toBe(0);
+}, 60_000);
+
+// A publisher's deadline or a test timeout stops the hook with a signal while
+// its checks wait for CPU admission. The queued gate-slot shell and its
+// admission helpers belong to the hook, and must end with it.
+test.skipIf(process.platform !== "linux")("a preparation stopped while its checks wait for admission leaves no queued process and records nothing", async () => {
+  const f = fixture();
+  const slot = path.join(f.env.LLV_GATE_LOCK_DIR!, "llv-heavy-gate.slot1.lock");
+  fs.mkdirSync(path.dirname(slot), { recursive: true });
+  // The pool's only slot stays busy, so the checks queue behind it.
+  const holder = Bun.spawn(["/bin/bash", "-c", 'exec 9>"$1"; /usr/bin/flock 9; exec /usr/bin/sleep 300', "_", slot], { stdout: "ignore", stderr: "ignore" });
+  const queued: ProcessIdentity[] = [];
+  let hook: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    while (Bun.spawnSync(["/usr/bin/flock", "-n", slot, "/bin/true"]).exitCode === 0) await Bun.sleep(10);
+    hook = Bun.spawn([process.execPath, "scripts/local-gate.ts", "pre-push", "--publication-prepare"],
+      { cwd: f.dir, env: { ...f.env, LLV_GATE_SLOTS: "1" }, stdout: "ignore", stderr: "pipe" });
+    const stderr = new Response(hook.stderr as ReadableStream).text();
+    const argv = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return []; } };
+    for (const deadline = Date.now() + 30_000; !queued.length; await Bun.sleep(50)) {
+      const members = descendantPids(hook.pid, procBackend.ppidMap()).filter(pid => pid !== hook!.pid);
+      if (members.some(pid => argv(pid).some(arg => arg.endsWith("cpu-admission.ts")) && argv(pid).includes("--wait"))) {
+        queued.push(...members.map(pid => captureProcessIdentity(pid)));
+      } else if (Date.now() > deadline || hook.exitCode !== null) throw new Error(`the checks never queued for admission: ${await stderr}`);
+    }
+    hook.kill("SIGTERM");
+    await hook.exited;
+    // The hook keeps its signal exit, and ends only once its queue is gone.
+    expect(hook.signalCode).toBe("SIGTERM");
+    expect(queued.filter(identity => processIdentityMayRun(identity)).map(identity => identity.pid)).toEqual([]);
+    expect(fs.existsSync(f.receipt)).toBeFalse();
+  } finally {
+    for (const identity of queued) signalFixtureIdentity(identity, "SIGKILL");
+    if (hook && hook.exitCode === null && !hook.signalCode) hook.kill("SIGKILL");
+    await hook?.exited;
+    holder.kill("SIGKILL");
+    await holder.exited;
+  }
 }, 60_000);
 
 test("prepared transport replays the selected incomplete test file warning", () => {

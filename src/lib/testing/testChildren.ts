@@ -86,8 +86,14 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
   process.env.LLV_FIXTURE_PARENT_IDENTITY = JSON.stringify(owner);
   return async () => {
     prototype.spawn = rawNodeSpawn; Bun.spawn = rawBunSpawn; Bun.spawnSync = rawBunSpawnSync;
-    const survivors = [...nodeChildren].filter(([, identity]) => ownedTestChildIsRunning(identity)).map(([child]) => child);
-    const bunSurvivors = [...bunChildren].filter(([, identity]) => ownedTestChildIsRunning(identity)).map(([child]) => child);
+    // A direct child can still be acting on a stop it was sent: Bun signals a
+    // timed-out test's children, and the file's teardown follows at once when
+    // that test was its last. Judge direct children after the same bounded
+    // drain as the scope and the guardian; one still running is a survivor.
+    const running = <T>(children: Map<T, ProcessIdentity>) => [...children].filter(([, identity]) => ownedTestChildIsRunning(identity)).map(([child]) => child);
+    await waitForOwnedScopeDrain({ members: () => [...running(nodeChildren), ...running(bunChildren)], wait: milliseconds => Bun.sleep(milliseconds) });
+    const survivors = running(nodeChildren);
+    const bunSurvivors = running(bunChildren);
     for (const child of survivors) await stopFixtureProcess(child);
     for (const child of bunSurvivors) {
       child.kill("SIGTERM");
