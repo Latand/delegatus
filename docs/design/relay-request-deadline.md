@@ -626,7 +626,7 @@ against its lane.
 |---|---|---|
 | Normal request (free slot, no drain, chat idle) | heartbeat 1 `accepted` after the run slot is reserved; steps; completion | heartbeat 1 `accepted` a few ms earlier (before reservation); otherwise the same steps and completions |
 | Heartbeat timing | every interval + round trip + up to 1 s (largest daily gap 12.4 s, under the service's interim ~13 s tolerance) | on a fixed grid every `heartbeat_interval_s` from heartbeat 1, during holds and delivery too |
-| Claim during a drain (race with a poll opened before it) | `declined` / `busy` / detail `null`, no heartbeat | `accepted`, then step `queued` (≥ 3 s later, if still held), heartbeats every interval; if the drain ends: `thinking` and a normal run; else `declined` / `busy` / `null` at `declineAt` |
+| Claim during a drain (every claim since 2026-12-14, §4.5) | `declined` / `busy` / detail `null`, no heartbeat | `accepted`, then step `queued` (≥ 3 s later, if still held), heartbeats every interval; if the drain ends: `thinking` and a normal run; else `declined` / `busy` / `install update in progress` at `declineAt`; a DM task or project follow-up that meets the drain is declined at once with the same detail |
 | Target full (race) | `declined` / `busy` / `null`, no heartbeat | the same hold; admitted first-come-first-served when a slot frees; else `declined` / `busy` / `null` at `declineAt` |
 | Chat busy (race) | heartbeat 1, then `declined` / `busy` / `chat busy` at once | the same hold; admitted when the chat's turn ends; else `declined` / `busy` / `chat busy` at `declineAt` |
 | Held when this Viewer is demoted for a deploy | (not applicable) | `declined` / `busy` with the cause's detail at once, before the process exits |

@@ -227,6 +227,8 @@ function free(relay: PairedRelay, target: RelayTargetSettings) {
 export const UPDATE_BUSY_DETAIL = "install update in progress";
 const holdBusyDetail = (cause: RelayHoldCause | null): string | null =>
   cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null;
+/** Paths that decline at once instead of holding still name a drain they met. */
+const drainBusyDetail = (): string | null => activeDrain() ? UPDATE_BUSY_DETAIL : null;
 const declined = (
   lease_id: string,
   reason: string,
@@ -906,9 +908,9 @@ export async function runClaimedRequest(
     }
     if (dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
-      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
       const answer = await answerDmTask(relay, request, dmTrigger, caps!, deadline.at, leaseHeld);
-      if (!answer || !leaseHeld()) return await finish(declined(leaseId, "busy"));
+      if (!answer || !leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
       return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer });
     }
     // The owner's reply to «which project?» hands the earlier request over
@@ -918,7 +920,7 @@ export async function runClaimedRequest(
       const answer = leaseHeld() ? await answerProjectFollowUp(relay, request, caps!, leaseHeld) : null;
       if (answer) {
         answerRoute = "owner-project";
-        if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+        if (!leaseHeld()) return await finish(declined(leaseId, "busy", null, drainBusyDetail()));
         return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer });
       }
     }
