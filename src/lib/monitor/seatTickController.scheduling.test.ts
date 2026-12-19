@@ -940,7 +940,10 @@ test.skipIf(!!childMode)("a deadline in a real process preserves the wake for th
   const filename = path.join(fs.mkdtempSync(path.join(SANDBOX, "deadline-process-")), "state.json");
   const runner = path.resolve(import.meta.dir, "../../../scripts/owned-runner.ts");
   for (const mode of ["expire", "recover"]) {
+    // The budget supervisor alone would leave the nested test in the
+    // parent's cgroup, where teardown counts the waiting parent as a leak.
     const child = spawn(process.execPath, [runner, "--budget", "15000", process.execPath,
+      runner, ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath,
       "test", import.meta.path, "--test-name-pattern", "seat deadline subprocess case"], {
       env: { ...process.env, LLV_SEAT_DEADLINE_TEST_MODE: mode, LLV_SEAT_DEADLINE_TEST_STATE: filename }, stdio: ["ignore", "pipe", "pipe"],
     });

@@ -149,6 +149,8 @@ const { beginCodexFeatureFixture } = await import("./src/lib/agent/codexSpawnPol
 beginCodexFeatureFixture();
 setHeadlessSpawnForTests(spawn);
 beforeAll(() => { if (!run) beginRepetition(); });
+// Ownership teardown drains recorded processes and waits for its guardian,
+// which together outlast Bun's five-second default hook timeout.
 afterAll(async () => {
   try { await releaseChildren?.(); }
   finally {
@@ -160,7 +162,7 @@ afterAll(async () => {
       else process.env[key] = inherited[key];
     }
   }
-});
+}, 30_000);
 
 /*
  * CPU placement and CPU-pressure admission act on the live user manager and

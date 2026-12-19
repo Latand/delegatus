@@ -3,7 +3,7 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollections, sharedStateReadonlyDatabase, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
-import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
+import { existingPrototypeDismissal } from "@/lib/attention/dismissals";
 import { runsElsewhere } from "@/lib/links/linked";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
@@ -198,7 +198,7 @@ export function formTimerEligibility(round: PrototypeReviewRound, task: BoardTas
 }
 
 function prototypeHidden(reviewId: string, taskId: string | null): boolean {
-  try { return readExistingPrototypeDismissals().get(`prototype:${reviewId}`)?.taskId === taskId; }
+  try { return existingPrototypeDismissal(reviewId)?.taskId === taskId; }
   catch { return false; }
 }
 

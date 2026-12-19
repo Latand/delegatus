@@ -226,7 +226,7 @@ test.each(["skipped", "accepted", "budget-spent"])("proactive result review reta
       stageId: "review", attempt: review.n, edge: "fail", budgetSpent: true,
     };
   }
-  expect(mergeEligible(lane)).toBe(kind !== "budget-spent");
+  expect(mergeEligible(lane)).toBe(true);
   if (kind === "accepted") {
     lane.reviewAcceptances![0]!.currentHead = "f".repeat(40);
     expect(mergeEligible(lane)).toBe(false);

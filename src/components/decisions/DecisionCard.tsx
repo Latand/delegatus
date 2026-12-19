@@ -30,9 +30,14 @@ import type { DecisionAnswer } from "./useOperatorDecisions";
  * shows its frames and opens the window.
  */
 
-export const DECISION_PRIMARY_BUTTON = "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-control bg-accent px-3.5 text-ui font-semibold text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11";
+const PRIMARY_SHAPE = "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-control px-3.5 text-ui font-semibold hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11";
+export const DECISION_PRIMARY_BUTTON = `${PRIMARY_SHAPE} bg-accent text-white`;
+/** The same button in the product's filled-primary fill (tokens.css, `--color-brand`),
+    which keeps its words readable in both schemes; white on the dark accent does not. */
+export const DECISION_BRAND_BUTTON = `${PRIMARY_SHAPE} bg-brand text-on-brand`;
 const PRIMARY = DECISION_PRIMARY_BUTTON;
-const SECONDARY = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11";
+export const DECISION_SECONDARY_BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11";
+const SECONDARY = DECISION_SECONDARY_BUTTON;
 
 /** A moment as the column writes it: the hours and minutes. */
 export const decisionClock = (at: string, locale: string) => new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(at));
@@ -44,12 +49,15 @@ function source(t: TFunction, decision: OperatorDecisionView): string {
 }
 
 /** The cross-project list's line above a form's title: its author badge and
-    where it comes from, «project · task». Absent outside that list. */
+    where it comes from, «project · task», or the project alone when the title
+    is the task's own name. Absent outside that list. */
 function OriginLine({ decision, origin }: { decision: OperatorDecisionView; origin: DecisionOrigin }) {
   const { t } = useLocale();
   const author = decisionAuthor(decision);
   const where = author === "legatus" ? null : origin.projectName(decision.project);
-  const task = decision.taskId === null ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+  /* A round named after its task says that name once, as its title; the line then names the project alone. */
+  const same = (text: string) => text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  const task = decision.taskId === null || same(decision.taskTitle ?? "") === same(decision.title) ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
   return (
     <span data-decision-origin={decision.project} className="flex min-w-0 items-center gap-1.5">
       {author ? <AuthorBadge author={author} /> : null}

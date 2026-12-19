@@ -1,4 +1,4 @@
-import { selectHeadlessAccount } from "./headlessSelection";
+import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSelection";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
@@ -156,6 +156,8 @@ export interface ProjectAccountSelectionInput {
   excludedIds?: readonly string[];
   /** Accounts this launch has terminal evidence are temporarily unavailable. */
   unavailableIds?: readonly string[];
+  /** Automatic seat replacement uses subscription capacity. Quota rotation also requires fresh usage below its threshold. */
+  ranking?: AccountCapacityRanking;
   /** Guest relay keeps a saved preference only while it has fresh included quota. */
   guestRelay?: boolean;
   /**
@@ -220,23 +222,25 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     : null;
   const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
-  const choose = (pool: typeof candidates) => selectHeadlessAccount(
-    pool,
+  /* A guest relay answer keeps its saved account while that account still has
+     fresh included quota; otherwise the ordinary ranking picks another. */
+  if (input.guestRelay && preferred && !input.excludedIds?.includes(preferred)) {
+    const saved = selectHeadlessAccount(candidates.filter(account => account.id === preferred), [...input.observations], preferred, [],
+      input.now, input.model, undefined, input.ranking, undefined, true);
+    if (saved.kind === "available") return saved;
+  }
+  const selected = selectHeadlessAccount(
+    candidates,
     [...input.observations],
     preferred,
     [...(input.excludedIds ?? [])],
     input.now,
     input.model,
     input.guestRelay ? undefined : id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    input.ranking,
+    requestedId ? undefined : fallbackIds,
     input.guestRelay,
   );
-  if (input.guestRelay && preferred) {
-    const saved = choose(candidates.filter(account => account.id === preferred && !input.excludedIds?.includes(account.id)));
-    if (saved.kind === "available") return saved;
-  }
-  const primary = requestedId ? candidates : candidates.filter(account => !fallbackIds.has(account.id));
-  const primarySelection = choose(primary);
-  const selected = primarySelection.kind === "available" ? primarySelection : choose(candidates);
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : allowed ?? permitted.map((account) => account.id);
   return selected.kind === "exhausted"

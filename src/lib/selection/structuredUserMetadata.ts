@@ -37,6 +37,7 @@ function provenance(metadata: StructuredUserMetadata): DeliveredMessageProvenanc
     ...(metadata.origin?.kind === "operator" && metadata.origin.channel ? { channel: metadata.origin.channel } : {}),
     ...(metadata.origin?.role ? { senderRole: metadata.origin.role } : {}),
     ...(metadata.origin?.project ? { senderProject: metadata.origin.project } : {}),
+    ...(metadata.origin?.linkedSeat ? { linkedSeat: metadata.origin.linkedSeat } : {}),
     ...(metadata.origin?.conversationId ? { senderConversationId: metadata.origin.conversationId } : {}),
     ...(metadata.selectedContext ? { selectedContext: metadata.selectedContext } : {}),
   };

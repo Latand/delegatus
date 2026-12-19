@@ -2,7 +2,7 @@ import { PUBLICATION_LANGUAGE } from "@/lib/forge/publicationLanguage";
 import { shortId } from "@/lib/shortIds";
 import { DELEGATUS_MECHANICS, OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
 import { memoryKillText, type AgentMemoryKill } from "@/lib/runtime/agentMemoryState";
-import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineStage } from "./types";
+import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage } from "./types";
 import { pipelineStageSandbox } from "./stageSandbox";
 import { isReleasePublishStage } from "./releaseTagPolicy";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
@@ -13,6 +13,21 @@ export function isMergerBatchStage(stage: PipelineStage, role: EffectivePipeline
 }
 
 const RELAY_PLACEHOLDER = "{{prev.output}}";
+
+export function acceptedSkipInputHead(pipeline: Pipeline, activation: PipelineEdgeActivation | null | undefined): string | undefined {
+  if (activation?.edge !== "pass") return undefined;
+  const acceptedSha = pipeline.runs.find(run => run.stageId === activation.stageId)?.attempts
+    .find(attempt => !attempt.historical && attempt.n === activation.attempt)?.acceptedSkipSha;
+  if (!acceptedSha) return undefined;
+  const successor = pipeline.cursor && pipeline.runs.find(run => run.stageId === pipeline.cursor!.stageId);
+  if (!successor) return acceptedSha;
+  const activationAttempts = successor.attempts.filter(attempt => !attempt.historical
+    && attempt.activatedBy?.stageId === activation.stageId
+    && attempt.activatedBy.attempt === activation.attempt
+    && attempt.activatedBy.edge === activation.edge);
+  if (activationAttempts.length > 1 || activationAttempts.some(attempt => attempt.restartContext)) return undefined;
+  return pipeline.lastPassedCommit ?? acceptedSha;
+}
 
 export function pipelineDeliveryGuidance(pipeline: Pipeline): string[] {
   if (pipeline.delivery?.publish !== "disabled") return [];
@@ -42,6 +57,18 @@ export function renderDecisionInput(previousInput: string | null, decision: Pipe
 /** Roles that build or judge prototype frames; a stage with no role runs as a
     builder. */
 const PROTOTYPE_STAGE_ROLES: readonly (string | null)[] = [null, "builder", "architect", "visual-critic"];
+
+/** A prototype lane has a Builder stage in prototype mode. Its frame-making
+    stages name their frames so the critic can tell variant, state and theme
+    apart, and frame today's surface as the base for its counted rules (8)
+    and (12) (docs/design/visual-critic-slop-patterns.md §5.2); the file names
+    fit the publication parser (src/lib/prototypeReview/input.ts). */
+function prototypeFrameLines(pipeline: Pipeline, role: EffectivePipelineRole): string[] {
+  if (!pipeline.stages.some((candidate) => candidate.role?.roleId === "builder" && candidate.role.params?.mode === "prototype")) return [];
+  return role.roleId === "visual-critic"
+    ? ["In this prototype lane, frames in the today/ subdirectory show the surface as it is now: they are the base frames for rules (8) and (12)."]
+    : ["When this stage writes prototype frames, name each v<N>-<state>-<width>-<lang>-<theme>.png. Where the surface exists today, also frame it as it is now, as today-<state>-<width>-<lang>-<theme>.png in a today/ subdirectory, which publishing skips."];
+}
 
 /** A fix stage, by its role and params or by the fail edge that leads to it.
     The edge reads stored lanes too: their scaffolds are frozen at creation,
@@ -84,25 +111,29 @@ export function renderStagePrompt(
 ): string {
   let body = replaceAll(stage.prompt, "{{task}}", pipeline.task);
   body = replaceAll(body, RELAY_PLACEHOLDER, previousOutput);
-  let roleScaffold = role.promptScaffold ? replaceAll(role.promptScaffold, "{{task}}", pipeline.task) : null;
-  if (roleScaffold && role.roleId === "orchestrator" && workerLimit !== undefined) {
-    roleScaffold = replaceAll(roleScaffold, "{{maxWorkers}}", String(workerLimit));
-    roleScaffold = roleScaffold.replace(/\bat most \d+ workers\b/gu, `at most ${workerLimit} workers`);
+  const storedScaffold = role.roleId ? role.promptScaffold : null;
+  // An override and its appended working rules can both contain the duty.
+  // Normalize the saved scaffold before inserting any task or relay text.
+  const scaffold = storedScaffold ?? "";
+  const firstDuty = scaffold.indexOf(OPERATOR_CORRECTION_RULE);
+  let stageScaffold = firstDuty === -1
+    ? [OPERATOR_CORRECTION_RULE, storedScaffold].filter(Boolean).join("\n\n")
+    : scaffold.replaceAll(OPERATOR_CORRECTION_RULE, (duty, offset) => offset === firstDuty ? duty : "");
+  stageScaffold = replaceAll(stageScaffold, "{{task}}", pipeline.task);
+  if (role.roleId === "orchestrator" && workerLimit !== undefined) {
+    stageScaffold = replaceAll(stageScaffold, "{{maxWorkers}}", String(workerLimit));
+    stageScaffold = stageScaffold.replace(/\bat most \d+ workers\b/gu, `at most ${workerLimit} workers`);
   }
-  if (roleScaffold) roleScaffold = replaceAll(roleScaffold, RELAY_PLACEHOLDER, previousOutput);
-  if (roleScaffold) {
-    // Retained pipelines carry the scaffold they were created with.
-    roleScaffold = roleScaffold
-      .replace("Change role memory only through curate_rules.", "Change role memory through curate_rules; use leave_lesson correction:true for an operator correction of your own work.")
-      .replace("Never publish: the only write is issue_report with action preview.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction.");
-    if (!roleScaffold.includes(OPERATOR_CORRECTION_RULE)) roleScaffold = `${OPERATOR_CORRECTION_RULE}\n\n${roleScaffold}`;
-  }
+  // Retained pipelines carry the scaffold they were created with.
+  stageScaffold = replaceAll(stageScaffold, RELAY_PLACEHOLDER, previousOutput)
+    .replace("Change role memory only through curate_rules.", "Change role memory through curate_rules; use leave_lesson correction:true for an operator correction of your own work.")
+    .replace("Never publish: the only write is issue_report with action preview.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction.");
 
   /* The controller persists the predecessor's output on the attempt whether or
      not the author placed the placeholder (#1678): a prompt that never names it
      used to render nothing, and the stage truthfully reported a missing input.
      A prompt or scaffold that places the relay keeps sole control of where. */
-  const relayPlaced = stage.prompt.includes(RELAY_PLACEHOLDER) || (role.promptScaffold?.includes(RELAY_PLACEHOLDER) ?? false);
+  const relayPlaced = stage.prompt.includes(RELAY_PLACEHOLDER) || (storedScaffold?.includes(RELAY_PLACEHOLDER) ?? false);
   const relayed = previousOutput.trim();
   const relaySection = !relayPlaced && relayed
     ? ["", "Relayed by the controller (a previous stage's output, or the answer to this stage's earlier question):", relayed]
@@ -121,6 +152,7 @@ export function renderStagePrompt(
   const baseLine = pipeline.baseRef
     ? [`This pipeline's worktree started from commit ${shortId(pipeline.baseRef)}${pipeline.baseBranch ? ` on ${pipeline.baseBranch}` : ""}.`]
     : [];
+  const acceptedSkipHead = pipeline.cursor?.stageId === stage.id ? acceptedSkipInputHead(pipeline, pipeline.cursor.activatedBy) : undefined;
   const merger = isMergerBatchStage(stage, role);
   const branchContract = [
     `Pipeline branch: ${pipeline.branch}. ${merger
@@ -140,7 +172,7 @@ export function renderStagePrompt(
   const roleContext = role.roleId
     ? [
         `Role preset: ${role.roleId} (${role.engine}${role.model ? `/${role.model}` : ""}${role.effort ? `, ${role.effort}` : ""}).`,
-        ...(roleScaffold ? ["", "Role prompt scaffold:", roleScaffold] : []),
+        "", "Role prompt scaffold:",
       ]
     : [];
   return [
@@ -157,12 +189,14 @@ export function renderStagePrompt(
     ...(context?.skillPaths?.length ? ["", "Read the referenced tracked skills:", ...context.skillPaths] : []),
     ...(context?.handoffDigest ? ["", "Source conversation handoff digest:", context.handoffDigest] : []),
     ...roleContext,
+    stageScaffold,
     ...(PROTOTYPE_STAGE_ROLES.includes(role.roleId)
-      ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment."]
+      ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment.", ...prototypeFrameLines(pipeline, role)]
       : []),
     access,
     hostAccess,
     ...baseLine,
+    ...(acceptedSkipHead ? [`Start from exactly commit ${acceptedSkipHead}, the lane's current accepted revision after the previous stage's skip. Report a failure if the checkout differs.`] : []),
     ...branchContract,
     ...pipelineDeliveryGuidance(pipeline),
     "Pipeline nesting is forbidden. Never create or start another pipeline from this stage.",

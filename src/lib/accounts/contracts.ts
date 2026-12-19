@@ -92,6 +92,8 @@ export type ProjectSpawnRequest = {
   requestedId?: string | null;
   /** Automatically selected recovery target: require current capacity without substituting another account. */
   requireCapacity?: boolean;
+  /** Use subscription capacity for an automatic seat replacement. */
+  ranking?: "seat-recovery";
   /**
    * An account this launch would rather use, with nobody having named it: the
    * one a previous attempt of the same work already ran on, say.
@@ -142,7 +144,8 @@ export interface AccountManager {
   resolveHeadlessSpawn(engine: AccountEngineName, requestedId: string | null, excludedIds: string[], project: string | null, model?: string | null, unavailableIds?: string[], mode?: "guest-relay"): HeadlessSpawnAvailability;
   /** The one seam every project-owned launch resolves its account through. */
   resolveProjectSpawn(engine: AccountEngineName, request: ProjectSpawnRequest): ProjectSpawnResolution;
-  resolveTranscriptOwner(engine: AccountEngineName, transcript: string): AccountContext | null;
+  resolveTranscriptOwner(engine: AccountEngineName, transcript: string,
+    registry?: { transcriptAccountId(engine: AccountEngineName, transcript: string): string | null }): AccountContext | null;
 }
 
 export function unavailableLimits(): AccountSummary["limits"] {

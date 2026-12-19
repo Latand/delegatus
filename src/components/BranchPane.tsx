@@ -219,7 +219,8 @@ export function BranchPane(props: Props) {
   );
 }
 
-function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
+function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly: requestedReadOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
+  const readOnly = requestedReadOnly || file.engine === "opencode";
   const neverStarted = file.path.startsWith("spawn:") && file.spawn?.state === "failed";
   const noComposer = hideComposer || readOnly;
   const { t } = useLocale();
@@ -455,16 +456,15 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
                 {/* Account badge (issue #229): the third meta-chip, after ctx and
                     the branch chip. Shell tasks carry no account, so they skip it;
                     the id is read from the live transcript path so a migrated
-                    conversation reflects its current account. OpenClaw skips it
-                    for the same reason: the Viewer owns no OpenClaw account. */}
-                {readOnly || file.engine === "shell" || file.engine === "openclaw" || file.engine === "copilot" || file.engine === "antigravity" ? null : (
+                    conversation reflects its current account. */}
+                {!readOnly && (file.engine === "claude" || file.engine === "codex") ? (
                   <AccountBadge
                     engine={file.engine}
                     accountId={runtime?.session.accountId ?? file.spawn?.accountId ?? accountIdFromPath(file.path)}
                     file={file}
                     runtimeSession={runtime?.session ?? null}
                   />
-                )}
+                ) : null}
                 {file.plan ? <PlanChip plan={file.plan} /> : null}
                 {file.goal ? <GoalChip goal={file.goal} /> : null}
                 {isRoot ? null : (

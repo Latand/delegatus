@@ -14,6 +14,7 @@ import { workspaceScope } from "./workspaceAccess";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { beginDeputy, readDeputies } from "@/lib/orchestrator/deputies";
 import { GET as artifactGET } from "@/app/api/artifact/route";
+import { GET as searchGET } from "@/app/api/search/transcripts/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import { GET as ghostGET, POST as ghostPOST } from "@/app/api/orchestrator/ghost/route";
 import { workspaceRoute } from "./workspaceRoute";
@@ -127,6 +128,28 @@ afterEach(() => {
 });
 
 describe("workspace authority", () => {
+  test("raw session, log and search reads keep the Legatus transcript private after workspace placement", async () => {
+    const project = "legatus:fixture";
+    const file = path.join(root, "legatus.jsonl");
+    agentRegistry().reconcileConversations([{ engine: "claude", path: file, accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: root, project }), turn: { state: "idle", source: "empty", terminalAt: null },
+      observedAt: new Date(now).toISOString() }]);
+    placeProject(store, owner, project, W1);
+    const subs = [{ id: "seat", path: file, offset: 0 }];
+    for (const [route, query, body] of [
+      ["/api/log", new URLSearchParams({ path: file, before: "100" })],
+      ["/api/logs", new URLSearchParams(), { reqs: subs }],
+      ["/api/logs/stream", new URLSearchParams({ subs: JSON.stringify(subs) })],
+      ["/api/session", new URLSearchParams({ path: file })],
+    ] as const) {
+      const read = workspaceRoute(route, (_request: Request) => Response.json("Outside form"));
+      const send = (actor: Member) => read(request(`${route}?${query}`, actor, body ? "POST" : "GET", body));
+      expect((await send(member)).status).toBe(403);
+      expect((await send(owner)).status).toBe(200);
+    }
+    expect((await searchGET(request("/api/search/transcripts?q=choice", member))).status).toBe(403);
+  });
+
   function queued(id = "queued-alpha", project = "repo-alpha") {
     const pipeline = buildPipeline({ id, project, task: "Accepted creation", repoDir: root, taskIds: [],
       srcPath: null, srcConversationId: null, now: "2030-01-01T00:00:00Z", stages: [] });

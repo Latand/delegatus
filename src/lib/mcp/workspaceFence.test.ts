@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { emptyLaunchProfile, migrationSuccessorLaunchProfile } from "@/lib/accounts/migration/contracts";
-import type { RegistryFile } from "@/lib/agent/registry";
+import type { RegistryConversation, RegistryFile } from "@/lib/agent/registry";
 import { resetTeamStoreForTests, teamStore, teamStoreFile, TeamStore } from "@/lib/team/store";
 import { createWorkspace, placeProject } from "@/lib/team/workspaces";
 import { setWorkspaceDefaults } from "@/lib/team/workspaceDefaults";
@@ -30,16 +30,21 @@ import * as deputyPorts from "@/lib/orchestrator/deputyCommandPorts";
 import { askOrchestratorInParallel, type DeputyCommandPorts } from "@/lib/orchestrator/deputyCommand";
 import { readDeputies, endDeputy, deputyMessageKey } from "@/lib/orchestrator/deputies";
 import { NextRequest } from "next/server";
-import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { installSpawnCapabilityResolver } from "@/lib/agent/callerClaims";
 import { runAsMcpHttpCaller } from "./callerContext";
-import { viewerMcpBindings, productionDomainDependencies, productionViewerControlDependencies, type ViewerMcpDomainDependencies } from "./bindings";
+import { viewerMcpBindings, productionDomainDependencies, productionViewerControlDependencies, openPinnedTranscript, targetedConversationAtPath, type ViewerMcpDomainDependencies } from "./bindings";
 import { createMcpToolService, createProductionViewerMcpService, FileMcpReceiptStore, MemoryMcpReceiptStore, MCP_TOOL_NAMES, type McpToolArgs, type McpToolService } from "./server";
 import { withWorkspaceMcpFence } from "./workspaceFence";
 import { nativeCallerRefusal } from "@/lib/attention/nativeCaller";
 import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
+import { publishPrototype } from "@/lib/prototypeReview/store";
+import { indexTranscriptSources, searchTranscripts } from "@/lib/search/transcriptSearch";
+import { selectedConversationResolver } from "@/lib/selection/resolve";
+import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
+import type { RootKey } from "@/lib/types";
 
 const W1 = `w_${"a".repeat(32)}`, W2 = `w_${"b".repeat(32)}`;
 const AT = "2026-10-20T09:00:00.000Z";
@@ -98,6 +103,7 @@ beforeEach(() => {
   dispatched = []; searchReply = null; rebuild();
 });
 afterEach(() => {
+  closeAgentRegistryForTests();
   resetTeamStoreForTests();
   if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
   fs.rmSync(root, { recursive: true, force: true });
@@ -419,18 +425,187 @@ test("implicit stage and lesson targets cannot follow an assignment into a forei
   expect(await call("leave_lesson", { none: "No reusable lesson from this stage." })).toMatchObject(REFUSED);
 });
 
+const HISTORY_PROJECT = "legatus:fixture";
+const HISTORY_CONVERSATION = "conversation_service";
+const codexUser = (message: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "user_message", message } });
+const legatusWake = (...lines: string[]) => [`Seat tick — ${HISTORY_PROJECT}.`, "", "Items:", ...lines].join("\n");
+const formLine = (id: string, project: string, question: string) =>
+  `- [agenda] ${id} — Form in ${project} — Form content: question ${JSON.stringify(question)}, recommended "First"`;
+
+function historyForm(clientRequestId: string, project: string, question: string) {
+  return publishPrototype({ clientRequestId, title: "Choose", questions: [{ ...formQuestions[0]!, text: question }] },
+    null, { conversationId: HISTORY_CONVERSATION }, project);
+}
+
+function seedLegatusTranscript(engine: "claude" | "codex", records: object[], trailing = "") {
+  const project = HISTORY_PROJECT, id = HISTORY_CONVERSATION;
+  placeProject(store, owner, project, W1);
+  const transcriptPath = path.join(root, `${id}.jsonl`);
+  const generationId = "fixture-thread";
+  const registered: RegistryConversation = {
+    id,
+    engine,
+    generations: [{
+      id: generationId,
+      path: transcriptPath,
+      accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: root, project }),
+      historyHash: null,
+      host: null,
+      createdAt: AT,
+      archivedAt: null,
+    }],
+    continuityPaths: [],
+    abandonedContinuityPaths: [],
+    providerForkPaths: [],
+    projectOwnership: { project, source: "operator", setAt: AT, operationId: "fixture-project" },
+    migration: null,
+    migrationOptOut: null,
+    supersededBy: null,
+    agentRole: null,
+    delegationDepth: null,
+    turn: { state: "idle", source: "empty", terminalAt: null, observedAt: null },
+    deliveryEvidenceTracked: true,
+    createdAt: AT,
+    updatedAt: AT,
+  };
+  snapshot.conversations[id] = registered;
+  const roots = { roots: [[engine === "codex" ? "codex-sessions" : "claude-projects", root]] as [RootKey, string][],
+    pathAllowed: (candidate: string) => candidate === transcriptPath };
+  dependencies.pinnedTranscript = pathname => openPinnedTranscript(pathname, roots);
+  dependencies.targetedFileEntry = (pathname, options) => targetedConversationAtPath(pathname, options, roots);
+  dependencies.selectedContext = { pathAllowed: roots.pathAllowed, selectedConversation: () => selectedConversationResolver({
+    conversation: candidate => candidate === id ? registered : null,
+    conversationForPath: candidate => candidate === transcriptPath ? registered : null,
+    canonicalConversationId: candidate => candidate,
+  }) };
+  const header = engine === "codex" ? [{ type: "session_meta", timestamp: AT, payload: { id: generationId, cwd: path.join(root, "other") } }] : [];
+  fs.writeFileSync(transcriptPath, [...header, ...records].map(row => JSON.stringify(row)).join("\n") + "\n" + trailing);
+  rebuild();
+  return transcriptPath;
+}
+
+test("member Legatus raw tails allow only known user envelopes and projected fields", async () => {
+  const local = await historyForm("tail-form", own, "tailvisible choice");
+  const wake = legatusWake(formLine(local.id, own, "tailvisible choice"));
+  const event = codexUser(wake);
+  const transcriptPath = seedLegatusTranscript("codex", [
+    { ...event, extra: "tailenvelope", payload: { ...event.payload, text: "tailsibling", attachment: { label: "tailattachment" } } },
+    { type: "response_item", timestamp: AT, payload: { type: "message", role: "user", content: [{ type: "input_text", text: wake }], extra: "tailresponse" } },
+    { type: "event_msg", payload: { type: "mcp_tool_call_end", result: { Ok: { content: [{ type: "text", text: "tailtool" }] } } } },
+    { type: "event_msg", payload: { type: "exec_command_end", aggregated_output: "tailexec" } },
+    { type: "compacted", payload: { message: "tailcompact" } },
+    { type: "future_record", payload: { type: "user_message", message: wake, extra: "tailunknown" } },
+  ], '{"type":"event_msg","payload":{"type":"user_message","message":"tailpartial"');
+
+  for (const target of [{ transcriptPath }, { conversationId: HISTORY_CONVERSATION }]) {
+    const history = await call("get_conversation", { ...target, tailLines: 20, full: true });
+    expect(history).toMatchObject({ ok: true, tail: { lines: [
+      JSON.stringify(event),
+      JSON.stringify({ type: "response_item", timestamp: AT, payload: { type: "message", role: "user", content: [{ type: "input_text", text: wake }] } }),
+    ] } });
+  }
+
+  const installationCaller = snapshot.conversations.conversation_member!;
+  snapshot.conversations.conversation_member = conversation("conversation_member", own, false) as never;
+  const installationTail = await call("get_conversation", { transcriptPath, tailLines: 20, full: true });
+  expect(installationTail).toMatchObject({ ok: true });
+  expect(JSON.stringify(installationTail)).toContain("tailtool");
+  snapshot.conversations.conversation_member = installationCaller;
+
+  const claudePath = seedLegatusTranscript("claude", [
+    { type: "user", timestamp: AT, message: { role: "user", content: [{ type: "text", text: wake }], extra: "tailclaude" } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tailclaudetool", content: wake }] } },
+    { type: "summary", summary: "tailclaudesummary" },
+  ]);
+  const claudeTail = await call("get_conversation", { transcriptPath: claudePath, tailLines: 20, full: true });
+  expect(claudeTail).toMatchObject({ ok: true, tail: { lines: [
+    JSON.stringify({ type: "user", timestamp: AT, message: { role: "user", content: [{ type: "text", text: wake }] } }),
+  ] } });
+});
+
+test("member Legatus history and search require a proven allowed source project", async () => {
+  const local = await historyForm("source-local", own, "sourcevisible choice");
+  const foreign = await historyForm("source-foreign", other, "sourceprivate choice");
+  const unknown = `pr_${"0".repeat(32)}`;
+  const wake = legatusWake(formLine(foreign.id, other, "sourceprivate choice"),
+    formLine(foreign.id, own, "mislabelledsource choice"), formLine(unknown, own, "missingsource choice"),
+    formLine(local.id, own, "copiedsource choice"), "Unscoped continuation from another project: wakecontinuation.",
+    formLine(local.id, own, "sourcevisible choice"));
+  const wireWake = await encodeCodexStructuredUserText(wake, undefined, null, { kind: "agent", role: "seat-tick" });
+  const transcriptPath = seedLegatusTranscript("codex", [
+    codexUser("unscopedsource asks whether to continue."),
+    { type: "event_msg", timestamp: AT, payload: { type: "agent_message", message: "The other project asks about sourceparaphrase." } },
+    { type: "event_msg", timestamp: AT, payload: { type: "agent_reasoning", text: "The other project asks about sourcereasoning." } },
+    codexUser(wireWake), codexUser(legatusWake(`- [agenda] ${local.id} — Shortened form. Open read_prototype_review with this reviewId.`)),
+  ]);
+  const stat = fs.statSync(transcriptPath);
+  await indexTranscriptSources([{ path: transcriptPath, project: HISTORY_PROJECT, engine: "codex", size: stat.size, mtimeMs: stat.mtimeMs }]);
+
+  const hidden = ["unscopedsource", "sourceprivate", "mislabelledsource", "missingsource", "copiedsource",
+    "wakecontinuation", "sourceparaphrase", "sourcereasoning"];
+  for (const [tool, options] of [["conversation_messages", { kinds: ["message", "reasoning"] }], ["get_conversation", {}],
+    ["get_conversation", { tailLines: 20 }]] as const) {
+    const history = await call(tool, { transcriptPath, full: true, ...options });
+    expect(history).toMatchObject({ ok: true, replayed: false });
+    const wire = JSON.stringify(history);
+    expect(wire).toContain("sourcevisible");
+    expect(wire).toContain("Shortened form.");
+    for (const text of [...hidden, foreign.id, unknown]) expect(wire).not.toContain(text);
+  }
+  for (const order of ["newest", "relevance"] as const) {
+    for (const query of ["sourcevisible", ...hidden.filter(text => text !== "sourcereasoning")]) {
+      const index = searchTranscripts({ project: HISTORY_PROJECT, query, order });
+      expect(index.items.length).toBeGreaterThan(0);
+      searchReply = { ...index };
+      const search = await call("search_transcripts", { project: HISTORY_PROJECT, query, order, full: true });
+      const count = query === "sourcevisible" ? 1 : 0;
+      expect(search).toMatchObject({ ok: true, total: count, nextCursor: null });
+      const wire = JSON.stringify(search.ok ? search.items : search);
+      if (count) expect(wire).toContain(query);
+      for (const text of [...hidden, foreign.id, unknown]) expect(wire).not.toContain(text);
+    }
+  }
+
+  placeProject(store, owner, other, W1);
+  const admitted = await call("conversation_messages", { transcriptPath, full: true });
+  expect(admitted).toMatchObject({ ok: true });
+  expect(JSON.stringify(admitted)).toContain("sourceprivate");
+  expect(JSON.stringify(admitted)).not.toContain("mislabelledsource");
+});
+
+test("a retired indexed path cannot borrow the requested project's authority", async () => {
+  const project = "legatus:fixture";
+  const old = "older-seat.jsonl", retired = "retired/older-seat.jsonl", current = "current-seat.jsonl";
+  const row = conversation("conversation_service", project, false);
+  row.generations[0]!.path = old;
+  row.generations.push({ ...row.generations[0]!, path: current });
+  snapshot.conversations[row.id] = row as never;
+  searchReply = { items: [{ project: own, transcriptPath: old, snippet: "Outside choice" },
+    { project: own, transcriptPath: "conversation_member.jsonl", snippet: "Local choice" }],
+    total: 120, strongTotal: 120, nextCursor: "unverified-index-continuation", projectScope: { resolved: own },
+    stats: { conversationsIndexed: 1, messagesIndexed: 1, fieldsSearched: [], tokenizer: "unicode" } };
+  for (const path of [old, retired]) {
+    row.generations[0]!.path = path;
+    const search = await call("search_transcripts", { query: "choice", full: true, clientRequestId: "indexed-by-checkout" });
+    expect(search).toMatchObject({ ok: true, total: 1, nextCursor: null, items: [{ snippet: "Local choice" }] });
+    expect(JSON.stringify(search)).not.toContain("Outside choice");
+    expect(JSON.stringify(search)).not.toContain("unverified-index-continuation");
+  }
+});
+
 test("transcript search suppresses global fallback and cross-workspace duplicate metadata", async () => {
   const stats = { conversationsIndexed: 10, messagesIndexed: 20, fieldsSearched: [], tokenizer: "unicode" };
   searchReply = { items: [{ project: other, snippet: "Foreign secret" }], total: 1, strongTotal: 1, nextCursor: "foreign-cursor", stats, projectScope: { resolved: null } };
   const fallback = await call("search_transcripts", { query: "secret" });
   expect(fallback).toMatchObject({ ok: true, items: [], total: 0, strongTotal: 0, nextCursor: null });
   expect(JSON.stringify(fallback)).not.toContain("Foreign secret");
-  searchReply = { items: [{ project: own, snippet: "Our message", alsoIn: { transcriptPaths: ["conversation_foreign.jsonl"] }, duplicateCount: 2 }],
+  searchReply = { items: [{ project: own, transcriptPath: "conversation_member.jsonl", snippet: "Our message", alsoIn: { transcriptPaths: ["conversation_foreign.jsonl"] }, duplicateCount: 2 }],
     total: 1, strongTotal: 1, nextCursor: null, stats, projectScope: { resolved: own } };
   const scoped = await call("search_transcripts", { query: "message", clientRequestId: "search-scoped" });
   expect(scoped.ok).toBe(true);
   if (!scoped.ok) throw new Error(scoped.error);
-  expect(scoped.items).toEqual([{ project: shortId(own), snippet: "Our message" }]);
+  expect(scoped.items).toEqual([{ project: shortId(own), transcriptPath: "conversation_member.jsonl", snippet: "Our message" }]);
   expect(scoped.stats).toBeUndefined();
 });
 
@@ -450,9 +625,10 @@ test("full result identities refuse colliding foreign and Unassigned projects be
     }
   }
   placeProject(store, owner, foreign, null);
-  searchReply = { items: [{ project: local, snippet: "Our message" }], total: 1, strongTotal: 1, nextCursor: null, projectScope: { resolved: own },
+  snapshot.conversations.conversation_local = conversation("conversation_local", local, false) as never;
+  searchReply = { items: [{ project: local, transcriptPath: "conversation_local.jsonl", snippet: "Our message" }], total: 1, strongTotal: 1, nextCursor: null, projectScope: { resolved: local },
     stats: { conversationsIndexed: 1, messagesIndexed: 1, fieldsSearched: [], tokenizer: "unicode" } };
-  expect(await call("search_transcripts", { query: "message", clientRequestId: "permitted-compact" }))
+  expect(await call("search_transcripts", { project: local, query: "message", clientRequestId: "permitted-compact" }))
     .toMatchObject({ ok: true, items: [{ project: shortId(local), snippet: "Our message" }] });
 });
 
