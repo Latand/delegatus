@@ -22,6 +22,7 @@ import type { RuntimeHostClient } from "./client";
 import type { RuntimeSnapshot } from "./contracts";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { FakeEngineHost } from "./fixtures/fakeEngineHost";
+import { recordHostStop } from "./hostExit";
 import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { DEAD_STAGE_HOST_REASON, recoverDeadStructuredConversation } from "./structuredRecovery";
@@ -226,7 +227,7 @@ test.each(["deploy-cut", "ordinary-stop"] as const)("the drain handles an active
     acknowledgeTerminalProjection: async (ids) => journal.acknowledgeTerminalProjection(ids),
   } satisfies Partial<RuntimeHostClient>;
   const identity = captureProcessIdentity(process.pid);
-  const prior = { ...identity, startIdentity: "previous-stage-engine" };
+  const prior = { ...identity, startIdentity: `previous-stage-engine-${stop}` };
   // The controller observes published hosts; this fixture never changes state.
   const host = Object.assign(new FakeEngineHost(undefined, { ...await new FakeEngineHost().health(),
     sessionKey: key.sessionId, pid: identity.pid, processStartIdentity: identity.startIdentity }),
@@ -247,15 +248,19 @@ test.each(["deploy-cut", "ordinary-stop"] as const)("the drain handles an active
   };
   try {
     const entry = f.registry.hostEntry(key)!;
-    f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: prior },
-      previousHostExit: { process: prior, stop: { path: stop, signal: "SIGTERM",
-        at: now.toISOString(), operationId: "stage-host-stop" }, exit: null } });
-    journal.append({ scope: `session:${f.conversation.id}`, kind: "session-status", payload: {
-      conversationId: f.conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "dead",
+    f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: prior } });
+    // The stop is recorded the way the Viewer records it, against the exact process.
+    recordHostStop(prior, "SIGTERM", stop);
+    /* The follow-up was admitted while the stage host still served; the stop
+       then recorded that host dead before any drain read the operation. */
+    const sessionStatus = (status: "hosted" | "dead") => journal.append({ scope: `session:${f.conversation.id}`, kind: "session-status", payload: {
+      conversationId: f.conversation.id, sessionKey: key, hostKind: "codex-app-server", host: status,
       turn: "idle", provenance: "structured", artifactPath: f.artifactPath,
       capabilities: { steer: true, structuredAttention: true },
     } });
-    journal.executeOperation(command);
+    sessionStatus("hosted");
+    expect(journal.executeOperation(command).receipt.status).toBe("queued");
+    sessionStatus("dead");
     expect(f.registry.hostEntry(key)?.orphanRecovery).toBeUndefined();
     await bindStructuredDeliveryQueue([], dependencies);
     expect(journal.operationResult(operationId)?.receipt).toMatchObject(stop === "deploy-cut"
