@@ -10,6 +10,14 @@ compatibility raises the major version.
 
 ### Fixed
 
+- **Updates take the newest version whose CI passed.** A red or unfinished
+  newest commit on `main` used to block the Update button and automatic
+  updates alike. Both now skip such commits and offer the newest one of the
+  last eight that passed its checks, and automatic updates stay on while they
+  wait for one. A release directory an earlier attempt left behind that cannot
+  be reused now says why, where the panel used to show "checkout exited with
+  code 1".
+
 - **Opening a document from an evidence folder says why it fails.** The preview
   serves only images from the evidence folder, so a Markdown or text report
   linked from there showed "Access denied", which reads like a file-permission

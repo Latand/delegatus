@@ -2882,7 +2882,9 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     expect(getStepLog("everything").status).toBe(404);
   });
 
-  test("a moved remote can be checked again and built after the failed state is restored", async () => {
+  // A branch that only advanced still contains the checked target, which is
+  // built; a rewritten one fails closed.
+  test("a rewritten remote can be checked again and built after the failed state is restored", async () => {
     const movingRemote = mkdtempSync(join(root, "moving-remote-"));
     const movingWork = mkdtempSync(join(root, "moving-work-"));
     await git(root, "clone", "--bare", remote, movingRemote);
@@ -2895,8 +2897,8 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     writeFileSync(join(movingWork, "package.json"), `${JSON.stringify({ version: "1.0.2" })}\n`);
     writeFileSync(join(movingWork, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Remote recovery (#8)\n\n## [1.0.0] — 2026-09-01\n\n### Added\n\n- First release (#1)\n");
     await git(movingWork, "add", ".");
-    await git(movingWork, "commit", "-m", "Remote recovery");
-    await git(movingWork, "push", "origin", "main");
+    await git(movingWork, "commit", "--amend", "-m", "Remote recovery");
+    await git(movingWork, "push", "--force", "origin", "main");
     const movedSha = await git(movingWork, "rev-parse", "HEAD");
 
     expect((await postUpdate(post("/update", { key: "press-stale" }))).status).toBe(202);
