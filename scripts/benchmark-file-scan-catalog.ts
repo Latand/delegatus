@@ -10,7 +10,7 @@
     and each round reads identical data. Name private TMPDIR, HOME and
     LLV_STATE_DIR; the fixture must be a child of TMPDIR. */
 import { Database } from "bun:sqlite";
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry, type RegistryFile } from "../src/lib/agent/registry";
@@ -263,14 +263,15 @@ async function scanOnce(label: string, checkout: string, round: number) {
     const stdout = path.join(run, "stdout.jsonl");
     const output = fs.openSync(stdout, "w");
     const started = performance.now();
-    const child = spawn(process.execPath, [worker], {
+    const env: Record<string, string | undefined> = {
+      PATH: process.env.PATH, HOME: home, TMPDIR: path.join(run, "tmp"), XDG_CONFIG_HOME: path.join(home, "config"),
+      XDG_DATA_HOME: path.join(home, "data"), XDG_CACHE_HOME: path.join(home, "cache"), XDG_STATE_HOME: path.join(home, "state"),
+      LLV_STATE_DIR: path.join(run, "state"), LLV_CODEX_HOME: codexHome, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+      ...(process.env.BUN_INSTALL_CACHE_DIR ? { BUN_INSTALL_CACHE_DIR: process.env.BUN_INSTALL_CACHE_DIR } : {}),
+    };
+    const child: ChildProcess = spawn(process.execPath, [worker], {
       cwd: checkout,
-      env: {
-        PATH: process.env.PATH, HOME: home, TMPDIR: path.join(run, "tmp"), XDG_CONFIG_HOME: path.join(home, "config"),
-        XDG_DATA_HOME: path.join(home, "data"), XDG_CACHE_HOME: path.join(home, "cache"), XDG_STATE_HOME: path.join(home, "state"),
-        LLV_STATE_DIR: path.join(run, "state"), LLV_CODEX_HOME: codexHome, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
-        ...(process.env.BUN_INSTALL_CACHE_DIR ? { BUN_INSTALL_CACHE_DIR: process.env.BUN_INSTALL_CACHE_DIR } : {}),
-      },
+      env: env as NodeJS.ProcessEnv,
       stdio: ["pipe", output, "pipe"],
     });
     let stderr = "";

@@ -482,7 +482,7 @@ test("consecutive passes that exhaust their budget inside one resumed census eac
     // continued the same census from the first one's cursor.
     expect(failures[0]!.phase).toBe("reading startup memberships");
     expect(failures[1]!.phase).toBe("reading startup memberships");
-    expect(completedByAttempt[1]![0]).toBe(failures[0]!.completed);
+    expect(completedByAttempt[1]![0]).toBe(failures[0]!.completed!);
     expect(failures[1]!.completed!).toBeGreaterThan(failures[0]!.completed!);
     for (const failure of inCensus) expect(failure.delayMs).toBe(5_000);
   } finally {
