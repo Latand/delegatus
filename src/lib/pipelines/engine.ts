@@ -8011,7 +8011,7 @@ async function replaceInterruptedStageAttempt(
   // A stage report is durable authority even when succession entered recovery
   // (or one was recorded while the host-stop operation was awaiting).
   if (attempt.report) return false;
-  if (restartCutHoldsStageRecovery(attempt, ports)) return true;
+  if (await restartCutHoldsStageRecovery(attempt, ports)) return true;
   if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
   const previous = attempt.restartRecovery;
   const needsPromptHistory = interruption.cut || previous?.promptBoundary !== undefined;
@@ -8039,7 +8039,7 @@ async function replaceInterruptedStageAttempt(
     return true;
   };
   if (await cancelForOperatorPrompt(before)) return true;
-  if (restartCutHoldsStageRecovery(attempt, ports)) return true;
+  if (await restartCutHoldsStageRecovery(attempt, ports)) return true;
   if (attempt.report || attempt.providerWait?.retryCancelled || newerExternalProviderPrompt(attempt, before)
     || interruption.cut && before && !await restartCutOf(attempt, before, ports)) return false;
   /* A second interruption in the same boot keeps the bounded recovery policy.
@@ -8068,7 +8068,7 @@ async function replaceInterruptedStageAttempt(
   attempt.restartRecovery = { bootId, requestedAt, lastRecordAt,
     ...(promptBoundary === undefined ? {} : { promptBoundary }), ...(endedEarlier ? { stopped: endedEarlier } : {}) };
   await persist();
-  if (restartCutHoldsStageRecovery(attempt, ports)) return true;
+  if (await restartCutHoldsStageRecovery(attempt, ports)) return true;
   /* Capture the existing cause, then refresh the retained exit receipt once
      teardown has settled and supplied its final status and stop sender. */
   const hostEnded = attempt.conversationId ? ports.conversationHostEnded?.(attempt.conversationId, attempt.launchId) ?? null : null;
@@ -8149,7 +8149,7 @@ async function replaceInterruptedStageAttempt(
      gone by the time the stop looked, was lost. */
   const cause: PipelineStageInterruptionCause = restarted ? "restart"
     : ended && ended.kind !== "dead" ? "engine-stop" : "host-lost";
-  if (restartCutHoldsStageRecovery(attempt, ports)) return true;
+  if (await restartCutHoldsStageRecovery(attempt, ports)) return true;
   /* A lost host whose agent this recovery had to stop was an orphan: its
      stream was gone while its process kept running (#2790). */
   const orphanStopped = cause === "host-lost" && ended?.kind === "dead";
@@ -8159,10 +8159,38 @@ async function replaceInterruptedStageAttempt(
   return true;
 }
 
-function restartCutHoldsStageRecovery(attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+/** How long stage recovery waits on restart cut evidence startup could not
+    decide. Startup keeps such a row held, and re-probes it, for as long as its
+    process lives; after one deploy that held five stages for half an hour with
+    their interruption records withdrawn, neither replaced nor failed. Once the
+    host has been unavailable this long, a held stage whose host process is
+    gone, or whose transcript has been silent as long, goes on to the ordinary
+    interrupted-stage recovery: a fresh attempt, or a park whose cause names
+    retry-stage. The bound leaves room in the deployment's five-minute
+    protected-work window for the fresh attempt to receive its turn. An agent
+    still writing keeps its hold (#3811), and so does a host with no recorded
+    unavailability. */
+const RESTART_CUT_STAGE_HOLD_MS = 2 * 60_000;
+
+async function restartCutHoldsStageRecovery(attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
   if (!attempt.conversationId || !ports.conversationRestartCutHeld?.(attempt.conversationId)) return false;
+  if (await restartCutHoldExpired(attempt, ports)) return false;
   ports.scheduleTick?.(1_000);
   return true;
+}
+
+async function restartCutHoldExpired(attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
+  if (!attempt.conversationId) return false;
+  const now = unixMs(ports.now());
+  const unavailableSince = await ports.conversationHostUnavailableSince?.(attempt.conversationId).catch(() => undefined);
+  if (!unavailableSince || now - unixMs(unavailableSince) < RESTART_CUT_STAGE_HOLD_MS) return false;
+  const host = await ports.conversationHostProcess?.(attempt.conversationId).catch(() => null);
+  if (host?.state === "gone") return true;
+  if (!attempt.agentPath) return false;
+  const durable = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, undefined, attempt.startedAt)
+    .catch(() => null);
+  const newest = durable ? durable.lastRecordAt ?? durable.message?.ts ?? null : null;
+  return newest !== null && now - newest >= RESTART_CUT_STAGE_HOLD_MS;
 }
 
 /** What the cut attempt last said, for the replacement's first message: its
@@ -8324,7 +8352,7 @@ async function continueRestoredClaudeStage(
   const final = durable?.turn === "terminal" && durable.message && durable.message.ts > unixMs(attemptEvidenceFloor(attempt))
     && parsePipelineStageVerdict(durable.message.text);
   if (final && "verdict" in final) return false;
-  if (restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports)) return true;
+  if (await restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports)) return true;
   if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
   const provider = durable?.turn === "terminal" && durable.terminalProviderMessage;
   if (provider && classifyProviderCondition("claude", provider.errorClass, provider.text).kind !== "turn_cut") return false;
@@ -8424,7 +8452,7 @@ async function continueRestoredClaudeStage(
     const latestActive = await ports.conversationAgentActive(conversationId);
     if (!current() || await operatorStopped()) return false;
     const deployCut = await deployCutOf(attempt, ports);
-    return current() && !restartCutHoldsStageRecovery(attempt, ports)
+    return current() && !await restartCutHoldsStageRecovery(attempt, ports)
       && !deployCutHoldsAttempt(deployCut, ports)
       && !ports.conversationDeliveryOutstanding?.(conversationId)
       && (latestActive !== true || !!latestInterrupted)
