@@ -2695,6 +2695,45 @@ test.skipIf(process.platform !== "linux")("the Viewer records the publication pr
   }
 }, 60_000);
 
+for (const viewerPool of ["unset", "absolute"] as const) {
+  test.skipIf(process.platform !== "linux")(`publication commands keep the gate pool their exec environment supplies: Viewer pool ${viewerPool}`, async () => {
+    const box = await publishSandbox();
+    const portPool = fs.mkdtempSync(path.join(os.tmpdir(), "llv-publication-port-pool-"));
+    const viewerLocks = path.join(box.root, "viewer-locks");
+    const inheritedLock = process.env.LLV_GATE_LOCK_DIR;
+    const seen: Array<{ step: string; pool: string | undefined }> = [];
+    try {
+      if (viewerPool === "unset") delete process.env.LLV_GATE_LOCK_DIR;
+      else process.env.LLV_GATE_LOCK_DIR = viewerLocks;
+      const scripts = path.join(box.subject.worktreeDir, "scripts");
+      fs.mkdirSync(scripts);
+      fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
+      fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1, publicationRunnerRoute: 1 }));
+      const head = await box.commit("change.txt", "accepted work\n");
+      // Like a test harness or a host adapter, this port resolves each
+      // command's environment from its own base and lays the overrides on top.
+      const base: NodeJS.ProcessEnv = { ...process.env, LLV_GATE_LOCK_DIR: portPool };
+      const exec: ExecPort = async (command, args, cwd, env, options) => {
+        const resolved = { ...base, ...env };
+        if (args[0] === "scripts/local-gate.ts" && args[2] === "--publication-prepare") {
+          seen.push({ step: "prepare", pool: resolved.LLV_GATE_LOCK_DIR });
+          writePublicationCheckReceipt(resolved.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(resolved), "a".repeat(64), {}, 1, 1);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (command === "git" && args[0] === "push") seen.push({ step: "push", pool: resolved.LLV_GATE_LOCK_DIR });
+        return realExec(command, args, cwd, resolved, options);
+      };
+      expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head })).toMatchObject({ ok: true, sha: head });
+      expect(seen).toEqual([{ step: "prepare", pool: portPool }, { step: "push", pool: portPool }]);
+    } finally {
+      if (inheritedLock === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+      else process.env.LLV_GATE_LOCK_DIR = inheritedLock;
+      fs.rmSync(portPool, { recursive: true, force: true });
+      fs.rmSync(box.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
 test.skipIf(process.platform !== "linux")("capability 3 scopes a cold shared dependency install under in-image Bun", async () => {
   const { setCpuPortsForTests } = await import("@/lib/runtime/cpuPlacement");
   const box = await publishSandbox();

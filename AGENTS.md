@@ -329,10 +329,12 @@ after.
 **Both halves run on every PR into main and nightly on main**, under the pin
 read from the Dockerfile. CI dispatch also runs both unless
 `native_queue_campaign` is enabled. The stable `runtime-gate` context waits
-for `bun-runtime` and native Codex on the newest reviewed pin for ordinary PRs.
-For `batch/*` PRs into main, nightly runs, main pushes and dispatches without
-that campaign, it waits for `bun-runtime` and the full three-version native
-Codex window. Locally they run
+for `runtime-controls` (the checks that need no build, including the host
+rehearsal), `bun-runtime` (one Viewer build, then its package, README and serve
+checks at once) and three native Codex shards on the newest reviewed pin for
+ordinary PRs. For `batch/*` PRs into main, nightly runs, main pushes and
+dispatches without that campaign, the native shards cover the full
+three-version window. Locally they run
 when `Dockerfile`, `src/runtime-host/**` or `bin/**` changes. After this workflow lands, the seat
 adds `runtime-gate` to main branch protection; older PRs need a new push or reopen.
 `scripts/verify-viewer-runtime.ts` loads every compiled
