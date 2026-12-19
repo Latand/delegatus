@@ -28,6 +28,12 @@ export class BoardEncoder {
   private bases = new MeasuredCache<string, Base>("bases", "boardEncoding", entry => entry.bytes, "encoded-json");
   constructor(private limits = { scopes: 4, bytes: 96 * 1024 * 1024, ageMs: 120_000 }) {}
 
+  /** Whether `encode` would find this scope's base at `etag` without reading it. */
+  holds(scope: string, epoch: string, etag: string, now = Date.now()): boolean {
+    const entry = this.bases.get(JSON.stringify([epoch, scope]));
+    return entry !== undefined && entry.etag === etag && now - entry.at < this.limits.ageMs;
+  }
+
   encode(scope: string, epoch: string, data: Json, now = Date.now(), certified?: { etag: string; readBody: () => string }) {
     for (const [key, entry] of this.bases) if (now - entry.at >= this.limits.ageMs) this.bases.delete(key);
     const key = JSON.stringify([epoch, scope]);

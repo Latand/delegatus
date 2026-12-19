@@ -1,22 +1,29 @@
-// Pre-push privacy parents retain remote dispatch and local fallback.
+// A pre-push hook never consults the SSH runner's client, reachable or not, so
+// none of its checks can fall back here silently from there. Without a
+// "dgRun" setting every check runs here; with one, "types" goes to the test
+// machine through dg-run (scripts/local-gate.runner.test.ts).
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
+import { effectiveTestRunnerCap } from "../gate-test-slots";
 import { git, makeHarness, testFile, type Harness } from "./harness.fixture";
 
-const linux = process.platform === "linux";
+// Each case runs a whole pre-push hook, which starts its own test runner. Inside
+// a publication hook this file holds the only runner slot reserved for it, so
+// the cases run in direct file checks and nightly CI, like other process
+// fixtures that need an additional runner.
+const canRunHook = process.platform === "linux" && effectiveTestRunnerCap(process.env) > 0;
 const E2E_TIMEOUT = 240_000;
 const harnesses: Harness[] = [];
 afterEach(() => { for (const h of harnesses.splice(0)) h.cleanup(); });
 function harness(): Harness { const h = makeHarness(); harnesses.push(h); return h; }
 const remoteRuns = (h: Harness) => h.calls().filter(call => call.command.includes("serve.ts run"));
-const RUNNING = /^gate-runner: running on the gate runner \(run [0-9a-f]{12}, tree [0-9a-f]{12}\)$/m;
 
 for (const argv of [
   ["bun", "scripts/local-gate.ts", "pre-push"],
   ["bash", ".githooks/pre-push"],
   ["./.githooks/pre-push"],
-]) for (const reachable of [true, false]) test.if(linux)(`a wrapped privacy parent ${reachable ? "dispatches its checks remotely" : "announces local fallback"}: ${argv.join(" ")}`, () => {
+]) for (const reachable of [true, false]) test.if(canRunHook)(`a pre-push hook keeps its checks off the SSH runner ${reachable ? "it can reach" : "it cannot reach"}: ${argv.join(" ")}`, () => {
   const h = harness();
   if (!reachable) h.settings({ failProbe: true });
   const file = testFile(h, "parent.test.ts", `test("one", () => expect(1).toBe(1));`);
@@ -33,10 +40,11 @@ for (const argv of [
   fs.appendFileSync(path.join(h.fixture, file), "\n// Changed input.\n");
   const result = h.run(argv);
   expect(result.code, result.stderr).toBe(0);
-  if (reachable) expect(result.stderr).toMatch(RUNNING);
-  else expect(result.stderr).toContain("gate-runner: running here: the runner is unavailable:");
-  expect(result.stdout).toContain("PRIVACY GATE: PASS");
+  expect(result.stderr).not.toMatch(/^gate-runner: /m);
+  // The hook reports each step's output on its standard error.
+  expect(result.stderr).toContain("PRIVACY GATE: PASS");
   expect(result.stderr).toContain("pre-push: types: passed");
   expect(result.stderr).toContain("pre-push: touched tests: passed");
-  expect(remoteRuns(h)).toHaveLength(reachable ? 1 : 0);
+  expect(result.stderr).toContain("pre-push: eslint: passed");
+  expect(remoteRuns(h)).toHaveLength(0);
 }, E2E_TIMEOUT);

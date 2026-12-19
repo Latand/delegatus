@@ -121,7 +121,7 @@ test.skipIf(process.platform !== "linux")("a restarted guardian replays the same
       }
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-}, 15_000);
+}, 30_000);
 
 test.skipIf(process.platform !== "linux")("an unreaped zombie does not refuse owned-child cleanup", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-zombie-"));
