@@ -116,7 +116,7 @@ const openChat = async (section: HTMLElement, chatId: string) => {
 };
 const switchOf = (section: HTMLElement) => section.querySelector<HTMLButtonElement>("[data-telegram-chat-switch]")!;
 const fieldFor = (section: HTMLElement, title: string) =>
-  section.querySelector<HTMLInputElement>(`input[aria-label="Alias agents use: ${title}"]`);
+  section.querySelector<HTMLInputElement>(`input[aria-label="Chat name for agents (optional): ${title}"]`);
 const openFolders = async (section: HTMLElement) => {
   await act(async () => section.querySelector<HTMLButtonElement>('[data-telegram-folders-row] [data-settings-row="link"]')!.click());
 };
@@ -154,28 +154,38 @@ async function tapAfterTyping(input: HTMLInputElement, button: HTMLButtonElement
   await act(async () => button.click());
 }
 
-test("switching on a chat with no alias adopts the suggested one in a single save", async () => {
+test("switching on a chat with no alias is one save with no alias, and no name row or hint stands in the way", async () => {
   const { saves, section } = await mount();
   await openChat(section, "700000303");
-  /* Off and suggestible: no field to fill. */
   expect(fieldFor(section, "Person A")).toBeNull();
+  expect(section.textContent).not.toContain("Only agents use it");
   const button = switchOf(section);
   expect(button.disabled).toBe(false);
   await act(async () => button.click());
-  expect(saves).toEqual([["700000303", "person-a", true]]);
+  expect(saves).toEqual([["700000303", "", true]]);
 });
 
-test("an alias typed for a chat that suggests none, then the switch, is one save that allows posting", async () => {
+test("a chat whose title suggests nothing switches on the same way, with its switch enabled", async () => {
   const { saves, section } = await mount();
   await openChat(section, "-1000000000505");
-  const input = fieldFor(section, "Реліз")!;
+  expect(fieldFor(section, "Реліз")).toBeNull();
   const button = switchOf(section);
-  expect(button.disabled).toBe(true);
-  expect(section.textContent).toContain("Set an alias to allow posting");
-  await type(input, "Release");
   expect(button.disabled).toBe(false);
-  await tapAfterTyping(input, button);
-  expect(saves).toEqual([["-1000000000505", "release", true]]);
+  expect(section.textContent).not.toContain("Set an alias to allow posting");
+  await act(async () => button.click());
+  expect(saves).toEqual([["-1000000000505", "", true]]);
+});
+
+test("the name row of an allowed chat is optional, explains itself, and clearing it asks for a new name with posting still on", async () => {
+  const { saves, section } = await mount();
+  await openChat(section, "-1000000000101");
+  const input = fieldFor(section, "Team Reports")!;
+  expect(section.textContent).toContain("Only agents use it to address the chat; nobody in Telegram sees it.");
+  await type(input, "");
+  await act(async () => {
+    input.dispatchEvent(new dom.FocusEvent("focusout", { bubbles: true }) as unknown as Event);
+  });
+  expect(saves).toEqual([["-1000000000101", "", true]]);
 });
 
 test("renaming an allowed chat and switching it off is one save carrying both", async () => {
@@ -263,13 +273,11 @@ test("a chat's posting switch flips at once, only that chat waits, a second tap 
   try {
     await openChat(live.section, "-1000000000505");
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("false");
-    const field = fieldFor(live.section, "Реліз")!;
-    await type(field, "release");
-    await tapAfterTyping(field, switchOf(live.section));
+    await act(async () => switchOf(live.section).click());
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("true");
     expect(switchOf(live.section).disabled).toBe(true);
     await act(async () => switchOf(live.section).click());
-    expect(live.posts).toEqual([{ action: "chat", chatId: "-1000000000505", alias: "release", postAllowed: true }]);
+    expect(live.posts).toEqual([{ action: "chat", chatId: "-1000000000505", alias: "", postAllowed: true }]);
     /* Another chat's page does not wait. */
     await goBack(live.section);
     await openChat(live.section, "-1000000000101");
@@ -278,9 +286,9 @@ test("a chat's posting switch flips at once, only that chat waits, a second tap 
     await openChat(live.section, "-1000000000505");
     await live.answer(Response.json({ code: "alias_taken" }, { status: 409 }));
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("false");
-    /* The field returns to the stored (empty) alias, so the switch waits for one again. */
-    expect(fieldFor(live.section, "Реліз")!.value).toBe("");
-    expect(fieldFor(live.section, "Реліз")!.disabled).toBe(false);
+    /* Nothing is stored, so no name row is drawn and the switch is free to try again. */
+    expect(fieldFor(live.section, "Реліз")).toBeNull();
+    expect(switchOf(live.section).disabled).toBe(false);
     expect(live.section.textContent).toContain("Another chat already uses that alias.");
   } finally { live.restore(); }
 });
@@ -381,9 +389,7 @@ for (const order of ["the other chat answers first", "the refusal answers first"
       await act(async () => switchOf(section).click());
       await goBack(section);
       await openChat(section, RELEASE);
-      const field = fieldFor(section, "Реліз")!;
-      await type(field, "release");
-      await tapAfterTyping(field, switchOf(section));
+      await act(async () => switchOf(section).click());
       expect(await checks()).toEqual(["false", "true"]);
       expect(posts.map((post) => post.chatId)).toEqual(["-1000000000101", "-1000000000505"]);
       const releaseStored = { ...status, chats: status.chats.map((entry) => (entry.chatId === "-1000000000505" ? { ...entry, alias: "release", postAllowed: true, postable: true } : entry)) };

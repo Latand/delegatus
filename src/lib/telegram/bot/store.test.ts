@@ -270,7 +270,7 @@ test("since bounds the page inclusively, and maxChars truncates with a flag", ()
   expect(page.messages[0]).toMatchObject({ messageId: 2, text: "a".repeat(20), truncated: true });
 });
 
-test("aliases are lowercase and unique, and clearing one turns posting off", () => {
+test("aliases are lowercase and unique, and clearing one with posting off removes it", () => {
   store.applyUpdates([update({ message: message(TEAM, 1, T0) }), update({ message: message(OLD_GROUP, 1, T0) })], NOW);
   expect(store.setChatSettings(String(TEAM.id), { alias: "Team-Reports", postAllowed: true })).toBe("ok");
   expect(store.resolveChat("TEAM-reports")).toMatchObject({ chatId: String(TEAM.id), alias: "team-reports", postAllowed: true });
@@ -281,8 +281,35 @@ test("aliases are lowercase and unique, and clearing one turns posting off", () 
   expect(store.setChatSettings(String(OLD_GROUP.id), { alias: "2026", postAllowed: false })).toBe("alias_invalid");
   expect(store.setChatSettings(String(OLD_GROUP.id), { alias: "q3-2026", postAllowed: false })).toBe("ok");
   expect(store.setChatSettings("-42", { alias: "ghost", postAllowed: true })).toBe("chat_unknown");
-  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: false })).toBe("ok");
   expect(store.chat(String(TEAM.id))).toMatchObject({ alias: null, postAllowed: false });
+});
+
+test("posting switched on with no alias assigns one from the title, numbered while taken", () => {
+  const OTHER = { id: -500000303, type: "group", title: "Team Reports" };
+  const NO_LATIN = { id: -500000404, type: "group", title: "Реліз" };
+  store.applyUpdates([update({ message: message(TEAM, 1, T0) }), update({ message: message(OTHER, 1, T0) }), update({ message: message(NO_LATIN, 1, T0) })], NOW);
+  expect(store.setChatSettings(String(TEAM.id), { alias: null, postAllowed: true })).toBe("ok");
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: "team-reports", postAllowed: true });
+  /* The same title: the suggestion is taken, so a number follows. */
+  expect(store.setChatSettings(String(OTHER.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(String(OTHER.id))).toMatchObject({ alias: "team-reports-2", postAllowed: true });
+  /* A title that suggests nothing falls back to the chat id's tail. */
+  expect(store.setChatSettings(String(NO_LATIN.id), { alias: null, postAllowed: true })).toBe("ok");
+  expect(store.chat(String(NO_LATIN.id))).toMatchObject({ alias: "chat-500404", postAllowed: true });
+  expect(store.resolveChat("chat-500404")?.chatId).toBe(String(NO_LATIN.id));
+});
+
+test("clearing the alias while posting is on names the chat again and keeps posting on; other chats keep what they have", () => {
+  store.applyUpdates([update({ message: message(TEAM, 1, T0) }), update({ message: message(OLD_GROUP, 1, T0) })], NOW);
+  expect(store.setChatSettings(String(TEAM.id), { alias: "weekly", postAllowed: true })).toBe("ok");
+  expect(store.setChatSettings(String(OLD_GROUP.id), { alias: "old-one", postAllowed: true })).toBe("ok");
+  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: "team-reports", postAllowed: true });
+  expect(store.chat(String(OLD_GROUP.id))).toMatchObject({ alias: "old-one", postAllowed: true });
+  /* Unchanged chats are not renamed when someone else's switch is turned on. */
+  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: "team-reports", postAllowed: true });
 });
 
 test("a send key is claimed once; a failed attempt can be claimed again", () => {

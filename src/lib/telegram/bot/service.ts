@@ -292,7 +292,7 @@ function postRefusal(chat: ChatRow): { code: TelegramBotErrorCode; reason: strin
   if (!chat.alias || !chat.postAllowed) {
     return {
       code: "chat_not_allowed",
-      reason: `the operator has not allowed posting to ${chat.title}; ask them to allow it in the Telegram panel (a chat needs an alias and "Agents may post" switched on)`,
+      reason: `the operator has not allowed posting to ${chat.title}; ask them to switch "Agents may post" on for it in the Telegram panel`,
     };
   }
   return null;
