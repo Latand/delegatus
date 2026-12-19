@@ -1465,7 +1465,7 @@ test("hard cap kills the child and completes failed hard_cap", async () => {
 });
 
 
-test("relay advertises zero capacity and starts no answer child during drain, then admits after release", async () => {
+test("a drain holds a claimed answer without a child while its slot stays advertised, then admits after release", async () => {
   const { drainFile, writeDrain, releaseDrain } = await import("@/lib/selfUpdate/drain");
   const marker = path.join(root, "drain-child-marker");
   const command = stub(`const a=process.argv; await Bun.stdin.text(); await Bun.write(${JSON.stringify(marker)}, "launched"); await Bun.write(a[a.indexOf('--output-last-message')+1], JSON.stringify({action:'reply', text:'Done', reply_to:'m1'}));`);
@@ -1481,7 +1481,7 @@ test("relay advertises zero capacity and starts no answer child during drain, th
     const pending = runClaimedRequest(paired, request, undefined, { command });
     await Bun.sleep(100);
     expect(fs.existsSync(marker)).toBe(false); expect(readRunLedger().runs).toEqual([]);
-    expect(advertisedSlots(paired)).toEqual([{ target_id: "target_1", free: 0 }]);
+    expect(advertisedSlots(paired)).toEqual([{ target_id: "target_1", free: 1 }]);
     releaseDrain(drainFile(), "relay-hold");
     expect(advertisedSlots(paired)).toEqual([{ target_id: "target_1", free: 1 }]);
     expect(await pending).toMatchObject({ outcome: "answered" });

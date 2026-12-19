@@ -1451,6 +1451,9 @@ export async function registerViewerRuntime(): Promise<void> {
       },
       startControllers: async () => {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
+        // A launcher stop (SIGTERM) skips demotion; held relay requests still get their busy answer.
+        try { (await import("@/lib/externalRelay/poller")).installExternalRelayExitRelease(); }
+        catch (error) { console.error("[external relay] exit release unavailable", error instanceof Error ? error.name : "unknown"); }
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
         startProfileTicks();
@@ -1525,10 +1528,8 @@ export async function registerViewerRuntime(): Promise<void> {
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {
-        const relays = await import("@/lib/externalRelay/poller");
-        relays.stopExternalRelayPollers();
-        const { declineHeldRelayRequests } = await import("@/lib/externalRelay/hold");
-        await declineHeldRelayRequests(5000);
+        // Holds and claims still on the wire end busy with the reason before demotion continues.
+        await (await import("@/lib/externalRelay/poller")).releaseExternalRelay(5000);
       } catch (error) {
         console.error("[external relay] poller stop failed", error instanceof Error ? error.name : "unknown");
       }
