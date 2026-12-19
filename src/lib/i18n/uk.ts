@@ -3944,6 +3944,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "pipelineBlock.mergeReason.changesRequested": "ревʼюер запросив зміни",
   "pipelineBlock.mergeReason.reviewRequired": "захист гілки вимагає схвального ревʼю",
   "pipelineBlock.mergeReason.protection": "захист гілки вимагає чогось іншого",
+  "pipelineBlock.mergeReason.batchLanding": "цей PR вливається в пакетному злитті",
+  "pipelineBlock.mergeReason.batchLandingUnknown": "пакетне злиття зупинилося; Delegatus перевіряє, чи воно влилося",
   "pipelineBlock.mergeReason.pending": "Очікуємо на обов’язкові перевірки · {names}",
   "pipelineBlock.mergeReason.check": "перевірка {name} провалилась",
   "pipelineBlock.mergeReason.refusedMerge": "GitHub відмовив у мерджі: {message}",

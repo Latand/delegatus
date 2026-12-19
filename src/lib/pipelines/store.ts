@@ -24,7 +24,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pipelineHasPullRequest } from "@/lib/forge/resolve";
 import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
-import { deliveryLandingIdentity, landingKeys, type LandingIdentity } from "@/lib/forge/landingIdentity";
+import { deliveryLandingIdentity, landingKeys, type BatchLandingLease, type LandingIdentity } from "@/lib/forge/landingIdentity";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
@@ -1239,23 +1239,35 @@ export async function withProvisioningCheckpoint<R>(operation: (tx: StateBounded
 }
 
 export class DeliveryLandingReserved extends Error {
-  constructor(laneId?: string) {
-    super(`PR merge is in flight${laneId ? ` in lane ${laneId}` : ""}; Delegatus could not claim the delivery branch`);
+  constructor(laneId?: string, batch?: number | null) {
+    const where = laneId ? ` in lane ${laneId}` : batch !== undefined ? ` in a batch merge${batch ? ` (batch PR #${batch})` : ""}` : "";
+    super(`PR merge is in flight${where}; Delegatus could not claim the delivery branch`);
   }
 }
 
 /** The legacy task-claim caller already holds the pipeline writer lease. */
-export function deliveryLandingRefusal(target: PipelineDeliveryTarget, tx?: StateBoundedTransaction<Pipeline>): DeliveryLandingReserved | null {
+export function deliveryLandingRefusal(target: PipelineDeliveryTarget, tx?: StateBoundedTransaction<Pipeline>, nowMs = Date.now()): DeliveryLandingReserved | null {
   const identity = deliveryLandingIdentity(target);
-  if (!tx) return pipelineStore().deliveryLandingConflict(identity) ? new DeliveryLandingReserved() : null;
+  if (!tx) return pipelineStore().deliveryLandingConflict(identity, nowMs) ? new DeliveryLandingReserved() : null;
   const direct = tx.activeDirectMerge(identity);
-  return direct || tx.batchLandingConflict(identity) ? new DeliveryLandingReserved(direct?.id) : null;
+  if (direct) return new DeliveryLandingReserved(direct.id);
+  const batch = tx.batchLandingConflict(identity, nowMs);
+  return batch ? new DeliveryLandingReserved(undefined, batch.batch) : null;
 }
 
-/** The Viewer writes these keys alongside delivery admission. The CLI keeps
- * the reservation id and reconciles the exact batch outside the lease. */
+export type BatchLandingOptions = {
+  /** The batch PR's number, which the sweep reads to settle an expired intent. */
+  batch?: number | null;
+  assertAuthority?: () => void;
+  deadline?: number;
+  now?: number;
+};
+
+/** The Viewer writes these keys alongside delivery admission, under a
+ * server-side admission lease. The CLI keeps the reservation id, records its
+ * merge intent before the merge request, and releases after the landing. */
 export function reserveBatchLanding(id: string, repository: string, members: readonly LandingIdentity[],
-  assertAuthority: () => void = () => {}, deadline = Infinity): Promise<string | null> {
+  { batch = null, assertAuthority = () => {}, deadline = Infinity, now }: BatchLandingOptions = {}): Promise<string | null> {
   return withDeliveryMutationAsync(tx => {
     assertAuthority();
     if (performance.now() >= deadline) return "Batch landing admission deadline expired";
@@ -1267,14 +1279,37 @@ export function reserveBatchLanding(id: string, repository: string, members: rea
     }
     if (performance.now() >= deadline) return "Batch landing admission deadline expired";
     const keys = [...new Set(members.flatMap(landingKeys))].sort();
-    return tx.reserveBatchLanding(id, repository, keys) ? null : "Batch held: a landing reservation overlaps this batch";
+    return tx.reserveBatchLanding(id, repository, keys, batch, now ?? Date.now()) ? null : "Batch held: a landing reservation overlaps this batch";
   }, 4096, deadline);
+}
+
+/** The merger's merge intent, accepted only inside the admission lease. Past
+ * it the reservation holds nothing and the merger must not send the merge. */
+export function markBatchLandingIntent(id: string, repository: string,
+  { assertAuthority = () => {}, now }: Pick<BatchLandingOptions, "assertAuthority" | "now"> = {}): Promise<{ expiresAt: number } | string> {
+  return withDeliveryMutationAsync(tx => {
+    assertAuthority();
+    return tx.markBatchLandingIntent(id, repository, now ?? Date.now());
+  });
 }
 
 export function releaseBatchLanding(id: string, repository: string, assertAuthority: () => void = () => {}): Promise<void> {
   return withDeliveryMutationAsync(tx => {
     assertAuthority();
     tx.releaseBatchLanding(id, repository);
+  });
+}
+
+/** Reservations whose server-side lease has ended, for the sweep and the operator. */
+export async function expiredBatchLandings(nowMs: number, limit = 8): Promise<BatchLandingLease[]> {
+  return pipelineStore().expiredBatchLandings(nowMs, limit);
+}
+
+/** Drops a reservation only while its lease is still over at `nowMs`. */
+export function releaseExpiredBatchLanding(id: string, repository: string, nowMs: number, assertAuthority: () => void = () => {}): Promise<number> {
+  return withDeliveryMutationAsync(tx => {
+    assertAuthority();
+    return tx.releaseBatchLanding(id, repository, nowMs);
   });
 }
 

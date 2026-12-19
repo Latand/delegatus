@@ -246,7 +246,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   };
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, "https://github.com/example/fixture.git"]);
   const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {}, undefined, {
-    reserve: async () => {}, release: async () => {},
+    reserve: async () => {}, intent: async () => ({ expiresAt: Date.now() + 15 * 60_000 }), release: async () => {},
   });
   return { ...f, batch, calls, commands, forge, votes, evidence, saveLanes, setBatchBase: (base: string) => { batchBase = base; } };
 }

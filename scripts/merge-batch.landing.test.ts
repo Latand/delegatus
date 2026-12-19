@@ -682,6 +682,7 @@ test("admission holds every original and the batch until an exact result arrives
       events.push("reserve");
       if (active) throw new Error("active delivery");
     },
+    async intent() { events.push("intent"); return { expiresAt: Date.now() + 15 * 60_000 }; },
     async release() { events.push("release"); },
   });
   await expect(batch.land()).rejects.toThrow("active delivery");
@@ -694,7 +695,24 @@ test("admission holds every original and the batch until an exact result arrives
   writeFileSync(batch.stateFile, JSON.stringify(state));
   await batch.land();
   expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
-  expect(events).toEqual(["reserve", "release", "reserve", "release"]);
+  expect(events).toEqual(["reserve", "release", "reserve", "intent", "release"]);
+}, 30000);
+
+test("a merger whose lease is too short to send the merge releases and merges nothing", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "one.txt", "ready");
+  await f.batch.build(`12@${head}`);
+  const events: string[] = [];
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, f.batch.gh, async () => {}, undefined, {
+    async reserve(_, __, number) { events.push(`reserve ${number}`); },
+    async intent() { events.push("intent"); return { expiresAt: Date.now() + 60_000 }; },
+    async release() { events.push("release"); },
+  });
+  await expect(batch.land()).rejects.toThrow("lease is too short");
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+  expect(events).toEqual(["reserve 99", "intent", "release"]);
+  expect(batch.read().mergeIntent).toBeUndefined();
+  expect(batch.read().landingReservation).toBeUndefined();
 }, 30000);
 
 const fixtureUuid = (ordinal: number) => `00000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
@@ -772,7 +790,7 @@ async function landWithSandboxedMerger(f: ReturnType<typeof landingFixture>, kin
     const spawnProbe = Bun.spawn([process.execPath, "-e", `
       const {viewerLandingAdmission} = await import("./scripts/merge-batch.ts");
       const {id, repository, targets} = JSON.parse(process.env.FIXTURE_RESERVATION);
-      try { await viewerLandingAdmission().reserve({id, repository, admitUntil: Date.now() + 15000}, targets); }
+      try { await viewerLandingAdmission().reserve({id, repository, admitUntil: Date.now() + 15000}, targets, 99); }
       catch (error) { console.log(error.message); process.exit(23); }
     `], { env: { ...childEnv, FIXTURE_RESERVATION: JSON.stringify({
       id: fixtureUuid(3), repository,
@@ -825,7 +843,7 @@ async function landWithSandboxedMerger(f: ReturnType<typeof landingFixture>, kin
       await Promise.race([dispatched.promise, landing.then(() => { throw new Error("Batch merge did not dispatch"); })]);
       const deadline = performance.now() + 2000;
       await expect(createPipelineWithDelivery(draft(`during-${ownerId}`), target, false, { admissionDeadline: deadline }))
-        .rejects.toThrow("merge is in flight");
+        .rejects.toThrow("PR merge is in flight in a batch merge (batch PR #99)");
       expect((await createPipelineWithDelivery(draft(`other-${ownerId}`), { ...target, pr: 13, branch: "refs/heads/peer" },
         false, { admissionDeadline: deadline })).delivery?.disposition).toBe("owner");
     } finally {
@@ -848,6 +866,7 @@ test("an unknown batch merge retains its reservation and only reconciles on rest
   let dispatches = 0;
   const admission: merger.LandingAdmission = {
     reserve: async ({ id }) => { held.add(id); },
+    intent: async () => ({ expiresAt: Date.now() + 15 * 60_000 }),
     release: async ({ id }) => { held.delete(id); },
   };
   const gh = async (args: string[]) => {

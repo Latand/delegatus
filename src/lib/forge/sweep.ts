@@ -227,9 +227,9 @@ async function readRepository(repository: string, entry: ForgeRepositoryEntry | 
   let rows: SweptRow[] | null = null;
   let complete = false;
   let full = false;
-  /* An entry cached before head commits were read is read in full once, so
-     the merged PRs it already holds gain theirs. */
-  if (entry?.completeSince && entry.lastSweepAt && entry.headRefOids) {
+  /* An entry cached before head commits or base branches were read is read
+     in full once, so the merged PRs it already holds gain theirs. */
+  if (entry?.completeSince && entry.lastSweepAt && entry.headRefOids && entry.baseRefNames) {
     const page = await list(["--limit", String(FORGE_PAGE_LIMIT), "--search", "sort:updated-desc"]);
     if (!Array.isArray(page)) return page;
     const oldest = Math.min(...page.map((row) => ms(row.updatedAt)).filter(Number.isFinite));
@@ -308,7 +308,10 @@ function applyOutcome(entry: ForgeRepositoryEntry, outcome: RepositoryOutcome, s
   for (const number of outcome.issues) entry.issues[String(number)] = { checkedAt: startedAt };
   if (outcome.canonical) entry.canonical = outcome.canonical;
   if (outcome.complete) entry.completeSince = entry.completeSince ?? startedAt;
-  if (outcome.full) entry.headRefOids = true;
+  if (outcome.full) {
+    entry.headRefOids = true;
+    entry.baseRefNames = true;
+  }
   entry.lastSweepAt = startedAt;
 }
 

@@ -89,6 +89,10 @@ export type ForgeRepositoryEntry = {
   /** A full read since `headRefOid` was added has run, so every merged PR in
       `prs` carries its head commit. An entry without it is read in full once. */
   headRefOids?: true;
+  /** A full read since `baseRefName` was added has run, so every merged PR in
+      `prs` carries the branch it merged into. An entry without it is read in
+      full once, as for `headRefOids`. */
+  baseRefNames?: true;
 };
 
 export type ForgeCacheFile = {
@@ -139,6 +143,7 @@ function validEntry(value: unknown): ForgeRepositoryEntry | null {
     ...(proposals ? { proposals } : {}),
     issues: entry.issues && typeof entry.issues === "object" && !Array.isArray(entry.issues) ? { ...entry.issues } : {},
     ...(entry.headRefOids === true ? { headRefOids: true as const } : {}),
+    ...(entry.baseRefNames === true ? { baseRefNames: true as const } : {}),
   };
 }
 
@@ -186,6 +191,7 @@ function repositoryRecord(entry: ForgeRepositoryEntry): RepositoryRecord {
     lastAttemptAt: entry.lastAttemptAt,
     lastError: entry.lastError,
     ...(entry.headRefOids === true ? { headRefOids: true as const } : {}),
+    ...(entry.baseRefNames === true ? { baseRefNames: true as const } : {}),
   };
 }
 

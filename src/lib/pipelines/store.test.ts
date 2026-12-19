@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { isEffectiveRole, archiveSettledPipelines, buildPipeline, checkpointPipelineRollbackMirrorsForDemotion, findPipelineRecord, loadPipelinesForStartup, loadPipelinesForRetirement, pipelineGraphError, loadArchivedPipelines, loadArchivedPipelinesForOwnership, archivedPipelinesRevision, loadPipelines, PIPELINES_SCHEMA_VERSION, savePipelines, withPipelineMutation, withPipelineStartupAdmission, pipelineTaskBindingSource } from "./store";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
-import { createPipelineWithDelivery, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, releaseBatchLanding, reserveBatchLanding, withDeliveryMutation } from "./store";
+import { createPipelineWithDelivery, deliveryOwnerError, expiredBatchLandings, markBatchLandingIntent, pipelineDeliveryLookup, releaseExpiredBatchLanding, takeoverPipelineDelivery, releaseBatchLanding, reserveBatchLanding, withDeliveryMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { stageVerdictFrom } from "./verdict";
 
@@ -387,6 +387,27 @@ test("durable batch reservations hold only matching admissions and survive a sep
   expect(await reserveBatchLanding("competing-batch", repository, [identity])).toContain("overlaps");
   await releaseBatchLanding(id, repository);
   expect((await createPipelineWithDelivery(deliveryFixture("after-landing"), target)).delivery?.disposition).toBe("owner");
+}));
+
+test("a batch reservation without a merge intent is reclaimable once its server-side lease ends", async () => isolatedDelivery(async () => {
+  const { BATCH_LANDING_ADMISSION_MS, BATCH_LANDING_INTENT_MS } = await import("@/lib/forge/landingIdentity");
+  const repository = "acme/widgets";
+  const identity = { prNumber: 637, prRepository: repository, headRepository: repository, branch: deliveryTarget.branch };
+  const reservedAt = Date.parse("2026-07-01T00:00:00.000Z");
+  expect(await reserveBatchLanding("stopped-merger", repository, [identity], { batch: 99, now: reservedAt })).toBeNull();
+  /* Inside the lease the keys hold; past it a competing reservation takes them. */
+  expect(await reserveBatchLanding("next-merger", repository, [identity], { batch: 100, now: reservedAt + BATCH_LANDING_ADMISSION_MS - 1 })).toContain("overlaps");
+  expect(await reserveBatchLanding("next-merger", repository, [identity], { batch: 100, now: reservedAt + BATCH_LANDING_ADMISSION_MS })).toBeNull();
+  expect(await markBatchLandingIntent("stopped-merger", repository, { now: reservedAt + BATCH_LANDING_ADMISSION_MS })).toBe("Batch landing reservation is gone");
+  /* An intent recorded in time holds past its lease until reconciled. */
+  const intentAt = reservedAt + BATCH_LANDING_ADMISSION_MS + 1;
+  expect(await markBatchLandingIntent("next-merger", repository, { now: intentAt })).toEqual({ expiresAt: intentAt + BATCH_LANDING_INTENT_MS });
+  expect(await reserveBatchLanding("third-merger", repository, [identity], { batch: 101, now: intentAt + 2 * BATCH_LANDING_INTENT_MS })).toContain("overlaps");
+  expect(await expiredBatchLandings(intentAt + BATCH_LANDING_INTENT_MS)).toEqual([{ reservation: "next-merger", repository, batch: 100, intent: true, expiresAt: intentAt + BATCH_LANDING_INTENT_MS }]);
+  expect(await releaseExpiredBatchLanding("next-merger", repository, intentAt + BATCH_LANDING_INTENT_MS - 1)).toBe(0);
+  expect(await releaseExpiredBatchLanding("next-merger", repository, intentAt + BATCH_LANDING_INTENT_MS)).toBeGreaterThan(0);
+  expect(await reserveBatchLanding("third-merger", repository, [identity], { batch: 101, now: intentAt + 2 * BATCH_LANDING_INTENT_MS })).toBeNull();
+  await releaseBatchLanding("third-merger", repository);
 }));
 
 test("a queued delivery outlasts a landing reservation while its peer is admitted", async () => isolatedDelivery(async () => {

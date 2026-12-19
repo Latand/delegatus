@@ -3962,6 +3962,8 @@ export const en = {
   "pipelineBlock.mergeReason.changesRequested": "a reviewer requested changes",
   "pipelineBlock.mergeReason.reviewRequired": "branch protection wants an approving review",
   "pipelineBlock.mergeReason.protection": "branch protection wants something else",
+  "pipelineBlock.mergeReason.batchLanding": "a batch merge is landing this pull request",
+  "pipelineBlock.mergeReason.batchLandingUnknown": "a batch merge stopped; Delegatus is checking whether it landed",
   "pipelineBlock.mergeReason.pending": "Required checks pending · {names}",
   "pipelineBlock.mergeReason.check": "check {name} failed",
   "pipelineBlock.mergeReason.refusedMerge": "GitHub refused the merge: {message}",

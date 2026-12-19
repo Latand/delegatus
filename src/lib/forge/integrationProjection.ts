@@ -20,15 +20,20 @@ export function projectIntegration(rows: Pipeline[], links: FilesWorkLinks, cach
     const number = pr?.number ?? lane.merge!.prNumber!;
     const repository = pr?.repository ?? lane.merge!.repository;
     const evidence = cache.repository(repository)?.pr(number);
+    const landed = cachedLanding(lane, evidence);
+    /* The forge says merged but the cache cannot prove which head landed or
+       where (a row read before base branches were stored, or a merge after a
+       further push): the PR is not waiting on anyone, so name nothing. */
+    if (!landed && evidence?.state === "merged") return lane;
     const policy = policies.get(lane.project) ?? setting(lane.project);
     policies.set(lane.project, policy);
-    const reason = cachedLanding(lane, evidence) ? "merged"
+    const reason = landed ? "merged"
       : !policy.enabled ? "off"
       : !lane.closedAt || !policy.changedAt || !Number.isFinite(Date.parse(lane.closedAt) - Date.parse(policy.changedAt)) ? "unavailable"
       : Date.parse(lane.closedAt) < Date.parse(policy.changedAt) ? "earlier"
       : lane.delivery?.operation?.state === "running" ? "publishing"
       : !lane.lastPassedCommit || !mergeEligible(lane, true) || hasExplicitReviewHeadMismatch(lane) ? "review"
-      : lane.merge || !evidence || evidence.state === "merged" ? "unavailable"
+      : lane.merge || !evidence ? "unavailable"
       : evidence.state === "closed" ? "closed" : "admission";
     return { ...lane, integrationHint: { number, reason } };
   });

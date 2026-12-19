@@ -22,7 +22,7 @@ const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, merg
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
 const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
-const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, createPipelineWithDelivery, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines, reserveBatchLanding, releaseBatchLanding } = await import("@/lib/pipelines/store");
+const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, createPipelineWithDelivery, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines, reserveBatchLanding, releaseBatchLanding, markBatchLandingIntent } = await import("@/lib/pipelines/store");
 const { mergeOnReviewSetting, resetProjectSettingsForTests, setMergeOnReview } = await import("@/lib/projects/settings");
 const { laneNeed } = await import("@/components/attention/needReason");
 const { pipelineAnswers } = await import("@/components/pipelines/pipelineBlockModel");
@@ -2639,9 +2639,9 @@ test("full and summary rows explain admission from scoped evidence without savin
   lanes[0]!.closedAt = iso(T0 - 7200001);
   const links = { pipelines: Object.fromEntries(lanes.slice(0, 2).map((lane, index) =>
     [lane.id, { links: [{ kind: "pr", repository: REPO, number: index + 10, via: [] }] }])), tasks: {} };
-  const render = (enabled: boolean, state = "open", baseRefName = "main", headRefOid = HEAD) => {
+  const render = (enabled: boolean, state = "open", baseRefName: string | undefined = "main", headRefOid = HEAD) => {
     let calls = 0;
-    const cache = { repository: () => ({ pr: (number: number) => ({ number, state, baseRefName, headRefOid }) }) };
+    const cache = { repository: () => ({ pr: (number: number) => ({ number, state, ...(baseRefName ? { baseRefName } : {}), headRefOid }) }) };
     const full = projectIntegration(lanes, links as unknown as Parameters<typeof projectIntegration>[1],
       cache as unknown as Parameters<typeof projectIntegration>[2], () => {
         calls++;
@@ -2655,9 +2655,134 @@ test("full and summary rows explain admission from scoped evidence without savin
   };
   expect(render(false)).toEqual(["off", "off", undefined]);
   expect(render(true)).toEqual(["earlier", "admission", undefined]);
-  expect(render(true, "merged", "other")[1]).toBe("unavailable");
-  expect(render(true, "merged", "main", "b".repeat(40))[1]).toBe("unavailable");
+  /* Merged on the forge, landing unproven: a row cached before base branches
+     were read, another base, or a merge after a further push. The PR waits on
+     nobody, so no hint (never "off", "earlier" or "unavailable") names one. */
+  for (const enabled of [false, true]) {
+    expect(render(enabled, "merged", undefined)).toEqual([undefined, undefined, undefined]);
+    expect(render(enabled, "merged", "other")).toEqual([undefined, undefined, undefined]);
+    expect(render(enabled, "merged", "main", "b".repeat(40))).toEqual([undefined, undefined, undefined]);
+  }
+  expect(render(false, "merged")).toEqual(["merged", "merged", undefined]);
   expect(render(true, "merged")).toEqual(["merged", "merged", undefined]);
   lanes[1]!.lastPassedCommit = "";
   expect(render(true)[1]).toBe("review");
 });
+
+test("a PR merged before base branches were cached, or after a further push, never renders «Merge paused» and leaves the card done", async () => {
+  const { projectIntegration } = await import("./integrationProjection");
+  const { cardState, cardStateText } = await import("@/components/kanban/cardState");
+  const { translate } = await import("@/lib/i18n");
+  const en = ((key: string, params?: Record<string, unknown>) => translate("en", key as never, params as never)) as Parameters<typeof cardStateText>[0];
+  const links = { pipelines: { landed: { links: [{ kind: "pr", repository: REPO, number: 7, via: [] }] } }, tasks: {} };
+  const rows: Record<string, Record<string, unknown>> = {
+    /* Read by a sweep that did not yet store the base branch. */
+    "merged before deploy": { number: 7, state: "merged", headRefOid: HEAD },
+    /* Merged by a person after a further push (an «Update branch» merge commit). */
+    "merged after a further push": { number: 7, state: "merged", headRefOid: "c".repeat(40), baseRefName: "main" },
+  };
+  for (const [name, row] of Object.entries(rows)) {
+    for (const enabled of [false, true]) {
+      const lane = completedLane("landed");
+      lane.closedAt = iso(T0 - 60_000);
+      const cache = { repository: () => ({ pr: () => row }) };
+      const [projected] = projectIntegration([lane], links as unknown as Parameters<typeof projectIntegration>[1],
+        cache as unknown as Parameters<typeof projectIntegration>[2],
+        () => ({ enabled, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }));
+      expect(projected!.integrationHint, `${name}, merging ${enabled ? "on" : "off"}`).toBeUndefined();
+      const card = { needsYou: false, reasons: [], members: [], task: { id: "t1" }, motion: { key: "done", reason: null, since: null, holdStillSet: false, due: false },
+        pipelines: [{ pipeline: projected }] } as unknown as Parameters<typeof cardState>[0];
+      const state = cardState(card, T0 / 1000);
+      expect(state?.lanes.map(entry => entry.owner), name).toEqual(["done"]);
+      expect(state ? cardStateText(en, state, () => "00:00") ?? "" : "", name).not.toContain("paused");
+    }
+  }
+});
+
+test("an abandoned batch reservation stops holding lane creation and the queue after its lease, and a held lane names the batch", async () => {
+  const { BATCH_LANDING_ADMISSION_MS, BATCH_LANDING_INTENT_MS } = await import("./landingIdentity");
+  const { integrationPresentation } = await import("@/components/pipelines/pipelineBlockModel");
+  const { translate } = await import("@/lib/i18n");
+  const en = ((key: string, params?: Record<string, unknown>) => translate("en", key as never, params as never)) as Parameters<typeof integrationPresentation>[0];
+  const branch = "refs/heads/batch-held";
+  const member = { prRepository: REPO, prNumber: 7, headRepository: REPO, branch };
+  const batchPr = { prRepository: REPO, prNumber: 99, headRepository: REPO, branch: "refs/heads/merge-batch/fixture" };
+  const target = { repository: PROJECT, remote: `https://github.com/${REPO}.git`, branch: "refs/heads/creation-held", pr: 41, prRepository: REPO };
+  const draft = (id: string) => buildPipeline({ id, task: "Update the held branch", project: PROJECT, repoDir: "/repo",
+    stages: [], srcPath: null, srcConversationId: null, now: iso(T0), state: "draft" });
+  resetAutoMergeForTests();
+  savePipelines([]);
+
+  /* Lane creation: an intent-less reservation holds inside its admission lease
+     and holds nothing once the server-side lease has ended. */
+  const creationMember = { prRepository: REPO, prNumber: 41, headRepository: REPO, branch: target.branch };
+  expect(await reserveBatchLanding("creation-live", REPO, [creationMember, batchPr], { batch: 99 })).toBeNull();
+  await expect(createPipelineWithDelivery(draft("creation-during"), target)).rejects.toThrow("in a batch merge (batch PR #99)");
+  await releaseBatchLanding("creation-live", REPO);
+  expect(await reserveBatchLanding("creation-abandoned", REPO, [creationMember, batchPr],
+    { batch: 99, now: Date.now() - BATCH_LANDING_ADMISSION_MS - 1 })).toBeNull();
+  expect((await createPipelineWithDelivery(draft("creation-after"), target)).delivery?.disposition).toBe("owner");
+  /* Past the lease the merger can no longer record an intent, so it never sends its merge. */
+  expect(await markBatchLandingIntent("creation-abandoned", REPO)).toBe("Batch landing reservation is gone");
+
+  /* The queue: a merger recorded its intent and stopped. */
+  savePipelines([completedLane("batch-held")]);
+  expect(await reserveBatchLanding("queue-abandoned", REPO, [member, batchPr], { batch: 99, now: T0 })).toBeNull();
+  expect(await markBatchLandingIntent("queue-abandoned", REPO, { now: T0 })).toEqual({ expiresAt: T0 + BATCH_LANDING_INTENT_MS });
+  let batchRead: "fail" | "OPEN" = "fail";
+  let writes = 0;
+  const logs: string[] = [];
+  const ports = (clock: number) => productionAutoMergePorts({
+    loadPipelines, now: () => clock,
+    setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+    pullRequestOf: () => ({ repository: REPO, number: 7 }), cachedState: () => null, log: message => { logs.push(message); },
+    run: async args => {
+      if (args[1] === "graphql") return readinessResponse(HEAD);
+      if (args.at(-1)?.endsWith(".sha")) return "1".repeat(40);
+      if (args[0] === "pr" && args[1] === "view" && args[2] === "99") {
+        if (batchRead === "fail") throw Object.assign(new Error("Command failed: gh"), { killed: true, signal: "SIGTERM" });
+        return JSON.stringify({ state: batchRead });
+      }
+      if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
+        state: "OPEN", isDraft: false, headRefOid: HEAD, headRefName: "batch-held", baseRefName: "main",
+        mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewDecision: "",
+        statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        mergeCommit: null, mergedAt: null,
+      });
+      if (args[1]?.includes("/pulls/")) return "";
+      if (args[0] === "api") return "[]";
+      if (args[0] === "repo") return '{"squashMergeAllowed":true}';
+      throw new Error(`unexpected read ${args.slice(0, 3).join(" ")}`);
+    },
+    write: async (_args, _repository, beforeDispatch) => { beforeDispatch?.(); writes++; return ""; },
+  });
+  const lane = () => loadPipelines().find(row => row.id === "batch-held")!;
+  /* Inside the lease the queue waits and says why. */
+  for (let clock = T0; clock < T0 + BATCH_LANDING_INTENT_MS; clock += MERGE_SETTLE_MS) {
+    await sweepAutoMerge(ports(clock));
+    if (lane().merge?.reason === MERGE_REASONS.batchLanding) break;
+  }
+  expect(writes).toBe(0);
+  expect(lane().merge).toMatchObject({ state: "queued", reason: MERGE_REASONS.batchLanding });
+  const held = integrationPresentation(en, lane())!;
+  expect(held.reason).toBe("a batch merge is landing this pull request");
+  expect(held.reason).not.toBe(translate("en", "integration.order"));
+
+  /* The lease ended with an intent and the batch PR cannot be read: the hold
+     stays, is logged, and the lane says the outcome is unconfirmed. */
+  const ended = T0 + BATCH_LANDING_INTENT_MS + 1;
+  await sweepAutoMerge(ports(ended));
+  expect(writes).toBe(0);
+  expect(logs.some(message => message.includes("queue-abandoned") && message.includes("unconfirmed"))).toBe(true);
+  expect(lane().merge).toMatchObject({ state: "queued", reason: MERGE_REASONS.batchLandingUnknown });
+  expect(integrationPresentation(en, lane())!.reason).toBe("a batch merge stopped; Delegatus is checking whether it landed");
+
+  /* A live read of the batch PR settles it; the queue proceeds to its own merge. */
+  batchRead = "OPEN";
+  for (let clock = ended + MERGE_POLL_MS; clock < ended + 6 * MERGE_SETTLE_MS && writes === 0; clock += MERGE_SETTLE_MS) {
+    await sweepAutoMerge(ports(clock));
+  }
+  expect(logs.some(message => message.includes("queue-abandoned") && message.includes("batch PR #99 open; released"))).toBe(true);
+  expect(writes).toBe(1);
+  expect(await markBatchLandingIntent("queue-abandoned", REPO, { now: ended })).toBe("Batch landing reservation is gone");
+}, 30_000);

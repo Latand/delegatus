@@ -331,6 +331,25 @@ describe("the sweep", () => {
     expect(entry().prs["5"]?.headRefOid).toBe("d".repeat(40));
   });
 
+  test("base branches: an entry cached with head commits but without base branches is read in full once", async () => {
+    const h = harness((args) => (isSearch(args)
+      ? [row({ number: 6, state: "MERGED", updatedAt: "2026-09-23T09:59:00Z" })]
+      : [row({ number: 6, state: "MERGED", headRefOid: "c".repeat(40) }), row({ number: 5, state: "MERGED", headRefOid: "d".repeat(40) })]));
+    /* PR #5 merged before base branches were read: the page never returns it again. */
+    fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, repositories: { [REPO]: {
+      canonical: REPO, completeSince: "2026-09-20T00:00:00Z", lastSweepAt: "2026-09-23T09:00:00Z", lastAttemptAt: null, lastError: null, issues: {}, headRefOids: true,
+      prs: { "5": { url: "https://github.com/acme/widgets/pull/5", headRefName: "feature/5", headRefOid: "d".repeat(40), createdAt: "", state: "merged", closes: [], checkedAt: "" } },
+    } } }));
+    expect(await h.sweep()).toEqual([REPO]);
+    expect(isSearch(h.calls[0]!)).toBe(false);
+    expect(entry().baseRefNames).toBe(true);
+    expect(entry().prs["5"]?.baseRefName).toBe("main");
+    h.advance(FORGE_IDLE_INTERVAL_MS);
+    await h.sweep();
+    expect(isSearch(h.calls.at(-1)!)).toBe(true);
+    expect(entry().prs["5"]?.baseRefName).toBe("main");
+  });
+
   test("intervals: a live repository every 3 minutes, an idle one every 30, a nudge after 30 seconds", async () => {
     const h = harness((args) => (isSearch(args) ? [row({ number: 7, updatedAt: "2026-09-23T09:59:00Z" })] : [row({ number: 7 })]));
     await h.sweep();

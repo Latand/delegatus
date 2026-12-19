@@ -30,6 +30,8 @@ export const MERGE_REASONS = {
   changesRequested: "a reviewer requested changes",
   reviewRequired: "branch protection wants an approving review",
   protection: "branch protection wants something else (GitHub says BLOCKED)",
+  batchLanding: "waiting for a batch merge to land",
+  batchLandingUnknown: "a batch merge outcome is unconfirmed after its lease ended",
 } as const;
 
 export type MergeReasonKey = keyof typeof MERGE_REASONS;

@@ -38,7 +38,7 @@ import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, Datab
 import { collectionReadCache, rememberCollectionReadCache, type ReadCacheSlot } from "./collectionReadCache";
 import { FileTransactionBusyError } from "./fileTransaction";
 import { noteWriterAdmitted } from "./admissionWitness";
-import { deliveryLandingIdentity, landingKeys, type LandingIdentity } from "@/lib/forge/landingIdentity";
+import { BATCH_LANDING_ADMISSION_MS, BATCH_LANDING_INTENT_MS, deliveryLandingIdentity, landingKeys, type BatchLandingHold, type BatchLandingLease, type LandingIdentity } from "@/lib/forge/landingIdentity";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, StateDiskFullError, stateFreeBytes, STATE_DISK_FULL_FLOOR_BYTES } from "./diskFull";
 
@@ -319,9 +319,13 @@ export interface StateBoundedTransaction<T> {
   pipelineLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): T | null;
   activeDirectMerge(identity: LandingIdentity): T | null;
   activeDeliveryOwnerForLanding(identity: LandingIdentity, except?: string): T | null;
-  batchLandingConflict(identity: LandingIdentity): boolean;
-  reserveBatchLanding(id: string, repository: string, keys: readonly string[]): boolean;
-  releaseBatchLanding(id: string, repository: string): void;
+  /** The batch reservation holding one of this identity's keys at `nowMs`. */
+  batchLandingConflict(identity: LandingIdentity, nowMs?: number): BatchLandingHold | null;
+  reserveBatchLanding(id: string, repository: string, keys: readonly string[], batch: number | null, nowMs: number): boolean;
+  /** Records the merger's merge intent while the admission lease holds. */
+  markBatchLandingIntent(id: string, repository: string, nowMs: number): { expiresAt: number } | string;
+  /** Deletes a reservation's keys; with `expiredBy`, only keys whose lease ended by then. */
+  releaseBatchLanding(id: string, repository: string, expiredBy?: number): number;
   hasUnfinishedPipeline(query: {
     repository: string;
     branch: string;
@@ -678,12 +682,18 @@ const activeLandingMerge = `collection='pipelines' AND json_valid(value_json)
     OR json_extract(value_json,'$.merge.effectUncertain')=1 THEN 1 ELSE 0 END = 1`;
 
 const stateSchema = [
-  `CREATE TABLE IF NOT EXISTS batch_landing_keys (
+  /* Every reservation carries a server-side lease (expires_at, ms): a merger
+     that stops never holds its keys past it. */
+  `CREATE TABLE IF NOT EXISTS batch_landing_leases (
     target_key TEXT PRIMARY KEY,
     reservation TEXT NOT NULL,
-    repository TEXT NOT NULL
+    repository TEXT NOT NULL,
+    batch_number INTEGER,
+    intent INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS batch_landing_reservation ON batch_landing_keys(reservation)`,
+  `CREATE INDEX IF NOT EXISTS batch_landing_lease_reservation ON batch_landing_leases(reservation)`,
+  `CREATE INDEX IF NOT EXISTS batch_landing_lease_expiry ON batch_landing_leases(expires_at)`,
   // The source and its recipient index share the same SQLite transaction.
   `CREATE TABLE IF NOT EXISTS state_collections (
     collection TEXT PRIMARY KEY,
@@ -3267,26 +3277,39 @@ export class SqliteStateCollection<T> {
             activeDirectMerge: identity => this.activeLandingPipeline(db, identity, "merge", () => consume("activeDirectMerge"), () => remaining),
             activeDeliveryOwnerForLanding: (identity, except) =>
               this.activeLandingPipeline(db, identity, "delivery", () => consume("activeDeliveryOwnerForLanding"), () => remaining, except),
-            batchLandingConflict: (identity) => this.batchLandingConflict(db, identity),
-            reserveBatchLanding: (id, repository, keys) => {
-              const retained = db.query<{ target_key: string; repository: string }, [string]>(
-                "SELECT target_key, repository FROM batch_landing_keys WHERE reservation=? ORDER BY target_key"
+            batchLandingConflict: (identity, nowMs) => this.batchLandingConflict(db, identity, nowMs),
+            reserveBatchLanding: (id, repository, keys, batch, nowMs) => {
+              /* An intent-less reservation past its admission lease holds nothing. */
+              db.query("DELETE FROM batch_landing_leases WHERE intent=0 AND expires_at<=?").run(nowMs);
+              const retained = db.query<{ target_key: string; repository: string; batch_number: number | null }, [string]>(
+                "SELECT target_key, repository, batch_number FROM batch_landing_leases WHERE reservation=? ORDER BY target_key"
               ).all(id);
               if (retained.length) {
-                if (retained.length !== keys.length || retained.some((row, i) => row.target_key !== keys[i] || row.repository !== repository)) {
+                if (retained.length !== keys.length || retained.some((row, i) => row.target_key !== keys[i] || row.repository !== repository || row.batch_number !== batch)) {
                   throw new Error("Batch landing reservation arguments changed");
                 }
                 return true;
               }
-              const conflicts = db.query("SELECT 1 FROM batch_landing_keys WHERE target_key=?");
+              const conflicts = db.query("SELECT 1 FROM batch_landing_leases WHERE target_key=?");
               if (keys.some(key => conflicts.get(key))) return false;
-              const insert = db.query("INSERT INTO batch_landing_keys VALUES (?, ?, ?)");
-              for (const key of keys) insert.run(key, id, repository);
+              const insert = db.query("INSERT INTO batch_landing_leases (target_key, reservation, repository, batch_number, intent, expires_at) VALUES (?, ?, ?, ?, 0, ?)");
+              for (const key of keys) insert.run(key, id, repository, batch, nowMs + BATCH_LANDING_ADMISSION_MS);
               return true;
             },
-            releaseBatchLanding: (id, repository) => {
-              db.query("DELETE FROM batch_landing_keys WHERE reservation=? AND repository=?").run(id, repository);
+            markBatchLandingIntent: (id, repository, nowMs) => {
+              const rows = db.query<{ intent: number; expires_at: number }, [string, string]>(
+                "SELECT intent, expires_at FROM batch_landing_leases WHERE reservation=? AND repository=?"
+              ).all(id, repository);
+              if (!rows.length) return "Batch landing reservation is gone";
+              if (rows.every(row => row.intent === 1)) return { expiresAt: Math.min(...rows.map(row => row.expires_at)) };
+              if (rows.some(row => row.intent === 1) || rows.some(row => row.expires_at <= nowMs)) return "Batch landing admission lease expired";
+              const expiresAt = nowMs + BATCH_LANDING_INTENT_MS;
+              db.query("UPDATE batch_landing_leases SET intent=1, expires_at=? WHERE reservation=? AND repository=?").run(expiresAt, id, repository);
+              return { expiresAt };
             },
+            releaseBatchLanding: (id, repository, expiredBy) => expiredBy === undefined
+              ? db.query("DELETE FROM batch_landing_leases WHERE reservation=? AND repository=?").run(id, repository).changes
+              : db.query("DELETE FROM batch_landing_leases WHERE reservation=? AND repository=? AND expires_at<=?").run(id, repository, expiredBy).changes,
             hasUnfinishedPipeline: (query) => {
               consume("hasUnfinishedPipeline");
               if (this.options.collection !== "pipelines") throw new Error("unfinished pipeline lookup requires the pipeline collection");
@@ -3417,8 +3440,16 @@ export class SqliteStateCollection<T> {
     return waitForStateLock("state.boundedPatch", () => this.boundedPatch(limit, operation), { waitMs: lockWaitMs, subject: this.options.collection });
   }
 
-  private batchLandingConflict(db: Database, identity: LandingIdentity): boolean {
-    return landingKeys(identity).some(key => db.query("SELECT 1 FROM batch_landing_keys WHERE target_key=?").get(key));
+  /** A key holds while its lease runs, and after it only with a recorded
+   * merge intent, until the auto-merge sweep reconciles the batch PR. */
+  private batchLandingConflict(db: Database, identity: LandingIdentity, nowMs = Date.now()): BatchLandingHold | null {
+    const query = db.query<{ reservation: string; repository: string; batch_number: number | null; expires_at: number }, [string, number]>(
+      "SELECT reservation, repository, batch_number, expires_at FROM batch_landing_leases WHERE target_key=? AND (intent=1 OR expires_at>?)");
+    for (const key of landingKeys(identity)) {
+      const row = query.get(key, nowMs);
+      if (row) return { reservation: row.reservation, repository: row.repository, batch: row.batch_number, expired: row.expires_at <= nowMs };
+    }
+    return null;
   }
 
   /** Only the candidate PR number or branch can match. Decode candidates to
@@ -3462,10 +3493,20 @@ export class SqliteStateCollection<T> {
     return null;
   }
 
+  /** Reservations whose lease ended by `nowMs`, oldest first, through the
+   * read connection: the sweep takes no writer for it. */
+  expiredBatchLandings(nowMs: number, limit: number): BatchLandingLease[] {
+    return this.readDb.query<{ reservation: string; repository: string; batch_number: number | null; intent: number; expires_at: number }, [number, number]>(`
+      SELECT reservation, repository, MAX(batch_number) AS batch_number, MAX(intent) AS intent, MIN(expires_at) AS expires_at
+        FROM batch_landing_leases WHERE expires_at<=? GROUP BY reservation, repository ORDER BY expires_at, reservation LIMIT ?
+    `).all(nowMs, limit).map(row => ({ reservation: row.reservation, repository: row.repository,
+      batch: row.batch_number, intent: row.intent === 1, expiresAt: row.expires_at }));
+  }
+
   /** The legacy task-claim path already holds the pipeline writer lease. */
-  deliveryLandingConflict(identity: LandingIdentity): boolean {
+  deliveryLandingConflict(identity: LandingIdentity, nowMs = Date.now()): boolean {
     let remaining = 4096;
-    return this.batchLandingConflict(this.readDb, identity) || !!this.activeLandingPipeline(this.readDb, identity, "merge",
+    return !!this.batchLandingConflict(this.readDb, identity, nowMs) || !!this.activeLandingPipeline(this.readDb, identity, "merge",
       () => { if (--remaining < 0) throw new Error("state patch row budget exceeded"); }, () => remaining);
   }
 

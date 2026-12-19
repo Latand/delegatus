@@ -52,6 +52,7 @@ export function syntheticForgeCache(now = Date.parse("2026-11-12T12:00:00Z")): F
         number: 200_000 + index, title: `Invented proposal ${index}`, labels: ["proposal"], updatedAt: at(index * 10), checkedAt: at(3),
       })) } } : {}),
       headRefOids: true,
+      baseRefNames: true,
     };
   });
   return { schemaVersion: 1, repositories };

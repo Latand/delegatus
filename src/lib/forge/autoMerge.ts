@@ -1,6 +1,6 @@
 import type { StateBoundedTransaction } from "@/lib/state/sqliteStateStore";
 import { pipelineHiddenFromBoard } from "@/lib/pipelines/laneMovement";
-import { deliveryLandingIdentity, landingKeys, type LandingIdentity } from "./landingIdentity";
+import { deliveryLandingIdentity, landingKeys, type BatchLandingLease, type LandingIdentity } from "./landingIdentity";
 import { proactiveResultReview } from "@/lib/tasks/proactiveLane";
 import { assertProactivePipelineExecution, proactivePipelineExecutionError, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
 import { DELEGATUS_COAUTHOR } from "@/lib/git/repositoryCommitIdentity";
@@ -24,7 +24,7 @@ import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBudget";
 import { isReviewGate } from "@/lib/roles/sizing";
-import { hasLaterArchivedDeliveryOwner, loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withDeliveryMutationAsync, deliveryLandingRefusal } from "@/lib/pipelines/store";
+import { hasLaterArchivedDeliveryOwner, loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withDeliveryMutationAsync, deliveryLandingRefusal, expiredBatchLandings, releaseExpiredBatchLanding } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
@@ -131,6 +131,12 @@ export interface AutoMergePorts {
   };
   activeSeat?: (project: string) => Promise<RefreshLineage | null>;
   log?: (message: string, error?: unknown) => void;
+  /** Batch reservations whose server-side lease ended, and their release.
+      Absent, the sweep leaves them to the operator's release path. */
+  batchLandings?: {
+    expired: (now: number) => Promise<BatchLandingLease[]>;
+    release: (reservation: string, repository: string, now: number) => Promise<number>;
+  };
   /** Moves a board task to Done for the finish sweep (#2187 §5.3) and says
       what it found. Absent, the finish sweep does not run. */
   finishTask?: (taskId: string, pipelineId: string) => TaskFinishOutcome;
@@ -1348,6 +1354,16 @@ function competingWriter(lane: Pipeline, lanes: readonly Pipeline[], identity: L
   return owner ? deliveryWaitReason(owner.id) : null;
 }
 
+/** Why another landing holds this PR, or null: a batch reservation names
+ * itself (and says when its outcome is unconfirmed), a direct merge does not. */
+function landingWait(tx: StateBoundedTransaction<Pipeline> | undefined, identity: LandingIdentity, now: number): string | null {
+  const batch = tx?.batchLandingConflict(identity, now);
+  if (batch) return batch.expired ? MERGE_REASONS.batchLandingUnknown : MERGE_REASONS.batchLanding;
+  return tx?.activeDirectMerge(identity) ? IN_FLIGHT_LANDING : null;
+}
+
+const IN_FLIGHT_LANDING = "waiting for an in-flight PR landing";
+
 function waitForDelivery(merge: PipelineMerge, reason: string, now: number): void {
   merge.state = "queued";
   merge.reason = reason;
@@ -1468,8 +1484,9 @@ async function updateBehindBase(read: Pipeline, merge: PipelineMerge, view: Pull
     bookkeeping(live);
     const identity = prLandingIdentity(live, view);
     const writer = deliveryHold(current, ports.loadPipelines(), view);
-    if (writer || tx?.activeDirectMerge(identity) || tx?.batchLandingConflict(identity)) {
-      waitForDelivery(live, writer ?? "waiting for an in-flight PR landing", now);
+    const landing = writer ? null : landingWait(tx, identity, now);
+    if (writer || landing) {
+      waitForDelivery(live, writer ?? landing!, now);
       return;
     }
     const holder = held();
@@ -1530,8 +1547,9 @@ async function replayBaseUpdate(read: Pipeline, merge: PipelineMerge, update: Pi
   const claim = await commitReviewed(ports, read, (live, current, tx) => {
     const identity = prLandingIdentity(live, view);
     const held = deliveryHold(current, ports.loadPipelines(), view);
-    if (held || tx?.activeDirectMerge(identity) || tx?.batchLandingConflict(identity)) {
-      waitForDelivery(live, held ?? "waiting for an in-flight PR landing", now);
+    const landing = held ? null : landingWait(tx, identity, now);
+    if (held || landing) {
+      waitForDelivery(live, held ?? landing!, now);
       return;
     }
     if (now - Date.parse(update.requestedAt) >= MERGE_WAIT_LIMIT_MS) {
@@ -1683,9 +1701,10 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
       if (tx) {
         const owner = tx.activeDeliveryOwnerForLanding(identity, current.id);
         if (owner) { waitForDelivery(live, deliveryWaitReason(owner.id), ports.now()); return; }
-        if (tx.batchLandingConflict(identity) || tx.activeDirectMerge(identity)) {
+        const landing = landingWait(tx, identity, ports.now());
+        if (landing) {
           live.state = "queued";
-          live.reason = "waiting for an in-flight PR landing";
+          live.reason = landing;
           live.nextReadAt = iso(ports.now() + MERGE_POLL_MS);
           return;
         }
@@ -1917,8 +1936,9 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
         const claim = await commitReviewed(ports, read, (live, current, tx) => {
           bookkeeping(live);
           const held = deliveryHold(current, ports.loadPipelines(), view!);
-          if (held || tx?.activeDirectMerge(identity) || tx?.batchLandingConflict(identity)) {
-            waitForDelivery(live, held ?? "waiting for an in-flight PR landing", now);
+          const landing = held ? null : landingWait(tx, identity, now);
+          if (held || landing) {
+            waitForDelivery(live, held ?? landing!, now);
             return;
           }
           live.state = "waiting-checks";
@@ -2001,8 +2021,9 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
           const pipelines = ports.loadPipelines();
           const identity = prLandingIdentity(live, view!);
           const writer = competingWriter(current, pipelines, identity);
-          if (writer || tx?.activeDirectMerge(identity) || tx?.batchLandingConflict(identity)) {
-            waitForDelivery(live, writer ?? "waiting for an in-flight PR landing", now);
+          const landing = writer ? null : landingWait(tx, identity, now);
+          if (writer || landing) {
+            waitForDelivery(live, writer ?? landing!, now);
             return;
           }
           if (deliveryProof(current) !== deliveryProof(read) || hasExplicitReviewHeadMismatch(current) || !refreshAdmission(current, pipelines, ports.setting(current.project))) { block(live, refreshRefusal, now); return; }
@@ -2139,9 +2160,10 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       const deliveryOwner = tx?.activeDeliveryOwnerForLanding(identity, current.id);
       const held = deliveryOwner ? deliveryWaitReason(deliveryOwner.id) : deliveryHold(current, ports.loadPipelines(), view!);
       if (held) { waitForDelivery(live, held, now); return; }
-      if (tx?.batchLandingConflict(identity) || tx?.activeDirectMerge(identity)) {
+      const landing = landingWait(tx, identity, now);
+      if (landing) {
         live.state = "queued";
-        live.reason = "waiting for an in-flight PR landing";
+        live.reason = landing;
         live.nextReadAt = iso(now + MERGE_POLL_MS);
         return;
       }
@@ -2586,6 +2608,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   const now = ports.now();
   const pipelines = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
+  await reconcileExpiredBatchLandings(ports, now);
   await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
   const openOwners = new Map<string, Pipeline>();
@@ -3043,6 +3066,42 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
   }
 }
 
+/**
+ * A batch reservation the server holds past its lease. Without a recorded
+ * merge intent it already holds nothing and is only deleted. With one, the
+ * batch PR's live state settles it: the merger sends its merge only while the
+ * lease has a margin left, so any state read now is final for that request.
+ * A read that fails keeps the hold, logs, and is tried on the next sweep; the
+ * held lanes say a batch merge is unconfirmed, and the operator can release.
+ */
+async function reconcileExpiredBatchLandings(ports: AutoMergePorts, now: number): Promise<void> {
+  if (!ports.batchLandings) return;
+  let leases: BatchLandingLease[];
+  try { leases = await ports.batchLandings.expired(now); }
+  catch (error) { ports.log?.("[auto merge] batch landing leases unreadable", error); return; }
+  for (const lease of leases) {
+    let outcome = "before its merge intent";
+    if (lease.intent) {
+      try {
+        if (!lease.batch) throw new Error("the reservation names no batch PR");
+        const state = (JSON.parse(await ports.run(["pr", "view", String(lease.batch), "--repo", lease.repository, "--json", "state"])) as { state?: unknown })?.state;
+        if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") throw new Error("gh returned no pull request state");
+        outcome = `with batch PR #${lease.batch} ${state.toLowerCase()}`;
+      } catch (error) {
+        ports.log?.(`[auto merge] batch landing ${lease.reservation} on ${lease.repository}: lease ended with an unconfirmed merge`, error);
+        continue;
+      }
+    }
+    try {
+      if (await ports.batchLandings.release(lease.reservation, lease.repository, now)) {
+        ports.log?.(`[auto merge] batch landing ${lease.reservation} on ${lease.repository}: lease ended ${outcome}; released`);
+      }
+    } catch (error) {
+      ports.log?.(`[auto merge] batch landing ${lease.reservation}: release failed`, error);
+    }
+  }
+}
+
 /** Closed PRs stay CLOSED in the forge cache after a batch lands. Recheck
  * receipts on a poll interval, preserving a genuine stop and doing no writes
  * to GitHub even if the PR has since reopened. */
@@ -3272,6 +3331,7 @@ export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pi
       return seat ? { srcPath: seat.path, srcConversationId: seat.conversationId } : null;
     },
     log: (message, error) => console.error(message, error ?? ""),
+    batchLandings: { expired: now => expiredBatchLandings(now), release: (reservation, repository, now) => releaseExpiredBatchLanding(reservation, repository, now) },
     ...overrides,
   };
 }

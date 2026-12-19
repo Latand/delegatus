@@ -1,4 +1,5 @@
 import { boundedRepository } from "../src/lib/forge/workLinks";
+import { BATCH_LANDING_MERGE_MARGIN_MS } from "../src/lib/forge/landingIdentity";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "../src/lib/agent/capabilityHeader";
 import { viewerControlOrigin } from "../src/lib/mcp/controlEndpoint";
 import { publicationLanguageHints, publicationSummary, publicationTitle } from "../src/lib/forge/publicationLanguage";
@@ -563,7 +564,11 @@ type LandingReservation = { id: string; repository: string };
 type PendingLandingReservation = LandingReservation & { admitUntil: number };
 type LandingTarget = { number: number; headRepository: string; branch: string };
 export type LandingAdmission = {
-  reserve(reservation: PendingLandingReservation, targets: LandingTarget[]): Promise<void>;
+  /** `batch` names the batch PR the Viewer reads if this merger stops. */
+  reserve(reservation: PendingLandingReservation, targets: LandingTarget[], batch: number): Promise<void>;
+  /** Records the merge intent inside the server's admission lease and
+      answers when the reservation's hold ends (ms since the epoch). */
+  intent(reservation: LandingReservation): Promise<{ expiresAt: number }>;
   release(reservation: LandingReservation): Promise<void>;
 };
 class BatchAdmissionRefused extends Error {}
@@ -1894,7 +1899,7 @@ export class MergeBatch {
     state.landingReservation = reservation;
     this.save(state);
     try {
-      await this.admission.reserve(reservation, targets);
+      await this.admission.reserve(reservation, targets, snapshot.batch.number);
     } catch (error) {
       if (error instanceof BatchAdmissionRefused) { delete state.landingReservation; this.save(state); }
       throw error;
@@ -2020,6 +2025,12 @@ export class MergeBatch {
           const confirmed = await this.landingSnapshot(state, repository);
           if (JSON.stringify(confirmed) !== JSON.stringify(before)) throw new Error("Batch targets changed during admission");
           this.assertTip(state);
+          // The Viewer holds the keys only for a bounded lease; a merge sent
+          // too close to its end could land after the hold was reclaimed.
+          const { expiresAt } = await this.admission.intent(state.landingReservation!);
+          if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt - BATCH_LANDING_MERGE_MARGIN_MS) {
+            throw new Error("Batch landing lease is too short to send the merge; nothing merged");
+          }
           state.mergeIntent = state.tip;
           this.save(state);
         } catch (error) {
@@ -2190,7 +2201,7 @@ export class MergeBatch {
 }
 
 export function viewerLandingAdmission(env: Readonly<Record<string, string | undefined>> = process.env): LandingAdmission {
-  const request = async (body: LandingReservation & { action: "reserve" | "release"; admitUntil?: number; targets?: LandingTarget[] }) => {
+  const request = async (body: LandingReservation & { action: "reserve" | "intent" | "release"; admitUntil?: number; batch?: number; targets?: LandingTarget[] }) => {
     const endpoint = new URL("/api/forge/batch-landing", viewerControlOrigin(env));
     if (endpoint.protocol !== "http:" || !["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname)) {
       throw new Error("Batch landing requires the local Viewer control endpoint");
@@ -2200,15 +2211,21 @@ export function viewerLandingAdmission(env: Readonly<Record<string, string | und
       headers: { "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: env.LLV_SPAWN_CAPABILITY ?? "" },
       body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(35_000),
     });
-    const result = await response.json().catch(() => null) as { ok?: boolean; error?: string } | null;
+    const result = await response.json().catch(() => null) as { ok?: boolean; error?: string; expiresAt?: unknown } | null;
     if (!response.ok || result?.ok !== true) {
       const message = result?.error ?? `Viewer batch landing admission failed (HTTP ${response.status})`;
       throw response.status === 409 ? new BatchAdmissionRefused(message) : new Error(message);
     }
+    return result;
   };
   return {
-    reserve: (reservation, targets) => request({ ...reservation, action: "reserve", targets }),
-    release: ({ id, repository }) => request({ id, repository, action: "release" }),
+    reserve: async (reservation, targets, batch) => { await request({ ...reservation, action: "reserve", batch, targets }); },
+    intent: async ({ id, repository }) => {
+      const { expiresAt } = await request({ id, repository, action: "intent" });
+      if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) throw new Error("Viewer batch landing intent returned no lease");
+      return { expiresAt };
+    },
+    release: async ({ id, repository }) => { await request({ id, repository, action: "release" }); },
   };
 }
 

@@ -118,6 +118,20 @@ a hold. Reuse #4197's optional landing identity fields and validation in
 For older rows, recover the keys from verified delivery and forge data.
 Keep dispatch authority off the mirroring parent.
 
+A batch reservation (`POST /api/forge/batch-landing`) carries a server-side
+lease in `batch_landing_leases`, so a merger that stops never holds keys
+indefinitely. `reserve` names the batch PR and holds for two minutes. The
+merger then records its merge `intent` inside that lease, which extends the
+hold to 15 minutes, and sends the merge only while at least three minutes
+remain. An intent-less reservation past its lease holds nothing, and the next
+reservation or sweep deletes it. A reservation with an intent past its lease
+keeps holding until the auto-merge sweep reads the batch PR's live state; any
+state ends the hold, and a failed read keeps it, logs and retries. Held lanes
+say a batch merge is landing, or that its outcome is unconfirmed, never queue
+order. The operator's release path is the same route with operator authority
+and `{"action": "release-expired", "repository": "<owner>/<name>"}`; it
+releases every reservation of that repository whose lease has ended.
+
 ### 2. Reconcile one due PR in this order
 
 Move the completed, admitted PR's readiness work into its selected queue
@@ -225,6 +239,9 @@ Keep that routing and the current priority of genuine operator questions.
 | --- | --- | --- |
 | Project off | Merge paused | Automatic merging is off |
 | Earlier completion | Merge paused | Lane finished before automatic merging was enabled |
+| Merged, landing unproven | Done | Omit the merge line |
+| Batch reservation | Merge waiting | A batch merge is landing this pull request |
+| Batch lease ended, outcome unread | Merge waiting | A batch merge stopped; Delegatus is checking whether it landed |
 | Another writer | Merge waiting | Another lane is updating this branch |
 | Behind | Updating branch | Bringing in the base branch |
 | Active refresh | Resolving conflict | Merger is updating the branch |
