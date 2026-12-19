@@ -1,5 +1,6 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
-import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
+import { AccountsPanel, MobileAccountsPanel, type ProjectAccountContext } from "@/components/AccountsPanel";
+import { parseProjectAccountsView } from "@/components/projectAccountsView";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
@@ -16,7 +17,7 @@ import { AttentionCard } from "@/components/runtime/AttentionCard";
 import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runtime/codexAttentionActions";
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { appConnectForm } from "@/lib/forge/appConnectForm";
@@ -6359,17 +6360,34 @@ function SpendCreditsScene() {
 
 /* The account row on the surface the case names (`surface=dialog|phone`, `engine=claude|codex`): the real panel or the real
    phone screen over the real store, answered by the case's own routes (`accountRowFrames.ts`). */
+/* `project=atlas`: the project's view, read from the route the way the header switch reads it, and re-read after each saved setting. */
+function useFrameProject(engine: "claude" | "codex", enabled: boolean): ProjectAccountContext | undefined {
+  const [state, setState] = useState<{ epoch: number; context: ProjectAccountContext | undefined }>({ epoch: 0, context: undefined });
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let live = true;
+    void fetch("/api/account-project-bindings?project=atlas").then((response) => response.json()).then((body: unknown) => {
+      const block = parseProjectAccountsView(body)?.engines.find((item) => item.engine === engine);
+      if (live && block) setState((current) => ({ ...current, context: { project: "atlas", ...block, onChanged: () => setState((now) => ({ ...now, epoch: now.epoch + 1 })) } }));
+    });
+    return () => { live = false; };
+  }, [engine, enabled, state.epoch]);
+  return enabled ? state.context : undefined;
+}
+
 function AccountRowScene() {
   const params = new URLSearchParams(location.search);
   const claude = useEngineAccounts("claude");
   const codex = useEngineAccounts("codex");
+  const inProject = params.get("project") === "atlas";
+  const frameProject = useFrameProject(params.get("engine") === "claude" ? "claude" : "codex", inProject && params.get("surface") !== "phone");
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
   if (params.get("surface") === "phone") {
-    return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
+    return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next || inProject ? "atlas" : null} /></main>;
   }
   const state = params.get("engine") === "claude" ? claude : codex;
-  const projectContext = next ? { project: "atlas", nextChosenAccountId: next, restricted: false, allowed: [], carrying: [], outsidePool: [] } : undefined;
+  const projectContext = inProject ? frameProject : next ? { project: "atlas", nextChosenAccountId: next, restricted: false, allowed: [], carrying: [], outsidePool: [] } : undefined;
   return <main data-account-row-scene="dialog" className="relative flex min-h-screen items-start justify-center bg-canvas p-2 pt-4 text-primary">
     <div className="relative w-full max-w-[400px]"><AccountsPanel state={state} onClose={() => {}} placement="header" projectContext={projectContext} /></div>
   </main>;

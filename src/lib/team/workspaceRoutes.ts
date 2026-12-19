@@ -27,6 +27,7 @@ export const WORKSPACE_ROUTES = {
   "/api/accounts/copilot/models": "owner",
   "/api/accounts/install": "owner",
   "/api/accounts/install/[operationId]": "owner",
+  "/api/accounts/reserve": "owner",
   "/api/activity": "collection",
   "/api/activity/tokens": "collection",
   "/api/agent": "owner",

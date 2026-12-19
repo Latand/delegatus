@@ -744,6 +744,37 @@ test("agent_activity compact rows drop paths, host detail and the reports (#1845
   for (const conversation of compact.conversations) expect(bytes(conversation)).toBeLessThan(250);
 });
 
+test("account_limits carries each account's weekly ceiling, and says which reading is over it and when ceilings were ignored", async () => {
+  const now = Date.parse("2026-12-08T09:00:00.000Z");
+  const reading = (accountId: string, weekly: number) => ({
+    engine: "codex" as const, accountId, authenticated: true, authCheckedAt: new Date(now - 60_000).toISOString(), observedAt: new Date(now - 60_000).toISOString(),
+    bootId: "boot", provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: weekly, resetsAt: now / 1000 + 86_400, windowMinutes: 10_080 }, tiers: [], plan: "pro", capturedAt: now / 1000 - 60 },
+  });
+  const ask = async (usedA: number, usedB: number) => {
+    const bindings = viewerMcpBindings(undefined, undefined, {
+      accountLimitsSource: () => ({
+        accounts: { claude: [], codex: [{ accountId: "codex-a" }, { accountId: "codex-b" }], copilot: [], antigravity: [] },
+        active: { claude: null, codex: "codex-a", copilot: null, antigravity: null },
+        observations: { claude: {}, codex: { "codex-a": reading("codex-a", usedA), "codex-b": reading("codex-b", usedB) }, copilot: {}, antigravity: {} },
+        project: "project-atlas",
+        bindings: [{ engine: "codex", accountId: "codex-a", project: "project-atlas", createdAt: "2026-12-01T00:00:00.000Z", ceiling: 80 },
+          { engine: "codex", accountId: "codex-b", project: "project-atlas", createdAt: "2026-12-01T00:00:00.000Z" }],
+        now,
+      }),
+    } as never);
+    return (await bindings.account_limits({ clientRequestId: `limits-ceiling-${usedA}-${usedB}`, engine: "codex" }) as { accounts: Array<Record<string, unknown>> }).accounts;
+  };
+  const under = await ask(85, 10);
+  expect(under.map(account => [account.accountId, account.ceiling, account.nextChosen])).toEqual([["codex-a", 80, false], ["codex-b", 95, true]]);
+  expect(under[0]).toMatchObject({ overCeiling: { window: "weekly", usedPercent: 85, ceiling: 80 } });
+  expect(under[1]).not.toHaveProperty("overCeiling");
+  expect(under[1]).not.toHaveProperty("ceilingsIgnored");
+  // Every account over: the least used one is next, and the answer says ceilings were ignored.
+  const allOver = await ask(85, 97);
+  expect(allOver.find(account => account.nextChosen === true)).toMatchObject({ accountId: "codex-a", ceilingsIgnored: true });
+});
+
 test("account_limits answers each account's windows and tiers, narrowed by engine and account (#1845)", async () => {
   const now = Date.parse("2026-09-19T09:00:00.000Z");
   const observation = (engine: "claude" | "codex" | "copilot" | "antigravity", accountId: string, session: number, weekly: number, tiers: Array<{ tier: string; usedPercent: number }> = []) => ({
@@ -789,6 +820,7 @@ test("account_limits answers each account's windows and tiers, narrowed by engin
     accountId: "claude-a",
     active: true,
     nextChosen: true,
+    ceiling: 95,
     fresh: true,
     plan: "max",
     session: { usedPercent: 12, resetsAt: "2026-09-19T10:00:00.000Z" },

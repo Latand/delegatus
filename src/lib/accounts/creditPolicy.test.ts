@@ -60,7 +60,8 @@ test("Turbo approval cannot bypass the account opt-in in project selection", () 
   expect(turboCreditExemptFor(project, b.id, now)).toBe(false);
   expect(selectProjectAccount(input).kind).toBe("exhausted");
   setCodexAccountSpendCredits(a.id, true);
-  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: a.id });
+  // Spent accounts are over the default weekly ceiling too; the paid one is taken as the least used.
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: a.id, ceilingsIgnored: true });
   expect(selectProjectAccount({ ...input, requestedId: b.id, requestedChoice: "explicit" }).kind).toBe("exhausted");
 });
 
@@ -70,7 +71,8 @@ test.each([99, 100])("selection and reserve use only the opted-in account at %s 
     observations: [observation(a.id, used), observation(b.id, used)], bindings: [], now, requireCapacity: true };
   expect(selectProjectAccount(input).kind).toBe("exhausted");
   setCodexAccountSpendCredits(a.id, true);
-  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: a.id });
+  // Spent accounts are over the default weekly ceiling too; the paid one is taken as the least used.
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: a.id, ceilingsIgnored: true });
   expect(selectProjectAccount({ ...input, requestedId: b.id, requestedChoice: "explicit" }).kind).toBe("exhausted");
   expect(proactiveAccountReserveError(a.id, null, input.observations[0], now)).toBeNull();
   expect(proactiveAccountReserveError(b.id, null, input.observations[1], now)).not.toBeNull();
