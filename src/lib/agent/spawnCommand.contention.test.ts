@@ -204,6 +204,19 @@ for (const guard of ["account", "authority"] as const) test.each(["reservation",
       expect(registry.spawnReceiptForClientAttempt(attempt)!.admissionOwner).toBeNull();
       expect(deferred).toHaveLength(0);
     }
+    if (guard === "account" && seam !== "recorded") {
+      /* The same-key replay commits the membership the first request left
+         and then would claim the custody it released: the account guard that
+         refused is asked again first, and a guard that still refuses keeps
+         the reservation undispatched for a later replay. */
+      const replay = await executeSpawnRequest(request(), dependencies);
+      expect(replay.status).toBe(503);
+      expect(await replay.json()).toMatchObject({ code: "account_admission_changed", retryable: true });
+      expect(registry.spawnReceiptForClientAttempt(attempt)).toMatchObject({ launchId: receipt.launchId, state: "starting",
+        membershipAdmitted: true, admissionOwner: null });
+      expect(registry.spawnReceiptDispatchStranded(registry.spawnReceiptForClientAttempt(attempt)!)).toBe(true);
+      expect(deferred).toHaveLength(0);
+    }
     refuse = false;
     expect((await executeSpawnRequest(request(), dependencies)).status).toBe(202);
     expect(registry.spawnReceiptForClientAttempt(attempt)!.launchId).toBe(receipt.launchId);

@@ -143,3 +143,67 @@ export async function codexNativeMemoryEnabled(codexHome: string | undefined, al
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return !engineMemoryOff({ cleanMemory, project }) && config.features?.memories !== false && config.memories?.use_memories !== false;
 }
+
+/** The Video Understanding app (`video_understanding.get_metadata` and
+ * `video_understanding.video_view` in `codex_apps`). Codex serves it through
+ * the `apps` feature, which a single-agent launch otherwise disables with every
+ * other unreviewed feature. */
+export const CODEX_VIDEO_APP_CONNECTOR = "connector_openai_video_tool";
+/** Models whose sessions get that one app: GPT-6.3 Astra reads video natively. */
+export const CODEX_VIDEO_APP_MODELS: ReadonlySet<string> = new Set(["gpt-6.3-astra"]);
+
+export function codexVideoAppModel(model: string | null | undefined): boolean {
+  return typeof model === "string" && CODEX_VIDEO_APP_MODELS.has(model);
+}
+
+/**
+ * Turning `apps` on would also expose every connector the account has
+ * installed (mail, repositories, documents). These settings keep the rest of
+ * the policy: every app is disabled by default, destructive and open-world
+ * tools stay off, and only the Video Understanding connector is enabled.
+ * `app/list` on Codex 0.178.0 reports exactly one enabled app under them.
+ * The thread config restates them because its `features` table replaces the
+ * app-server's (codexHeadlessConfig.ts), so the launch flags alone leave
+ * `codex_apps` out of the thread.
+ */
+export function codexVideoAppThreadConfig(): { features: Record<string, boolean>; apps: Record<string, Record<string, boolean>> } {
+  return {
+    features: { apps: true, connectors: true },
+    apps: {
+      _default: { enabled: false, destructive_enabled: false, open_world_enabled: false },
+      [CODEX_VIDEO_APP_CONNECTOR]: { enabled: true },
+    },
+  };
+}
+
+/** The same settings as app-server launch overrides. */
+export function codexVideoAppArgs(): string[] {
+  const { features, apps } = codexVideoAppThreadConfig();
+  return [
+    ...Object.entries(features).map(([name, value]) => `features.${name}=${value}`),
+    ...Object.entries(apps).flatMap(([app, fields]) => Object.entries(fields).map(([field, value]) => `apps.${app}.${field}=${value}`)),
+  ].flatMap((setting) => ["-c", setting]);
+}
+
+/* Feature keys other launch code and its tests read as `-c features.<key>`;
+   every supported interpreter accepts them through `-c`. */
+const CODEX_CONFIG_FEATURE_KEYS: ReadonlySet<string> = new Set(["multi_agent", "multi_agent_v2", "plugins", "memories", "apps", "connectors"]);
+
+/**
+ * Splits an app-server launch's feature settings. Codex 0.178.0's app-server
+ * validates `-c` against its config schema and exits on a feature the
+ * inventory lists but the schema lacks (`chatgpt_account_switching`, `pets`
+ * and eighteen others), which 0.177.1 accepted. `app-server --disable <name>`
+ * takes any name the interpreter reports, on every supported version. So a
+ * reported feature turned off goes to `--disable`; aliases, the config keys
+ * above and enabled values stay `-c features.<name>=<value>`.
+ */
+export function codexAppServerFeatureArgs(settings: Readonly<Record<string, boolean>>, reported: readonly CodexFeature[]): { config: string[]; disable: string[] } {
+  const names = new Set(reported.map((feature) => feature.name));
+  const config: string[] = [], disable: string[] = [];
+  for (const [name, enabled] of Object.entries(settings)) {
+    if (!enabled && names.has(name) && !CODEX_CONFIG_FEATURE_KEYS.has(name)) disable.push("--disable", name);
+    else config.push("-c", `features.${name}=${enabled}`);
+  }
+  return { config, disable };
+}

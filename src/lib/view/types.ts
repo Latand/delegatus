@@ -120,7 +120,7 @@ export interface ViewerSnapshotV1 {
   /** Additive (#342): unresolved spawn placeholders in scope. `truncated` and
       `omittedCount` then cover only genuine budget truncation. */
   stubs: SnapshotSpawnStub[];
-  scanner: { scannedAt: string; ageMs: number; durationMs: number; entryCount: number };
+  scanner: { scannedAt: string; ageMs: number; durationMs: number; entryCount: number; warning?: "memory-cap" | "time-cap" };
 }
 
 export interface BoardProjectStateV1 {

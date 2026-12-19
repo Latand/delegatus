@@ -5,7 +5,7 @@ import { readRelayStore, updateRelayStore, newTargetSettings, type PairedRelay }
 import { PATCH } from "./route";
 
 for (const engine of ["codex", "codex-cloud"] as const) {
-  for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-unknown"]) {
+  for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-unknown"]) {
     test(`${engine} target model admission: ${model}`, async () => {
       const target = newTargetSettings({ target_id: "target", name: "Target", answered_by: "install", fallback: "service" });
       const relay: PairedRelay = {

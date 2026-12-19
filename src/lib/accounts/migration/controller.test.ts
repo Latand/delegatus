@@ -903,7 +903,7 @@ test("a registry change after inventory awaits stays visible to the next cursor 
 });
 
 
-test("the inventory sidecar prepares its shared read view before it starts polling", async () => {
+test("the inventory sidecar schedules its first poll without building a shared read view", async () => {
   const original = agentRegistry();
   const registry = new AgentRegistry(path.join(stateDir, "prepared-sidecar.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -917,7 +917,8 @@ test("the inventory sidecar prepares its shared read view before it starts polli
     delete globals.__llvAccountMigrationStopPolling;
     process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = "1";
     await startAccountMigrationController();
-    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(typeof globals.__llvAccountMigrationStopPolling).toBe("function");
   } finally {
     (globals.__llvAccountMigrationStopPolling as (() => void) | undefined)?.();
     for (const [key, value] of saved) { if (value === undefined) delete globals[key]; else globals[key] = value; }

@@ -16,6 +16,37 @@ export const ORCHESTRATOR_SEATS_SCHEMA_VERSION = 1;
     without limit; the oldest entries are trimmed first. */
 export const ORCHESTRATOR_SEAT_HISTORY_CAP = 50;
 
+/** Terminal reasons of a pending spawn intent whose launch provably never
+    reached a host: no reservation was admitted, or the admitted reservation
+    lost its dispatcher before anything was queued or started. The account it
+    named did nothing wrong, so an automatic rotation may try it again under a
+    fresh key. */
+export const SEAT_LAUNCH_UNADMITTED_REASON = "spawn attempt was never admitted; pending intent retired after launch grace";
+export const SEAT_LAUNCH_STRANDED_REASON = "seat launch reservation was never dispatched; pending intent retired after launch grace";
+/** What holds a project's seat transitions, said so a refused caller can name
+    it and what clears it. `clearsAt` is when the next request or seat check
+    retires the intent by itself; null means it clears when its launch settles. */
+export interface SeatTransitionBlocker {
+  clientRequestId: string;
+  /** The pending intent's seatEpoch; with clientRequestId it names the intent a close is guarded by. */
+  seatEpoch: number | null;
+  launchId: string | null;
+  designatedAt: string;
+  automatic: boolean;
+  state: "stranded" | "launching" | "unadmitted" | "failing" | "unknown";
+  clearsAt: string | null;
+  /** No live launch holds it, so the operator, Legatus or the seat may close it with a reason. */
+  closable: boolean;
+}
+
+/** Whether a terminal intent's launch provably never reached a host, read from
+    the guarded retirement outcome the intent recorded, never from its reason
+    text: a person's close reason or a receipt's own error says nothing about
+    custody. */
+export function seatLaunchNeverDispatched(intent: Pick<OrchestratorSeatIntent, "launchRetired">): boolean {
+  return intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded";
+}
+
 export interface OrchestratorSeatIntent {
   /** Client idempotency key; doubles as the spawn clientAttemptId or the
       delivery clientMessageId, so every side effect replays instead of
@@ -27,7 +58,16 @@ export interface OrchestratorSeatIntent {
   /** Terminal error of the last completion attempt; null while none failed. */
   error: string | null;
   /** Trusted automatic-rotation fence, retained when the launching request dies. */
-  automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string };
+  /** `provisional`: an accepted launch may hold the seat before its transcript
+      exists, as authentication recovery always did; activation still rechecks
+      capacity, and the launch's settlement confirms or rolls it back. */
+  automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string; recheckCapacity?: true; capacityPolicy?: "headroom" | "quota"; provisional?: true };
+  /** Set only on a terminal intent whose launch provably never reached a host:
+      `unadmitted` when no reservation was admitted (none existed, or the
+      guarded retirement of an unconsumed one succeeded), `stranded` when the
+      guarded retirement of an undispatched reservation succeeded. Absent for
+      every other terminal outcome, whatever its error text says. */
+  launchRetired?: "unadmitted" | "stranded";
 }
 
 /**
@@ -257,7 +297,12 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
         && Number.isSafeInteger(intent.automaticReplacement.seatEpoch) && intent.automaticReplacement.seatEpoch > 0
         ? { automaticReplacement: { conversationId: intent.automaticReplacement.conversationId, seatEpoch: intent.automaticReplacement.seatEpoch,
           ...(typeof intent.automaticReplacement.quotaAccountId === "string" && intent.automaticReplacement.quotaAccountId
-            ? { quotaAccountId: intent.automaticReplacement.quotaAccountId } : {}) } } : {}),
+            ? { quotaAccountId: intent.automaticReplacement.quotaAccountId } : {}),
+          ...(intent.automaticReplacement.recheckCapacity === true ? { recheckCapacity: true as const } : {}),
+          ...(intent.automaticReplacement.provisional === true ? { provisional: true as const } : {}),
+          ...(intent.automaticReplacement.capacityPolicy === "headroom" || intent.automaticReplacement.capacityPolicy === "quota"
+            ? { capacityPolicy: intent.automaticReplacement.capacityPolicy } : {}) } } : {}),
+      ...(intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded" ? { launchRetired: intent.launchRetired } : {}),
     },
     designatedAt: seat.designatedAt,
     activatedAt: seat.activatedAt ?? null,

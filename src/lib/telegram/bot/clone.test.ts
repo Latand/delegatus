@@ -184,13 +184,15 @@ test.each(["unused", "uncertain", "received"] as const)("the other private desti
   } else {
     const result = await service.send(input);
     if (mode === "unused") {
-      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: expect.stringContaining("fixture-private") }]);
+      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }]);
       expect(service.listChats({ includeInactive: true }).chats.find(chat => chat.chatId === id)?.lastDelivery)
-        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: expect.stringContaining("fixture-private") }] });
+        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: "Posting to the chat is not allowed" }] });
     }
     else expect(result).toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
   }
-  expect(sends.map(send => send.chat_id)).toEqual([Number(id)]);
+  // A same-key retry of an uncertain clone send asks Celestia again under the recorded key.
+  expect(sends.map(send => send.chat_id)).toEqual(mode === "uncertain" ? [Number(id), Number(id)] : [Number(id)]);
+  expect(new Set(sends.map(send => send.client_key)).size).toBe(1);
   expect(bot.callsOf("sendMessage").map(call => call.params.chat_id)).toEqual(mode === "unused" ? [Number(id)] : []);
 });
 test("a kicked receiving bot does not prevent an allowed private chat from using its valid clone route", async () => {
@@ -294,7 +296,7 @@ test("Relay destination refusal reaches status before bot fallback", async () =>
   bot.handlers.sendMessage = () => {
     expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("chat_not_allowed");
     expect(service.listChats().chats.find(chat => chat.alias === "reports")?.lastDelivery)
-      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: expect.stringContaining("reports") }] });
+      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }] });
     return ok({ message_id: 201, date: Math.floor(now / 1000) });
   };
   expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed" }] });
@@ -321,8 +323,10 @@ test("429 refuses with a wait, releases only the unsent claim, and the same key 
 test("uncertainty stays pending and blocks bot fallback and repeated logical sends", async () => {
   answer = () => ({ status: 409, body: { error: { code: "send_uncertain" } } });
   await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
+  // The retry re-asks Celestia under the same key and never reaches a bot.
   await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
-  expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(sends).toHaveLength(2); expect(sends[1]!.client_key).toBe(sends[0]!.client_key);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
   expect(store.sendRow("text:fixture-writer", "fixture-send")?.state).toBe("pending");
 });
 test("an ambiguous later multipart refusal keeps the prefix fenced under the same request key", async () => {

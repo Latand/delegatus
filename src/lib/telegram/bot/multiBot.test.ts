@@ -361,7 +361,7 @@ for (const [status, description, code, fallback] of [
 ] as const) {
   test(`explicit refusal ${status}/${code} fallback=${fallback}`, async () => {
     const result = refused(status, description);
-    expect(sendFailure(result as Extract<typeof result, { ok: false }>, store.chat(String(group.id))!).code).toBe(code);
+    expect(sendFailure(result as Extract<typeof result, { ok: false }>).code).toBe(code);
     fakes[0]!.script("sendMessage", result);
     fakes[1]!.script("sendMessage", sent());
     if (fallback) expect((await send("classification")).sentBy?.name).toBe(names[1]);

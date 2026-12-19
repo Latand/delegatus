@@ -9,6 +9,7 @@ import { chromium, type Locator, type Browser, type BrowserContext, type Connect
 import postcss from "postcss";
 import sharp from "sharp";
 
+import { operatorMessageCopy, reviewCopy } from "@/components/conversation/operatorMessageCopy";
 import { translate } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
@@ -867,6 +868,8 @@ export async function serveEvidenceFixture(
         return typeof response === "function" ? response(request) : Response.json(response);
       }
       if (pathname === "/api/task-icons") return Response.json({ icons: await taskIconNodes((searchParams.get("names") ?? "").split(",")) });
+      /* The memory window asks for the profile kept on this machine; a case about something else has none. */
+      if (pathname === "/api/memory-profile") return Response.json({ state: "none", profile: null, pausedBy: null });
       if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
       if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
       if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });
@@ -3019,6 +3022,8 @@ interface SettingsFrame {
   scene: string;
   query?: string;
   section?: string;
+  /** The page is opened at a public name instead of loopback. */
+  remote?: boolean;
   /** The row to press, then what else to do: every step runs through the product's own controls. */
   steps?: (page: Page, phone: boolean) => Promise<unknown>;
   /** The state's defining element, in view at the frame. */
@@ -3059,7 +3064,8 @@ const removeTool = (name: string) => async (page: Page) => {
   await page.waitForFunction(() => document.activeElement?.matches("[data-voice-tools]"), undefined, { timeout: 10_000 });
 };
 
-const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>): SettingsFrame => ({
+const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>, remote = false): SettingsFrame => ({
+  ...(remote ? { remote } : {}),
   surface: "window", name: `chatgpt-plan-${scene}`, scene: "voice-file", query: `chatgptplan=${scene}`, section: "keys",
   steps: async page => {
     const row = page.locator("[data-keys-row='chatgpt-plan']");
@@ -3091,6 +3097,19 @@ const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
   planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  /* Opened at a public address: pressing the button opens no tab. The row says what will happen, with the link, the field and this attempt's tunnel. */
+  planKeys("remote", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-tunnel='53682']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-open]").waitFor();
+    if (row.page().context().pages().length !== 1) throw new Error("A remote sign-in opened a tab before its guidance was on screen");
+    for (const part of ["remote", "clipboard", "paste-submit"]) await row.locator(`[data-chatgpt-plan-${part}]`).waitFor();
+  }, true),
+  /* Reloaded while it waited: the same link and tunnel, with nothing pressed. */
+  planKeys("remote-returned", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-open]", undefined, true),
+  planKeys("remote-denied", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-clipboard-state='denied']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-clipboard]").click();
+  }, true),
   planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
     await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
     await row.locator("[data-chatgpt-plan-paste-submit]").click();
@@ -3250,6 +3269,11 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
   { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },
+  /* Storing a group's messages through its paired clone: off, on with its last read, refused, and refused at the switch. */
+  { surface: "telegram", name: "chat-intake-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=false]" },
+  { surface: "telegram", name: "chat-intake-on", scene: "telegram-intake", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=true]", absent: /intake_|rate_limited/ },
+  { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
+  { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
   { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
@@ -3462,6 +3486,24 @@ const MAPPING_FRAMES: SettingsFrame[] = [
     steps: mappingArrive, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
   { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
     steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  /* The banner is withheld while the reading behind it is stale: the same Codex sign-out as the frame above, with Claude's
+     quota reading stale. The rows still say Codex is not connected, and the way to connect it stays on them. */
+  { surface: "window", name: "agent-mapping-stale-no-banner", scene: "mapping-codex-absent-stale", section: "roles",
+    steps: async (page) => { await mappingAnswered(page); if (await page.locator("[data-mapping-banner], [data-mapping-move]").count()) throw new Error("the banner is offered on a stale reading"); await page.locator("[data-mapping-row] [data-mapping-connect='codex']").first().waitFor(); },
+    defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  /* A row moves onto Antigravity only after the person confirms: the step names the row and Gemini, takes the focus on
+     «Keep as is», and writes nothing until «Move to Gemini». */
+  { surface: "window", name: "agent-mapping-antigravity-confirm", scene: "mapping-connected", section: "roles",
+    steps: async (page) => {
+      await mappingAnswered(page);
+      await page.locator("[data-mapping-row='builder'] [data-engine-segment='antigravity']").click();
+      const confirm = page.locator("[data-mapping-agy-confirm]");
+      await confirm.waitFor();
+      await confirm.scrollIntoViewIfNeeded();
+      if (!(await page.locator("[data-mapping-agy-no]").evaluate((node) => node === document.activeElement))) throw new Error("Keep as is does not hold the focus");
+      if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
+      await noSidewaysScroll(page);
+    }, defining: "[data-mapping-agy-confirm]" },
   { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
     steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
     defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
@@ -3763,6 +3805,9 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   return { failures: [...new Set(failures)], end: under, scrolls, definingText };
 }
 
+/* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
+const REMOTE_ORIGIN = "https://delegatus.example.net";
+
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
   only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
   devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
@@ -3782,12 +3827,17 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
       const job = jobs[next++];
       if (!job) return;
       const { frame, device, lang, theme, key } = job;
-      const url = `${base}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
+      const origin = frame.remote ? REMOTE_ORIGIN : new URL(base).origin;
+      const url = `${origin}${new URL(base).pathname}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
       const context = await browser.newContext({ viewport: SETTINGS_DEVICES[device], colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
       const reading: (typeof readings)[number] = { key, failures: [], end: null, scrolls: false, frames: [] };
       try {
         await context.addInitScript(({ lang, theme }) => { localStorage.setItem("llv_lang", lang); localStorage.setItem("llv_theme", theme); }, { lang, theme });
         await context.addInitScript(stubVoiceDevicesForSettings);
+        if (frame.remote) await context.route(`${REMOTE_ORIGIN}/**`, async (route) => {
+          const asked = new URL(route.request().url());
+          await route.fulfill({ response: await route.fetch({ url: `${new URL(base).origin}${asked.pathname}${asked.search}` }) });
+        });
         const page = await context.newPage();
         page.on("pageerror", (error) => reading.failures.push(`page error: ${error.message}`));
         await page.goto(url);
@@ -3846,7 +3896,10 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
   return { readings, failures };
 }
 
+/** `LLV_SETTINGS_WINDOW_ONLY=<substring,…>` reruns a subset of the states. */
 export async function captureChatGPTPlanFrames(phone: boolean) {
+  const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  const frames = PLAN_FRAMES.filter((frame) => !subset.length || subset.some((part) => frame.name.includes(part)));
   const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "chatgpt-plan", phone ? "phone" : "desktop");
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(out);
@@ -3856,8 +3909,8 @@ export async function captureChatGPTPlanFrames(phone: boolean) {
       args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
     try {
       const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, phone,
-        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), PLAN_FRAMES);
-      expect(readings).toHaveLength(PLAN_FRAMES.length * (phone ? 4 : 8));
+        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), frames);
+      expect(readings).toHaveLength(frames.length * (phone ? 4 : 8));
       expect(failures).toEqual([]);
     } finally { await browser.close(); }
   } finally { sockets.close(); server.stop(); }
@@ -5855,6 +5908,11 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
  * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
  * while its recovery is lost: the incident section stays drawn and the seat's
  * word says «unresponsive», never the incident's word above the alarm.
+ * A fifth (`alarmDelivery=1`) opens the review whose operator rows carry their
+ * delivery evidence (accepted, unknown, confirmed, lost) beside an agent's row,
+ * at 390 px on the phone and 1280 px on the desktop, both languages and themes:
+ * the title counts only the unconfirmed rows, each row names its state and
+ * evidence, and every row lies whole and uncut, none over another.
  */
 export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
   only: string[] = []) {
@@ -5865,7 +5923,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
   /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
   const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
-  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean };
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean; delivery?: boolean };
   const cases: Case[] = [];
   for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
     for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
@@ -5876,10 +5934,14 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
     cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
   for (const lang of ["uk", "en"] as const)
     cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
-  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident } of cases) {
+  for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+    const width = phone ? 390 : 1280;
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-delivery-${width}-${lang}-${theme}`, alarm: "recovered", seat: "project", width, lang, theme, count: 5, delivery: true });
+  }
+  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident, delivery } of cases) {
     if (only.length && !only.some((term) => name.includes(term))) continue;
     const alarmSeat = seat === "project" ? "project" : "legatus";
-    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}${delivery ? "&alarmDelivery=1" : ""}`,
       { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
     const fail = (what: string) => failures.push(`${name}: ${what}`);
     try {
@@ -6011,7 +6073,11 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
           review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
-          rows: rows.map((row) => ({ id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row) })),
+          rows: rows.map((row) => {
+            const acknowledge = row.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]");
+            return { id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row),
+              acknowledge: acknowledge && { label: acknowledge.textContent?.trim(), height: acknowledge.getBoundingClientRect().height, shown: visible(acknowledge)?.shown } };
+          }),
           notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
           notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
           notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
@@ -6028,22 +6094,79 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       } else {
         const tag = seat === "project" ? "delegatus" : "legatus";
         const total = count ?? 3;
-        const want = Array.from({ length: Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
+        const want = Array.from({ length: delivery ? 5 : Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
         if (after.review !== "read") fail(`the review did not read: ${after.review}`);
         if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
         const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
         if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
+        const label = translate(lang, "seatAlarm.list.acknowledge");
+        for (const row of after.rows) {
+          if (!row.acknowledge?.shown || row.acknowledge.label !== label || (phone && row.acknowledge.height < 44))
+            fail(`the acknowledgement for ${row.id} is missing, mistranslated or below the touch target`);
+        }
         /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
-        const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
-        const notKept = Math.max(0, total - 3) - notListed;
+        const notListed = delivery ? 0 : Math.min(beyond ?? 0, Math.max(0, total - 3));
+        const notKept = delivery ? 0 : Math.max(0, total - 3) - notListed;
         const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
         const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
         if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
         if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
         for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
           if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
+        if (delivery) {
+          /* Each row brought into view in turn: its whole box on the screen, nothing over it, its text inside its frame. */
+          const deliveryRows: Array<{ id: string | null; meta: string; whole: boolean; uncovered: boolean; cut: boolean; box: { top: number; bottom: number } }> = [];
+          for (const id of want) {
+            await page.evaluate((rowId) => document.querySelector(`[data-seat-unconfirmed-row="${rowId}"]`)?.scrollIntoView({ block: "center" }), id);
+            await page.waitForTimeout(120);
+            await page.screenshot({ path: path.join(out, `${name}-row-${want.indexOf(id) + 1}.png`) });
+            deliveryRows.push(await page.evaluate((rowId) => {
+              const row = document.querySelector<HTMLElement>(`[data-seat-unconfirmed-row="${rowId}"]`)!;
+              const box = row.getBoundingClientRect();
+              const ranges: DOMRect[] = [];
+              const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                ranges.push(...range.getClientRects());
+              }
+              const hit = document.elementFromPoint(box.left + box.width / 2, box.top + Math.min(box.height / 2, 12));
+              return { id: rowId, meta: row.querySelector(".text-label")?.textContent ?? "",
+                whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+                uncovered: !!hit && (hit === row || row.contains(hit)),
+                cut: ranges.some((r) => r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5),
+                box: { top: Math.round(box.top + scrollY), bottom: Math.round(box.bottom + scrollY) } };
+            }, id));
+          }
+          const review = await page.evaluate(() => {
+            const title = document.querySelector<HTMLElement>("[data-seat-unconfirmed-review] > strong");
+            title?.scrollIntoView({ block: "center" });
+            const box = title?.getBoundingClientRect();
+            return { title: title?.textContent ?? null, whole: !!box && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+              rows: [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")].map((row) => {
+                const box = row.getBoundingClientRect();
+                return { top: box.top, bottom: box.bottom };
+              }) };
+          });
+          const wantTitle = reviewCopy(lang, 2);
+          if (review.title !== wantTitle) fail(`the review title reads «${review.title}», wanted «${wantTitle}»`);
+          if (!review.whole) fail("the review title is not whole on the screen");
+          for (let index = 1; index < review.rows.length; index++)
+            if (review.rows[index]!.top < review.rows[index - 1]!.bottom - 0.5) fail(`row ${index + 1} overlaps row ${index}`);
+          const states = [{ state: "accepted", wait: "awaiting-turn" }, null, { state: "unknown" },
+            { state: "confirmed", proof: "codex-queue" }, { state: "lost", proof: "rejected" }] as const;
+          deliveryRows.forEach((row, index) => {
+            const state = states[index];
+            const label = state ? Object.values(operatorMessageCopy(lang, state as Parameters<typeof operatorMessageCopy>[1])).filter(Boolean).join(" · ")
+              : translate(lang, "seatAlarm.list.ended");
+            if (!row.meta.endsWith(` · ${label}`)) fail(`row ${row.id} reads «${row.meta}», wanted it to end with «${label}»`);
+            if (!row.whole || !row.uncovered || row.cut) fail(`row ${row.id} is not whole, is covered or has cut text ${JSON.stringify(row)}`);
+          });
+          readings[`${name}-delivery`] = { title: review.title, rows: deliveryRows };
+        }
       }
-      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
       readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);

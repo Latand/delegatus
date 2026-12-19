@@ -1,8 +1,14 @@
 import { expect, test, spyOn } from "bun:test";
+import { NextRequest } from "next/server";
+import { POST } from "@/app/api/external-relay/owner-history/route";
+import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
+import { ownerHistoryProduction } from "@/lib/externalRelay/ownerHistory";
+import { historyDouble, syntheticMessages } from "@/lib/externalRelay/ownerHistory.fixture";
 import { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, type McpToolBindings, McpToolRefusal } from "./server";
 import { productionDomainDependencies, viewerMcpBindings } from "./bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { historyOwnerRun } from "@/lib/externalRelay/ownerHistory.caller.fixture";
+import { McpPageCursorStore } from "./pageCursors";
 
 test("history always observes fresh data, never reads or writes receipts even with an explicit key", async () => {
   let calls = 0;
@@ -15,6 +21,81 @@ test("history always observes fresh data, never reads or writes receipts even wi
     expect(await service.callTool("relay_owner_history", args)).toMatchObject({ ok: true, replayed: false, count: calls });
   }
   expect(calls).toBe(3); expect(claim).not.toHaveBeenCalled(); expect(lookup).not.toHaveBeenCalled(); expect(complete).not.toHaveBeenCalled();
+});
+
+test("filtered messages continue through the MCP handle and the Viewer route", async () => {
+  const double = await historyDouble();
+  const spies = [spyOn(ownerHistoryProduction, "switches").mockReturnValue({ owner_tools: true }),
+    spyOn(ownerHistoryProduction, "relays").mockReturnValue([double.relay]),
+    spyOn(ownerHistoryProduction, "timeZone").mockReturnValue("UTC"),
+    spyOn(ownerHistoryProduction, "now").mockImplementation(() => double.state.now)];
+  setCallerConversationResolverForTests(() => "conversation_worker");
+  const control = {
+    post: async (route: string, body: unknown) => {
+      expect(route).toBe("/api/external-relay/owner-history");
+      const request = new NextRequest(`http://127.0.0.1${route}`, { method: "POST",
+        headers: { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) }, body: JSON.stringify(body) });
+      const response = await POST(request);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      return response.json();
+    },
+  };
+  const cursorStoreKey = Symbol.for("delegatus.mcp.pageCursors");
+  const cursorStores = globalThis as typeof globalThis & { [cursorStoreKey]?: McpPageCursorStore };
+  const previousCursorStore = cursorStores[cursorStoreKey];
+  let cursorTime = double.state.now;
+  let issued = 0;
+  const upstreamCursor = `h1.${"Yz0_-A".repeat(9)}Yz0_A`;
+  const page = { chat_id: -101, title: "Example group", timezone: "UTC", start: "2026-10-10T00:00:00+00:00",
+    end: "2026-10-13T00:00:00+00:00", oldest_stored_at: "2026-10-09T09:00:00Z" };
+  try {
+    cursorStores[cursorStoreKey] = new McpPageCursorStore({
+      now: () => cursorTime,
+      token: () => String(++issued).padStart(22, "0"),
+    });
+    const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
+    const call = (args: Record<string, unknown>) => service.callTool("relay_owner_history", { action: "messages", ...args });
+    const firstEdit = "2026-10-10T09:15:00Z";
+    double.state.forced = {
+      body: { ...page, messages: [{ ...syntheticMessages[5], thread_id: 5, edited_at: firstEdit }], next_cursor: upstreamCursor },
+    };
+    const first = await call({ chat: "-101", from: "2026-10-10", to: "2026-10-12", sinceMessageId: 2, order: "newest-first", topicId: 5 });
+    expect(first).toMatchObject({
+      ok: true, available: true, editsReported: true, messages: [{ messageId: 6, topicId: 5, editedAt: firstEdit }],
+    });
+    if (!first.ok || typeof first.nextCursor !== "string") throw new Error("missing MCP cursor");
+    expect(first.nextCursor).toHaveLength(22);
+    const dates = [["tz", "UTC"], ["from", "2026-10-10"], ["to", "2026-10-12"]];
+    const filters = [["since_message_id", "2"], ["order", "newest-first"], ["message_thread_id", "5"]];
+    expect(double.state.historyVersion).toBe("2");
+    expect(double.state.exchanges.at(-1)?.request.query).toEqual([...dates, ...filters]);
+
+    cursorTime += 1_000;
+    const secondEdit = "2026-10-10T09:10:00Z";
+    double.state.forced = {
+      body: { ...page, messages: [{ ...syntheticMessages[4], thread_id: 5, edited_at: secondEdit }], next_cursor: null },
+    };
+    expect(await call({ cursor: first.nextCursor })).toMatchObject({
+      ok: true, available: true, editsReported: true, messages: [{ messageId: 5, topicId: 5, editedAt: secondEdit }], nextCursor: null,
+    });
+    expect(double.state.exchanges.at(-1)?.request.query).toEqual([...dates, ["cursor", upstreamCursor], ...filters]);
+  } finally {
+    cursorStores[cursorStoreKey] = previousCursorStore;
+    setCallerConversationResolverForTests(null);
+    for (const spy of spies) spy.mockRestore();
+    await double.close();
+  }
+});
+
+test("MCP refuses conflicting bounds and filters on other actions before contacting the Viewer", async () => {
+  const post = async () => { throw new Error("unexpected Viewer request"); };
+  const service = createMcpToolService(viewerMcpBindings(undefined, { post }), new MemoryMcpReceiptStore());
+  for (const args of [
+    { action: "messages", chat: "-101", since: "2026-10-12T06:00:00Z", sinceMessageId: 2 },
+    { action: "groups", topicId: 5 },
+    { action: "media", chat: "-101", messageId: 6, topicId: 5 },
+  ]) expect(await service.callTool("relay_owner_history", args)).toMatchObject({ ok: false, code: "invalid_arguments", retryable: false });
 });
 
 test("A1/A6: media arguments survive the real MCP schema and binding without receipts", async () => {

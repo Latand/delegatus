@@ -377,3 +377,66 @@ test.each(scenarios)("authenticated account-local pipeline creator (%s, %s)", as
     registry.close();
   }
 });
+
+test("checking an explicit pipeline creator leaves unrelated archive rows unread", async () => {
+  const { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } = await import("@/lib/agent/registryPerformanceDataset");
+  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+  const { Database } = await import("bun:sqlite");
+  const repoDir = path.join(sandbox, "archived-creators");
+  const seed = buildRegistryPerformanceDataset(repoDir, scaledRegistryPerformanceShape(0.04));
+  const filename = path.join(repoDir, "agent-registry.json");
+  const transcript = path.join(process.env.LLV_CODEX_HOME!, "sessions", "creator-lookup.jsonl");
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { id: "fixture-creator" } }) + "\n");
+
+  const writer = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  const creator = (() => {
+    try {
+      const begun = beginLegacySpawnFixture(writer, { engine: "codex", cwd: repoDir, role: "builder", origin: { kind: "operator" } });
+      if (begun.kind !== "created") throw new Error("missing creator receipt");
+      const result = writer.settleSpawn(begun.receipt.launchId, {
+        key: { engine: "codex", sessionId: "fixture-creator" }, artifactPath: transcript, cwd: repoDir,
+        accountId: null, status: "live", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,
+      });
+      if (result.kind !== "settled") throw new Error("creator did not settle");
+      return { conversationId: result.conversation.id, capability: writer.rotateSpawnCapabilityForReceipt(begun.receipt.launchId) };
+    } finally { writer.close(); }
+  })();
+
+  // Prove the fixture kept both archives. A hot-only fixture hides the cost.
+  const sql = new Database(seed.filename, { readonly: true });
+  try {
+    const counts = sql.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM registry_cold WHERE collection=?");
+    expect(counts.get("entries")!.n).toBeGreaterThan(100);
+    expect(counts.get("conversations")!.n).toBeGreaterThan(100);
+  } finally { sql.close(); }
+
+  let entries = 0, conversations = 0;
+  const reader = new AgentRegistry(filename, undefined, undefined, {
+    sqliteMode: "sqlite",
+    onSqliteRowPayloadRead(collection, count) {
+      if (collection === "entries") entries += count;
+      if (collection === "conversations") conversations += count;
+    },
+  });
+  setAgentRegistryForTests(reader);
+  try {
+    reader.readOnlySnapshot();
+    entries = conversations = 0;
+    const tool = viewerMcpRecoverableTools({
+      ...productionDomainDependencies,
+      registrySnapshot: () => reader.readOnlySnapshot(),
+      attentionAuthority: () => ({ kind: "worker", conversationId: creator.conversationId, role: "builder" }),
+      callerAttribution: () => ({ kind: "agent", conversationId: creator.conversationId, role: "builder" }),
+    }).create_pipeline!;
+    const binding = await runAsMcpHttpCaller({ capability: creator.capability }, () =>
+      tool.bind({ clientRequestId: "source-check", src: transcript, repoDir }));
+    expect(binding.target.identity).toBe(path.resolve(repoDir));
+    expect(defaultPipelinePorts().conversationIdForPath(transcript)).toBe(creator.conversationId);
+    expect(entries).toBeLessThan(10);
+    expect(conversations).toBeLessThan(10);
+  } finally {
+    setAgentRegistryForTests(null);
+    reader.close();
+  }
+}, 30_000);
