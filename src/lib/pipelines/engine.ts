@@ -11434,8 +11434,14 @@ function stageWorker(pipeline: Pipeline, stage: PipelineStage, attempt: Pipeline
 async function admitStageWorker(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>, kind: WorkerKind = "local",
   options: { dispatch?: boolean; binding?: string; conversation?: string; recovery?: boolean } = {}): Promise<boolean> {
+  // An operator's explicit local retry abandons an unresolved Cloud
+  // submission. Nothing settles that attempt afterwards, so its successor
+  // takes over the lane's slot instead of waiting on it.
+  const abandoned = pipeline.runs.flatMap(run => run.attempts).find(prior => prior !== attempt
+    && prior.workerGrant?.kind === "cloud" && prior.cloud?.submissionAbandoned)?.workerGrant?.id;
   const decision = await acquireWorker({ ...stageWorker(pipeline, stage, attempt, kind), now: ports.now(),
     since: attempt.workerHold?.since, origin: options.recovery ? "recovery" : attempt.n > 1 ? "retry" : "start",
+    ...(abandoned ? { supersedes: abandoned } : {}),
     ...(options.dispatch && attempt.workerGrant ? { expected: attempt.workerGrant.id } : {}),
     dispatch: options.dispatch, binding: options.binding, conversation: options.conversation });
   if (decision.hold) {

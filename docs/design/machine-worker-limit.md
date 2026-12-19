@@ -18,7 +18,9 @@ when they have no execution custody. The same applies to a hostless decision,
 review or pause. Closing a card, hiding it, timing out or losing a reply cannot
 prove termination. An unresolved local host, its surviving descendants or an
 uncertain Cloud submission keeps the reservation until there is positive
-evidence of exit or no dispatch. Reconnecting to an identified live generation
+evidence of exit or no dispatch. An operator's explicit local retry abandons
+such a submission, and nothing settles it afterwards, so its successor takes
+over the lane's slot in the same write; the grant names the one it replaced. Reconnecting to an identified live generation
 uses its existing slot. Importing previously running work at startup can put
 the count above a lowered limit. Existing work can finish while fresh grants
 wait.

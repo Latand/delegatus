@@ -20,6 +20,8 @@ export type WorkerGrant = {
   helpers: number;
   readOnlyStages: number;
   retained: number;
+  /** The same owner's abandoned predecessor whose slot this grant took over. */
+  replaces?: string;
 };
 export type WorkerHold = {
   kind: "worker";

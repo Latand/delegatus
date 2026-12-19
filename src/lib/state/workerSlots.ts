@@ -25,6 +25,10 @@ export interface WorkerRequest {
   /** A dispatch can only consume its own live reservation. */
   expected?: string;
   dispatch?: boolean;
+  /** The same owner's predecessor grant this generation takes over in one
+   *  write. Only an explicitly abandoned predecessor names one: it never
+   *  produces a release proof, so waiting on it would hold the owner forever. */
+  supersedes?: string;
 }
 type Decision = { grant: WorkerGrant; hold?: never } | { grant?: never; hold: WorkerHold };
 const filename = () => statePath("state.sqlite");
@@ -93,12 +97,15 @@ export async function acquireWorker(request: WorkerRequest): Promise<Decision> {
         const { value: limit, source } = effectiveWorkerLimit(project, settings, resolve);
         const counted = rows.filter(row => resolve(row.project) === project);
         const before = counted.length;
-        const prior = rows.find(row => row.owner === request.owner);
+        const found = rows.find(row => row.owner === request.owner);
+        const replaced = found && request.supersedes && found.grant_id === request.supersedes
+          && found.generation !== generation && counted.includes(found) ? found : undefined;
+        const prior = replaced ? undefined : found;
         const binding = request.binding;
         const conversation = request.conversation;
         if (request.expected && prior?.grant_id !== request.expected
-          || conversation && rows.some(row => row.conversation === conversation && row !== prior)
-          || binding && rows.some(row => row.binding === binding && row !== prior)
+          || conversation && rows.some(row => row.conversation === conversation && row !== found)
+          || binding && rows.some(row => row.binding === binding && row !== found)
           || prior && (prior.generation !== generation || prior.kind !== request.kind || !counted.includes(prior)
             || conversation && prior.conversation && prior.conversation !== conversation
             || binding && prior.binding && binding !== prior.binding)) return wait("predecessor", before, limit);
@@ -115,16 +122,20 @@ export async function acquireWorker(request: WorkerRequest): Promise<Decision> {
           if (!facts) throw new Error("missing worker grant");
           return { grant: JSON.parse(facts.facts) };
         }
-        if (before >= limit && request.origin !== "adoption") return wait("capacity", before, limit);
-        const helpers = counted.filter(row => row.kind === "helper").length + Number(request.kind === "helper");
+        // A takeover keeps the predecessor's slot if capacity refuses it.
+        const others = replaced ? counted.filter(row => row !== replaced) : counted;
+        if (others.length >= limit && request.origin !== "adoption") return wait("capacity", before, limit);
+        const helpers = others.filter(row => row.kind === "helper").length + Number(request.kind === "helper");
         const grant: WorkerGrant = {
           version: 1, at: now, id: randomUUID(), generation, project, kind: request.kind, readOnly: !!request.readOnly,
           origin: request.origin ?? "start", limit, source,
-          before, delta: 1, after: before + 1, helpers, stages: before + 1 - helpers,
-          readOnlyStages: counted.filter(row => row.kind !== "helper" && row.readonly).length
+          before: others.length, delta: 1, after: others.length + 1, helpers, stages: others.length + 1 - helpers,
+          readOnlyStages: others.filter(row => row.kind !== "helper" && row.readonly).length
             + Number(request.kind !== "helper" && !!request.readOnly),
-          retained: counted.filter(row => row.dispatched).length,
+          retained: others.filter(row => row.dispatched).length,
+          ...(replaced ? { replaces: replaced.grant_id } : {}),
         };
+        if (replaced) db.query("DELETE FROM worker_active WHERE grant_id=?").run(replaced.grant_id);
         db.query("INSERT INTO worker_grants(id,owner,generation,facts) VALUES (?,?,?,?)")
           .run(grant.id, request.owner, generation, JSON.stringify(grant));
         db.query(`INSERT INTO worker_active(owner,generation,project,directory,grant_id,kind,readonly,binding,conversation,dispatched)

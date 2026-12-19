@@ -55,6 +55,38 @@ for (const [first, second] of [[lane, helper], [helper, lane], [{ ...lane, kind:
   });
 }
 
+test("a successor takes over an abandoned predecessor's slot in one write and never a slot it does not name", async () => {
+  const cloud: WorkerRequest = { ...lane, kind: "cloud", generation: "review-1", readOnly: false, dispatch: true };
+  const { grant: abandoned } = await acquireWorker(cloud);
+  const successor: WorkerRequest = { ...lane, generation: "review-2", readOnly: false, origin: "retry" };
+  expect((await acquireWorker(successor)).hold?.reason).toBe("predecessor");
+  expect((await acquireWorker({ ...successor, supersedes: "another-grant" })).hold?.reason).toBe("predecessor");
+  // A peer may never take over another owner's row.
+  expect((await acquireWorker({ ...helper, supersedes: abandoned!.id })).hold?.reason).toBe("capacity");
+  const { grant } = await acquireWorker({ ...successor, supersedes: abandoned!.id });
+  expect(grant).toMatchObject({ replaces: abandoned!.id, before: 0, after: 1, limit: 1, origin: "retry", kind: "local" });
+  expect(isWorkerGrant(grant)).toBe(true);
+  expect(activeWorkers().map(row => row.grant_id)).toEqual([grant!.id]);
+  expect(projectWorkerCounts().byProject.get(project)).toBe(1);
+  // A replay of the same takeover reads the same grant, and the predecessor's
+  // late settlement releases nothing it no longer holds.
+  expect(await acquireWorker({ ...successor, supersedes: abandoned!.id })).toEqual({ grant: grant! });
+  expect(await releaseWorker(abandoned!.id, "verified-exit")).toBe(false);
+  expect(workerGrant(abandoned!.id)).toEqual(abandoned);
+  expect((await acquireWorker(helper)).hold?.reason).toBe("capacity");
+});
+
+test("a takeover the limit no longer admits keeps the abandoned predecessor counted", async () => {
+  setProjectWorkerLimit(project, 2, actor, null);
+  const { grant: abandoned } = await acquireWorker({ ...lane, kind: "cloud", generation: "review-1", dispatch: true });
+  expect((await acquireWorker({ ...helper, dispatch: true })).grant).toBeDefined();
+  setProjectWorkerLimit(project, 1, actor, null);
+  const result = await acquireWorker({ ...lane, generation: "review-2", supersedes: abandoned!.id });
+  expect(result.hold).toMatchObject({ reason: "capacity", running: 2, limit: 1 });
+  expect(activeWorkers().map(row => row.grant_id)).toContain(abandoned!.id);
+  expect(projectWorkerCounts().byProject.get(project)).toBe(2);
+});
+
 test("a cold process and a peer contend for one grant and a restarted caller observes the winner", async () => {
   const seed = await acquireWorker({ ...lane, owner: "seed", project: "elsewhere" });
   expect(seed.grant).toBeDefined();
