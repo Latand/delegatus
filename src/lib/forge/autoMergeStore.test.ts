@@ -2787,6 +2787,6 @@ test("an abandoned batch reservation stops holding lane creation and the queue a
     await sweepAutoMerge(ports(clock));
   }
   expect(logs.some(message => message.includes("queue-abandoned") && message.includes("batch PR #99 open; released"))).toBe(true);
-  expect(writes).toBe(1);
+  expect({ writes, merge: lane().merge }).toMatchObject({ writes: 1 });
   expect(await markBatchLandingIntent("queue-abandoned", REPO, { now: ended })).toBe("Batch landing reservation is gone");
 }, 30_000);
