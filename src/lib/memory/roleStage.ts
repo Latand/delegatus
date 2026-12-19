@@ -10,7 +10,7 @@ import { assertGenericRule, problemInput } from "./roleProblems";
 import { scopeKind } from "./roleScopes";
 import { roleMemoryEnabled, roleMemorySelectorEnabled } from "./settings";
 import { operatorMemoryEnabled } from "./operatorMemory";
-import { lessonText, lessonTextLength, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type RewriteInput, type ProblemInput } from "./roleTypes";
+import { lessonText, lessonTextLength, OPERATOR_QUOTE_MAX_CHARS, OPERATOR_QUOTE_MIN_CHARS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type OperatorQuote, type RewriteInput, type ProblemInput } from "./roleTypes";
 
 /* The three points where role memory meets a pipeline stage: the selector at
    spawn, the request in the answer to an accepted stage_report, and the
@@ -70,7 +70,22 @@ function recognisable(value: string, field: string): string {
   return value;
 }
 
-export interface LessonAnswerArgs { correction?: unknown; lesson?: unknown; rewrite?: unknown; none?: unknown; lessons?: unknown; problem?: unknown; applied?: unknown; misled?: unknown }
+export interface LessonAnswerArgs { correction?: unknown; lesson?: unknown; rewrite?: unknown; none?: unknown; lessons?: unknown; problem?: unknown; applied?: unknown; misled?: unknown; operatorQuote?: unknown }
+
+/** Finds the operator's delivered message to a seat of the project that holds the quote. */
+export type OperatorQuoteFinder = (project: string, conversationId: string, quote: string) => OperatorQuote | null;
+
+/** Only a project seat amends operator guidance on the operator's word. */
+function refuseOperatorQuote(args: LessonAnswerArgs): void {
+  if (args.operatorQuote !== undefined) throw new RoleMemoryRefusal("LESSON_INVALID", "operatorQuote goes only with a project seat's rewrite");
+}
+
+function operatorQuoteText(value: unknown): string {
+  const quote = text(value, "operatorQuote", 1, OPERATOR_QUOTE_MAX_CHARS);
+  const count = lettersAndDigits(quote);
+  if (count < OPERATOR_QUOTE_MIN_CHARS) throw new RoleMemoryRefusal("LESSON_INVALID", `operatorQuote needs at least ${OPERATOR_QUOTE_MIN_CHARS} letters or digits of the operator's own words; it has ${count}`);
+  return quote;
+}
 
 export function lessonUsage(args: Pick<LessonAnswerArgs, "applied" | "misled">): { applied?: string[]; misled?: string[] } {
   const parse = (value: unknown): string[] | undefined => {
@@ -140,6 +155,7 @@ export interface LeaveLessonResult {
 
 /** leave_lesson: the calling conversation's attempt that was asked for a lesson, resolved by the server. */
 export function leaveLessonForConversation(pipelines: readonly Pipeline[], conversationId: string | null, args: LessonAnswerArgs, now = new Date().toISOString()): LeaveLessonResult {
+  refuseOperatorQuote(args);
   if (!conversationId) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, or by a project's designated orchestrator seat; this conversation is neither");
   const held = pipelines.flatMap((pipeline) => pipeline.runs.flatMap((run) => run.attempts
     .filter((attempt) => (!attempt.historical || args.correction === true) && attempt.conversationId === conversationId)
@@ -186,7 +202,7 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
 }
 
 /** The binding supplies the fresh server-authorized designation, never the caller's arguments. */
-export function leaveLessonForSeat(seat: { project: string | null; conversationId: string; roleId?: "orchestrator" | "legatus" }, args: LessonAnswerArgs, now = new Date().toISOString()) {
+export function leaveLessonForSeat(seat: { project: string | null; conversationId: string; roleId?: "orchestrator" | "legatus" }, args: LessonAnswerArgs, now = new Date().toISOString(), findQuote?: OperatorQuoteFinder) {
   if (!seat.project || seat.project === "*") throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "the designated seat has no concrete project");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   try {
@@ -200,7 +216,15 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
       const row = roleMemoryCollection()?.get(`r:${parsed.rewrite.id}`);
       if (row?.kind === "rule") assertGenericRule(parsed.rewrite.rule, scopeKind(row.scope));
     }
-    const result = leaveSeatLessons({ ...(args.correction ? { correction: true as const } : {}), source: { origin: "seat", project: seat.project, roleId, fixRound: false, conversationId: seat.conversationId }, lessons: parsed.lessons, rewrite: parsed.rewrite, now });
+    let operatorQuote: OperatorQuote | undefined;
+    if (args.operatorQuote !== undefined) {
+      if (!parsed.rewrite) throw new RoleMemoryRefusal("LESSON_INVALID", "operatorQuote goes only with rewrite");
+      const quote = operatorQuoteText(args.operatorQuote);
+      const found = findQuote?.(seat.project, seat.conversationId, quote) ?? null;
+      if (!found) throw new RoleMemoryRefusal("OPERATOR_QUOTE_NOT_FOUND", "no delivered operator message to this project's seat contains operatorQuote; copy the operator's own words exactly from their message");
+      operatorQuote = found;
+    }
+    const result = leaveSeatLessons({ ...(args.correction ? { correction: true as const } : {}), source: { origin: "seat", project: seat.project, roleId, fixRound: false, conversationId: seat.conversationId }, lessons: parsed.lessons, rewrite: parsed.rewrite, ...(operatorQuote ? { operatorQuote } : {}), now });
     return { project: seat.project, roleId, ...result };
   } catch (error) {
     if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, "this names a defect: find or create its board task with create_task. Tell the operator in chat when it is critical. For a practice that holds on other tasks, express the generic check without the project's fact");
@@ -213,6 +237,7 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
 /** Non-pipeline role identity and project come from the authenticated registry caller. */
 export function leaveCorrectionForRole(caller: { project: string | null; conversationId: string; roleId: string | null }, args: LessonAnswerArgs, now = new Date().toISOString()) {
   const roleId = caller.roleId;
+  refuseOperatorQuote(args);
   if (args.correction !== true || !caller.project || caller.project === "*" || !roleId || !(ROLE_IDS as readonly string[]).includes(roleId)) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a correction needs a registered role and concrete project");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   const parsed = parseLessons(args, roleId);
@@ -226,6 +251,7 @@ export function leaveLessonForOperator(caller: { project: string | null; convers
   if (!caller.project || caller.project === "*" || !operatorMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, by a project's designated orchestrator seat, or by the operator's own conversation while Delegatus memory is on; this conversation is none of them");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   try {
+    refuseOperatorQuote(args);
     const usage = lessonUsage(args);
     if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
     const lesson = args.lesson as { scope?: unknown } | undefined;

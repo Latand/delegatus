@@ -29,11 +29,11 @@ import { alwaysOn } from "../roleSelect";
 import { scopeChars } from "../roleConsolidate";
 import { drainRoleHistory } from "../roleHistoryDrain";
 import { chooseSource } from "../fixtures/source";
-import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
-import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, versionedRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
+import { leaveCorrectionForRole, leaveLessonForConversation, leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
+import { deleteRule, restoreRule, revertRule, leaveLessons, recordLessonRequest, versionedRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
 import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
-import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
+import { LEGATUS_SCOPE, decisionRuleSource, findOperatorQuote, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
 import { claimPass, curationStatus, patchPass } from "./store";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -202,6 +202,89 @@ test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can ame
   expect(view.revisedBy?.by).toBe("operator");
   expect(view.awaitingCuration).toBe(false);
   expect(view).not.toHaveProperty("decisionAuthor");
+});
+
+test("a seat amends adopted operator guidance only on the operator's quoted chat word, audited and reversible", async () => {
+  lesson();
+  startSeat();
+  const registry = agentRegistry();
+  const seatConversation = registry.ensureConversation("codex", path.join(sandbox, "legatus-quote.jsonl"), "fixture-account");
+  const intent = { project: serviceProject, clientRequestId: "rotate-quote-fixture", conversationId: seatConversation.id };
+  beginOrchestratorSeatIntent({ ...intent, mandate: "Review the saved operator choices.", mode: "existing", now: at(2) });
+  completeOrchestratorSeatIntent({ ...intent, path: null, now: at(3) });
+  const send = (key: string, text: string, origin: NonNullable<Parameters<typeof registry.holdDelivery>[6]>["origin"], atMs: number, delivered = true) => {
+    setSystemTime(START + atMs);
+    const delivery = registry.holdDelivery(seatConversation.id, text, key, "text", [], null, { operationId: `send-${key}`, origin });
+    if (delivered) registry.recordDeliveryOutcome(delivery.id, "delivered");
+  };
+  const spoken = "I never meant that. Show the separate view first,\n  and keep the existing surface only for small choices.";
+  send("operator-word", spoken, { kind: "operator" }, 4);
+  send("agent-word", "Show the separate view first for every review.", { kind: "agent", role: "builder" }, 5);
+  send("pending-word", "Always open the separate view before each choice.", { kind: "operator" }, 6, false);
+
+  const round = form(31);
+  answer(round, 0, words, 7);
+  const pass = claimPass({ project: serviceProject, now: START + 8, repoDir: null })!;
+  const ref = pass.decisionEvidence!.find(item => "reviewId" in item && item.reviewId === round.id)!;
+  applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${ref.id}`), adoptDecision: [
+    { evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why },
+  ] }, at(9));
+  const seat = { project: serviceProject, roleId: "legatus" as const, conversationId: seatConversation.id };
+  const amended = "Show the separate view first; keep the existing surface for small choices only.";
+  const amendment = { rewrite: { id: ref.id, rule: amended, why: "The operator asked in chat to narrow the earlier form answer." } };
+  const unchanged = roleMemoryCollection()!.revision();
+  const refusal = (call: () => unknown) => { try { call(); } catch (error) { return error as Error & { code?: string }; } throw Error("expected a refusal"); };
+
+  // Without a quote the seat is refused, and the refusal names the form behind the rule.
+  const plain = refusal(() => leaveLessonForSeat(seat, amendment, at(10), findOperatorQuote));
+  expect(plain).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+  expect(plain.message).toContain(`form ${round.id}`);
+  expect(plain.message).toContain("operatorQuote");
+  // Words the operator never sent to a seat of this project prove nothing.
+  for (const quote of ["Show the separate view first for every review.", "Always open the separate view before each choice.", "keep the existing surface for every choice"]) {
+    expect(refusal(() => leaveLessonForSeat(seat, { ...amendment, operatorQuote: quote }, at(10), findOperatorQuote))).toMatchObject({ code: "OPERATOR_QUOTE_NOT_FOUND" });
+  }
+  expect(refusal(() => leaveLessonForSeat({ ...seat, conversationId: "conversation_other_seat" }, { ...amendment, operatorQuote: "Show the separate view first" }, at(10), findOperatorQuote)))
+    .toMatchObject({ code: "OPERATOR_QUOTE_NOT_FOUND" });
+  expect(refusal(() => leaveLessonForSeat(seat, { ...amendment, operatorQuote: "never meant" }, at(10), findOperatorQuote))).toMatchObject({ code: "LESSON_INVALID" });
+  expect(refusal(() => leaveLessonForSeat(seat, { lesson: { scope: "project", rule: amended, why }, operatorQuote: "Show the separate view first" }, at(10), findOperatorQuote))).toMatchObject({ code: "LESSON_INVALID" });
+  // Only a seat may carry the operator's word: stages, roles and the operator's own conversation are refused.
+  expect(refusal(() => leaveLessonForConversation([], "fixture-stage", { ...amendment, operatorQuote: "Show the separate view first" }, at(10)))).toMatchObject({ code: "LESSON_INVALID" });
+  expect(refusal(() => leaveCorrectionForRole({ project: serviceProject, conversationId: "fixture-role", roleId: "builder" }, { correction: true, lesson: { scope: "project", rule: amended, why }, operatorQuote: "Show the separate view first" }, at(10)))).toMatchObject({ code: "LESSON_INVALID" });
+  expect(refusal(() => leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, { ...amendment, operatorQuote: "Show the separate view first" }, at(10)))).toMatchObject({ code: "LESSON_INVALID" });
+  expect(activeRule(ref.id)).toMatchObject({ rule, state: "active" });
+  expect(roleMemoryCollection()!.revision()).toBe(unchanged);
+
+  // The verbatim quote, with its spacing collapsed, admits the rewrite and is recorded with the message.
+  const quote = "Show the separate view first, and keep the existing surface only for small choices.";
+  const written = leaveLessonForSeat(seat, { ...amendment, operatorQuote: quote }, at(11), findOperatorQuote).left[0]!;
+  expect(written).toMatchObject({ action: "rewrite", id: ref.id, scope: LEGATUS_SCOPE });
+  const current = activeRule(ref.id);
+  const evidence = { text: quote, messageRef: "send-operator-word", conversationId: seatConversation.id, at: at(4) };
+  expect(current).toMatchObject({ rule: amended, source: { origin: "decision", reviewId: round.id },
+    revisedBy: { by: "agent", at: at(11), source: { origin: "seat", roleId: "legatus", conversationId: seatConversation.id }, operatorQuote: evidence },
+    wordingRevision: { operatorQuote: evidence } });
+  const receipt = roleMemoryCollection()!.get(`s:${LEGATUS_SCOPE}`);
+  expect(receipt?.kind === "scope" && receipt.history.at(-1)).toMatchObject({ by: "agent", at: at(11), rewritten: [{ id: ref.id, version: written.version }] });
+  const version = roleMemoryCollection()!.get(`r:${written.version}`);
+  expect(version).toMatchObject({ rule, state: "archived", reason: "rewritten", versionOf: ref.id });
+
+  // The rule record shows where the operator decision came from and the word that changed it.
+  const view = projectView(serviceProject).scopes.find(item => item.scope === LEGATUS_SCOPE)!.active.find(item => item.id === ref.id)!;
+  expect(view).toMatchObject({ operatorAccepted: true, decision: { reviewId: round.id }, rule: amended,
+    revisedBy: { by: "agent", operatorQuote: { text: quote, messageRef: "send-operator-word", at: at(4) } } });
+  expect(view.revisedBy!.operatorQuote).not.toHaveProperty("conversationId");
+  expect(view.versions).toEqual([expect.objectContaining({ rule })]);
+
+  // Agents now receive the amended wording, and the superseded one is gone.
+  const profile = roleMemoryProfileForIdentity(emptyLaunchProfile({ cwd: sandbox }), "legatus", serviceProject, true)!;
+  const delivered = await learnedRulesForLaunchProfile(profile, { engine: "codex", conversationId: "conversation_next_seat", cwd: sandbox, home: sandbox }, () => {});
+  expect(delivered).toContain(`- [${ref.id}] ${amended}`);
+  expect(delivered).not.toContain(`- [${ref.id}] ${rule}`);
+
+  // The operator can undo it from the learned-rules window.
+  revertRule(written.version!, at(12));
+  expect(activeRule(ref.id)).toMatchObject({ rule, revisedBy: { by: "operator", revertedTo: written.version } });
 });
 
 test("amending a reviewed form keeps its correction off the agenda until another correction arrives", async () => {

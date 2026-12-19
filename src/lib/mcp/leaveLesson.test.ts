@@ -92,6 +92,17 @@ test("leave_lesson is a registered, mutating tool with a bounded schema", () => 
   expect(MUTATING_MCP_TOOL_NAMES.has("leave_lesson")).toBe(true);
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "role", rule: RULE, why: "w" } }).success).toBe(true);
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "team", rule: RULE, why: "w" } }).success).toBe(false);
+  const quote = "Keep that mode for the diagnostic role only.";
+  expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", rewrite: { id: "r_example", rule: RULE, why: "w" }, operatorQuote: quote }).success).toBe(true);
+  expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "role", rule: RULE, why: "w" }, operatorQuote: quote }).success).toBe(false);
+  expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", rewrite: { id: "r_example", rule: RULE, why: "w" }, operatorQuote: "x".repeat(1001) }).success).toBe(false);
+});
+
+test("a stage cannot carry the operator's quoted word into a rewrite; only a project seat can", async () => {
+  await call("conversation_fix", "stage_report", { verdict: "pass" });
+  const answer = { rewrite: { id: "r_0000000000000001", rule: RULE, why: "The operator asked for this in chat." }, operatorQuote: "Keep that mode for the diagnostic role only." };
+  expect(await call("conversation_fix", "leave_lesson", answer)).toMatchObject({ ok: false, details: { code: "LESSON_INVALID" } });
+  expect(await call("conversation_seat", "leave_lesson", answer)).toMatchObject({ ok: false, details: { code: "OPERATOR_QUOTE_NOT_FOUND" } });
 });
 
 test("a stage reports applied and misled from a legacy delivery for its own attempt", async () => {

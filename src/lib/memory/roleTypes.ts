@@ -38,14 +38,42 @@ export type RuleState = "active" | "merged" | "archived";
 export type CuratorReason = "task-specific" | "stale" | "in-code" | "in-instructions" | "no-reader" | "contradicted" | "duplicate" | "problem";
 export type RuleLeftReason = CuratorReason | "budget" | "deleted" | "rewritten" | "undone";
 
+/** The operator's own words that let a project seat amend guidance only the
+    operator could change. The server found `text` verbatim in an operator
+    message delivered to a seat conversation of the project: `messageRef` is
+    that delivery's operation id and `at` when it was delivered. */
+export interface OperatorQuote {
+  text: string;
+  messageRef: string;
+  conversationId: string;
+  at: string;
+}
+
+/** Shortest quote, in letters or digits, that can stand for the operator's word. */
+export const OPERATOR_QUOTE_MIN_CHARS = 12;
+export const OPERATOR_QUOTE_MAX_CHARS = 1000;
+
 export interface RuleRevision {
   by: "agent" | "curator" | "operator";
   at: string;
   source?: RuleSource;
   revertedTo?: string;
+  /** A seat's rewrite of operator guidance, on the operator's quoted word. */
+  operatorQuote?: OperatorQuote;
 }
 
-export type RuleRevisionView = Pick<RuleRevision, "by" | "at" | "revertedTo"> & { roleId?: string | null; fixRound?: boolean };
+export type RuleRevisionView = Pick<RuleRevision, "by" | "at" | "revertedTo"> & { roleId?: string | null; fixRound?: boolean;
+  operatorQuote?: Omit<OperatorQuote, "conversationId"> };
+
+/** Why a rule counts as the operator's decision: the form or message the
+    curator adopted it from, and the decision rules merged into it. */
+export interface DecisionProvenanceView {
+  /** One of the few form decisions confirmed before rules recorded their form. */
+  legacyForm?: true;
+  reviewId?: string;
+  messageRef?: string;
+  acceptedDecisionIds?: string[];
+}
 
 export interface RewriteInput {
   id: string;
@@ -271,6 +299,8 @@ export interface LessonInput {
 /** What the window and the card read: no conversation ids leave the server. */
 export interface RuleView {
   operatorAccepted?: true;
+  /** Present on a rule adopted from an operator answer or carrying one through a merge. */
+  decision?: DecisionProvenanceView;
   operatorCorrection?: true;
   id: string;
   rule: string;
