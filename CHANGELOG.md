@@ -8,6 +8,18 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Added
+
+- **`telegram_bot_send` posts a rich Markdown message with photos.** With
+  `format: "rich_markdown"`, `markdown` and up to 13 `media` entries
+  (`{id, path}`, JPEG or PNG under the document roots), the tool sends one Bot
+  API rich message: the photos upload with the message and the Markdown places
+  them as `tg://photo?id=<id>`, with `<tg-collage>` and `<tg-slideshow>` passed
+  through. It follows the same allowlist, bot fallback rules, attribution,
+  `clientRequestId` replay and secret screening as `telegram_bot_send_media`.
+  `text` is now optional in the tool schema because a rich message carries
+  `markdown` instead.
+
 ### Fixed
 
 - **Opening a document from an evidence folder says why it fails.** The preview

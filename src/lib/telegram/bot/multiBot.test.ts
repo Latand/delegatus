@@ -528,3 +528,35 @@ test("an assigned sending bot receives the same native mention as the receiving 
     entities: [{ type: "text_mention", offset: 0, length: 6, user: { id: 7 } }] });
   expect(count(0)).toBe(0);
 });
+
+async function richPhoto(name: string) {
+  const handoff = path.join(root, "handoff"); fs.mkdirSync(handoff, { recursive: true });
+  const filename = path.join(handoff, name);
+  const sharp = (await import("sharp")).default;
+  await sharp({ create: { width: 2, height: 2, channels: 3, background: "white" } }).png().toFile(filename);
+  return filename;
+}
+
+test("rich markdown with photos falls back after an explicit refusal and replays from its own receipt", async () => {
+  await service.assignBot(String(group.id), usernames[0]);
+  fakes[0]!.script("sendRichMessage", refused(403, "Forbidden"));
+  fakes[1]!.script("sendRichMessage", sent());
+  const input = { conversationId: "conversation_writer", clientRequestId: "rich-fallback", chat: "reports", topicId: 12,
+    markdown: "![](tg://photo?id=a)", media: [{ id: "a", path: await richPhoto("rich-a.png") }] };
+  expect(await service.sendRichMarkdown(input)).toMatchObject({ sentBy: { name: names[1] }, refusals: [{ code: "forbidden" }], messageIds: [101] });
+  expect(fakes[1]!.callsOf("sendRichMessage")[0]!.params).toMatchObject({ message_thread_id: 12,
+    rich_message: { markdown: "![](tg://photo?id=a)", media: [{ id: "a", media: { type: "photo", media: "attach://a" } }] }, a: expect.any(Blob) });
+  expect(store.sendRow("rich:conversation_writer", "rich-fallback")?.botId).toBe(ids[1]);
+  expect((await service.sendRichMarkdown(input)).alreadySent).toBe(true);
+  expect([fakes[0]!.callsOf("sendRichMessage").length, fakes[1]!.callsOf("sendRichMessage").length]).toEqual([1, 1]);
+});
+
+test("an ambiguous rich markdown failure never resends through another bot", async () => {
+  await service.assignBot(String(group.id), usernames[0]);
+  fakes[0]!.script("sendRichMessage", unreachable("timed_out"));
+  const input = { conversationId: "conversation_writer", clientRequestId: "rich-ambiguous", chat: "reports",
+    markdown: "![](tg://photo?id=a)", media: [{ id: "a", path: await richPhoto("rich-b.png") }] };
+  expect((await failure(() => service.sendRichMarkdown(input))).code).toBe("send_uncertain");
+  expect((await failure(() => service.sendRichMarkdown(input))).code).toBe("send_uncertain");
+  expect(fakes[1]!.callsOf("sendRichMessage")).toHaveLength(0);
+});
