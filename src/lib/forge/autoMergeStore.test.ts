@@ -2748,7 +2748,8 @@ test("an abandoned batch reservation stops holding lane creation and the queue a
         return JSON.stringify({ state: batchRead });
       }
       if (args[0] === "pr" && args[1] === "view") return JSON.stringify({
-        state: "OPEN", isDraft: false, headRefOid: HEAD, headRefName: "batch-held", baseRefName: "main",
+        /* No head branch, as the dispatch readiness fixture has none: the batch holds through the PR key. */
+        state: "OPEN", isDraft: false, headRefOid: HEAD, baseRefName: "main",
         mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewDecision: "",
         statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
         mergeCommit: null, mergedAt: null,
@@ -2787,6 +2788,6 @@ test("an abandoned batch reservation stops holding lane creation and the queue a
     await sweepAutoMerge(ports(clock));
   }
   expect(logs.some(message => message.includes("queue-abandoned") && message.includes("batch PR #99 open; released"))).toBe(true);
-  expect({ writes, merge: lane().merge }).toMatchObject({ writes: 1 });
+  expect({ writes, merge: lane().merge }).toMatchObject({ writes: 1, merge: { state: "merging" } });
   expect(await markBatchLandingIntent("queue-abandoned", REPO, { now: ended })).toBe("Batch landing reservation is gone");
 }, 30_000);
