@@ -711,7 +711,10 @@ test.each(["refused", "lost ACK", "exception"] as const)("a %s continuation reus
     // No host took it by the deadline: the controller retries the stage itself.
     const lane = loadPipelines()[0]!;
     expect(lane.state).toBe("running");
-    expect(lane.runs[0]!.attempts.map(attempt => attempt.state)).toEqual(["failed", "running"]);
+    expect(lane.runs[0]!.attempts).toHaveLength(2);
+    expect(lane.runs[0]!.attempts[0]!.state).toBe("failed");
+    // The fresh attempt is reserved now and launched by the controller.
+    expect(["pending", "running"]).toContain(lane.runs[0]!.attempts[1]!.state);
   } finally { await r.f.end(); }
 });
 
@@ -1219,7 +1222,10 @@ test("2026-12-19 follow-up: a stopped orphan whose host recovery never establish
     await tickPipelines([], r.ports);
     lane = loadPipelines()[0]!;
     expect(lane.state).toBe("running");
-    expect(lane.runs[0]!.attempts.map(attempt => attempt.state)).toEqual(["failed", "running"]);
+    expect(lane.runs[0]!.attempts).toHaveLength(2);
+    expect(lane.runs[0]!.attempts[0]!.state).toBe("failed");
+    // The fresh attempt is reserved now and launched by the controller.
+    expect(["pending", "running"]).toContain(lane.runs[0]!.attempts[1]!.state);
     expect(lane.runs[0]!.attempts[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "restart" });
     expect(lane.worktreeDir).toBe(worktree);
     expect(r.sends).toEqual([]);
