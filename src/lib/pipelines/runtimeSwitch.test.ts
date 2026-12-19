@@ -2754,6 +2754,145 @@ test("in-place: an armed cut waits for the tool call, then continues; a turn tha
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches![0]).toMatchObject({ phase: "committed", tierCut: "cancelled" });
 });
 
+test.each(["turn-ended", "cut"] as const)("in-place: a report filed while the boundary is armed survives %s (#3976)", async (cut) => {
+  const h = await inPlaceHarness();
+  h.answer("armed");
+  expect((await h.request({ serviceTier: "priority" })).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  h.advance(1_000);
+  const report = await reportStageCompletion({ verdict: "pass", findings: [], summary: "Finished on the original turn." },
+    { kind: "agent", conversationId: STAGE_CONVERSATION, role: "builder" }, h.ports);
+  expect(report.error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running", verdict: null, report: { calls: 1 },
+    runtimeSwitches: [{ phase: "switching", tierCut: "armed" }] });
+
+  h.advance(1_000);
+  h.setTurn({ turn: "terminal", lastRecordAt: h.wallClock(), message: cut === "cut" ? null : { text: "Done.", ts: h.wallClock() } });
+  h.cutState(cut);
+  h.advance(1_000);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]).toMatchObject({ n: 1, launchId: "launch-1", state: "passed", verdict: { status: "pass" },
+    report: { calls: 1 }, effectiveRole: { serviceTier: "priority" }, runtimeSwitches: [{ phase: "committed", tierCut: cut }] });
+  expect(attempts[0]!.runtimeSwitches![0]!.continuedAt).toBeUndefined();
+  expect(h.continuations).toHaveLength(0);
+  expect(h.spawnCount()).toBe(1);
+});
+
+test.each(["verdict", "missing-verdict", "legacy-missing-verdict", "no-final-text"] as const)("in-place: an uncut terminal transcript still reaches %s handling (#3976)", async (completion) => {
+  const h = await inPlaceHarness();
+  h.answer("armed");
+  expect((await h.request()).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  h.advance(1_000);
+  const text = completion === "verdict" ? '```json\n{"status":"pass","findings":[]}\n```' : "Finished the review.";
+  h.setTurn({ turn: "terminal", lastRecordAt: h.wallClock(), terminalAt: h.wallClock(),
+    message: completion === "no-final-text" ? null : { text, ts: h.wallClock() } });
+  h.ports.conversationAgentActive = async () => null;
+  h.cutState("turn-ended");
+  h.advance(1_000);
+  if (completion === "legacy-missing-verdict") {
+    const lanes = loadPipelines();
+    const attempt = lanes[0]!.runs[0]!.attempts[0]!;
+    attempt.runtimeEvidenceSince = h.ports.now();
+    Object.assign(attempt.runtimeSwitches![0]!, { phase: "committed", tierCut: "turn-ended", continuedAt: h.ports.now(), settledAt: h.ports.now() });
+    savePipelines(lanes);
+  }
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+
+  const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(attempt.runtimeSwitches![0]).toMatchObject({ phase: "committed", tierCut: "turn-ended" });
+  if (completion === "verdict") {
+    expect(attempt).toMatchObject({ state: "passed", verdict: { status: "pass" } });
+    expect(h.continuations).toHaveLength(0);
+  } else {
+    expect(attempt).toMatchObject({ state: "running", verdict: null });
+    expect(h.continuations.map(item => item.clientMessageId)).toEqual([expect.stringMatching(/^stage-verdict-request-/)]);
+  }
+  expect(h.spawnCount()).toBe(1);
+});
+
+test.each(["ended", "busy", "ended-before-switch"] as const)("in-place: Codex requests a verdict only for the current terminal turn (%s) (#3976)", async completion => {
+  const { durableStageTurnEvidence } = await import("./durableEvidence");
+  const h = await inPlaceHarness();
+  const transcript = path.join(process.env.LLV_STATE_DIR!, `tier-switch-${completion}.jsonl`);
+  const append = (payload: object) => fs.appendFileSync(transcript,
+    JSON.stringify({ type: "event_msg", timestamp: h.ports.now(), payload }) + "\n");
+  h.advance(1_000);
+  append({ type: "task_started", turn_id: "earlier" });
+  append({ type: "task_complete", turn_id: "earlier", last_agent_message: "Earlier turn finished." });
+  h.advance(1_000);
+  append({ type: "task_started", turn_id: "current" });
+  const finishTurn = () => {
+    h.advance(1_000);
+    append({ type: "task_complete", turn_id: "current" });
+    return h.wallClock();
+  };
+  let endedAt = completion === "ended-before-switch" ? finishTurn() : null;
+  h.advance(1_000);
+  h.answer("armed");
+  h.ports.durableTurnEvidence = (engine, _path, ...args) => durableStageTurnEvidence(engine, transcript, ...args);
+  expect((await h.request()).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+
+  if (completion === "ended") endedAt = finishTurn();
+  h.advance(1_000);
+  append({ type: "token_count" });
+  h.ports.conversationAgentActive = async () => null;
+  h.cutState("turn-ended");
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(attempt).toMatchObject({ state: "running", verdict: null, runtimeSwitches: [{ phase: "committed", tierCut: "turn-ended" }] });
+  if (completion === "ended") {
+    expect(attempt.verdictRequest?.messageTs).toBe(endedAt!);
+    expect(h.continuations.map(item => item.clientMessageId)).toEqual([expect.stringMatching(/^stage-verdict-request-/)]);
+  } else {
+    expect(attempt.verdictRequest).toBeUndefined();
+    expect(h.continuations).toHaveLength(0);
+  }
+  expect(h.spawnCount()).toBe(1);
+});
+
+test.each(["turn-ended", "cut"] as const)("in-place: report preflight crossing %s checks for a new turn (#3976)", async (cut) => {
+  const { drainRuntimeSwitches } = await import("./engine");
+  const h = await inPlaceHarness();
+  h.answer("armed");
+  expect((await h.request()).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+
+  const read = h.ports.durableTurnEvidence;
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  h.ports.durableTurnEvidence = async (...args) => {
+    h.ports.durableTurnEvidence = read;
+    enter();
+    await held;
+    return read(...args);
+  };
+  const response = reportStageCompletion({ verdict: "pass", findings: [], summary: "Original turn report." },
+    { kind: "agent", conversationId: STAGE_CONVERSATION, role: "builder" }, h.ports);
+  try {
+    expect(await Promise.race([entered.then(() => "preflight"), response.then(result => result.code)])).toBe("preflight");
+    h.cutState(cut);
+    await drainRuntimeSwitches(h.ports);
+  } finally { release(); }
+  const result = await response;
+  if (cut === "cut") {
+    expect(result.code).toBe("STAGE_REPORT_CHANGED");
+    expect(h.continuations).toHaveLength(1);
+  } else {
+    expect(result.error).toBeUndefined();
+    expect(h.continuations).toHaveLength(0);
+  }
+});
+
 test("in-place: Turbo's revert asks for no cut; a refusal fails the switch without a restart", async () => {
   const h = await inPlaceHarness();
   expect((await h.request({ serviceTier: null, applyNowCut: "none" })).error).toBeUndefined();
