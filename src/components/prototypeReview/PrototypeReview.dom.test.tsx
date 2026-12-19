@@ -1343,7 +1343,7 @@ test.each([false, true])("a live round exposes a scoped draft link for every var
   const held = read.rounds[0]!;
   held.live = { prototypeId: `lp_${"d".repeat(32)}`, revision: 3 };
   for (const variant of held.variants) variant.frames = [];
-  globalThis.fetch = (async () => Response.json(read)) as typeof fetch;
+  globalThis.fetch = (async () => Response.json(read)) as unknown as typeof fetch;
   const host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);

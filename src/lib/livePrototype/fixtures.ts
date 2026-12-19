@@ -10,7 +10,7 @@ export const SOURCE = { conversationId: "conversation_publisher" };
 export function draftTask(overrides: Partial<BoardTask> = {}): BoardTask {
   const at = new Date(AT).toISOString();
   return { id: TASK_ID, project: PROJECT, status: "inbox", placement: "unplaced", text: "Review layout",
-    assignments: [], sources: [], createdAt: at, updatedAt: at, ...overrides };
+    assignments: [], createdAt: at, updatedAt: at, ...overrides };
 }
 
 export function draftWorld(overrides: Partial<PrototypeWorld> = {}): PrototypeWorld {
