@@ -49,7 +49,7 @@ function ask(query: URLSearchParams | string, headers: Record<string, string> = 
   return GET(new NextRequest(`http://127.0.0.1/api/board/work-time?${query}`, { headers: { host: "127.0.0.1", ...headers } }));
 }
 const conversations = (...ids: string[]) => new URLSearchParams(ids.map(id => ["conversationId", id]));
-type Body = { work: Record<string, { windows: Array<[number, number | null]>; complete: boolean } | null>; tasks: Record<string, { firstStartedAtMs: number | null } | null> };
+type Body = { work: Record<string, { windows: Array<[number, number | null]>; lastRecordAt: number | null; complete: boolean } | null>; tasks: Record<string, { firstStartedAtMs: number | null } | null> };
 
 test("a transcript outside the scan window answers its turn windows, and the route never calls the scan: one that never resolves and one that fails the way production did", async () => {
   const file = transcript("a.jsonl", [user(0), done(20), user(600), done(610)]);
