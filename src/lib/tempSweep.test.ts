@@ -8,8 +8,9 @@ import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { procBackend } from "@/lib/proc";
 import { mappedFileIdentity } from "@/lib/processFileIdentity";
-import { AgentRegistry, agentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { plantKeepMarker, removeKeepMarkers } from "./runtime/keepMarker.testSupport";
+import { SWEEP_RSS_CAP_BYTES } from "./maintenance/limits";
 
 import {
   isOwnedTempConsumerName,
@@ -40,9 +41,12 @@ import {
   provenanceIdentity,
   strayTempPolicy,
   type TempProvenanceRow,
+  seedRetainedLinks,
 } from "./tempSweep";
 import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
-import { attemptProcessReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
+import { attemptProcessReferencesClear, attemptReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
+import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
+import { seedWorkScratchFixture, WORK_TICK } from "./runtime/attemptTempProduction.testSupport";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -1743,6 +1747,67 @@ refusalTests("a live process that refuses inspection keeps the stray it works in
   expect((await sweepStaleTempDirs({ ...strayOptions(root), scan: undefined, procRoot: fixtureProcRoot([]) })).removed.map(row => row.path)).toEqual([directory]);
 });
 
+async function descriptorHolder(file: string) {
+  const child = spawn("sh", ["-c", 'IFS= read -r file && exec 3<"$file" && echo ready && read -r done'], {
+    cwd: tempRoot(), stdio: ["pipe", "pipe", "ignore"],
+  });
+  children.push(child);
+  const ready = once(child.stdout, "data");
+  child.stdin.write(file + "\n");
+  await ready;
+  return child;
+}
+
+async function checkProductionExpiry(refusal: "namespace" | "fd") {
+  const root = tempRoot(), previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK);
+  try {
+    const { store, directories } = seedWorkScratchFixture(root, 1, 1);
+    try {
+      const directory = directories[0]!;
+      const payload = path.join(directory, "payload");
+      const holder = refusal === "fd" ? await descriptorHolder(payload) : await refusingHolder(directory, "ssh-agent");
+      const proc = fixtureProcRoot([holder])!;
+      const fdDir = path.join(proc, String(holder.pid), "fd");
+      if (refusal === "fd") {
+        expect(scanProcesses(proc).processes[0]?.paths).toContain(payload);
+        expect(fs.readlinkSync(path.join(proc, String(holder.pid), "ns", "mnt"))).toStartWith("mnt:[");
+      }
+      const scan = () => {
+        if (refusal === "namespace") return scanProcesses(proc);
+        const readdir = fs.readdirSync;
+        const spy = spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
+          if (args[0] === fdDir) throw Object.assign(new Error("descriptor listing refused"), { code: "EACCES" });
+          return readdir(...args);
+        }) as typeof fs.readdirSync);
+        try { return scanProcesses(proc); } finally { spy.mockRestore(); }
+      };
+      const observed = scan().processes;
+      expect(observed).toMatchObject([{ pid: holder.pid, uninspectable: refusal === "namespace" ? "ssh-agent" : expect.any(String) }]);
+      expect(observed[0]!.paths).not.toContain(payload);
+      expect(observed[0]!.references?.some(arg => arg.includes(directory))).toBeFalse();
+      const tick = () => runAttemptTempSweep({ scan, availableBytes: () => 412e9,
+        references: (original, current, snapshot) => attemptReferencesClear(original, current, snapshot, async () => true),
+      }, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+      expect(await tick()).toMatchObject({ checked: 1, removed: 0, removedBytes: 0,
+        outcomes: [expect.objectContaining({ reasonCode: "process_scan_unverified" })] });
+      expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("fixture");
+      await exited(holder);
+      clock.mockReturnValue(store.owner(directory)!.checkedAt);
+      expect(await tick()).toMatchObject({ checked: 1, removed: 1 });
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally { store.close(); }
+  } finally {
+    clock.mockRestore();
+    closeAgentRegistryForTests();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+  }
+}
+refusalTests("production expiry retains a daemon's unreadable cwd until the holder exits", () => checkProductionExpiry("namespace"));
+test.skipIf(process.platform !== "linux")("production expiry retains an open payload when the fd listing is refused until the holder exits",
+  () => checkProductionExpiry("fd"));
+
 refusalTests("while a refusing daemon names a path inside the stray root, every stray stays", async () => {
   const root = tempRoot();
   const named = strayFixture(root, "rev-named-by-daemon");
@@ -1858,6 +1923,41 @@ test.each(["owned", "stray", "claimed", "emptied"] as const)("a finished interru
     // The fixture's one dependency file alone is 8 KiB.
     if (kind === "emptied") expect(resumed.removedBytes).toBe(0); else expect(resumed.removedBytes).toBeGreaterThanOrEqual(8192);
     expect(resumed.stray).toMatchObject({ removed: kind === "stray" ? 1 : 0 });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+  }
+});
+
+test("replay checks a partial native claim for recent writes before resuming removal", async () => {
+  const root = tempRoot(), directory = strayFixture(root, "rev-claim-write");
+  const state = tempRoot(), previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = state;
+  const now = Date.now() + 2 * DAY;
+  const options: TempSweepOptions = { ...strayOptions(root), now: () => now };
+  try {
+    const interruptAfterPartialRemoval = async (trash: string, started: () => void) => removeTreeWithinAttemptBudget(trash, started,
+      (async (_exe: string, args: string[]) => {
+        fs.unlinkSync(path.join(args[2]!, "file.txt"));
+        throw new Error("fixture interrupted after partial native removal");
+      }) as never);
+    const cut = await realSweep({ ...options, remove: interruptAfterPartialRemoval });
+    expect(cut.errors).toHaveLength(1);
+    const journal = path.join(root, fs.readdirSync(root).find(name => name.startsWith(".delegatus-sweep-") && name.endsWith(".json"))!);
+    const claim = path.join(root, fs.readdirSync(root).find(name => name.startsWith(".delegatus-trash-claim-"))!);
+    const fresh = path.join(claim, "fresh-write");
+    fs.writeFileSync(fresh, "preserve");
+    fs.utimesSync(fresh, new Date(now + 1000), new Date(now + 1000));
+    const checked: string[] = [];
+    const replay = await realSweep({ ...options, now: () => now + 1000,
+      eligible: async target => {
+        checked.push(target);
+        const cutoff = now + 1000 - 3 * HOUR, tree = inspectTree(target, { threshold: cutoff, ignoreRootCtime: true });
+        return tree.hold === null && tree.newestMs <= cutoff;
+      } });
+    expect(checked).toEqual([claim]);
+    expect(replay.trashFinished).toBe(0);
+    expect(fs.readFileSync(path.join(claim, "fresh-write"), "utf8")).toBe("preserve");
+    expect(fs.existsSync(journal)).toBeTrue();
   } finally {
     if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
   }
@@ -2247,3 +2347,123 @@ test.skipIf(process.platform !== "linux").each(JOINED_REFERENCES)(
     expect((await sweepStaleTempDirs(options(fixtureProcRoot([])!))).removed.map(row => row.path)).toEqual([directory]);
   },
 );
+
+test("a temp sweep asked to pause stops before the next candidate and keeps what it had removed", async () => {
+  const root = tempRoot();
+  const first = aged(root, "llv-pause-a", 3 * DAY), second = aged(root, "llv-pause-b", 2 * DAY);
+  let pressured = false;
+  const report = await sweepStaleTempDirs({ maxAgeMs: DAY, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+    checkpoint: () => pressured,
+    remove: async directory => { await fs.promises.rm(directory, { recursive: true }); pressured = true; } });
+  expect(report.paused).toBeTrue();
+  expect(report.errors).toEqual([]);
+  expect(report.removed.map(row => row.path)).toEqual([first]);
+  expect(fs.existsSync(first)).toBeFalse();
+  expect(fs.readFileSync(path.join(second, "file.txt"), "utf8")).toBe("export");
+});
+
+test("a temp sweep asked to pause inside its walk removes nothing on partial evidence", async () => {
+  const root = tempRoot();
+  const candidate = aged(root, "llv-pause-walk", 3 * DAY);
+  // The pause arrives while the candidate's own tree is being measured.
+  let reads = 0;
+  const original = fs.promises.opendir.bind(fs.promises);
+  const opendir = spyOn(fs.promises, "opendir");
+  opendir.mockImplementation(((directory: fs.PathLike, ...args: unknown[]) => {
+    if (String(directory).startsWith(candidate)) reads++;
+    return (original as (...input: unknown[]) => unknown)(directory, ...args);
+  }) as typeof fs.promises.opendir);
+  try {
+    const report = await sweepStaleTempDirs({ maxAgeMs: DAY, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+      checkpoint: () => reads > 0 });
+    expect(report.paused).toBeTrue();
+    expect(report.removed).toEqual([]);
+    expect(report.errors).toEqual([]);
+    expect(reads).toBe(1);
+  } finally { opendir.mockRestore(); }
+  expect(fs.existsSync(path.join(candidate, "node_modules/pkg/index.js"))).toBeTrue();
+});
+
+test("retained-link seeding walks each physical checkout once with its own visited set and keeps only hard links", async () => {
+  // One shared visited set across every retained checkout held millions of
+  // identities and crossed the helper's memory cap; only link identities may
+  // outlive a walk.
+  const root = tempRoot(), first = path.join(root, "first"), second = path.join(root, "second"), alias = path.join(root, "alias");
+  fs.mkdirSync(first); fs.mkdirSync(second); fs.symlinkSync(first, alias);
+  for (let index = 0; index < 64; index++) fs.writeFileSync(path.join(first, `plain-${index}`), "plain");
+  fs.writeFileSync(path.join(first, "shared"), "shared"); fs.linkSync(path.join(first, "shared"), path.join(second, "shared"));
+  const sharedStat = fs.statSync(path.join(first, "shared"));
+  const walks: { directory: string; seenAtStart: number }[] = [];
+  let peakSeen = 0;
+  const measure = async (directory: string, seen: Set<string>, _includeRoot: boolean, _excluded: readonly string[], links: Set<string>) => {
+    walks.push({ directory, seenAtStart: seen.size });
+    for (const name of fs.readdirSync(directory)) {
+      const stat = fs.lstatSync(path.join(directory, name)), identity = `${stat.dev}:${stat.ino}`;
+      seen.add(identity);
+      if (stat.isFile() && stat.nlink > 1) links.add(identity);
+    }
+    peakSeen = Math.max(peakSeen, seen.size);
+    return 0;
+  };
+  const roots = [{ via: "", anchor: { pid: process.pid, namespace: "fixture" }, path: "/" }];
+  const linked = new Set<string>();
+  expect(await seedRetainedLinks(roots, [first, alias, second, path.join(root, "absent")], measure, linked)).toBe(2);
+  expect(walks.map(walk => walk.directory)).toEqual([first, second]);
+  expect(walks.every(walk => walk.seenAtStart === 0)).toBe(true);
+  expect(peakSeen).toBe(65);
+  expect([...linked]).toEqual([`${sharedStat.dev}:${sharedStat.ino}`]);
+  const hidden = new Set<string>();
+  await seedRetainedLinks(roots, [first], measure, hidden, () => false);
+  expect(hidden.size).toBe(0);
+});
+
+test("an installation-sized temp sweep over hundreds of hard-linked retained checkouts finishes in successive slices under the helper's memory cap", async () => {
+  // 300 retained checkouts share a package store by hard links, the way
+  // dependency installs leave them; 40 expired exports link into it too.
+  const root = tempRoot(), retained = tempRoot(), store = path.join(retained, "store");
+  fs.mkdirSync(store);
+  for (let index = 0; index < 200; index++) fs.writeFileSync(path.join(store, `f-${index}.js`), "x".repeat(4096));
+  const checkouts: string[] = [];
+  for (let index = 0; index < 300; index++) {
+    const checkout = path.join(retained, `checkout-${index}`);
+    fs.mkdirSync(path.join(checkout, "node_modules"), { recursive: true }); fs.mkdirSync(path.join(checkout, "src"));
+    for (let file = 0; file < 200; file++) fs.linkSync(path.join(store, `f-${file}.js`), path.join(checkout, "node_modules", `f-${file}.js`));
+    for (let file = 0; file < 30; file++) fs.writeFileSync(path.join(checkout, "src", `s-${file}.ts`), `export const value = ${file};`);
+    checkouts.push(checkout);
+  }
+  for (let index = 0; index < 40; index++) {
+    const directory = path.join(root, `llv-export-${index}`);
+    fs.mkdirSync(path.join(directory, "node_modules"), { recursive: true });
+    for (let file = 0; file < 50; file++) fs.linkSync(path.join(store, `f-${file}.js`), path.join(directory, "node_modules", `f-${file}.js`));
+    fs.writeFileSync(path.join(directory, "file.txt"), "export");
+  }
+  // Each pass runs as production runs it: its own helper process, the real
+  // measure, eight removals a slice, until no expired export is left.
+  const script = path.join(retained, "slice.ts"), list = path.join(retained, "checkouts.json");
+  fs.writeFileSync(list, JSON.stringify(checkouts));
+  fs.writeFileSync(script, `import fs from "node:fs";
+    import { sweepStaleTempDirs } from ${JSON.stringify(path.join(import.meta.dir, "tempSweep.ts"))};
+    const [root, list] = process.argv.slice(2);
+    const checkouts = JSON.parse(fs.readFileSync(list, "utf8"));
+    const report = await sweepStaleTempDirs({ maxAgeMs: 86_400_000, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+      worktrees: checkouts, accountedWorktrees: checkouts, maxRemovals: 8, containerMounts: async () => [],
+      // Directory change times cannot be set back; the sweep reads them three days on.
+      now: () => Date.now() + 3 * 86_400_000 });
+    console.log(JSON.stringify({ removed: report.removed.length, kept: report.kept, held: (report.held ?? []).slice(0, 3).map(row => row.reason),
+      errors: report.errors, peakRss: Number(/^VmHWM:\\s+(\\d+) kB/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? process.resourceUsage().maxRSS) * 1024 }));`);
+  const slices: { removed: number; kept: { deferred: number }; errors: string[]; peakRss: number }[] = [];
+  for (let slice = 0; slice < 10; slice++) {
+    const child = Bun.spawn([process.execPath, script, root, list], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited, error).toBe(0);
+    slices.push(JSON.parse(out.trim().split("\n").at(-1)!));
+    if (!slices.at(-1)!.kept.deferred) break;
+  }
+  const result = { slices: slices.length, removed: slices.reduce((sum, row) => sum + row.removed, 0), peakRss: Math.max(...slices.map(row => row.peakRss)) };
+  console.log(`temp sweep, installation-sized: ${JSON.stringify(result)} ${JSON.stringify(slices)}`);
+  expect(slices.flatMap(row => row.errors)).toEqual([]);
+  expect(result).toMatchObject({ slices: 5, removed: 40 });
+  expect(fs.readdirSync(root)).toEqual([]);
+  expect(checkouts.every(checkout => fs.existsSync(path.join(checkout, "node_modules", "f-0.js")))).toBeTrue();
+  expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+}, 240_000);

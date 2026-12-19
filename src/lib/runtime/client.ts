@@ -125,6 +125,7 @@ export function isRuntimeHostTransportFailure(error: unknown): boolean {
 export type RuntimeEffectPage = { version: string; unchanged: true } | { version?: string; effects: RuntimePendingEffect[] };
 
 export interface RuntimeReadOptions { timeoutMs?: number; signal?: AbortSignal }
+export interface RuntimeWriteOptions extends RuntimeReadOptions { authorizeBeforeWrite?: () => void }
 
 /** Read cancellation never changes mutation transport semantics. All issued
     reads close their socket before the release's startup barrier can settle. */
@@ -162,6 +163,11 @@ export interface RuntimeHostClient {
       Answers the settled entry; there is no operation receipt to answer. */
   nativeQueueSettleCompacted?(request: NativeQueueCompactedProof): Promise<NativeQueueCompactedSettlement>;
   readSession?(identity: RuntimeSessionRead, options?: RuntimeReadOptions): Promise<RuntimeSession | null>;
+  launchDispatchEvidence?(conversationId: string, launchOperationId: string, messageOperationId: string, options?: RuntimeReadOptions): Promise<{
+    snapshotSeq: number; retentionFloorSeq: number; admissionSeq: number | null; admissionProducerKind: string | null;
+    admissionProducerKey: string | null; messageSeen: boolean; nativeTurnSeen: boolean; sessionPresent: boolean;
+    sessionHost: string | null; complete: boolean;
+  }>;
   startupSessionEvidence?(ids: readonly string[], options?: RuntimeReadOptions & { includeEvidence?: boolean; pendingOperationsAfter?: RuntimeStartupOperationCursor }): Promise<RuntimeStartupSessionEvidence | null>;
   filesRevision?(): Promise<number>;
   snapshot(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot>;
@@ -187,7 +193,7 @@ export interface RuntimeHostClient {
     operationId: string,
     status: Exclude<RuntimeReceiptStatus, "pending">,
     details?: RuntimeTransitionDetails,
-    options?: RuntimeTransitionOptions,
+    options?: RuntimeTransitionOptions & RuntimeWriteOptions,
   ): Promise<RuntimeOperationResult>;
   /** Releases the retention a terminal transition took out under
       `awaitProjection` (#1612), once its outcome is in the durable delivery
@@ -238,6 +244,10 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     // Startup can wait for a slow host without changing interactive deadlines
     // or sending the caller's transport policy over the wire.
     return this.call("session-read", { ...identity }, options?.timeoutMs ?? this.timeoutMs, options?.signal) as Promise<RuntimeSession | null>;
+  }
+  launchDispatchEvidence(conversationId: string, launchOperationId: string, messageOperationId: string, options?: RuntimeReadOptions) {
+    return this.call("launch-dispatch-evidence", { conversationId, launchOperationId, messageOperationId },
+      options?.timeoutMs ?? this.timeoutMs, options?.signal) as ReturnType<NonNullable<RuntimeHostClient["launchDispatchEvidence"]>>;
   }
   async startupSessionEvidence(conversationIds: readonly string[], options: RuntimeReadOptions & { includeEvidence?: boolean; pendingOperationsAfter?: RuntimeStartupOperationCursor } = {}): Promise<RuntimeStartupSessionEvidence | null> {
     let result: Partial<RuntimeStartupSessionEvidence> | null;
@@ -358,24 +368,30 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     operationId: string,
     status: Exclude<RuntimeReceiptStatus, "pending">,
     details?: RuntimeTransitionDetails,
-    options: RuntimeTransitionOptions = {},
+    options: RuntimeTransitionOptions & RuntimeWriteOptions = {},
   ): Promise<RuntimeOperationResult> {
     return this.call(options.confirmedDelivery ? "operation-confirm-delivery"
-      : options.requirePristineAdmission ? "operation-transition-pristine" : "operation-transition", {
+      : options.preserveOnWriterReplacement ? "operation-transition-pristine-recipient"
+        : options.requirePristineAdmission ? "operation-transition-pristine" : "operation-transition", {
       operationId,
       status,
       ...(details ? { details } : {}),
       ...(options.fromStatuses ? { fromStatuses: [...options.fromStatuses] } : {}),
       ...(options.requirePristineAdmission ? { requirePristineAdmission: true } : {}),
+      ...(options.preserveOnWriterReplacement ? { preserveOnWriterReplacement: true } : {}),
       ...(options.retirementClaim ? { retirementClaim: options.retirementClaim } : {}),
       ...(options.awaitProjection ? { awaitProjection: true } : {}),
       ...(options.confirmedDelivery ? { confirmedDelivery: true } : {}),
-    }) as Promise<RuntimeOperationResult>;
+    }, options.timeoutMs ?? this.timeoutMs, options.signal, false, options.authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
   }
   acknowledgeTerminalProjection(operationIds: readonly string[]): Promise<number> {
     return this.call("operation-projection-ack", { operationIds: [...operationIds] }) as Promise<number>;
   }
-  requestViewerDeployment(request: ViewerDeploymentRequest, authorize?: () => void): Promise<ViewerDeploymentReceipt> { return this.call(request.reconcileOnly ? "viewer-deployment-reconcile" : "viewer-deployment-request", request as unknown as Record<string, unknown>, this.deploymentTimeoutMs, undefined, false, authorize) as Promise<ViewerDeploymentReceipt>; }
+  requestViewerDeployment(request: ViewerDeploymentRequest, authorize?: () => void): Promise<ViewerDeploymentReceipt> {
+    const method = request.reconcileOnly ? "viewer-deployment-reconcile"
+      : request.trackedRevision !== undefined ? "viewer-deployment-tracked" : "viewer-deployment-request";
+    return this.call(method, request as unknown as Record<string, unknown>, this.deploymentTimeoutMs, undefined, false, authorize) as Promise<ViewerDeploymentReceipt>;
+  }
   cancelViewerDeployment(deploymentId: string): Promise<ViewerDeploymentStatus | null> { return this.call("viewer-deployment-cancel", { deploymentId }) as Promise<ViewerDeploymentStatus | null>; }
   readViewerDeployment(deploymentId: string): Promise<ViewerDeploymentStatus | null> { return this.call("viewer-deployment-read", { deploymentId }) as Promise<ViewerDeploymentStatus | null>; }
   findViewerDeploymentByIdempotencyKey(idempotencyKey: string): Promise<ViewerDeploymentStatus | null> {

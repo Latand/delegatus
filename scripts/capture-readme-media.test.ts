@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { alignFeedsToWholeLines, assertFrameLayout, assertTextWhole, buildCaptureEnvironment, SHOTS, cropSvg, freezeFrameClock, judgeRenderBack, openTarget, RENDER_BACK_TILE, RENDER_BACK_TILE_LIMIT, ringClipPath, type RingBox, snapCrop, waitForFrameText, withPointSize } from "./capture-readme-media";
+import { alignFeedsToWholeLines, assertFrameLayout, assertTextWhole, buildCaptureEnvironment, captureTempRoot, SCRATCH_ROOT, SHOTS, cropSvg, freezeFrameClock, judgeRenderBack, openTarget, RENDER_BACK_TILE, RENDER_BACK_TILE_LIMIT, ringClipPath, type RingBox, snapCrop, waitForFrameText, withPointSize } from "./capture-readme-media";
 import { seatTickPolicy } from "../src/lib/monitor/seatTick";
 import { seedDemoHome } from "./readme-demo-state";
 
@@ -109,6 +109,11 @@ test("a cropped frame's root names the crop in points and keeps everything else"
   expect(() => cropSvg("<svg></svg>", { x: 0, y: 0, width: 1, height: 1 })).toThrow();
 });
 
+test("the capture carries the workflow's CPU placement opt-out into the Viewer", () => {
+  const env = buildCaptureEnvironment("/capture-root", { NODE_ENV: "production", DELEGATUS_AGENT_CPU: "off" });
+  expect(env.DELEGATUS_AGENT_CPU).toBe("off");
+});
+
 test("the capture runs without the seat-tick monitor, and both board frames refuse its alarm card", () => {
   /* The monitor files «Orchestrator seat cannot use its Viewer MCP» in Inbox
      for the demo seat, whose conversation the agent registry does not hold. */
@@ -117,6 +122,30 @@ test("the capture runs without the seat-tick monitor, and both board frames refu
     const shot = SHOTS.find(candidate => candidate.id === id)!;
     expect(shot.absentText).toContain("Orchestrator seat cannot use its");
     expect(shot.absentText).toContain("Viewer MCP");
+  }
+});
+
+test("the README orchestrator frame requires the Needs you tab and rejects the old Decisions label", () => {
+  const shot = SHOTS.find(candidate => candidate.id === "orchestrator")!;
+  expect(shot.requiredText).toContain("it waits in Needs you with two related questions");
+  expect(shot.absentText).toContain("Decisions");
+});
+
+test("normal README captures ignore an ambient TMPDIR nested under HOME", () => {
+  const previous = process.env.TMPDIR;
+  const previousHome = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "readme-home-")).replaceAll("\\", "/");
+  try {
+    process.env.HOME = home;
+    process.env.TMPDIR = path.join(home, "tmp");
+    expect(captureTempRoot(false)).toBe(SCRATCH_ROOT);
+    expect(captureTempRoot(true)).toBe(os.tmpdir());
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

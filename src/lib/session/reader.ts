@@ -6,6 +6,7 @@ import { nativeCompaction } from "./compaction";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { globalCache } from "@/lib/scanner/caches";
 import { antigravityToolName } from "@/lib/scanner/antigravityNative";
+import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
 import type { Engine } from "@/lib/types";
 
 export type SessionRecordKind = "message" | "reasoning" | "tool_call" | "tool_result" | "trace";
@@ -21,12 +22,14 @@ export interface SessionRecord {
 
 export interface SessionReadResult {
   path: string;
-  engine: Extract<Engine, "claude" | "codex" | "copilot" | "antigravity">;
+  engine: SessionReaderEngine;
   messages: SessionRecord[];
   reasoning: SessionRecord[];
   tools: SessionRecord[];
   traces: SessionRecord[];
 }
+
+export type SessionReaderEngine = Extract<Engine, "claude" | "codex" | "copilot" | "antigravity" | "opencode">;
 
 export interface NormalizedSessionLine {
   record: SessionRecord;
@@ -109,6 +112,10 @@ function readJsonl(pathname: string, maxBytes = 8 * 1024 * 1024): Record<string,
   } catch {
     return [];
   }
+  return parseJsonl(data);
+}
+
+function parseJsonl(data: string): Record<string, unknown>[] {
   const records: Record<string, unknown>[] = [];
   for (const line of data.split("\n")) {
     const text = line.trim();
@@ -508,9 +515,15 @@ function normalizeAntigravityLine(obj: Record<string, unknown>): NormalizedSessi
 
 /** Normalize one parsed JSONL object without reading or knowing its path. */
 export function normalizeSessionLine(
-  engine: Extract<Engine, "claude" | "codex" | "copilot" | "antigravity">,
+  engine: SessionReaderEngine,
   obj: Record<string, unknown>,
 ): NormalizedSessionLine[] {
+  if (engine === "opencode") {
+    const role = obj.role;
+    return (role === "user" || role === "assistant") && typeof obj.text === "string"
+      ? [{ record: { kind: "message", role, ts: tsOf(obj), text: obj.text }, sourceId: str(obj.id) || undefined }]
+      : [];
+  }
   if (exceedsNormalizationDepth(obj)) {
     return [{ record: {
       kind: "trace", role: "system", name: "normalization_limit",
@@ -543,7 +556,17 @@ function readCodex(pathname: string): SessionReadResult {
   return out;
 }
 
-export function readSession(pathname: string, engine: Extract<Engine, "claude" | "codex" | "copilot" | "antigravity">): SessionReadResult {
+export async function readOpenCodeSession(pathname: string): Promise<SessionReadResult | null> {
+  const snapshot = await readOpenCodeSnapshot(pathname);
+  if (!snapshot) return null;
+  const out: SessionReadResult = { path: pathname, engine: "opencode", messages: [], reasoning: [], tools: [], traces: [] };
+  for (const obj of parseJsonl(snapshot.data.toString("utf8"))) {
+    for (const normalized of normalizeSessionLine("opencode", obj)) push(out, normalized.record);
+  }
+  return out;
+}
+
+export function readSession(pathname: string, engine: Exclude<SessionReaderEngine, "opencode">): SessionReadResult {
   if (engine === "antigravity") return readAntigravity(pathname);
   if (engine === "copilot") return readCopilot(pathname, "copilot");
   return engine === "claude" ? readClaude(pathname) : readCodex(pathname);

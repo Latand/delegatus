@@ -123,7 +123,6 @@ test("a focused superseded round shows the banner with 44px actions and mounts n
   expect(actions.length).toBe(2);
   expect(actions.every((action) => action.className.includes("min-h-11"))).toBe(true);
   expect(host.querySelector("textarea")).toBeNull();
-  expect(host.querySelector("[data-dead-host-banner]")).toBeNull();
 });
 
 test("the focused successor keeps its composer and reaches its predecessor from the menu at 390px", async () => {

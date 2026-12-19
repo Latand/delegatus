@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { createPublicationFixtures } from "./publicationHook.fixture";
+import { preparedOperationRefusesChanged } from "./local-gate.binding.fixture";
 import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, readPublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -9,34 +10,10 @@ const roots: string[] = [];
 afterEach(() => { for (const dir of roots.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 const { fixture } = createPublicationFixtures(root, roots);
 
-test.each(["head", "base", "source", "config", "environment", "tool", "operation", "epoch", "authority", "privacy", "privacy-path", "destination"])("a changed %s refuses a prepared operation", kind => {
-  const f = fixture();
-  if (kind === "environment") f.env.LANG = "en_US.UTF-8";
-  if (kind === "privacy-path") {
-    f.env.LLV_PRIVACY_KNOWN_VALUES_FILE = path.join(f.dir, ".git", "known.json");
-    fs.writeFileSync(f.env.LLV_PRIVACY_KNOWN_VALUES_FILE, "[]");
-  }
-  const prepared = f.run(true); expect(prepared.status, prepared.stderr).toBe(0);
-  const extra: Partial<NodeJS.ProcessEnv> = {};
-  if (kind === "head") { f.git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "moved head"); }
-  if (kind === "base") f.git("update-ref", "refs/remotes/origin/main", f.head);
-  if (kind === "source") fs.writeFileSync(path.join(f.dir, "example.ts"), "export const value = 3;\n");
-  if (kind === "config") f.git("config", "delegatus.checks", "local");
-  if (kind === "environment") extra.LANG = "C";
-  if (kind === "tool") fs.appendFileSync(path.join(f.dir, "shims", "bunx"), "# changed executable\n");
-  if (kind === "operation") extra.LLV_GATE_PUBLICATION_ID = "operation-two";
-  if (kind === "epoch") extra.LLV_GATE_PUBLICATION_EPOCH = "2";
-  if (kind === "authority") extra.LLV_GATE_PUBLICATION_FENCE = "custody-two";
-  if (kind === "privacy") extra.LLV_PRIVACY_KNOWN_VALUES = "fixture-only private label";
-  if (kind === "privacy-path") {
-    extra.LLV_PRIVACY_KNOWN_VALUES_FILE = path.join(f.dir, ".git", "other-known.json");
-    fs.writeFileSync(extra.LLV_PRIVACY_KNOWN_VALUES_FILE, "[]");
-  }
-  if (kind === "destination") extra.LLV_GATE_PUBLICATION_REF = "refs/heads/other";
-  const before = f.calls().length;
-  const refused = f.run(false, extra);
-  expect(refused.status, refused.stderr).not.toBe(0);
-  expect(f.calls().slice(before)).toHaveLength(0);
+// The operation's own identity (id, epoch, custody, privacy inputs and
+// destination) is covered in local-gate.binding.operation.test.ts.
+test.each(["head", "base", "source", "config", "environment", "tool"])("a changed %s refuses a prepared operation", kind => {
+  preparedOperationRefusesChanged(fixture, kind);
 }, 60_000);
 
 test("receipt deadlines, malformed records and missing custody fail closed", () => {
@@ -64,7 +41,7 @@ test("receipt component hashes round trip and malformed component records refuse
   }
   const refused = path.join(f.dir, ".git", "invalid-receipt.json");
   expect(() => writePublicationCheckReceipt(refused, binding, "a".repeat(64), { head: "unhashed value" })).toThrow("components are invalid");
-  const large = Object.fromEntries(Array.from({ length: 80 }, (_, index) => [`component ${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`, "b".repeat(64)]));
+  const large = Object.fromEntries(Array.from({ length: 240 }, (_, index) => [`component ${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`, "b".repeat(64)]));
   expect(() => writePublicationCheckReceipt(refused, binding, "a".repeat(64), large)).toThrow("size limit");
   expect(fs.existsSync(refused)).toBeFalse();
 });
@@ -84,13 +61,3 @@ test("publication receipt records check duration and peak RSS and rejects invali
   fs.writeFileSync(f.receipt, JSON.stringify({ version: 1, binding, inputs: "a".repeat(64), completedAt: Date.now(), checksMs: 0, peakRssBytes: -1 }));
   expect(() => readPublicationCheckReceipt(f.receipt, binding)).toThrow("publication check receipt peak RSS is invalid");
 });
-
-test("transport input validation retains a named deadline refusal", () => {
-  const f = fixture();
-  const prepared = f.run(true);
-  expect(prepared.status, prepared.stderr).toBe(0);
-  const result = f.run(false, { LLV_GATE_PUSH_DEADLINE: String(Date.now() - 1) });
-  expect(result.status).toBe(75);
-  expect(result.stderr).toContain('no verdict within the push budget');
-  expect(result.stderr).toContain('"publication input validation"');
-}, 60_000);

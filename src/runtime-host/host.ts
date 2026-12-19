@@ -2,6 +2,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { runtimeDataCorruptionCode } from "@/lib/runtime/dataCorruption";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { canonicalNativeQueueProof, type NativeQueueCompactedProof, type NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
+import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
 import { isStructuredHostKind, parseRuntimeScope, RUNTIME_RECEIPT_STATUSES, STARTUP_SESSION_VERSION_BATCH, RuntimeIdempotencyConflictError, DeploymentAdmissionClosedError, type RuntimeEvent, type RuntimeEventInput, type RuntimeOperationCommand, type RuntimeOperationReceipt, type RuntimeReceiptStatus, type RuntimeStartupOperationCursor, type RuntimeSocketRequest, type RuntimeSocketResponse, type RuntimeTransitionDetails } from "@/lib/runtime/contracts";
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { consumeRuntimeEvent, RuntimeConsumerDeferredError, type RuntimeConsumerPorts } from "@/lib/runtime/consumers";
@@ -157,6 +158,10 @@ export class RuntimeHost {
         conversationId: request.params?.conversationId as string | undefined,
         artifactPath: request.params?.artifactPath as string | undefined,
       });
+      else if (request.method === "launch-dispatch-evidence") result = this.journal.launchDispatchEvidence(
+        String(request.params?.conversationId ?? ""), String(request.params?.launchOperationId ?? ""),
+        String(request.params?.messageOperationId ?? ""),
+      );
       else if (request.method === "startup-session-evidence") {
         if (!this.structuredHosts) throw new Error("structured hosts are disabled");
         const ids = request.params?.conversationIds;
@@ -319,7 +324,8 @@ export class RuntimeHost {
           || !proof) throw new Error("native queue compacted proof is invalid");
         result = this.journal.nativeQueueSettleCompacted({ conversationId: params.conversationId, entryId: params.entryId,
           binding: { threadId: binding.threadId, accountId: binding.accountId }, proof });
-      } else if (request.method === "operation-transition" || request.method === "operation-transition-pristine" || request.method === "operation-confirm-delivery") {
+      } else if (request.method === "operation-transition" || request.method === "operation-transition-pristine"
+        || request.method === "operation-transition-pristine-recipient" || request.method === "operation-confirm-delivery") {
         if (!this.structuredHosts) throw new Error("structured hosts are disabled");
         const status = request.params?.status;
         if (status !== "queued"
@@ -338,7 +344,13 @@ export class RuntimeHost {
         const details = request.params?.details;
         const fromStatuses = request.params?.fromStatuses;
         const requirePristineAdmission = request.method === "operation-transition-pristine"
+          || request.method === "operation-transition-pristine-recipient"
           ? true : request.params?.requirePristineAdmission;
+        const preserveOnWriterReplacement = request.method === "operation-transition-pristine-recipient"
+          ? true : request.params?.preserveOnWriterReplacement;
+        if (preserveOnWriterReplacement !== undefined && typeof preserveOnWriterReplacement !== "boolean") {
+          throw new Error("runtime writer replacement fence is invalid");
+        }
         const retirementClaim = request.params?.retirementClaim as import("@/lib/runtime/contracts").RuntimeRetirementClaim | undefined;
         if (retirementClaim !== undefined && (!retirementClaim || typeof retirementClaim.executorId !== "string"
           || !retirementClaim.executorId || !retirementClaim.process
@@ -367,6 +379,7 @@ export class RuntimeHost {
           {
             ...(fromStatuses ? { fromStatuses: fromStatuses as RuntimeReceiptStatus[] } : {}),
             ...(requirePristineAdmission === true ? { requirePristineAdmission: true } : {}),
+            ...(preserveOnWriterReplacement === true ? { preserveOnWriterReplacement: true } : {}),
             ...(retirementClaim ? { retirementClaim } : {}),
             ...(awaitProjection === true ? { awaitProjection: true } : {}),
             ...(confirmedDelivery === true ? { confirmedDelivery: true } : {}),
@@ -381,10 +394,14 @@ export class RuntimeHost {
         }
         result = await withViewerOperation("runtime.rpc", () =>
           this.journal.acknowledgeTerminalProjectionAsync(operationIds as string[], options.signal));
-      } else if (request.method === "viewer-deployment-request" || request.method === "viewer-deployment-reconcile") {
+      } else if (request.method === "viewer-deployment-request" || request.method === "viewer-deployment-tracked" || request.method === "viewer-deployment-reconcile") {
         if (!this.deployments) throw new Error("viewer deployments are disabled");
         if (request.params?.reconcileOnly !== undefined && typeof request.params.reconcileOnly !== "boolean") throw new Error("invalid reconciliation flag");
+        if (request.params?.approvedRevision !== undefined && typeof request.params.approvedRevision !== "string") throw new Error("invalid approved revision");
+        if (request.method === "viewer-deployment-tracked" && typeof request.params?.trackedRevision !== "string") throw new Error("tracked revision required");
         result = await this.deployments.requestViewerDeployment({
+          trackedRevision: typeof request.params?.trackedRevision === "string" ? request.params.trackedRevision : undefined,
+          approvedRevision: typeof request.params?.approvedRevision === "string" ? request.params.approvedRevision : undefined,
           reconcileOnly: request.method === "viewer-deployment-reconcile" || request.params?.reconcileOnly === true,
           revision: typeof request.params?.revision === "string" ? request.params.revision : undefined,
           ref: typeof request.params?.ref === "string" ? request.params.ref : undefined,
@@ -414,7 +431,7 @@ export class RuntimeHost {
       } else throw new Error("runtime request method is unsupported");
       return { id: request.id, ok: true, result };
     } catch (error) {
-      const code = error instanceof RuntimeIdempotencyConflictError || error instanceof DeploymentAdmissionClosedError
+      const code = error instanceof RuntimeIdempotencyConflictError || error instanceof DeploymentAdmissionClosedError || error instanceof DeploymentRevisionRefused
         || error instanceof RuntimeJournalAdmissionDeadlineError ? error.code : runtimeDataCorruptionCode(error);
       return {
         id: request.id,

@@ -26,7 +26,8 @@ import type { SeatTickCheckInput } from "@/lib/monitor/types";
 import { redactMonitorText } from "@/lib/monitor/redact";
 import { spawnNoticeFinalMessage } from "@/lib/spawnNotice/production";
 import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
-import { claimMaintenanceRun, readMaintenanceProject, readMaintenanceRun, maintenanceRuns, previousMaintenanceRun, patchMaintenanceRun } from "./store";
+import { claimMaintenanceRun, readMaintenanceProject, readMaintenanceRun, maintenanceRuns, previousMaintenanceRun, patchMaintenanceRun, recordMaintenanceTriage } from "./store";
+import { triageStuckLanes, type StuckLaneTriagePorts } from "./triage";
 import { maintenanceRunIsLive, MAINTENANCE_LAUNCH_TIMEOUT_MS, MAINTENANCE_LAUNCH_GRACE_MS, MAINTENANCE_RUN_TIMEOUT_MS, type MaintenanceRun } from "./types";
 import { maintenanceBrief, maintenanceCardText, maintenanceCardDetails, parseMaintenanceReport } from "./text";
 import { newestWorkAt, taskWorkEvidence, type TaskWorkEvidence, type WorkerEvidence } from "./evidence";
@@ -49,6 +50,8 @@ export interface BoardMaintenancePorts {
   launch?: (body: Record<string, unknown>) => Promise<ReportSpawnResult>;
   observe?: (run: MaintenanceRun) => Promise<MaintenanceObservation>;
   evidence?: (project: string, now: number, repoDir: string | null) => Promise<TaskWorkEvidence[]>;
+  /** Replaces what the stuck-lane triage reads and does (`triage.ts`). */
+  triage?: Partial<Pick<StuckLaneTriagePorts, "git" | "exists" | "record" | "closeLane" | "workStamp" | "budgetMs">>;
   archive?: (run: MaintenanceRun) => void;
   locale?: () => "uk" | "en";
   timeZone?: () => string | undefined;
@@ -181,6 +184,28 @@ function maintenanceWaiting(project: string, tasks: ReturnType<SeatTickSources["
   return { operator, lines };
 }
 
+/** Closes and hands over the project's stuck lanes, once per run. A triage that
+    cannot run says so on the run and never holds the agent back. */
+async function triageRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Promise<void> {
+  if (run.log.triage?.done) return;
+  const previous = previousMaintenanceRun(run.project, run.runId);
+  try {
+    await triageStuckLanes(run.project, {
+      ...ports.triage,
+      sources: ports.sources,
+      seen: new Set(previous?.log.triage?.seat.map(row => row.pipelineId)),
+      resume: run.log.triage ?? null,
+      save: triage => recordMaintenanceTriage(run.runId, triage),
+      noteTask: (taskId, line) => patchCard(taskId, { appendLine: line }),
+    });
+  } catch (error) {
+    const held = readMaintenanceRun(run.runId)?.log.triage;
+    recordMaintenanceTriage(run.runId, { at: held?.at ?? new Date(ports.sources.now()).toISOString(), closing: [], closed: held?.closed ?? [],
+      seat: held?.seat ?? [], seatOmitted: held?.seatOmitted ?? 0, done: true,
+      error: redactMonitorText(error instanceof Error ? error.message : "stuck-lane triage failed").replace(/\s+/g, " ").slice(0, 300) });
+  }
+}
+
 async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Promise<string> {
   if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
   // Recovered claims and launch replays obey the current switch too.
@@ -190,6 +215,11 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   if (scheduleHold) return scheduleHold;
   if (!run.taskId) {
     run = patchMaintenanceRun(run.runId, { taskId: createCard(run, ports) })!;
+  }
+  if (!run.launchBody) {
+    await triageRun(run, ports);
+    run = readMaintenanceRun(run.runId)!;
+    if (!maintenanceRunIsLive(run)) return "maintenance: already settled";
   }
   if (!run.repoDir) { settle(run, { state: "failed", failure: { kind: "no-repository", detail: "project repository could not be found" } }, ports); return "maintenance: failed, no repository"; }
   if (!run.launchBody) {

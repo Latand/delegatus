@@ -2,7 +2,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
+import net from "node:net";
 import { EventEmitter } from "node:events";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
@@ -19,6 +20,9 @@ import {
   verifyViewerRuntime,
   hasBuiltPipelineRoute,
   collector,
+  ephemeralPortRange,
+  servedProbePort,
+  SERVED_PORT_FLOOR,
 } from "./verify-viewer-runtime";
 import { isOperatorOwnedDirectory, setStateOwnershipPathsForTests } from "../src/lib/stateOwnership";
 import { recordProvisionFixtureEvent, waitForProvisionFixtureReply } from "../src/lib/pipelines/provisionFixtureSupervisor";
@@ -105,6 +109,90 @@ test("verification of a directory with no build fails, and says that is what hap
   expect(report.served).toBeNull();
 });
 
+/** A loopback listener the test holds open, on a port the kernel picks. */
+async function heldLoopbackPort(): Promise<{ port: number; close: () => Promise<void> }> {
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  return { port: (server.address() as net.AddressInfo).port, close: () => new Promise(resolve => server.close(() => resolve())) };
+}
+
+test("the served probe takes a free port above the floor and outside the kernel's ephemeral range", async () => {
+  const [low, high] = ephemeralPortRange();
+  const port = await servedProbePort();
+  expect(port).toBeGreaterThanOrEqual(SERVED_PORT_FLOOR);
+  expect(port < low || port > high).toBe(true);
+});
+
+test("the served probe passes over a port another listener holds", async () => {
+  const held = await heldLoopbackPort();
+  try {
+    // Only ports from the held one upward are candidates; the first pick is the held port.
+    let picks = 0;
+    const port = await servedProbePort([SERVED_PORT_FLOOR, held.port - 1], () => picks++ === 0 ? 0 : Math.random());
+    expect(picks).toBeGreaterThan(1);
+    expect(port).not.toBe(held.port);
+    expect(port).toBeGreaterThan(held.port);
+  } finally { await held.close(); }
+});
+
+test("the served probe refuses when every pick outside the ephemeral range is taken", async () => {
+  const held = await heldLoopbackPort();
+  try {
+    await expect(servedProbePort([SERVED_PORT_FLOOR, held.port - 1], () => 0)).rejects.toThrow("no free loopback port outside the ephemeral range");
+  } finally { await held.close(); }
+});
+
+test("a host whose ephemeral range leaves no port above the floor gets a kernel-assigned port", async () => {
+  for (const range of [[1_024, 65_535], [SERVED_PORT_FLOOR, 65_535]] as [number, number][]) {
+    const port = await servedProbePort(range, () => { throw new Error("no candidate should be drawn"); });
+    expect(port).toBeGreaterThan(0);
+  }
+});
+
+/* CI 49270469918 and 49925322536: the probe released its port, the owned
+   runner's check broker then bound 127.0.0.1:0 and the kernel handed it the
+   same port, so the readiness GET reached the broker's JSON socket. A network
+   namespace with a two-port ephemeral range makes that hand-out certain. */
+const userNetworkNamespace = process.platform === "linux"
+  && spawnSync("unshare", ["-rn", "sh", "-c", "echo '40000 40001' > /proc/sys/net/ipv4/ip_local_port_range"], { stdio: "ignore" }).status === 0;
+test.skipIf(!userNetworkNamespace)("a check broker that starts after the served probe released its port cannot be handed that port", () => {
+  const root = fixtureRoot([]);
+  const script = path.join(root, "collision.ts");
+  fs.writeFileSync(script, `
+    import net from "node:net";
+    import { servedProbePort } from ${JSON.stringify(path.join(import.meta.dir, "verify-viewer-runtime.ts"))};
+    import { startCheckBroker } from ${JSON.stringify(path.join(import.meta.dir, "check-worker-broker.ts"))};
+    const listen = (port: number) => new Promise<net.Server>((resolve, reject) => {
+      const server = net.createServer(); server.once("error", reject); server.listen(port, "127.0.0.1", () => resolve(server));
+    });
+    const release = (server: net.Server) => new Promise<number>(resolve => {
+      const { port } = server.address() as net.AddressInfo; server.close(() => resolve(port));
+    });
+    const brokerPort = (broker: { address: string }) => JSON.parse(broker.address).port as number;
+    // Hold 40000, so 40001 is the only port bind(0) can hand out.
+    const other = await listen(40000);
+    const served = await servedProbePort();
+    const first = await startCheckBroker();
+    const fixed = { served, broker: brokerPort(first) };
+    await first.close();
+    // Known-bad control: the previous selection, a kernel-assigned port released before the broker starts.
+    const released = await release(await listen(0));
+    const second = await startCheckBroker();
+    const control = { served: released, broker: brokerPort(second) };
+    await second.close(); other.close();
+    console.log(JSON.stringify({ fixed, control }));
+  `);
+  const result = spawnSync("unshare", ["-rn", "sh", "-c", "echo '40000 40001' > /proc/sys/net/ipv4/ip_local_port_range && exec \"$0\" \"$1\"", process.execPath, script], {
+    cwd: root, encoding: "utf8", timeout: 20_000,
+  });
+  expect(result.status, result.stderr).toBe(0);
+  const { fixed, control } = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+  expect(control).toEqual({ served: 40001, broker: 40001 });
+  expect(fixed.broker).toBe(40001);
+  expect(fixed.served).toBeGreaterThanOrEqual(SERVED_PORT_FLOOR);
+  expect([40000, 40001]).not.toContain(fixed.served);
+}, 30_000);
+
 test("a sandbox made inside the installation's own state tree is not read as the operator's", () => {
   /* A stage's scratch directory lives under the state tree, so its TMPDIR is
      the sandbox's parent. Every directory the children resolve has to sit under
@@ -163,7 +251,28 @@ test("the output collector keeps a short failure tail yet still finds a frame pr
   expect(log.search().some(line => line.includes('"pipelineId":"baseline"') && line.includes('"phase":"toolchain-ready"'))).toBe(true);
   // The searched window is byte-bounded, so a flood cannot grow it without limit.
   child.stdout!.emit("data", "x".repeat(300_000));
-  expect(log.search().join("\n").length).toBeLessThanOrEqual(128_000);
+  expect(log.search().filter(line => !line.includes("toolchain-ready")).join("\n").length).toBeLessThanOrEqual(128_000);
+});
+
+test("a ready frame printed before a scheduler flood larger than the searched window is still found", () => {
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }) as unknown as ChildProcess;
+  const log = collector(child, "server");
+  const frame = '[flow pipeline provisioning] {"pipelineId":"baseline","at":"2026-01-01T00:00:00.000Z","phase":"toolchain-ready"}';
+  // The frame arrives split across two chunks, as a pipe may deliver it.
+  child.stdout!.emit("data", `${frame.slice(0, 40)}`);
+  child.stdout!.emit("data", `${frame.slice(40)}\n`);
+  // Held-reply lanes print a scheduler frame every few milliseconds: well over
+  // the 128 KB window in the seconds they are held.
+  const scheduler = '[flow pipeline provisioning] {"pipelineId":"held","at":"2026-01-01T00:00:01.000Z","phase":"scheduler-selected"}\n';
+  for (let index = 0; index < 2_000; index++) child.stderr!.emit("data", scheduler);
+  expect(log.search().filter(line => line.includes('"pipelineId":"baseline"')).length).toBe(1);
+  expect(log.search().some(line => line.includes('"pipelineId":"baseline"') && line.includes('"phase":"toolchain-ready"'))).toBe(true);
+  // Kept frames are bounded too: a flood of ready frames keeps only the latest.
+  for (let index = 0; index < 500; index++) child.stdout!.emit("data", `{"pipelineId":"lane-${index}","phase":"toolchain-ready"}\n`);
+  const kept = log.search().filter(line => line.includes("toolchain-ready"));
+  expect(kept.some(line => line.includes('"pipelineId":"lane-499"'))).toBe(true);
+  expect(kept.length).toBeLessThanOrEqual(64 + 500);
+  expect(log.search().filter(line => line.includes('"pipelineId":"baseline"')).length).toBe(0);
 });
 
 test("provisioning release tracing runs only for a completed App Router build", () => {
@@ -172,6 +281,107 @@ test("provisioning release tracing runs only for a completed App Router build", 
   fs.writeFileSync(path.join(root, ".next/BUILD_ID"), "fixture-build\n");
   expect(hasBuiltPipelineRoute(root)).toBe(true);
 });
+
+test.each(["delayed", "missing", "late", "stalled", "duplicate", "parked"] as const)("the release fixture checks a %s first-stage attempt separately from provisioning", async scenario => {
+  const root = fixtureRoot([]);
+  const worktreeDir = path.join(root, "worktree");
+  const common = path.join(root, ".git");
+  const key = "a".repeat(64);
+  const graph = path.join(common, "delegatus-dependencies", "v4", key, "node_modules");
+  fs.mkdirSync(graph, { recursive: true });
+  fs.writeFileSync(path.join(graph, "..", "installed.json"), JSON.stringify({ key }));
+  fs.mkdirSync(worktreeDir);
+  fs.symlinkSync(graph, path.join(worktreeDir, "node_modules"), "junction");
+  const planned = "b".repeat(40);
+  const lane = {
+    state: "running",
+    cursor: { stageId: "build", state: "pending" },
+    lastPassedCommit: planned,
+    worktreeDir,
+    stateDetail: scenario === "parked" ? "fixture stage admission refused" : null,
+    runs: [{ stageId: "build", attempts: [] as { n: number }[] }],
+  };
+  let reads = 0;
+  const nearDeadline = scenario === "missing" || scenario === "late" || scenario === "stalled";
+  const clock = path.join(root, "clock");
+  // The peer advances the verifier's clock at request boundaries.
+  const setClock = (now: number) => {
+    fs.writeFileSync(`${clock}.next`, String(now));
+    fs.renameSync(`${clock}.next`, clock);
+  };
+  setClock(0);
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/") {
+        return new Response(null, { headers: { "set-cookie": "llv_operator=fixture" } });
+      }
+      if (request.method === "POST") return Response.json({ pipeline: { id: "fixture" } }, { status: 201 });
+      if (request.method === "PATCH") return Response.json({ pipeline: { state: "provisioning" } });
+      reads += 1;
+      if (reads === 1 && nearDeadline) setClock(58_000);
+      if (reads > 2 || (reads === 2 && scenario === "missing")) setClock(60_000);
+      if (reads === 2 && scenario === "late") setClock(60_001);
+      if (reads === 2 && scenario === "stalled") {
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode('{"pipeline":')); },
+        }), { headers: { "content-type": "application/json" } });
+      }
+      if (scenario === "duplicate") lane.runs[0].attempts = [{ n: 1 }, { n: 2 }];
+      if (scenario === "parked") lane.state = "needs_decision";
+      if ((scenario === "delayed" || scenario === "late") && reads === 2) lane.runs[0].attempts = [{ n: 1 }];
+      return Response.json({ pipeline: lane });
+    },
+  });
+  const verifier = Bun.spawn([process.execPath, "--no-env-file", "-e", `
+    import { readFileSync } from "node:fs";
+    import { verifyFixtureLane } from "./verify-provisioning-release.mjs";
+    const [origin, root, clock, planned, common] = process.argv.slice(-5);
+    Date.now = () => Number(readFileSync(clock, "utf8"));
+    const timeouts = [];
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    AbortSignal.timeout = milliseconds => {
+      timeouts.push(milliseconds);
+      return timeout(milliseconds);
+    };
+    const git = async (_cwd, ...args) => {
+      if (args.at(-1) === "HEAD") return planned;
+      if (args.at(-1) === "--git-common-dir") return common;
+      return "";
+    };
+    try {
+      const result = await verifyFixtureLane(origin, root, "unused", git, {}, undefined);
+      console.log(JSON.stringify({ result, timeouts }));
+    } catch (error) {
+      console.log(JSON.stringify({ error: error.message, timeouts }));
+    }
+  `, server.url.origin, root, clock, planned, common], { cwd: import.meta.dir, stdout: "pipe" });
+  try {
+    const [code, output] = await Promise.all([verifier.exited, new Response(verifier.stdout).text()]);
+    expect(code).toBe(0);
+    const { result, error, timeouts } = JSON.parse(output);
+    if (scenario === "delayed") {
+      expect(result).toMatchObject({ lane: "fixture", planned, graph: key });
+      expect(reads).toBe(2);
+    } else {
+      const reason = {
+        missing: "no first-stage attempt appeared within 60 s",
+        late: "no first-stage attempt appeared within 60 s",
+        stalled: "no first-stage attempt appeared within 60 s",
+        duplicate: "observed 2 first-stage attempts",
+        parked: "fixture stage admission refused",
+      }[scenario];
+      expect({ error, result }).toMatchObject({ error: expect.stringContaining(reason) });
+      expect(reads).toBe(nearDeadline ? 2 : 1);
+      if (nearDeadline) expect(timeouts.slice(-2)).toEqual([5_000, 2_000]);
+    }
+  } finally {
+    if (verifier.exitCode === null) verifier.kill("SIGKILL");
+    await verifier.exited;
+    await server.stop(true);
+  }
+}, 15_000);
 
 test.each(["check-ignore", "cache-permit"] as const)("private release fixture supervisor holds the %s reply", async reply => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provision-supervisor-test-"));
@@ -221,7 +431,15 @@ test("private release fixture supervisor interruption rejects before a late perm
 
 // Leave room for the verifier's TERM/KILL waits and the fixture's reaping
 // checks when other publication checks share the runner.
-test.skipIf(process.platform !== "linux").each(["normal", "slow stop", "failed stop", "direct CLI", "portable CLI", "delayed exit", "delayed portable exit", "delayed failed stop", "missing exit"])("verification with %s reaps its served process and detached worker before reporting success", async mode => {
+// These modes stop the served unit through `systemctl --user` or expect the
+// systemd cleanup path, so they need a reachable user manager. The test
+// machine's jobs have none and take the portable fallback, as owned-runner.ts
+// decides with the same probe.
+const USER_MANAGER_MODES = ["slow stop", "failed stop", "delayed exit", "delayed failed stop"];
+const userManager = process.platform === "linux" && !!Bun.which("systemd-run")
+  && spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 5_000 }).status === 0;
+const VERIFICATION_REAPS = "verification with %s reaps its served process and detached worker before reporting success";
+async function verificationReaps(mode: string) {
   const root = fixtureRoot([
     "package.json", "node_modules/next/dist/server/node-environment.js",
     path.join(COMPILED_SERVER_DIR, REQUIRED_SERVER_RUNTIME),
@@ -345,4 +563,6 @@ test.skipIf(process.platform !== "linux").each(["normal", "slow stop", "failed s
     if (worker) expect(processIdentityStatus(worker)).toBe("dead");
     expect(processIdentityStatus(other)).toBe("dead");
   }
-}, 60_000);
+}
+test.skipIf(process.platform !== "linux").each(["normal", "direct CLI", "portable CLI", "delayed portable exit", "missing exit"])(VERIFICATION_REAPS, verificationReaps, 60_000);
+test.skipIf(!userManager).each(USER_MANAGER_MODES)(VERIFICATION_REAPS, verificationReaps, 60_000);

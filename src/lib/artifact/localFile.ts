@@ -203,10 +203,13 @@ function privateAreas(): PrivateArea[] {
  * its class; a project root candidate passes only a passage that serves every
  * file, because a project root inside evidence would serve its other files.
  */
-function privatePathAllowed(candidate: string, areas: readonly PrivateArea[], purpose?: "project-root" | "evidence-html"): boolean {
+function privatePathAllowed(candidate: string, areas: readonly PrivateArea[], purpose?: "project-root" | "evidence-html" | "evidence-type"): boolean {
   const passes = (passage: Passage) => underRoot(candidate, passage.root)
     && (!passage.restrictedEvidence || (purpose !== "project-root" && isEvidenceImage(candidate))
-      || (purpose === "evidence-html" && isHtmlReport(candidate)));
+      || (purpose === "evidence-html" && isHtmlReport(candidate))
+      /* Only the diagnosis of a refusal asks this: it opens the evidence
+         passage for naming a file type, never for serving it. */
+      || purpose === "evidence-type");
   return areas.every(({ root, passages }) => !underRoot(candidate, root) || passages.some(passes));
 }
 
@@ -232,7 +235,7 @@ export type Admission = "project" | "evidence" | "evidence-html";
  * The picture writer supplies temp roots only for paths outside served roots.
  * With no surviving root, still refuse a hidden name before kept-copy lookup.
  */
-export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: readonly string[] = [], purpose?: "evidence-html"): boolean {
+export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: readonly string[] = [], purpose?: "evidence-html" | "evidence-type"): boolean {
   if (!privatePathAllowed(candidate, roots.privateAreas ?? [], purpose)) return false;
   const containing = (group: readonly string[]) => group.filter(root => underRoot(candidate, root));
   const projects = containing(roots.projects);
@@ -257,6 +260,23 @@ export function admittedAs(candidate: string, roots: AllowedRoots): Admission | 
   if (inFencedStore(candidate, roots.fenced) || !hiddenPathAllowed(candidate, roots) || !reportMediaCopyAllowed(candidate)) return null;
   if (roots.projects.some(root => underRoot(candidate, root))) return "project";
   return isEvidenceImage(candidate) && roots.evidence.some(root => underRoot(candidate, root)) ? "evidence" : null;
+}
+
+/**
+ * Whether a path was refused only for its type: it lies under an evidence root
+ * that serves images, and nothing else about it (a fenced store, a hidden
+ * component, a private area outside the evidence passage, the picture store's
+ * own names) would have refused it. A caller reaches this after `admittedAs`
+ * said no, so a path a project root serves never arrives here. Documents are not served from
+ * evidence roots, and the caller says so instead of reporting a root problem.
+ * Lexical only: no file is read, so the answer names what the path is, never
+ * whether anything lies there. HTML reports keep their own metadata admission
+ * and refusal.
+ */
+export function evidenceTypeRefused(candidate: string, roots: AllowedRoots): boolean {
+  if (isEvidenceImage(candidate) || isHtmlReport(candidate)) return false;
+  if (!roots.evidence.some(root => underRoot(candidate, root))) return false;
+  return !inFencedStore(candidate, roots.fenced) && hiddenPathAllowed(candidate, roots, [], "evidence-type") && reportMediaCopyAllowed(candidate);
 }
 
 /** A grant minted for evidence HTML admits HTML and raster assets, even where a project overlaps. */
@@ -439,8 +459,9 @@ export function streamWindow(
   end: number,
   signal: AbortSignal,
   timeBudgetMs: number,
+  assertAccess?: () => void,
 ): ReadableStream<Uint8Array> {
-  return streamWindowUntil(handle, start, end, signal, Date.now() + timeBudgetMs);
+  return streamWindowUntil(handle, start, end, signal, Date.now() + timeBudgetMs, assertAccess);
 }
 
 /**
@@ -454,6 +475,7 @@ export function streamWindowUntil(
   end: number,
   signal: AbortSignal,
   deadline: number,
+  assertAccess?: () => void,
 ): ReadableStream<Uint8Array> {
   let position = start;
   let done = false;
@@ -483,6 +505,7 @@ export function streamWindowUntil(
         const { bytesRead } = await handle.read(buffer, 0, want, position);
         const expired = boundaryError();
         if (expired) throw expired;
+        assertAccess?.();
         if (bytesRead <= 0) {
           /* The pinned inode ended early (truncated in place): end the body
              rather than hang — the client's validator round-trip reports it. */

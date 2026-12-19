@@ -7,23 +7,26 @@ import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { HostedCloudError as CloudRpcError, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, cloudDiagnosticText, hostedRpcFailure as rpcFailure } from "../src/lib/pipelines/cloudHostedErrors";
 import type { HostedCloudDependencies } from "../src/lib/pipelines/cloudHostedClient";
 import type { CloudCheckConfig } from "./cloud-check-config";
+import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
+import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap } from "./gate-test-slots";
 export { CloudRpcError, rpcFailure };
 
 /** Cloud and local execute the same admitted pre-push plan. Only infrastructure
  * failures permit a confirmed, single local fallback; check failures never do. */
 export type CloudCheckInputs = Record<string, string | null | { file: string }>;
-export interface CloudJob { head: string; tree: string; base: string; inputs: CloudCheckInputs; bundle: string; timeoutMs: number; deadlineAt?: number }
+export interface CloudJob { head: string; tree: string; base: string; inputs: CloudCheckInputs; bundle: string; timeoutMs: number; deadlineAt?: number; testFiles?: string[]; cappedComparator?: boolean }
+const comparatorSetupRefusal = "DELEGATUS_ENVIRONMENT: trusted comparator lacks the required runner cap protocol; update the Cloud setup checkout and rerun environment setup";
 export interface CloudDiagnostic {
   category: "connect/transport" | "environment" | "task failed" | "test failure" | "timeout" | "missing receipt" | "invalid receipt" | "account-limit" | "cloud-limit" | "cancelled";
   reason: string;
   taskUrl?: string;
 }
-export type CloudResult = ({ kind: "verdict"; head: string; tree: string; base: string; inputs: string; code: number }
-  | { kind: "invalid"; code?: number }
+export type CloudResult = ({ kind: "verdict"; head: string; tree: string; base: string; inputs: string; code: number; incompleteTests?: number; incompleteTestFiles?: string[] }
+  | { kind: "invalid"; code?: number; incompleteTests?: number; incompleteTestFiles?: string[] }
   | { kind: "unavailable" | "cloud-limit" | "account-limit" }) & { diagnostic?: CloudDiagnostic };
 export interface CloudTransport { run(job: CloudJob, signal?: AbortSignal): Promise<CloudResult> }
 function validCloudReceipt(job: CloudJob, result: Extract<CloudResult, { kind: "verdict" }>): boolean {
-  return result.head === job.head && result.tree === job.tree && result.base === job.base && result.inputs === cloudInputDigest(job.inputs)
+  return result.head === job.head && result.tree === job.tree && result.base === job.base && result.inputs === cloudInputDigest(job.inputs, job.testFiles)
     && Number.isInteger(result.code) && result.code >= 0 && result.code <= 255;
 }
 export async function runCloudChecks(job: CloudJob, transport: CloudTransport, local: () => Promise<number>, signal?: AbortSignal, report: (line: string) => void = console.error): Promise<number> {
@@ -34,11 +37,20 @@ export async function runCloudChecks(job: CloudJob, transport: CloudTransport, l
     if (signal?.aborted) { report(cloudRefusalLine({ ...result.diagnostic, category: "cancelled", reason: "publication cancelled" })); return 75; }
     if (result.kind === "verdict") {
       const valid = validCloudReceipt(job, result);
+      const incomplete = result.incompleteTests;
+      for (const file of result.incompleteTestFiles ?? []) report(`pre-push: Cloud checks warning: ${file} remained incomplete after whole-file retry`);
+      if (valid && incomplete && Number.isSafeInteger(incomplete) && incomplete > 0)
+        report(`pre-push: Cloud checks warning: ${incomplete} test file${incomplete === 1 ? "" : "s"} still incomplete after whole-file retry`);
       if (!valid || result.code !== 0) report(cloudRefusalLine({ ...result.diagnostic,
         category: valid ? "test failure" : "invalid receipt",
         reason: valid ? result.diagnostic?.reason ?? `admitted checks exited ${result.code}` : "receipt does not bind the requested head, tree, base, inputs and exit" }));
       return valid ? result.code : 1;
     }
+    const incompleteTestFiles = "incompleteTestFiles" in result ? result.incompleteTestFiles ?? [] : [];
+    const incompleteTests = "incompleteTests" in result ? result.incompleteTests : undefined;
+    for (const file of incompleteTestFiles) report(`pre-push: Cloud checks warning: ${file} remained incomplete after whole-file retry`);
+    if (incompleteTests && !incompleteTestFiles.length)
+      report(`pre-push: Cloud checks warning: ${incompleteTests} test file${incompleteTests === 1 ? "" : "s"} still incomplete after whole-file retry`);
     report(cloudRefusalLine(result.diagnostic ?? { category: result.kind === "invalid" ? "missing receipt" : result.kind === "unavailable" ? "connect/transport" : result.kind, reason: "Cloud checks returned no valid verdict" }));
     if (result.kind === "account-limit") return 75;
     if (result.kind === "invalid" && result.diagnostic?.category === "timeout") {
@@ -122,7 +134,7 @@ function inputName(name: string): void {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || ["PATH", "HOME", "TMPDIR", "NODE_ENV", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR",
     "GEMINI_CLI_HOME", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "LLV_LANG", "LLV_LAUNCHER_REEXEC", "LLV_LAUNCHER_CHECKOUT", "LLV_TOKEN", "LLV_DEBUG", "LLV_SKIP_HOOKS", "DELEGATUS_DEBUG"].includes(name)
     || /^(?:XDG_|LLV_(?:STATE|INBOX|VIEWER|SIGNAL|CPU|OWNED)_|DELEGATUS_|GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|CONFIG(?:_COUNT|_PARAMETERS|_KEY_\d+|_VALUE_\d+)?)$)/.test(name)
-    || (name.startsWith("LLV_GATE_") && !["LLV_GATE_CHECK_ENV", "LLV_GATE_BUN"].includes(name))) {
+    || (name.startsWith("LLV_GATE_") && !["LLV_GATE_CHECK_ENV", "LLV_GATE_BUN", "LLV_GATE_TEST_RUNNERS"].includes(name))) {
     throw new Error("Unsupported Cloud check input name");
   }
 }
@@ -131,6 +143,7 @@ function inputName(name: string): void {
  * remapped to the candidate checkout. Host files and compound path options
  * cannot silently disappear or read a different Cloud file. */
 export function cloudCheckInputs(root: string, env: Partial<NodeJS.ProcessEnv>): CloudCheckInputs {
+  for (const name of (env.LLV_GATE_CHECK_ENV ?? "").split(",").map(value => value.trim()).filter(Boolean)) inputName(name);
   const canonical = checkInputEnvironment(checkEnvironment(env));
   // Tool routing is selected by the trusted Cloud command below. It is not a
   // candidate-controlled portable input and must never cross input capture.
@@ -157,18 +170,18 @@ export function cloudCheckInputs(root: string, env: Partial<NodeJS.ProcessEnv>):
   return result;
 }
 
-export function cloudInputDigest(inputs: CloudCheckInputs): string {
+export function cloudInputDigest(inputs: CloudCheckInputs, testFiles: readonly string[] = []): string {
   const declared = Object.hasOwn(inputs, "LLV_GATE_CHECK_ENV") ? inputs.LLV_GATE_CHECK_ENV : null;
   if (declared !== null && typeof declared !== "string") throw new Error("Invalid Cloud check input declaration");
   for (const name of (declared ?? "").split(",").map(name => name.trim()).filter(Boolean)) {
     inputName(name);
     if (!Object.hasOwn(inputs, name)) throw new Error("Missing declared Cloud check input");
   }
-  return createHash("sha256").update(JSON.stringify(Object.entries(inputs).sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
+  return createHash("sha256").update(JSON.stringify([Object.entries(inputs).sort(([a], [b]) => a.localeCompare(b)), [...testFiles]])).digest("hex");
 }
 
 export function cloudCommand(job: CloudJob, upload?: { directory: string; source: string }): string {
-  const receipt = `DELEGATUS_GATE ${job.head} ${job.tree} ${job.base} ${cloudInputDigest(job.inputs)}`;
+  const receipt = `DELEGATUS_GATE ${job.head} ${job.tree} ${job.base} ${cloudInputDigest(job.inputs, job.testFiles)}`;
   const inputs = Object.entries(job.inputs).map(([name, value]) => {
     inputName(name);
     if (value === null) return ""; // env -i also removes a Cloud environment's value.
@@ -179,6 +192,15 @@ export function cloudCommand(job: CloudJob, upload?: { directory: string; source
   const files = Object.values(job.inputs).filter((value): value is { file: string } => value !== null && typeof value === "object")
     .map(value => `test -f "$PWD"/${quote(value.file)}`).join("\n");
   const environment = `env -i PATH="$PATH" ${inputs} LLV_GATE_CANONICAL_TOOLS=1 LLV_GATE_CANONICAL_COMPARATOR="$setup_source/scripts/local-gate-tests.ts" LLV_GATE_CHECKPOINT_CLEANUP=cloud-owned-runner HOME="$root/home" XDG_CONFIG_HOME="$root/config" TMPDIR="$root/tmp" LLV_STATE_DIR="$root/state"`;
+  const inputCap = job.inputs[TEST_RUNNER_CAP_ENV];
+  if (job.cappedComparator && inputCap != null && typeof inputCap !== "string") throw new Error("Cloud test runner cap must be a scalar input");
+  const cap = job.cappedComparator ? testRunnerCap(typeof inputCap === "string" ? inputCap : undefined) : undefined;
+  const comparatorPreflight = cap === undefined ? "" : `if ! comparator_protocol=$(${environment} bun "$setup_source/scripts/local-gate-tests.ts" --probe-runner-cap ${cap} 2>/dev/null) ||
+   [ "$comparator_protocol" != ${quote(`${TEST_RUNNER_PROTOCOL} ${cap}`)} ]; then
+  printf '%s\\n' ${quote(comparatorSetupRefusal)} >&2
+  exit 78
+fi
+`;
   const deadlineAt = job.deadlineAt ?? Date.now() + job.timeoutMs;
   return `set -eu
 setup_source=${upload ? quote(upload.source) : '"$PWD"'}
@@ -208,7 +230,7 @@ test "$(git status --porcelain --untracked-files=normal)" = ""
 ${files}
 mkdir -p "$root/home" "$root/config" "$root/tmp" "$root/state"
 ${environment} bun scripts/cloud-check-dependencies.ts "$setup_source"
-set +e
+${comparatorPreflight}set +e
 ${environment} LLV_SKIP_HOOKS=0 LLV_GATE_PUSH_HEAD=${quote(job.head)} LLV_GATE_PUSH_DEADLINE=${quote(String(deadlineAt))} LLV_GATE_RUNNER=off LLV_GATE_EXECUTION=local DELEGATUS_AGENT_CPU=off bun scripts/local-gate.ts pre-push --admitted
 code=$?
 set -e
@@ -333,26 +355,35 @@ async function uploadBundle(rpc: CloudRpc, environmentId: string, directory: str
 /** Command records, never model prose, determine the verdict. */
 export class AppServerCloudTransport implements CloudTransport {
   constructor(private config: CloudConfig | null, private connect: ConnectCloud = connectCloud, private report: (output: string) => void = console.error, private clock: CloudClock = cloudClock) {}
-  private async commandVerdict(rpc: CloudRpc, threadId: string, turnId: string, command: string): Promise<CloudResult | undefined> {
+  private async commandVerdict(rpc: CloudRpc, threadId: string, turnId: string, command: string, job: CloudJob): Promise<CloudResult | undefined> {
     for await (const entry of commandEntries(rpc, threadId, turnId)) {
       const item = entry.item;
       if (entry.turnId !== turnId || item?.type !== "commandExecution" || !["completed", "failed", "declined"].includes(item.status)
         || !isExactCommand(item.command, command)) continue;
-      const match = item.aggregatedOutput?.match(/DELEGATUS_GATE ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{64}) (\d+)\s*$/);
+      const output = item.aggregatedOutput ?? "";
+      const warningFiles = incompleteComparisonFiles(output);
+      const selected = new Set(job.testFiles ?? []);
+      const warningsValid = warningFiles.every(file => isSafeIncompleteTestPath(file) && selected.has(file));
+      const match = output.match(/DELEGATUS_GATE ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{64}) (\d+)\s*$/);
       if (item.status !== "declined" && !(item.status === "failed" && item.exitCode === 0) && match && Number(match[5]) === item.exitCode) {
-        const output = item.aggregatedOutput ?? "";
+        if (!warningsValid) return { kind: "invalid", code: 1, diagnostic: { category: "invalid receipt", reason: "Cloud test warning is outside the requested selection" } };
         const deadlineExit = item.exitCode === 75
           && /^(?:pre-push: no verdict within the push budget of \d+ s:|touched-tests: no verdict: |owned runner: (?:deadline expired|execution guard expired)|command timed out after \d+ms)/m.test(output)
-          && !output.split("\n").some(line => decisiveRefusal(line.trim()));
+          && !ownedTestCleanupRefusal(output) && !output.split("\n").some(line => decisiveRefusal(line.trim()));
         if (deadlineExit) return { kind: "invalid", code: 75,
+          ...(warningFiles.length && warningsValid ? { incompleteTests: warningFiles.length, incompleteTestFiles: warningFiles } : {}),
           diagnostic: { category: "timeout", reason: "Cloud check deadline expired; remote cleanup confirmed" } };
         // The raw command log can contain private test output; the bound exit
         // and reduced diagnostic are the publication record.
         const failedStep = item.aggregatedOutput?.match(/^pre-push: (types|eslint|touched tests|Linux tests|Linux backend|runtime verdict tests|Viewer build|MCP size budgets|Viewer runtime|runtime host|runtime negative controls|supply chain|frozen install): failed \(/m)?.[1];
+        const incompleteTests = incompleteComparisonCount(output);
         return { kind: "verdict", head: match[1]!, tree: match[2]!, base: match[3]!, inputs: match[4]!, code: item.exitCode!,
+          ...(incompleteTests ? { incompleteTests } : {}), ...(warningFiles.length ? { incompleteTestFiles: warningFiles } : {}),
           ...(item.exitCode !== 0 ? { diagnostic: { category: "test failure" as const, reason: `admitted checks exited ${item.exitCode}${failedStep ? ` (${failedStep})` : ""}` } } : {}) };
       }
       // Terminal exact-command evidence is decisive before another page or RPC.
+      if (item.exitCode === 78 && output.trimEnd().endsWith(comparatorSetupRefusal)) return { kind: "invalid", code: 78,
+        diagnostic: { category: "environment", reason: "Cloud setup comparator lacks capped test runner support. Update the setup checkout and rerun environment setup." } };
       if (/^DELEGATUS_ENVIRONMENT: installed dependencies do not match setup; rerun environment setup$/m.test(item.aggregatedOutput ?? "")) return { kind: "invalid", code: item.exitCode,
         diagnostic: { category: "environment", reason: "Cloud installed dependencies do not match the candidate lockfile, manifest or patches; rerun environment setup" } };
       if (/Repository lacks these prerequisite commits/.test(item.aggregatedOutput ?? "")) return { kind: "invalid",
@@ -456,7 +487,7 @@ export class AppServerCloudTransport implements CloudTransport {
       if (!turnId) { context.reason = "Cloud task submission returned no turn identity"; return { kind: "invalid" }; }
       context.phase = "missing receipt"; context.reason = "Cloud task ended without an exact command receipt";
       while (this.clock.now() < until && !signal?.aborted) {
-        const verdict = await this.commandVerdict(rpc, threadId, turnId, command);
+        const verdict = await this.commandVerdict(rpc, threadId, turnId, command, job);
         if (verdict) return verdict;
         const turn = await readTurn(rpc, threadId, turnId);
         if (turn && ["completed", "failed", "interrupted"].includes(turn.status)) {
@@ -489,7 +520,7 @@ export class AppServerCloudTransport implements CloudTransport {
         }
       }
       let verdict: CloudResult | undefined;
-      try { verdict = await this.commandVerdict(rpc, threadId, turnId, command); }
+      try { verdict = await this.commandVerdict(rpc, threadId, turnId, command, job); }
       catch (error) {
         if (!timedOut) throw error;
         return await this.expiredAfterFailure(error, context, threadId, turnId, command, interruptRequested);

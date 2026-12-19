@@ -1,3 +1,4 @@
+import { bridgeShim, secureExecEnter } from "./dockerBridge.fixture";
 import { expect, spyOn, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
@@ -5,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { resolveCopilotBinary } from "@/lib/agent/cli";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { codexHostColumns, claudeHostColumns, copilotHostColumns } from "./registry";
@@ -586,30 +588,43 @@ test.skipIf(process.platform !== "linux")("a pane without python3 or without Bub
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-const ENTER_HOST = 'nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="\\$uid" --regid="\\$gid" --groups="\\$groups" --';
-
-/** The Dockerfile's host CLI shim, written into the fixture with its host
- * entry replaced by the fixture's own and, optionally, its python3 moved. */
-function bridgeShim(root: string, python = "/usr/bin/python3", engine = "/bin/sh"): string {
-  const bin = path.join(root, "bridge-bin"); fs.mkdirSync(bin, { recursive: true });
-  const source = fs.readFileSync(path.resolve("Dockerfile"), "utf8").match(/make_nsenter_shim\(\) \{[\s\S]*?\n\}/)![0];
-  for (const part of [ENTER_HOST, '"/usr/local/bin/$name"', "/usr/bin/python3"]) expect(source).toContain(part);
-  const fixture = source.replace(ENTER_HOST, '"\\$FIXTURE_ENTER"').replaceAll('"/usr/local/bin/$name"', `"${bin}/$name"`).replaceAll("/usr/bin/python3", python);
-  const made = spawnSync("bash", ["-c", `${fixture}\nmake_nsenter_shim engine '${engine.replaceAll("'", "'\\''")}'`], { encoding: "utf8" });
-  expect(made.status, made.stderr).toBe(0);
-  return path.join(bin, "engine");
-}
-
 const signalRuns = path.join(os.homedir(), ".cache/delegatus/signal-runs");
 
-/* The image's nsenter is setuid, so glibc starts it in secure-execution mode
- * and removes TMPDIR from its environment (glibc's unsecure variables). This
- * enter step does what that loader does, then runs the host side. */
-function secureExecEnter(root: string): string {
-  const enter = path.join(root, "secure-enter");
-  fs.writeFileSync(enter, `#!/bin/sh\nexec env -u TMPDIR "$@"\n`, { mode: 0o700 });
-  return enter;
-}
+test.skipIf(process.platform !== "linux").each(["direct", "shim"] as const)("a managed %s engine inherits one priority adjustment on signal fallback", async route => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "managed-priority-"));
+  try {
+    const marker = path.join(root, "weights");
+    const pinned = route === "shim" ? bridgeShim(root, "/usr/bin/python3", "/bin/sh", "copilot") : "/bin/sh";
+    const env = fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", LLV_COPILOT_BIN: pinned,
+      LLV_GATE_SLOT_LEASE: "fixture", LC_ALL: "C", FIXTURE_ENTER: secureExecEnter(root) });
+    const probe = 'ps -o ni= -p "$$" > "$1"; ionice -p "$$" >> "$1"';
+    const child = await spawnSignalSandbox(resolveCopilotBinary(env), ["-c", probe, "fixture", marker], { env });
+    expect(await exited(child)).toBe(0);
+    expect(signalBoundaryOff(child)?.reason).toContain("inherited gate slot");
+    expect(fs.readFileSync(marker, "utf8").trim().split("\n")).toEqual([
+      String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7",
+    ]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("Docker agent shims lower inherited CPU and disk priority before entering the host", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-priority-"));
+  try {
+    const env = fallbackEnv(root, { FIXTURE_ENTER: secureExecEnter(root), LC_ALL: "C" });
+    const probe = ["-c", 'ps -o ni= -p "$$"; ionice -p "$$"'];
+    const read = (name: string) => {
+      const shim = bridgeShim(root, "/usr/bin/python3", "/bin/sh", name);
+      const result = spawnSync(shim, probe, { env, encoding: "utf8", timeout: 5_000 });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim().split("\n").map(line => line.trim());
+    };
+    const [original] = read("bun");
+    expect(Number(original)).toBe(os.getPriority());
+    for (const agent of ["claude", "codex", "copilot", "agy"]) {
+      expect(read(agent)).toEqual([String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7"]);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test.skipIf(process.platform !== "linux")("the host shim carries a stage TMPDIR across the setuid nsenter to the engine", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-tmpdir-"));
@@ -718,7 +733,7 @@ test.skipIf(process.platform !== "linux" || !tempOutsideHome)("a bridged host wi
     const launched = await launchBridged(shim, fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: enter }), path.join(root, "engine"));
     expect(launched.codes).toEqual([0, 0, 0]);
     for (const child of [launched.structured, launched.socket, launched.headless]) {
-      expect(child.spawnargs[0]).toBe(shim);
+      expect(child.spawnargs).toContain(shim);
       expect(signalBoundaryOff(child)?.reason).toBe("required host dependency is missing: python3");
       expect(signalDomain(child)).toBeUndefined();
     }

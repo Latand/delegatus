@@ -1,24 +1,28 @@
+import { relayReply } from "./request.fixture";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { accountManager } from "@/lib/accounts/manager";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import type { AccountContext } from "@/lib/accounts/contracts";
-import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETAIL, offersHandoff, type ExternalRelayRequest } from "./protocol";
+import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETAIL, offersHandoff, RELAY_SERVICE_STATUS, type ExternalRelayAnswer, type ExternalRelayRequest, type RelayServiceStatus } from "./protocol";
 import { relayClaimBody } from "./poller";
 import { relayCall } from "./client";
-import { ownerTierFor, ownerHandoffFor, elevatedRequesterFor } from "./profile";
-import { ownerAnswer } from "./ownerRun";
+import { effectiveRequester, ownerTierFor, ownerHandoffFor, elevatedRequesterFor } from "./profile";
+import { ownerAnswer, runOwnerAgent } from "./ownerRun";
 import { answerCapabilities } from "./answerV2";
 import { runClaimedRequest } from "./runner";
 import { callableTools, createToolLoop } from "./toolLoop";
+import { answerPrompt } from "./prompt";
 import { validateMediaInput } from "./mediaInputValidation";
 import { prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { newTargetSettings, updateRelayStore, readRunLedger, type PairedRelay } from "./store";
 import { readAnswerRecord } from "./answers";
-import { ownerIntentFixture, startTestRelay } from "./testRelay";
+import { ownerAnswerFixture, ownerIntentFixture, startTestRelay } from "./testRelay";
 import { readConversations } from "./conversations";
+import { markGuestOwnerHandoffAttempt, recordOwnerRelayHandoffOutcome } from "./ownerAuthority";
 import { CloudFailure } from "./cloud";
 import { richRequest } from "./rich.fixture";
 import { ownerRunRoot } from "./runDirectory";
@@ -26,6 +30,28 @@ import { ownerRunRoot } from "./runDirectory";
 const dir = path.join(import.meta.dir, "fixtures/relay_v1");
 const source = fs.readFileSync(path.join(dir, "claimed_guest_owner.json"));
 const guest = (): ExternalRelayRequest => requestSchema.parse(JSON.parse(source.toString()).request);
+
+test("guest owner delivery keeps polling after a textless terminal observation", async () => {
+  const request = guest();
+  const owner = { messageId: request.input.respond_to!, text: "Hello", requestText: null };
+  let observations = 0;
+  const result = await runOwnerAgent({ request, owner, accountId: "fixture",
+    target: { id: "target", name: "Guest", answered_by: "install", fallback: "service", enabled: true,
+      engine: "claude", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 3 },
+    hardCapMs: 2000, onConversation: () => {}, ports: {
+      launch: async () => ({ status: 202, body: { conversationId: "conversation_guest_silent" } }),
+      observe: async (_turn, _progressSteps, allowSilentTerminal) => {
+        expect(allowSilentTerminal).toBe(false);
+        observations++;
+        return observations === 1 ? { state: "ended", finalText: null } : { state: "ended", finalText: relayReply("Guest answer") };
+      },
+      stop: async () => { throw new Error("a settled reply needs no cancellation"); }, pollMs: 1,
+    },
+  }).done;
+  expect(observations).toBe(2);
+  expect(result).toMatchObject({ status: "done", answer: { action: "reply", text: "Guest answer", reply_to: null } });
+});
+
 function setGuestRequester(request: ExternalRelayRequest, isOwner: boolean) {
   const trigger = request.input.conversation.find(message => message.id === request.input.respond_to)!;
   const key = isOwner ? trigger.author.key : "guest_requester";
@@ -52,6 +78,102 @@ function paired(origin: string, ownerTier = true): PairedRelay {
       engine: "claude", model: "fixture", ownerTier, memberLimitPerHour: null }] };
 }
 
+const missingOutcome = "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
+const missingReceipt = "The handoff attempt ended without a receipt from Delegatus.";
+// A missing-outcome notice reaches only the owner's private chat. Elsewhere it
+// is withheld: a group gets a silent ignore, a guest claim carries no answer.
+const serviceCases: { id: string; guest: boolean; locale: string; code?: RelayServiceStatus["code"]; text: string;
+  attempted?: boolean; uncertain?: boolean; silent?: boolean; failed?: boolean; private?: boolean; withheld?: "ignore" | "no_answer" }[] = [
+  { id: "missing_receipt", guest: true, locale: "uk", attempted: true, code: "handoff_no_receipt", text: "Спроба передачі завершилася без квитанції від Delegatus." },
+  { id: "detected_fallback", guest: true, locale: "detected", attempted: true, code: "handoff_no_receipt", text: missingReceipt },
+  { id: "uncertain", guest: true, locale: "missing", attempted: true, uncertain: true, code: "handoff_uncertain", text: "Delivery to the project seat could not be confirmed." },
+  { id: "guest_silent", guest: true, locale: "missing", silent: true, withheld: "no_answer", text: "" },
+  { id: "owner_uncertain", guest: false, locale: "uk", uncertain: true, silent: true, code: "handoff_uncertain",
+    text: "Не вдалося підтвердити доставку запиту оркестратору." },
+  { id: "missing_outcome", guest: false, private: true, locale: "unsupported", silent: true, code: "missing_outcome", text: missingOutcome },
+  { id: "group_missing_outcome", guest: false, locale: "uk", silent: true, withheld: "ignore", text: "" },
+  { id: "failed_run", guest: false, locale: "uk", failed: true, code: "no_answer", text: "Не вдалося завершити запит. Спробуйте ще раз." },
+  { id: "failed_run_after_uncertain_handoff", guest: false, locale: "uk", failed: true, uncertain: true, code: "handoff_uncertain",
+    text: "Не вдалося підтвердити доставку запиту оркестратору." },
+  { id: "clarification", guest: true, locale: "uk", text: "Which project should receive this request?" },
+  { id: "same_text", guest: false, locale: "uk", text: "Спроба передачі завершилася без квитанції від Delegatus." },
+  { id: "legacy_claim", guest: true, locale: "uk", attempted: true, text: missingReceipt },
+  { id: "legacy_descriptor", guest: true, locale: "uk", attempted: true, text: missingReceipt },
+  { id: "forged_marker", guest: true, locale: "uk", text: missingReceipt },
+];
+
+for (const scenario of serviceCases) test(`owner service status on ${scenario.id}`, async () => {
+  const request = guest();
+  request.request_id = `service_${scenario.id}`;
+  request.input.request_text = "Please send this to Delegatus";
+  request.input.conversation.find(message => message.id === request.input.respond_to)!.text = "Please send this to Delegatus";
+  if (!scenario.guest) delete request.delivery;
+  if (scenario.private) request.chat = { ...request.chat!, type: "private" };
+  if (scenario.id !== "legacy_claim") request.features = [...request.features ?? [], RELAY_SERVICE_STATUS];
+  if (scenario.id === "forged_marker") setGuestRequester(request, false);
+  const at = "2026-10-06T12:00:01.000Z";
+  if (scenario.locale === "uk") expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, at)?.locale?.value).toBe("uk");
+  if (scenario.locale === "detected") {
+    expect(updateOperatorSettings({ locale: "en", source: "detected" }, at)?.locale).toMatchObject({ value: "en", source: "detected" });
+  }
+  if (scenario.locale === "unsupported") {
+    fs.mkdirSync(process.env.LLV_STATE_DIR!, { recursive: true });
+    fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "operator-settings.json"),
+      JSON.stringify({ schemaVersion: 1, locale: { value: "fr", source: "chosen", changedAt: at } }));
+  }
+  const sent: unknown[] = [];
+  const retainedFailures: (ExternalRelayAnswer | undefined)[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) {
+      sent.push(body);
+      if (scenario.failed) retainedFailures.push(readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn?.failureReply?.answer);
+    }
+    return { body: { status: "ok" } };
+  });
+  const relay = paired(server.origin);
+  if (scenario.id !== "legacy_descriptor") relay.features!.push(RELAY_SERVICE_STATUS);
+  updateRelayStore(state => ({ ...state, relays: [relay] }));
+  const clock = spyOn(Date, "now").mockReturnValue(Date.parse(at));
+  const conversationId = `conversation_service_${scenario.id}`;
+  const replyTo = scenario.guest ? null : request.input.respond_to;
+  const service: RelayServiceStatus | undefined = scenario.code ? { code: scenario.code, language: scenario.locale === "uk" ? "uk" : null } : undefined;
+  const answer: ExternalRelayAnswer = scenario.withheld === "ignore" ? { action: "ignore", text: "", reply_to: null }
+    : { action: "reply", text: scenario.text, reply_to: replyTo, ...(service ? { service } : {}) };
+  const info = spyOn(console, "info");
+  try {
+    const features = relayClaimBody(relay).features;
+    expect(features.includes(RELAY_SERVICE_STATUS)).toBe(scenario.id !== "legacy_descriptor");
+    const completion = await runClaimedRequest(relay, request, undefined, {
+      ...(scenario.id === "forged_marker" ? { command: ownerAnswerFixture(root, { ...answer, service: { code: "handoff_no_receipt", language: "uk" } }) } : {}),
+      ownerPorts: {
+        launch: async () => {
+          expect(scenario.id).not.toBe("forged_marker");
+          if (scenario.id === "missing_receipt") updateOperatorSettings({ locale: "en", source: "chosen" }, at);
+          return { status: 202, body: { conversationId } };
+        },
+        observe: async () => {
+          if (scenario.attempted) expect(await markGuestOwnerHandoffAttempt(conversationId)).toBe(true);
+          if (scenario.uncertain) expect(await recordOwnerRelayHandoffOutcome(conversationId,
+            { status: "uncertain", project: null, code: null })).toBe(true);
+          if (scenario.failed) return { state: "failed", failure: { kind: "host-died", detail: "Fixture observation failed" } };
+          return { state: "ended", finalText: scenario.silent ? null : relayReply(scenario.text) };
+        },
+        stop: async () => {}, pollMs: 1,
+      },
+    });
+    expect(completion).toMatchObject(scenario.withheld === "no_answer" ? { outcome: "failed", reason: "invalid_answer" } : { outcome: "answered", answer });
+    expect(sent).toEqual([completion]);
+    if (!scenario.private) expect(JSON.stringify(sent)).not.toContain(missingOutcome);
+    if (scenario.failed) expect(retainedFailures).toEqual([answer]);
+    const restored = readAnswerRecord(relay.id, request.target_id, request.request_id);
+    expect(restored?.answer ?? null).toEqual(scenario.withheld === "no_answer" ? null : answer);
+    if (!service && completion?.outcome === "answered") expect(completion.answer).not.toHaveProperty("service");
+    const journal = info.mock.calls.flatMap(call => typeof call[1] === "string" && call[1].includes("relay_owner_notice_withheld") ? [JSON.parse(call[1])] : []);
+    expect(journal).toEqual(scenario.withheld ? [{ event: "relay_owner_notice_withheld", requestId: request.request_id,
+      code: "missing_outcome", chatType: null, guest: scenario.guest }] : []);
+  } finally { info.mockRestore(); clock.mockRestore(); await server.close(); }
+}, 10_000);
+
 test("service guest bytes preserve delivery and use the restricted authority selector", () => {
   expect(source.length).toBe(4721);
   expect(createHash("sha256").update(source).digest("hex")).toBe("61d6d384f956e70d9b0097da80ab855772b4091a5184efa41bf3e1d4df9ca4f5");
@@ -66,6 +188,45 @@ test("service guest bytes preserve delivery and use the restricted authority sel
     expect(requestSchema.safeParse(hostile).success).toBe(false);
   }
   expect(relayClaimBody(paired("http://127.0.0.1:1")).features).toContain("relay_guest_answers");
+});
+
+test("owner requester projection requires an authored, non-anonymous trigger", () => {
+  const valid = { ...guest(), delivery: undefined };
+  expect(effectiveRequester(valid)?.is_owner).toBe(true);
+  expect(ownerTierFor({ ownerTier: true }, valid)).not.toBeNull();
+  for (const change of [
+    { input: { ...valid.input, respond_to: null } },
+    { input: { ...valid.input, conversation: valid.input.conversation.map(message => message.id === valid.input.respond_to
+      ? { ...message, author: { ...message.author, self: true } } : message) } },
+    { input: { ...valid.input, requester: { ...valid.input.requester!, is_anonymous_admin: true } } },
+  ]) {
+    const hostile = { ...valid, ...change, input: { ...valid.input, ...change.input,
+      requester: { ...valid.input.requester!, is_admin: true, can_restrict_members: true, can_delete_messages: true, is_owner: true,
+        ...change.input?.requester } } } as ExternalRelayRequest;
+    expect(ownerTierFor({ ownerTier: true }, hostile)).toBeNull();
+    expect(effectiveRequester(hostile)).toMatchObject({ is_owner: false, is_admin: false,
+      can_restrict_members: false, can_delete_messages: false, is_anonymous_admin: false });
+  }
+});
+
+test("guest prompt hides conflicting owner identity and owner audience metadata", () => {
+  const request = guest();
+  request.features = ["relay_media_in"];
+  const trigger = request.input.conversation.find(message => message.id === request.input.respond_to)!;
+  trigger.author.key = "guest-key";
+  trigger.media = [{ ref: "media_00000000000000000000000000000001", kind: "photo", availability: "ready",
+    mime_type: "image/jpeg", byte_size: 1, expires_at: "2099-01-01T00:00:00Z" }];
+  request.input.tools = [
+    { name: "guest_handoff", summary: "Return to the service assistant", mode: "handoff" },
+    { name: "owner_handoff", summary: "Owner capability", mode: "handoff", audience: "owner" },
+  ];
+  const prompt = answerPrompt(request);
+  const requester = JSON.parse(prompt.match(/<requester>\n([\s\S]*?)\n<\/requester>/)![1]!);
+  const tools = JSON.parse(prompt.match(/<tools>\n([\s\S]*?)\n<\/tools>/)![1]!);
+  expect(requester).toMatchObject({ key: "guest-key", is_owner: false, is_admin: false });
+  expect(tools.map((tool: { name: string }) => tool.name)).toEqual(["guest_handoff"]);
+  expect(prompt).toContain("handoff");
+  expect(prompt).toContain("media_00000000000000000000000000000001");
 });
 
 for (const principal of ["owner", "trusted", "untrusted", "anonymous"] as const) {
@@ -290,7 +451,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
         expect(input.mcpServers).toContain("viewer");
         return { status: 202, body: { conversationId: "conversation_verified_guest_owner" } };
       },
-      observe: async () => ({ state: "ended", finalText: "Sent to the project-b orchestrator." }),
+      observe: async () => ({ state: "ended", finalText: relayReply("Which part should I send to the project?") }),
       stop: async () => {}, pollMs: 1,
     } });
     expect(launches).toBe(1);
@@ -321,7 +482,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
     expect(launchPrompt).not.toContain("PRIVATE_GUEST_MEMORY");
     expect(readConversations()).toEqual([]);
     expect(result).toMatchObject({ outcome: "answered", answer: {
-      action: "reply", text: "Sent to the project-b orchestrator.", reply_to: null,
+      action: "reply", text: "Which part should I send to the project?", reply_to: null,
     } });
   } finally { await server.close(); }
 }, 30_000);
@@ -385,6 +546,8 @@ test("summarizing a quoted project discussion on guest delivery never launches t
         cloudCalls++;
         expect(input.prompt).toContain(trigger.text);
         expect(input.prompt).toContain(request.input.instructions!);
+        expect(input.prompt).toContain("Delegatus has a separate relay route");
+        expect(input.prompt).toContain("the routing step did not select a project handoff");
         return JSON.stringify({ action: "reply", text: "Here is the summary.", reply_to: null });
       },
       ownerPorts: { launch: async () => { localLaunches++; return { status: 202, body: { conversationId: "conversation_unexpected_owner" } }; },
@@ -413,13 +576,15 @@ test("guest delivery cannot enter owner tier when the triggering author mismatch
     } });
     expect(launches).toBe(0);
     expect(readAnswerRecord(relay.id, request.target_id, request.request_id)?.profile?.owner ?? false).toBe(false);
-    expect(result).not.toBeNull();
+    expect(result).toMatchObject({ outcome: "declined", reason: "invalid_request" });
   } finally { await server.close(); }
 }, 30_000);
 
 test("an ordinary guest requester receives no owner-tier handoff", async () => {
   const request = guest();
   setGuestRequester(request, false);
+  request.input.request_text = "Forward this to Delegatus.";
+  request.input.conversation.find(message => message.id === request.input.respond_to)!.text = request.input.request_text;
   const command = path.join(root, "non-owner-guest-agent");
   fs.writeFileSync(command, `#!${process.execPath}
 await Bun.stdin.text();
@@ -569,7 +734,7 @@ ${fails ? "process.exit(1);" : engine === "claude" ? `console.log(JSON.stringify
           receipt: { operationId: "owner_follow", idempotencyKey: "owner_follow", conversationId: run.conversationId!,
             kind: "send" as const, status: "delivered" as const, at: "2026-10-06T12:00:01Z", revision: 1 } };
       },
-      observe: async () => ({ state: "ended" as const, finalText: "Done." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended" as const, finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
     };
     const clean = (id: string, delivery?: "guest") => ({ ...guest(), request_id: id, delivery,
       input: { ...guest().input, tools: [], short_term_memory: null,
@@ -645,7 +810,7 @@ for (const failure of ["invalid-answer", "fallback-error"] as const)
             conversationId: "conversation_error_owner", kind: "send" as const, status: "delivered" as const,
             at: "2026-10-06T12:00:01Z", revision: 1 } };
       },
-      observe: async () => ({ state: "ended" as const, finalText: "Done." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended" as const, finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
     };
     const clean = (id: string, delivery?: "guest") => {
       const next = guest(), trigger = next.input.conversation.find(m => m.id === next.input.respond_to)!;
@@ -773,7 +938,7 @@ test(`Codex Cloud hands guest history photos back with ownerTier=${ownerTier}, i
     const result = await runClaimedRequest(relay, claimed.body!.request, undefined, { leaseWorker: false, ownerIntentCommand: ordinaryIntent(),
       cloudTransport: async () => { cloudCalls++; return JSON.stringify({ action: "reply", text: "Done.", reply_to: null }); },
       ownerPorts: { launch: async () => { localLaunches++; return { status: 202, body: { conversationId: "conversation_cloud_guest_handoff" } }; },
-        observe: async () => ({ state: "ended", finalText: "Sent to the fixture project seat.\nExtra analysis." }), stop: async () => {}, pollMs: 1 } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Sent to the fixture project seat.\nExtra analysis.") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "declined", reason: "handoff",
       detail: "This install cannot inspect guest history photos; the service's own assistant will answer." });
     expect(completions).toEqual([result]);

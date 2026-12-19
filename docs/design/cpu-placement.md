@@ -16,8 +16,8 @@ user@<uid>.service
 ├─ app.slice
 │  └─ delegatus.service              production (until the installation files below are applied)
 └─ delegatus.slice
-   ├─ delegatus.service              production, CPUWeight=1000 (after the installation files)
-   └─ delegatus-agents.slice         memory budget for every agent (MemoryMax set at runtime)
+   ├─ delegatus.service              Viewer and runtime host, CPUWeight=1000, IOWeight=1000
+   └─ delegatus-agents.slice         CPUWeight=20, IOWeight=20, aggregate agent MemoryMax at runtime
       ├─ delegatus-agent-*.scope     operator hosts and tmux panes: CPUWeight=1000, no CPU ceiling
       ├─ delegatus-release-*.scope   release preparation: CPUWeight=1000, no CPU ceiling
       └─ delegatus-agents-work.slice CPUWeight=100, CPUQuota=75% of the online CPUs
@@ -28,8 +28,10 @@ user@<uid>.service
 
 The quota period is 20 ms throughout. On a 24-CPU machine the kernel reads a
 work scope as `cpu.max 60000 20000` and the work slice as `cpu.max 360000 20000`.
-Weights decide who runs when CPUs are contended; quotas are ceilings on average
-bandwidth. Neither bounds delivery latency on its own.
+Weights decide how siblings share contended resources. The 1000:20 weights
+give the serving unit priority over the entire agent branch. Work quotas are
+ceilings on average CPU bandwidth. These controls place no bound on delivery
+latency.
 
 The work slice is a child of `delegatus-agents.slice`, so the aggregate agent
 memory ceiling keeps covering work. Inside the agents branch one bounded work
@@ -129,7 +131,7 @@ stays a warning (`src/lib/runtime/platformLimit.ts`).
 
 | Setting | Default | Effect |
 |---|---|---|
-| `DELEGATUS_AGENT_CPU` | `auto` | `off` turns CPU placement off everywhere, including gates |
+| `DELEGATUS_AGENT_CPU` | `auto` | `off` skips agent CPU scopes and work quotas. Gates started through the user manager still run on the agents branch. |
 | `DELEGATUS_WORK_SCOPE_CPU_QUOTA` | `300` | percent of one CPU per work scope |
 | `DELEGATUS_WORK_CPU_QUOTA` | 75% of the machine's online CPUs, in whole CPUs | percent for the whole work slice |
 
@@ -760,15 +762,16 @@ The same final claim transaction rejects a drain observation if another caller
 admitted work during the check.
 
 Managed Linux stages supply the installed gate helper through a host-local Bun
-launcher in `LLV_GATE_BUN`. The launcher retains an explicit interpreter;
-without one it runs `bun` from the caller's `PATH`, as gate-slot does, so a
-host agent bridged from the image never receives the container-only
-interpreter. Ordinary hook commands resolve Bun through their own `PATH`.
-Check keys and Cloud check inputs read the interpreter the launcher recorded,
-never its per-release path, so routing neither refuses Cloud publication nor
-changes a check's reuse key across releases. Wrappers send
+launcher in `LLV_GATE_BUN`. Generation pins the absolute path of the explicit
+interpreter or the installation's Bun. For host agents it resolves host Bun
+before leaving the image, skipping the namespace shim and other launchers.
+The launcher refuses a target on its own inode or a second entry in the same
+process. Ordinary hook commands resolve Bun through their own `PATH`.
+The `interpreter` file records only the caller's explicit choice, so a local
+default stays out of Cloud inputs and check keys across releases. Wrappers send
 both readiness and final claim through the installed helper, including from
-older checkouts. Each new engine launch receives this routing automatically.
+older checkouts. Other modes, including `--reuse-slot`, keep the checkout's
+helper and broker protocol. Each new engine launch receives this routing automatically.
 An already-running waiter keeps its launch environment and completes under the
 helper it started with. Slotless wrappers retain their original claim format.
 Wrappers from #3353 up to #4174 pass their queue start after
@@ -796,12 +799,23 @@ admission keeps its own queue order.
 `LLV_GATE_LOCK_DIR` overrides the directory, and the hooks pass the shared
 directory into their isolated environment.
 
-## Installation files (written by the operator, applied at a quiet moment)
+## Persistent service priority
 
-`bin/install-cpu-placement.mjs` writes three files into
-`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`. It writes files only and
-prints the steps that apply them. With `--memory-high` it also writes the
-service's soft memory ceiling ([resource limits](../agent-resource-limits.md)):
+`delegatus service install` writes the profiles into the user manager's
+persistent configuration. The approved checkout deploy applies them before
+publication. The launcher reconciles them when starting in `delegatus.service`
+and before an in-process serving restart. A custom persistent user service
+receives the same weights after the launcher verifies that the unit starts
+this installation or owns its launcher process. Applying a release reloads the manager
+if the drop-ins change or are absent from its loaded state. This step leaves
+restart and relocation to the lifecycle procedure.
+
+`bin/install-cpu-placement.mjs` also supports a files-only install in
+`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`. It provides a base unit for
+`delegatus-agents.slice` so the manager can load its drop-in while idle. It
+upgrades the stock legacy CPU-only drop-ins. Custom files remain in place for
+the operator to reconcile. With `--memory-high` it writes the service's soft
+memory ceiling ([resource limits](../agent-resource-limits.md)).
 
 `delegatus.service.d/cpu.conf`
 
@@ -810,6 +824,8 @@ service's soft memory ceiling ([resource limits](../agent-resource-limits.md)):
 Slice=delegatus.slice
 CPUAccounting=yes
 CPUWeight=1000
+IOAccounting=yes
+IOWeight=1000
 ```
 
 `delegatus-agents.slice.d/cpu.conf`
@@ -817,7 +833,9 @@ CPUWeight=1000
 ```ini
 [Slice]
 CPUAccounting=yes
-CPUWeight=100
+CPUWeight=20
+IOAccounting=yes
+IOWeight=20
 ```
 
 `delegatus-agents-work.slice` (the quota is computed from the CPU count)
@@ -856,16 +874,73 @@ systemctl --user daemon-reload
 )
 # ControlGroup must end in delegatus.slice/delegatus.service. Slice alone reads the
 # configuration.
-systemctl --user show delegatus.service -p Slice -p ControlGroup -p CPUWeight
+systemctl --user show -p CPUWeight,IOWeight delegatus.service delegatus-agents.slice
 systemctl --user show delegatus-agents-work.slice -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec
 systemd-cgls --user-unit delegatus.slice
 cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/delegatus.slice/cgroup.subtree_control
 ```
 
-Production and the agents branch then share `delegatus.slice`, which makes the
-1000:100 weights a real comparison. No root is needed. None of these files has
-been applied on the incident machine; moving the running service waits for the
-operator.
+The approved deploy records both units' configured and effective weights.
+System reads the kernel values, so a missing controller or wrong weight raises
+a warning even if the manager accepted the settings. With BFQ, systemd v255
+maps `IOWeight=1000` to `io.bfq.weight=181` and `IOWeight=20` to
+`io.bfq.weight=20`; deploy, launcher and System apply that same mapping when
+checking the policy. System labels the observed BFQ weight in its native units, including when the value differs. The administrator must
+delegate `io` to the per-user systemd manager and allow it through ancestor
+slices for I/O weights to take effect. The kernel and backing device scheduler
+also determine whether I/O weights control the workload. After the approved
+switch, compare both units with the `systemctl show` command above and check
+`cpu.weight` and `io.weight` in their reported cgroups. Confirm Viewer
+responsiveness while existing agent work saturates the machine.
+
+The previous checkout deploy only read CPU properties and validated the effective
+Viewer CPU weight. The separate installer was a files-only command and required
+activation by the operator. A read-only observation on 2026-11-30 at 12:40 UTC
+showed `CPUWeight=1000` and `IOWeight=1000` for `delegatus.service` and
+`CPUWeight=20` and `IOWeight=20` for `delegatus-agents.slice`. Both had runtime
+CPU and I/O overrides and `NeedDaemonReload=yes`. The old persistent files had
+CPU weights 1000 and 100 and omitted I/O weights. The kernel CPU weights were
+1000 and 20. Both `io.weight` files were absent and the user manager's delegated
+controllers were `cpu memory pids`. The observation cannot recover the loaded
+settings before the runtime overrides.
+
+At 13:01 UTC, a CPU scope fixture's cleanup triggered a user-manager reload.
+The agent slice's old `cpu.conf` was read after the runtime CPU drop-in.
+At 13:11 UTC, `systemctl show` and the kernel both reported CPU weight 100
+for the agent slice while its runtime file still contained 20. The fixture
+now removes its private overrides without a manager reload. The production
+writer replaces the old CPU-only file, so future reloads read the required
+weight from persistent configuration.
+
+For Docker, the managed serving containers use elevated CPU shares and block
+I/O weights. The Compose testing container requests lower CPU and I/O weights.
+The Docker engine and cgroup driver translate those values into host controls.
+On a rootful systemd Docker host, the managed Viewer and runtime host run in
+Docker scopes directly under `user.slice`. Each scope competes there with
+`user-<uid>.slice`, which contains the user manager and its transient gate
+services. The test container uses the same parent. The containers use a private
+cgroup namespace, which an in-container portable gate inherits. System reads
+the two sibling branches through a short-lived reader in the host mount and
+cgroup namespaces, running with the serving user’s credentials. The
+resources API records each serving controller's membership and the gate
+branch's CPU and I/O readings in `servicePriority.gateComparison`. A missing
+sibling reading, different parent, or equal or higher gate weight raises the
+priority warning. On hybrid hosts each controller uses its own membership and
+mount. Docker's v2 disk reading uses BFQ when present.
+
+Entering host namespaces preserves the calling process's cgroup. A managed
+Docker engine launch applies a nice increment of 10 and best-effort I/O
+priority 7 before starting the pinned executable or host shim. The provider
+relay and its engine inherit that policy through signal-boundary fallback.
+Standalone engine shims apply the same priority on direct invocation.
+Separate agent slice weights are visible on systemd installations.
+
+macOS and Windows lack the Linux controller hierarchy. macOS launchd installs
+already request `ProcessType=Interactive` for the launcher. Delegatus does not
+apply per-agent process priority classes on macOS or Windows, so the two
+platforms have no equivalent CPU and disk weights. A nice value or Windows
+priority class affects individual processes. It cannot reserve a share for
+the Viewer against the combined load of all agents and independent gates.
 
 Runtime values are a separate matter. Once a checkout carries this change, every
 gate it runs creates `delegatus-agents-work.slice` at runtime and sets
@@ -875,7 +950,7 @@ user manager restarts, and production stays where it is. While this change was
 built, pre-push gates of its own lane set those values on the incident
 machine's live work slice, the last time on 2026-10-07 at 00:26 UTC. The slice
 held no process; the three drop-ins were removed with
-`systemctl --user revert delegatus-agents-work.slice` and the empty slice was
+`systemctl --user revert --no-reload delegatus-agents-work.slice` and the empty slice was
 stopped. The production unit was not touched.
 
 ## Optional, root only: dedicated CPUs for production
@@ -941,7 +1016,8 @@ removes it afterwards:
 ```sh
 export LLV_GATE_SLICE=llvcputestgate$$.slice
 bash scripts/gate-slot.sh bun test ./scripts/gate-slot.test.ts   # and git push, which runs the hooks
-systemctl --user revert "$LLV_GATE_SLICE"; systemctl --user stop "$LLV_GATE_SLICE"
+# Remove only this fixture's drop-ins without reloading the live user manager.
+systemctl --user revert --no-reload "$LLV_GATE_SLICE"; systemctl --user stop "$LLV_GATE_SLICE"
 # The live work slice must still read inactive with no drop-ins:
 systemctl --user show delegatus-agents-work.slice -p ActiveState -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec -p DropInPaths
 ```

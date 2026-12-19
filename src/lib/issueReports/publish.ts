@@ -15,13 +15,18 @@ export interface IssueReportPublisher {
 /** The address of an issue that already carries this exact title and body, or
     null when none was found. Not finding one proves nothing. */
 export interface IssueReportFinder {
-  (report: { title: string; body: string }, repository: string): Promise<string | null>;
+  (report: { title: string; body: string }, repository: string, exactText?: boolean): Promise<string | null>;
 }
 
 /** `owner/name` of the repository Delegatus itself is developed in, from the
     remote its own manifest names. Null when that is no GitHub repository. */
 export function delegatusIssueRepository(manifestRemote: string, configured = process.env.LLV_VIEWER_CANONICAL_REMOTE): string | null {
   return githubRepositoryOfRemote(configured?.trim() || manifestRemote.trim());
+}
+
+export function reportIssueUrl(url: string, repository: string): boolean {
+  const prefix = `https://github.com/${repository.toLowerCase()}/issues/`;
+  return url.toLowerCase().startsWith(prefix) && /^[1-9]\d*$/.test(url.slice(prefix.length));
 }
 
 /**
@@ -40,8 +45,8 @@ export function issueReportPublisher(options: { writer?: ForgeAppWriter; source?
     forgeAppWriter(cwd, PUBLISH_TIMEOUT_MS, { source, tokens: new ForgeAppTokenSource((repository) => mintForgeAppToken(repository, source, "issues")) }),
   );
   return async (report, repository) => {
-    const stdout = await writer(["issue", "create", "--repo", repository, "--title", report.title, "--body", report.body], repository);
-    const url = stdout.split(/\s+/).find((part) => /^https:\/\/\S+\/issues\/\d+$/.test(part));
+    const stdout = await writer(["issue", "create", "--repo", `github.com/${repository}`, "--title", report.title, "--body", report.body], repository);
+    const url = stdout.split(/\s+/).find((part) => reportIssueUrl(part, repository));
     if (!url) throw new Error("the forge accepted the command and answered no issue URL");
     return url;
   };
@@ -60,16 +65,17 @@ export function issueReportFinder(options: { run?: (args: string[]) => Promise<s
   const cwd = process.cwd();
   const run = options.run ?? (async (args: string[]) =>
     (await execFileAsync("gh", args, { cwd, timeout: PUBLISH_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { ...source, GH_PROMPT_DISABLED: "1" } })).stdout);
-  return async (report, repository) => {
+  return async (report, repository, exactText = false) => {
+    const matches = exactText ? (left: string, right: string) => left === right : sameText;
     const stdout = await run([
-      "issue", "list", "--repo", repository, "--state", "all", "--limit", "30",
+      "issue", "list", "--repo", `github.com/${repository}`, "--state", "all", "--limit", "30",
       "--search", `"${report.title.replace(/"/g, " ")}" in:title`, "--json", "url,title,body",
     ]);
     const rows = JSON.parse(stdout) as unknown;
     if (!Array.isArray(rows)) return null;
     for (const row of rows as { url?: unknown; title?: unknown; body?: unknown }[]) {
-      if (typeof row.url === "string" && typeof row.title === "string" && typeof row.body === "string"
-        && sameText(row.title, report.title) && sameText(row.body, report.body)) return row.url;
+      if (typeof row.url === "string" && reportIssueUrl(row.url, repository) && typeof row.title === "string" && typeof row.body === "string"
+        && matches(row.title, report.title) && matches(row.body, report.body)) return row.url;
     }
     return null;
   };

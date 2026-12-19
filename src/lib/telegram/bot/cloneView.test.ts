@@ -5,7 +5,7 @@ import type { CloneRoute } from "@/lib/externalRelay/cloneDirectory";
 import { cloneChatView } from "./clone";
 
 const relay = clonePairing("http://127.0.0.1:1");
-const route = (extra: Partial<CloneRoute> = {}): CloneRoute => ({ id: "route", relay, targetId: "fixture-clone", name: "Report clone", ...extra });
+const route = (extra: Partial<CloneRoute> = {}): CloneRoute => ({ id: "route", relay, targetId: "fixture-clone", chatId: "-1000000000101", name: "Report clone", ...extra });
 
 test("a text-only clone reads as a clone of its relay", () => {
   expect(cloneChatView(route())).toMatchObject({ name: "Report clone", clone: { relay: "Fixture relay" }, canPost: true });

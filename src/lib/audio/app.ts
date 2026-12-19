@@ -4,12 +4,16 @@ import { primeAudio, sharedAudioContext } from "@/lib/chime";
 import { documentHidden, phoneClassDevice } from "@/lib/client/hiddenTraffic";
 
 import { clearSoundCaptions, pushSoundCaption } from "./captions";
-import { createAmbientLoop, type AmbientLoop, type LoopTransport, type Speaker } from "./ambientLoop";
-import { createCuePlayer, type CueContext, type CueOutcome, type CuePlayer } from "./cuePlayer";
+import { createAmbientLoop, CUE_DUCK, loopGain, SPEECH_DUCK, type AmbientLoop, type LoopTransport, type Speaker } from "./ambientLoop";
+import { createCuePlayer, type CallTonesRequest, type CueContext, type CueOutcome, type CuePlayer, type CueTransport } from "./cuePlayer";
+import type { LaneTimers } from "./eventLane";
 import { typingAssetAll, type CueRequest } from "./cues";
 import { createFocusOwner, watchFocusOwner, type FocusOwner } from "./focusOwner";
+import { createLockScreenBed, watchLockScreenBed, type LockScreenBed } from "./lockScreenBed";
 import { AMBIENT_LOOP_ASSET, ambientLoopConfigured } from "./loopAsset";
+import { createMediaElementLoopTransport, type MediaElementClock, type MediaElementLike, type MediaElementLoopTransport } from "./mediaElementLoop";
 import { audioPrefs, subscribeAudioPrefs } from "./prefs";
+import { encodeWav, type PcmSource } from "./wavEncode";
 import { createWebAudioTransports, type AudioContextLike } from "./webAudioTransport";
 
 /**
@@ -41,6 +45,8 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retries = 0;
 let prefsWatched = false;
 let loopTransport: LoopTransport | null = null;
+let cueTransport: CueTransport | null = null;
+let cueTimers: LaneTimers | undefined;
 let voiceSettlePending = false;
 const voiceOwners = new Set<unknown>();
 /** Who each mounted surface last reported talking, in the order they took the
@@ -89,6 +95,152 @@ export function ambientLoop(): AmbientLoop {
 }
 
 /**
+ * Whether this is a device that silences Web Audio under the lock screen while
+ * a media element plays on: iPhone, iPod and iPad, including an iPad that
+ * reports itself as a Mac. Everywhere else the bed stays on Web Audio alone.
+ */
+export function lockScreenAudioDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  if (/iP(hone|od|ad)/.test(navigator.userAgent ?? "")) return true;
+  return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
+/** What a test may replace under the lock screen; everything else is the real thing. */
+interface LockScreenSeam {
+  hidden: () => boolean;
+  /** A ready-made transport; without one the real transport is built on the rest of the seam. */
+  element?: MediaElementLoopTransport;
+  createElement?: () => MediaElementLike | null;
+  clock?: MediaElementClock;
+  /** The decoded track, in place of the Web Audio graph's. */
+  decoded?: (src: string) => Partial<PcmSource> | null;
+  now?: () => number;
+}
+
+let lockScreenOverride: LockScreenSeam | null = null;
+let lockScreen: LockScreenBed | null = null;
+let lockScreenLoop: AmbientLoop | null = null;
+let elementTransport: MediaElementLoopTransport | null = null;
+/** The ladder's level copies of the track, as made for one resting level. */
+let baked: { src: string; key: string; urls: readonly string[]; at: number } | null = null;
+/** Copies of a replaced ladder, kept until the elements have moved off them. */
+const staleBaked = new Set<string>();
+let rebakeTimer: (() => void) | null = null;
+/** A slider drag is a stream of level changes; re-encode the track at most this often. */
+const REBAKE_INTERVAL_MS = 750;
+/**
+ * The rungs a phone whose element ignores `volume` ducks and fades between, as
+ * fractions of the resting level: resting, the priority-cue duck, the speech
+ * duck, and one more step so a fade-out ends on a whisper rather than a duck.
+ */
+const LOCKED_VOLUME_RUNGS = [1, CUE_DUCK, SPEECH_DUCK, 0.1] as const;
+
+/** The track once per gain, as sources a locked-volume element can play. */
+function bakedSources(src: string, gains: readonly number[]): readonly string[] | null {
+  const now = lockScreenOverride?.now ?? Date.now;
+  const levels = gains.map((gain) => Math.round(gain * 10_000) / 10_000);
+  const key = levels.join(",");
+  if (baked && baked.src === src && baked.key === key) return baked.urls;
+  if (baked && baked.src === src && now() - baked.at < REBAKE_INTERVAL_MS) {
+    /* Keep the last copies for now and come back for the level the drag settles on. */
+    if (rebakeTimer === null) {
+      const settle = () => {
+        rebakeTimer = null;
+        lockScreenBed()?.sync();
+      };
+      const seam = lockScreenOverride?.clock;
+      if (seam) {
+        const handle = seam.schedule(settle, REBAKE_INTERVAL_MS);
+        rebakeTimer = () => seam.cancel(handle);
+      } else {
+        const handle = setTimeout(settle, REBAKE_INTERVAL_MS);
+        rebakeTimer = () => clearTimeout(handle);
+      }
+    }
+    return baked.urls;
+  }
+  const decoded = lockScreenOverride?.decoded ? lockScreenOverride.decoded(src) : (transports.decoded(src) as unknown as Partial<PcmSource> | null);
+  if (!decoded || typeof decoded.getChannelData !== "function" || typeof URL === "undefined" || typeof Blob === "undefined") return null;
+  const urls: string[] = [];
+  try {
+    for (const level of levels) urls.push(URL.createObjectURL(new Blob([encodeWav(decoded as PcmSource, level)], { type: "audio/wav" })));
+  } catch {
+    for (const url of urls) URL.revokeObjectURL(url);
+    return null;
+  }
+  /* The elements still play the old copies; they let go when they move. */
+  if (baked) for (const url of baked.urls) staleBaked.add(url);
+  baked = { src, key, urls, at: now() };
+  return urls;
+}
+
+/** An element moved off `source`: a replaced copy can be freed now. */
+function releaseBaked(source: string): void {
+  if (staleBaked.delete(source)) URL.revokeObjectURL(source);
+}
+
+function realElementTransport(): MediaElementLoopTransport {
+  elementTransport ??= createMediaElementLoopTransport({
+    createElement:
+      lockScreenOverride?.createElement ?? (() => (typeof document === "undefined" ? null : (document.createElement("audio") as unknown as MediaElementLike))),
+    clock: lockScreenOverride?.clock ?? {
+      now: () => (typeof performance !== "undefined" ? performance.now() : Date.now()),
+      schedule: (run, ms) => setTimeout(run, ms) as unknown as number,
+      cancel: (handle) => clearTimeout(handle),
+    },
+    restingGain: () => loopGain(audioPrefs().loopVolume),
+    levelRungs: LOCKED_VOLUME_RUNGS,
+    restingSources: bakedSources,
+    released: releaseBaked,
+  });
+  return elementTransport;
+}
+
+/** The lock-screen hand-over for this tab, or `null` on a device that needs none. */
+function lockScreenBed(): LockScreenBed | null {
+  if (!ambientLoopConfigured(AMBIENT_LOOP_ASSET)) return null;
+  const bed = ambientLoop();
+  if (lockScreen && lockScreenLoop === bed) return lockScreen;
+  lockScreen?.dispose();
+  lockScreen = null;
+  lockScreenLoop = null;
+  /* A test bed on a fake transport gets a lock screen only when it asks for one. */
+  if (loopTransport && !lockScreenOverride) return null;
+  if (!lockScreenOverride && !lockScreenAudioDevice()) return null;
+  const front = bed.transport();
+  lockScreen = createLockScreenBed({
+    bed,
+    front,
+    element: lockScreenOverride?.element ?? realElementTransport(),
+    asset: AMBIENT_LOOP_ASSET as string,
+    hidden: lockScreenOverride?.hidden ?? documentHidden,
+    inCall: () => voiceOwners.size > 0,
+    schedule: (run, ms) => setTimeout(run, ms) as unknown as number,
+    cancel: (handle) => clearTimeout(handle),
+  });
+  lockScreenLoop = bed;
+  return lockScreen;
+}
+
+/** Test seam: give the bed a lock screen on a fake element and a fake visibility. */
+export function configureLockScreenForTests(options: LockScreenSeam | null): void {
+  lockScreen?.dispose();
+  lockScreen = null;
+  lockScreenLoop = null;
+  elementTransport = null;
+  baked = null;
+  staleBaked.clear();
+  rebakeTimer?.();
+  rebakeTimer = null;
+  lockScreenOverride = options;
+}
+
+/** A page-lifecycle event reached this tab: the bed may need to move or replay. */
+export function ambientLifecycle(): void {
+  lockScreenBed()?.lifecycle();
+}
+
+/**
  * Test seam: run the bed on a fake transport.
  *
  * The ownership rules that decide when the bed starts and stops live HERE, above
@@ -134,7 +286,8 @@ function cueContext(): CueContext {
 
 export function cuePlayer(): CuePlayer {
   player ??= createCuePlayer({
-    transport: transports.cues,
+    transport: cueTransport ?? transports.cues,
+    timers: cueTimers,
     prefs: audioPrefs,
     context: cueContext,
     /* S6 and S7 duck the opt-in music bed. */
@@ -142,8 +295,45 @@ export function cuePlayer(): CuePlayer {
     /* The caption of each event sound that really started (docs/design/sound-captions.md). */
     onPlayed: (sound, batch, captions) => pushSoundCaption({ sound, batch, captions }),
   });
+  /* A voice that was already audible when the player was first built holds it too. */
+  if (voiceAudible()) player.setSpeaking(true);
   watchPrefs();
   return player;
+}
+
+/**
+ * Play one of the voice companion's call sounds (connect, disconnect, timer,
+ * tick, give-up) on the tab's shared audio graph, at once. The master sound
+ * switch governs it; the event lane's rules do not.
+ */
+export function playCallTones(request: CallTonesRequest): CueOutcome {
+  return cuePlayer().playTones(request);
+}
+
+/** Wake the shared audio graph on the Talk tap, the user activation the browser needs. */
+export function prepareCallAudio(): void {
+  try {
+    const audio = sharedAudioContext();
+    if (audio && audio.state !== "running") void audio.resume().catch(() => undefined);
+  } catch { /* a locked graph is the normal case before a gesture */ }
+  /* The same tap unlocks the element that carries the bed through a lock. */
+  primeLockScreen();
+}
+
+/** Prime the lock-screen element; a refusal is tried again on the next gesture. */
+function primeLockScreen(): void {
+  try {
+    void lockScreenBed()?.prime().catch(() => undefined);
+  } catch { /* the next gesture primes it */ }
+}
+
+/** Someone is talking in a connected call: event sounds wait. */
+function voiceAudible(): boolean {
+  return voiceOwners.size > 0 && speakingOwners.size > 0;
+}
+
+function syncLaneHold(): void {
+  player?.setSpeaking(voiceAudible());
 }
 
 /** Play one cue for one logical event. Safe to call from anywhere, any number
@@ -161,6 +351,7 @@ export function playCue(request: CueRequest): CueOutcome {
 export function ensureAmbientLoop(): void {
   const bed = ambientLoop();
   bed.refresh();
+  lockScreenBed()?.sync();
   if (retryTimer !== null) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -206,6 +397,7 @@ export function setVoiceConnected(owner: unknown, connected: boolean): void {
     speakingOwners.delete(owner);
   }
   retries = 0;
+  syncLaneHold();
   if (voiceOwners.size > 0) {
     settleVoiceConnection();
     return;
@@ -244,6 +436,8 @@ export function setVoiceSpeaking(owner: unknown, speaker: Speaker | null): void 
   speakingOwners.delete(owner);
   if (speaker) speakingOwners.set(owner, speaker);
   ambientLoop().setSpeaking(voiceOwners.size > 0 ? currentSpeaker() : null);
+  /* The event lane takes the same signal: no earcon over a voice, and 300 ms after it. */
+  syncLaneHold();
 }
 
 /**
@@ -259,6 +453,7 @@ export function unlockAudioOnGesture(): () => void {
   if (typeof window === "undefined") return stopPriming;
   const unlock = () => {
     transports.warm(typingAssetAll());
+    primeLockScreen();
     /* A device that has already opted in gets its bed the moment it is allowed
        one — the gesture is the last thing standing between the two. Music in the
        Viewer is wanted from the first paint, so the retry budget may well have
@@ -269,16 +464,35 @@ export function unlockAudioOnGesture(): () => void {
   };
   window.addEventListener("pointerdown", unlock, { passive: true });
   window.addEventListener("keydown", unlock);
+  const stopLifecycle = lockScreenAudioDevice() && typeof document !== "undefined"
+    ? watchLockScreenBed(ambientLifecycle, window, document, audioSessionTarget())
+    : () => undefined;
   return () => {
     stopPriming();
+    stopLifecycle();
     window.removeEventListener("pointerdown", unlock);
     window.removeEventListener("keydown", unlock);
   };
 }
 
+/** Safari's `navigator.audioSession`, which reports interruptions; absent elsewhere. */
+function audioSessionTarget(): EventTarget | null {
+  if (typeof navigator === "undefined") return null;
+  const session = (navigator as Navigator & { audioSession?: unknown }).audioSession;
+  return session && typeof (session as EventTarget).addEventListener === "function" ? (session as EventTarget) : null;
+}
+
 /** Whether the loop controls belong on screen at all. */
 export function ambientLoopAvailable(): boolean {
   return ambientLoopConfigured();
+}
+
+/** Test seam: play cues and call sounds on a fake transport, optionally on a fake clock. `null` restores the real Web Audio backend and real timers. */
+export function configureCueTransportForTests(transport: CueTransport | null, timers?: LaneTimers): void {
+  cueTransport = transport;
+  cueTimers = transport ? timers : undefined;
+  player?.reset();
+  player = null;
 }
 
 /** Test/teardown seam. */
@@ -288,6 +502,17 @@ export function resetAppAudioForTests(): void {
   eventTab = null;
   loop = null;
   loopTransport = null;
+  lockScreen?.dispose();
+  lockScreen = null;
+  lockScreenLoop = null;
+  lockScreenOverride = null;
+  rebakeTimer?.();
+  rebakeTimer = null;
+  baked = null;
+  staleBaked.clear();
+  elementTransport = null;
+  cueTransport = null;
+  cueTimers = undefined;
   prefsWatched = false;
   voiceSettlePending = false;
   voiceOwners.clear();

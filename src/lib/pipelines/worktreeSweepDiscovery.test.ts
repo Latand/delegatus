@@ -99,6 +99,21 @@ for (const change of ["membership", "head", "ref", "lock", "inputs", "during-rea
     expect(calls).toBe(2);
   });
 
+test("memory pressure can pause either discovery stamp walk", async () => {
+  const { repo } = fixture();
+  const cache = new WorktreeSweepDiscovery();
+  const load = async (observe: (roots: readonly string[]) => void): Promise<SweepInventory> => {
+    observe([repo]); return [{ root: repo, listed: [] }];
+  };
+  let initialChecks = 0;
+  await expect(cache.read([repo], false, load, () => ++initialChecks > 1)).rejects.toMatchObject({ reason: "memory" });
+  expect(initialChecks).toBe(2);
+  await cache.read([repo], false, load);
+  let continuationChecks = 0;
+  await expect(cache.read([repo], true, load, () => ++continuationChecks > 0)).rejects.toMatchObject({ reason: "memory" });
+  expect(continuationChecks).toBe(1);
+});
+
 test("candidate caches watch only checkout roots and release every observer", () => {
   const { directory } = fixture();
   let live = 0;

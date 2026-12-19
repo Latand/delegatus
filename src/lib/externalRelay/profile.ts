@@ -1,5 +1,5 @@
 import { ownerRequesterTrigger, requesterTrigger, type ExternalRelayRequest, type ExternalRelayRequester } from "./protocol";
-import type { PairedRelay, RelayTargetSettings } from "./store";
+import { readRelayStore, type PairedRelay, type RelayTargetSettings } from "./store";
 import type { OwnerBridgeContext } from "./ownerBridgeContext";
 import { bindRequesterEntry, canonicalRelayProject, requesterEntries, type RelayRunEntry } from "./trustedRequesters";
 import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
@@ -11,7 +11,21 @@ import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
  */
 export type RelayAnswerProfile = { webSearch: boolean; pageRead?: boolean; owner?: true; prototype?: string };
 
-export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; entry?: RelayRunEntry };
+export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; entry?: RelayRunEntry; forward?: import("./ownerForward").OwnerForward;
+  /** Captured from operator settings for a verified owner claim. Null means no supported setting was available. */
+  serviceLanguage?: import("./protocol").RelayServiceStatus["language"];
+};
+/** Keep prompt and chain identity tied to the author of the message being answered. */
+export function effectiveRequester(request: ExternalRelayRequest): ExternalRelayRequest["input"]["requester"] {
+  const requester = request.input.requester;
+  const trigger = request.input.respond_to && request.input.conversation.find(message => message.id === request.input.respond_to);
+  if (!requester) return requester;
+  const member = (key: string) => ({ ...requester, key, is_admin: false, can_restrict_members: false,
+    can_delete_messages: false, is_owner: false, is_anonymous_admin: false });
+  if (!trigger || trigger.author.self) return member(requester.key);
+  if (!requesterTrigger(request.input) || requester.is_owner && !ownerRequesterTrigger(request.input)) return member(trigger.author.key);
+  return requester;
+}
 /** A verified Telegram private owner destination must match the paired user.
  * Group destinations and opaque requester keys carry no comparable user ID. */
 export function ownerBindingRefusal(relay: Pick<PairedRelay, "owner">, request: ExternalRelayRequest): string | null {
@@ -59,6 +73,20 @@ export function elevatedRequesterFor(relay: PairedRelay, target: RelayTargetSett
     entry, source: matched.source,
     instruction: { messageId: message.id, text: message.text, requestText: request.input.request_text, entry },
   };
+}
+
+/** Fixed handoffs have no agent turn to carry authority. Bind them directly to
+ * the current pairing, target, verified trigger, and owner-tier entry. */
+export function liveOwnerEntry(relay: PairedRelay, request: ExternalRelayRequest): string | null {
+  if (!ownerRequesterTrigger(request.input)) return null;
+  const { relays } = readRelayStore();
+  const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
+  const target = paired?.targets.find(item => item.id === request.target_id);
+  if (!paired || !target || ownerBindingRefusal(paired, request)) return null;
+  const entry = request.delivery === "guest"
+    ? ownerHandoffFor(paired, target, request, relays)?.entry
+    : elevatedRequesterFor(paired, target, request, relays)?.entry;
+  return entry?.tier === "owner" ? entry.id : null;
 }
 export function answerProfileFor(
   _requester: ExternalRelayRequester | null | undefined,

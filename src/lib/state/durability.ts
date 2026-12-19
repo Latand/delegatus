@@ -7,9 +7,11 @@ import path from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
+import { legacyRollbackMirrorBudget, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
 import { fsyncPath, writeJsonDurably } from "./durableJson";
 import { PIPELINE_REFERENCE_TRIGGERS } from "./pipelineControllerReferences";
 import { describeSchemaCompileFailure, IncompatibleSchemaError, schemaCompileFailure, sqliteRuntimeVersion } from "./schemaCompatibility";
+import type { HotStateAuthority } from "./hotStateAuthority";
 
 /**
  * The state databases survive a crash (#1870 slice 10,
@@ -78,10 +80,22 @@ export interface StateDatabase {
   backup: { intervalMs: number; retention: BackupRetention } | null;
   /** A content revision, so an unchanged database is not copied again. When it
       is null or fails, the file signature stands in. */
-  revisionSql: string | null;
+  revisionSql: string | ((db: BunDatabase) => string) | null;
   /** Triggers its store installs again when they are missing. Releases 1.13.0
       to 1.15.0 wrote these with SQL the SQLite macOS ships cannot compile. */
   rebuiltTriggers: readonly string[];
+}
+
+const REGISTRY_REVISION = "SELECT value AS revision FROM registry_meta WHERE key = 'revision'";
+
+function registryBackupRevisionSql(db: BunDatabase): string {
+  // Older registries have no retirement ledger. Observation alone leaves
+  // the totals untouched, so only committed deletions make a backup due.
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_archive_retirement_totals'").get()) {
+    return REGISTRY_REVISION;
+  }
+  return `SELECT value || ':' || COALESCE((SELECT SUM(retired) FROM registry_archive_retirement_totals), 0)
+    AS revision FROM registry_meta WHERE key = 'revision'`;
 }
 
 export function stateDatabases(stateDirectory: string): StateDatabase[] {
@@ -108,7 +122,7 @@ export function stateDatabases(stateDirectory: string): StateDatabase[] {
       // candidates continue to require the full integrity_check.
       activationCheck: "quick_check",
       backup: { intervalMs: LARGE_STORE_BACKUP_INTERVAL_MS, retention: { kind: "tiered" } },
-      revisionSql: "SELECT value AS revision FROM registry_meta WHERE key = 'revision'",
+      revisionSql: registryBackupRevisionSql,
       rebuiltTriggers: [],
     },
     {
@@ -195,12 +209,17 @@ function inspect(filename: string, pragma: StateDatabase["check"], readonly: boo
 }
 
 export function readRevision(database: StateDatabase): string {
-  if (database.revisionSql) {
+  const revisionSql = database.revisionSql;
+  if (revisionSql) {
     let db: BunDatabase | null = null;
     try {
       db = observeSqlite(new (sqliteDatabase())(database.filename, { readonly: true }), "state-durability");
       db.exec("PRAGMA busy_timeout = 0");
-      const row = stateLockAttempt("state.durability.revision", () => db!.query<{ revision: unknown }, []>(database.revisionSql!).get());
+      const connection = db;
+      const row = stateLockAttempt("state.durability.revision", () => {
+        const sql = typeof revisionSql === "function" ? revisionSql(connection) : revisionSql;
+        return connection.query<{ revision: unknown }, []>(sql).get();
+      });
       if (row && row.revision !== null && row.revision !== undefined) return `rev:${String(row.revision)}`;
     } catch {
       /* A database without the table yet: the signature stands in. */
@@ -330,6 +349,11 @@ function recordIncident(stateDirectory: string, incident: StorageIncident): void
     console.error(`[state durability] could not record the incident: ${errorText(error)}`);
   }
   console.error(`[state durability] ${incident.kind} ${incident.database}: ${incident.message}`);
+}
+
+/** Recovery consumers need the retained restore even after its health notice expires. */
+export function lastDatabaseRestore(stateDirectory: string, database: string): StorageIncident | undefined {
+  return readIncidentRecord(stateDirectory).findLast(item => item.database === database && item.kind === "database-restored");
 }
 
 /** The incidents of the last week, oldest first: `systemHealth.storage`. */
@@ -1147,7 +1171,8 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
+  fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
 }
@@ -1158,6 +1183,7 @@ export interface BackupWorkerResponse {
   recoveryFailure?: string;
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
+  waitingFormRefsFinished?: true;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
   checkpointFailure?: string;
 }
@@ -1177,6 +1203,44 @@ export function answerBackupWorkerRequest(request: BackupWorkerRequest, onDataba
 }
 
 const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
+
+class DurabilityWorkerTimeoutError extends Error {}
+
+type CheckpointStep = RollbackMirrorStep | "worker-start" | "worker-exit";
+type MirrorSizes = Partial<Record<RollbackMirrorStep, number>>;
+
+/** Keep only an allowlisted step and its observed start. Arbitrary stderr
+    never enters the deployment record, even if a line spans several chunks. */
+function checkpointTiming(sizes: MirrorSizes) {
+  let step: CheckpointStep = "worker-start";
+  let started = performance.now();
+  let line = "";
+  let oversized = false;
+  return {
+    read(chunk: string) {
+      let startedLegacy = false;
+      const parts = chunk.split("\n");
+      for (const [index, part] of parts.entries()) {
+        if (line.length + part.length > 64) oversized = true;
+        if (!oversized) line += part;
+        if (index === parts.length - 1) break;
+        const match = /^\[checkpoint-step\] (flows|pipelines|pipelines_archive|workflows|legacy-mirrors|worker-exit)$/.exec(line);
+        if (!oversized && match) {
+          step = match[1] as CheckpointStep;
+          started = performance.now();
+          startedLegacy ||= step === "legacy-mirrors";
+        }
+        line = "";
+        oversized = false;
+      }
+      return startedLegacy;
+    },
+    summary(outcome: "timeout" | "failed", origin: "adapter-fallback" | "viewer") {
+      const bytes = sizes[step as RollbackMirrorStep] ?? "unknown";
+      return `checkpoint timing origin=${origin} collection=${step} elapsed=${Math.round(performance.now() - started)}ms prior-bytes=${bytes} outcome=${outcome}`;
+    },
+  };
+}
 
 export function stateBackupWorkerLaunch(cwd = process.cwd()): { executable: string; workerPath: string } {
   const source = path.join(cwd, "src/lib/stateBackup.worker.ts");
@@ -1224,11 +1288,35 @@ export async function checkStateDatabasesInWorker(stateDirectory: string, onData
 
 /** Rollback mirrors can contain retained history. Their encoding and fsync
     run in the leased worker while the Viewer remains able to acknowledge. */
-export async function checkpointHotStateRollbackMirrorsInWorker(stateDirectory: string, timeoutMs = 10_000) {
-  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "checkpoint" }, { timeoutMs });
-  if (response.checkpointFailure) throw new Error(response.checkpointFailure);
-  if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
-  return response.checkpoint;
+export async function checkpointHotStateRollbackMirrorsInWorker(
+  stateDirectory: string,
+  { epoch, releaseRevision }: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
+  fallback?: {
+    timeoutMs: number;
+    workerDeadline: number;
+    mirrorSizes: MirrorSizes;
+    legacy?: Awaited<ReturnType<typeof legacyRollbackMirrorBudget>>;
+    launch?: { executable: string; workerPath: string };
+  },
+) {
+  const legacy = fallback?.legacy ?? await legacyRollbackMirrorBudget(stateDirectory);
+  const timing = checkpointTiming({ ...fallback?.mirrorSizes, "legacy-mirrors": legacy.priorBytes });
+  try {
+    const response = await runDurabilityWorker({
+      stateDirectory, lastRevisions: [], operation: "checkpoint", fence: { epoch, releaseRevision },
+    }, {
+      timeoutMs: fallback?.timeoutMs ?? 10_000,
+      deadline: fallback?.workerDeadline,
+      launch: fallback?.launch,
+      checkpoint: { read: timing.read, legacyTimeoutMs: legacy.timeoutMs },
+    });
+    if (response.checkpointFailure) throw new Error(response.checkpointFailure);
+    if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
+    return response.checkpoint;
+  } catch (error) {
+    const outcome = error instanceof DurabilityWorkerTimeoutError ? "timeout" : "failed";
+    throw new Error(`${errorText(error).slice(0, 240)}; ${timing.summary(outcome, fallback ? "adapter-fallback" : "viewer")}`, { cause: error });
+  }
 }
 
 /** The catalog and transcript evidence are read synchronously. Run recovery
@@ -1245,13 +1333,21 @@ export async function recoverWorktreesInWorker(stateDirectory: string, signal: A
   return recovery;
 }
 
+export async function migrateWaitingFormRefsInWorker(stateDirectory: string, signal: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "Waiting form reference migration");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "waiting-form-refs" }, { signal });
+  if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
+}
+
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
   options: {
     launch?: { executable: string; workerPath: string };
     timeoutMs?: number;
+    deadline?: number;
     signal?: AbortSignal;
     onDatabaseChecked?: DatabaseCheckProgress;
+    checkpoint?: { read: (chunk: string) => boolean; legacyTimeoutMs: number };
   } = {},
 ): Promise<BackupWorkerResponse> {
   const { stateDirectory } = request;
@@ -1260,26 +1356,49 @@ async function runDurabilityWorker(
   options.signal?.throwIfAborted();
   // Readiness waits for the activation verdict, so that worker inherits the
   // Viewer's scheduling priority. Background backups can yield CPU.
-  const useNice = request.operation !== "activation" && fs.existsSync("/usr/bin/nice");
+  const useNice = request.operation !== "activation" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
+  const started = performance.now();
+  const absoluteDeadline = options.deadline ?? Infinity;
+  const timeoutMs = Math.min(options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS, Math.floor(absoluteDeadline - started));
+  if (timeoutMs <= 0) throw new DurabilityWorkerTimeoutError("hot-state checkpoint exhausted its quiescence deadline before launch");
   /* Under a lease: a pass that outlives its Viewer would keep the service's
      cgroup populated after it (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("state-backup", {
     command: useNice ? "/usr/bin/nice" : launch.executable,
     args: [...(useNice ? ["-n", "10", launch.executable] : []), launch.workerPath],
     cwd: process.cwd(),
-    env: { ...process.env, LLV_STATE_DIR: stateDirectory },
-  }, stateDirectory, { input: true, stdout: "pipe", stderr: "inherit", followRelease: false });
+    env: { ...process.env, LLV_STATE_DIR: stateDirectory, LLV_CHECKPOINT_TIMING: options.checkpoint ? "1" : undefined },
+  }, stateDirectory, { input: true, stdout: "pipe", stderr: options.checkpoint ? "pipe" : "inherit", followRelease: false });
   const input = leasedHelperInput(child);
   const response = await new Promise<BackupWorkerResponse>((resolve, reject) => {
     let output = "";
     let timedOut = false;
-    const timeout = setTimeout(() => {
+    const expire = () => {
       timedOut = true;
       endLeasedHelper(child);
       // Activation may open stores next; wait for the guardian to reap the
       // worker before reporting its timeout, so recovery cannot race imports.
-    }, options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS);
+    };
+    let phaseBudget = timeoutMs;
+    let phaseDeadline = started + timeoutMs;
+    const checkpoint = options.checkpoint;
+    const initialDelay = checkpoint ? Math.max(0, Math.ceil(phaseDeadline - performance.now())) : timeoutMs;
+    let timeout = setTimeout(expire, initialDelay);
     timeout.unref?.();
+    if (checkpoint) {
+      let legacyStarted = false;
+      child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+        if (!checkpoint.read(chunk) || timedOut || legacyStarted) return;
+        const now = performance.now();
+        if (now >= phaseDeadline) return;
+        legacyStarted = true;
+        clearTimeout(timeout);
+        phaseBudget = Math.min(checkpoint.legacyTimeoutMs, absoluteDeadline - now);
+        phaseDeadline = now + phaseBudget;
+        timeout = setTimeout(expire, phaseBudget);
+        timeout.unref?.();
+      });
+    }
     const abort = () => endLeasedHelper(child);
     options.signal?.addEventListener("abort", abort, { once: true });
     const cleanup = () => {
@@ -1312,7 +1431,9 @@ async function runDurabilityWorker(
       cleanup();
       try {
         options.signal?.throwIfAborted();
-        if (timedOut) throw new Error(`the backup worker ran past ${options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS} ms and was stopped`);
+        if (timedOut || (checkpoint && performance.now() > phaseDeadline)) {
+          throw new DurabilityWorkerTimeoutError(`the backup worker ran past ${Math.floor(phaseBudget)} ms${timedOut ? " and was stopped" : ""}`);
+        }
         if (code !== 0) throw new Error(`the backup worker exited with ${code ?? signal}`);
         resolve(JSON.parse(output.trim().split("\n").at(-1) ?? "") as BackupWorkerResponse);
       } catch (error) {

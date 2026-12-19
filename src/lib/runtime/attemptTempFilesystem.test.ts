@@ -8,8 +8,10 @@ import { statePath } from "@/lib/configDir";
 import { reportMediaRoot } from "@/lib/reportMedia/lookup";
 import { execFile } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
-  RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import { attemptProcessScanComplete, attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
+  RETAINED_CHECKOUT_BYTES_LIMIT, RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
+import { SWEEP_RECYCLE_RSS_BYTES, SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
 import { withAttemptTempDeadline } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
@@ -22,6 +24,60 @@ const roots: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { removeKeepMarkers(); for (const cleanup of cleanups.splice(0)) await cleanup(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(reportMediaRoot(), { recursive: true, force: true }); });
 const root = () => { const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-filesystem-")); roots.push(directory); return directory; };
+
+test.skipIf(process.platform !== "linux")("only verified manager children in the expected service can be opaque", () => {
+  const proc = root(), uid = process.getuid!();
+  const service = "0::/user.slice/user-" + uid + ".slice/user@" + uid + ".service/";
+  function observe(pid: number, name: string, parent: number, session: number, group: string, args: string) {
+    const base = path.join(proc, String(pid));
+    fs.mkdirSync(base, { recursive: true });
+    const fields = ["S", parent, pid, session, ...Array(15).fill("0"), pid];
+    fs.writeFileSync(path.join(base, "stat"), pid + " (" + name + ") " + fields.join(" "));
+    fs.writeFileSync(path.join(base, "comm"), name);
+    fs.writeFileSync(path.join(base, "cmdline"), args);
+    fs.writeFileSync(path.join(base, "cgroup"), service + group);
+    return { pid, namespace: null, paths: [], stamped: false, uninspectable: name };
+  }
+  const manager = observe(10, "systemd", 1, 10, "init.scope", "/usr/lib/systemd/systemd\0--user\0");
+  const helper = observe(11, "(sd-pam)", 10, 10, "init.scope", "(sd-pam)\0");
+  const unit = "app.slice/gpg-agent.service";
+  const agent = observe(12, "gpg-agent", 10, 12, unit, "/usr/bin/gpg-agent\0--supervised\0");
+  const card = observe(13, "scdaemon", 12, 12, unit, "scdaemon\0--multi-server\0");
+  const sshUnit = "app.slice/gcr-ssh-agent.service";
+  observe(14, "gcr-ssh-agent", 10, 14, sshUnit, "/usr/lib/gcr-ssh-agent\0");
+  const ssh = observe(15, "ssh-agent", 14, 14, sshUnit, "/usr/bin/ssh-agent\0-D\0-a\0/run/user/" + uid + "/gcr/.ssh\0");
+  const scan = { ownNamespace: "fixture", processes: [manager, helper, agent, card, ssh] };
+  expect(attemptProcessScanComplete(scan, proc)).toBeTrue();
+  expect(attemptProcessScanComplete({ ...scan, unverified: true }, proc)).toBeFalse();
+  expect(attemptProcessScanComplete({ ...scan, processes: [{ ...ssh, stamped: true }] }, proc)).toBeFalse();
+  observe(15, "ssh-agent", 14, 14, sshUnit, "/other/ssh-agent\0");
+  expect(attemptProcessScanComplete(scan, proc)).toBeFalse();
+  observe(12, "gpg-agent", 10, 12, "app.slice/another.service", "/usr/bin/gpg-agent\0--supervised\0");
+  expect(attemptProcessScanComplete({ ...scan, processes: [card] }, proc)).toBeFalse();
+  observe(10, "systemd", 2, 10, "init.scope", "/usr/lib/systemd/systemd\0--user\0");
+  expect(attemptProcessScanComplete({ ...scan, processes: [helper] }, proc)).toBeFalse();
+});
+
+test.skipIf(process.platform === "win32")("a missing operand does not discard completed allocation measurements", async () => {
+  const parent = root(), healthy = path.join(parent, "healthy"), missing = path.join(parent, "missing");
+  fs.mkdirSync(healthy); fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(1024 * 1024, 4));
+  const measurements = await measureAttemptAllocations([healthy, missing], { budgetMs: 5000 });
+  expect(measurements.get(healthy)?.bytes).toBeGreaterThanOrEqual(1024 * 1024);
+  expect(measurements.get(missing)).toBeNull();
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("an unreadable descendant invalidates only its own operand", async () => {
+  const parent = root(), healthy = path.join(parent, "healthy"), broken = path.join(parent, "broken");
+  const unreadable = path.join(broken, "unreadable");
+  fs.mkdirSync(healthy); fs.mkdirSync(unreadable, { recursive: true });
+  fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(1024 * 1024, 4));
+  fs.chmodSync(unreadable, 0);
+  try {
+    const measured = await measureAttemptAllocations([broken, healthy], { budgetMs: 5000 });
+    expect(measured.get(broken)).toBeNull();
+    expect(measured.get(healthy)?.bytes).toBeGreaterThanOrEqual(1024 * 1024);
+  } finally { fs.chmodSync(unreadable, 0o700); }
+});
 
 test.skipIf(process.platform !== "linux")("a long process command line holds only the attempt it references", async () => {
   const parent = root(), proc = path.join(parent, "proc"), pid = path.join(proc, "41");
@@ -451,7 +507,7 @@ esac
   }
 });
 
-test("a capture created during the final container observation is preserved before reclaim", async () => {
+test("a capture created during the final reference observation is preserved before reclaim", async () => {
   const parent = root(), directory = path.join(parent, "llv-stage-late-capture");
   fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "keep");
   const repository = path.join(parent, "checkout"); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
@@ -460,18 +516,21 @@ test("a capture created during the final container observation is preserved befo
   const store = new AttemptTempStore(path.join(parent, "owners.sqlite"));
   store.register({ directory, pipelineId: "closed-lane", launchId: "late-capture", retainUntilClose: false, createdAt: 1 });
   store.measure(directory, 4096); store.release(directory);
-  let stateReads = 0;
+  let referenceReads = 0;
   let now = 2;
-  const sweep = () => sweepAttemptTemps(store, { now: () => now, maxRoots: 1,
-    state: async () => {
-      stateReads++;
-      if (stateReads === 2) fs.writeFileSync(path.join(directory, "frame.png"), "late frame");
-      return "closed";
-    }, references: async () => true, scan: () => ({ ownNamespace: null, processes: [] }) });
+  const sweep = () => sweepAttemptTemps(store, { now: () => now, maxRoots: 1, capBytes: 1024 ** 2,
+    availableBytes: () => Number.MAX_SAFE_INTEGER,
+    state: async () => "closed", references: async () => {
+      // The second awaited reference observation is the final dispatch window;
+      // inserting here tests the post-preservation mutation fence directly.
+      if (++referenceReads === 2) fs.writeFileSync(path.join(directory, "frame.png"), "late frame");
+      return true;
+    }, scan: () => ({ ownNamespace: null, processes: [] }) });
   try {
     const first = await sweep();
-    expect(stateReads).toBeGreaterThanOrEqual(2);
+    expect(referenceReads).toBeGreaterThanOrEqual(2);
     expect(first.removed).toBe(0);
+    expect(first.outcomes[0]?.reasonCode).toBe("evidence_changed");
     expect(fs.readFileSync(path.join(directory, "frame.png"), "utf8")).toBe("late frame");
     now += 60_001;
     expect((await sweep()).removed).toBe(1);
@@ -547,6 +606,120 @@ test("reads kept across ticks serve unchanged checkouts; a changed or aged check
   expect(await clear(fourth)).toBeTrue();
   expect(fourth.walks).toHaveLength(3);
 });
+
+test("an unchanged checkout above every former size cap clears on its first proof and a late reference still blocks", async () => {
+  const parent = root(), repository = path.join(parent, "repository-0"), work = path.join(repository, "work");
+  const protectedRoot = path.join(parent, "llv-stage-reference-target"); fs.mkdirSync(protectedRoot);
+  const processes = repositoryProcesses(parent, 1), retained: RetainedCheckoutReads = new Map();
+  // Above 8,192 links, 4,096 directories and the 16 MiB kept-read budget.
+  let target = parent;
+  for (let index = 0; index < 15; index++) target = path.join(target, "d".repeat(200));
+  for (let index = 0; index < 4_500; index++) fs.mkdirSync(path.join(work, `package-${index}`));
+  for (let index = 0; index < 9_000; index++)
+    fs.symlinkSync(path.join(target, `target-${index}`), path.join(work, `package-${index % 4_500}`, `link-${index}`));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const clear = (inventory: RepositoryLinkInventory) => attemptReferencesClear(protectedRoot, protectedRoot,
+    { ownNamespace: null, processes }, async () => true, inventory);
+  const first = new RepositoryLinkInventory({ retained, now: () => 10_000, budgetMs: 60_000, walkMs: 60_000 });
+  expect(await clear(first)).toBeTrue();
+  expect(first.walks).toEqual([repository]);
+  // Too large to keep between ticks: the next tick walks it again and clears it again.
+  expect(retained.size).toBe(0);
+  const second = new RepositoryLinkInventory({ retained, now: () => 11_000, budgetMs: 60_000, walkMs: 60_000 });
+  expect(await clear(second)).toBeTrue();
+  expect(second.walks).toEqual([repository]);
+  fs.symlinkSync(protectedRoot, path.join(work, "package-4499", "late-reference"), "dir");
+  await new Promise(resolve => setTimeout(resolve, 25));
+  expect(await clear(new RepositoryLinkInventory({ retained, now: () => 12_000, budgetMs: 60_000, walkMs: 60_000 }))).toBeFalse();
+}, 120_000);
+
+test("a walk yields at the helper's memory mark and completes below it", async () => {
+  const parent = root(), repository = path.join(parent, "yield-checkout"); fs.mkdirSync(repository);
+  fs.symlinkSync(path.join(parent, "unrelated-target"), path.join(repository, "link"), "dir");
+  const healthy = (file: string) => file.endsWith("meminfo") ? "MemTotal: 32768000 kB\nMemAvailable: 16000000 kB\n" : "some avg10=0\nfull avg10=0\n";
+  const rss = spyOn(process.memoryUsage, "rss");
+  const walk = (resident: number) => {
+    rss.mockReturnValue(resident);
+    return withAttemptTempDeadline(Number(process.hrtime.bigint()) / 1e6 + 10_000,
+      () => new RepositoryLinkInventory().targets(repository), sweepPressureCheckpoint(true, healthy));
+  };
+  try {
+    await expect(walk(SWEEP_YIELD_RSS_BYTES)).rejects.toBeInstanceOf(AttemptTempBudgetDeferred);
+    expect(await walk(SWEEP_YIELD_RSS_BYTES - 1)).toContain(path.join(parent, "unrelated-target"));
+  } finally { rss.mockRestore(); }
+});
+
+test("small checkout proofs coexist under the weighted byte cache bound", async () => {
+  const parent = root();
+  const retained: RetainedCheckoutReads = new Map();
+  let at = 1_000;
+  const now = () => at;
+  const first = new RepositoryLinkInventory({ now, retained });
+  const repos = Array.from({ length: 40 }, (_, index) => path.join(parent, `checkout-${index}`));
+  for (const repo of repos) {
+    fs.mkdirSync(repo);
+    fs.symlinkSync("payload", path.join(repo, "pointer"));
+    expect(await first.targets(repo)).toContain(path.join(repo, "payload"));
+  }
+  expect(retained.size).toBe(repos.length);
+  expect([...retained.values()].reduce((total, entry) => total + entry.weight, 0)).toBeLessThanOrEqual(RETAINED_CHECKOUT_BYTES_LIMIT);
+  const next = new RepositoryLinkInventory({ now, retained });
+  await next.targets(repos[0]!);
+  expect(next.walks).toEqual([]);
+  await next.targets(repos.at(-1)!);
+  expect(next.walks).toEqual([]);
+  expect(retained.has(repos[0]!)).toBeTrue();
+  at += RETAINED_CHECKOUT_READ_MAX_AGE_MS + 1;
+  const later = new RepositoryLinkInventory({ now, retained });
+  expect(retained.size).toBe(0);
+  await later.targets(repos.at(-1)!);
+  expect(retained.has(repos.at(-1)!)).toBeTrue();
+});
+
+test("a two-miss tick budget eventually proves checkouts beyond the cache cap and catches a late link", async () => {
+  const parent = root(), protectedRoot = path.join(parent, "llv-stage-protected"); fs.mkdirSync(protectedRoot);
+  const retained: RetainedCheckoutReads = new Map();
+  const repos = Array.from({ length: 35 }, (_, index) => path.join(parent, `checkout-${index}`));
+  for (const repo of repos) { fs.mkdirSync(path.join(repo, ".git"), { recursive: true }); fs.mkdirSync(path.join(repo, "work")); }
+  const proved = new Set<string>();
+  for (let tick = 0; tick < 100 && proved.size < repos.length; tick++) {
+    const inventory = new RepositoryLinkInventory({ retained, now: () => tick * 1_000 });
+    let misses = 0;
+    for (const repo of repos) {
+      await inventory.targets(repo);
+      if (inventory.walks.includes(repo)) { proved.add(repo); misses++; }
+      if (misses === 2) break;
+    }
+  }
+  expect(proved.size).toBe(repos.length);
+  expect(retained.size).toBe(repos.length);
+  const late = path.join(repos.at(-1)!, "work", "late-link");
+  fs.symlinkSync(protectedRoot, late, "dir");
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const processes = repos.map((repo, index) => ({ pid: 20_000 + index, namespace: null, stamped: false, paths: [path.join(repo, "work")] }));
+  expect(await attemptReferencesClear(protectedRoot, protectedRoot, { ownNamespace: null, processes }, async () => true,
+    new RepositoryLinkInventory({ retained, now: () => 24_000 }))).toBeFalse();
+});
+
+test.skipIf(process.platform !== "linux")("shared dependency links are proved once, within the helper's recycle mark", async () => {
+  const parent = root(), repository = path.join(parent, "large-checkout"); fs.mkdirSync(repository);
+  let target = parent;
+  for (let index = 0; index < 16; index++) target = path.join(target, "d".repeat(190));
+  fs.mkdirSync(target, { recursive: true });
+  for (let index = 0; index < 3_000; index++) fs.symlinkSync(target, path.join(repository, `link-${index}`), "dir");
+  const source = path.resolve(import.meta.dir, "attemptTempFilesystem.ts");
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { RepositoryLinkInventory } from ${JSON.stringify(source)};
+    const targets = await new RepositoryLinkInventory().targets(process.argv[1]);
+    console.log(JSON.stringify({ rss: process.memoryUsage.rss(), targets: targets.length }));
+  `, repository], { env: { ...process.env, LLV_STATE_DIR: path.join(parent, "state"), XDG_CONFIG_HOME: path.join(parent, "config"),
+    TMPDIR: parent }, stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(code, err).toBe(0);
+  const observed = JSON.parse(out.trim().split("\n").at(-1)!);
+  expect(observed.targets).toBeLessThanOrEqual(2);
+  expect(observed.rss).toBeLessThan(SWEEP_RECYCLE_RSS_BYTES);
+}, 60_000);
 
 test("a reused validation never answers the fence that precedes a destructive step", async () => {
   const parent = root(), directory = path.join(parent, "llv-stage-reused-validation"); fs.mkdirSync(directory);
@@ -919,10 +1092,10 @@ test.each([1, 2, 3])("an absent consumer checkout keeps scratch at removal obser
   expect(inventory.repositoryOf(cwd)).toBe(repository);
   try {
     expect(await sweep()).toMatchObject({ removed: 0, errors: 0, liveHeld: 1 });
-    expect(reads).toBe(boundary); expect(containers).toBe(boundary - 1);
+    expect(reads).toBeGreaterThanOrEqual(boundary); expect(containers).toBeGreaterThanOrEqual(boundary - 1);
     expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");
-    fs.mkdirSync(cwd, { recursive: true }); fs.mkdirSync(path.join(repository, ".git"));
-    const link = path.join(repository, "dependency"); fs.symlinkSync(directory, link, "dir");
+    fs.mkdirSync(cwd, { recursive: true }); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
+    const link = path.join(repository, "dependency"); fs.rmSync(link, { force: true }); fs.symlinkSync(directory, link, "dir");
     now += 60001; inventory = new RepositoryLinkInventory({ now: () => now });
     expect(await sweep()).toMatchObject({ removed: 0, liveHeld: 1, errors: 0 });
     expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");

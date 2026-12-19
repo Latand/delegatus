@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
-import { checkForUpdate, readRevision, runGit } from "./git";
+import { pathToFileURL } from "node:url";
+import { checkForUpdate, readRevision, runGit, targetOnCurrentBranch, trackedUpdateHistory, updateRange } from "./git";
 import { applyCheck, initialCheck } from "./checkState";
 
 /* A local bare repository stands in for the canonical remote: no network. */
@@ -62,6 +63,28 @@ beforeAll(async () => {
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("checkForUpdate against a bare-repo remote", () => {
+  test("tracked history reaches an eligible revision beyond the former ten-commit slice", async () => {
+    const repo = join(root, "long-history");
+    await git(root, "init", "--initial-branch=main", repo);
+    writeFileSync(join(repo, "history.txt"), "0\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-m", "serving revision");
+    const serving = await git(repo, "rev-parse", "HEAD");
+    const revisions: string[] = [];
+    for (let index = 1; index <= 11; index++) {
+      writeFileSync(join(repo, "history.txt"), `${index}\n`);
+      await git(repo, "commit", "-am", `main revision ${index}`);
+      revisions.push(await git(repo, "rev-parse", "HEAD"));
+    }
+    const history = await trackedUpdateHistory(repo, serving, revisions.at(-1)!);
+    expect(history).toHaveLength(11);
+    expect(history[10]).toBe(revisions[0]);
+    const firstPage = await trackedUpdateHistory(repo, serving, revisions.at(-1)!, 10, 0);
+    const continuation = await trackedUpdateHistory(repo, serving, revisions.at(-1)!, 10, firstPage.length);
+    expect(firstPage).toHaveLength(10);
+    expect(continuation).toEqual([revisions[0]]);
+  });
+
   test("reads the running revision from package.json and git", async () => {
     const running = await readRevision(checkout, "HEAD");
     expect(running.version).toBe("1.0.0");
@@ -192,4 +215,44 @@ test("tracked revision prefixes resolve only branch ancestors and refuse ambiguo
   await expect(resolveTrackedRevision(checkout, remote, "main", "ffffffff")).rejects.toThrow("not found");
   const prefix = "12345678";
   await expect(resolveTrackedRevision(checkout, remote, "main", prefix, async () => ({ code: 0, stderr: "", stdout: `${prefix}${"a".repeat(32)}\n${prefix}${"b".repeat(32)}\n` }))).rejects.toThrow("pass more characters");
+});
+
+test("ancestry uses the fetched commit when the branch advances immediately after fetch", async () => {
+  const source = join(root, "advancing.git");
+  await git(root, "init", "--bare", source);
+  await git(source, "fetch", remote, tipSha);
+  await git(source, "update-ref", "refs/heads/main", firstSha);
+  const repo = join(root, "ancestry.git");
+  await git(root, "init", "--bare", repo);
+  let advanced = false;
+  const advanceAfterFetch: typeof runGit = async (args, cwd) => {
+    const result = await runGit(args, cwd);
+    if (args[0] === "fetch" && result.code === 0) {
+      await git(source, "update-ref", "refs/heads/main", tipSha, firstSha);
+      advanced = true;
+    }
+    return result;
+  };
+  expect(await targetOnCurrentBranch(repo, pathToFileURL(source).href, "main", firstSha, advanceAfterFetch)).toBe(true);
+  expect(advanced).toBe(true);
+  expect((await runGit(["cat-file", "-e", tipSha], repo)).code).not.toBe(0);
+});
+
+
+test("managed history follows first parents and honors an explicit page limit", async () => {
+  const [tip, parent, side] = (await git(work, "rev-list", "--parents", "-n", "1", tipSha)).split(" ");
+  expect(side).toBeDefined();
+  const initial = await trackedUpdateHistory(work, firstSha, tip!);
+  expect(initial.slice(0, 2)).toEqual([tip, parent]);
+  expect(initial).not.toContain(side);
+  const tree = await git(work, "rev-parse", `${tip}^{tree}`);
+  const later: string[] = [];
+  for (let index = 0; index < 11; index++) {
+    later.unshift(await git(work, "commit-tree", tree, "-p", later[0] ?? tip!, "-m", `Candidate ${index}`));
+  }
+  expect(await trackedUpdateHistory(work, firstSha, later[0]!, 10)).toEqual(later.slice(0, 10));
+  expect(await trackedUpdateHistory(work, firstSha, later[0]!)).toEqual([...later, ...initial]);
+  const range = await updateRange(work, firstSha, parent!);
+  expect(range.behind).toBeGreaterThan(0);
+  expect(range.delta.commits.map(commit => commit.short)).not.toContain(side!.slice(0, 7));
 });

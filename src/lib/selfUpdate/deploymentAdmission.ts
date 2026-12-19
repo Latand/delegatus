@@ -13,10 +13,10 @@ export class DeploymentAdmissionSupersededError extends Error {
  * admission with reconciliation across service instances and processes.
  * No awaited target resolution or launcher work holds it. */
 export async function checkoutAdmission<T>(directory: string, request: ViewerDeploymentRequest, authorize: (() => void) | undefined, admit: (attempt: number) => T,
-  options: { attempt?: number; refuse?: true; retireOnBusy?: true | "deployment"; deadlineAt?: number } = {}): Promise<T | ViewerDeploymentReceipt> {
+  options: { attempt?: number; closeError?: Error; refuse?: true; retireOnBusy?: true | "deployment"; deadlineAt?: number } = {}): Promise<T | ViewerDeploymentReceipt> {
   if (request.reconcileOnly !== undefined && typeof request.reconcileOnly !== "boolean") throw new Error("invalid reconciliation flag");
   if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(request.idempotencyKey)) throw new Error("Invalid deployment idempotency key");
-  const target = request.ref ?? request.revision;
+  const target = request.trackedRevision ?? request.ref ?? request.revision;
   if (!target) throw new Error("deployment target is required");
   // Next loads route modules in Node page-data workers. Resolve Bun's driver
   // only when serving an admission, as the other state stores do.
@@ -49,7 +49,7 @@ export async function checkoutAdmission<T>(directory: string, request: ViewerDep
       const existing = checkoutDeploymentByIdempotencyKey(directory, request.idempotencyKey);
       let result: T | ViewerDeploymentReceipt | undefined;
       if (existing) {
-        if (existing.requestedRevision !== target) throw new Error("idempotency-conflict");
+        if (existing.requestedRevision !== target || (request.approvedRevision !== undefined && request.approvedRevision !== existing.revision)) throw new Error("idempotency-conflict");
         result = { state: "accepted", deploymentId: existing.deploymentId, revision: existing.revision, replayed: true };
       } else if (request.reconcileOnly) {
         if (options.attempt !== undefined) currentAttempt();
@@ -74,7 +74,7 @@ export async function checkoutAdmission<T>(directory: string, request: ViewerDep
         }
       }
       db.exec("COMMIT");
-      if (closed) throw new DeploymentAdmissionClosedError();
+      if (closed) throw options.closeError ?? new DeploymentAdmissionClosedError();
       return result!;
     } catch (error) {
       try { db.exec("ROLLBACK"); } catch { /* committed terminal refusal */ }

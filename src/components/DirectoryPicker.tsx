@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown } from "@/components/icons";
 import { useLocale } from "@/lib/i18n";
 import { Z } from "@/components/layers";
+import { linuxPathFromWindows, onWindowsDrive, type WslPickerInfo } from "@/lib/projects/windowsPaths";
 
 /**
  * Splits a directory so the segment that tells two similar paths apart — the
@@ -61,7 +62,7 @@ export function matchesDirectoryQuery(dir: string, query: string): boolean {
     .every((token) => haystack.includes(token));
 }
 
-export type PickerRow = { key: string; value: string; kind: "known" | "typed" };
+export type PickerRow = { key: string; value: string; kind: "known" | "typed" | "drive" };
 
 /**
  * Whether a query names a place rather than filters — the one definition of a
@@ -96,12 +97,16 @@ export function directoryChoices(value: string, dirs: readonly string[]): string
 
 /** Rows the open popup lists for a query: the typed path itself when it is not
     one of the known directories (free-text entry), then the known directories
-    the query matches. */
-export function directoryRows(known: readonly string[], query: string, pristine: boolean): PickerRow[] {
+    the query matches, then the Windows drives it matches (under WSL only; the
+    caller passes none elsewhere). */
+export function directoryRows(known: readonly string[], query: string, pristine: boolean, drives: readonly string[] = []): PickerRow[] {
   const matched = pristine ? [...known] : known.filter((dir) => matchesDirectoryQuery(dir, query));
   const rows: PickerRow[] = matched.map((dir) => ({ key: "known:" + dir, value: dir, kind: "known" }));
+  for (const drive of pristine ? drives : drives.filter((dir) => matchesDirectoryQuery(dir, query))) {
+    rows.push({ key: "drive:" + drive, value: drive, kind: "drive" });
+  }
   const typed = query.trim();
-  if (!pristine && typed && isDirectoryPath(typed) && !known.includes(typed)) {
+  if (!pristine && typed && isDirectoryPath(typed) && !known.includes(typed) && !drives.includes(typed)) {
     /* The typed path leads (issue #1223). Enter commits the highlighted row and
        the highlight starts at the top, so listing it last handed the operator a
        known lookalike instead of what they spelled: every path is a substring
@@ -150,6 +155,7 @@ export function DirectoryPicker({
   ariaLabel,
   onQueryChange,
   openSignal,
+  wsl,
   onChange,
 }: {
   /** Stable id prefix for the listbox and option ids this control owns. */
@@ -177,6 +183,14 @@ export function DirectoryPicker({
       refused the typed root answers with the completion, on the spot, rather
       than with a rejection the operator has to reopen the picker to act on. */
   openSignal?: number;
+  /**
+   * What the server reported about WSL 2, or nothing on any other system. With
+   * it the popup lists the mounted Windows drives as their own group, a typed
+   * Windows path (`D:\projects\app`) is read as its mounted Linux directory,
+   * and a folder on a drive gets a line saying the WSL home is faster. Without
+   * it the control is exactly what it was.
+   */
+  wsl?: WslPickerInfo | null;
   onChange: (value: string) => void;
 }) {
   const { t } = useLocale();
@@ -213,8 +227,23 @@ export function DirectoryPicker({
   const listId = id + "-listbox";
   const optionId = (index: number) => id + "-option-" + index;
 
-  const known = useMemo(() => directoryChoices(value, dirs), [dirs, value]);
-  const rows = useMemo(() => directoryRows(known, query, pristine), [known, pristine, query]);
+  const drives = useMemo(() => wsl?.drives ?? [], [wsl]);
+  /* A drive is drawn once, in its own group, even when the server's list or
+     the chosen value carries it too. */
+  const known = useMemo(() => directoryChoices(value, dirs).filter((dir) => !drives.includes(dir)), [dirs, drives, value]);
+  /* What the query names: a Windows path pasted under WSL is its mounted
+     Linux directory, so that is what filters, what the typed row offers and
+     what is committed. Off WSL the query is taken as typed. */
+  const named = useMemo(() => linuxPathFromWindows(query, wsl), [query, wsl]);
+  const rows = useMemo(() => directoryRows(known, named, pristine, drives), [drives, known, named, pristine]);
+  const listed = rows.filter((row) => row.kind !== "drive");
+  const driveRows = rows.filter((row) => row.kind === "drive");
+  /* The line about Windows drives follows the folder in play: the one being
+     typed while the popup is open, the chosen one otherwise. */
+  const hinted = open && !pristine ? named.trim() : chosen;
+  const driveHint = wsl && hinted && onWindowsDrive(hinted, wsl.mountRoot) ? (
+    <p data-directory-wsl-hint="" className="px-0.5 text-[11px] leading-4 text-muted">{t("dirPicker.windowsDriveHint")}</p>
+  ) : null;
   /* Rows shrink as the query narrows and as the server's list lands; clamping
      here keeps the highlight on a row that exists without a correcting effect. */
   const activeIndex = rows.length ? Math.min(active, rows.length - 1) : 0;
@@ -223,7 +252,9 @@ export function DirectoryPicker({
     if (disabled) return;
     setQuery(value);
     setPristine(true);
-    setActive(Math.max(known.indexOf(chosen), 0));
+    /* Unfiltered, the rows are the known directories and then the drives. */
+    const at = known.indexOf(chosen);
+    setActive(at >= 0 ? at : drives.includes(chosen) ? known.length + drives.indexOf(chosen) : 0);
     setExpanded(true);
     onQueryChange?.(value, false);
   };
@@ -249,7 +280,7 @@ export function DirectoryPicker({
    * working directory. Escape still reverts, which is what Escape is for.
    */
   const dismiss = (restoreFocus: boolean) => {
-    const typed = query.trim();
+    const typed = named.trim();
     if (!pristine && typed && isDirectoryPath(typed)) commit(typed, restoreFocus);
     else close(restoreFocus);
   };
@@ -294,6 +325,39 @@ export function DirectoryPicker({
     });
   };
 
+  const renderOption = (row: PickerRow, index: number) => {
+    const selected = row.kind !== "typed" && row.value === chosen;
+    return (
+      <li
+        key={row.key}
+        id={optionId(index)}
+        role="option"
+        aria-selected={selected}
+        data-directory-option={row.value}
+        data-directory-active={index === activeIndex ? "true" : undefined}
+        onClick={() => commit(row.value)}
+        onMouseEnter={() => setActive(index)}
+        /* The highlight has to be obvious to someone travelling by
+           keyboard, so it takes the accent fill; the chosen row keeps
+           the accent bar, the check and its own label. */
+        className={`flex min-h-11 cursor-pointer items-center gap-2 border-l-2 px-2 py-1.5 sm:min-h-9 ${
+          index === activeIndex ? "bg-accent-soft" : ""
+        } ${selected ? "border-accent" : "border-transparent"}`}
+      >
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="break-all font-mono text-[11px] leading-4">
+            <PathText dir={row.value} />
+          </span>
+          {row.kind === "typed" ? (
+            <span className="text-caption font-semibold text-accent">{t("dirPicker.useTyped")}</span>
+          ) : null}
+          {selected ? <span className="text-caption font-semibold text-accent">{t("dirPicker.current")}</span> : null}
+        </span>
+        {selected ? <Check className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden /> : null}
+      </li>
+    );
+  };
+
   return (
     <div
       ref={rootRef}
@@ -326,6 +390,7 @@ export function DirectoryPicker({
         </span>
         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
       </button>
+      {open ? null : driveHint ? <div className="pt-1">{driveHint}</div> : null}
 
       {open ? (
         <div className={`absolute inset-x-0 top-full ${Z.popover} mt-1 flex max-h-[min(60vh,320px)] flex-col overflow-hidden rounded-[10px] border border-border bg-raised shadow-2`}>
@@ -388,46 +453,22 @@ export function DirectoryPicker({
             aria-label={t("dirPicker.listAria")}
             className="min-h-0 flex-1 overflow-y-auto py-1"
           >
-            {rows.map((row, index) => {
-              const selected = row.kind === "known" && row.value === chosen;
-              return (
-                <li
-                  key={row.key}
-                  id={optionId(index)}
-                  role="option"
-                  aria-selected={selected}
-                  data-directory-option={row.value}
-                  data-directory-active={index === activeIndex ? "true" : undefined}
-                  onClick={() => commit(row.value)}
-                  onMouseEnter={() => setActive(index)}
-                  /* The highlight has to be obvious to someone travelling by
-                     keyboard, so it takes the accent fill; the chosen row keeps
-                     the accent bar, the check and its own label. */
-                  className={`flex min-h-11 cursor-pointer items-center gap-2 border-l-2 px-2 py-1.5 sm:min-h-9 ${
-                    index === activeIndex ? "bg-accent-soft" : ""
-                  } ${selected ? "border-accent" : "border-transparent"}`}
-                >
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="break-all font-mono text-[11px] leading-4">
-                      <PathText dir={row.value} />
-                    </span>
-                    {row.kind === "typed" ? (
-                      <span className="text-caption font-semibold text-accent">{t("dirPicker.useTyped")}</span>
-                    ) : null}
-                    {selected ? <span className="text-caption font-semibold text-accent">{t("dirPicker.current")}</span> : null}
-                  </span>
-                  {selected ? <Check className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden /> : null}
-                </li>
-              );
-            })}
+            {listed.map((row, index) => renderOption(row, index))}
+            {driveRows.length ? (
+              <li role="group" aria-labelledby={id + "-drives"} data-directory-drives="">
+                <div id={id + "-drives"} className="px-2 pb-1 pt-2 text-caption font-semibold text-muted">{t("dirPicker.windowsDrives")}</div>
+                <ul role="presentation">{driveRows.map((row, index) => renderOption(row, listed.length + index))}</ul>
+              </li>
+            ) : null}
             {rows.length ? null : (
               <li role="presentation" className="px-2 py-2 text-[11px] leading-4 text-muted">
-                {known.length ? t("dirPicker.noMatch") : t("dirPicker.noneKnown")}
+                {known.length + drives.length ? t("dirPicker.noMatch") : t("dirPicker.noneKnown")}
               </li>
             )}
           </ul>
+          {driveHint ? <div className="shrink-0 border-t border-border px-1.5 py-1">{driveHint}</div> : null}
           <p aria-live="polite" className="shrink-0 border-t border-border px-2 py-1 text-caption text-muted">
-            {t("dirPicker.count", { shown: rows.filter((row) => row.kind === "known").length, total: known.length })}
+            {t("dirPicker.count", { shown: rows.filter((row) => row.kind !== "typed").length, total: known.length + drives.length })}
           </p>
         </div>
       ) : null}

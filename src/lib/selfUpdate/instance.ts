@@ -7,14 +7,13 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import { agentRegistry } from "@/lib/agent/registry";
-import { registryLivenessRows } from "@/lib/agent/sqliteRegistryStore";
 import { identityAlive, livenessProbe } from "@/lib/agent/accountLiveness";
 import { headlessRoundProcess, productionLivenessSources, type AgentLivenessSources } from "@/lib/lifecycle/liveness";
 import { activityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
-import { launchSetupIdentities, ownerProcessAlive, readOwnerCensus, rowKeyId, type OwnerlessRecord, type RecordedOwner } from "@/lib/lifecycle/owners";
+import { ownerProcessAlive, readOwnerCensus, rowKeyId, type OwnerlessRecord, type RecordedOwner } from "@/lib/lifecycle/owners";
 import type { EngineHost, HostState } from "@/lib/runtime/engineHost";
 import { structuredDeliveryHeldHosts } from "@/lib/runtime/structuredDeliveryController";
-import { captureProcessIdentity, processIdentityMayOwn, type ProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { viewerOwnProjectKeys } from "@/lib/monitor/seatTickSources";
 import { flowPipelineController } from "@/lib/pipelines/controller";
@@ -36,9 +35,10 @@ import { requestRestart } from "./launcher";
 import { detectMode, productionModePorts } from "./mode";
 import { sameProcess } from "./pid";
 import { procBackend } from "@/lib/proc";
+import { checkoutWorkEvidence } from "./protectedWorkEvidence";
 import { SelfUpdateService, type ServiceDeps } from "./service";
 import { registryAdmissionEvidence, sessionClaimsOpenTurn, type OwnerlessReading, type OwnerReading, type QuietPorts, type TailReading } from "./quiet";
-import { readWorkOffThread } from "./workReads";
+import { readWorkOffThread, runWorkReader, workReadsWorkerLaunch } from "./workReads";
 import { memAvailableMb, realPorts, UpdateRunner } from "./steps";
 import type { Snapshot } from "./types";
 
@@ -598,6 +598,17 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
   const port = Number(env.PORT);
   return {
     now: () => Date.now(),
+    protectedWork: {
+      ...checkoutWorkEvidence(),
+      prepare(file, id, generation, now) {
+        const launch = workReadsWorkerLaunch();
+        return runWorkReader({ launch: { ...launch, args: ["deployment-census", file, id, generation, String(now)] }, timeoutMs: 10_000 }, raw => {
+          const verdict = JSON.parse(raw.trim().split("\n").at(-1) ?? "");
+          if (verdict.state !== "observing" || Date.parse(verdict.cutAt) !== now) throw new Error("Invalid deployment census");
+          return verdict;
+        });
+      },
+    },
     env,
     dir,
     remote,
@@ -656,8 +667,8 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
       dispatchVersion: () => createHash("sha256")
         .update(JSON.stringify([...registryAdmissionEvidence(agentRegistry().readOnlySnapshot()), flowPipelineController().idle(), seatTickIdle()]))
         .digest("hex"),
-      launchSetupPending: () => registryLivenessRows(agentRegistry().readOnlySnapshot()).receipts.some(receipt =>
-        launchSetupIdentities(receipt).some(identity => processIdentityMayOwn(identity))),
+      launchSetupBlocker: () => agentRegistry().launchSetupBlocker(),
+      reconcileLaunchSetup: (deadlineAt) => agentRegistry().reconcileFailedLaunchSetup(deadlineAt),
       runtimeSnapshot: async () => {
         const client = runtimeHostClient();
         if (!client) throw new Error("runtime host is unavailable");

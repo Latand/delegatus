@@ -13,7 +13,7 @@ import { reserveChainConversation, releaseConversation } from "./conversations";
 import { capacityWaiters, declineHeldRelayRequests } from "./hold";
 import { setRelaySwitch } from "./switches";
 import { requestSchema } from "./protocol";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { readAnswerRecord } from "./answers";
 import { startTestRelay } from "./testRelay";
 
@@ -61,7 +61,7 @@ test("two owner chains in one chat run together; a reply waits for only its chai
   const ports: import("./ownerRun").OwnerRunPorts = {
     launch: async () => { launches++; return { status: 202, body: { conversationId: `conversation_parallel_${launches}` } }; },
     continue: async turn => { sends++; return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: "Done" }; },
+    observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: relayReply("Done") }; },
     stop: async () => {}, pollMs: 1,
   };
   const wait = async (predicate: () => boolean) => { const until = Date.now() + 5000; while (!predicate() && Date.now() < until) await Bun.sleep(10); expect(predicate()).toBe(true); };
@@ -213,9 +213,9 @@ for (const outcome of ["no_capacity", "member_limit"] as const) test(`${outcome}
     if (outcome === "member_limit") expect(await runClaimedRequest(relay, claim(`${outcome}-used`), undefined, { command })).toMatchObject({ outcome: "answered" });
     else accountManager.resolveHeadlessSpawn = (() => ({ kind: "exhausted", resetsAt: Math.floor(Date.now() / 1000) + 60 })) as typeof previous;
     writeDrain(drainFile(), { id: "early-outcome", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
-    const started = performance.now();
-    expect(await runClaimedRequest(relay, claim(`${outcome}-early`), undefined, { command })).toMatchObject({ outcome: "declined", reason: outcome });
-    expect(performance.now() - started).toBeLessThan(500);
+    await expectDeclineWithoutHold(
+      relay, claim(`${outcome}-early`), outcome,
+    );
     releaseDrain(drainFile(), "early-outcome"); accountManager.resolveHeadlessSpawn = previous;
     reserveRun(blocker(relay, "recheck-blocker"));
     const held = claim(`${outcome}-recheck`, 20000);
@@ -363,3 +363,14 @@ test("demotion sends one explicit busy attempt and respects its own bounded exit
     expect(await pending).toMatchObject([{ outcome: "declined", reason: "busy" }, { outcome: "declined", reason: "busy" }]);
   } finally { releaseDrain(drainFile(), "demotion"); await pending; await server.close(); }
 }, 10000);
+
+async function expectDeclineWithoutHold(relay: PairedRelay, request: ReturnType<typeof claim>, reason: "no_capacity" | "member_limit") {
+  const enterHold = spyOn(await import("./hold"), "enterRelayHold");
+  try {
+    const result = await runClaimedRequest(relay, request, undefined, { command });
+    expect(result).toMatchObject({ outcome: "declined", reason });
+    expect(enterHold).not.toHaveBeenCalled();
+  } finally {
+    enterHold.mockRestore();
+  }
+}

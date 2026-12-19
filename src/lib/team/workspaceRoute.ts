@@ -2,13 +2,20 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
+import { composerUploadOwner } from "@/lib/composerUploads";
+import { MAX_ATTACHMENT_JSON_BYTES } from "@/lib/filePolicy";
+import { readBoundedJson as readByteBoundedJson, ViewValidationError } from "@/lib/view/validation";
+import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
-import { workspaceScope } from "./workspaceAccess";
-import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "./workspacePrincipal";
+import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
+import type { ImageReach } from "./workspaceExecution";
+import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
+import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -30,8 +37,10 @@ export function requestWorkspaceScope(request: Request): Scope | null {
     if (!principal) return null;
     const scope = workspaceScope(store, principal.memberId);
     const allows = workspacePrincipalAccess(principal, store);
-    const workspaces = scope.workspaces.filter(workspace => workspace.id === principal.workspaceId);
-    return { ...scope, owner: false, workspaces, projectFilter: { allowed: workspaces.flatMap(workspace => workspace.projects) },
+    const allMemberProjects = principal.workspaceId === MEMBER_WORKSPACE_SET;
+    const workspaces = allMemberProjects ? scope.workspaces : scope.workspaces.filter(workspace => workspace.id === principal.workspaceId);
+    return { ...scope, owner: false, workspaces,
+      projectFilter: { allowed: allMemberProjects ? scope.projectFilter.allowed : workspaces.flatMap(workspace => workspace.projects) },
       canAct: allows, canReadFile: allows, access: project => allows(project) ? scope.access(project) : "none" };
   }
   if (internalServiceClaim(request, { readOnly: true }).claim === "valid") return null;
@@ -47,21 +56,25 @@ export function requestWorkspaceScope(request: Request): Scope | null {
 }
 
 /** Resolve authority from persisted ownership before accepting a caller's hint. */
-export async function workspaceConversationResolver(): Promise<(identity: string) => string | null> {
+export async function workspaceConversationResolver(options?: { skipColdKeyInitialization?: boolean }): Promise<(identity: string) => string | null> {
   const [{ agentRegistry }, { conversationProjectKey }, { conversationCatalogEntry }] = await Promise.all([
     import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
   ]);
   return identity => {
+    if (openCodeSessionId(identity)) {
+      const entry = conversationCatalogEntry(identity);
+      return entry?.engine === "opencode" ? entry.project : null;
+    }
     const registry = agentRegistry();
     if (identity.startsWith("spawn:")) {
       const receipt = registry.spawnReceipt(identity.slice(6));
-      const owner = receipt ? registry.conversation(receipt.conversationId) : null;
+      const owner = receipt ? registry.conversation(receipt.conversationId, options) : null;
       return receipt ? conversationProjectKey(owner?.projectOwnership, receipt.launchProfile) : null;
     }
     const conversation = identity.startsWith("conversation_")
-      ? registry.conversation(identity as `conversation_${string}`)
-      : registry.conversationForPath(identity);
-    const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity);
+      ? registry.conversation(identity as `conversation_${string}`, options)
+      : registry.conversationForPath(identity, options);
+    const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity, options);
     const entry = conversationCatalogEntry(identity);
     return conversationProjectKey(conversation?.projectOwnership, profile, entry ? { project: entry.project } : {});
   };
@@ -137,6 +150,18 @@ async function pidProjectIndex(): Promise<(value: string | number) => (string | 
   };
 }
 
+/* An upload's body is the file itself and names no resource. The gate leaves it
+   unread, so the composer upload still streams to disk, and the query names the
+   project the file is attached for. */
+const UPLOAD_ROUTES = new Set(["/api/composer-upload", "/api/task-attachments"]);
+
+/* These handlers accept inline attachment bytes. The workspace gate still
+   resolves every target in their body before handing it to the route. */
+const ATTACHMENT_JSON_ROUTES = new Set([
+  "/api/conversation-host", "/api/tmux", "/api/runtime/send", "/api/runtime/steer",
+  "/api/runtime/inject", "/api/runtime/queue", "/api/orchestrator/ghost", "/api/spawn",
+]);
+
 /** Every supplied resource is checked, including copied parents and nested targets. */
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
   const url = new URL(request.url);
@@ -189,8 +214,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (key === "operationId" && route === "/api/runtime/delivery-progress") {
       const { readDeliveryProgress } = await import("@/lib/runtime/deliveryProgress");
       const record = readDeliveryProgress([value]).get(value);
-      if (record) projects.push(await workspaceConversationProject(record.conversationId));
-      else projects.push(null);
+      const { operationConversation } = await import("@/lib/runtime/operatorMessageDelivery");
+      const owner = operationConversation(agentRegistry(), value);
+      if (owner && record && owner !== record.conversationId) throw new WorkspaceRefusal("delivery owner mismatch");
+      const recipient = owner ?? record?.conversationId;
+      projects.push(recipient ? await workspaceConversationProject(recipient) : null);
     }
     if ((key === "keys" && route === "/api/attention/done") || (key === "done" && route === "/api/image")) {
       const { readDoneRows } = await import("@/lib/done/store");
@@ -208,23 +236,55 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
         const place = readablePlace(requested);
         const kept = keptPictureProject(requested, place);
         const project = kept === undefined ? projectForCwd(dirname(await realpath(place))) : kept;
-        projects.push(requestWorkspaceScope(request)?.canReadFile(project) ? project : null);
+        const scope = requestWorkspaceScope(request);
+        if (scope?.canReadFile(project)) projects.push(project);
+        else {
+          /* Files in stage scratch, the temp root or an evidence folder
+             resolve to no workspace project; the task that shows one does. */
+          const { taskFileProject } = await import("@/lib/taskAlbum/fileGrant");
+          projects.push(scope ? await taskFileProject(scope, url.searchParams.get("taskId"), requested, undefined, url.searchParams.get("from")) : null);
+        }
       } catch { projects.push(null); }
+      return;
+    }
+    if (key === "name" && route === "/api/inbox") {
+      /* A pasted picture is the operator's until a task shows it. */
+      const scope = requestWorkspaceScope(request);
+      const { taskInboxProject } = await import("@/lib/taskAlbum/fileGrant");
+      projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
   };
   for (const [key, value] of url.searchParams) await check(key, value);
-  if (!["GET", "HEAD"].includes(request.method)) {
+  if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
     // Clone keeps the exact body and headers for the production parser.
     if (!(request.headers.get("content-type") ?? "").includes("application/json")) return [null];
     let body: unknown;
     try {
-      const { readBoundedJson } = await import("@/lib/attention/validation");
-      body = await readBoundedJson(request.clone());
-    } catch { return [null]; }
+      if (request.method === "POST" && ATTACHMENT_JSON_ROUTES.has(route)) {
+        body = await readByteBoundedJson(request.clone(), MAX_ATTACHMENT_JSON_BYTES);
+      } else {
+        const { readBoundedJson } = await import("@/lib/attention/validation");
+        body = await readBoundedJson(request.clone());
+      }
+    } catch (error) {
+      if (error instanceof ViewValidationError && error.status === 413) throw error;
+      return [null];
+    }
     if (body && typeof body === "object" && !Array.isArray(body)) input = body as Record<string, unknown>;
     await check("body", body);
+  }
+  if (route === "/api/recorded-check") {
+    if (input.action !== "read") return [null];
+    const { recordedCheckInput } = await import("@/lib/recordedChecks/input");
+    const { clientRequestId, ...envelope } = input;
+    if (typeof clientRequestId !== "string" || !clientRequestId || clientRequestId.length > 256
+      || !recordedCheckInput.strict().safeParse(envelope).success) return [null];
+    const receiptId = input.receiptId;
+    if (typeof receiptId !== "string" || !/^[a-f0-9]{64}$/.test(receiptId) || !callerConversationId(request)) return [null];
+    const { readRecorded } = await import("@/lib/recordedChecks/store");
+    projects.push(readRecorded(store => store.get(receiptId)?.binding.project ?? null, null));
   }
   if (route === "/api/logs/stream") {
     const { parseLogStreamSubs } = await import("@/lib/logTailStream");
@@ -234,12 +294,30 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     for (const id of (url.searchParams.get("ids") ?? "").split(",").filter(Boolean)) projects.push(await taskProject(id));
   }
   const supplied = (key: string) => typeof input[key] === "string" && Boolean((input[key] as string).trim()) || Boolean(url.searchParams.get(key)?.trim());
-  if ((route.startsWith("/api/projects/") || route.startsWith("/api/orchestrator/") || route === "/api/board" || route === "/api/timeline" || (route === "/api/tasks/curator" && request.method === "GET") || route === "/api/log/project-delete") && !supplied("project") && !(route === "/api/orchestrator/ghost" && (supplied("askId") || supplied("retryAskId")))) return [null];
+  /* «Needs you» across projects (docs/design/legatus/build-plan.md, slice 4)
+     names no project: its handler keeps only the rows of the projects the
+     caller reaches, so it passes as the collection read its route declares. */
+  const crossProjectDecisions = route === "/api/projects/decisions" && ["GET", "HEAD"].includes(request.method)
+    && url.searchParams.get("scope") === "all";
+  if ((route.startsWith("/api/projects/") || route.startsWith("/api/orchestrator/") || route === "/api/board" || route === "/api/timeline" || (route === "/api/tasks/curator" && request.method === "GET") || route === "/api/log/project-delete") && !supplied("project") && !crossProjectDecisions && !(route === "/api/orchestrator/ghost" && (supplied("askId") || supplied("retryAskId")))) return [null];
   if ((route === "/api/spawn" || route === "/api/spawn/validate") && request.method === "POST" && !supplied("cwd")) return [null];
   if (route === "/api/pipelines" && request.method === "POST" && (!supplied("project") || !supplied("repoDir"))) return [null];
   if (route === "/api/pipelines/preflight" && !supplied("repoDir")) return [null];
+  if (UPLOAD_ROUTES.has(route) && !supplied("project")) return [null];
   if ((route.startsWith("/api/runtime/") && !["/api/runtime/snapshot", "/api/runtime/stream", "/api/runtime/delivery-progress"].includes(route)) && !supplied("conversationId")) return [null];
   if ((route === "/api/conversation-host" || route === "/api/tmux" || route.startsWith("/api/session")) && !supplied("path") && !supplied("conversationId")) return [null];
+  const review = route === "/api/prototype-reviews/read" ? input.reviewId
+    : route === "/api/image" ? url.searchParams.get("prototype") : null;
+  if (typeof review === "string" && agentCapabilityClaim(request) === "valid"
+    && (route === "/api/prototype-reviews/read" || !supplied("taskId"))) {
+    const caller = callerConversationId(request);
+    if (currentLegatusSeat(caller)) {
+      const { legatusFormTarget } = await import("@/lib/prototypeReview/legatusRead");
+      try { projects.push(legatusFormTarget(caller, review, route === "/api/image" ? null : undefined).project); }
+      catch { projects.push(null); }
+      return projects;
+    }
+  }
   // Taskless forms address the authenticated seat's project. The route has no
   // explicit task/project argument in this case; absence is not a global read.
   if (["/api/prototype-reviews", "/api/prototype-reviews/scope", "/api/prototype-reviews/read"].includes(route)
@@ -250,6 +328,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     ]);
     const seat = authorizedManagerSeats(productionManagerAuthoritySources()).find(seat => seat.conversationId === caller);
     projects.push(seat?.project ?? null);
+  }
+  // An agent's secret request acts only in its own conversation's project.
+  if (["/api/secret-requests", "/api/secret-requests/read"].includes(route) && agentCapabilityClaim(request) === "valid") {
+    const caller = callerConversationId(request);
+    projects.push(caller ? await workspaceConversationProject(caller) : null);
   }
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
@@ -299,17 +382,27 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/spawn/validate"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
-      const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
-        : scope!.canAct(project) && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
+      const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
+        ? localLegatusProject() : null;
+      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session"].includes(route);
+      const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
+        : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
+          && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
+          && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
       try {
         projects = await targetProjects(route, request, args[0] as Context | undefined);
         if (projects.some(project => !permitted(project)) || (!projects.length && !collection)) return workspaceDenied();
         scope = requestWorkspaceScope(request);
         if (!scope || projects.some(project => !permitted(project))) return workspaceDenied();
-      } catch { return unavailable(); }
+      } catch (error) {
+        if (error instanceof ViewValidationError && error.status === 413) {
+          return NextResponse.json({ error: "attachment request is too large", code: error.code, delivery: "refused" }, { status: 413 });
+        }
+        return unavailable();
+      }
       try {
         const before = read ? scopeSignature(scope) : null;
         const response = await invoke(request, ...args);
@@ -334,6 +427,29 @@ function unavailable(): NextResponse {
 }
 
 export class WorkspaceRefusal extends Error {}
+
+/** The stored images this caller may read or attach: those of the projects they
+ * reach, as the gate reads them for this method, and their own uploads. null is
+ * no limit, which is what the owner and an install without a team have. */
+export function limitedImageReach(request: NextRequest): ImageReach | null {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return null;
+  const read = ["GET", "HEAD"].includes(request.method);
+  return {
+    uploader: composerUploadOwner(teamActor(request)),
+    allows: project => read ? scope.access(project) !== "none" : scope.canAct(project),
+  };
+}
+
+/** Whether the caller may still act in the project an upload names. The gate
+ * admits an upload before its body arrives, which takes as long as the network
+ * does, so the handler asks again before it publishes anything. */
+export function uploadProjectAllowed(request: NextRequest): boolean {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return true;
+  const named = new URL(request.url).searchParams.getAll("project");
+  return named.length > 0 && named.every(project => scope.canAct(project));
+}
 
 export function assertWorkspaceReadProject(request: Request, project: string): void {
   const scope = requestWorkspaceScope(request);

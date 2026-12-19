@@ -247,17 +247,25 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   expect(first.getAttribute("data-edge")).toBe("warning");
   expect(q(first, "[data-phone-card-badge]")!.textContent).toBe(en("mobile2.board.badgeQuestion"));
   expect(q(first, "[data-phone-card-ask]")!.textContent).toContain("Which unit file stays?");
-  /* Working appears once in the motion line; the footer retains the agent count. */
+  /* Working appears once in the motion line; one agent that is working adds no second count word. */
   const workingCard = q(host, '[data-phone-card="task:a1"]')!;
   expect(q(workingCard, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
   const agentsLine = q(workingCard, "[data-phone-card-agents]")!;
-  expect(agentsLine.textContent).toContain(en("mobile2.kanban.agents", { count: 1 }));
+  expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.agents", { count: 1 }));
   expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.working", { count: 1 }));
   expect(q(workingCard, "[data-foot-working]")).toBeNull();
   expect(q(host, '[data-phone-card="task:i2"] [data-phone-card-agents]')!.textContent).toContain(en("mobile2.kanban.noAgents"));
   /* The loose working conversation is under Not on a task. */
   expect(q(host, "[data-phone-kanban-unlinked]")!.textContent).toBe(en("kanban.notOnTask", { count: 1 }));
   expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).toContain(en("mobile2.kanban.notOnTask"));
+});
+
+test("a card with two agents and one working keeps its agent count beside the motion line", () => {
+  const files = [working(1), file(2)];
+  const { host } = mount({ files, tasks: [task("w1", "assigned", [files[0]!.path, files[1]!.path])] });
+  const card = q(host, '[data-phone-card="task:w1"]')!;
+  expect(q(card, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
+  expect(q(card, "[data-phone-card-agents]")!.textContent).toContain(en("mobile2.kanban.agents", { count: 2 }));
 });
 
 test("a tab tap moves the column, writes no history entry, and presence follows the column on screen", () => {
@@ -492,7 +500,7 @@ test("Done opens twenty cards at a time and counts them all", () => {
   expect(q(host, "[data-phone-kanban-more]")).toBeNull();
 });
 
-test("a card whose pipeline waits on the operator says the lane's state and draws the chain", () => {
+test("a card whose pipeline parked draws the chain and asks nothing: the stop is its seat's", () => {
   const files = [file(1)];
   const parked = {
     id: "parked", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "needs_decision", taskIds: ["t1"],
@@ -506,10 +514,11 @@ test("a card whose pipeline waits on the operator says the lane's state and draw
   } as unknown as Pipeline;
   const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads and hidden-tab traffic")], pipelines: [parked], attention: [attentionKey.pipeline("parked")] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
-  expect(card.getAttribute("data-edge")).toBe("warning");
-  expect(q(card, "[data-phone-card-badge]")!.getAttribute("data-pstate")).toBe("needs_decision");
+  /* «Needs you» holds forms only (operator, 2026-12-04): no edge, no badge, no ⚠. */
+  expect(card.getAttribute("data-edge")).toBeNull();
+  expect(q(card, "[data-phone-card-badge]")).toBeNull();
   expect(q(card, '[data-density="card"]')!.getAttribute("data-pipeline")).toBe("parked");
-  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")!.textContent).toBe("1");
+  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")).toBeNull();
 });
 
 test("a tap on a stage pill of the card's lane opens that stage's agent, within 11 px of it; any other tap opens the task (2026-10-16)", () => {

@@ -238,32 +238,36 @@ for (const state of STATES) {
   });
 }
 
-test("the command's one copy control ends its meta row at every pointer, clear of the output's own control (#2148)", async () => {
+test("the command's one copy control follows its last word, never in the output's right-hand column (#4430)", async () => {
   const event = toolEvent({ command: "rg --files src", outputPreview: "src/index.ts", exitCode: 0 });
-  const commandCopies = (host: Element) => Array.from(host.querySelectorAll("button")).filter((button) => button.getAttribute("aria-label") === en("tools.copyCommand"));
+  const isCommandCopy = (button: Element) => button.getAttribute("aria-label") === en("tools.copyCommand");
   const commandBlock = (host: Element) => Array.from(host.querySelectorAll("pre")).find((pre) => (pre.textContent ?? "").includes("rg --files src"))!;
   for (const coarse of [false, true]) {
     narrowViewport = coarse;
     coarsePointer = coarse;
     const host = mount(<ToolBody event={event} />);
-    const controls = commandCopies(host);
+    const controls = Array.from(host.querySelectorAll("button")).filter(isCommandCopy);
     expect(controls, "exactly one control copies the command").toHaveLength(1);
     const block = commandBlock(host);
-    /* It ends the row above the command, never inside the command's block... */
-    const row = controls[0]!.closest("[data-command-copy]");
-    expect(row?.getAttribute("data-command-copy")).toBe("meta");
-    /* It shares the right edge of the output's control: the same inset from the block's edge. */
-    expect(classOf(row!)).toContain(`mr-[${ACTION_INSET_PX}px]`);
-    expect(resolveControlPx(controls[0]!)).toBe(coarse ? ACTION_SIZE_COARSE_PX : ACTION_SIZE_FINE_PX);
-    expect(block.contains(controls[0]!)).toBe(false);
+    /* It sits on the command's own line, after its text, and is not anchored to the block's edge. */
+    expect(block.contains(controls[0]!)).toBe(true);
+    expect(block.lastElementChild).toBe(controls[0]);
+    expect(host.querySelector("[data-command-copy]")).toBeNull();
     expect(classOf(controls[0]!)).not.toContain("absolute");
-    /* ...so the command block is the height of its text: no reserved band,
-       no gutter, and nothing anchored in it to meet the output's control. */
+    expect(resolveControlPx(controls[0]!)).toBe(coarse ? ACTION_SIZE_COARSE_PX : ACTION_SIZE_FINE_PX);
+    /* The output's control is the only one anchored at the block's right edge. */
+    const anchored = Array.from(host.querySelectorAll("button")).filter((button) => classOf(button).includes("absolute"));
+    expect(anchored).toHaveLength(1);
+    expect(anchored[0]!.getAttribute("aria-label")).toBe(en("tools.copyOutput"));
+    /* The command block is the height of its text: no reserved band, no gutter. */
     expect(classOf(block.parentElement!)).not.toMatch(/min-h-/);
     expect(classOf(block)).not.toMatch(/(?:^|\s|:)pr-/);
     click(controls[0]!);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(copied.at(-1)).toBe("rg --files src");
+    click(anchored[0]!);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(copied.at(-1)).toBe("src/index.ts");
     flushSync(() => root!.unmount());
     root = null;
     dom.document.body.replaceChildren();

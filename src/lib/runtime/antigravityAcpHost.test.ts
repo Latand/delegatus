@@ -23,6 +23,7 @@ import {
 import { readAntigravityAuthState } from "@/lib/accounts/antigravity";
 import type { DeliveryReceipt } from "./engineHost";
 import { FileRuntimeEventStore } from "./eventStore";
+import { materializeStructuredHostAccess } from "./structuredSpawn";
 
 interface ScriptedAcpServer {
   child: ChildProcessWithoutNullStreams;
@@ -124,6 +125,26 @@ describe("AntigravityAcpHost", () => {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([false, true])("resolves shared package caches after Antigravity isolates HOME (restricted=%s)", restricted => {
+    const shared = path.join(root, "shared-cache");
+    const source = { NODE_ENV: "test" as const, HOME: root, XDG_CACHE_HOME: shared, PATH: process.env.PATH };
+    const owner = { pipelineId: "cache-probe", launchId: "cache-probe-launch", retainUntilClose: false };
+    const access = materializeStructuredHostAccess(restricted, source, null, path.join(root, "scratch"), owner);
+    const env = antigravityChildEnv(access.env, antigravityHome);
+    env.HOME = path.join(root, "isolated-home");
+    fs.mkdirSync(env.HOME);
+    fs.writeFileSync(path.join(cwd, "package.json"), "{}");
+    const cacheRoot = shared;
+    const probe = (command: string[], expected: string) => {
+      const result = Bun.spawnSync(command, { cwd, env, stdout: "pipe", stderr: "pipe" });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      expect(result.stdout.toString().trim()).toBe(expected);
+    };
+    probe([process.execPath, "pm", "cache"], path.join(cacheRoot, ".bun", "install", "cache"));
+    const uv = Bun.which("uv");
+    if (uv) probe([uv, "cache", "dir"], path.join(cacheRoot, "uv"));
   });
 
   it("builds pure launch args, allowlisted child env, and native ACP MCP server payloads", () => {
@@ -474,14 +495,23 @@ describe("AntigravityAcpHost", () => {
       },
     });
 
+    expect(host.agentControlState()).toMatchObject({ sessionKey: mintedSessionId, idle: true, turnId: null });
+    await expect(host.send({ id: "perm-1", text: "Run command" }, undefined, () => {
+      throw new Error("fixture writer changed");
+    })).rejects.toThrow("fixture writer changed");
+    expect(fake.received.some(message => message.method === "session/prompt")).toBe(false);
+    expect(host.agentControlState()).toMatchObject({ idle: true, turnId: null });
     const sent = await host.send({ id: "perm-1", text: "Run command" });
     expect(sent.outcome).toBe("turn-started");
     await new Promise((r) => setTimeout(r, 15));
     const state = await host.health();
     expect(state.status).toBe("attention");
     expect(state.pendingAttention).toEqual(["antigravity-permission:77"]);
+    expect(host.agentControlState()).toMatchObject({ status: "attention", attentionPending: true, turnId: state.activeTurnRef });
+    expect(host.agentAttentionRequest("antigravity-permission:77")).toBeDefined();
 
     await host.answer("antigravity-permission:77", { decision: "approve" });
+    expect(host.agentAttentionRequest("antigravity-permission:77")).toBeUndefined();
     expect(fake.received.find((m) => m.id === 77 && (m.result as { outcome?: { optionId?: string } })?.outcome?.optionId === "allow_1")).toBeDefined();
 
     const turnId = sent.outcome === "turn-started" ? sent.turnId : "";

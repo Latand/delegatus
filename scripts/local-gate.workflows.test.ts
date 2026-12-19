@@ -13,6 +13,18 @@ function read(name: string) {
     concurrency: { "cancel-in-progress": boolean | string };
   };
 }
+test("performance evidence is published only by release jobs and PR calibration has read-only credentials", () => {
+  const workflow = Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/candidate-performance.yml"), "utf8")) as {
+    on: { push: object; workflow_dispatch: { inputs: { revision: { required: boolean } } } };
+    jobs: Record<string, { permissions: object; concurrency: { "cancel-in-progress": boolean }; "timeout-minutes": number }>;
+  };
+  expect(workflow.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
+  expect(workflow.on.workflow_dispatch.inputs.revision.required).toBeTrue();
+  expect(workflow.jobs.measure).toMatchObject({ permissions: { contents: "read", actions: "read", checks: "write" },
+    concurrency: { "cancel-in-progress": false }, "timeout-minutes": 150 });
+  expect(workflow.jobs["dry-run"]?.permissions).toEqual({ contents: "read" });
+  expect(workflow.jobs["dry-run"]?.concurrency["cancel-in-progress"]).toBeTrue();
+});
 test("Docker publishing stays on main and tags; PR scope admits image inputs and rejects unrelated paths", () => {
   const docker = read("docker-image.yml");
   expect(docker.on.push).toEqual({ branches: ["main"], tags: ["v*"] });

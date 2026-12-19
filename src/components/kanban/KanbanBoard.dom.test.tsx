@@ -241,6 +241,28 @@ test("a working card the projection found no lane or turn for says who works and
   expect(row.querySelectorAll("[data-timeline-line]")).toHaveLength(0);
 });
 
+test("a Gantt row says how long its stopped lanes have stood, and says nothing for a moving lane", async () => {
+  const { BoardTimeline } = await import("./BoardTimeline");
+  const { getLocale, translate } = await import("@/lib/i18n");
+  const nowMs = 1_800_000_000_000;
+  const stoppedLane = (id: string, state: string, daysAgo: number) => ({ pipeline: { id, state, pausedState: null, createdAt: new Date(nowMs - 40 * 86_400_000).toISOString(),
+    closedAt: null, runs: [{ stageId: "build", attempts: [{ completedAt: new Date(nowMs - daysAgo * 86_400_000).toISOString() }] }] } });
+  const card = (id: string, lanes: unknown[]) => ({ id: `task:${id}`, project: "fixture", task: task(id, "assigned", `Task ${id}`), working: 1, motion: { key: "working" }, pipelines: lanes }) as never;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  flushSync(() => root.render(<BoardTimeline project="fixture" nowMs={nowMs} pipelines={[]} members={[]}
+    cards={[card("one", [stoppedLane("a", "needs_decision", 3)]), card("two", [stoppedLane("b", "paused", 4), stoppedLane("c", "needs_review", 9)]), card("moving", [stoppedLane("d", "running", 12)])]}
+    preference={{ view: "timeline", hours: 24, expanded: {} }} onPreference={() => {}} />));
+  const locale = getLocale();
+  const words = (id: string) => host.querySelector(`[data-timeline-task="${id}"] [data-timeline-stopped]`)?.textContent ?? null;
+  const days = (count: number) => translate(locale, "mobile2.kanban.ageDays", { count });
+  expect(words("one")).toBe(translate(locale, "lanes.stoppedFor", { duration: days(3) }));
+  expect(words("two")).toBe(translate(locale, "lanes.stoppedForMany", { count: 2, duration: days(9) }));
+  expect(words("moving")).toBeNull();
+});
+
 test("the layout mode follows the board's own width, tabbed from 640 px up to 767 px", () => {
   expect(kanbanLayoutMode(640)).toBe("tabs");
   expect(kanbanLayoutMode(767)).toBe("tabs");

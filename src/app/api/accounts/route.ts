@@ -5,7 +5,7 @@ import { activeClaudeAccountId, claudeAccountsMutationLocked, claudeLegacyAccoun
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "@/lib/accounts/claudeLogin";
 import { providerCredentialChangedAt, readProviderMessageHealth } from "@/lib/accounts/claudeProviderHealth";
 import { antigravityAccountSection } from "@/lib/accounts/antigravityAccountSection";
-import { engineCliPresence } from "@/lib/accounts/engineConnection";
+import { cliInstalls, cliReports } from "@/lib/accounts/engineConnection";
 import { activeCopilotAccountId, listCopilotAccounts } from "@/lib/accounts/copilot";
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { accountProjectRows } from "@/lib/accounts/projectAccountsView";
@@ -118,7 +118,7 @@ export async function GET() {
   /* Whether each engine's command resolves (#1876): a bounded `--version`,
      cached for a minute, started before the durable reads so it overlaps them.
      `GET /api/accounts/cli` re-probes on demand. */
-  const cliProbe = Promise.all([engineCliPresence("claude"), engineCliPresence("codex"), engineCliPresence("antigravity")]);
+  const cliProbe = cliReports();
   const registry = agentRegistry();
   const snapshot = registry.readOnlySnapshot();
   const now = Date.now();
@@ -166,7 +166,8 @@ export async function GET() {
   const claudeNextChosen = selectNext("claude", claudeAccountList);
   const codexLogins = managedCodexRuntime().peekLogins(codexAccountList);
   const codexAccounts = codexAccountList.map((account) => {
-    const authenticated = liveFreshObservation(codexObservations[account.id], now);
+    const projection = accountProjection(codexObservations[account.id], account.authPresent, now);
+    const authenticated = projection.auth.state === "authenticated";
     const login = codexLogins.get(account.id) ?? { state: "idle" as const, attemptState: null, deviceAuth: null };
     const compatibilityPending = Boolean(account.loginPane && !authenticated);
     return {
@@ -182,7 +183,7 @@ export async function GET() {
       deviceAuth: login.deviceAuth,
       loginReason: authenticated || compatibilityPending ? null : login.reason ?? null,
       ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, projectDisplayNames) } : {}),
-      ...accountProjection(codexObservations[account.id], account.authPresent, now),
+      ...projection,
     };
   });
   const claudeLogins = claudeLoginSupervisor.forAccounts(claudeAccountList.map((account) => account.id));
@@ -193,7 +194,7 @@ export async function GET() {
     const providerObservation = claudeObservations[account.id];
     const credentialChangedAt = account.provider ? providerCredentialChangedAt(account.home) : null;
     const providerObservedNow = currentObservation(providerObservation, now)
-      && (credentialChangedAt === null || Date.parse(providerObservation!.authCheckedAt) > credentialChangedAt);
+      && (credentialChangedAt === null || Date.parse(providerObservation?.authCheckedAt ?? "") > credentialChangedAt);
     const messages = account.provider && providerHeadersSafe ? readProviderMessageHealth(account.home) : null;
     const providerAuthState = !account.authPresent || !providerHeadersSafe ? "error"
       : messages ? messages.state
@@ -225,7 +226,10 @@ export async function GET() {
   const claudeMigration = migrationProjection("claude", snapshot, phasesByIntent);
   const codexAuto = autoBalanceProjection("codex", snapshot, now);
   const claudeAuto = autoBalanceProjection("claude", snapshot, now);
-  const [claudeCli, codexCli, antigravityCli] = await cliProbe;
+  const cli = await cliProbe;
+  const claudeCli = cli.claude.presence;
+  const codexCli = cli.codex.presence;
+  const antigravityCli = cli.antigravity.presence;
   return NextResponse.json({
     codex: {
       active: listedOr(codexAccountList, snapshot.engineRouting.codex.activeAccountId) ?? listedOr(codexAccountList, activeCodexAccountId()) ?? "",
@@ -246,6 +250,8 @@ export async function GET() {
     },
     /* The recorded Antigravity sign-in; the setup guide and the accounts screens read it. */
     antigravity: antigravityAccountSection(antigravityCli),
+    /* Where each program's command was found and its version, for the setup guide's status popovers. */
+    cliInstalls: cliInstalls(cli),
     /* The launch draft reads this section to offer Copilot accounts. */
     copilot: copilotLaunchSection(),
     mutationLocked: { codex: codexAccountsMutationLocked(), claude: claudeAccountsMutationLocked() },

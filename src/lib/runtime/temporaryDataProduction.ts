@@ -331,7 +331,11 @@ export async function runTemporaryDataSweep(ports: { scan: (directories: string[
     const discovered = discoverTemporaryData(store, registry, now, discoveryDeadline, undefined, undefined, !!ports.cleaner);
     const report = await sweepTemporaryData(store, {
       mode, now, checkoutReads, cleaner: ports.cleaner, taskReferences: openTaskReferencesEvidence,
-      budgetMs: Math.max(0, Math.min(5000, deadline - Date.now())), authority: async row => temporaryDataAuthority(row, registry, roots, now),
+      // Use the same durable, revalidated checkout listings as the scratch
+      // worker. Its checkpoint timestamps are wall-clock values.
+      checkoutProgress: mode === "on" ? roots : undefined,
+      budgetMs: Math.max(0, Math.min(ports.cleaner ? 5000 : 20_000, deadline - Date.now())),
+      authority: async row => temporaryDataAuthority(row, registry, roots, now),
       references: async (row, target, inventory) => {
         if (!ports.containerReferences && retentionUnderTest())
           throw new RetentionTestSafetyError("retention test refused the default Docker reference observer");
@@ -349,7 +353,17 @@ export async function runTemporaryDataSweep(ports: { scan: (directories: string[
       at: new Date().toISOString(), discovered, legacyCopiesQueued: queue?.queued ?? 0,
       legacyCopyQueueError: !!queue?.errors.length, legacyCopyQueueErrors: queue?.errors ?? [], ...report,
     });
-    return { ...report, more: !!ports.cleaner && (store.namespaces(now(), 1, true).length > 0 || store.dueEvidence(now()).length > 0) };
+    const at = now();
+    const namespaces = ports.cleaner ? store.namespaces(at, 4, true) : [];
+    const due = ports.cleaner ? store.dueEvidence(at) : [];
+    const more = namespaces.length > 0 || due.length > 0;
+    // Time and retry counters change even when the backlog does not. Compare
+    // the next bounded set of paths and cursors instead.
+    const progress = more ? createHash("sha256").update(JSON.stringify([
+      namespaces.map(row => [row.directory, row.cursor]),
+      due.map(row => [row.directory, row.identity]),
+    ])).digest("hex") : undefined;
+    return { ...report, more, progress };
   } finally {
     while (checkoutReads.size > 128) checkoutReads.delete(checkoutReads.keys().next().value!);
     roots.close(); store.close();

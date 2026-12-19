@@ -1,44 +1,84 @@
 {
   "readings": {
     "390-en-light": {
-      "command": 352,
+      "command": 224.5,
       "output": 352,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
     },
     "390-en-dark": {
-      "command": 352,
+      "command": 224.5,
       "output": 352,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
     },
     "390-uk-light": {
-      "command": 352,
+      "command": 224.5,
       "output": 352,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
     },
     "390-uk-dark": {
-      "command": 352,
+      "command": 224.5,
       "output": 352,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
     },
     "1280-en-light": {
-      "command": 1244,
+      "command": 732.5,
       "output": 1244,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
     },
     "1280-en-dark": {
-      "command": 1244,
+      "command": 732.5,
       "output": 1244,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
     },
     "1280-uk-light": {
-      "command": 1244,
+      "command": 732.5,
       "output": 1244,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
     },
     "1280-uk-dark": {
-      "command": 1244,
+      "command": 732.5,
       "output": 1244,
-      "commandCopies": 1
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
     }
   },
   "failures": []

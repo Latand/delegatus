@@ -22,6 +22,9 @@ import { callableTools, createToolLoop } from "./toolLoop";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { readRelayStore, updateRelayStore, type PairedRelay } from "./store";
 import { relayCall } from "./client";
+import { CloneDirectory } from "./cloneDirectory";
+import { cloneMethodDescriptor } from "./cloneMethods.fixture";
+import { sendAsClone } from "./cloneSend";
 
 const captures: Record<string, unknown> = {};
 test.each([true, false])("owner private loop captures real selection, claim, Telegram publish, copied answer and completion (owner tier %s)", async ownerTier => {
@@ -30,8 +33,15 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
   saveTasks([telegramTask([round])]);
   const wire: Record<string, unknown> = { claim: null, publish: null, copied_answer: null, completion: null };
   let claimed: ExternalRelayRequest | undefined;
-  let completeCount = 0, publishes = 0;
+  let completeCount = 0, publishes = 0, cloneAttempts = 0;
   const server = await startTestRelay((req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") return { body: { ...cloneMethodDescriptor(server.origin), api_base: `${server.origin}/v1` } };
+    if (req.url === "/v1/targets?include=chats") return { body: { targets: [{ target_id: "target_1", name: "Fixture clone", active: true, chats: [] }] } };
+    if (req.url === "/v1/targets/target_1/send") {
+      cloneAttempts++;
+      expect(body).toMatchObject({ chat_id: 41, method: "sendRichMessage" });
+      return { status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } };
+    }
     if (req.url?.endsWith("/requests/claim")) {
       wire.claim = body;
       return { body: { request: claimed } };
@@ -58,7 +68,12 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
   let token: string | null = null;
   let published: Promise<unknown> | undefined;
   const publisher = createTelegramPublisher(() => readRelayStore().relays, () => token ? "123" : null);
+  const clones = new CloneDirectory({ file: path.join(process.env.TMPDIR!, `owner-clones-${ownerTier}.json`),
+    relays: () => [{ ...paired, origin: server.origin }], now: Date.now, origin: server.origin });
   const service = new TelegramBotService({ ...productionTelegramBotDependencies(), openStore: () => store, removeStoreFiles: () => {},
+    clones: { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat), valid: (route, chat) => clones.valid(route, chat),
+      invalidate: (route, kind) => clones.invalidate(route, kind),
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
     transportFor: () => transport, saveToken: t => { token = t; }, removeToken: () => { token = null; },
     withStoredToken: consume => token ? consume(token, "123") : null,
     publishMessage: receipt => {
@@ -71,11 +86,12 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     await service.connect(fakeBotToken()); await service.stopPoller();
     transport.handlers.getChat = () => ok({ id: 41, type: "private", first_name: "Owner" });
     transport.script("sendRichMessage", ok({ message_id: 17, date: 1791724800, chat: { id: 41 } }));
-    const origin = spyOn(self, "readSelf").mockReturnValue({ v: 1, installId: "fixture", label: "Fixture", publicUrl: "https://board.example.invalid", check: null });
+    const origin = spyOn(self, "backgroundPublicOrigin").mockReturnValue("https://board.example.invalid");
     let rich: ReturnType<typeof renderPrototypeTelegram>;
     try { rich = renderPrototypeTelegram(round, [], "Review layout"); }
     finally { origin.mockRestore(); }
     await service.sendOwnerReview({ clientRequestId: round.id, message: rich });
+    expect(cloneAttempts).toBe(1);
     expect(transport.callsOf("sendRichMessage")[0]!.params.chat_id).toBe(41);
     expect(store.chat("41")!.postAllowed).toBe(false);
     const sentMarkdown = (transport.callsOf("sendRichMessage")[0]!.params.rich_message as { markdown: string }).markdown;
@@ -88,21 +104,23 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     expect((wire.publish as { text: string }).text).not.toContain("<tg-");
     const sentText = rich.plainText!;
     expect(sentText).toContain("Питання 1/3 · Where should this live?");
-    expect(sentText.split("\n")[1]).toBe(`#proto-${round.id.slice(3, 11)}`);
+    expect(sentText.split("\n")[1]).toBe(`#proto-${round.id}`);
     expect(sentText).toContain("Проєкт: Orchard");
     expect(sentText).not.toMatch(/Review layout · #proto-/);
     await service.sendOwnerReview({ clientRequestId: round.id, message: rich });
+    expect(cloneAttempts).toBe(1);
     expect(publishes).toBe(1);
     expect(transport.callsOf("sendPoll")).toHaveLength(0);
     wire.copied_answer = copied;
+    const reply = copied.padEnd(16_001);
     const request: ExternalRelayRequest = requestSchema.parse({ ...sampleRequest, request_id: `owner_private_${ownerTier}`, chat: { key: "private_chat_fixture" },
       answer: { max_chars: 4000, progress: "notes" }, input: { ...sampleRequest.input,
         requester: { key: "owner", is_owner: true, is_admin: false, is_anonymous_admin: false, can_restrict_members: false, can_delete_messages: false },
         tools: [{ name: "owner_get_clone", summary: "Owner read", mode: "handoff" }],
         conversation: [{ id: "m_review", author: { key: "bot", name: "Clone", self: true }, sent_at: (wire.publish as { sent_at: string }).sent_at, text: rich.plainText!, reply_to: null },
-          { id: "m_answer", author: { key: "owner", name: "Owner", self: false }, sent_at: "2026-10-11T13:21:00Z", text: copied, reply_to: "m_review" }], respond_to: "m_answer" } });
+          { id: "m_answer", author: { key: "owner", name: "Owner", self: false }, sent_at: "2026-10-11T13:21:00Z", text: reply, reply_to: "m_review" }], respond_to: "m_answer" } });
     expect(request.chat).toEqual({ key: "private_chat_fixture" });
-    expect(ownerTierFor(paired.targets[0]!, request)?.text ?? null).toBe(ownerTier ? copied : null);
+    expect(ownerTierFor(paired.targets[0]!, request)?.text ?? null).toBe(ownerTier ? reply : null);
     expect(callableTools(request)).toEqual([]);
     const loop = createToolLoop(paired, request, { signal: new AbortController().signal, lose: () => {}, ack: async () => true });
     expect(loop.tools).toEqual([]);
@@ -119,13 +137,12 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     finally { clock.mockRestore(); }
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: "m_answer" } });
     expect(completeCount).toBe(1);
-    expect(loadTasks()[0]!.prototypeReviews![0]!.decision).toMatchObject({ chosen: [2] });
+    expect(loadTasks()[0]!.prototypeReviews![0]!.decision).toMatchObject({ chosen: [2], originalReply: reply });
     captures[String(ownerTier)] = wire;
     if (process.env.LLV_RELAY_PRIVATE_LOOP_OUTPUT) fs.writeFileSync(process.env.LLV_RELAY_PRIVATE_LOOP_OUTPUT, JSON.stringify(captures, null, 2) + "\n");
     else {
-      const expected = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/install_owner_private_loop.json"), "utf8"))[String(ownerTier)];
-      expected.claim.features.push("relay_guest_answers");
+      const expected = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/install_owner_private_full_reference.json"), "utf8"))[String(ownerTier)];
       expect(wire).toEqual(expected);
     }
-  } finally { await service.remove(); await server.close(); }
+  } finally { await service.remove(); await clones.idle(); await server.close(); }
 });

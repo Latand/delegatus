@@ -1,9 +1,10 @@
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
-import { readSession } from "@/lib/session/reader";
+import { readOpenCodeSession, readSession } from "@/lib/session/reader";
 import { readAgentSessionTarget } from "@/lib/agent/registry";
 import { claudeProjectRootFor, codexSessionRootFor, pathAllowed } from "@/lib/scanner/roots";
+import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 import type { ApiError } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -17,7 +18,12 @@ function engineForPath(pathname: string): "claude" | "codex" | null {
 
 async function workspaceGET(req: NextRequest): Promise<NextResponse<ReturnType<typeof readSession> | ApiError>> {
   const conversationId = req.nextUrl.searchParams.get("conversationId");
-  const target = await readAgentSessionTarget(conversationId, req.nextUrl.searchParams.get("path") ?? "", req.signal);
+  const requestedPath = req.nextUrl.searchParams.get("path") ?? "";
+  if (!conversationId && openCodeSessionId(requestedPath)) {
+    const session = await readOpenCodeSession(requestedPath);
+    return session ? NextResponse.json(session) : NextResponse.json({ error: "OpenCode session is unavailable" }, { status: 404 });
+  }
+  const target = await readAgentSessionTarget(conversationId, requestedPath, req.signal);
   const pathname = target.path;
   if (target.unavailable) {
     return NextResponse.json(

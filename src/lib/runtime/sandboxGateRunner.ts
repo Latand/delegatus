@@ -10,7 +10,7 @@ import { cpuSlotForOwner, inheritedCpuSlot } from "./cpuAdmission";
 import { cpuOwnerIdentity, signalSandboxContext } from "./signalSandboxContext";
 import { cpuWaitBudget, cpuInheritedWaitMs, cpuBudgetTimer } from "./cpuAdmissionBudget";
 import { parseMemorySize } from "./agentMemory";
-import { commandStatus, spawnOwnedCommand } from "./ownedCommandProcess";
+import { commandStatus, spawnOwnedCommand, type OwnedCommandOutput } from "./ownedCommandProcess";
 
 type Gate = { root: string; inode: string; owner: ProcessIdentity; parent: ProcessIdentity; timeoutMs: number; startedAt: number; directory: string; waitRoot: string; recorded?: RecordedSupervisorObligation | null };
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -97,7 +97,7 @@ export async function guardSandboxGate(file: string): Promise<never> {
 /** Execute locally, inside the already established signal domain. The user
  * manager never starts the workload. A blocked child enters the bounded leaf
  * before its first exec, and a separate guardian owns its whole cgroup. */
-export async function runSandboxGate(command: string[], timeoutMs: number, entry: string): Promise<never> {
+export async function runSandboxGate(command: string[], timeoutMs: number, entry: string, output?: OwnedCommandOutput): Promise<never> {
   const context = signalSandboxContext();
   if (!context) throw new Error("owned runner namespace context is missing");
   const currentGroup = fs.readFileSync("/proc/self/cgroup", "utf8").split("\n").find(line => line.startsWith("0::"))!.slice(3);
@@ -161,7 +161,7 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
       fifo.once("exit", code => code === 0 ? resolve() : reject(new Error("owned runner could not create its exec barrier")));
     });
     const argv = timedCommand([barrier, ...command], 'barrier=$1; shift; read -r < "$barrier" || exit 69; export LLV_OWNED_TEST_RUNNER_PID=$$; ');
-    child = spawnOwnedCommand(argv, { marker: true, env: { ...budget.env, LLV_OWNED_TEST_RUN_CGROUP: cgroup } });
+    child = spawnOwnedCommand(argv, { marker: true, output, env: { ...budget.env, LLV_OWNED_TEST_RUN_CGROUP: cgroup } });
     const execution = observeCommandExecution(child);
     const commandIdentity = producerCommandIdentity(child.pid);
     producerReport("namespace", commandIdentity);
@@ -174,7 +174,7 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
     const endWork = () => cleanup ??= empty(gate);
     cancel = () => { interrupted ||= 143; endWork().catch(error => console.error(error)); };
     process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
-    stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { interrupted ||= 124; endWork().catch(error => console.error(error)); });
+    stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { if (!interrupted) { console.error("owned runner: deadline expired"); interrupted = 124; endWork().catch(error => console.error(error)); } });
     if (!child.pid) throw new Error("owned runner namespace worker did not start");
     fs.writeFileSync(path.join(work, "cgroup.procs"), String(child.pid));
     if (!fs.readFileSync(`/proc/${child.pid}/cgroup`, "utf8").split("\n").includes(`0::${cgroup}`)) throw new Error("owned runner worker escaped its bounded leaf");

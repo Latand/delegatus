@@ -217,6 +217,67 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
   expect(instructions).toContain(rule);
 });
 
+test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the rule from its new instructions", async engine => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-legatus-"));
+  const savedState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const sessionId = ["12222222", "2222", "4222", "8222", "222222222222"].join("-");
+  const key = { engine, sessionId };
+  const project = "boot-memory-project";
+  const instruction = "Consult the latest form before applying a retained review decision.";
+  const { leaveSeatLessons } = await import("@/lib/memory/roleStore");
+  const { legatusDecisionRule } = await import("@/lib/memory/legatusCitation");
+  const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
+  const { conversation } = addStructuredRestartConversation(registry, directory, { engine, sessionId, status: "unhosted", turn: "busy" });
+  const left = leaveSeatLessons({
+    source: { origin: "seat", project, roleId: "legatus", fixRound: false, conversationId: conversation.id },
+    lessons: [{ scope: "role", rule: instruction, why: "An answer revised the earlier choice." }],
+    now: "2026-11-25T10:00:00.000Z",
+  }).left[0]!;
+  registry.upsert({ ...registry.hostEntry(key)!, pendingAction: "handoff",
+    launchProfile: emptyLaunchProfile({ cwd: directory, learnedRules: { project, roleId: "legatus" } }) });
+  const identity = captureProcessIdentity(process.pid);
+  const host = new FakeEngineHost(createFakeDeliveryLedger());
+  const state = await host.health();
+  Object.assign(host, {
+    health: async () => ({ ...state, pid: identity.pid, processStartIdentity: identity.startIdentity, sessionKey: sessionId }),
+    setWriterFence: () => {}, onStateChange: () => () => {},
+  });
+  const opened: string[] = [];
+  const open = async (text: string | undefined) => {
+    expect(text).toContain(instruction);
+    expect(memoryDeliveries().at(-1)?.delivery).toMatchObject({ conversationId: conversation.id, confirmed: false });
+    expect(() => legatusDecisionRule(project, conversation.id, left.id)).toThrow("received or opened");
+    opened.push(left.id);
+    return host as never;
+  };
+  try {
+    const adopted = await adoptStructuredHostsAtStartup({
+      registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+      resolveCodexOwner: () => ({ home: directory, kind: "managed" }),
+      resolveClaudeOwner: () => ({ home: directory, kind: "managed", transcriptRoot: directory, env: { NODE_ENV: "test", HOME: directory } }),
+      adopt: engine === "codex" ? (store, options, env, filter, processed, hooks) =>
+        adoptCodexRegistryHosts(store, options, { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, filter, processed, {
+          ...hooks, adoptHost: (_id, opts) => open(opts.developerInstructions),
+        }) : async () => [],
+      adoptClaude: engine === "claude" ? (store, options, env, filter, processed, hooks) =>
+        adoptClaudeRegistryHosts(store, options, { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, filter, processed, {
+          ...hooks, adoptHost: (_id, opts) => open(opts.appendSystemPrompt),
+        }) : async () => [],
+    });
+    expect(adopted.map(item => item.key)).toEqual([key]);
+    expect(opened).toEqual([left.id]);
+    expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close(); registry.close();
+    if (savedState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = savedState;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test.each(["codex", "claude"] as const)("startup keeps an undesignated pipeline orchestrator clean on %s", async (engine) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), `llv-startup-pipeline-orchestrator-${engine}-`));
   const previousState = process.env.LLV_STATE_DIR;
@@ -887,7 +948,7 @@ test("startup socket recovery retains a partially adopted host and drains its he
   const ledger = createFakeDeliveryLedger();
   const listeners = new Set<() => void>();
   const processIdentity = captureProcessIdentity(process.pid);
-  const host = Object.assign(new FakeEngineHost(ledger, {
+  const host = Object.assign(new ObservedDeliveryHost(ledger, {
     status: "idle", sessionKey: sessionId, endpoint: "fake:partial-adoption", pid: processIdentity.pid,
     processStartIdentity: processIdentity.startIdentity, eventCursor: 0, protocolVersion: "fixture",
     activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
@@ -983,7 +1044,8 @@ test("startup socket recovery retains a partially adopted host and drains its he
       deliver: async () => { throw new Error("delivered hold must not drain twice"); },
     }, registry);
 
-    await waitFor(() => ledger.writes.length === 1);
+    // The queue can finish the held send asynchronously under load.
+    await host.sent.promise;
     expect(structuredStartupHosts()).toMatchObject([{ key, host }]);
     expect(ledger.writes).toEqual([expect.objectContaining({
       id: operationId,
@@ -2814,7 +2876,10 @@ test("startup adoption replaces an incumbent owner whose boot epoch is dead", as
   const current = captureProcessIdentity(process.pid);
   expect(current.startIdentity).not.toBeNull();
   expect(current.bootEpoch).not.toBeNull();
-  const incumbent = { ...current, bootEpoch: `${current.bootEpoch}:earlier` };
+  // A different PID namespace on the same Linux boot cannot prove exit.
+  const incumbent = { ...current, bootEpoch: current.bootEpoch?.startsWith("linux:")
+    ? current.bootEpoch.replace(/^linux:[^:]+:/, "linux:earlier-boot:")
+    : `${current.bootEpoch}:earlier` };
   registry.upsert({
     key,
     artifactPath: stored.artifactPath,
@@ -4018,7 +4083,7 @@ test.each(["codex", "claude"] as const)(
       expect(scheduledRetries).toHaveLength(1);
       expect(scheduledRetryDelays).toEqual([1000]);
       expect(replacementAttempts).toBe(0);
-      expect(startupLogs).toEqual([]);
+      expect(startupLogs).toEqual([["[structured hosts] startup adoption recovered", { attempts: 1 }]]);
       const refused = registry.readOnlySnapshot().entries[`${engine}:${sessionId}`]!;
       expect(refused.structuredHost?.process).toEqual(identities.engine);
       expect(refused.claimOwner).toBe(`structured-host:${JSON.stringify(identities.viewer)}`);
@@ -7781,4 +7846,22 @@ test("a replaced transcript cannot prove that its predecessor turn survived star
     expect(restartCutEvidenceUnresolved(hostKey)).toBe(true);
     expect(viewer.attempts).toEqual([]);
   } finally { await viewer.close(); }
+});
+
+test.each(["dead", "unhosted"] as const)("deployment census includes the busy %s generation recognized by startup", async status => {
+  setSystemTime(Date.parse("2026-11-17T13:00:00Z"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-deploy-cut-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const sessionId = ["f7000000", "0000", "4000", "8000", "000000000001"].join("-");
+  const active = addStructuredRestartConversation(registry, directory, { engine: "claude",
+    sessionId, status, turn: "busy", activeTurnRef: "released-turn", transcriptRecords: recentClaudeRecords("tool-call") });
+  addStructuredRestartConversation(registry, directory, { engine: "claude", sessionId: sessionId.slice(0, -1) + "2",
+    status: "dead", turn: "terminal", transcriptRecords: recentClaudeRecords("end-turn") });
+  const viewer = restartCutStartup(registry, directory);
+  try {
+    expect(registry.deploymentHostTurns().map(row => row.conversationId)).toEqual([active.conversation.id]);
+    await viewer.boot();
+    expect(viewer.cuts()).toMatchObject([{ conversationId: active.conversation.id, hostKey: `claude:${sessionId}`,
+      turnRef: "released-turn", reason: "viewer-restart" }]);
+  } finally { await viewer.close(); registry.close(); }
 });

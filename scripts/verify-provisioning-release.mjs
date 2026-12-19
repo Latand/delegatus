@@ -129,7 +129,7 @@ export async function verifyProvisioningRelease(origin, sandbox, env) {
   return { ...baseline, heldReplies };
 }
 
-async function verifyFixtureLane(origin, checkout, remote, git, env, holdReply) {
+export async function verifyFixtureLane(origin, checkout, remote, git, env, holdReply) {
   await git(checkout, "add", ".");
   await git(checkout, "-c", "user.name=Provisioning Fixture", "-c", "user.email=noreply", "commit", "-m", "provisioning fixture");
   await git(checkout, "remote", "add", "origin", remote);
@@ -168,10 +168,22 @@ async function verifyFixtureLane(origin, checkout, remote, git, env, holdReply) 
   let faultEntry;
   let interrupted = false;
   let faultVerified = false;
+  let waitingForFirstAttempt = false;
+  const fixture = holdReply ?? "release";
   const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    const response = await fetch(`${origin}/api/pipelines/${encodeURIComponent(laneId)}`, { headers, signal: AbortSignal.timeout(5_000) });
-    const lane = (await response.json()).pipeline;
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const signal = AbortSignal.timeout(Math.min(5_000, remaining));
+    let lane;
+    try {
+      const response = await fetch(`${origin}/api/pipelines/${encodeURIComponent(laneId)}`, { headers, signal });
+      lane = (await response.json()).pipeline;
+    } catch (error) {
+      if (Date.now() >= deadline || (signal.aborted && remaining <= 5_000)) break;
+      throw error;
+    }
+    if (Date.now() >= deadline) break;
     if (holdReply && !interrupted && await lstat(gateEntry).then(() => true, error => {
       if (error.code === "ENOENT") return false;
       throw error;
@@ -218,9 +230,16 @@ async function verifyFixtureLane(origin, checkout, remote, git, env, holdReply) 
       && !(holdReply && faultVerified && lane.provisioningStep.reason === "toolchain-reply-lost")) {
       throw new Error(`provisioning fixture interrupted at ${lane.provisioningStep.step} (${lane.provisioningStep.reason})`);
     }
-    if (lane && lane.state !== "provisioning" && !lane.provisioningStep && lane.lastPassedCommit === planned) {
+    const receiptConsumed = lane?.lastPassedCommit === planned && lane.state !== "provisioning" && !lane.provisioningStep;
+    const attemptCount = lane?.runs?.[0]?.attempts?.length ?? 0;
+    // Provisioning commits the running lane before the controller records its first attempt.
+    waitingForFirstAttempt = receiptConsumed && attemptCount === 0 && lane.state === "running" && lane.cursor?.state === "pending";
+    if (receiptConsumed && !waitingForFirstAttempt) {
       if (holdReply && !faultVerified) throw new Error(`${holdReply} fixture never verified the held reply transition`);
-      if (lane.runs?.[0]?.attempts?.length !== 1) throw new Error(`${holdReply ?? "release"} fixture did not start exactly one first-stage child`);
+      if (attemptCount !== 1) {
+        const detail = lane.stateDetail ? `: ${lane.stateDetail}` : "";
+        throw new Error(`${fixture} fixture observed ${attemptCount} first-stage attempts (expected one, lane ${lane.state})${detail}`);
+      }
       if (holdReply) {
         const events = (await readFile(eventsFile, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
         const adds = events.filter(event => event.type === "worktree-add" && event.pipelineId === laneId);
@@ -239,7 +258,11 @@ async function verifyFixtureLane(origin, checkout, remote, git, env, holdReply) 
       if (receipt.key !== key) throw new Error("release fixture graph has no matching receipt");
       return { lane: laneId, planned, graph: key, workerEntry: workerPath, ...(holdReply ? { heldReply: holdReply } : {}) };
     }
-    await new Promise(resolve => setTimeout(resolve, 150));
+    const pollDelay = Math.min(150, deadline - Date.now());
+    if (pollDelay > 0) await new Promise(resolve => setTimeout(resolve, pollDelay));
+  }
+  if (waitingForFirstAttempt) {
+    throw new Error(`${fixture} fixture consumed its provisioning receipt but no first-stage attempt appeared within 60 s`);
   }
   throw new Error("release fixture did not consume its cold provisioning receipt inside 60 s");
 }
@@ -287,8 +310,17 @@ export async function serveProvisioningFixture({ root, bun, standalone = false, 
     child.once("close", resolve);
     child.once("error", resolve);
   });
-  let log = "";
-  for (const output of [child.stdout, child.stderr]) output.on("data", chunk => { log = (log + String(chunk)).slice(-128_000); });
+  // Ready frames are kept apart from the bounded window: held-reply lanes print
+  // a scheduler frame every few milliseconds, enough to push an earlier lane's
+  // ready frame out of 128 KB before it is checked.
+  let log = "", partial = "";
+  const readyFrames = [];
+  for (const output of [child.stdout, child.stderr]) output.on("data", chunk => {
+    log = (log + String(chunk)).slice(-128_000);
+    const parts = (partial + String(chunk)).split("\n");
+    partial = parts.pop().slice(-128_000);
+    for (const part of parts) if (part.includes('"phase":"toolchain-ready"')) { readyFrames.push(part.slice(0, 4_096)); if (readyFrames.length > 64) readyFrames.shift(); }
+  });
   try {
     const deadline = Date.now() + 25_000;
     let ready = false;
@@ -302,7 +334,7 @@ export async function serveProvisioningFixture({ root, bun, standalone = false, 
     }
     if (!ready) throw new Error("the disposable Viewer did not become ready");
     const evidence = await verifyProvisioningRelease(origin, sandbox, env);
-    if (!log.split("\n").some(line => line.includes(`"pipelineId":"${evidence.lane}"`) && line.includes('"phase":"toolchain-ready"'))) {
+    if (![...readyFrames, ...log.split("\n")].some(line => line.includes(`"pipelineId":"${evidence.lane}"`) && line.includes('"phase":"toolchain-ready"'))) {
       throw new Error("the release did not record the provisioning worker ready frame");
     }
     return { ...evidence, runtime: path.basename(bun), readyFrame: true };

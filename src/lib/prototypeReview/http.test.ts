@@ -6,7 +6,7 @@ import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { saveTasks, loadTasks } from "@/lib/tasks/store";
 import { patchTask } from "@/lib/tasks/commands";
-import { publishPOST as gatedPublishPOST, reviewGET, reviewPOST, reviewReadPOST } from "./http";
+import { publishPOST as gatedPublishPOST, reviewGET, reviewPOST, reviewReadPOST, resendTelegramPOST } from "./http";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { GET as imageGET } from "@/app/api/image/route";
@@ -15,6 +15,7 @@ import { PROTOTYPE_LIMITS } from "./input";
 import { prototypeReviewNotices, prototypeReviewSummary, readPrototypeReviews, withPrototypeReviewSummaries } from "./read";
 import { prototypeReviewReplica } from "./model";
 import { isPrototypeReplica } from "./replica";
+import { migrateWaitingFormRefsAtStartup } from "@/lib/tasks/waitingFormRefMigration";
 import { encodeTask, decodeWireRow, isWireTask } from "@/lib/links/taskWire";
 import { injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import { roundDirectory, roundMedia, mutatePrototypeRound } from "./store";
@@ -31,6 +32,7 @@ import { MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS, createMcpToolService, MemoryMcpRece
 
 import * as prototypeHttp from "./http";
 import { PrototypeError } from "./input";
+import { clearSeatRoundsForTests, insertSeatRound } from "./seatRounds";
 
 import { questions } from "./questionnaire.fixture";
 
@@ -274,8 +276,8 @@ test("linked metadata exposes variants and history without local bytes, URLs or 
   expect(readPrototypeReviews(remote)).toMatchObject({ unavailable: "another-installation", waitingReviewId: replica.summary.waitingReviewId });
   expect(readPrototypeReviews(remote).rounds[0]!.variants[0]!.frames[0]!.image).toMatchObject({ available: false, url: null });
   expect(withPrototypeReviewSummaries([remote])[0]!.prototypeReview?.waitingReviewId).toBe(replica.summary.waitingReviewId);
-  const publicTask = withPrototypeReviewSummaries([stored])[0]!;
-  expect(publicTask).not.toHaveProperty("prototypeReviews");
+  const publicTask = withPrototypeReviewSummaries([{ ...stored, prototypeReviewEvictions: [{ id: `pr_${"a".repeat(32)}`, project: stored.project, createdAt: stored.createdAt }], prototypeReviewHistoryTruncated: true }])[0]!;
+  for (const field of ["prototypeReviews", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"]) expect(publicTask).not.toHaveProperty(field);
   expect(prototypeReviewNotices([remote])).toHaveLength(1);
   expect(JSON.stringify(replica)).not.toContain("publicationKey"); expect(JSON.stringify(replica)).not.toContain("clientMessageId");
   const wireTask = { ...stored, id: randomUUID(), project: `repo-${"a".repeat(32)}` };
@@ -400,6 +402,27 @@ test("the byte and round ceilings evict oldest owned copies and preserve history
   }
 });
 
+test("task round retention preserves identity evidence before dropping old form metadata", async () => {
+  const originalLimit = PROTOTYPE_LIMITS.taskRounds;
+  try {
+    const firstId = await publish(await fullInput("task-history-first"));
+    Reflect.set(PROTOTYPE_LIMITS, "taskRounds", 1);
+    const secondId = await publish(await fullInput("task-history-second"));
+    const task = loadTasks()[0]!;
+    expect(task.prototypeReviews?.map(round => round.id)).toEqual([secondId]);
+    expect(task.prototypeReviewEvictions).toContainEqual(expect.objectContaining({ id: firstId, project: "project-a" }));
+    const laterCarrier = { ...task.prototypeReviews![0]!, id: `${firstId.slice(0, 11)}${"b".repeat(24)}` };
+    const holdSince = new Date(Date.parse(laterCarrier.createdAt) + 60_000).toISOString();
+    saveTasks([{ ...task, prototypeReviews: [laterCarrier], hold: { kind: "operator", note: "Choose a follow-up", by: "agent", since: holdSince, ref: firstId.slice(0, 11) } }]);
+    const warn = spyOn(console, "warn");
+    try {
+      expect(await migrateWaitingFormRefsAtStartup(holdSince)).toBe(0);
+      expect(loadTasks()[0]!.hold?.ref).toBe(firstId.slice(0, 11));
+      expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: "task-prototype", reason: "evicted-form-history" });
+    } finally { warn.mockRestore(); }
+  } finally { Reflect.set(PROTOTYPE_LIMITS, "taskRounds", originalLimit); }
+});
+
 test("generic task reads and write acknowledgements do not bypass prototype access", async () => {
   const id = await publish(await fullInput("private-decision"));
   await reviewPOST(request("/review", { reviewId: id, chosen: [1], comment: "Private review comment" }), "task-prototype");
@@ -431,7 +454,7 @@ test("no task answer hands a review to a capability caller: an assignment that c
   for (const answer of answers) {
     expect(answer.status).toBe(200);
     const body = await answer.json();
-    for (const field of ["prototypeReviews", "prototypeReviewReplica", "prototypeReview"]) expect(body.task).not.toHaveProperty(field);
+    for (const field of ["prototypeReviews", "prototypeReviewReplica", "prototypeReview", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"]) expect(body.task).not.toHaveProperty(field);
     expect(JSON.stringify(body)).not.toContain("Private review comment");
     expect(JSON.stringify(body)).not.toContain("prototype-decision:");
   }
@@ -644,6 +667,17 @@ test("ambiguous short review IDs return retryable guidance and bounded candidate
     retryable: false,
     candidates: ["pr_00000001", "pr_00000002"],
   });
+});
+
+test("the resend endpoint returns full IDs for colliding stored review rounds", async () => {
+  const prefix = "pr_12345678";
+  for (const suffix of ["a", "b"]) insertSeatRound({ id: `${prefix}${suffix}${"0".repeat(23)}`, taskId: null, project: "project-a", title: "Collision",
+    createdAt: "2026-10-01T00:00:00.000Z", source: { conversationId: null }, publicationKey: `collision-${suffix}`, inputDigest: "fixture", variants: [] });
+  try {
+    const response = await resendTelegramPOST(request("/telegram", { reviewId: prefix, clientRequestId: "collision-endpoint" }), reviewedWorld);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "short_id_ambiguous", candidates: [`${prefix}a${"0".repeat(23)}`, `${prefix}b${"0".repeat(23)}`] });
+  } finally { clearSeatRoundsForTests(); }
 });
 
 test("every prototype HTTP fallback identifies its route in the journal", async () => {

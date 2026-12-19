@@ -5,7 +5,7 @@ import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { SEND_LOST_REASON, resolveSendReceipt, sendReceiptFor } from "@/lib/runtime/sendSettlement";
 import { observeOwnerContinuation, ownerFailureAnswer, runOwnerAgent, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { requestSchema } from "./protocol";
 import { dropRun, reserveRun, readRunLedger, changeRun, newTargetSettings, updateRelayStore, type RunRecord } from "./store";
 
@@ -63,7 +63,7 @@ function fixture(mode: "recovered" | "lost" | "unverified" | "expired" | "revoke
     },
     observe: async turn => {
       const receipt = await resolveSendReceipt(turn.continuation!.operationId, { registry, client: null, progress: null });
-      if (receipt?.state === "delivered") return { state: "ended", conversationId, firstMessagePending: false, finalText: "Recovered" };
+      if (receipt?.state === "delivered") return { state: "ended", conversationId, firstMessagePending: false, finalText: relayReply("Recovered") };
       return observeOwnerContinuation(turn, { registry: () => registry, now: () => now, liveness: async () => [] }, async () => receipt);
     },
     stop: async () => { stops++; if (mode === "lost") await new Promise<void>(() => {}); }, pollMs: 1, stopRetryMs: 1,

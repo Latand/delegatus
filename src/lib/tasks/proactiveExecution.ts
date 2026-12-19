@@ -7,7 +7,7 @@ import { findPipelineRecord } from "@/lib/pipelines/store";
 import { proactiveLaneError, proactiveLiveAuthorityError, proactiveAcceptedWorkWaiting } from "./proactiveLane";
 import { proactiveAccountReserveError } from "@/lib/accounts/proactiveReserve";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
-import { readWorkerLimits, effectiveWorkerLimit } from "@/lib/operator/workerLimit";
+import { readWorkerLimits, projectWorkerLimit, WORKER_LIMIT_DEFAULT } from "@/lib/operator/workerLimit";
 import { projectAliasKeys } from "@/lib/projects/aliases";
 import { proactiveProjectWork } from "./store";
 import { hostlessConversationEvidence } from "@/lib/runtime/hostlessRegistryEvidence";
@@ -15,6 +15,7 @@ import { hostlessConversationEvidence } from "@/lib/runtime/hostlessRegistryEvid
 export interface ProactiveExecutionContext {
   phase: "create" | "prepare" | "dispatch" | "effect" | "settle";
   pipeline?: Pipeline;
+  admittedConversation?: boolean;
   stageId?: string;
   account?: { id: string | null; engine: "claude" | "codex" | "antigravity"; model?: string | null };
 }
@@ -45,8 +46,9 @@ export function proactiveExecutionError(tasks: readonly BoardTask[], file = TASK
         if (projects.length > 128) return "proactive capacity project evidence exceeds its bound";
         const work = proactiveProjectWork(projects, file);
         if (work.some(row => row.id !== task.id && proactiveAcceptedWorkWaiting(row, file))) return "accepted work has precedence over proactive work";
-        const limit = effectiveWorkerLimit(task.project);
-        if (readWorkerLimits().unreadable) return "proactive worker capacity is unreadable";
+        const limits = readWorkerLimits();
+        const limit = projectWorkerLimit(task.project, limits) ?? limits.machine;
+        if (limits.unreadable) return "proactive worker capacity is unreadable";
         // Card completion does not settle its retained worker or lane custody.
         const identities = new Set(work.filter(row => row.id !== task.id)
           .flatMap(row => row.assignments.filter(a => a.state === "linked").map(a => a.conversationId ?? a.launchId).filter((id): id is string => !!id)));
@@ -78,7 +80,8 @@ export function proactiveExecutionError(tasks: readonly BoardTask[], file = TASK
               || unsettled()) workers.add(`pipeline:${lane.id}`);
           }
         }
-        if (workers.size >= limit.value) return "proactive worker capacity is exhausted";
+        const continuing = live.admittedConversation && limit?.changedBy.kind === "legatus";
+        if (!continuing && workers.size >= (limit?.value ?? WORKER_LIMIT_DEFAULT)) return "proactive worker capacity is exhausted";
         const account = live.account;
         if (account && account.engine !== "antigravity") {
           const error = proactiveAccountReserveError(account.id, allowedAccountIdsForProject(task.project, account.engine),
@@ -154,7 +157,7 @@ export function proactiveConversationContext(conversationId: string, registry: P
       account = { id: receipt.accountId, engine: receipt.engine, model: receipt.launchProfile.model };
     }
   }
-  return { pipeline, stageId: member.stageId, phase: "dispatch", account };
+  return { pipeline, stageId: member.stageId, phase: "dispatch", account, admittedConversation: attempt.state !== "spawning" };
 }
 
 /** Original launch receipts retain task authority across failed attempts,

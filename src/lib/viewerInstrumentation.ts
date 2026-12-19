@@ -111,11 +111,15 @@ interface CurrentReleaseControllerLoaders {
       mapping pass (docs/design/model-sizing-tiers.md §5). */
   loadRoleMappingRetirements?: () => Promise<{ applyRoleMappingRetirements: () => unknown }>;
   loadAccountMigrationController: () => Promise<{ startAccountMigrationController: () => Promise<void> }>;
+  /** The held-delivery drain alone, started when automatic account migration
+      is switched off. Optional so a test supplies only what it exercises;
+      production always passes it. */
+  loadHeldDeliveryDrain?: () => Promise<{ startHeldDeliveryDrain: () => Promise<unknown> }>;
   /** Optional so a test can supply the two controllers it exercises and get
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
   /** Optional for the same reason. */
-  loadTelegramBotPoller?: () => Promise<{ ensureTelegramBotPoller: () => void }>;
+  loadTelegramBotPoller?: () => Promise<{ ensureTelegramBotPoller: () => void; ensureTelegramGroupIntake?: () => void }>;
   loadExternalRelayPollers?: () => Promise<{ ensureExternalRelayPollers: () => void }>;
   /** Optional for the same reason. */
   loadTelegramConnectorBoot?: () => Promise<{ provisionTelegramConnectorAtStartup: () => Promise<unknown> }>;
@@ -134,14 +138,15 @@ interface CurrentReleaseControllerLoaders {
   /** Optional for the same reason. */
   loadWorktreeSweep?: () => Promise<{ startWorktreeSweep: () => void }>;
   /** Optional for the same reason. */
-  loadAsksClassifier?: () => Promise<{ startAsksClassifier: () => void }>;
-  /** Optional for the same reason. */
   loadAttentionReconcile?: () => Promise<{ startAttentionReconcile: () => void }>;
   loadLinkedBoardSync?: () => Promise<{ startLinkedBoardSync: () => void }>;
   /** Optional for the same reason. */
   loadDoneSweep?: () => Promise<{ startDoneSweep: () => void }>;
   loadSeatChannel?: () => Promise<{ startSeatChannel: () => void }>;
   loadPrototypeDelivery?: () => Promise<{ startPrototypeDeliveryWorker: () => void }>;
+  /** Optional for the same reason. */
+  loadFormDeadlineClock?: () => Promise<{ startFormDeadlineClock: () => void }>;
+  loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
@@ -149,6 +154,7 @@ interface CurrentReleaseControllerLoaders {
 }
 
 interface ViewerRuntimeActivationSteps {
+  migrateWaitingFormRefs?: () => Promise<void>;
   initializeOperatorCapability: () => Promise<void>;
   runIdentityMigration?: () => Promise<void> | void;
   runClaudeLoginRecovery?: () => Promise<void>;
@@ -480,6 +486,7 @@ export async function startCurrentReleaseControllers(
   loaders: CurrentReleaseControllerLoaders = {
     loadFlowPipelineController: () => import("@/lib/pipelines/controller"),
     loadAccountMigrationController: () => import("@/lib/accounts/migration/controller"),
+    loadHeldDeliveryDrain: () => import("@/lib/accounts/migration/heldDeliveryDrain"),
     loadTelegramReportScheduler: () => import("@/lib/telegram/reportRunner"),
     loadTelegramBotPoller: () => import("@/lib/telegram/bot/service"),
     loadExternalRelayPollers: () => import("@/lib/externalRelay/poller"),
@@ -493,12 +500,13 @@ export async function startCurrentReleaseControllers(
     loadWorktreeSweep: () => import("@/lib/pipelines/worktreeSweep"),
     loadDeputySweep: () => import("@/lib/orchestrator/deputySweep"),
     loadRoleMappingRetirements: () => import("@/lib/roles/retirements"),
-    loadAsksClassifier: () => import("@/lib/asks/controller"),
     loadAttentionReconcile: () => import("@/lib/attention/reconcileController"),
     loadLinkedBoardSync: () => import("@/lib/links/schedule"),
     loadDoneSweep: () => import("@/lib/done/sweep"),
     loadSeatChannel: () => import("@/lib/orchestrator/seatChannel"),
     loadPrototypeDelivery: () => import("@/lib/prototypeReview/deliveryWorker"),
+    loadFormDeadlineClock: () => import("@/lib/prototypeReview/formDeadlineClock"),
+    loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
     loadVoiceTimers: () => import("@/lib/voiceCompanion/voiceTimersServer"),
@@ -573,6 +581,12 @@ export async function startCurrentReleaseControllers(
     bot?.ensureTelegramBotPoller();
   } catch (error) {
     console.error("[telegram bot] poller start failed", error instanceof Error ? error.name : "unknown");
+  }
+  /* Group intake through a paired clone reads nothing until a group is switched on. */
+  try {
+    (await loaded(loaders.loadTelegramBotPoller?.()))?.ensureTelegramGroupIntake?.();
+  } catch (error) {
+    console.error("[telegram group-intake] start failed", error instanceof Error ? error.name : "unknown");
   }
   try {
     const relays = await loaded(loaders.loadExternalRelayPollers?.());
@@ -659,15 +673,6 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[worktree sweep] start failed", error instanceof Error ? error.name : "unknown");
   }
-  /* "Asks you" (docs/research/attention-classifier.md §7), on the same clock
-     for the same reason. Each sweep reads the switch first; off, it reads one
-     small file and stops. */
-  try {
-    const asks = await loaded(loaders.loadAsksClassifier?.());
-    asks?.startAsksClassifier();
-  } catch (error) {
-    console.error("[asks you] start failed", error instanceof Error ? error.name : "unknown");
-  }
   /* Waits that no longer ask anyone leave «Waiting for you» on their own
      (docs/design/attention-auto-resolve.md), on the same clock. */
   try {
@@ -720,6 +725,16 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[prototype delivery] start failed", error instanceof Error ? error.name : "unknown");
   }
+  /* Answer timers (docs/design/legatus/build-plan.md, slice 5): the clock reads
+     the nearest armed deadline back from the store, so a deadline that passed
+     while the Viewer was down is decided now, under the same message key. */
+  try { (await loaded(loaders.loadFormDeadlineClock?.()))?.startFormDeadlineClock(); }
+  catch (error) { console.error("[form deadline] clock start failed", error instanceof Error ? error.name : "unknown"); }
+  /* Secret requests (docs/design/secure-secret-input.md §6.7, §7.1): the
+     first sweep finishes writes a stop interrupted, records expiry and sends
+     each owed outcome message; then it runs hourly. */
+  try { (await loaded(loaders.loadSecretRequestSweep?.()))?.startSecretRequestSweep(); }
+  catch (error) { console.error("[secret-request] sweep start failed", error instanceof Error ? error.name : "unknown"); }
   try { (await loaded(loaders.loadMemberRevocations?.()))?.startMemberRevocationWorker(); }
   catch { console.error("[team revocation] recovery worker unavailable"); }
   try { (await loaded(loaders.loadAppConnect?.()))?.startAppConnectPoller(); }
@@ -731,7 +746,16 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[voice timers] start failed", error instanceof Error ? error.name : "unknown");
   }
-  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return;
+  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") {
+    /* The switch turns automatic account migration off. It must not take the
+       delivery of already accepted sends with it: the account controller's
+       pass was the only thing that claimed a send its own request left
+       assigned, and without it every later send to that conversation waited
+       behind it until each was fenced (2026-12-16). */
+    const drain = await loaded(loaders.loadHeldDeliveryDrain?.());
+    if (drain) scheduleAccountMigrationController(async () => { await drain.startHeldDeliveryDrain(); }, accountControllerDelayMs(env));
+    return;
+  }
   const { startAccountMigrationController } = await loaded(loaders.loadAccountMigrationController());
   scheduleAccountMigrationController(startAccountMigrationController, accountControllerDelayMs(env));
 }
@@ -961,7 +985,7 @@ export async function runStructuredHostStartup(
       finished = true;
       options.signal?.removeEventListener("abort", aborted);
       resolveReady?.();
-      if (attempts > 1) log("[structured hosts] startup adoption recovered", { attempts });
+      log("[structured hosts] startup adoption recovered", { attempts });
     } catch (error) {
       if (options.signal?.aborted) {
         markStructuredHostStartupFailed();
@@ -1017,7 +1041,12 @@ export async function runStructuredHostStartup(
     if (finished) return;
     markStructuredHostStartupFailed();
     // An executing attempt must settle before retirement can checkpoint.
-    if (retryPending) rejectReady?.(options.signal?.reason);
+    if (retryPending) {
+      retryPending = false;
+      finished = true;
+      options.signal?.removeEventListener("abort", aborted);
+      rejectReady?.(options.signal?.reason);
+    }
   };
   options.signal?.addEventListener("abort", aborted, { once: true });
 
@@ -1033,6 +1062,10 @@ export async function completeViewerRuntimeActivation(
   steps: ViewerRuntimeActivationSteps,
   onStep?: () => void,
 ): Promise<void> {
+  if (steps.migrateWaitingFormRefs) {
+    await steps.migrateWaitingFormRefs();
+    onStep?.();
+  }
   await steps.initializeOperatorCapability();
   onStep?.();
   if (steps.runIdentityMigration) {
@@ -1210,6 +1243,23 @@ export async function registerViewerRuntime(): Promise<void> {
   const releaseRevision = () => hotStateWriterRevision(hotStateDirectory);
   let activatedReleaseRevision: string | null = null;
   const startupAbort = new AbortController();
+  let profileTimer: ReturnType<typeof setInterval> | undefined;
+  let profileTick: Promise<void> | undefined;
+  const stopProfileTicks = async () => {
+    clearInterval(profileTimer);
+    profileTimer = undefined;
+    await profileTick;
+  };
+  const startProfileTicks = () => {
+    if (profileTimer) return;
+    profileTimer = setInterval(() => {
+      if (profileTick || !isCurrent()) return;
+      profileTick = import("@/lib/memory/localProfile/service").then(service => service.profileSyncTick())
+        .catch(() => console.error("[memory profile] sync tick unavailable"))
+        .finally(() => { profileTick = undefined; });
+    }, 60_000);
+    profileTimer.unref();
+  };
   const worktreeRecovery = createViewerWorktreeRecovery(async (signal, assertAuthority) => {
     const { recoverWorktreesInWorker } = await import("@/lib/state/durability");
     assertAuthority();
@@ -1236,7 +1286,13 @@ export async function registerViewerRuntime(): Promise<void> {
     const { stopRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
     stopRecordedCheckObserver();
     const { releaseStructuredHostsForViewerDemotion } = await import("@/lib/runtime/startup");
-    await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary() });
+    const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+    const handoff = deploymentHandoff(statePath("self-update"));
+    let released = false;
+    try {
+      await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary(), onCut: handoff?.onCut, onCompletedTurn: handoff?.onCompletedTurn });
+      released = true;
+    } finally { handoff?.close(released); }
   };
   /* Until the cutover boundary is established this release holds no state: the
      adapter checkpoints a fence on its own, and a booting release that answered
@@ -1315,7 +1371,13 @@ export async function registerViewerRuntime(): Promise<void> {
     await startupBarrier.run(() => retireSeatRecoveryPlaceholdersAtStartup(undefined, assertStartupActive));
     assertStartupActive();
     activationStep();
+    const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
     await completeViewerRuntimeActivation({
+      migrateWaitingFormRefs: async () => {
+        await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
+          migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
+        assertStartupActive();
+      },
       initializeOperatorCapability: initializeOperatorSpawnCapabilityAtStartup,
       runClaudeLoginRecovery: async () => {
         const { recoverClaudeLoginsAtStartup } = await import("@/lib/accounts/claudeLogin");
@@ -1329,8 +1391,10 @@ export async function registerViewerRuntime(): Promise<void> {
         ? () => {
             const startup = startupBarrier.run(async () => {
               const { adoptStructuredHostsAtStartup } = await import("@/lib/runtime/startup");
+              const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+              const handoff = deploymentHandoff(statePath("self-update"), "successor");
               await runStructuredHostStartup(
-                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal }),
+                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
             });
@@ -1354,11 +1418,24 @@ export async function registerViewerRuntime(): Promise<void> {
           assertStartupActive();
           await reconcileAttentionOnce(undefined, assertStartupActive);
         }));
+        // docs/design/operator-decisions-table.md §3.3, §3.5: outside the
+        // schema transaction, so a failure leaves its cursor, keeps the
+        // database open and resumes at the next startup.
+        await startupBarrier.run(() => viewerLoopMonitor.run("operator-decisions.import", async () => {
+          assertStartupActive();
+          const { importOperatorDecisions } = await import("@/lib/decisions/import");
+          try { await importOperatorDecisions({ assertActive: assertStartupActive }); }
+          catch (error) {
+            if (startupAbort.signal.aborted) throw error;
+            console.error("[operator decisions] import stopped; it resumes at the next startup", error instanceof Error ? error.message : "unknown");
+          }
+        }));
       },
       startControllers: async () => {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
+        startProfileTicks();
       },
       publishHotStateActivation: () => {
         if (authority) activatedAuthority = markHotStateActivationReady(hotStateDirectory, authority);
@@ -1399,11 +1476,12 @@ export async function registerViewerRuntime(): Promise<void> {
     },
     onFenceRequested: async (request) => {
       await quiesceStartup();
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
-      const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory));
-      acknowledgeHotStateFence(hotStateDirectory, request, revisions);
+      const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory, request));
+      acknowledgeHotStateFence(hotStateDirectory, request, revisions, { provisioningStopped: true });
     },
     /* A cancelled deployment restores this release's authority but leaves the
        rollback mirrors writable, so an older release's MCP process could write
@@ -1421,9 +1499,11 @@ export async function registerViewerRuntime(): Promise<void> {
         return isCurrent() && current?.mode === "sqlite" && current.releaseRevision === revision && current.epoch === authority.epoch;
       };
       (await import("@/lib/pipelines/provisioningJob")).resumeProvisioningJobsAfterFenceWithdrawal(currentAuthority);
+      if (currentAuthority()) startProfileTicks();
     },
     resumeWorktreeRecovery: worktreeRecovery.start,
     onDemoted: async ({ fenced }) => {
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {
@@ -1433,6 +1513,11 @@ export async function registerViewerRuntime(): Promise<void> {
         await declineHeldRelayRequests(5000);
       } catch (error) {
         console.error("[external relay] poller stop failed", error instanceof Error ? error.name : "unknown");
+      }
+      try {
+        await (await import("@/lib/telegram/bot/groupIntake")).stopGroupIntake();
+      } catch (error) {
+        console.error("[telegram group-intake] stop failed", error instanceof Error ? error.name : "unknown");
       }
       /* The successor owns the Telegram connector from here: this Viewer
          stops starting or replacing one and ends the runner it started. */

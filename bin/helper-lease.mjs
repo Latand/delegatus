@@ -27,9 +27,10 @@
    not (bin/viewer-helpers-retire.mjs). Nothing
    from the application graph is imported here. */
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { windowsJobNative, windowsJobSetup } from "./helper-lease-windows.mjs";
+import { WindowsJobBusy, windowsJobNative, windowsJobSetup } from "./helper-lease-windows.mjs";
 
 const TERM_MS = 1_500;
 const KILL_MS = 1_000;
@@ -49,6 +50,7 @@ const stateDirectory = process.env.LLV_HELPER_LEASE_STATE || "";
 const releasePort = process.env.LLV_HELPER_LEASE_PORT?.trim() || "";
 const releaseTarget = process.env.LLV_HELPER_LEASE_TARGET || (stateDirectory ? join(stateDirectory, "viewer-release.json") : "");
 const input = process.env.LLV_HELPER_LEASE_INPUT === "3" ? 3 : "ignore";
+const slot = process.env.LLV_HELPER_LEASE_SLOT === "4";
 const env = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("LLV_HELPER_LEASE_")) delete env[key];
 
@@ -82,14 +84,22 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let windowsJob = null;
 if (process.platform === "win32") {
-  try { windowsJob = windowsJobSetup(); }
+  try {
+    // The named job spans the interval before the worker opens its own lease
+    // and is kept alive by its members during guardian exit.
+    const sweepKey = name === "worktree-sweep" && stateDirectory
+      ? createHash("sha256").update(realpathSync(stateDirectory).toLowerCase()).digest("hex") : undefined;
+    windowsJob = windowsJobSetup(undefined, sweepKey);
+  }
   catch (error) {
+    if (error instanceof WindowsJobBusy) process.exit(75);
     console.error(error.message);
     process.exit(127); // Never launch a helper without containment.
   }
 }
 
-const child = spawn(command, args, { cwd: process.cwd(), env, stdio: [input, "inherit", "inherit"], detached: true });
+const child = spawn(command, args, { cwd: process.cwd(), env,
+  stdio: [input, "inherit", "inherit", ...(slot ? ["ignore", 4] : [])], detached: true });
 const group = child.pid;
 let childExit = null;
 const childDone = new Promise((resolve) => {

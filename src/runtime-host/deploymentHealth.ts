@@ -3,6 +3,7 @@ import type {
   ViewerHealthProbeObservation,
   ViewerHealthReadiness,
 } from "@/lib/runtime/contracts";
+import type { StructuredHostStartupStatus } from "@/lib/runtime/startupStatus";
 import { MEMBER_REQUIRED_CODE } from "@/lib/team/contract";
 import { redactMonitorText } from "@/lib/monitor/redact";
 
@@ -121,12 +122,28 @@ export function viewerDeploymentReleaseReady(status: number, body: string): bool
   }
 }
 
+/** Rollback publication needs proof that activation ran with traffic ownership.
+ * `releaseReady` intentionally also admits passive candidate prechecks. */
+export function viewerDeploymentServingActivationReady(status: number, body: string): boolean {
+  if (!hasViewerDeploymentCapability(status, body)) return false;
+  try {
+    const capability = JSON.parse(body) as { servingActivationReady?: unknown };
+    // The v1 capability predates this optional field. Keep its serving-ready
+    // contract when rolling back to an installed legacy release; newer
+    // releases can explicitly refuse readiness with `false`.
+    return capability.servingActivationReady === undefined || capability.servingActivationReady === true;
+  } catch { return false; }
+}
+
 export interface ViewerStructuredHostStartupProgress {
   state: "pending" | "failed" | "ready";
   phase: string;
   completedHosts: number;
   totalHosts: number | null;
   failureCategory?: string | null;
+  failurePhase?: string;
+  nextRetryAt?: string;
+  retryDisposition?: NonNullable<StructuredHostStartupStatus["retryDisposition"]>;
   recovery?: { examined: number; total: number; completed: number; deferred: number };
 }
 
@@ -145,6 +162,7 @@ export function viewerDeploymentStructuredHostStartup(
     const phase = candidate.phase;
     const completedHosts = candidate.completedHosts;
     const totalHosts = candidate.totalHosts;
+    const retryDisposition = candidate.retryDisposition;
     if ((state !== "pending" && state !== "failed" && state !== "ready")
       || typeof phase !== "string"
       || !/^[A-Za-z0-9 -]{1,80}$/.test(phase)
@@ -165,6 +183,13 @@ export function viewerDeploymentStructuredHostStartup(
       totalHosts: totalHosts as number | null,
       ...(typeof candidate.failureCategory === "string" && /^[a-z-]{1,40}$/.test(candidate.failureCategory)
         ? { failureCategory: candidate.failureCategory } : {}),
+      ...(typeof candidate.failurePhase === "string" && /^[A-Za-z0-9 -]{1,80}$/.test(candidate.failurePhase)
+        ? { failurePhase: candidate.failurePhase } : {}),
+      ...(typeof candidate.nextRetryAt === "string"
+        && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(candidate.nextRetryAt)
+        && Number.isFinite(Date.parse(candidate.nextRetryAt)) ? { nextRetryAt: candidate.nextRetryAt } : {}),
+      ...(retryDisposition === "scheduled" || retryDisposition === "executing" || retryDisposition === "stopped"
+        ? { retryDisposition } : {}),
     };
   } catch {
     return null;
@@ -231,6 +256,7 @@ export interface ViewerHealthGateOutcome {
   expectedRegistryBackendMode: string;
   observedRegistryBackendMode: string | null;
   releaseReady: boolean;
+  servingActivationReady?: boolean;
   expectedAssetsMatch: boolean;
 }
 
@@ -267,6 +293,9 @@ function failedGate(outcome: ViewerHealthGateOutcome): string | null {
   }
   if (!outcome.releaseReady) {
     return "Viewer release startup is incomplete: the capability route answered 200 with releaseReady false";
+  }
+  if (outcome.servingActivationReady === false) {
+    return "Viewer serving activation is incomplete";
   }
   if (!outcome.expectedAssetsMatch) return "stable listener does not serve the candidate asset set";
   if (outcome.assets.length === 0) {

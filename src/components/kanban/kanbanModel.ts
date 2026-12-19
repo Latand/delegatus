@@ -11,7 +11,7 @@ import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
 import { deriveTaskSteps, type TaskStepsSummary } from "@/lib/tasks/steps";
 import { priorityRank } from "@/lib/tasks/priority";
 import type { FileEntry } from "@/lib/types";
-import { byNeedAge, conversationNeed, laneNeed, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
+import { byNeedAge, conversationNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
 import { mobileRowState, nowFragment, type MobileRowState, type MobileRowStateKey } from "@/components/mobile/mobileBoardModel";
 import { latestAttempt, stageAttempts, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { deckKey } from "@/components/scheme/agentLinks";
@@ -122,7 +122,7 @@ export interface KanbanCard {
   holdTarget?: { title: string; done: boolean };
   motion: TaskMotion;
   stepSummary: TaskStepsSummary | null;
-  /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`). */
+  /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`, less a paused lane's hostless stages). */
   working: number;
   /** Something on the card needs the operator: `reasons` is not empty. */
   needsYou: boolean;
@@ -325,12 +325,27 @@ function descriptionOf(text: string): string {
   return newline < 0 ? "" : text.slice(newline).trim();
 }
 
+/** A paused lane has stopped its agents. A stage conversation of one counts
+    as working only while its host is proven running: a transcript a killed or
+    vanished host left on an open turn is no work, and reading it as work kept
+    «Working · 1» on lanes paused for a day with no agent behind them. */
+function hostlessInPausedLane(stage: { pipeline: Pipeline } | undefined, file: FileEntry): boolean {
+  return stage?.pipeline.state === "paused" && file.proc !== "running";
+}
+
+/** A conversation working now, by the rule every «working» count on the card
+    reads: the agent rule, less a stage of a paused lane with no live host. */
+function isWorkingMember(file: FileEntry, stage: { pipeline: Pipeline } | undefined, now: number): boolean {
+  return isWorkingAgent(file, now) && !hostlessInPausedLane(stage, file);
+}
+
 /** The stage conversations working right now, by the rule the card's
     «N working» reads. Only a stage's own transcripts are asked. */
-function workingStageConversationsOf(stagePaths: { has(path: string): boolean }, files: readonly FileEntry[], now: number): Map<string, GlyphTier> {
+function workingStageConversationsOf(stagePaths: ReadonlyMap<string, { pipeline: Pipeline }>, files: readonly FileEntry[], now: number): Map<string, GlyphTier> {
   const working = new Map<string, GlyphTier>();
   for (const file of files) {
-    if (!stagePaths.has(file.path) || !isWorkingAgent(file, now)) continue;
+    const stage = stagePaths.get(file.path);
+    if (!stage || !isWorkingMember(file, stage, now)) continue;
     const tier = glyphTier(file.engine, file.serviceTier);
     working.set(file.path, tier);
     if (file.conversationId) working.set(file.conversationId, tier);
@@ -343,12 +358,12 @@ function workingStageConversationsOf(stagePaths: { has(path: string): boolean },
     screens). `now` is epoch seconds, as the board model reads it. */
 export function workingStageConversations(pipelines: readonly Pipeline[], files: readonly FileEntry[], now: number): WorkingConversations {
   const pathByConversation = new Map(files.filter((file) => file.conversationId).map((file) => [file.conversationId!, file.path]));
-  const stagePaths = new Set<string>();
+  const stagePaths = new Map<string, { pipeline: Pipeline }>();
   for (const pipeline of pipelines) {
     for (const stage of pipeline.stages) {
       for (const attempt of stageAttempts(pipeline, stage.id)) {
         const attemptPath = attempt.agentPath ?? (attempt.conversationId ? pathByConversation.get(attempt.conversationId) : undefined);
-        if (attemptPath) stagePaths.add(attemptPath);
+        if (attemptPath) stagePaths.set(attemptPath, { pipeline });
       }
     }
   }
@@ -357,6 +372,7 @@ export function workingStageConversations(pipelines: readonly Pipeline[], files:
 
 function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string, { pipeline: Pipeline; stage: PipelineStage }>, now: number): KanbanMember {
   const row = mobileRowState(file, now);
+  const stage = stageByPath.get(file.path);
   return {
     key,
     file,
@@ -364,9 +380,9 @@ function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string,
     activity: row.activity,
     needsYou: NEEDS_STATES.has(row.key),
     need: conversationNeed(file, now)?.need ?? null,
-    working: isWorkingAgent(file, now),
+    working: isWorkingMember(file, stage, now),
     latest: nowFragment(file),
-    stage: stageByPath.get(file.path) ?? null,
+    stage: stage ?? null,
   };
 }
 
@@ -484,9 +500,11 @@ export function cardMatches(card: KanbanCard, query: string): boolean {
 }
 
 /** The Overview and filters use the board's motion, including provisioning
-    and declared operator holds. Paused historical stage chips are not work. */
+    and declared operator holds. Paused historical stage chips are not work.
+    A card whose reason is a fault (a message stuck in delivery, a failed
+    launch) stays in view though it waits on nobody: its state line names it. */
 export function cardHasLiveWork(card: KanbanCard): boolean {
-  return card.motion.key === "working" || card.motion.key === "needs-you";
+  return card.motion.key === "working" || card.motion.key === "needs-you" || card.reasons.length > 0;
 }
 
 interface CachedCard {
@@ -932,12 +950,13 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       .sort((a, b) => pipelineWorkAt(b) - pipelineWorkAt(a) || a.id.localeCompare(b.id))
       .map(pipelineSummary);
     const provisioning = summaries.filter((summary) => summary.pipeline.state === "provisioning").length;
-    /* Why the card needs the operator, and what someone cleared. A lane
-       dismissed on either surface asks nothing here either: `laneNeed` reads
-       the phone queue's own predicate (`pipelineAsks`). */
+    /* Why the card needs the operator, and what someone cleared. A lane's
+       stop is no reason: «Needs you» holds forms only (operator, 2026-12-04),
+       so a stopped lane goes to its project's seat and its card says it in
+       grey (`laneState`); a lane routed to a form waits through that form. */
     const reasons: NeedReason[] = [];
     const cleared: ClearedNeed[] = [];
-    for (const found of [...members.map((member) => conversationNeed(member.file, now)), ...summaries.map((summary) => laneNeed(summary.pipeline))]) {
+    for (const found of members.map((member) => conversationNeed(member.file, now))) {
       if (!found) continue;
       if (found.cleared) cleared.push(found.cleared);
       else reasons.push(found.need);
@@ -953,7 +972,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const workingSinceMs = working > 0 || inFlight.length > 0
       ? Math.max(0, ...inFlight, ...members.filter((member) => member.working).map((member) => memberStartMs(member.file)))
       : null;
-    const needsYou = reasons.length > 0 || prototypeWaitsOnOperator(task?.prototypeReview, task);
+    /* A stuck delivery or a failed launch stays among the reasons, named on
+       the state line, and makes no card wait on the operator. */
+    const needsYou = reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task);
     const hide: GroupHideState = task
       ? groupHideState(task, { members: members.map((member) => member.file), pipelines: summaries.map((summary) => summary.pipeline), seat: input.seat })
       : { hidden: false, resurfaced: null };

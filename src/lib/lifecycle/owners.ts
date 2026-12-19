@@ -13,7 +13,7 @@
    for R6b, this Viewer's own identity and the session keys it holds a host for. */
 import { identityAlive, type LivenessProbe } from "@/lib/agent/accountLiveness";
 import type { AgentRegistryEntry, RegistryFile, SpawnReceipt } from "@/lib/agent/registry";
-import { resolveConversationAlias, structuredClaimIdentity } from "@/lib/agent/registry";
+import { launchSetupIdentities, resolveConversationAlias, structuredClaimIdentity } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { registryRowProjection } from "@/lib/agent/sqliteRegistryStore";
 import type { Flow, Round } from "@/lib/flows/types";
@@ -103,7 +103,10 @@ export function registryHostEvidence(
 ): { state: "alive" | "gone" | "unknown"; kind: "structured" | "none"; pid: number | null } {
   if (!entry) return { state: "unknown", kind: "none", pid: null };
   const { owners, ownerless } = entryOwners(entry, probe);
-  const live = owners.find(owner => ownerProcessAlive(owner, probe));
+  // Setup retains cleanup custody even after an engine exits. A Viewer
+  // holding that fence cannot serve as the terminal row's delivery host.
+  const terminal = entry.status === "dead" || entry.status === "unhosted";
+  const live = owners.find(owner => (!terminal || owner.role !== "setup") && ownerProcessAlive(owner, probe));
   if (live) return { state: "alive", kind: "structured", pid: live.pid };
   const recorded = owners[0];
   if (recorded) return { state: "gone", kind: "structured", pid: recorded.pid };
@@ -115,11 +118,6 @@ export function registryHostEvidence(
 
 function usable(identity: ProcessIdentity | null | undefined): identity is ProcessIdentity {
   return !!identity && Number.isInteger(identity.pid) && identity.pid > 0;
-}
-
-export function launchSetupIdentities(receipt: Pick<SpawnReceipt, "hostSetup" | "key" | "state" | "admissionOwner">): ProcessIdentity[] {
-  const setup = !receipt.key && !receipt.hostSetup?.cleanupConfirmed ? receipt.hostSetup : undefined;
-  return [OPEN_RECEIPT.has(receipt.state) || setup ? receipt.admissionOwner : null, ...(setup?.processes ?? [])].filter(usable);
 }
 
 /** Alive while any recorded identity answers under its start identity (R4). */
