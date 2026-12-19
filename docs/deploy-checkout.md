@@ -568,7 +568,8 @@ LLV_STATE_DIR="$installation_state" python3 scripts/repair-checkout-resume.py \
 A refusal prints one line on standard error and names no path or value. The
 wrapper's own checks print `Checkout resume maintenance refused: <reason>`
 and exit 2. The reason is fixed text such as `checkout installation lock is
-held by another process` or `maintenance child exceeded its time bound`. Any
+held by another process` or `maintenance child exceeded its time bound;
+replay the identical approval`. Any
 other wrapper exception prints only its type name. The child's own checks
 print their fixed reason, and a native error prints only its code, for
 example `checkout resume maintenance refused (SQLITE_BUSY)`; both exit 1.
