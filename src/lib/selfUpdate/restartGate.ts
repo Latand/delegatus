@@ -11,6 +11,7 @@ export function restartGateFile(requestFile: string): string {
 
 export function activeRestartGate(file: string, now = Date.now()): string | null {
   try {
+    if (!statSync(file, { throwIfNoEntry: false })) return null;
     const value = JSON.parse(readFileSync(file, "utf8")) as { id?: unknown; until?: unknown };
     if (typeof value.id !== "string" || typeof value.until !== "number") throw new Error("invalid gate");
     return value.until > now ? value.id : null;

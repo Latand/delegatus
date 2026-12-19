@@ -1,19 +1,23 @@
 import { sharedLinkState } from "./runtimeState";
 /** Ephemeral, bounded agent summaries for one linked-board connection (M.6). */
 import { createHash, randomBytes } from "node:crypto";
+import path from "node:path";
 
 import { agentRegistry, type RegistryFile } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryHasPathIndex } from "@/lib/agent/sqliteRegistryStore";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
-import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
+import { orchestratorSeatStoreSignature, ORCHESTRATOR_SEATS_FILE_NAME } from "@/lib/orchestrator/seatStore";
 import { lastScannedFiles } from "@/lib/scanner/scanCache";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadTasksForList, TASKS_FILE } from "@/lib/tasks/store";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
+import { stateDir } from "@/lib/configDir";
+import { fileRevision } from "@/lib/state/cachedJsonFile";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { Engine, FileEntry } from "@/lib/types";
 import { decodeLaneRow, isLaneKey, laneRowsFor, MAX_LANE_ROWS, type LaneRow } from "./laneFeed";
 import { linkedContext, runsHere } from "./linked";
+import { observeLinkDatabase, type LinkDatabaseObservation } from "./state";
 
 export type AgentRow = { k: string; p: string; t: string; e: string; m: string; st: "working" | "waiting" | "done"; task?: string; ro?: string; seat?: 1; at: number; pl?: { id: string; state: string; stage: string; stageState: string } };
 // The complete chosen title stays beside the row; the wire carries it cut to its length.
@@ -27,7 +31,7 @@ type Part = { after: Cursor | null; rows?: Change[]; reset?: true; more?: true; 
 const PROJECT = /^repo-[0-9a-f]{32}$/;
 const AGENT_ENGINES: ReadonlySet<Engine> = new Set(["claude", "codex", "copilot", "openclaw"]);
 const feeds = sharedLinkState("agentFeed.feeds", () => new Map<string, AgentFeed>());
-type Received = { rows: Map<string, AgentRow>; lanes: Map<string, LaneRow>; at: number; reset?: { cursor: Cursor; rows: Map<string, AgentRow>; lanes: Map<string, LaneRow> } };
+type Received = { rows: Map<string, AgentRow>; lanes: Map<string, LaneRow>; at: number; projectsKey?: string; reset?: { cursor: Cursor; rows: Map<string, AgentRow>; lanes: Map<string, LaneRow> } };
 const received = sharedLinkState("agentFeed.received", () => new Map<string, Received>());
 /** A page stops at 50 entries, which every receiver enforces, and before an
     entry that would take the part past this many encoded bytes. */
@@ -41,6 +45,7 @@ type FeedSources = {
   seats?: () => readonly { project: string; conversationId: string }[];
   canonical?: (project: string) => string;
   seatRevision?: () => string;
+  revision?: (database?: LinkDatabaseObservation) => string | null;
 };
 type FeedTask = ReturnType<typeof loadTasksForList>[number];
 type TaskMatch = { task: FeedTask; order: number };
@@ -177,6 +182,7 @@ export class AgentFeed {
   private resetSnapshot: { key: string; rows: Array<AgentRow | LaneRow>; cursor: Cursor } | null = null;
   private floor = 0;
   private expiresAt = Infinity;
+  private sourceRevision: string | null = null;
   constructor(readonly id: string, private readonly source: () => readonly FileEntry[] | null = lastScannedFiles,
     private readonly tasks: () => ReturnType<typeof loadTasksForList> = loadTasksForList,
     private readonly pipelines: () => readonly Pipeline[] = loadPipelinesForList,
@@ -184,16 +190,33 @@ export class AgentFeed {
     private readonly ownership: () => Parameters<typeof laneRowsFor>[3] = () => { const context = linkedContext(); return (task) => runsHere(task, context); },
     private readonly registrySources: FeedSources = {}) {}
 
-  refresh(projects: ReadonlySet<string>): void {
+  refresh(projects: ReadonlySet<string>, database?: LinkDatabaseObservation): void {
     const files = this.source();
-    const tasks = this.tasks();
     const projectsKey = [...projects].sort().join("|");
+    const revision = this.registrySources.revision?.(database) ?? null;
+    if (revision !== null && revision === this.sourceRevision && files === this.scanned
+      && projectsKey === this.projectsKey && Date.now() < this.expiresAt) {
+      this.pruneMarkers();
+      return;
+    }
+    this.sourceRevision = null;
+    this.refreshRows(files, projects, projectsKey);
+    if (revision !== null && this.registrySources.revision?.() === revision) this.sourceRevision = revision;
+  }
+
+  private refreshRows(files: readonly FileEntry[] | null, projects: ReadonlySet<string>, projectsKey: string): void {
+    const tasks = this.tasks();
     const seatRevision = projects.size === 0 ? "" : this.registrySources.seatRevision?.()
       ?? (this.registrySources.seats ? "injected" : orchestratorSeatStoreSignature() ?? "unreadable");
     /* Cached pipeline records also attribute scanned agents whose raw entries
        carry no membership. An unchanged registry retains this array identity. */
-    const owns = this.ownership();
-    if (tasks !== this.seenTasks || projectsKey !== this.projectsKey) this.owned = projects.size > 0 && tasks.some((task) => projects.has(task.project) && owns(task));
+    let owns: ReturnType<AgentFeed["ownership"]> | undefined;
+    if (projects.size === 0) this.owned = false;
+    else if (tasks !== this.seenTasks || projectsKey !== this.projectsKey) {
+      const currentOwnership = this.ownership();
+      owns = currentOwnership;
+      this.owned = tasks.some((task) => projects.has(task.project) && currentOwnership(task));
+    }
     const pipelines = this.owned || (projects.size > 0 && !!files?.length) ? this.pipelines() : null;
     if (files === this.scanned && tasks === this.seenTasks && pipelines === this.seenPipelines && projectsKey === this.projectsKey && seatRevision === this.seatRevision && Date.now() < this.expiresAt) { this.pruneMarkers(); return; }
     if (projectsKey !== this.projectsKey) this.resetSnapshot = null;
@@ -270,7 +293,7 @@ export class AgentFeed {
       perProject.set(row.p, count + 1);
       wanted.set(row.k, row);
     }
-    if (this.owned && pipelines) for (const lane of laneRowsFor(() => pipelines, tasks, projects, owns)) wanted.set(lane.k, lane);
+    if (this.owned && pipelines) for (const lane of laneRowsFor(() => pipelines, tasks, projects, owns ?? this.ownership())) wanted.set(lane.k, lane);
     for (const [key] of this.rows) if (!wanted.has(key)) {
       this.rows.delete(key);
       this.markers.push({ k: key, version: ++this.version, at: Date.now() });
@@ -284,6 +307,7 @@ export class AgentFeed {
   }
 
   private pruneMarkers(): void {
+    if (!this.markers.length) return;
     const kept = this.markers.filter((item) => Date.now() - item.at < 3_600_000).slice(-200);
     for (const marker of this.markers.slice(0, this.markers.length - kept.length)) this.floor = Math.max(this.floor, marker.version);
     this.markers = kept;
@@ -304,8 +328,8 @@ export class AgentFeed {
     return taken;
   }
 
-  page(after: Cursor | null, projects: ReadonlySet<string>, offset = 0): Part {
-    this.refresh(projects);
+  page(after: Cursor | null, projects: ReadonlySet<string>, offset = 0, database?: LinkDatabaseObservation): Part {
+    this.refresh(projects, database);
     const reset = !after || after.epoch !== this.epoch || after.version < this.floor || after.version > this.version;
     if (reset) {
       const key = after ? `${after.epoch}:${after.version}` : "initial";
@@ -321,6 +345,7 @@ export class AgentFeed {
       return { after, rows, ...(start === 0 ? { reset: true as const } : {}), ...(more ? { more: true as const } : {}), cursor: snapshot.cursor };
     }
     this.resetSnapshot = null;
+    if (after.version === this.version) return { after, cursor: after };
     const changes = [...this.rows.values()].filter((item) => item.version > after.version).map((item) => ({ version: item.version, row: item.row as Change }))
       .concat(this.markers.filter((item) => item.version > after.version).map((item) => ({ version: item.version, row: { k: item.k, gone: true } as Change })))
       .sort((a, b) => a.version - b.version);
@@ -330,7 +355,28 @@ export class AgentFeed {
   }
 }
 
-export function agentFeed(id: string): AgentFeed { let feed = feeds.get(id); if (!feed) { feed = new AgentFeed(id); feeds.set(id, feed); } return feed; }
+function observedAgentSources(database?: LinkDatabaseObservation): string | null {
+  const directory = stateDir();
+  // The committed task, pipeline and recovery views share SQLite. Keep the
+  // legacy inputs in the key while installations can still read them.
+  if (path.dirname(TASKS_FILE) !== directory) return null;
+  try {
+    const file = path.join(directory, "state.sqlite");
+    const revision = database?.file === file ? database.stamp : observeLinkDatabase(file).stamp;
+    // Paths cannot contain NUL, so the joined key stays unambiguous.
+    return `${directory}\0${revision}\0${fileRevision(TASKS_FILE)}\0${fileRevision(path.join(directory, "pipelines.json"))}`
+      + `\0${fileRevision(path.join(directory, "project-aliases.json"))}\0${fileRevision(path.join(directory, ORCHESTRATOR_SEATS_FILE_NAME))}`;
+  } catch { return null; }
+}
+
+export function agentFeed(id: string): AgentFeed {
+  let feed = feeds.get(id);
+  if (!feed) {
+    feed = new AgentFeed(id, lastScannedFiles, loadTasksForList, loadPipelinesForList, undefined, { revision: observedAgentSources });
+    feeds.set(id, feed);
+  }
+  return feed;
+}
 const cursors = sharedLinkState("agentFeed.cursors", () => new Map<string, { pull: Cursor | null; pushed: Cursor | null; pullOffset: number; pushOffset: number; projectsKey: string }>());
 export function agentCursors(id: string): { pull: Cursor | null; pushed: Cursor | null; pullOffset: number; pushOffset: number; projectsKey: string } {
   let state = cursors.get(id);
@@ -346,8 +392,8 @@ export function decodeCursor(value: unknown): Cursor | null | undefined {
   const version = parseInt(match[2]!, 36);
   return Number.isSafeInteger(version) ? { epoch: match[1]!, version } : undefined;
 }
-export async function agentPart(id: string, after: Cursor | null, projects: ReadonlySet<string>, offset = 0) {
-  const { rows, reset, more, cursor } = agentFeed(id).page(after, projects, offset);
+export function agentPart(id: string, after: Cursor | null, projects: ReadonlySet<string>, offset = 0, database?: LinkDatabaseObservation) {
+  const { rows, reset, more, cursor } = agentFeed(id).page(after, projects, offset, database);
   // A linked installation is the same operator's: titles leave as written, at their wire length.
   const safeRows = rows?.map(row => "t" in row ? { ...row, t: row.t.slice(0, 120) } : row);
   return { ...(safeRows?.length ? { rows: safeRows } : {}), ...(reset ? { reset } : {}), ...(more ? { more } : {}), cursor: encodeCursor(cursor) };
@@ -384,6 +430,11 @@ export function acceptAgents(id: string, part: unknown, projects: ReadonlySet<st
   const cursor = decodeCursor(wire.cursor);
   if (!cursor || !Array.isArray(wire.rows) && wire.rows !== undefined || (wire.rows?.length ?? 0) > PAGE_ENTRIES) return false;
   const held = received.get(id) ?? { rows: new Map<string, AgentRow>(), lanes: new Map<string, LaneRow>(), at: 0 };
+  const projectsKey = [...projects].sort().join("|");
+  if (!wire.reset && !held.reset && !wire.rows?.length && held.projectsKey === projectsKey) {
+    held.at = Date.now();
+    return true;
+  }
   if (!wire.reset && held.reset && (held.reset.cursor.epoch !== cursor.epoch || held.reset.cursor.version !== cursor.version)) return false;
   if (wire.reset) held.reset = { cursor, rows: new Map(), lanes: new Map() };
   const target = held.reset?.rows ?? held.rows;
@@ -420,6 +471,7 @@ export function acceptAgents(id: string, part: unknown, projects: ReadonlySet<st
   if (!wire.more && held.reset) { held.rows = held.reset.rows; held.lanes = held.reset.lanes; delete held.reset; }
   for (const [key, row] of held.rows) if (!projects.has(row.p)) held.rows.delete(key);
   for (const [key, row] of held.lanes) if (!projects.has(row.p)) held.lanes.delete(key);
+  held.projectsKey = projectsKey;
   held.at = Date.now();
   received.set(id, held);
   return true;

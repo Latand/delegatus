@@ -298,12 +298,11 @@ const SHARED_CHECK_TTL_MS = 86_400_000;
 /** Discover a forge rename even when the checkout still uses its former
  * origin. Reserve the TTL before queuing, so repeated exchange reads share
  * one detached check. Unanswered checks retry after the same bounded TTL. */
-export function scheduleSharedForgeRenames(projects: readonly string[]): void {
+export function scheduleSharedForgeRenames(projects: ReadonlyMap<string, string>): void {
   const now = Date.now();
   const pending: Array<{ source: string; remote: string }> = [];
-  for (const source of new Set(projects.map(canonicalProject))) {
-    const remote = recordedProjectRemote(source);
-    if (!remote || !githubFullName(remote)) continue;
+  for (const [source, remote] of projects) {
+    if (!githubFullName(remote)) continue;
     const held = sharedChecks.get(source);
     if (held !== undefined && now - held < SHARED_CHECK_TTL_MS) continue;
     sharedChecks.set(source, now);
