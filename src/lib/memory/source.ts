@@ -181,13 +181,25 @@ function writeSource(row: MemorySourceFile) {
   withViewerOperation("memory.source-write", () => writeJsonDurably(statePath("memory-source.json"), row));
   host.__delegatusMemorySourceFiles?.delete(statePath("memory-source.json"));
 }
+/** A held lock is a hard link to its holder's ticket in the queue directory,
+ * so it has two links while held. Any other link is refused. */
+function heldByQueuedTicket(lock: fs.Stats, queue: string): boolean {
+  try {
+    return fs.readdirSync(queue).some(name => {
+      if (!name.endsWith(".json")) return false;
+      const ticket = fs.lstatSync(path.join(queue, name));
+      return ticket.isFile() && ticket.ino === lock.ino && ticket.dev === lock.dev;
+    });
+  } catch { return false; }
+}
 function sourceTransaction<T>(operation: () => T | Promise<T>) {
   const file = statePath("memory-source.json");
   for (const [target, directory] of [[`${file}.write-locks`, true], [`${file}.write-lock`, false]] as const) {
     let stat: fs.Stats;
     try { stat = fs.lstatSync(target); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)) throw Error("memory source lock unavailable");
+    const linked = !directory && stat.isFile() && (stat.nlink === 1 || (stat.nlink === 2 && heldByQueuedTicket(stat, `${file}.write-locks`)));
+    if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !linked)) throw Error("memory source lock unavailable");
   }
   return withFileTransaction(file, "memory source busy", operation);
 }
