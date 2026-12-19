@@ -102,13 +102,16 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     const child = spawn("bash", [path.join(import.meta.dir, "gate-slot.sh"), ...command], {
       stdio: ["ignore", fd, "pipe"],
       env: { ...process.env, LLV_GATE_WAIT_STARTED: path.join(dir, "running"),
+        // Custody requires local supervisor receipts. Test fixtures also stay
+        // local, but a lane can set NODE_ENV=test before recording a real run.
+        LLV_GATE_RUNNER: descriptor || process.env.LLV_TEST_STARTUP_HOME ? "off" : process.env.LLV_GATE_RUNNER,
         LLV_GATE_TIMING_DIRECTORY: dir, LLV_GATE_TIMING_DIRECTORY_IDENTITY: physical(dir),
         LLV_GATE_RECORD_WAIT_REQUEST: recorder ? waitOnly : undefined,
         LLV_GATE_RECORD_WAIT_PARENT: recorder ? JSON.stringify(recorder) : undefined,
         LLV_GATE_RECORD_WAIT_ONLY: undefined,
         ...(queueTiming ? { LLV_RECORDED_CHECK_WAIT_ROOT: queueTiming } : {}), ...(descriptor ? {
         LLV_RECORDED_CHECK_DIRECTORY: dir, LLV_RECORDED_CHECK_ID: descriptor.runId,
-        LLV_GATE_RUNNER: "off", LLV_OWNED_RUN_TIMEOUT_MS: String(executionAllowance),
+        LLV_OWNED_RUN_TIMEOUT_MS: String(executionAllowance),
       } : {}) },
     });
     const wrapper = descriptor || recorder ? producerCommandIdentity(child.pid) : null;

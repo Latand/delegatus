@@ -47,9 +47,7 @@ const { resetMaintainerRoleCacheForTests } = await import("./useMaintainerRole")
 const { setLocale, translate } = await import("@/lib/i18n");
 
 const PROJECT = "viewer";
-/* Every instant in a fixture is relative to the clock the component reads:
-   the reading ages against `Date.now()`, so a pinned calendar date would
-   drift by whatever the real date is. */
+/* Keep fixtures relative to the clock the component reads. */
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 function record(overrides: Partial<SeatTickSettingsAnswer> = {}): SeatTickSettingsAnswer {
@@ -122,6 +120,11 @@ const LAUNCH_CHOICES = [
     { id: "gpt-6-luna", label: "GPT-6-Luna", shortLabel: "6-Luna", use: "general", efforts: effortsOf("low", "medium", "high", "xhigh", "max") },
   ] },
 ];
+/** Engines a test adds to the catalogue the server offers (Antigravity, for the confirmation cases). */
+let extraChoices: typeof LAUNCH_CHOICES = [];
+const ANTIGRAVITY_CHOICE = { engine: "antigravity", models: [
+  { id: "gemini-4-neon", label: "Gemini 4 Neon", shortLabel: "Neon", use: "general", efforts: effortsOf("low", "medium", "high") },
+] };
 let maintainerConfig: { engine: string; model: string; effort: string; agentMemoryMaxBytes?: number | null };
 let rolesRevision: number;
 /** How `/api/roles` PUT answers; the default applies the config. */
@@ -130,7 +133,7 @@ let rolesGetFails = false;
 const rolesCatalogue = () => ({
   revision: `rev-${rolesRevision}`,
   health: "ok",
-  launchChoices: LAUNCH_CHOICES,
+  launchChoices: [...LAUNCH_CHOICES, ...extraChoices],
   roles: [{ id: "maintainer", name: "Maintainer", config: maintainerConfig }],
 });
 
@@ -169,6 +172,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 }) as typeof fetch;
 
 const roots = new Set<Root>();
+let previousTimeZone: string | undefined;
+let previousEffectiveTimeZone: string;
+let maintenanceClockPinned = false;
+let maintenanceTimeZoneChanged = false;
 
 /** Unmount and deregister, so a root is torn down exactly once and never
     after the DOM under it has been cleared. */
@@ -178,9 +185,14 @@ function unmount(root: Root): void {
 }
 
 beforeEach(() => {
+  previousTimeZone = process.env.TZ;
+  previousEffectiveTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  maintenanceClockPinned = false;
+  maintenanceTimeZoneChanged = false;
   resetSeatTickSettingsCacheForTests();
   resetMaintainerRoleCacheForTests();
   maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium" };
+  extraChoices = [];
   rolesRevision = 1;
   rolesPut = null;
   rolesGetFails = false;
@@ -193,7 +205,13 @@ beforeEach(() => {
   putHandler = null;
 });
 afterEach(() => {
-  setSystemTime();
+  if (maintenanceClockPinned) {
+    setSystemTime();
+    if (maintenanceTimeZoneChanged) {
+      if (previousTimeZone === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTimeZone;
+    }
+  }
   for (const root of [...roots]) unmount(root);
   dom.document.body.replaceChildren();
 });
@@ -701,6 +719,16 @@ function choose(element: HTMLSelectElement, value: string): void {
 }
 
 type MaintenanceBlock = NonNullable<SeatTickSettingsAnswer["maintenance"]>;
+function pinMaintenanceClock(): void {
+  // These cases expect times for runs that start and end on the same local day.
+  if (previousEffectiveTimeZone !== "UTC") {
+    process.env.TZ = "UTC";
+    maintenanceTimeZoneChanged = true;
+  }
+  setSystemTime(new Date("2026-11-12T12:00:00Z"));
+  maintenanceClockPinned = true;
+}
+
 function withMaintenance(overrides: Partial<MaintenanceBlock>, base: SeatTickSettingsAnswer = record()): SeatTickSettingsAnswer {
   return { ...base, maintenance: { ...base.maintenance!, ...overrides } };
 }
@@ -731,6 +759,7 @@ test("maintenance: turned off, the group follows the wakes with the agent line, 
 });
 
 test("maintenance: turning it on shows the interval, and the one Save sends only the maintenance change", async () => {
+  pinMaintenanceClock();
   const { root } = await mount();
   await open(root);
   press(mSwitch());
@@ -824,6 +853,7 @@ test("a refusal shows beside the Save in the server's words, and keeps what was 
 });
 
 test("maintenance: a run in progress is named with its start and its card", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "live-run",
     live: { ...endedRun({ state: "running", endedAt: null, taskId: "live-card" }), counts: endedRun().counts },
@@ -837,6 +867,7 @@ test("maintenance: a run in progress is named with its start and its card", asyn
 });
 
 test("maintenance: a succeeded run shows its time and count, and N need you opens the run's card from the status and the group", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({ enabled: true, waitingOn: "interval", lastRun: endedRun(), nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString() });
   const { root } = await mount();
   await open(root);
@@ -875,6 +906,7 @@ test("maintenance: a succeeded run shows its time and count, and N need you open
 });
 
 test("maintenance: a failed run is a warning with its reason by kind, no engine detail, and the Accounts remedy for a missing account", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "interval", nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
     lastRun: endedRun({ state: "failed", failure: { kind: "no-account", detail: "ENGINE_NOT_CONNECTED at /srv/engine/state.json" } }),
@@ -912,6 +944,7 @@ test("maintenance: a failed run is a warning with its reason by kind, no engine 
 });
 
 test("maintenance: a no-account run on Claude names Claude and its Accounts link opens the Claude accounts", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "interval", nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
     lastRun: endedRun({ state: "failed", failure: { kind: "no-account", detail: "", engine: "claude" } }),
@@ -1067,6 +1100,87 @@ test("an effort the new model lacks lands on the nearest tier it has, and an eng
   const sent = (rolePuts()[0]!.body.overrides as { maintainer: { config: { engine: string; model: string; effort: string } } }).maintainer.config;
   expect(sent.engine).toBe("claude");
   expect(LAUNCH_CHOICES.find((choice) => choice.engine === "claude")!.models.map((model) => model.id)).toContain(sent.model);
+});
+
+/* A role never lands on Antigravity (Gemini) without the operator's yes to that move, named. */
+const agyDialog = () => body().querySelector("[data-mapping-agy-confirm]") as HTMLElement | null;
+const agyYes = () => body().querySelector("[data-mapping-agy-yes]") as HTMLButtonElement | null;
+const agyNo = () => body().querySelector("[data-mapping-agy-no]") as HTMLButtonElement | null;
+
+for (const locale of ["en", "uk"] as const) {
+  test(`choosing Antigravity for the maintainer asks first, naming the row and Gemini, in ${locale}; Keep as is writes nothing`, async () => {
+    setLocale(locale);
+    try {
+      extraChoices = [ANTIGRAVITY_CHOICE];
+      const { root } = await mount();
+      await open(root);
+      choose(engineSelect(), "antigravity");
+      press(save());
+      await settle(root);
+      expect(rolePuts()).toHaveLength(0);
+      const dialog = agyDialog()!;
+      expect(dialog).not.toBeNull();
+      expect(dialog.textContent).toContain(translate(locale, "onboarding.agents.role.maintainer"));
+      expect(dialog.textContent).toContain("Gemini");
+      expect(agyYes()!.textContent).toBe(translate(locale, "onboarding.agents.agyConfirmYes"));
+      expect(agyNo()!.textContent).toBe(translate(locale, "onboarding.agents.agyConfirmNo"));
+      press(agyNo());
+      await settle(root);
+      expect(rolePuts()).toHaveLength(0);
+      expect(agyDialog()).toBeNull();
+      expect(engineSelect().value).toBe("codex");
+      expect(save()).toBeNull();
+      expect(maintainerConfig.engine).toBe("codex");
+    } finally { setLocale("en"); }
+  });
+}
+
+test("confirming the move sends exactly one write, naming the maintainer row", async () => {
+  extraChoices = [ANTIGRAVITY_CHOICE];
+  const { root } = await mount();
+  await open(root);
+  choose(engineSelect(), "antigravity");
+  press(save());
+  await settle(root);
+  expect(rolePuts()).toHaveLength(0);
+  press(agyYes());
+  await settle(root);
+  expect(rolePuts()).toHaveLength(1);
+  expect(rolePuts()[0]!.body).toEqual({
+    expectedRevision: "rev-1",
+    overrides: { maintainer: { config: { engine: "antigravity", model: "gemini-4-neon", effort: "medium" } } },
+    confirmAntigravity: ["maintainer"],
+  });
+  expect(agyDialog()).toBeNull();
+  expect(engineSelect().value).toBe("antigravity");
+});
+
+test("a move to a Claude model is written without the question and without a confirmation field", async () => {
+  extraChoices = [ANTIGRAVITY_CHOICE];
+  const { root } = await mount();
+  await open(root);
+  choose(engineSelect(), "claude");
+  press(save());
+  await settle(root);
+  expect(agyDialog()).toBeNull();
+  expect(rolePuts()).toHaveLength(1);
+  expect(rolePuts()[0]!.body).not.toHaveProperty("confirmAntigravity");
+});
+
+test("a 428 from the server asks the operator in their language instead of showing the server's English", async () => {
+  setLocale("uk");
+  try {
+    rolesPut = { status: 428, body: { error: "Moving maintainer onto Antigravity (Gemini) needs the operator's explicit confirmation. Nothing was written.", code: "antigravity_unconfirmed", rows: ["maintainer"] } };
+    const { root } = await mount();
+    await open(root);
+    choose(engineSelect(), "claude");
+    press(save());
+    await settle(root);
+    expect(rolePuts()).toHaveLength(1);
+    expect(body().querySelector("[data-seat-tick-agent-error]")).toBeNull();
+    expect(body().textContent).not.toContain("explicit confirmation");
+    expect(agyDialog()!.textContent).toContain(translate("uk", "onboarding.agents.role.maintainer"));
+  } finally { setLocale("en"); }
 });
 
 test("#3054: the maintainer's saved memory cap survives a model change and an engine change", async () => {

@@ -30,7 +30,7 @@ export type HistoryExchange = { request: { method: string; path: string; query: 
 export async function historyDouble() {
   const credential = "h".repeat(43);
   const state = { now: Date.parse("2026-10-12T09:00:00Z"), enabled: true, requests: 0, admissions: 0, minute: 0, historyVersion: "",
-    forced: null as null | { status?: number; body?: unknown; headers?: Record<string,string>; drop?: boolean },
+    forced: null as null | { status?: number; body?: unknown; raw?: Buffer; headers?: Record<string,string>; drop?: boolean },
     afterHistoryResponse: null as (() => void) | null, exchanges: [] as HistoryExchange[] };
   function handle(req: http.IncomingMessage) {
     state.historyVersion = String(req.headers["delegatus-relay-owner-history"] ?? "");

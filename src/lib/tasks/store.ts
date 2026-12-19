@@ -782,6 +782,33 @@ export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<read
   return loadTasksForList(filePath);
 }
 
+const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
+
+/** The tasks that are not done, for the cleanup helper, which matches paths
+ * and names in them. The full list decodes every task ever written: about
+ * 480 MiB for 8,935 tasks on a production install, more than half the
+ * helper's 768 MiB cap. SQLite returns only the rows whose status is not
+ * `done` (a row it cannot classify is decoded and judged here), and the one
+ * cached answer is replaced when the collection, its file or the project
+ * aliases change. */
+export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return loadTasksForList(filePath).filter(task => task.status !== "done");
+  const aliasSnapshot = projectAliasSnapshot();
+  const key = JSON.stringify([databaseFileIdentity(collection.filename), collection.signature(), aliasSnapshot.aliases]);
+  const held = openTaskOwner.__delegatusOpenRetentionTasks;
+  if (held?.key === key) return held.tasks;
+  const canonical = projectAliasResolver(aliasSnapshot);
+  const tasks = collection.rowsWithFieldNot("t:", "status", "done").map(row => {
+    const task = coerceTask(row, canonical);
+    if (!task) throw new Error("invalid persisted task row");
+    return task;
+  });
+  const open = deepFreeze(reconcileOpenFindings(tasks).filter(task => task.status !== "done"));
+  openTaskOwner.__delegatusOpenRetentionTasks = { key, tasks: open };
+  return open;
+}
+
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
   const collection = taskCollection(filePath, "read");
   if (!collection) {
@@ -1346,15 +1373,27 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
 /** Command writes have a keyed input/output plan. A callback that explicitly
  * traverses history still gets the existing array contract, resolved lazily. */
 function writeTaskCommands<R>(filePath: string,
-  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false): R {
+  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false,
+  receipt?: {
+    read(db: import("bun:sqlite").Database): R | undefined;
+    save(db: import("bun:sqlite").Database, result: R): R;
+  },
+): R {
   assertOperationLease();
   prepareTaskWrite(filePath);
   const collection = taskCollection(filePath, "write")!;
   const sync = taskSyncWrite(filePath);
   const prepared = preparationRevision(filePath);
   let result: R;
+  let replayed = false;
   collection.patchSync((admittedDb) => {
     if (preparedRevision(filePath) !== prepared || preparationRevision(filePath) !== prepared) throw new TaskPreparationRequired("task preparation dependencies changed; retry");
+    const saved = receipt?.read(admittedDb);
+    if (saved !== undefined) {
+      result = saved;
+      replayed = true;
+      return { records: [] };
+    }
     const aliases = projectAliasSnapshot();
     const aliasKey = JSON.stringify(aliases.aliases);
     return withProjectAliasSnapshot(aliases, () => {
@@ -1587,7 +1626,12 @@ function writeTaskCommands<R>(filePath: string,
       if (preparationRevision(filePath) !== prepared) throw new FileTransactionBusyError("task preparation dependencies changed; retry");
       return { records: changed, deleteKeys, appendKeys: changed.map(taskRowKey).filter(key => key.startsWith("r:") && previous.has(key)), companion: sync?.pending() };
     });
-  }, sync ? { companion: sync.companion } : {});
+  }, {
+    ...(sync ? { companion: sync.companion } : {}),
+    ...(receipt ? { afterPersist(db: import("bun:sqlite").Database) {
+      if (!replayed) result = receipt.save(db, result);
+    } } : {}),
+  });
   return result!;
 }
 
@@ -1780,6 +1824,35 @@ type TaskLocalMutationArgs = (taskId: string, change: (task: BoardTask) => Board
 
 export function mutateTasksAsync<R>(mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; result: R }, filePath = TASKS_FILE): Promise<R> {
   return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => mutateTasks(mutate, filePath), { subject: "tasks" }));
+}
+
+/** Record the append's answer, including refusals, in the task transaction.
+ * Build it after the task has its committed revision. The generation comes
+ * from the MCP claim and is shared by every retry of that dispatch. */
+export function mutateTaskAppendAsync<R>(
+  generation: string,
+  mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; answer: () => R },
+  parse: (answer: unknown) => R,
+): Promise<R> {
+  return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => writeTaskCommands(TASKS_FILE, current => {
+    const { tasks, answer } = mutate(current.tasks);
+    return { state: tasks ? { ...current, tasks } : undefined, result: answer };
+  }, true, {
+    read(db) {
+      const row = db.query<{ answer_json: string }, [string]>(
+        "SELECT answer_json FROM task_append_receipts WHERE claim_generation = ?",
+      ).get(generation);
+      if (!row) return undefined;
+      const answer = parse(JSON.parse(row.answer_json));
+      return () => answer;
+    },
+    save(db, buildAnswer) {
+      const answer = buildAnswer();
+      db.query("INSERT INTO task_append_receipts (claim_generation, answer_json) VALUES (?, ?)")
+        .run(generation, JSON.stringify(answer));
+      return () => answer;
+    },
+  })(), { subject: "tasks" }));
 }
 
 /** Targeted task + companion transaction. Both leases are acquired in canonical
