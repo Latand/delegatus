@@ -14,7 +14,10 @@ import { openKeys } from "./keys/openKeys";
 import { Z } from "./layers";
 import { openOnboarding } from "./onboarding/useOnboarding";
 
-export interface MicButtonViewProps extends UseDictationResult {
+/* The stored-recording notice and its retry live under the composer field, so the
+   button itself takes none of them; `offline` is optional for callers that never go offline. */
+export interface MicButtonViewProps extends Omit<UseDictationResult, "offline" | "stored" | "retrying" | "retryStored" | "dismissStored"> {
+  offline?: boolean;
   onText: (text: string) => void;
   /** Extra external busy flag (e.g. a caller mid stop-and-send) that blocks
       starting a new recording on top of the hook's own "busy" phase. */
