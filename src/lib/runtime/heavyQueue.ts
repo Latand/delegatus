@@ -13,7 +13,7 @@ export const DEFAULT_HEAVY_QUEUE_LOCKS: readonly string[] = ["/tmp/delegatus-que
 
 /** DELEGATUS_HEAVY_QUEUE_LOCKS (or LLV_HEAVY_QUEUE_LOCKS) lists absolute lock
  * paths separated by ":"; an empty value turns the observation off. */
-export function heavyQueueLocks(env: NodeJS.ProcessEnv = process.env): string[] {
+export function heavyQueueLocks(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
   const raw = env.DELEGATUS_HEAVY_QUEUE_LOCKS ?? env.LLV_HEAVY_QUEUE_LOCKS;
   if (raw === undefined) return [...DEFAULT_HEAVY_QUEUE_LOCKS];
   return raw.split(":").filter(entry => path.isAbsolute(entry));
