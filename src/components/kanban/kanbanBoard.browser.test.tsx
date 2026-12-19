@@ -39301,6 +39301,68 @@ describe("prototype review on a task: the card's button, the review and the orch
   }, 120_000);
 });
 
+describe("prototype review: each picture names where it was captured", () => {
+  /* `&proto=1&material=1`: the search round's record names a clean capture in
+     local origin/main, a capture with local changes outside it, a lane with no
+     revision, an original from before sources were kept and an external
+     picture. Each tile's line under its caption says which, in both languages
+     and themes, on the desktop and on the phone, once reachability answered.
+     Frames go to MATERIAL_SOURCE_PNG_DIR (default `.artifacts/material-source/`). */
+  const SIZES = [
+    { name: "desktop-1440", viewport: { width: 1440, height: 900 }, phone: false },
+    { name: "phone-390", viewport: { width: 390, height: 844 }, phone: true },
+  ] as const;
+  browserTest("prototype review: source lines name the branch, the commit, the tree and the default branch", async () => {
+    const out = path.resolve(".artifacts/material-source");
+    const pngDir = process.env.MATERIAL_SOURCE_PNG_DIR ?? out;
+    fs.mkdirSync(pngDir, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const lane = "4c7e9a1b", branch = `pipeline/search-layout-${lane}`, tip = "2d4f6a8c".repeat(5).slice(0, 12);
+    try {
+      for (const size of SIZES) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const label = `${size.name}-${lang}-${theme}`;
+        const tr = (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) => translate(lang, key, vars);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?proto=1&material=1`, size.viewport, theme, lang, "reduce", size.phone);
+        try {
+          await page.waitForSelector(size.phone ? "[data-phone-kanban]" : "[data-prototype-button]", { state: "attached", timeout: 30_000 });
+          await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-prototype-review", { detail: { kind: "prototype-review", taskId: "t-search", reviewId: "r-search", from: "card" } })));
+          await page.waitForSelector('[data-prototype-group="1"] [data-prototype-tile] [data-material-source]', { timeout: 15_000 });
+          await page.waitForFunction((checking) => ![...document.querySelectorAll("[data-prototype-gallery] [role=status]")].some(node => node.textContent === checking), tr("material.checking"), { timeout: 15_000 });
+          await page.waitForTimeout(300);
+          const lines = await page.evaluate(() => Object.fromEntries([1, 2, 3, 4].map(group => [group,
+            [...document.querySelectorAll(`[data-prototype-group="${group}"] [data-prototype-tile]`)].slice(0, 3)
+              .map(tile => [...tile.querySelectorAll("[data-material-source]")].map(line => line.textContent ?? ""))])));
+          const expected: Record<string, string[][]> = {
+            "1": [
+              [[tr("material.lane", { id: lane }), branch, tr("material.checkout", { revision: "1f3a5c7e".repeat(5).slice(0, 12) }), tr("material.clean"), tr("material.in", { branch: "main", tip })].join(" · ")],
+              [[tr("material.lane", { id: lane }), branch, tr("material.checkout", { revision: "9b8d6f4a".repeat(5).slice(0, 12) }), tr("material.dirty"), tr("material.out", { branch: "main", tip })].join(" · ")],
+              [[tr("material.lane", { id: lane }), tr("material.unknown")].join(" · ")],
+            ],
+            "2": [[[tr("proto.pair.original"), tr("material.unrecorded")].join(" · "),
+              [tr("proto.pair.changed"), tr("material.lane", { id: lane }), branch, tr("material.checkout", { revision: "1f3a5c7e".repeat(5).slice(0, 12) }), tr("material.clean"), tr("material.in", { branch: "main", tip })].join(" · ")]],
+            /* The fixture's video never loads here; a broken item claims no source. */
+            "4": [[tr("material.external")], [tr("material.unrecorded")], [tr("material.unrecorded")]],
+          };
+          for (const [group, tiles] of Object.entries(expected)) for (const [at, want] of tiles.entries())
+            if (JSON.stringify(lines[group]?.[at]) !== JSON.stringify(want)) failures.push(`${label}: group ${group} tile ${at + 1} reads ${JSON.stringify(lines[group]?.[at])}, expected ${JSON.stringify(want)}`);
+          if (JSON.stringify(lines["3"]?.[0]) !== JSON.stringify([tr("material.unrecorded")])) failures.push(`${label}: an unrecorded tile reads ${JSON.stringify(lines["3"]?.[0])}`);
+          for (const group of [1, 2, 4]) {
+            const section = page.locator(`[data-prototype-group="${group}"]`);
+            /* Lazy thumbnails load once on screen; the frame waits for them. */
+            await section.evaluate(node => node.scrollIntoView({ block: "start" }));
+            await page.waitForFunction((group) => [...document.querySelectorAll<HTMLImageElement>(`[data-prototype-group="${group}"] img`)].slice(0, 3).every(image => image.complete && image.naturalWidth > 0), group, { timeout: 10_000 });
+            await section.screenshot({ path: path.join(pngDir, `material-${label}-variant-${group}.png`) });
+          }
+          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
 describe("orchestrator wires after a seat action", () => {
   /* docs/design/orchestrator-arrows.md, Variant 2 for a while after the seat acts
      (`orchestratorWires.ts`). The fixture's seat owns five lanes; `orchestratorAct`
