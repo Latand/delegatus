@@ -99,13 +99,20 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if ((codex || observation.engine === "claude") && (!paidCredits || ranking)) {
     // A terminal window has its own clock. It can hold while auth is unknown
     // or another window's reading is stale.
-    const spent = gatingWindows(observation.engine, observation.limits, model).flatMap(({ value }) => {
+    const spent = gatingWindows(observation.engine, observation.limits, model).flatMap(({ window: key, value }) => {
       if (!value || !Number.isFinite(value.usedPercent) || value.usedPercent < 100) return [];
       const source = value.source ?? observation.provenance.source;
       const age = now - quotaWindowTime(value, observedAt);
       const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
-      if (codex) return recent ? [window] : [];
+      // A spent Codex week is known exhausted until its own reset even when
+      // nothing has read the account since: only a reset or a newer reading
+      // returns capacity, and a stale 100% is not room. A missing or passed
+      // reset leaves the old reading as no evidence either way. The five-hour
+      // session window keeps its short freshness horizon: it clears within
+      // hours, and an aged session reading stays unknown as before.
+      if (codex) return recent || key !== "session" && age >= 0 && window.resetsAt !== null && window.resetsAt > nowSeconds
+        && (source === "live" || source === "cache" || source === "transcript") ? [window] : [];
       // A passed reset expires evidence captured before the reset. A fresh
       // provider reading taken after it can still report the window as spent.
       const sampleAt = quotaWindowTime(value, observedAt);

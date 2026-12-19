@@ -423,9 +423,9 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(accountQuotaVerdict(partial, account.id, now).observedAt).toBe(iso(weeklyAt));
     await refreshQuota();
     expect(read()).toEqual(partial);
+    // The spent week's reading has aged, but its reset is a day away: still no capacity.
     now = weeklyAt + 300_001;
-    expect(select(partial)).toEqual(available);
-    expect(voice(partial)).toEqual(account);
+    expectExhausted(partial, weeklyReset);
 
     fs.unlinkSync(transcript);
     now += 1_000;

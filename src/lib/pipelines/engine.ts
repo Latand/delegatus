@@ -10230,6 +10230,22 @@ function stageAccountBlocked(pipeline: Pipeline, attempt: PipelineStageAttempt, 
   return null;
 }
 
+/** A stage pin whose account the recorded usage shows exhausted, with the
+    lane's account of why the launch leaves it. An unreadable reading keeps
+    the pin: only confirmed exhaustion moves a named account's work. */
+function exhaustedStagePin(attempt: PipelineStageAttempt, pin: string | null, ports: PipelinePorts): { accountId: string; detail: string } | null {
+  const accountId = pin?.trim() || null;
+  if (!accountId || !ports.accountQuota) return null;
+  const engine = attempt.effectiveRole.engine;
+  let quota: ReturnType<typeof accountQuotaVerdict>;
+  try { quota = ports.accountQuota(engine, accountId, attempt.effectiveRole.model); }
+  catch { return null; }
+  if (quota.capacity !== "exhausted") return null;
+  const label = ports.accountLabel?.(engine, accountId) ?? accountId;
+  const until = quota.resetsAt !== null ? ` until ${new Date(quota.resetsAt * 1_000).toISOString()}` : "";
+  return { accountId, detail: `stage account pin ${label} is exhausted${until}; launching on the project's automatic ${engine} account selection` };
+}
+
 /** Whether a hold has ended: its known reset passed, or a reading newer than
     the one that confirmed it shows capacity. */
 function accountHoldEnded(hold: PipelineAccountHold, quota: ReturnType<typeof accountQuotaVerdict>, ports: PipelinePorts): boolean {
@@ -11547,21 +11563,28 @@ async function tickRunStage(
       /* The retried attempt supersedes its predecessor's round (issue #383):
          the prior attempt of the SAME stage that carries a conversation. */
       const priorAttempt = runFor(pipeline, stage.id)?.attempts.filter((candidate) => !candidate.historical).at(-2) ?? null;
+      // A pin on an account the recorded usage shows spent until its reset
+      // would launch only to be cut by the provider. The stage launches on the
+      // project's automatic selection instead, which never leaves the allowed
+      // set, and the lane says so.
+      const exhaustedPin = exhaustedStagePin(attempt, bound.account ?? null, ports);
+      if (exhaustedPin) pipeline.stateDetail = exhaustedPin.detail;
+      const pinnedAccountId = exhaustedPin ? null : bound.account ?? null;
       const spawnInput: Parameters<PipelinePorts["spawnAgent"]>[0] = {
         role: attempt.effectiveRole,
         runtimeProfile: pipelineStageRuntimeProfile(bound),
         cwd: pipeline.worktreeDir,
         project: pipeline.project,
-        requestedAccountId: bound.account ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? null,
-        requireAccountCapacity: Boolean(providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || priorAttempt?.suspension),
-        ...(!bound.account && providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ? { accountChosenAutomatically: true } : {}),
-        unavailableAccountIds: [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
+        requestedAccountId: pinnedAccountId ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? null,
+        requireAccountCapacity: Boolean(exhaustedPin || providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || priorAttempt?.suspension),
+        ...(!pinnedAccountId && providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ? { accountChosenAutomatically: true } : {}),
+        unavailableAccountIds: [...new Set((exhaustedPin ? [exhaustedPin.accountId] : []).concat(usageLimitsOn(attempt, attempt.effectiveRole.engine)
           .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
           .map((limited) => limited.accountId).concat(((attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === attempt.effectiveRole.engine
             ? attempt.providerWait?.failedAccounts ?? [] : [])
             .filter(id => id !== providerTargetAccountOn(attempt, attempt.effectiveRole.engine)),
             providerPendingSpentAccountsOn(pipeline, attempt, attempt.effectiveRole.engine, ports),
-            (attempt.accountHolds ?? []).filter(hold => !accountHoldEndedNow(attempt, hold, ports)).map(hold => hold.accountId)))],
+            (attempt.accountHolds ?? []).filter(hold => !accountHoldEndedNow(attempt, hold, ports)).map(hold => hold.accountId))))],
         title: pipelineStageTitle(pipeline.task, stage.id),
         prompt,
         parentPath: latestCompletedAgentPath(pipeline, stage.id),

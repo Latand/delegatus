@@ -7,7 +7,7 @@ import type { CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import type { DurableQuotaObservation, MigrationEngine } from "@/lib/accounts/migration/contracts";
 import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileClaudeQuota, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
-import { codexSignOutConfirmed, gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, gatingWindows, quotaWindowTime, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
 import { forgetCachedLimits } from "@/lib/limits";
@@ -142,13 +142,18 @@ export function exhaustionNeedsLiveRead(
 ): boolean {
   if (!observation || !observation.limits || observation.authenticated === false && codexSignOutConfirmed(observation)) return false;
   const threshold = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits) ? creditGuardUsedPercent() : 100;
-  const exhausted = gatingWindows(observation.engine, observation.limits, model)
-    .flatMap((entry) => entry.value && entry.value.usedPercent >= threshold ? [entry.value] : []);
-  if (!exhausted.length) return false;
+  const entries = gatingWindows(observation.engine, observation.limits, model)
+    .flatMap((entry) => entry.value && entry.value.usedPercent >= threshold ? [entry] : []);
+  if (!entries.length) return false;
   const nowSeconds = Math.floor(now / 1_000);
-  return exhausted.some(window => {
+  const observedAt = Date.parse(observation.observedAt);
+  return entries.some(({ window: key, value }) => {
+    const window = value!;
     const source = observation.engine === "codex" ? window.source ?? observation.provenance.source : observation.provenance.source;
-    return source !== "live" || window.resetsAt === null || window.resetsAt <= nowSeconds;
+    /* A Codex week counts as spent until its reset even after its reading
+       aged, so an aged one is read again before a launch is turned away. */
+    const aged = observation.engine === "codex" && key !== "session" && !(now - quotaWindowTime(window, observedAt) <= AUTO_BALANCE_FRESH_MS);
+    return source !== "live" || aged || window.resetsAt === null || window.resetsAt <= nowSeconds;
   });
 }
 
