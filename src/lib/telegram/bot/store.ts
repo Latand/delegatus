@@ -5,6 +5,7 @@ import path from "node:path";
 import { outboundState } from "./outbound";
 
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
+import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 
 import {
   validChatAlias,
@@ -170,6 +171,31 @@ export type GroupHistoryMessage = {
 export type GroupHistoryApplied = { inserted: number; updated: number; keptSent: number; maxMessageId: number | null };
 const GROUP_INTAKE_PREFIX = "group_intake:";
 const GROUP_INTAKE_PACING = "group_intake_pacing";
+/** Set once every group's intake was switched off, when its settings switch was retired. */
+export const GROUP_INTAKE_RETIRED = "group_intake_retired";
+
+/**
+ * No surface switches a group's intake on or off any more, so a group left on
+ * would be read with nothing on screen to show or stop it. The first open by
+ * the state's owner switches every enabled group off, once, and keeps the
+ * cursor and stored messages as the old switch did. Another process (an MCP
+ * server, a launcher) stands down and leaves the step to the Viewer.
+ */
+function retireGroupIntake(db: import("bun:sqlite").Database, directory: string): void {
+  if (db.query("SELECT 1 FROM settings WHERE key = ?1").get(GROUP_INTAKE_RETIRED)) return;
+  if (!mayRunStateStartupMutation(directory)) return;
+  db.transaction(() => {
+    const rows = db.query<{ key: string; value: string }, [string]>("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+      .all(GROUP_INTAKE_PREFIX);
+    for (const row of rows) {
+      let value: Record<string, unknown>;
+      try { value = JSON.parse(row.value) as Record<string, unknown>; } catch { continue; }
+      if (value?.enabled !== true) continue;
+      db.query("UPDATE settings SET value = ?2 WHERE key = ?1").run(row.key, JSON.stringify({ ...value, enabled: false, sweep: null }));
+    }
+    db.query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING").run(GROUP_INTAKE_RETIRED, "1");
+  })();
+}
 const optionalInt = (value: unknown) => Number.isSafeInteger(value) ? value as number : null;
 function parseGroupIntake(raw: string): GroupIntakeState | null {
   try {
@@ -370,6 +396,7 @@ export class TelegramBotStore {
         const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
         if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
       }
+      retireGroupIntake(db, path.dirname(filename));
       return db;
     });
   }
@@ -498,9 +525,9 @@ export class TelegramBotStore {
     return row ? parseGroupIntake(row.value) : null;
   }
 
-  /** The operator's switch. Turning it off keeps the cursor, so turning it
-      on again resumes after the last stored message; a pass in flight sees
-      the switch inside its own write and drops its page. */
+  /** A group's switch. Turning it off keeps the cursor, so turning it on
+      again resumes after the last stored message; a pass in flight sees the
+      switch inside its own write and drops its page. */
   setGroupIntakeEnabled(chatId: string, enabled: boolean): GroupIntakeState {
     return this.transaction(() => {
       const next: GroupIntakeState = { ...(this.groupIntake(chatId) ?? EMPTY_GROUP_INTAKE), enabled };
