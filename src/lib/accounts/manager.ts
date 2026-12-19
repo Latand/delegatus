@@ -699,7 +699,9 @@ export const accountManager: AccountManager = {
     if (engine === "antigravity") return antigravityAccountForSpawn(requested ?? null);
     return contextForSpawn(engine, requested ?? routedAccountId(engine) ?? undefined);
   },
-  resolveHeadlessSpawn(engine, requested, excludedIds, project, model, unavailableIds) {
+  resolveHeadlessSpawn(engine, requested, excludedIds, project, model, unavailableIds, mode) {
+    const guestRelay = mode === "guest-relay";
+    if (guestRelay && engine !== "claude" && engine !== "codex") return { kind: "unavailable" };
     if (engine === "antigravity") {
       try {
         return { kind: "available", account: antigravityAccountForSpawn(requested ?? null) };
@@ -727,14 +729,15 @@ export const accountManager: AccountManager = {
     const selected = selectProjectAccount({
       project,
       engine,
-      accounts: engine === "claude" ? listClaudeAccounts() : listCodexAccounts(),
+      accounts: engine === "claude" ? listClaudeAccounts().filter(account => !guestRelay || !account.provider) : listCodexAccounts(),
       observations,
       bindings: accountProjectBindings(),
       /* Headless selection has no pin: `requested` has always been a
          preference here, and it stays one — the fence is the candidate set. */
-      preferredId: listedAccountId(engine, requested) ?? routedAccountId(engine),
+      preferredId: listedAccountId(engine, requested) ?? (guestRelay ? null : routedAccountId(engine)),
       excludedIds,
       unavailableIds,
+      guestRelay,
       /* This path has always been the rate-limit-aware one, bound project or
          not, and stays so — the binding only narrows what it may pick from. */
       unbound: "capacity",

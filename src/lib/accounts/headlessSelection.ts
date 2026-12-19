@@ -19,9 +19,9 @@ type Capacity =
   | { kind: "unavailable" }
   | { kind: "unknown" };
 
-function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null, paidCredits = false): Capacity {
+function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null, paidCredits = false, includedOnly = false): Capacity {
   if (!observation) return { kind: "unknown" };
-  paidCredits = paidCredits || accountHasSpendableCredits(observation.engine, observation.accountId, observation.limits);
+  paidCredits = !includedOnly && (paidCredits || accountHasSpendableCredits(observation.engine, observation.accountId, observation.limits));
   const guarded = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits);
   if (guarded && !paidCredits) return { kind: "exhausted", ...guarded };
   const observedAt = Date.parse(observation.observedAt);
@@ -136,13 +136,14 @@ export function selectHeadlessAccount(
   model?: string | null,
   /** Project-scoped approval, supplied only by the project account selector. */
   paidCredits?: (accountId: string) => boolean,
+  requireFreshQuota = false,
 ): HeadlessAccountSelection {
   const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
   const excluded = new Set(excludedIds);
   const candidates = accounts
     .filter((account) => account.authPresent)
-    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id)) }))
-    .filter((candidate) => candidate.capacity.kind !== "unavailable");
+    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), requireFreshQuota) }))
+    .filter(({ capacity }) => capacity.kind !== "unavailable" && (!requireFreshQuota || capacity.kind !== "unknown"));
   if (!candidates.length) return { kind: "unavailable" };
   for (const attempted of [false, true]) {
     const tier = candidates.filter((candidate) => excluded.has(candidate.account.id) === attempted);

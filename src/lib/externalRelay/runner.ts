@@ -239,6 +239,11 @@ const failed = (lease_id: string, reason: string): ExternalRelayCompletion => ({
 });
 export { completeRelayRequest } from "./relayCompletion";
 const OWNER_INTENT_TIMEOUT_MS = 15_000;
+class GuestAccountUnavailable extends Error {
+  constructor(readonly completion: ExternalRelayCompletion) {
+    super("relay account unavailable");
+  }
+}
 type RelayRuntime = HeadlessReviewRuntime & ToolLoopRuntime & {
   timeoutMs?: number; ownerPorts?: OwnerRunPorts; cloudTransport?: CloudTransport; ownerIntentCommand?: string;
   onUnknownFeature?: () => Promise<unknown>; onLeaseReady?: () => void; leaseWorker?: boolean; ownerRecovery?: RunRecord;
@@ -667,8 +672,10 @@ export async function runClaimedRequest(
     return finish(declined(leaseId, "not_configured"));
   if (relay.paused || !target.enabled)
     return finish(declined(leaseId, "disabled"));
+  const guestRequest = request.delivery === "guest" || effectiveRequester(request)?.is_owner === false;
   let conversation = null as RelayConversation | null;
   let conversationEvidence: { sessionId?: string | null; promptTokens?: number | null; compacted?: boolean } = {};
+  let guestConversationAccountId: string | undefined;
   let turn: ReturnType<typeof conversationTurnPrompt> | null = null;
   let conversationBroken = false;
   let runDir: string | null = null;
@@ -977,6 +984,7 @@ export async function runClaimedRequest(
     let usingCloud = !intentOwner && cloud && (!owner || repositoryBoundOwner && !!cloudEnvironment(configuredTarget!, true));
     if (repositoryBoundOwner && !usingCloud && !prototype) cloudOwnerDirectory(target.project);
     const authority = conversationAuthority(request, owner?.entry ?? !!owner);
+    const guestAnswer = () => guestRequest && !owner;
     const canUseConversation = () => request.delivery !== "guest" && !recovery && !usingCloud && !prototype && readRelaySwitches().chain_conversations && request.chat && authority;
     let usesConversation = !intentOwner && canUseConversation();
     let intentPending = !!intentOwner;
@@ -990,16 +998,18 @@ export async function runClaimedRequest(
       }
     }
     if (!requesterLeaseAllowsAdmission()) { loseLease(); return null; }
-    const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null : accountManager.resolveHeadlessSpawn(target.engine!,
-      conversation?.accountId ?? preResolvedConversation?.accountId ?? null,
-      [], target.project, target.model);
+    const resolveAnswerAccount = (preferred: string | null) => guestAnswer()
+      ? accountManager.resolveHeadlessSpawn(target.engine!, preferred, [], target.project, target.model, undefined, "guest-relay")
+      : accountManager.resolveHeadlessSpawn(target.engine!, preferred, [], target.project, target.model);
+    const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null
+      : resolveAnswerAccount((conversation ?? preResolvedConversation)?.accountId ?? null);
     let selection = selectAccount();
     const selectedAccount = () => {
       if (!selection || selection.kind !== "available") throw new Error("relay account unavailable");
       return selection.account;
     };
-    const capacityDecline = () => selection && selection.kind !== "available" ? declined(leaseId, "no_capacity",
-      selection.kind === "exhausted" && selection.resetsAt ? Math.max(0, selection.resetsAt - Math.floor(Date.now() / 1000)) : null) : null;
+    const capacityDecline = (candidate = selection) => candidate && candidate.kind !== "available" ? declined(leaseId, "no_capacity",
+      candidate.kind === "exhausted" && candidate.resetsAt ? Math.max(0, candidate.resetsAt - Math.floor(Date.now() / 1000)) : null) : null;
     const earlyCapacityDecline = capacityDecline();
     if (earlyCapacityDecline) return await finish(earlyCapacityDecline);
     const createAnswerDirectory = () => fs.promises.mkdtemp(path.join(externalRelayTempRoot(), "llv-external-relay-"));
@@ -1108,7 +1118,7 @@ export async function runClaimedRequest(
           if (admissionDecline) return false;
           selection = selectAccount(); admissionDecline = capacityDecline();
           if (admissionDecline) return false;
-          if (conversation && !owner && selection?.kind === "available") { prepareConversationAccount(conversation, selection.account); conversation.accountId = selection.account.accountId; }
+          if (conversation && !owner && !guestAnswer() && selection?.kind === "available") { prepareConversationAccount(conversation, selection.account); conversation.accountId = selection.account.accountId; }
           return true;
         }
         lastCause = cause;
@@ -1330,6 +1340,16 @@ export async function runClaimedRequest(
       }
       const final = rounds === RELAY_TOOL_ROUNDS || !!loop && loop.callsLeft() === 0;
       try {
+        if (guestAnswer() && (!usingCloud || cloudFailed)) {
+          selection = resolveAnswerAccount(conversation?.accountId ?? null);
+          const unavailable = capacityDecline();
+          if (unavailable) return await finish(unavailable);
+          if (conversation) {
+            const account = selectedAccount();
+            if (rounds === 1 || account.accountId !== conversation.accountId) prepareConversationAccount(conversation, account);
+            conversation.accountId = account.accountId;
+          }
+        }
         const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead }, target.engine)
           : answerPrompt(request, target.engine, guestOwner && !owner
             ? { ownerSeatRouting: ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" } : undefined);
@@ -1452,6 +1472,15 @@ export async function runClaimedRequest(
             webSearch: profile.webSearch,
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
+            ...(guestAnswer() ? { authorizeLaunch: () => {
+              callAbort.signal.throwIfAborted();
+              if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409);
+              const accountId = selectedAccount().accountId;
+              const verified = resolveAnswerAccount(accountId);
+              if (verified.kind !== "available" || verified.account.accountId !== accountId) {
+                throw new GuestAccountUnavailable(capacityDecline(verified) ?? declined(leaseId, "no_capacity"));
+              }
+            } } : {}),
             onEvent: (event) => {
               if (event.type === "provider_open" && !event.open.search) providerOpened = true;
               if (event.type === "note" && providerOpened && !owner) return;
@@ -1463,6 +1492,9 @@ export async function runClaimedRequest(
                 transport?.progress(progress);
               }
             },
+          }).then(launched => {
+            if (guestAnswer() && conversation && launched.pid) guestConversationAccountId = selectedAccount().accountId;
+            return launched;
           });
         };
         const launchCloud = usingCloud && !cloudFailed && !prototype;
@@ -1504,7 +1536,9 @@ export async function runClaimedRequest(
               if (Date.now() >= executionDeadline) throw new Error("Owner execution deadline expired before local fallback");
               cloudOwnerDirectory(target.project);
             }
-            selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
+            selection = resolveAnswerAccount(null);
+            const unavailable = guestAnswer() ? capacityDecline() : null;
+            if (unavailable) throw new GuestAccountUnavailable(unavailable);
             const local = await localRun();
             await changeRunAsync(requestId, current => ({ ...current, childPid: local.pid, childIdentity: local.identity }), ownerRelayStoreDeadline());
             return local;
@@ -1528,6 +1562,7 @@ export async function runClaimedRequest(
         };
         void run.done.then(settledRun, settledRun);
       } catch (error) {
+        if (error instanceof GuestAccountUnavailable) throw error;
         if (error instanceof EphemeralProfileError)
           return await finish(declined(leaseId, "profile_error"));
         if (!diagnostic) {
@@ -1698,6 +1733,7 @@ export async function runClaimedRequest(
       return null;
     }
     if (callAbort.signal.aborted) return null;
+    if (error instanceof GuestAccountUnavailable) return await finish(error.completion);
     if ((cloud || owner?.entry?.tier === "requester") && boundedOwnerTurn && Date.now() >= executionDeadline) {
       run?.cancel();
       return await finishOwnerTimeout(deadline.receivedAt);
@@ -1779,13 +1815,16 @@ export async function runClaimedRequest(
       }
       if (conversation && releasePin) {
         const compacted = conversationEvidence.compacted;
+        const hasTurnEvidence = conversationEvidence.sessionId || owner && conversation.conversationId && resultDelivered;
+        const bindingAccountId = guestRequest && !owner ? guestConversationAccountId : hasTurnEvidence ? conversation.accountId : undefined;
         await releaseConversationAsync(conversation.id, { state: conversationBroken ? "broken" : "idle", sessionId: conversation.sessionId,
           ...(owner && resultDelivered && completionAccepted && terminal.completion?.outcome === "answered"
             && terminal.completion.answer.action === "reply" && conversation.conversationId
             ? { answerWitness: { conversationId: conversation.conversationId, inReplyTo: owner.messageId,
               textSha256: createHash("sha256").update(terminal.completion.answer.text).digest("hex") } } : {}),
           ...(quarantined ? { pendingCursor: undefined } : {}),
-          ...(conversationEvidence.sessionId || owner && conversation.conversationId && resultDelivered ? { accountId: conversation.accountId, turns: conversation.turns + 1, turnsSinceCompaction: compacted ? 0 : conversation.turnsSinceCompaction + 1,
+          ...(bindingAccountId !== undefined ? { accountId: bindingAccountId } : {}),
+          ...(hasTurnEvidence ? { turns: conversation.turns + 1, turnsSinceCompaction: compacted ? 0 : conversation.turnsSinceCompaction + 1,
             lastTurnAt: new Date().toISOString(), seen: compacted ? [] : turn?.seen ?? [], staticDigest: compacted ? null : turn?.digest ?? null,
             lastPromptTokens: conversationEvidence.promptTokens ?? null, compactions: conversation.compactions + (compacted ? 1 : 0), pendingCursor: undefined } : {}) }, ownerRelayStoreDeadline(), requestId);
       }

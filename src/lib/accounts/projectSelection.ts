@@ -156,6 +156,8 @@ export interface ProjectAccountSelectionInput {
   excludedIds?: readonly string[];
   /** Accounts this launch has terminal evidence are temporarily unavailable. */
   unavailableIds?: readonly string[];
+  /** Guest relay keeps a saved preference only while it has fresh included quota. */
+  guestRelay?: boolean;
   /**
    * Historical caller hint, retained for compatibility. Every unpinned launch
    * now ranks its permitted accounts by capacity and binding reset (#2018),
@@ -225,8 +227,13 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     [...(input.excludedIds ?? [])],
     input.now,
     input.model,
-    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    input.guestRelay ? undefined : id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    input.guestRelay,
   );
+  if (input.guestRelay && preferred) {
+    const saved = choose(candidates.filter(account => account.id === preferred && !input.excludedIds?.includes(account.id)));
+    if (saved.kind === "available") return saved;
+  }
   const primary = requestedId ? candidates : candidates.filter(account => !fallbackIds.has(account.id));
   const primarySelection = choose(primary);
   const selected = primarySelection.kind === "available" ? primarySelection : choose(candidates);
