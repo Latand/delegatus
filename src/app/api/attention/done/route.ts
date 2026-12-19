@@ -1,6 +1,7 @@
 import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
+import { visibleDoneItems } from "@/lib/done/media";
 import { productionDoneWorld } from "@/lib/done/world";
 
 import { doneAcknowledgeHandler, doneReadHandler } from "./handler";
@@ -12,15 +13,19 @@ const read = doneReadHandler({ world: productionDoneWorld, now: Date.now, deferP
 const acknowledge = doneAcknowledgeHandler({ now: Date.now });
 
 async function workspaceGET(request: NextRequest): Promise<Response> {
-  const response = await read();
   const scope = requestWorkspaceScope(request);
+  const response = await read();
   if (!scope || scope.owner || !response.ok) return response;
   const body = await response.json();
-  return Response.json({ ...body, items: body.items.filter((item: { project: string | null }) => scope.access(item.project) !== "none") }, { headers: { "cache-control": "private, no-store" } });
+  return Response.json({ ...body, items: await visibleDoneItems(request, scope.memberId, body.items) }, { headers: { "cache-control": "private, no-store" } });
 }
 
-function workspacePOST(request: NextRequest): Promise<Response> {
-  return acknowledge(request);
+async function workspacePOST(request: NextRequest): Promise<Response> {
+  const scope = requestWorkspaceScope(request);
+  const response = await acknowledge(request);
+  if (!scope || scope.owner || !response.ok) return response;
+  const body = await response.json();
+  return Response.json({ ...body, changed: await visibleDoneItems(request, scope.memberId, body.changed) }, { headers: { "cache-control": "private, no-store" } });
 }
 
 export const GET = workspaceRoute("/api/attention/done", workspaceGET, true);

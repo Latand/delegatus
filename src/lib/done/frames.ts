@@ -1,6 +1,7 @@
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 
+import type { AlbumPass } from "./albumPass";
 import type { DoneFrame } from "./types";
 
 /*
@@ -42,12 +43,18 @@ function frameOf(frame: Frame | undefined, caption: string): DoneFrame | null {
   const original = frame.original?.available && frame.original.url ? frame.original.url : null;
   const src = image ?? original;
   if (!src) return null;
-  return { src, ...(image && original ? { before: original } : {}), caption: frame.caption || caption };
+  const source = image ? frame.image.source : frame.original?.source;
+  const captureId = image ? frame.image.captureId : frame.original?.captureId;
+  return { src, ...(source ? { source } : {}), ...(captureId ? { captureId } : {}),
+    ...(image && original && frame.original?.captureId ? { beforeCaptureId: frame.original.captureId } : {}),
+    ...(image && original ? { before: original, ...(frame.original?.source ? { beforeSource: frame.original.source } : {}) } : {}),
+    caption: frame.caption || caption };
 }
 
 const newestFirst = (left: PrototypeRoundRead, right: PrototypeRoundRead) => Date.parse(right.createdAt) - Date.parse(left.createdAt);
 
-export async function lookupDoneFrame(subject: { pipeline: Pipeline | null; taskIds: readonly string[] }, ports: DoneFramePorts): Promise<DoneFrameAnswer> {
+export async function lookupDoneFrame(subject: { pipeline: Pipeline | null; taskIds: readonly string[] }, ports: DoneFramePorts,
+  progress?: { pass: AlbumPass; owner: string }): Promise<DoneFrameAnswer> {
   const rounds = subject.taskIds.flatMap((taskId) => ports.rounds(taskId)).sort(newestFirst);
   const lane = subject.pipeline;
   if (lane) {
@@ -62,11 +69,20 @@ export async function lookupDoneFrame(subject: { pipeline: Pipeline | null; task
      and falls back to evidence any stage of the lane rendered, a builder's
      included. The projector's per-run album budget bounds the indexing. */
   if (lane) {
-    for (const taskId of subject.taskIds) {
+    const cursor = progress?.pass.cursor(["lane", progress.owner, lane.id, subject.taskIds]);
+    for (let i = cursor?.next ?? 0; i < subject.taskIds.length; i++) {
+      if (progress && !progress.pass.take()) { settled = false; break; }
+      const taskId = subject.taskIds[i]!;
       const answer = await ports.album(taskId, lane);
-      if (answer.frame) return { frame: answer.frame, settled: answer.settled };
-      settled &&= answer.settled;
+      if (answer.settled) progress?.pass.prepared.add(taskId);
+      if (answer.frame) {
+        if (cursor && answer.settled) cursor.next = 0;
+        return { frame: answer.frame, settled: answer.settled };
+      }
+      if (!answer.settled) { settled = false; break; }
+      if (cursor) cursor.next = i + 1;
     }
+    if (cursor && settled) cursor.next = 0;
   }
   for (const round of rounds) {
     const chosen = round.decision?.chosen[0];

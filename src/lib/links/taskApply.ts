@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import type { PrototypeReviewReplica } from "@/lib/prototypeReview/types";
+import { normalizeReplicaSources } from "@/lib/prototypeReview/replicaSources";
 import { sharedLinkState } from "./runtimeState";
 /**
  * The apply, one function on both sides (docs/design/linked-installs.md M.5):
@@ -18,7 +21,7 @@ import { repairLinkedTasks } from "./taskRepair";
 
 import { nextStamp, stampMs } from "./stamp";
 import { effectiveStamp, newestStamp, raiseFloor, type TaskSyncWrite } from "./taskStamp";
-import { encodeTask, isWireGone, isWireStub, MalformedRow, wireGroup, type WireRow, type WireTask } from "./taskWire";
+import { encodeTask, isWireGone, isWireStub, MalformedRow, wireGroup, withoutMaterialSources, type WireRow, type WireTask } from "./taskWire";
 import { isTombstone, stubKey, tombstoneKey } from "./tombstones";
 
 export type ApplyLink = { key: string; install: string; prefix: string; projects: ReadonlySet<string> };
@@ -32,14 +35,35 @@ const budgets = sharedLinkState("taskApply.budgets", () => new Map<string, { day
 
 const rowStamps = (row: WireRow) => isWireGone(row) ? [row.gone] : isWireStub(row) ? [row.withheld] : Object.values(row.s);
 
-function assignGroup(target: BoardTask, row: WireTask, group: TaskSyncGroup): void {
+function fillsMissingSources(prior: PrototypeReviewReplica, incoming: PrototypeReviewReplica) {
+  // Compare the entire form including order, media identity, side and
+  // answers. A richer peer may fill holes, never rewrite an existing label.
+  if (!isDeepStrictEqual(withoutMaterialSources(prior), withoutMaterialSources(incoming))) return false;
+  const sources = (replica: PrototypeReviewReplica) => replica.rounds.flatMap(round => round.variants.flatMap(variant => [
+    ...variant.frames.flatMap(frame => [frame.image.source, frame.original?.source]),
+    ...variant.videos.map(video => video.media.source),
+  ]));
+  const held = sources(prior);
+  const next = sources(incoming);
+  return held.every((source, i) => source === undefined || isDeepStrictEqual(source, next[i]))
+    && next.some((source, i) => source !== undefined && held[i] === undefined);
+}
+
+function assignGroup(target: BoardTask, row: WireTask, group: TaskSyncGroup, fromOwner = false): void {
   const set = <K extends keyof BoardTask>(key: K, value: BoardTask[K] | undefined) => {
     if (value === undefined) delete target[key]; else target[key] = value;
   };
   switch (group) {
     case "text":
       target.text = row.text; set("details", row.details); target.chosen = true;
-      if (row.prototypeReviewReplica !== undefined) set("prototypeReviewReplica", row.prototypeReviewReplica ?? undefined);
+      // A text edit through an older peer can echo the exact same round
+      // without its observations. Preserve the richer projection in that case.
+      if (row.prototypeReviewReplica !== undefined) {
+        const prior = target.prototypeReviewReplica && normalizeReplicaSources(target.prototypeReviewReplica);
+        if (!prior || !isDeepStrictEqual(withoutMaterialSources(prior), withoutMaterialSources(row.prototypeReviewReplica))
+          || (fromOwner && fillsMissingSources(prior, row.prototypeReviewReplica)))
+          set("prototypeReviewReplica", row.prototypeReviewReplica);
+      }
       break;
     case "status": target.status = row.status; break;
     case "look": set("color", row.color); set("icon", row.icon); set("priority", row.priority); break;
@@ -84,9 +108,27 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
     stamps[group] = held;
     // v1 sent an unchosen title as a placeholder under its real text stamp.
     // A v2 rescan can fill that exact placeholder. A newer local edit keeps
-    // its stamp and wins as usual; no other equal-stamp field is replaced.
+    // its stamp and wins as usual.
     const restoresTitle = group === "text" && row.s.text === held && local.text === UNTITLED_TASK_TEXT && row.text !== UNTITLED_TASK_TEXT
       && local.machine === row.machine;
+    // Older v8 senders could shed even the waiting round. The truncation
+    // loop removes that round last, leaving an empty list. Restore only
+    // from the owner, with the same summary and a still unanswered form.
+    const incoming = row.prototypeReviewReplica;
+    const prior = group === "text" && row.s.text === held && local.machine === link.install
+      && row.machine === link.install && local.text === row.text && local.details === row.details
+      && !local.prototypeReviews?.length && incoming && local.prototypeReviewReplica
+      ? normalizeReplicaSources(local.prototypeReviewReplica) : undefined;
+    if (incoming && prior
+      && ((prior.historyTruncated && !prior.rounds.length && prior.summary.waitingReviewId
+        && JSON.stringify(prior.summary) === JSON.stringify(incoming.summary)
+        && incoming.rounds.some(round => round.id === prior.summary.waitingReviewId && !round.decision))
+        || fillsMissingSources(prior, incoming))) {
+      merged.prototypeReviewReplica = row.prototypeReviewReplica;
+      write.preserveStamp(row.id, group);
+      won = true;
+      continue;
+    }
     if (row.s[group] <= held && !restoresTitle) continue;
     // Only the owner hands a task on, judged by the link the call came over.
     if (group === "machine" && (local.machine ?? self.id) !== link.install) continue;
@@ -104,7 +146,7 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
       merged.chosen = true;
       write.preserveStamp(row.id, group);
     }
-    else assignGroup(merged, row, group);
+    else assignGroup(merged, row, group, local.machine === link.install && row.machine === link.install);
     stamps[group] = row.s[group];
     won = true;
   }

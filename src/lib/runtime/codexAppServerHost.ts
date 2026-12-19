@@ -1,3 +1,4 @@
+import { pinChatEvent } from "@/lib/reportMedia/intake";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
@@ -4118,6 +4119,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     this.cursor = nextCursor;
     const sequenced = { ...event, seq: nextCursor } as RuntimeEvent;
+    if (source === "live") pinChatEvent(sequenced, this);
     if (sequenced.kind === "item") this.observeViewerMcp(sequenced);
     try {
       this.eventStore.append(this.identity.threadId, (durableTail ? { ...durableTail, seq: nextCursor } : this.projectLedgerEvent(sequenced)));

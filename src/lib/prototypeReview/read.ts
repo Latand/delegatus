@@ -1,3 +1,6 @@
+import { publicationSides } from "./side";
+import { sourceForDigest } from "@/lib/artifact/materialSource";
+import { normalizeReplicaSources } from "./replicaSources";
 import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssociationForm";
 import { nativeAssociationCurrent } from "@/lib/attention/nativeCallerSources";
 import fs from "node:fs";
@@ -41,7 +44,7 @@ export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonl
 export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated">> {
   return tasks.map(held => {
     const task = { ...held };
-    delete task.prototypeReviews; delete task.prototypeReviewReplica; delete task.prototypeReview;
+    delete task.materialPictures; delete task.prototypeReviews; delete task.prototypeReviewReplica; delete task.prototypeReview;
     delete task.prototypeReviewEvictions; delete task.prototypeReviewHistoryTruncated;
     return task;
   });
@@ -73,30 +76,43 @@ export function readFormRound(round: PrototypeReviewRound, mediaUrl?: (id: strin
  * and URLs, including whether this invocation is using native media grants. */
 export function refreshFormReceiptMedia(saved: PrototypeRoundRead[], current: PrototypeRoundRead[]): PrototypeRoundRead[] {
   const live = current[0];
-  const media = new Map<string, PrototypeMediaView>();
-  for (const variant of live?.variants ?? []) {
-    for (const frame of variant.frames) {
-      media.set(frame.image.id, frame.image);
-      if (frame.original) media.set(frame.original.id, frame.original);
-    }
-    for (const video of variant.videos) media.set(video.media.id, video.media);
-  }
   return saved.map(round => {
-    const refresh = (item: PrototypeMediaView) => {
-      const current = round.id === live?.id ? media.get(item.id) : undefined;
-      return { ...item, available: current?.available ?? false, url: current?.url ?? null };
+    const refresh = (item: PrototypeMediaView, candidate?: PrototypeMediaView) => {
+      const match = candidate?.id === item.id && candidate.mime === item.mime && candidate.bytes === item.bytes
+        ? candidate : undefined;
+      // Equal content can occur on both sides with different provenance.
+      const { source: stored, captureId: savedId, ...rest } = item;
+      const source = sourceForDigest(stored, item.id);
+      const confirmed = source?.kind === "checkout" && savedId && match && savedId === match.captureId
+        && match.source?.kind === "checkout" && source.revision === match.source.revision
+        && source.branch === match.source.branch && source.lane === match.source.lane && source.tree === match.source.tree;
+      return { ...rest, ...(confirmed ? { source, captureId: savedId } : source && source.kind !== "checkout" ? { source } : {}),
+        available: match?.available ?? false, url: match?.url ?? null };
     };
-    return { ...round, variants: round.variants.map(variant => ({ ...variant,
-      frames: variant.frames.map(frame => ({ ...frame, image: refresh(frame.image), ...(frame.original ? { original: refresh(frame.original) } : {}) })),
-      videos: variant.videos.map(video => ({ ...video, media: refresh(video.media) })),
-    })) };
+    return { ...round, variants: round.variants.map((variant, index) => {
+      const found = round.id === live?.id && round.project === live.project ? live.variants[index] : undefined;
+      const active = found?.number === variant.number ? found : undefined;
+      return { ...variant,
+        frames: variant.frames.map((frame, i) => ({ ...frame, image: refresh(frame.image, active?.frames[i]?.image),
+          ...(frame.original ? { original: refresh(frame.original, active?.frames[i]?.original) } : {}) })),
+        videos: variant.videos.map((video, i) => ({ ...video, media: refresh(video.media, active?.videos[i]?.media) })),
+      };
+    }) };
   });
 }
 
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
   if (!task.prototypeReviews?.length && task.prototypeReviewReplica) {
     const summary = withPrototypeReviewSummaries([task], index)[0]!.prototypeReview!;
-    return { taskId: task.id, rounds: withSuperseded(task.prototypeReviewReplica.rounds, task.id, index), summary,
+    const { rounds } = normalizeReplicaSources(task.prototypeReviewReplica);
+    // Peer metadata has no independent local witness, even on a v9 link.
+    for (const round of rounds) for (const variant of round.variants) {
+      for (const item of [...variant.frames.flatMap(frame => [frame.image, frame.original]), ...variant.videos.map(video => video.media)]) {
+        if (item?.source?.kind === "checkout") delete item.source;
+        if (item) delete item.captureId;
+      }
+    }
+    return { taskId: task.id, rounds: withSuperseded(rounds, task.id, index), summary,
       ...(task.prototypeReviewReplica.historyTruncated ? { historyTruncated: true } : {}),
       waitingReviewId: summary.waitingDismissal ? null : summary.waitingReviewId, unavailable: "another-installation" };
   }
@@ -121,7 +137,11 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
   };
   const now = Date.now();
   return stored.map(round => {
-    const metadata = prototypeRoundMetadata(round);
+    const sides = publicationSides(round);
+    const metadata = prototypeRoundMetadata(round, item => {
+      const { source, captureId } = sides.get(item) ?? {};
+      return captureId ? { source, captureId } : source ? { source } : {};
+    });
     const publicRound = metadata.decision && round.decision
       ? { ...metadata, decision: { ...metadata.decision, author: decisionAuthor(round.decision.decidedBy), decidedBy: { kind: round.decision.decidedBy?.kind ?? "operator" },
         delivery: { ...metadata.decision.delivery, phase: prototypeDeliveryPhase(round.decision.delivery, now), ...(round.decision.delivery.settlement ? { settlement: round.decision.delivery.settlement } : {}), ...(round.decision.delivery.acknowledgement ? { acknowledgement: round.decision.delivery.acknowledgement } : {}) } } } : metadata;

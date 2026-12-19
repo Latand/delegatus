@@ -729,3 +729,108 @@ test.each(["delivery-expired", "target-pipeline-closed", "target-stage-closed"] 
   const { readPrototypeReviews } = await import("./read");
   expect(readPrototypeReviews(held).rounds[0]!.decision!.delivery.settlement?.reason).toBe(reason);
 });
+
+test("capacity keeps a waiting operator form, refuses an ambiguous prefix and reopens its legacy picture without a checkout claim", async () => {
+  const { createHash } = await import("node:crypto");
+  const { roundDirectory } = await import("./store");
+  const { prototypeMediaGET } = await import("./media");
+  const { localRoundViews } = await import("./read");
+  const first = round();
+  const bytes = Buffer.from([137,80,78,71,13,10,26,10]);
+  const id = createHash("sha256").update(bytes).digest("hex");
+  const legacy = { kind: "checkout", lane: "ab12cd34", revision: "a".repeat(40), tree: "clean", branch: "pipeline/layout-ab12cd34" };
+  first.variants = [{ number: 1, name: "One", description: "", videos: [], frames: [{ caption: "Panel",
+    image: { id, mime: "image/png", bytes: bytes.length } }] }];
+  Object.assign(first.variants[0]!.frames[0]!.image, { source: legacy });
+  fs.mkdirSync(roundDirectory(ID), { recursive: true });
+  fs.writeFileSync(path.join(roundDirectory(ID), id + ".png"), bytes);
+  insertSeatRound(first);
+  const held: BoardTask = { ...task([]), status: "blocked", hold: { kind: "operator", note: "Choose", by: "operator", since: first.createdAt, ref: ID } };
+  saveTasks([held]);
+  const collision = ID.slice(0, -1) + "b";
+  insertSeatRound({ ...round(), id: collision, createdAt: new Date(NOW + 1000).toISOString() });
+  for (let n = 2; n < SEAT_ROUNDS_LIMIT; n++) {
+    const answer = decision();
+    if (n === 2) answer.delivery.state = "sent";
+    insertSeatRound({ ...round(), id: "pr_" + n.toString(16).padStart(32, "0"), decision: answer,
+      createdAt: new Date(NOW + n * 1000).toISOString() });
+  }
+  expect(insertSeatRound({ ...round(), id: "pr_" + "f".repeat(32) })).toEqual(["pr_" + "2".padStart(32, "0")]);
+  expect(loadTasks()[0]?.hold?.ref).toBe(ID);
+  const read = (ref: string, project: string) => prototypeMediaGET(request(), "", ref, id, "image",
+    { ...world, caller: () => ({ conversationId: "conversation_reader", project }) });
+  expect((await read(ID.slice(0, 11), first.project)).status).toBe(409);
+  expect((await read(ID, "project-b")).status).toBe(403);
+  for (const ref of [ID, ID]) {
+    const retained = findSeatRound(ref)!;
+    expect(localRoundViews([retained], null)[0]!.variants[0]!.frames[0]!.image.source).toBeUndefined();
+    const response = await read(ref, first.project);
+    expect(response.status).toBe(200);
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+  }
+}, 15000);
+
+/* Capacity eviction takes the oldest settled seat round and reads no task
+   hold, so the spare sent answer is the older one here: the first
+   publication at capacity removes it and the held answer stays readable. */
+test("a sent seat answer keeps its legacy media through a capacity eviction and a cold reopen, then leaves with its round", async () => {
+  const { createHash } = await import("node:crypto");
+  const { publishPrototype, roundDirectory } = await import("./store");
+  const { prototypeMediaGET } = await import("./media");
+  const bytes = Buffer.from([137,80,78,71,13,10,26,10]);
+  const id = createHash("sha256").update(bytes).digest("hex");
+  const first = round();
+  first.decision = decision();
+  first.decision.delivery.state = "sent";
+  first.variants = [{ number: 1, name: "One", description: "Panel", videos: [], frames: [{ caption: "Panel",
+    image: { id, mime: "image/png", bytes: bytes.length } }] }];
+  Object.assign(first.variants[0]!.frames[0]!.image, { source: { kind: "checkout", lane: "ab12cd34",
+    revision: "a".repeat(40), tree: "clean", branch: "pipeline/layout-ab12cd34" } });
+  fs.mkdirSync(roundDirectory(ID), { recursive: true });
+  fs.writeFileSync(path.join(roundDirectory(ID), id + ".png"), bytes);
+  insertSeatRound(first);
+  saveTasks([{ ...task([]), status: "blocked", hold: { kind: "operator", note: "Choose", by: "operator", since: first.createdAt, ref: ID } }]);
+  const read = (ref: string, project = first.project) => prototypeMediaGET(request(), "", ref, id, "image",
+    { ...world, caller: () => ({ conversationId: "conversation_reader", project }) });
+  expect(Buffer.from(await (await read(ID.slice(0, 11))).arrayBuffer())).toEqual(bytes);
+  const spare = "pr_" + "1".padStart(32, "0");
+  for (let n = 1; n < SEAT_ROUNDS_LIMIT; n++) {
+    const row = round();
+    row.id = n === 2 ? ID.slice(0, -1) + "b" : "pr_" + n.toString(16).padStart(32, "0");
+    row.publicationKey = "other-" + n;
+    row.createdAt = new Date(NOW + (n === 1 ? -1000 : n * 1000)).toISOString();
+    if (n === 1) { row.decision = decision(); row.decision.delivery.state = "sent"; }
+    insertSeatRound(row);
+  }
+  expect(loadSeatRounds()).toHaveLength(200);
+  expect((await read(ID.slice(0, 11))).status).toBe(409);
+  expect((await read(ID, "project-b")).status).toBe(403);
+  const publish = (clientRequestId: string) => publishPrototype({ clientRequestId, title: "Next", questions: first.questions },
+    null, first.source, first.project);
+  setSystemTime(NOW + 201000);
+  await publish("at-capacity");
+  expect(findSeatRound(spare)).toBeUndefined();
+  expect(Buffer.from(await (await read(ID)).arrayBuffer())).toEqual(bytes);
+  // A cold reader opens the seat store; tasks live under TASKS_FILE, fixed at import.
+  const child = Bun.spawn([process.execPath, "-e", `
+    import assert from "node:assert/strict";
+    import { findSeatRound } from ${JSON.stringify(new URL("./seatRounds.ts", import.meta.url).pathname)};
+    import { localRoundViews } from ${JSON.stringify(new URL("./read.ts", import.meta.url).pathname)};
+    const row = findSeatRound(${JSON.stringify(ID)});
+    assert.equal(row.decision.delivery.state, "sent");
+    const image = localRoundViews([row], null)[0].variants[0].frames[0].image;
+    assert.equal(image.available, true);
+    assert.equal(image.source, undefined);
+  `], { env: process.env, stdout: "ignore", stderr: "pipe" });
+  const [err, exit] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+  expect(exit, err).toBe(0);
+  const released = patchTask(loadTasks(), "task-a", { hold: null }, new Date(NOW + 202000).toISOString());
+  if (!released.ok) throw new Error(released.error);
+  saveTasks(released.tasks);
+  expect(loadTasks().find(t => t.id === "task-a")?.hold).toBeUndefined();
+  setSystemTime(NOW + 203000);
+  await publish("after-release");
+  expect(findSeatRound(ID)).toBeUndefined();
+  expect(fs.existsSync(roundDirectory(ID))).toBe(false);
+  expect((await read(ID)).status).toBe(404);
+}, 30000);

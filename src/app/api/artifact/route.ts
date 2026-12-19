@@ -1,3 +1,7 @@
+import { verifiedWindow } from "@/lib/artifact/verifiedWindow";
+import { pictureAddress } from "@/lib/reportMedia/address";
+import { pictureProof } from "@/lib/reportMedia/reading";
+import { MATERIAL_HEADER } from "@/lib/artifact/materialSource";
 import { workspaceRoute, requestWorkspaceScope, workspaceDenied } from "@/lib/team/workspaceRoute";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { taskFileProject } from "@/lib/taskAlbum/fileGrant";
@@ -12,7 +16,7 @@ import { frameUrl, mintFrameScope } from "@/lib/artifact/frameScope";
 import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import { artifactEtag, artifactLimits, artifactResponseHeaders, parseByteRange, SNIFF_BYTES, sniffAgrees } from "@/lib/artifact/serve";
-import { admittedAs, evidenceFrameAdmission, evidenceTypeRefused, lexicalAllowedRoots, keptPictureProject, openAdmitted, readablePlace, realAllowedRoots, realpathAdmitted, resolveLocal, streamWindow, underRoot } from "@/lib/artifact/localFile";
+import { admittedAs, evidenceFrameAdmission, evidenceTypeRefused, lexicalAllowedRoots, keptPictureProject, openAdmitted, selectPicture, realAllowedRoots, realpathAdmitted, resolveLocal, streamWindow, underRoot } from "@/lib/artifact/localFile";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -77,17 +81,21 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   if (rejection) return rejection;
 
   const raw = req.nextUrl.searchParams.get("path") ?? "";
+  /* A picture a task's own text names is read through /api/image alone. */
+  if (req.nextUrl.searchParams.has("pictureTask")) return fail("not-found", "picture not found");
   if (!raw) return NextResponse.json({ error: "path is required" }, { status: 400 });
 
   /* A picture a report named is read from its kept copy once it is gone. */
   const requested = resolveLocal(raw);
   const metadata = req.nextUrl.searchParams.get("mode") === "meta";
   const roots = lexicalAllowedRoots();
-  const abs = readablePlace(requested, roots);
-  const admission = admittedAs(abs, roots) ?? (metadata && abs === requested && isHtmlReport(abs) ? evidenceFrameAdmission(abs, roots) : null);
-  if (!admission) {
+  const selection = selectPicture(requested, req.nextUrl.searchParams, roots);
+  if (!selection) return fail("not-found", "picture not found");
+  const { place: abs, mention, row } = selection;
+  const admission = admittedAs(abs, roots, row?.file) ?? (metadata && abs === requested && isHtmlReport(abs) ? evidenceFrameAdmission(abs, roots) : null);
+  if (!admission || (row && row.hiddenPathPolicy !== 2)) {
     /* A document under an evidence root is a type problem, not a root problem. */
-    if (evidenceTypeRefused(abs, roots)) return fail("unsupported", "evidence folders serve images only; keep a document to open from chat in the project checkout or the stage scratch");
+    if (!row && evidenceTypeRefused(abs, roots)) return fail("unsupported", "evidence folders serve images only; keep a document to open from chat in the project checkout or the stage scratch");
     return fail("access-denied", "path is outside the allowed roots");
   }
   const evidenceHtml = admission === "evidence-html";
@@ -134,13 +142,13 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   } catch {
     return fail("not-found", "file not found");
   }
-  if (!realpathAdmitted(admission, real, await realAllowedRoots())) return fail("access-denied", "path is outside the allowed roots");
+  if (!realpathAdmitted(admission, real, await realAllowedRoots(), row?.file)) return fail("access-denied", "path is outside the allowed roots");
   if (evidenceBoundary && (!underRoot(real, evidenceBoundary.root) || path.dirname(real) !== evidenceBoundary.reportDirectory))
     return fail("access-denied", "evidence report alias is outside its admitted directory");
 
   const workspace = requestWorkspaceScope(req);
   /* A kept copy belongs to the project its picture lay in. */
-  const kept = keptPictureProject(requested, abs);
+  const kept = row ? row.project : keptPictureProject(requested, abs);
   let workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
   if (workspace && !workspace.canReadFile(workspaceProject)) {
     /* A member also reads a file the named task shows (stage scratch, temp,
@@ -235,7 +243,23 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
       await handle.close();
       return new NextResponse(null, { status: range ? 206 : 200, headers });
     }
-    const body = streamWindow(handle, window.start, window.end, req.signal, limits.timeBudgetMs);
+    const proof = !range && kind === "image" && !download && req.headers.has(MATERIAL_HEADER)
+      ? await pictureProof(req, requested, abs, stat, mention) : null;
+    const address = kind === "image" ? pictureAddress(requested) : undefined;
+    const digest = address ?? row?.file.slice(0, 64) ?? proof?.sha256;
+    if (row && (row.bytes !== stat.size || row.file.slice(0, 64) !== digest || (proof && proof.sha256 !== digest))) {
+      await handle.close();
+      return fail("changed", "picture changed");
+    }
+    const body = digest
+      ? await verifiedWindow(handle, stat.size, digest, window.start, window.end, req.signal, Date.now() + limits.timeBudgetMs)
+        .catch(() => null)
+      : streamWindow(handle, window.start, window.end, req.signal, limits.timeBudgetMs);
+    if (!body) {
+      await handle.close();
+      return fail("changed", "picture changed");
+    }
+    if (proof) headers.set(MATERIAL_HEADER, JSON.stringify(proof));
     return new NextResponse(body, { status: range ? 206 : 200, headers });
   } catch (error) {
     await handle.close().catch(() => {});

@@ -69,7 +69,7 @@ import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
 import { READING_MEASURE } from "./feed/measure";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
 import { useConversationGallery } from "./feed/imageGallery";
-import { GalleryOwnerProvider, ImageGalleryProvider } from "./feed/Lightbox";
+import { GalleryOwnerProvider, ImageGalleryProvider, PictureConversation } from "./feed/Lightbox";
 import { MessageProvenanceProvider, useDeliveredMessageProvenance } from "./feed/messageProvenance";
 import { RawLineProvider, type RawLineLookup } from "./feed/rawLine";
 import { ResponseDuration } from "./feed/ResponseDuration";
@@ -1935,7 +1935,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   return (
     <RawLineProvider value={getRawLine}>
     <MessageProvenanceProvider value={provenanceLookup}>
-    <ImageGalleryProvider value={gallery}>
+    <PictureConversation.Provider value={file?.durableLineage?.memberships.some(member => member.kind === "pipeline")
+      ? paneConversationId ?? "unavailable" : null}><ImageGalleryProvider value={gallery}>
     <FileGrantContext.Provider value={fileGrant}>
     <MandateConversationContext.Provider value={memoryKey}>
     <div className="flex min-h-0 flex-1 flex-col">
@@ -2325,7 +2326,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     </div>
     </MandateConversationContext.Provider>
     </FileGrantContext.Provider>
-    </ImageGalleryProvider>
+    </ImageGalleryProvider></PictureConversation.Provider>
     </MessageProvenanceProvider>
     </RawLineProvider>
   );

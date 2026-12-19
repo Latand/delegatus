@@ -1,4 +1,4 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -26,6 +26,8 @@ async function workspaceGET(req: NextRequest, context: TaskRouteContext): Promis
   const { id } = await context.params;
   const deps = productionAlbumDeps();
   if (!deps.world.task(id)) return NextResponse.json({ error: "task not found" }, { status: 404 });
+  const workspace = requestWorkspaceScope(req);
+  if (workspace) deps.canReadFile = project => workspace.canReadFile(project);
   const page = await readTaskAlbum(id, {
     cursor: req.nextUrl.searchParams.get("cursor"),
     limit: clampAlbumLimit(req.nextUrl.searchParams.get("limit") ?? undefined),

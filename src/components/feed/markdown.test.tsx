@@ -3,7 +3,35 @@ import { describe, expect, test } from "bun:test";
 
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { advanceMdStream, createMdStream, md, mdBlocks } from "./markdown";
+import { advanceMdStream, createMdStream, md, mdBlocks, ReportPictures } from "./markdown";
+
+import { chatMention, stageMention } from "@/lib/reportMedia/mention";
+import { PictureConversation, GalleryOwnerProvider } from "./Lightbox";
+import { InboxImageCard } from "./InboxImage";
+import { ImageCard } from "./cards/ImageCard";
+
+test("the first render labels each thumbnail and scopes paths to the displayed record", () => {
+  const local = "![board](/fixture/board.png)";
+  const mention = stageMention("ab12cd34", 9);
+  const report = renderToStaticMarkup(<ReportPictures text={local + " ![link](https://example.org/a.png)"} mention={mention} />);
+  expect(report).toContain("/api/image?path=%2Ffixture%2Fboard.png&amp;mention=" + mention);
+  expect(report).toContain("data-material-pending");
+  expect(report).not.toContain("<img");
+  expect(report).not.toContain("example.org");
+  const conversation = "conversation_fixture";
+  const chat = renderToStaticMarkup(<PictureConversation.Provider value={conversation}>
+    <GalleryOwnerProvider value={{ kind: "prose", sourceId: "first" }}>{md(local)}</GalleryOwnerProvider>
+    <GalleryOwnerProvider value={{ kind: "tool", id: "second" }}><ImageCard path="/fixture/board.png" /></GalleryOwnerProvider>
+    <InboxImageCard name="upload.png" path="/fixture/upload.png" />
+    {md("![remote](https://example.org/other.png)")}
+  </PictureConversation.Provider>);
+  expect(chat).toContain("/api/image?path=%2Ffixture%2Fboard.png&amp;mention=" + chatMention(conversation, "first"));
+  expect(chat).toContain("/api/artifact?path=%2Ffixture%2Fboard.png&amp;mention=" + chatMention(conversation, "second"));
+  expect(chat.match(/data-material-pending=/g)).toHaveLength(2);
+  expect(chat.match(/data-material-source=/g)).toHaveLength(2);
+  expect(chat).not.toContain('src="/api/image?path=');
+  expect(chat).not.toContain(conversation);
+});
 
 type AnchorProps = { href?: string; label?: string };
 type ImgProps = { alt?: string; src?: string };

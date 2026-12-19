@@ -209,20 +209,24 @@ test("one decision stands open as its form with the recommended answers chosen; 
 
 for (const touch of [false, true]) {
   test(`a seat's round with prototypes opens its full frames in the viewer over the form, and the form keeps its draft${touch ? " (phone)" : ""}`, async () => {
-    const seatRound = seatDecision({ variants: taskDecision().variants.map((variant, at) => ({ ...variant, frames: [{ image: media(String(at + 1), `/api/image?prototype=seat&media=${at + 1}`), caption: "Wide" }] })) });
+    const seatRound = seatDecision({ variants: taskDecision().variants.map((variant, at) => ({ ...variant, frames: [{ image: { ...media("2", "/api/image?prototype=seat&media=2"), source: at ? { kind: "external" as const } : undefined }, caption: "Wide" }] })) });
     const host = await render(<DecisionList project="project-a" initial={[seatRound]} touch={touch} />);
     const card = host.querySelector(`[data-decision-card="open"][data-decision-review="${SEAT}"]`)!;
     expect(card.querySelectorAll("[data-decision-thumb-open]")).toHaveLength(2);
+    const captions = card.querySelectorAll("[data-decision-thumbs] figure [data-material-source]");
+    expect(Array.from(captions, line => line.textContent)).toEqual(["Source not recorded", "External material"]);
     expect(card.querySelectorAll("[data-decision-open-prototypes]")).toHaveLength(touch ? 0 : 1);
     await click(card.querySelector('[data-prototype-option="when:1"]'));
     await click(card.querySelector('[data-decision-thumb-open="2"]'));
     const viewer = host.ownerDocument.body.querySelector('[role="dialog"][aria-modal="true"]')!;
     expect(viewer).not.toBeNull();
     expect(viewer.getAttribute("aria-label")).toBe("2 · Summary — Wide");
+    expect(viewer.querySelector("[data-material-source]")?.textContent).toBe("External material");
     expect(viewer.querySelector('img[src="/api/image?prototype=seat&media=2"]')).not.toBeNull();
     expect(viewer.querySelector("[data-lightbox-position]")?.textContent).toBe("2 / 2");
     await click(viewer.querySelector('[data-lightbox-step="previous"]'));
     expect(host.ownerDocument.body.querySelector('[role="dialog"][aria-modal="true"]')!.getAttribute("aria-label")).toBe("1 · List — Wide");
+    expect(viewer.querySelector("[data-material-source]")?.textContent).toBe("Source not recorded");
     await click(host.ownerDocument.body.querySelector(`[role="dialog"][aria-modal="true"] button[aria-label="Close"]`));
     expect(host.ownerDocument.body.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
     const form = host.querySelector(`[data-decision-card="open"][data-decision-review="${SEAT}"]`)!;

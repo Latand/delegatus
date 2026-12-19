@@ -1,3 +1,4 @@
+import { isMaterialSource, type MaterialSource } from "@/lib/artifact/materialSource";
 import { z } from "zod";
 import { prototypeQuestionsSchema } from "./input";
 import { normalizePrototypeAnswers, recommendedAnswers } from "./questions";
@@ -9,6 +10,7 @@ const instant = z.string().datetime({ offset: true });
 const state = z.enum(["pending", "sent", "acknowledged", "failed", "uncertain", "no-orchestrator"]);
 const chosen = z.array(z.number().int().min(1).max(9)).max(9);
 const media = z.object({ id: z.string().regex(/^[0-9a-f]{64}$/), mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"]),
+  source: z.custom<MaterialSource>(isMaterialSource).optional(),
   bytes: z.number().int().min(1).max(64 * 1024 * 1024), available: z.literal(false), url: z.null() }).strict();
 const caption = z.string().max(200);
 const ownerText = z.string().refine(value => prototypeTextLength(value) <= 20_000);
@@ -40,6 +42,14 @@ export function isPrototypeReplica(value: unknown, taskId: string, project: stri
     && (!replica.summary.decision?.rejected || (!replica.summary.decision.chosen.length && !!replica.summary.decision.comment.trim()))
     && replica.rounds.every(round => round.taskId === taskId && round.project === project
       && (round.variants.length > 0 || !!round.questions?.length)
+      && round.variants.every(variant => [
+        ...variant.frames.flatMap(frame => [frame.image, frame.original]),
+        ...variant.videos.map(video => video.media),
+      ].every(item => {
+        const source = item?.source;
+        return !source || source.kind === "external" || !source.lane || (source.lane === round.source.pipelineId
+          && (source.kind !== "checkout" || source.digest === item?.id));
+      }))
       && validQuestionDecision(round)
       && new Set(round.variants.map(v => v.number)).size === round.variants.length
       && round.variants.reduce((n, v) => n + v.frames.reduce((n, f) => n + (f.original ? 2 : 1), 0) + v.videos.length, 0) <= 240

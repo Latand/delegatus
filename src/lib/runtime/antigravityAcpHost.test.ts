@@ -1,3 +1,4 @@
+import { fixtureUuid } from "@/lib/testing/fixtureUuid";
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -222,7 +223,7 @@ describe("AntigravityAcpHost", () => {
   });
 
   it("handshakes, sets model and thought_level, writes NDJSON transcript, handles tools, cancels, and resumes via session/resume", async () => {
-    const mintedSessionId = crypto.randomUUID();
+    const mintedSessionId = fixtureUuid(51);
     const spawnCalls: Array<{ cmd: string; args: string[]; opts: SpawnOptionsWithoutStdio }> = [];
     let currentPromptId: number | null = null;
     let fake!: ScriptedAcpServer;
@@ -342,7 +343,15 @@ describe("AntigravityAcpHost", () => {
               method: "session/update",
               params: {
                 sessionId: mintedSessionId,
-                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello from agy!" } },
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello /fixture/pa" } },
+              },
+            });
+            api.sendToHost({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: mintedSessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "nel.png" } },
               },
             });
             api.sendToHost({
@@ -432,6 +441,12 @@ describe("AntigravityAcpHost", () => {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
+    const message = records.find(r => r.type === "assistant.message" && r.data.content === "Hello /fixture/panel.png");
+    expect(typeof message?.data.messageId).toBe("string");
+    const persisted = new FileRuntimeEventStore(path.join(stateDir, "runtime-events")).load(mintedSessionId);
+    const pictures = persisted.flatMap(event => event.kind === "item" && event.phase === "completed"
+      && (event.item as { type?: string })?.type === "acpPictures" ? [event.item] : []);
+    expect(pictures).toEqual([{ type: "acpPictures", messageId: message!.data.messageId, paths: ["/fixture/panel.png"] }]);
     const types = records.map((r) => r.type);
     expect(types).toContain("session.start");
     expect(types).toContain("user.message");

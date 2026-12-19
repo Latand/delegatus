@@ -1,6 +1,7 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 
+import { albumCheckpoint, type SavedTranscript } from "./indexCheckpoint";
 import { extractLineImages, inlineImageAt, lineMayHoldImage, lineTimestamp, type AlbumVia, type PendingReads } from "./extract";
 
 /**
@@ -17,7 +18,7 @@ import { extractLineImages, inlineImageAt, lineMayHoldImage, lineTimestamp, type
  * pictures' identities are kept — never their bytes; an inline picture is read
  * back from its line when it is shown.
  *
- * A pass calls the file system without awaiting it and yields to the event
+ * The interactive pass calls the file system synchronously and yields to the event
  * loop only once it has worked for a slice. With eight board views opening at
  * once, every await queued behind all the other requests the server was
  * answering: five transcripts of four lines each, about twenty awaits, took
@@ -25,15 +26,18 @@ import { extractLineImages, inlineImageAt, lineMayHoldImage, lineTimestamp, type
  */
 
 export interface IndexedImage {
+  itemId?: string;
   key: string;
   via: AlbumVia;
   /** When the transcript first carried it, in ms. */
   ts: number;
   path?: string;
-  inline?: { offset: number; ordinal: number; media: string; bytes: number };
+  inline?: { offset: number; ordinal: number; media: string; bytes: number; sha256: string };
 }
 
 interface TranscriptState {
+  signature?: string;
+  skipping?: boolean;
   dev: number;
   ino: number;
   /** Byte just past the last complete line indexed. */
@@ -94,6 +98,7 @@ function indexLine(state: TranscriptState, text: string, offset: number): void {
     state.keys.add(image.key);
     state.images.push({
       key: image.key,
+      ...(image.itemId ? { itemId: image.itemId } : {}),
       via: image.via,
       ts,
       ...(image.path ? { path: image.path } : {}),
@@ -112,8 +117,8 @@ function indexLine(state: TranscriptState, text: string, offset: number): void {
  * under another key. A caller that arrives mid-pass waits for it and then
  * continues from where it stopped.
  */
-function advance(path: string, budget: number, slice: Slice): Promise<{ read: number; complete: boolean }> {
-  const run = (passes.get(path) ?? Promise.resolve()).then(() => advanceNow(path, budget, slice));
+function advance(path: string, budget: number, slice: Slice, resume?: SavedTranscript | null): Promise<{ read: number; complete: boolean }> {
+  const run = (passes.get(path) ?? Promise.resolve()).then(() => advanceNow(path, budget, slice, resume));
   const settled = run.catch(() => {});
   passes.set(path, settled);
   void settled.then(() => {
@@ -122,17 +127,29 @@ function advance(path: string, budget: number, slice: Slice): Promise<{ read: nu
   return run;
 }
 
-async function advanceNow(path: string, budget: number, slice: Slice): Promise<{ read: number; complete: boolean }> {
+function transcriptSignature(stat: fsSync.Stats) {
+  return [stat.dev, stat.ino, stat.size, stat.ctimeMs, stat.mtimeMs].join(":");
+}
+
+async function advanceNow(path: string, budget: number, slice: Slice, resume?: SavedTranscript | null): Promise<{ read: number; complete: boolean }> {
   await yieldIfDue(slice);
+  const bounded = resume !== undefined;
   let stat;
   try {
-    stat = fsSync.statSync(path);
+    stat = bounded ? await fs.stat(path) : fsSync.statSync(path);
   } catch {
     states.delete(path);
     return { read: 0, complete: true };
   }
   let state = states.get(path);
-  if (!state || state.dev !== stat.dev || state.ino !== stat.ino || stat.size < state.offset) state = fresh(stat.dev, stat.ino, stat.mtimeMs);
+  const signature = transcriptSignature(stat);
+  if (!state || state.dev !== stat.dev || state.ino !== stat.ino || stat.size < state.offset
+    || (bounded && state.signature !== signature)) state = fresh(stat.dev, stat.ino, stat.mtimeMs);
+  if (resume && resume.signature === signature && resume.offset <= stat.size && resume.offset > state.offset) {
+    state = { ...state, offset: resume.offset, skipping: resume.skipping, lastTs: resume.lastTs,
+      reads: new Map(resume.reads), images: resume.images, keys: new Set(resume.images.map(image => image.key)) };
+  }
+  state.signature = signature;
   remember(path, state);
   state.size = stat.size;
   if (state.offset >= stat.size) return { read: 0, complete: true };
@@ -140,26 +157,31 @@ async function advanceNow(path: string, budget: number, slice: Slice): Promise<{
 
   let descriptor;
   try {
-    descriptor = fsSync.openSync(path, "r");
+    descriptor = bounded ? await fs.open(path, "r") : fsSync.openSync(path, "r");
   } catch {
     return { read: 0, complete: true };
   }
   let read = 0;
   let reachedEnd = false;
   try {
+    if (typeof descriptor !== "number" && transcriptSignature(await descriptor.stat()) !== signature) {
+      states.delete(path);
+      return { read, complete: false };
+    }
     let pending: Buffer[] = [];
     let pendingBytes = 0;
     let lineStart = state.offset;
     let position = state.offset;
-    let skipping = false;
-    /* A line still being read when the budget runs out is finished, so an
-       oversized record never pins the index in place; nothing after it is. */
+    let skipping = state.skipping ?? false;
+    /* Interactive callers finish a pending line. Done carries the start
+       of the line or a skip marker across its strict byte boundary. */
     let stopped = false;
-    while (!stopped && position < stat.size && (read < budget || pendingBytes > 0 || skipping)) {
+    while (!stopped && position < stat.size && (read < budget || (!bounded && (pendingBytes > 0 || skipping)))) {
       const want = Math.min(CHUNK_BYTES, stat.size - position, read < budget ? budget - read : CHUNK_BYTES);
       await yieldIfDue(slice);
       const chunk = Buffer.alloc(want);
-      const bytesRead = fsSync.readSync(descriptor, chunk, 0, want, position);
+      const bytesRead = typeof descriptor === "number" ? fsSync.readSync(descriptor, chunk, 0, want, position)
+        : (await descriptor.read(chunk, 0, want, position)).bytesRead;
       if (bytesRead <= 0) break;
       read += bytesRead;
       let cursor = 0;
@@ -194,9 +216,21 @@ async function advanceNow(path: string, budget: number, slice: Slice): Promise<{
     }
     /* A last line with no newline yet is a record still being written: the
        offset stays before it and the next read takes it whole. */
+    // Done stops at the exact byte cap. Replay only an unfinished short
+    // line. Once it exceeds MAX_LINE_BYTES carry the skip to its newline.
+    if (bounded && skipping) state.offset = position;
+    state.skipping = skipping;
     reachedEnd = state.offset >= stat.size || (!stopped && position >= stat.size);
   } finally {
-    fsSync.closeSync(descriptor);
+    if (typeof descriptor === "number") fsSync.closeSync(descriptor);
+    else await descriptor.close();
+  }
+  if (bounded) {
+    const current = await fs.stat(path).catch(() => undefined);
+    if (!current || transcriptSignature(current) !== signature) {
+      states.delete(path);
+      return { read, complete: false };
+    }
   }
   return { read, complete: reachedEnd };
 }
@@ -208,15 +242,22 @@ export interface IndexProgress {
 }
 
 /** Advances every transcript in turn under one shared byte budget. */
-export async function indexTranscripts(paths: readonly string[], budget: number): Promise<IndexProgress> {
+export async function indexTranscripts(paths: readonly string[], budget: number, resume = false): Promise<IndexProgress> {
+  const checkpoint = resume && paths.length ? await albumCheckpoint(paths) : undefined;
   let left = budget;
   let complete = true;
   const slice = { start: performance.now() };
-  for (const path of paths) {
-    const { read, complete: done } = await advance(path, left, slice);
+  for (const [i, path] of paths.entries()) {
+    const { read, complete: done } = await advance(path, left, slice, checkpoint ? checkpoint.rows[i] ?? null : undefined);
     left -= read;
     if (!done) complete = false;
   }
+  if (checkpoint) await checkpoint.save(complete ? null : paths.map(path => {
+    const state = states.get(path);
+    if (!state?.signature || !state.offset) return null;
+    return { signature: state.signature, offset: state.offset, skipping: !!state.skipping,
+      lastTs: state.lastTs, reads: [...state.reads], images: state.images };
+  }));
   return { complete, read: budget - left };
 }
 
@@ -226,7 +267,7 @@ export function transcriptImages(path: string): readonly IndexedImage[] {
 }
 
 /** The bytes of an inline picture, read back from its line. */
-export async function readInlineImage(path: string, offset: number, ordinal: number): Promise<{ media: string; data: Buffer } | null> {
+export async function readInlineImage(path: string, offset: number, ordinal: number, sha256: string): Promise<{ media: string; data: Buffer } | null> {
   let handle;
   try {
     handle = await fs.open(path, "r");
@@ -256,7 +297,7 @@ export async function readInlineImage(path: string, offset: number, ordinal: num
       return null;
     }
     const image = inlineImageAt(parsed, ordinal);
-    return image ? { media: image.media, data: Buffer.from(image.data, "base64") } : null;
+    return image?.sha256 === sha256 ? { media: image.media, data: Buffer.from(image.data, "base64") } : null;
   } finally {
     await handle.close();
   }

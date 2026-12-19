@@ -249,7 +249,8 @@ import type {
   PipelineAttemptState,
 } from "./types";
 import { PIPELINE_FAIL_EDGE_EXHAUSTIONS } from "./types";
-import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
+import { observePictures, pinPictures } from "@/lib/reportMedia/intake";
+import { recordTexts, writtenPicturePaths } from "@/lib/reportMedia/paths";
 import { fencedBlocks, MAX_OUTPUT_CHARS, normalizeStageCompletion, parseStageVerdict, stageVerdictProse, stageVerdictRejectionReason, verdictRoutesAsFail, type ParsedStageVerdict, type StageCompletionInput } from "./verdict";
 
 export type PipelineStageSpawn = {
@@ -20655,6 +20656,14 @@ export async function reportStageCompletion(
       code: "STAGE_REPORT_NOT_AN_ATTEMPT",
     };
   }
+  const receivedAt = performance.timeOrigin + performance.now();
+  const named = writtenPicturePaths(recordTexts([request.summary, request.result, request.taskSummary,
+    request.verdict, request.findings, request.blocked, request.blockedReason]));
+  // Start metadata admission before resolving the target. Read bytes only
+  // for normalized fields after the workspace check, before writer waits.
+  const signal = named.length ? AbortSignal.timeout(10_000) : undefined;
+  const initial = named.length ? observePictures(named, false, receivedAt).catch(() => new Map<string, string>())
+    : Promise.resolve(new Map<string, string>());
   const requestedStageId = typeof request.stageId === "string" && request.stageId.trim() ? request.stageId.trim() : null;
   const previewed = await resolveStageCompletionTarget(loadPipelines(), conversationId, requestedStageId, ports);
   if ("refusal" in previewed) return previewed.refusal;
@@ -20674,10 +20683,17 @@ export async function reportStageCompletion(
       launchId: preview.attempt.launchId, runtimeFence: previewRuntimeFence,
       path: previewed.recoveryPath, receipt: recoveryReceipt }
     : null;
+  assertWorkspaceExecution(preview.pipeline.project);
+  const materials = [normalized.summary, normalized.result, normalized.taskSummary, normalized.verdict];
+  const paths = writtenPicturePaths(recordTexts(materials));
+  const snapshot = paths.length ? await pinPictures(paths, receivedAt, { initial, signal }) : undefined;
   const heldWork = await backgroundWorkRefusal(previewed.recoveryPath
     ? { ...preview, attempt: { ...preview.attempt, agentPath: previewed.recoveryPath } }
     : preview, ports);
   if (heldWork) return heldWork;
+  const materialMention = paths.length
+    ? await (await import("@/lib/reportMedia/event")).preparePictureEvent(materials, receivedAt, { lane: preview.pipeline.id }, snapshot)
+    : undefined;
   return withPipelineMutation(async (pipelines, persist) => {
     const resolved = await resolveStageCompletionTarget(pipelines, conversationId, requestedStageId, ports, recoveryEvidence);
     if ("refusal" in resolved) return resolved.refusal;
@@ -20746,6 +20762,7 @@ export async function reportStageCompletion(
     if (exclusions.length) report.excludedRecordedChecks = exclusions;
     attempt.report = report;
     const entry: PipelineStageReportEntry = {
+      ...(materialMention ? { materialMention } : {}),
       seq,
       at: report.at,
       actor,
@@ -20763,9 +20780,6 @@ export async function reportStageCompletion(
       ? { ...existing, provenanceState: "unknown" as const, provenanceAt: report.at }
       : existing), entry].slice(-MAX_PIPELINE_STAGE_REPORTS);
     await persist();
-    /* The pictures the report names live in the lane checkout, its scratch
-       directory or a temp directory; their copies outlast all three. */
-    keepReportPicturesSoon([report.summary, report.result, report.taskSummary, report.verdict], pipeline.id);
     const recordedChecks = attempt.launchId ? recordedAttemptReceipts(attempt.launchId) : [];
     return { pipelineId: pipeline.id, stageId, attempt: attempt.n, report, replaced: prior !== null,
       ...(recordedChecks.length ? { recordedChecks } : {}) };

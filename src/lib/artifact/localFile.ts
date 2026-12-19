@@ -9,7 +9,9 @@ import { stateDir, statePath } from "@/lib/configDir";
 import { knownProjectFileRoots } from "@/lib/scanner/projectDirectories";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { homeDirectory } from "@/lib/platformHome";
-import { keptReportRow, reportMediaCopyAllowed, reportMediaRoot } from "@/lib/reportMedia/lookup";
+import { validPictureQuery } from "@/lib/reportMedia/address";
+import { mentionPattern } from "@/lib/reportMedia/mention";
+import { hasBoundPicture, keptReportRow, reportMediaCopyAllowed, reportMediaRoot, reportStores, requiresTask } from "@/lib/reportMedia/lookup";
 import { isHtmlReport } from "./classify";
 import { isEvidenceImage } from "./evidenceFormats";
 export { isEvidenceImage } from "./evidenceFormats";
@@ -84,6 +86,34 @@ export function readablePlace(abs: string, roots: AllowedRoots = lexicalAllowedR
   /* Keep legacy candidates visible to admission, which refuses their store
      path with the existing 403 instead of mistaking them for missing files. */
   return keptReportRow(abs)?.copy ?? abs;
+}
+
+/** No path fallback for a bound request, including old live=1 links. */
+export function selectPicture(requested: string, params: URLSearchParams, roots: AllowedRoots) {
+  const keys = params.getAll("mention");
+  if (!validPictureQuery(params) || params.getAll("path").length !== 1 || params.has("prototype") || params.has("done")) return null;
+  if (!keys.length) {
+    // Explicit ordinary chat links can read only the current file, under
+    // normal route admission. They never inherit a historical copy.
+    if (params.has("live")) return params.getAll("live").length === 1 && params.get("live") === "1"
+      ? { place: requested, mention: undefined, row: undefined } : null;
+    if (isEvidenceImage(requested) && hasBoundPicture(requested)) {
+      // A pre-selector row is itself history. Never retry its live name,
+      // including when the cache file is gone but the row still exists.
+      const legacy = keptReportRow(requested);
+      if (!legacy || !hiddenPathAllowed(requested, roots) || inFencedStore(requested, roots.fenced)) return null;
+      return { place: legacy.copy, mention: undefined, row: legacy.row };
+    }
+    const place = readablePlace(requested, roots);
+    const kept = place !== requested ? keptReportRow(requested) : null;
+    return { place, mention: undefined, row: kept?.copy === place ? kept.row : undefined };
+  }
+  const mention = keys[0]!;
+  if (keys.length !== 1 || !mentionPattern.test(mention) || !hiddenPathAllowed(requested, roots)
+    || inFencedStore(requested, roots.fenced) || !isEvidenceImage(requested)) return null;
+  const kept = keptReportRow(requested, mention);
+  if (!kept || kept.row.hiddenPathPolicy !== 2 || (requiresTask(kept.row) && !params.has("pictureTask"))) return null;
+  return { place: kept.copy, mention, row: kept.row };
 }
 
 /**
@@ -256,8 +286,8 @@ export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: 
 }
 
 /** Check lexical containment before resolving links. Direct evidence reads admit rasters only. */
-export function admittedAs(candidate: string, roots: AllowedRoots): Admission | null {
-  if (inFencedStore(candidate, roots.fenced) || !hiddenPathAllowed(candidate, roots) || !reportMediaCopyAllowed(candidate)) return null;
+export function admittedAs(candidate: string, roots: AllowedRoots, selectedFile?: string): Admission | null {
+  if (inFencedStore(candidate, roots.fenced) || !hiddenPathAllowed(candidate, roots) || !reportMediaCopyAllowed(candidate, selectedFile, roots.reportStores)) return null;
   if (roots.projects.some(root => underRoot(candidate, root))) return "project";
   return isEvidenceImage(candidate) && roots.evidence.some(root => underRoot(candidate, root)) ? "evidence" : null;
 }
@@ -286,16 +316,16 @@ export function evidenceFrameAdmission(candidate: string, roots: AllowedRoots): 
   const purpose = html ? "evidence-html" : undefined;
   if (!roots.evidenceReports.some(root => underRoot(candidate, root)) || inFencedStore(candidate, roots.fenced)
     || !hiddenPathAllowed(candidate, roots, [], purpose) || !hiddenPathAllowed(candidate, { ...roots, projects: [] }, [], purpose)
-    || !reportMediaCopyAllowed(candidate)) return null;
+    || !reportMediaCopyAllowed(candidate, undefined, roots.reportStores)) return null;
   return html ? "evidence-html" : "evidence";
 }
 
 /** A link must stay within admitted roots. Evidence links also keep their admitted file class. */
-export function realpathAdmitted(lexical: Admission, real: string, roots: AllowedRoots): boolean {
+export function realpathAdmitted(lexical: Admission, real: string, roots: AllowedRoots, selectedFile?: string): boolean {
   if (lexical === "evidence-html") {
     return evidenceFrameAdmission(real, roots) === "evidence-html";
   }
-  const resolved = admittedAs(real, roots);
+  const resolved = admittedAs(real, roots, selectedFile);
   if (lexical === "project") return resolved !== null;
   return resolved !== null && isEvidenceImage(real) && roots.evidence.some((root) => underRoot(real, root))
     && hiddenPathAllowed(real, { ...roots, projects: [] });
@@ -312,6 +342,7 @@ export interface AllowedRoots {
   fenced: string[];
   /** Private tool/config areas, with narrowly owned output passages. */
   privateAreas?: PrivateArea[];
+  reportStores?: ReturnType<typeof reportStores>;
 }
 
 export function lexicalAllowedRoots(): AllowedRoots {
@@ -319,7 +350,7 @@ export function lexicalAllowedRoots(): AllowedRoots {
   const candidates = projectRoots();
   const areas = privateAreas();
   const projects = candidates.filter(root => !underRoot(home, root) && privatePathAllowed(root, areas, "project-root"));
-  return { home, projects, evidence: rasterRoots(), evidenceReports: evidenceReportRoots(), fenced: fencedStores(), privateAreas: areas };
+  return { home, projects, evidence: rasterRoots(), evidenceReports: evidenceReportRoots(), fenced: fencedStores(), privateAreas: areas, reportStores: reportStores() };
 }
 
 /** The same roots with symlinks resolved; a root that does not exist is dropped. */
@@ -347,7 +378,7 @@ export function realAllowedRootsSync(): AllowedRoots {
   const evidenceReports = lexical.evidenceReports.map(root => evidenceByPath.get(root)).filter((root): root is string => root != null);
   const areas = lexical.privateAreas ?? [];
   const projects = lexical.projects.map(real).filter((root): root is string => root !== null && !underRoot(home, root) && privatePathAllowed(root, areas, "project-root"));
-  return { home, projects, evidence, evidenceReports, fenced, privateAreas: areas };
+  return { home, projects, evidence, evidenceReports, fenced, privateAreas: areas, reportStores: lexical.reportStores };
 }
 
 /* macOS refuses an open with this flag (`ELOOP`) when any component of the

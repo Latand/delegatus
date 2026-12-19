@@ -30,6 +30,9 @@ import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFenc
 import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEAD_STAGE_HOST_REASON, deadStageHostReason, StructuredStageHostGoneError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_PREFIX } from "./stageGitEnvironment";
+import { chatAdmission, watchChatPictures } from "@/lib/reportMedia/intake";
+import { materialOutcome, MATERIAL_CONFLICT, MATERIAL_EXPIRED, MATERIAL_OVERSIZE } from "@/lib/reportMedia/mention";
+import { chatPictureScope, chatPictureOutcome, pictureCorrelation } from "@/lib/reportMedia/chat";
 import { findPipelineRecord } from "@/lib/pipelines/store";
 import { pipelineRetirementReader, type RetirementTarget } from "@/lib/pipelines/retirementEvidence";
 import { cancelRecordedHost } from "@/lib/recordedChecks/service";
@@ -2424,6 +2427,14 @@ export async function bindStructuredDeliveryQueue(
       ? coalesceReadyEngineDeltas(item.host.attach(acknowledgedEventCursor)[Symbol.asyncIterator](), conversationId)
       : null;
     let eventsStopped = false;
+    const ownsHost = () => {
+      if (eventsStopped || superseded()) return false;
+      const current = registry.hostEntry(key);
+      return !!current && !current.structuredWriterRetired && matchesStructuredHostCustody(item.custody, current)
+        && conversationIdForEntry(registry, current) === conversationId;
+    };
+    const stopPictures = conversationId ? watchChatPictures(item.host,
+      paths => chatPictureScope(conversationId, paths, registry, findPipelineRecord, ownsHost)) : undefined;
     const projectJournalEvent = createEngineHostLedgerProjection();
     // The accepted host continues consuming its event stream after the
     // controller pass that published it has ended.
@@ -2443,6 +2454,23 @@ export async function bindStructuredDeliveryQueue(
         const ledgerEvent = projectJournalEvent(next.value as RuntimeEvent) as typeof next.value;
         const pendingTails = next.value.kind === "turn-ended" ? projectJournalEvent.flushPendingEvents(next.value.turnId) : [];
         const projected = projectEngineHostEvent(conversationId, key, ledgerEvent);
+        // A successor attaches at the acknowledged producer cursor. Keep
+        // the selector or terminal failure in the same idempotent append.
+        let checkOwner = false;
+        if (projected?.kind === "item" && projected.payload.phase === "completed" && ledgerEvent.kind === "item") {
+          const outcome = await chatPictureOutcome(conversationId, { ...projected.payload, item: ledgerEvent.item }, registry, findPipelineRecord, ownsHost, {
+            admission: chatAdmission(next.value, item.host),
+            replay: next.value.seq <= initialState.eventCursor,
+            commitAsOwner: publish => registry.publishHostPictures(publish),
+          });
+          if (outcome) {
+            checkOwner = !!item.custody;
+            if (checkOwner && !ownsHost()) return;
+            // Engine item projections have no existing correlation. The
+            // envelope keeps even a full-size voice payload within its cap.
+            projected.correlationId = pictureCorrelation(outcome);
+          }
+        }
         let policyObserved = false;
         let policyErrorReported = false;
         while (!eventsStopped) {
@@ -2459,9 +2487,32 @@ export async function bindStructuredDeliveryQueue(
                 producer: { kind: runtimeHostKindForEngine(item.key.engine), eventKey: `engine-host:${key}:${next.value.seq}:tail:${index}` },
               });
             }
-            if (projected) await client.append(projected);
+            if (checkOwner && !ownsHost()) return;
+            if (projected) {
+              const reply = checkOwner ? await client.append(projected, () => {
+                if (!ownsHost()) throw new Error("chat picture owner changed");
+              }) : await client.append(projected);
+              if (projected.correlationId?.startsWith("material:")) {
+                const receipt = reply as { correlationId?: string; producer?: { eventKey?: string } } | undefined;
+                const id = receipt?.correlationId;
+                const outcome = typeof id === "string" && id.startsWith("material:") ? id.slice(9) : "";
+                if (receipt?.producer?.eventKey !== projected.producer?.eventKey || !materialOutcome.test(outcome))
+                  controllerDiagnosticError("[report-media] unknown journal receipt");
+                else if (outcome.startsWith("unavailable-") || outcome.includes(".missing-"))
+                  controllerDiagnosticError("[report-media] " + (outcome.startsWith("unavailable-") ? outcome : "partial"));
+              }
+            }
             break;
-          } catch {
+          } catch (error) {
+            if (projected?.correlationId?.startsWith("material:") && error instanceof Error
+              && [MATERIAL_CONFLICT, MATERIAL_EXPIRED, MATERIAL_OVERSIZE].includes(error.message)) {
+              controllerDiagnosticError("[report-media] " + error.message);
+              // A definitive refusal cannot acknowledge this input. Release
+              // the subscription and leave the durable cursor untouched.
+              stopPictures?.();
+              await events.return?.();
+              return;
+            }
             if (!policyObserved && !policyErrorReported) {
               controllerDiagnosticError("[structured delivery] native sub-agent policy observation could not be recorded; retrying");
               policyErrorReported = true;
@@ -2472,10 +2523,11 @@ export async function bindStructuredDeliveryQueue(
       }
     })().catch(() => {
       if (!eventsStopped) controllerDiagnosticError("[structured delivery] engine event sync failed");
-    }));
+    }).finally(() => stopPictures?.()));
     const stopEvents = async () => {
       if (eventsStopped) return;
       eventsStopped = true;
+      stopPictures?.();
       void events?.return?.().catch(() => {});
     };
     /* The carried-over seat gains its attachment in place, so a concurrent

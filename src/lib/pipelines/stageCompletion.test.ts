@@ -1287,20 +1287,62 @@ test("an older agent note is replaced on park, in the operator's chosen language
 });
 
 test("a picture a stage report names is kept after the stage's scratch directory is removed", async () => {
-  const { keptReportPicture } = await import("@/lib/reportMedia/lookup");
+  const { reportMediaRoot, reportRecord } = await import("@/lib/reportMedia/lookup");
+  const { createHash } = await import("node:crypto");
   const scratch = path.join(process.env.LLV_STATE_DIR!, "scratch", "llv-stage-report-picture");
-  const shot = path.join(scratch, "tmp", "verified-desktop.png");
   const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const shot = path.join(scratch, "tmp", createHash("sha256").update(bytes).digest("hex") + "-0-verified-desktop.png");
   fs.mkdirSync(path.dirname(shot), { recursive: true });
   fs.writeFileSync(shot, bytes);
   const h = harness();
   await started(h.ports, [stage("build", null)]);
   const answer = await h.report(1, { verdict: "pass", summary: `Checked on desktop. Screenshot: ${shot}` });
   expect(answer.error).toBeUndefined();
-  /* The copy is made beside the write and never holds the report's answer. */
-  for (let waited = 0; waited < 200 && !keptReportPicture(shot); waited++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const mention = current().stageReports?.at(-1)?.materialMention;
+  expect(mention).toMatch(/^[a-f0-9]{64}$/);
   fs.rmSync(scratch, { recursive: true, force: true });
-  const kept = keptReportPicture(shot);
-  expect(kept).not.toBeNull();
-  expect(fs.readFileSync(kept!).equals(bytes)).toBeTrue();
+  const held = reportRecord(shot, mention);
+  expect(held).toBeDefined();
+  expect(fs.readFileSync(path.join(reportMediaRoot(), held!.file))).toEqual(bytes);
+});
+
+test("a stage records why a plain path cannot survive as historical evidence", async () => {
+  const shot = path.join(process.env.LLV_STATE_DIR!, "scratch", "plain.png");
+  const h = harness();
+  await started(h.ports, [stage("build", null)]);
+  const answer = await h.report(1, { verdict: "pass", summary: "Reported " + shot });
+  expect(answer.error).toBeUndefined();
+  expect(current().stageReports?.at(-1)?.materialMention).toBe("unavailable-missing");
+});
+
+test("a stage records a missing sibling without losing the ordinary picture", async () => {
+  const { pictureSelector, sideOutcome } = await import("@/lib/reportMedia/mention");
+  const { keptReportRow } = await import("@/lib/reportMedia/lookup");
+  const dir = path.join(process.env.LLV_STATE_DIR!, "scratch", "stage-side");
+  const left = path.join(dir, "left.png"), right = path.join(dir, "right.png");
+  const bytes = Buffer.from([137,80,78,71,13,10,26,10]);
+  const h = harness();
+  await started(h.ports, [stage("build", null)]);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    fs.writeFileSync(left, bytes);
+    const answer = await h.report(1, { verdict: "pass", summary: left + " " + right });
+    expect(answer.error).toBeUndefined();
+    const event = current().stageReports!.at(-1)!.materialMention!;
+    expect(sideOutcome(event, 1)).toBe("unavailable-missing");
+    expect(sideOutcome(event, 0)).toBe(pictureSelector(event));
+    fs.unlinkSync(left);
+    expect(fs.readFileSync(keptReportRow(left, pictureSelector(event))!.copy)).toEqual(bytes);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("stage admission preserves each side through the report transaction", async () => {
+  const { pictureRaces } = await import("@/lib/reportMedia/pictureRace.fixture");
+  const h = harness();
+  await started(h.ports, [stage("build", null)]);
+  await pictureRaces(path.join(process.env.LLV_STATE_DIR!, "scratch", "stage-race"), async summary => {
+    const answer = await h.report(1, { verdict: "pass", summary });
+    expect(answer.error).toBeUndefined();
+    return current().stageReports!.at(-1)!.materialMention!;
+  });
 });

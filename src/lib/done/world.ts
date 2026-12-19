@@ -19,6 +19,7 @@ import { productionAlbumDeps } from "@/lib/taskAlbum/world";
 import { loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 
+import { albumPass } from "./albumPass";
 import type { DoneWorld } from "./project";
 import { preserveDoneFrame, removeDoneMedia } from "./media";
 import { copyDoneFrameSource, prepareDoneFrameSource } from "./source";
@@ -77,31 +78,57 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
   // One pass owns this bounded tier cache; a new pass reads fresh decisions.
   const rounds = new Map<string, ReturnType<typeof readPrototypeReviews>["rounds"]>();
   return {
-    async preserveFrame(key, frame, refs, replaceProvisional = false, observedAt = Date.now(), expectedPreviousSrc) {
+    async preserveFrame(key, frame, refs, replaceProvisional = false, observedAt = Date.now(), expectedPreviousSrc, pass = albumPass()) {
       return withViewerOperation("done.frame-source", async () => {
-        if (!await prepareDoneFrameSource(frame.src)) return { frame, settled: false };
+        const state = await prepareDoneFrameSource(frame.src, undefined, pass);
+        if (state === "indexing") return { frame, settled: false };
+        if (state === "invalid") return { frame: { src: frame.src, caption: frame.caption, unavailable: true }, settled: true };
+        if (frame.before && await prepareDoneFrameSource(frame.before, undefined, pass) === "indexing")
+          return { frame, settled: false };
         let deferred = false;
-        const saved = await preserveDoneFrame(key, frame, async (src, staging) => {
-          const copy = await copyDoneFrameSource(src,staging);
+        const saved = await preserveDoneFrame(key, frame, async (src, staging, capture) => {
+          const copy = await copyDoneFrameSource(src, staging, capture);
           if (copy || src !== frame.src) return copy;
+          // Name-based recovery cannot substitute for a particular event.
+          if (frame.source || /^\/api\/(?:image|artifact|tasks\/[^/?]+\/album\/image)\?/.test(src)) return null;
           // Network/git recovery runs on the background sweep. Reads keep
           // answering the persisted rows while that refinement is pending.
           if (!options.recover) { deferred = true; return null; }
           const lane = (await laneList()).find(lane => lane.id === refs.pipelineId);
           if (!lane) return null;
-          const matching: AlbumItem[] = [];
-          for (const taskId of refs.taskIds ?? []) {
-            const page = await readTaskAlbum(taskId,{limit:ALBUM_PAGE_MAX},productionAlbumDeps());
-            matching.push(...page.items);
+          const tasks = refs.taskIds ?? [];
+          const signature = [key, frame.src, frame.caption, lane.id, tasks];
+          const cursor = pass.cursor(["recovery", ...signature]);
+          const match = pass.cursor(["match", ...signature]);
+          let alternative: AlbumItem | null = null;
+          let ambiguous = false;
+          // Reacquire the one previous match before examining new pages.
+          // An index alone cannot confer access to a saved path.
+          const first = match.next ? [match.next - 1] : [];
+          const pending = tasks.map((_, i) => i).slice(cursor.next);
+          for (const i of [...first, ...pending]) {
+            if (!pass.take()) { deferred = true; return null; }
+            const page = await readTaskAlbum(tasks[i]!, { limit: ALBUM_PAGE_MAX, resume: true }, productionAlbumDeps());
+            if (page.indexing) { deferred = true; return null; }
+            const matches = page.items.filter(item => item.source.stage?.pipelineId === lane.id && item.src !== frame.src
+              && frameName({ src: item.src, caption: item.name ?? "" }) === frameName(frame));
+            const unique = new Map(matches.map(item => [item.src, item]));
+            if (alternative) unique.set(alternative.src, alternative);
+            if (unique.size > 1) { ambiguous = true; break; }
+            alternative = matchingDoneAlbumFrame([...unique.values()], lane.id, frame);
+            if (matches.length) match.next = i + 1;
+            else if (!alternative) match.next = 0;
+            cursor.next = Math.max(cursor.next, i + 1);
           }
-          const alternative = matchingDoneAlbumFrame(matching,lane.id,frame);
-          if (alternative) {
-            const found = await copyDoneFrameSource(alternative.src,staging);
+          cursor.next = match.next = 0;
+          if (!ambiguous && alternative) {
+            const found = await copyDoneFrameSource(alternative.src, staging);
             if (found) return found;
           }
           const requestedName = frameName(frame);
           const name = requestedName || frame.caption;
-          return refs.pr ? recoverDoneFrame({repository:refs.pr.repository,number:refs.pr.number,repoDir:lane.repoDir,branch:lane.branch,name},staging) : null;
+          const recovered = refs.pr ? await recoverDoneFrame({repository:refs.pr.repository,number:refs.pr.number,repoDir:lane.repoDir,branch:lane.branch,name},staging) : null;
+          return recovered ? { ...recovered, access: { project: lane.project } } : null;
         }, observedAt, replaceProvisional, expectedPreviousSrc);
         return deferred ? { frame, settled:false } : { frame:saved, settled:true };
       });
@@ -157,7 +184,9 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
       return read;
     },
     async album(taskId, pipeline) {
-      const page = await readTaskAlbum(taskId, { limit: ALBUM_PAGE_MAX }, productionAlbumDeps());
+      const page = await withViewerOperation("done.frame-source", () =>
+        readTaskAlbum(taskId, { limit: ALBUM_PAGE_MAX, resume: true }, productionAlbumDeps()));
+      if (page.indexing) return { frame: null, settled: false };
       const roles = new Map(pipeline.stages.map((stage) => [stage.id, stage.effectiveRole?.roleId ?? stage.role?.roleId ?? null] as const));
       const own = page.items.filter((item) => item.source.stage?.pipelineId === pipeline.id);
       const hit = own.find((item) => roles.get(item.source.stage!.stageId) === "visual-critic") ?? own.find((item) => evidenceFile(item.src) !== null);

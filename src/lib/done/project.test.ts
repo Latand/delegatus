@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -119,14 +120,16 @@ async function activate(): Promise<void> {
   await projectDoneItems(ports(world({ now: T0 })), { force: true });
 }
 
+const addressed = (bytes: Buffer, name: string) => createHash("sha256").update(bytes).digest("hex") + "-0-" + name;
 const keys = () => unacknowledgedDoneItems().map((item) => item.key).sort();
 
 test("recording a finished outcome owns its frame before lane cleanup, and item retention releases it",async () => {
   await activate();
   const directory=fs.mkdtempSync(path.join(process.env.HOME!,"done-projection-lane-"));
   try {
-    const file=path.join(directory,"frame.png");
-    fs.writeFileSync(file,Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64"));
+    const bytes=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64");
+    const file=path.join(directory,addressed(bytes,"frame.png"));
+    fs.writeFileSync(file,bytes);
     const state=world({pipelines:[lane("finished",{taskIds:["t-frame"]})],tasks:[task("t-frame","Rendered result")],album:async()=>({frame:{src:`/api/artifact?${new URLSearchParams({path:file})}`,caption:"Result"},settled:true})});
     const current=ports(state);
     current.preserveFrame=async(key,frame)=>({frame:await preserveDoneFrame(key,frame,copyDoneFrameSource,state.now),settled:true});
@@ -151,9 +154,9 @@ test("a settled album frame replaces a provisional design copy, survives source 
   await activate();
   const directory=fs.mkdtempSync(path.join(process.env.HOME!,"done-provisional-"));
   try {
-    const designPath=path.join(directory,"design.png"),resultPath=path.join(directory,"result.gif");
     const designBytes=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64");
     const resultBytes=Buffer.from("R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=","base64");
+    const designPath=path.join(directory,addressed(designBytes,"design.png")),resultPath=path.join(directory,addressed(resultBytes,"result.gif"));
     fs.writeFileSync(designPath,designBytes);fs.writeFileSync(resultPath,resultBytes);
     const sourceURL=(file:string)=>`/api/artifact?${new URLSearchParams({path:file})}`;
     const chosen={id:"review",title:"Design",taskId:"t-provisional",project:PROJECT,createdAt:iso(T0),source:{conversationId:null,pipelineId:"finished"},publicationKey:"pub",inputDigest:"digest",variants:[{number:1,name:"Design",description:"",frames:[{image:{id:"design",mime:"image/png",bytes:designBytes.length,available:true,url:sourceURL(designPath)},caption:"Design"}],videos:[]}],decision:{chosen:[1]}} as unknown as PrototypeRoundRead;
@@ -184,8 +187,9 @@ test("a settled lookup without a replacement keeps an owned provisional frame",a
   await activate();
   const directory=fs.mkdtempSync(path.join(process.env.HOME!,"done-provisional-kept-"));
   try {
-    const file=path.join(directory,"design.png");
-    fs.writeFileSync(file,Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64"));
+    const bytes=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64");
+    const file=path.join(directory,addressed(bytes,"design.png"));
+    fs.writeFileSync(file,bytes);
     const src=`/api/artifact?${new URLSearchParams({path:file})}`;
     const owner=`pr:${REPO}#56`, at=iso(T0+HOUR);
     const saved=await preserveDoneFrame(owner,{src,caption:"Design"},copyDoneFrameSource,T0+HOUR);
@@ -209,7 +213,7 @@ test("overlapping settled projections keep the media URL committed by the winner
   try {
     const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64");
     const gif=Buffer.from("R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=","base64");
-    const provisionalPath=path.join(directory,"provisional.png"), firstPath=path.join(directory,"first.png"), secondPath=path.join(directory,"second.gif");
+    const provisionalPath=path.join(directory,addressed(png,"provisional.png")), firstPath=path.join(directory,addressed(png,"first.png")), secondPath=path.join(directory,addressed(gif,"second.gif"));
     fs.writeFileSync(provisionalPath,png);fs.writeFileSync(firstPath,png);fs.writeFileSync(secondPath,gif);
     const src=(file:string)=>`/api/artifact?${new URLSearchParams({path:file})}`;
     const owner=`pr:${REPO}#55`;

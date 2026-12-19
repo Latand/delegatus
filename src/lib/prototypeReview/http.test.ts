@@ -1,3 +1,5 @@
+import { withMaterialFixture } from "@/lib/artifact/materialFixture";
+import { mediaFilename, sniffPrototype } from "./copy";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -707,3 +709,260 @@ test("every prototype HTTP fallback identifies its route in the journal", async 
     }
   } finally { log.mockRestore(); }
 });
+
+test("publication ignores caller labels on every item, replays saved observations and scopes ancestry reads", async () => {
+  const input = await fullInput("material-source");
+  const variant = input.variants[0]!;
+  const label = { source: { kind: "checkout", lane: "ab12cd34", branch: "pipeline/layout-ab12cd34", revision: "b".repeat(40), tree: "clean" } };
+  Object.assign(variant.frames![0]!, label);
+  Object.assign(variant.videos![0]!, label);
+  const review = await publish(input);
+  const current = loadTasks()[0]!.prototypeReviews![0]!;
+  expect(roundMedia(current).map(item => item.source)).toEqual(Array(5).fill({ kind: "unknown" }));
+  await fs.rm(path.dirname(variant.frames![0]!.path), { recursive: true, force: true });
+  expect(await publish(input)).toBe(review);
+  const projected = (await read()).rounds[0]!.variants[0]!;
+  expect([projected.frames[0]!.image, projected.frames[0]!.original!, ...projected.videos.map(item => item.media)]
+    .map(item => item.source)).toEqual(Array(4).fill({ kind: "unknown" }));
+  const url = "/api/tasks/task-prototype/prototypes?materialReach=";
+  const response = await reviewGET(request(url + review + "&revision=" + label.source.revision), "task-prototype");
+  expect(await response.json()).toEqual({ reach: {} });
+  expect((await reviewGET(request(url + "missing"), "task-prototype")).status).toBe(404);
+  const foreign = { ...reviewedWorld, caller: () => ({ conversationId: "conversation_other", project: "project-b" }) };
+  expect((await reviewGET(request(url + review), "task-prototype", foreign)).status).toBe(403);
+  expect((await reviewGET(request(url + review), "task-prototype", reviewedWorld)).status).toBe(200);
+});
+
+test("HTTP publication through the stage and critic retains captured image and video across a later commit", () =>
+  withMaterialFixture(async ({ lane, revision, git, evidence, render, passReview }) => {
+    saveTasks([{ ...task(), project: lane.project }]);
+    const image = path.join(evidence, "image.png");
+    const clip = path.join(evidence, "clip.mp4");
+    const duplicate = path.join(evidence, "old.png");
+    await render(image, PNG);
+    await render(clip, MP4);
+    passReview();
+    git(lane.worktreeDir, "commit", "-q", "--allow-empty", "-m", "publication");
+    await fs.copyFile(image, duplicate);
+    const input = { clientRequestId: "observed", title: "Evidence", variants: [
+      { number: 1, name: "One", description: "Preview", frames: [{ path: image, originalPath: duplicate, caption: "Pair" }],
+        videos: [{ path: clip, caption: "Transition" }] },
+    ] };
+    const world = { ...prototypeWorld, caller: () => ({ conversationId: "conversation_publication", project: lane.project }) };
+    const review = await publish(input, world);
+    const current = (await read()).rounds[0]!;
+    expect(current.id).toBe(review);
+    const variant = current.variants[0]!;
+    const pair = variant.frames[0]!;
+    const video = variant.videos[0]!.media;
+    for (const media of [pair.image, video]) {
+      expect(media.source).toEqual({ kind: "checkout", revision, branch: lane.branch, lane: lane.id, tree: "clean", digest: media.id });
+    }
+    expect(pair.original!.source).toEqual({ kind: "unknown", lane: lane.id });
+    const { refreshFormReceiptMedia } = await import("./read");
+    const { lookupDoneFrame } = await import("@/lib/done/frames");
+    const { copyDoneFrameSource } = await import("@/lib/done/source");
+    const { preserveDoneFrame, doneMediaGET, removeDoneMedia } = await import("@/lib/done/media");
+    const { MATERIAL_HEADER, confirmedPicture } = await import("@/lib/artifact/materialSource");
+    const restored = refreshFormReceiptMedia([structuredClone(current)], [current]);
+    const refreshed = restored[0]!.variants[0]!;
+    expect(refreshed.frames[0]!.image.source).toEqual(pair.image.source);
+    expect(refreshed.frames[0]!.original!.source).toEqual(pair.original!.source);
+    expect(refreshed.videos[0]!.media.source).toEqual(video.source);
+    const legacy = structuredClone(current);
+    Reflect.deleteProperty(legacy.variants[0]!.frames[0]!.image.source!, "digest");
+    expect(refreshFormReceiptMedia([legacy], [current])[0]!.variants[0]!.frames[0]!.image.source).toBeUndefined();
+    const done = await lookupDoneFrame({ pipeline: lane, taskIds: lane.taskIds }, { rounds: () => restored,
+      album: async () => { throw new Error("must use the waiting round"); } });
+    const owner = "pipeline:" + lane.id;
+    try {
+      const frame = await preserveDoneFrame(owner, done.frame!, copyDoneFrameSource, Date.parse(lane.createdAt));
+      expect(frame.src).not.toBe(frame.before);
+      for (const [url, source] of [[frame.src, pair.image.source], [frame.before!, pair.original!.source]] as const) {
+        const get = async (target: string) => {
+          const req = request(target);
+          req.headers.set(MATERIAL_HEADER, "1");
+          return doneMediaGET(req, owner, pair.image.id);
+        };
+        const response = await get(url);
+        const blob = await response.blob();
+        expect(Buffer.from(await blob.arrayBuffer())).toEqual(PNG);
+        expect((await confirmedPicture(response, blob, null))?.source).toEqual(source);
+        expect((await get(url + "&side=before")).status).toBe(404);
+        expect((await get(url.replace("binding=", "binding=invalid"))).status).toBe(404);
+      }
+    } finally { await removeDoneMedia([owner]); }
+    const answer = await reviewGET(request("/review?materialReach=" + review), "task-prototype", world);
+    expect((await answer.json()).reach[revision].contains).toBe(false);
+    await fs.unlink(image);
+    await fs.unlink(clip);
+    expect(await publish(input, world)).toBe(review);
+    expect((await read()).rounds[0]!.variants[0]!.frames[0]!.image.source).toEqual(pair.image.source);
+  }), 15000);
+
+test("same-length replacement of a published object fails even outside the requested range", async () => {
+  const input = await fullInput("digest-bound");
+  const original = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const swapped = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+  await fs.writeFile(input.variants[0]!.frames![0]!.originalPath!, original);
+  await fs.appendFile(input.variants[0]!.videos![1]!.path, Buffer.from([0xec, 0x81, 0]));
+  const id = await publish(input);
+  const variant = (await read()).rounds[0]!.variants[0]!;
+  for (const media of [variant.frames[0]!.original!, ...variant.videos.map(video => video.media)]) {
+    const file = path.join(roundDirectory(id), mediaFilename(media));
+    const replacement = await fs.readFile(file);
+    if (media.mime === "image/png") swapped.copy(replacement);
+    else replacement[media.mime === "video/mp4" ? 15 : replacement.length - 1] ^= 1;
+    expect(replacement.length).toBe(media.bytes);
+    expect(sniffPrototype(media.mime, replacement)).toBe(true);
+    await fs.writeFile(file + ".next", replacement, { flag: "wx" });
+    await fs.rename(file + ".next", file);
+    for (const range of [null, "bytes=0-3", "bytes=-2"]) {
+      const req = request(media.url!);
+      if (range) req.headers.set("range", range);
+      const response = media.mime.startsWith("image/") ? await imageGET(req)
+        : await prototypeMediaGET(req, "task-prototype", id, media.id, "video");
+      expect(response.status).toBe(404);
+    }
+  }
+});
+
+test("in-place change after validation cannot reach a later stream pull", async () => {
+  const input = await fullInput("late-change");
+  const clip = input.variants[0]!.videos![0]!.path;
+  const bytes = Buffer.concat([MP4, Buffer.alloc(1024 * 1024)]);
+  await fs.writeFile(clip, bytes);
+  const review = await publish(input);
+  const media = (await read()).rounds[0]!.variants[0]!.videos[0]!.media;
+  const response = await prototypeMediaGET(request(media.url!), "task-prototype", review, media.id, "video");
+  expect(response.status).toBe(200);
+  const writer = await fs.open(path.join(roundDirectory(review), mediaFilename(media)), "r+");
+  try { await writer.write(Buffer.from([1]), 0, 1, bytes.length - 1); }
+  finally { await writer.close(); }
+  await expect(response.arrayBuffer()).rejects.toThrow();
+});
+
+test.each([5, 6])("local forms, saved answers and replicas ignore %i-field claims on equal pixels", async fields => {
+  const { refreshFormReceiptMedia } = await import("./read");
+  const { copyDoneFrameSource } = await import("@/lib/done/source");
+  const input = await fullInput("legacy-material");
+  const frame = input.variants[0]!.frames![0]!;
+  await fs.copyFile(frame.path, frame.originalPath!);
+  await publish(input);
+  const task = structuredClone(loadTasks()[0]!);
+  const round = task.prototypeReviews![0]!;
+  const pair = round.variants[0]!.frames[0]!;
+  const lane = "ab12cd34";
+  round.source.pipelineId = lane;
+  for (const [item, letter] of [[pair.image, "a"], [pair.original!, "b"]] as const) {
+    item.source = { kind: "checkout", lane, tree: "clean", branch: "pipeline/layout-" + lane, revision: letter.repeat(40), digest: item.id };
+    if (fields === 5) Reflect.deleteProperty(item.source, "digest");
+  }
+  const replica = prototypeReviewReplica(task)!;
+  // Include the historical wire shape even when a new writer drops it.
+  Object.assign(replica.rounds[0]!.variants[0]!.frames[0]!.image, { source: pair.image.source });
+  const local = readPrototypeReviews(task);
+  const reach = request("/review?materialReach=" + round.id + "&materialReach=" + round.id);
+  expect((await reviewGET(reach, task.id, reviewedWorld)).status).toBe(400);
+  const saved = structuredClone(local.rounds);
+  Object.assign(saved[0]!.variants[0]!.frames[0]!.image, { source: pair.image.source });
+  const remote = readPrototypeReviews({ ...task, prototypeReviews: undefined, prototypeReviewReplica: replica });
+  for (const rounds of [local.rounds, remote.rounds, refreshFormReceiptMedia(saved, local.rounds)]) {
+    const held = rounds[0]!.variants[0]!.frames[0]!;
+    expect(held.image.id).toBe(held.original!.id);
+    for (const side of [held.image, held.original!]) expect(side.source?.kind).not.toBe("checkout");
+  }
+  const url = local.rounds[0]!.variants[0]!.frames[0]!.image.url!;
+  const stage = await source();
+  const { nativeFormMediaUrl, verifyNativeFormMedia } = await import("./mediaGrant");
+  const { setSystemTime } = await import("bun:test");
+  setSystemTime(new Date("2026-12-14T10:00:00Z"));
+  try {
+    const link = nativeFormMediaUrl("conversation_form", { round, project: task.project, taskId: task.id, seatEpoch: 1,
+      mediaAuthority: "fixture" }, pair.image.id, "image");
+    const verify = (suffix: string) => verifyNativeFormMedia(new URL(link + suffix, "http://localhost").searchParams);
+    expect(verify("").media).toBe(pair.image.id);
+    for (const extra of ["&task=duplicate", "&taskId=other", "&media=" + pair.image.id, "&proof=extra"]) {
+      expect(() => verify(extra)).toThrow("denied");
+    }
+    expect((await imageGET(request(url))).status).toBe(200);
+    expect(await copyDoneFrameSource(url, stage)).toBeTruthy();
+    for (const extra of ["&media=" + pair.image.id, "&taskId=" + task.id, "&side=after", "&live=1"]) {
+      expect((await imageGET(request(url + extra))).status).toBe(404);
+      expect(await copyDoneFrameSource(url + extra, stage)).toBeNull();
+    }
+  } finally { setSystemTime(); await fs.rm(stage, { recursive: true, force: true }); }
+});
+
+test("swapping genuine source and witness pairs cannot move provenance between equal sides", () =>
+  withMaterialFixture(async ({ lane, git, revision, render, evidence, passReview }) => {
+    saveTasks([{ ...task(), project: lane.project }]);
+    const originalPath = path.join(evidence, "before.png");
+    const changed = path.join(evidence, "after.png");
+    await render(originalPath, PNG);
+    git(lane.worktreeDir, "commit", "-q", "--allow-empty", "-m", "next");
+    const second = git(lane.worktreeDir, "rev-parse", "HEAD");
+    await render(changed, PNG);
+    passReview();
+    const world = { ...prototypeWorld, caller: () => ({ conversationId: "conversation_publication", project: lane.project }) };
+    const input = { clientRequestId: "pair-swap", title: "Comparison", variants: [
+      { number: 1, name: "Panel", description: "Preview", frames: [{ path: changed, originalPath, caption: "Pair" }] },
+    ] };
+    const review = await publish(input, world);
+    const first = (await read()).rounds[0]!;
+    const pair = first.variants[0]!.frames[0]!;
+    expect(pair.image.id).toBe(pair.original!.id);
+    expect(pair.image.source).toMatchObject({ revision: second });
+    expect(pair.original!.source).toMatchObject({ revision });
+    expect(pair.image.captureId).not.toBe(pair.original!.captureId);
+    expect(Object.hasOwn(first, "captureKeys")).toBe(false);
+    const { refreshFormReceiptMedia } = await import("./read");
+    const { lookupDoneFrame } = await import("@/lib/done/frames");
+    const { copyDoneFrameSource } = await import("@/lib/done/source");
+    const { preserveDoneFrame, doneMediaRoot, removeDoneMedia } = await import("@/lib/done/media");
+    const { MATERIAL_HEADER, confirmedPicture } = await import("@/lib/artifact/materialSource");
+    const owner = "pipeline:" + lane.id;
+    const frame = (await lookupDoneFrame({ pipeline: lane, taskIds: lane.taskIds }, {
+      rounds: () => [first], album: async () => { throw new Error("unexpected album"); },
+    })).frame!;
+    try {
+      const kept = await preserveDoneFrame(owner, frame, copyDoneFrameSource, Date.parse(lane.createdAt));
+      expect(kept.source).toMatchObject({ revision: second });
+      expect(kept.beforeSource).toMatchObject({ revision });
+      const manifest = path.join(doneMediaRoot(), "index.json");
+      const entries = JSON.parse(await fs.readFile(manifest, "utf8"));
+      const entry = entries.find((item: { owner: string }) => item.owner === owner);
+      [entry.frame.source, entry.frame.beforeSource] = [entry.frame.beforeSource, entry.frame.source];
+      [entry.afterWitness, entry.beforeWitness] = [entry.beforeWitness, entry.afterWitness];
+      await fs.writeFile(manifest, JSON.stringify(entries));
+      for (const url of [kept.src, kept.before!]) {
+        const get = request(url);
+        get.headers.set(MATERIAL_HEADER, "1");
+        const response = await imageGET(get);
+        expect(response.status).toBe(200);
+        expect(await confirmedPicture(response, await response.blob(), null)).toEqual({ source: { kind: "unknown" } });
+      }
+      mutatePrototypeRound(task().id, review, round => {
+        const sides = round.variants[0]!.frames[0]!;
+        const a = sides.image, b = sides.original!;
+        [a.source, b.source] = [b.source, a.source];
+        [a.witness, b.witness] = [b.witness, a.witness];
+      });
+      expect(await publish(input, world)).toBe(review);
+      const current = (await read()).rounds;
+      for (const rounds of [current, refreshFormReceiptMedia([first], current)]) {
+        const view = rounds[0]!.variants[0]!.frames[0]!;
+        for (const side of [view.image, view.original!]) {
+          expect(side.available).toBe(true);
+          expect(side.captureId).toBeUndefined();
+          expect(side.source?.kind).not.toBe("checkout");
+        }
+      }
+      const reach = await reviewGET(request("/review?materialReach=" + review), task().id, world);
+      expect((await reach.json()).reach).toEqual({});
+      const retried = await preserveDoneFrame(owner + "-retry", frame, copyDoneFrameSource, Date.parse(lane.createdAt));
+      expect(retried.unavailable).toBeUndefined();
+      expect(retried.source?.kind).not.toBe("checkout");
+      expect(retried.beforeSource?.kind).not.toBe("checkout");
+    } finally { await removeDoneMedia([owner, owner + "-retry"]); }
+  }), 30000);

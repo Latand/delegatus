@@ -1,3 +1,4 @@
+import { materialOutcome } from "@/lib/reportMedia/mention";
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
 import { isHostTerminationProgress } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
@@ -571,6 +572,7 @@ function isStageReportEntry(value: unknown): boolean {
     && ["pass", "fail", "needs_decision"].includes(String(entry.status))
     && Number.isSafeInteger(entry.findings) && (entry.findings as number) >= 0
     && (entry.replaces === null || (Number.isSafeInteger(entry.replaces) && (entry.replaces as number) >= 1))
+    && (entry.materialMention === undefined || typeof entry.materialMention === "string" && materialOutcome.test(entry.materialMention))
     && (entry.provenanceState === undefined || ["pending", "complete", "unknown"].includes(String(entry.provenanceState)))
     && (entry.provenanceAt === undefined || typeof entry.provenanceAt === "string")
     && isNullableString(entry.summary);

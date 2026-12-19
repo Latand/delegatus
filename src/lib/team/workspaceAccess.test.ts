@@ -629,6 +629,55 @@ describe("workspace authority", () => {
     }
   });
 
+  test("historical image admission uses each mention's original project on both routes", async () => {
+    const { keepReportPictures } = await import("@/lib/reportMedia/store");
+    const saved = [ "HOME", "XDG_CACHE_HOME", "LLV_EVIDENCE_ROOTS" ].map(key => [key, process.env[key]] as const);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-mentions-"));
+    const dir = path.join(home, "pictures");
+    const file = path.join(dir, "shared.png");
+    const projects = ["repo-alpha", "repo-beta"];
+    const mentions = ["a".repeat(64), "b".repeat(64)];
+    const pictures = [
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    ].map(value => Buffer.from(value, "base64"));
+    try {
+      Object.assign(process.env, { HOME: home, XDG_CACHE_HOME: path.join(home, "cache"), LLV_EVIDENCE_ROOTS: dir });
+      fs.mkdirSync(dir);
+      store.putWorkspaceMember(W2, outsider.id, "member", owner.id, "2026-10-12T10:00:00Z");
+      const entry = conversationCatalogSnapshot().find(row => row.path === "catalog-new.jsonl")!;
+      replaceConversationCatalog(projects.map(project => ({ ...entry, path: project + ".jsonl", project })));
+      for (const i of [0, 1]) {
+        fs.writeFileSync(file, pictures[i]!);
+        for (const [route, handler] of [["artifact", artifactGET], ["image", imageGET]] as const) {
+          const pending = "/api/" + route + "?path=" + encodeURIComponent(file) + "&mention=" + mentions[i];
+          for (const actor of [member, outsider]) {
+            const denied = await handler(request(pending + "&live=1", actor));
+            expect(denied.status).toBe(403);
+          }
+        }
+        expect(await keepReportPictures([file], { mention: mentions[i]!, now: 1000 + i,
+          projectOf: () => projects[i]!, laneFinishedAt: () => null })).toEqual([file]);
+      }
+      for (const [route, handler] of [["artifact", artifactGET], ["image", imageGET]] as const) {
+        const base = "/api/" + route + "?path=" + encodeURIComponent(file) + "&mention=";
+        for (const [i, actor] of [member, outsider].entries()) {
+          const result = await handler(request(base + mentions[i] + "&live=1", actor));
+          expect(result.status).toBe(200);
+          expect(Buffer.from(await result.arrayBuffer())).toEqual(pictures[i]!);
+          for (const selector of [mentions[1 - i], mentions[i] + "&mention=" + mentions[1 - i], "invalid",
+            mentions[i] + "&path=other.png", mentions[i] + "&done=other", mentions[i] + "&prototype=other"]) {
+            const refused = await handler(request(base + selector, actor));
+            expect(refused.status).toBe(403);
+          }
+        }
+      }
+    } finally {
+      for (const [key, value] of saved) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("a manager reads only catalog files and cannot place an undiscovered key", async () => {
     const previousHome = process.env.HOME;
     // The file route treats the state directory as private, even for a catalog root.

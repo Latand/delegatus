@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { admittedAs, lexicalAllowedRoots, readablePlace, realAllowedRootsSync, realpathAdmitted, resolveLocal, type AllowedRoots } from "@/lib/artifact/localFile";
+import { pictureAddress } from "@/lib/reportMedia/address";
+import { chatMention } from "@/lib/reportMedia/mention";
+import { admittedAs, lexicalAllowedRoots, selectPicture, realAllowedRootsSync, realpathAdmitted, resolveLocal, type AllowedRoots } from "@/lib/artifact/localFile";
 
 import type { AlbumVia } from "./extract";
 import type { AlbumSeenStore } from "./seen";
@@ -11,10 +13,10 @@ import { indexTranscripts, readInlineImage, transcriptImages, type IndexedImage 
 
 /**
  * A task's album: every picture its agents looked at, were handed or named,
- * across all its conversations and pipeline stages, newest first. A picture
- * named by path is kept only while the file exists under a root the artifact
- * route serves, or while the report picture store keeps a copy of it; one
- * whose bytes live in the transcript is always drawable.
+ * across its conversations and pipeline stages, newest first. A historical
+ * path needs an event selector or a content address under an admitted root.
+ * Inline pictures are looked up in the transcript by their indexed content
+ * and position, even while the named file still exists.
  */
 
 /** The newest pictures an album holds; older ones are left out. */
@@ -56,6 +58,7 @@ export interface AlbumSummary {
 
 export interface TaskAlbumDeps {
   world: TaskAlbumWorld;
+  canReadFile?: (project: string | null) => boolean;
   seen: AlbumSeenStore;
 }
 
@@ -63,6 +66,7 @@ interface Collected {
   image: IndexedImage;
   transcriptPath: string;
   source: AlbumSource;
+  mention?: string;
 }
 
 const STAT_TTL_MS = 20_000;
@@ -74,19 +78,20 @@ const fileChecks = new Map<string, { at: number; ok: boolean }>();
     summary asks about the same files every few seconds. Checked without an
     await: two syscalls, where an await each queued behind every other
     request a busy server was answering, a second or more apiece. */
-function drawableFile(pathname: string, lexical: AllowedRoots, real: () => AllowedRoots): boolean {
-  const cached = fileChecks.get(pathname);
+function drawableFile(pathname: string, lexical: AllowedRoots, real: () => AllowedRoots, selectedFile?: string): boolean {
+  const cached = selectedFile ? undefined : fileChecks.get(pathname);
   if (cached && Date.now() - cached.at < STAT_TTL_MS) return cached.ok;
   let ok = false;
-  const admission = admittedAs(pathname, lexical);
+  const admission = admittedAs(pathname, lexical, selectedFile);
   if (admission) {
     try {
       const resolved = fs.realpathSync(pathname);
-      ok = realpathAdmitted(admission, resolved, real()) && fs.statSync(resolved).isFile();
+      ok = realpathAdmitted(admission, resolved, real(), selectedFile) && fs.statSync(resolved).isFile();
     } catch {
       ok = false;
     }
   }
+  if (selectedFile) return ok;
   fileChecks.delete(pathname);
   fileChecks.set(pathname, { at: Date.now(), ok });
   while (fileChecks.size > MAX_STAT_ENTRIES) fileChecks.delete(fileChecks.keys().next().value!);
@@ -98,41 +103,52 @@ export function albumImageId(key: string): string {
 }
 
 /** Every indexed picture of a task, one per identity at its first sighting. */
-async function collect(taskId: string, deps: TaskAlbumDeps, budget: number): Promise<{ collected: Collected[]; indexing: boolean; read: number }> {
+async function collect(taskId: string, deps: TaskAlbumDeps, budget: number, resume = false): Promise<{ collected: Collected[]; indexing: boolean; read: number }> {
   const transcripts = taskAlbumTranscripts(taskId, deps.world);
-  const { complete, read } = await indexTranscripts(transcripts.map((transcript) => transcript.path), budget);
+  const { complete, read } = await indexTranscripts(transcripts.map((transcript) => transcript.path), budget, resume);
   const byKey = new Map<string, Collected>();
   for (const transcript of transcripts) {
     for (const image of transcriptImages(transcript.path)) {
-      const held = byKey.get(image.key);
-      if (!held || image.ts < held.image.ts) byKey.set(image.key, { image, transcriptPath: transcript.path, source: transcript.source });
+      const conversation = transcript.source.conversationId;
+      if (image.itemId && !conversation) continue;
+      // The transcript's inline bytes win over any later occupant of its
+      // path. Bare legacy references without a digest cannot be recovered.
+      if (image.path && !image.inline && !image.itemId && !pictureAddress(image.path)) continue;
+      const mention = image.itemId && conversation ? chatMention(conversation, image.itemId) : undefined;
+      const key = mention ? JSON.stringify([mention, image.path]) : image.key;
+      const held = byKey.get(key);
+      if (!held || image.ts < held.image.ts) byKey.set(key, { image: { ...image, key }, mention, transcriptPath: transcript.path, source: transcript.source });
     }
   }
   return { collected: [...byKey.values()], indexing: !complete, read };
 }
 
 /** The drawable pictures, newest first, capped. */
-function drawable(taskId: string, collected: Collected[]): Array<Collected & { src: string; file: string | null }> {
+function drawable(taskId: string, collected: Collected[], canReadFile?: TaskAlbumDeps["canReadFile"]): Array<Collected & { src: string }> {
   // Inline pictures are served from their admitted transcript; project-file
   // roots are needed only for a picture that actually names a local file.
   let lexical: AllowedRoots | null = null;
   let realRoots: AllowedRoots | null = null;
   const real = () => (realRoots ??= realAllowedRootsSync());
   const ordered = [...collected].sort((a, b) => b.image.ts - a.image.ts || a.image.key.localeCompare(b.image.key));
-  const out: Array<Collected & { src: string; file: string | null }> = [];
+  const out: Array<Collected & { src: string }> = [];
   for (const entry of ordered) {
     if (out.length >= ALBUM_MAX_IMAGES) break;
-    const file = entry.image.path ? resolveLocal(entry.image.path) : null;
+    const file = entry.image.path && !entry.image.inline ? resolveLocal(entry.image.path) : null;
     /* A kept copy stands for a picture that is gone. The address keeps the
        picture's own path: the route finds the copy by it, and with it the
        project a workspace member is checked against. */
-    const place = file ? readablePlace(file, lexical ??= lexicalAllowedRoots()) : null;
-    if (file && place && drawableFile(place, lexical ??= lexicalAllowedRoots(), real)) {
+    const params = new URLSearchParams({ path: file ?? "" });
+    if (entry.mention) params.set("mention", entry.mention);
+    const selected = file ? selectPicture(file, params, lexical ??= lexicalAllowedRoots()) : null;
+    if (selected?.row && (selected.row.hiddenPathPolicy !== 2 || canReadFile?.(selected.row.project) === false)) continue;
+    if (file && selected && drawableFile(selected.place, lexical ??= lexicalAllowedRoots(), real, selected.row?.file)) {
       /* The task rides along: a workspace member reads the picture because
          this task names it, whatever project its folder resolves to. */
-      out.push({ ...entry, file, src: `/api/artifact?${new URLSearchParams({ path: file, taskId }).toString()}` });
+      params.set("taskId", taskId);
+      out.push({ ...entry, src: `/api/artifact?${params.toString()}` });
     } else if (entry.image.inline) {
-      out.push({ ...entry, file: null, src: `/api/tasks/${encodeURIComponent(taskId)}/album/image?id=${albumImageId(entry.image.key)}` });
+      out.push({ ...entry, src: `/api/tasks/${encodeURIComponent(taskId)}/album/image?id=${albumImageId(entry.image.key)}` });
     }
   }
   return out;
@@ -151,11 +167,11 @@ export function clampAlbumLimit(raw: unknown): number {
 
 export async function readTaskAlbum(
   taskId: string,
-  options: { cursor?: string | null; limit?: number; budget?: number; since?: number | null },
+  options: { cursor?: string | null; limit?: number; budget?: number; since?: number | null; resume?: boolean },
   deps: TaskAlbumDeps,
 ): Promise<AlbumPage> {
-  const { collected, indexing } = await collect(taskId, deps, options.budget ?? ALBUM_INDEX_BUDGET);
-  const images = drawable(taskId, collected);
+  const { collected, indexing } = await collect(taskId, deps, options.budget ?? ALBUM_INDEX_BUDGET, options.resume);
+  const images = drawable(taskId, collected, deps.canReadFile);
   const lastOpenedAt = deps.seen.lastOpened(taskId);
   /* An open album keeps judging «new» against the mark it found when it
      opened (`since`), so its own mark moving underneath it clears nothing
@@ -166,10 +182,10 @@ export async function readTaskAlbum(
   const limit = options.limit ?? ALBUM_PAGE_DEFAULT;
   const page = images.slice(start, start + limit);
   return {
-    items: page.map(({ image, source, src, file }) => ({
+    items: page.map(({ image, source, src }) => ({
       id: albumImageId(image.key),
       src,
-      name: file ? path.basename(file) : image.path ? path.basename(image.path) : null,
+      name: image.path ? path.basename(image.path).replace(/^[a-f0-9]{64}-[0-9]+-/, "") : null,
       ts: image.ts,
       via: image.via,
       source,
@@ -210,7 +226,7 @@ export async function taskAlbumSummaries(taskIds: readonly string[], deps: TaskA
        where this one stopped. */
     const { collected, read } = await collect(taskId, deps, Math.max(0, left));
     left -= read;
-    const images = drawable(taskId, collected);
+    const images = drawable(taskId, collected, deps.canReadFile);
     const lastOpenedAt = deps.seen.lastOpened(taskId);
     out[taskId] = {
       count: images.length,
@@ -228,7 +244,7 @@ export async function readTaskAlbumImage(taskId: string, imageId: string, deps: 
   const { collected } = await collect(taskId, deps, 0);
   const entry = collected.find(({ image }) => albumImageId(image.key) === imageId);
   if (!entry?.image.inline) return null;
-  return readInlineImage(entry.transcriptPath, entry.image.inline.offset, entry.image.inline.ordinal);
+  return readInlineImage(entry.transcriptPath, entry.image.inline.offset, entry.image.inline.ordinal, entry.image.inline.sha256);
 }
 
 /** Whether a task's album names a local file, by the path the picture had.
