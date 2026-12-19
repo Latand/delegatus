@@ -185,7 +185,8 @@ test.each(["workerAsks", "liveness"] as const)("a %s read cut for budget is owed
   // inside the owed quarter (200 ms).
   const slow = async <T>(value: T): Promise<T> => { reads++; time.advance(150); return value; };
   if (source === "workerAsks") rig.deps.sources!.workerAsks = () => slow([ask]);
-  else rig.deps.sources!.liveness = () => slow([]);
+  // The seat's own liveness answers at once; the lanes' read is the slow one.
+  else rig.deps.sources!.liveness = query => query.project ? slow([]) : Promise.resolve([]);
   const outcomes: string[] = [];
   for (let check = 1; check <= 4; check++) {
     const record = await runSeatTickCheck(PROJECT, rig.deps);
