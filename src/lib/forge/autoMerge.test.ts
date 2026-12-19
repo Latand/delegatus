@@ -8,7 +8,7 @@ import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeComm
 
 import { deepFreeze } from "@/lib/deepFreeze";
 import type { Pipeline, PipelineMerge } from "@/lib/pipelines/types";
-import type { MergeOnReviewSetting } from "@/lib/projects/settings";
+import type { AutoMergeSetting, MergeOnReviewSetting } from "@/lib/projects/settings";
 
 /* The merge runner (#2187 §4.3-§4.4) against a fake `gh` and clock: invented
    repositories, heads and checks, no network. The stores resolve their state
@@ -123,7 +123,7 @@ function dispatchView(pr: PullRequest, baseTip = MAIN_1, hasNextPage = false): s
 
 /** A fake GitHub: pull requests, commits, the base's required contexts, and
     legacy update receipts; any new GitHub branch update is refused. */
-function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: string[]; classicRead?: string; rulesRead?: string; rulesRefusal?: boolean | string; declaredChecks?: string; queuedMerge?: "unreadable" | "open" | "malformed"; mergeMethod?: "squash" | "merge" | "rebase"; methodRefusal?: string; lanes: Pipeline[]; prs: PullRequest[]; tasks?: string[] }) {
+function harness(options: { setting?: Partial<MergeOnReviewSetting>; /** Reads the switch from the settings store instead. */ settingPort?: (project: string) => AutoMergeSetting; required?: string[]; classicRead?: string; rulesRead?: string; rulesRefusal?: boolean | string; declaredChecks?: string; queuedMerge?: "unreadable" | "open" | "malformed"; mergeMethod?: "squash" | "merge" | "rebase"; methodRefusal?: string; lanes: Pipeline[]; prs: PullRequest[]; tasks?: string[] }) {
   let clock = T0;
   const calls: string[][] = [];
   const logs: string[] = [];
@@ -249,7 +249,7 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
       if (afterMutation) await afterMutation(draft);
       return true;
     },
-    setting: () => setting,
+    setting: (project: string): AutoMergeSetting => options.settingPort ? options.settingPort(project) : setting,
     pullRequestOf: (pipeline: Pipeline) => lanePullRequest(pipeline) ?? (prOf.has(pipeline.id) ? { repository: REPO, number: prOf.get(pipeline.id)! } : null),
     cachedState: () => null,
     finishTask: (taskId: string) => {
@@ -2448,6 +2448,43 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.run(MERGE_SETTLE_MS * 2);
     expect(h.calls).toEqual([]);
     expect(h.merge("L1")).toBeUndefined();
+  });
+
+  test("batch publication merges no single PR: admission refuses, a waiting merge is cancelled and leaving batch mode admits only later lanes", async () => {
+    const { autoMergeSetting, setMergeOnReview, setPublicationMode } = await import("@/lib/projects/settings");
+    const { mergeAdmission } = await import("./autoMerge");
+    const project = "repo-fixture";
+    expect(setMergeOnReview(project, true, "operator", iso(T0 - 3_600_000))).not.toBeNull();
+    try {
+      /* A merge that only waits is cancelled once the project switches to batch publication. */
+      const waiting = harness({ settingPort: autoMergeSetting, lanes: [lane("L1")], prs: [openPr(11)] });
+      await waiting.run(MERGE_POLL_MS);
+      expect(waiting.merge("L1")?.state).toBe("waiting-checks");
+      expect(setPublicationMode(project, "batch", "conversation_seat", iso(T0))).toMatchObject({ mode: "batch" });
+      await waiting.run(MERGE_SETTLE_MS * 3);
+      expect(waiting.merges()).toEqual([]);
+      expect(waiting.merge("L1")).toMatchObject({ state: "cancelled", reason: MERGE_REASONS.batchPublication });
+
+      /* A completed lane is never admitted while the project publishes in batches. */
+      const admitted = harness({ settingPort: autoMergeSetting, lanes: [lane("L2")], prs: [openPr(12)] });
+      await admitted.run(MERGE_SETTLE_MS * 3);
+      expect(admitted.merges()).toEqual([]);
+      expect(admitted.merge("L2")).toBeUndefined();
+      expect(mergeAdmission(admitted.pipeline("L2"), T0, { setting: autoMergeSetting, pullRequestOf: () => ({ repository: REPO, number: 12 }) }))
+        .toEqual({ reason: MERGE_REASONS.batchPublication });
+
+      /* Back to full publication: a lane that completed in batch mode stays unmerged; one that completes later merges. */
+      expect(setPublicationMode(project, "full", "operator", iso(T0 + 60_000))).toMatchObject({ mode: "full" });
+      const after = harness({ settingPort: autoMergeSetting, lanes: [lane("L3", { closedAt: T0 + 30_000 }), lane("L4", { closedAt: T0 + 120_000 })], prs: [openPr(13), openPr(14)] });
+      after.advance(180_000);
+      await after.run(MERGE_SETTLE_MS * 3, () => after.merge("L4")?.state === "merged");
+      expect(after.merge("L3")).toBeUndefined();
+      expect(after.merge("L4")).toMatchObject({ state: "merged", by: "auto-merge" });
+      expect(after.merges().map(args => args[2])).toEqual(["14"]);
+    } finally {
+      setPublicationMode(project, "full", "operator");
+      setMergeOnReview(project, false, "operator");
+    }
   });
 
   test.each(["merge", "squash"] as const)("an invalid author retries a direct %s with only the machine trailer", async mergeMethod => {

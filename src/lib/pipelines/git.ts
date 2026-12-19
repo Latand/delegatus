@@ -24,7 +24,7 @@ import publicationFingerprints from "../../../scripts/privacy-known-value-finger
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { PUBLICATION_TRANSPORT_MS, PRIVACY_SLOT_UNAVAILABLE, consumePublicationCheckReceipt, installedPrivacyAdmission, writePublicationCheckReceipt, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature, type PublicationPrivacySlot } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
-import { githubCiDecidesSetting } from "@/lib/projects/settings";
+import { batchPublicationEnabled } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
 import { procBackend } from "@/lib/proc";
 import { tryLockFenceExclusive } from "@/runtime-host/fenceLock";
@@ -2475,7 +2475,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
         }
         if (command === "git" && args[0] === "push") {
-          if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !githubCiDecidesSetting(pipeline.project).enabled) {
+          if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !batchPublicationEnabled(pipeline.project)) {
             return { code: 1, stdout: "", stderr: "project publication policy changed before transport; retry publication" };
           }
           writeStarted = true;
@@ -2865,7 +2865,11 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
   const runtime = preparation === 3 ? imageRuntime ?? "bun" : "bun";
-  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
+  /* Batch publication publishes after the privacy and whitespace checks only
+     (scripts/gate-plan.ts ciPublicationPlan); the batch merger runs the full
+     types and tests once on the integrated branch. The hook still reads the
+     older policy value "github-ci", which every lane checkout understands. */
+  const ciDecides = batchPublicationEnabled(pipeline.project);
   // Read-only stages can pass without dependencies. Prepare a Bun worktree before
   // its full repository hook runs, keeping privacy and every other gate active.
   // Frozen installation cannot upgrade the accepted lockfile. The same bounded,
@@ -2929,7 +2933,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   const needsRunnerRoute = hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "publicationRunnerRoute");
   const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsRunnerRoute) && fs.existsSync(canonicalGate);
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
-    return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
+    return { ok: false, error: "Batch publication requires a privacy gate with publication policy support" };
   }
   const canonicalRuntime = imageRuntime ?? (process.env.LLV_GATE_IMAGE_BUN === "bun-container" ? "bun-container" : "bun");
   const gateRuntime = canonicalTools ? canonicalRuntime : runtime;

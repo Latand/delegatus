@@ -13,7 +13,7 @@ const { GET } = await import("@/app/api/projects/settings/route");
 const { viewerMcpBindings, productionDomainDependencies } = await import("./bindings");
 const { createViewerMcpServer, createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
 const { permitMaintainerTool } = await import("./toolAllowlist");
-const { pipelineStageRuntime } = await import("@/lib/projects/settings");
+const { mergeOnReviewSetting, pipelineStageRuntime, publicationModeSetting, setMergeOnReview, setPublicationMode } = await import("@/lib/projects/settings");
 afterAll(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; fs.rmSync(root, { recursive: true, force: true }); });
 const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => GET(new NextRequest(request)) });
 afterAll(() => http.stop(true));
@@ -125,4 +125,71 @@ test("workers, foreign seats and revoked seats cannot mutate or replay the setti
   const revoked = await protocol("seat");
   try { expect((await revoked.call({ clientRequestId: "runtime-authorization", project: "repo-runtime", pipelineStageRuntime: "codex-cloud" })).isError).toBe(true); }
   finally { seatActive = true; await revoked.close(); }
+});
+
+test("the operator and the designated seat change the publication settings with their own audit; the route shows it", async () => {
+  for (const kind of ["operator", "seat"] as const) {
+    const project = `repo-publication-${kind}`;
+    seatProject = project;
+    const p = await protocol(kind, project);
+    try {
+      const read = await p.call({ clientRequestId: `publication-${kind}-read`, publication: null });
+      expect(read.isError, JSON.stringify(read)).not.toBe(true);
+      expect(read.structuredContent).toMatchObject({ project, publicationMode: { mode: "full", changedBy: null }, mergeOnReview: { enabled: false }, mergesSinglePullRequests: false });
+      const set = await p.call({ clientRequestId: `publication-${kind}-batch`, publication: { mode: "batch", mergeOnReview: true } });
+      expect(set.isError, JSON.stringify(set)).not.toBe(true);
+      const actor = kind === "operator" ? "operator" : "conversation_seat";
+      expect(set.structuredContent).toMatchObject({ project, changed: true, changedFields: ["publication.mode", "publication.mergeOnReview"],
+        publicationMode: { mode: "batch", changedBy: actor }, mergeOnReview: { enabled: true, changedBy: actor }, mergesSinglePullRequests: false });
+      const body = await (await fetch(`http://127.0.0.1:${http.port}/api/projects/settings?project=${project}`)).json();
+      expect(body).toMatchObject({ publicationMode: { mode: "batch", changedBy: actor, changedAt: expect.any(String) }, mergeOnReview: { enabled: true, changedBy: actor } });
+      const again = await p.call({ clientRequestId: `publication-${kind}-again`, publication: { mode: "batch" } });
+      expect(again.structuredContent).toMatchObject({ changed: false, changedFields: [] });
+      const full = await p.call({ clientRequestId: `publication-${kind}-full`, publication: { mode: "full" } });
+      expect(full.structuredContent).toMatchObject({ changed: true, changedFields: ["publication.mode"], mergesSinglePullRequests: true });
+    } finally { seatProject = "repo-runtime"; await p.close(); }
+  }
+});
+
+test("workers, foreign seats and revoked seats read the publication settings and cannot change them", async () => {
+  const project = "repo-publication-guarded";
+  expect(setPublicationMode(project, "batch", "operator", "2026-10-01T00:00:00Z")).not.toBeNull();
+  expect(setMergeOnReview(project, true, "operator", "2026-10-01T00:00:00Z")).not.toBeNull();
+  const before = [publicationModeSetting(project), mergeOnReviewSetting(project)];
+  seatProject = "repo-publication-elsewhere";
+  try {
+    for (const kind of ["worker", "seat"] as const) {
+      const p = await protocol(kind, project);
+      try {
+        const read = await p.call({ clientRequestId: `publication-read-${kind}`, project, publication: null });
+        expect(read.isError, JSON.stringify(read)).not.toBe(true);
+        expect(read.structuredContent).toMatchObject({ project, publicationMode: { mode: "batch", changedBy: "operator" } });
+        for (const [index, publication] of [{ mode: "full" }, { mergeOnReview: false }].entries()) {
+          const refused = await p.call({ clientRequestId: `publication-write-${kind}-${index}`, project, publication });
+          expect(refused.isError, JSON.stringify(refused)).toBe(true);
+          expect(JSON.stringify(refused.content)).toContain("operator or this project's designated seat");
+        }
+      } finally { await p.close(); }
+    }
+    seatProject = project;
+    seatActive = false;
+    const revoked = await protocol("seat", project);
+    try { expect((await revoked.call({ clientRequestId: "publication-revoked", project, publication: { mode: "full" } })).isError).toBe(true); }
+    finally { await revoked.close(); }
+  } finally { seatActive = true; seatProject = "repo-runtime"; }
+  expect([publicationModeSetting(project), mergeOnReviewSetting(project)]).toEqual(before);
+});
+
+test("malformed publication changes and mixed tick changes are refused before anything is stored", async () => {
+  const project = "repo-publication-invalid";
+  const p = await protocol("operator", project);
+  try {
+    for (const [index, publication] of [{}, { mode: "remote" }, { mergeOnReview: "yes" }, { mode: "batch", githubCiDecides: true }, [], 1].entries()) {
+      expect((await p.call({ clientRequestId: `publication-invalid-${index}`, publication })).isError).toBe(true);
+    }
+    expect((await p.call({ clientRequestId: "publication-mixed", publication: { mode: "batch" }, enabled: false })).isError).toBe(true);
+    expect((await p.call({ clientRequestId: "publication-with-runtime", publication: { mode: "batch" }, pipelineStageRuntime: "codex-cloud" })).isError).toBe(true);
+    expect(publicationModeSetting(project)).toEqual({ mode: "full", changedAt: null, changedBy: null });
+    expect(pipelineStageRuntime(project)).toBe("local");
+  } finally { await p.close(); }
 });
