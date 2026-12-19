@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { statePath } from "@/lib/configDir";
 import { githubReadDiagnostic } from "@/lib/forge/githubReadFailure";
 import { runGithubCliRead } from "@/lib/forge/githubCli";
@@ -5,6 +6,8 @@ import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { guardedContext, stateOwner } from "@/lib/stateOwnership";
+import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
+import { mailboxPattern } from "@/lib/privacy/mailbox";
 
 const HOST = "github.com";
 const NOREPLY_HOST = "users.noreply." + HOST;
@@ -55,6 +58,16 @@ export function isOwnerNoreplyAddress(email: string): boolean {
   const [id, login, suffix] = local.split("+");
   return extra === undefined && suffix === undefined && host === NOREPLY_HOST
     && /^[1-9][0-9]*$/.test(id) && accountFields({ id: Number(id), login }) !== null;
+}
+
+export function readCachedForgeCommitAccount(stateDirectory: string): Account | null {
+  return cache.read(join(stateDirectory, "forge-commit-account.json"));
+}
+
+export function validRepositoryAuthorName(name: string): boolean {
+  if (!name.trim() || name.length > 1024 || /[\x00-\x1f\x7f<>]/.test(name)) return false;
+  const decoded = canonicalSensitiveText(name, true);
+  return !decoded.error && !mailboxPattern(true).test(decoded.text.normalize("NFKC"));
 }
 
 async function refresh(file: string, held: Account | null, checkedAt: number,
