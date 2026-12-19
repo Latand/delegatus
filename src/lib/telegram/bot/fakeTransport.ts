@@ -1,4 +1,4 @@
-import type { BotCallResult, BotTransport } from "./transport";
+import type { BotCallResult, BotDownloadResult, BotTransport } from "./transport";
 
 /**
  * A scripted {@link BotTransport} for tests: records every call and answers
@@ -45,6 +45,19 @@ export class FakeBotTransport implements BotTransport {
     }),
     getWebhookInfo: () => ok({ url: "" }),
   };
+
+  /** The file endpoint: bytes or a scripted failure by `file_path`. */
+  readonly files: Record<string, Uint8Array | BotDownloadResult> = {};
+  readonly downloads: string[] = [];
+
+  async download(filePath: string, options: { maxBytes: number }): Promise<BotDownloadResult> {
+    this.downloads.push(filePath);
+    const file = this.files[filePath];
+    if (!file) return { ok: false, kind: "http", status: 404 };
+    if (!(file instanceof Uint8Array)) return file;
+    if (file.byteLength > options.maxBytes) return { ok: false, kind: "too_large", status: 200 };
+    return { ok: true, bytes: file, contentType: "image/jpeg" };
+  }
 
   script(method: string, ...results: BotCallResult[]): this {
     (this.queue[method] ??= []).push(...results);
