@@ -144,6 +144,20 @@ test("a final fix without a result publishes a fixed status and excludes its pri
 });
 
 
+test("a final budget fix refreshes the body of a PR already merged at its head and completes", async () => {
+  const f = await finalBudgetFixFixture();
+  try {
+    const patches = f.calls.filter(isBodyPatch).length;
+    f.setPrShape("merged");
+    const lane = await f.finish(fixSummary, 3);
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(lane.delivery?.pullRequestRefusal).toBeUndefined();
+    expect(f.body()).toContain("Fix result: Fixed the checks.");
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(patches + 1);
+  } finally { f.close(); }
+});
+
+
 test("the final budget PR refresh uses REST when GraphQL Projects classic is unavailable", async () => {
   const f = await finalBudgetFixFixture();
   try {
@@ -349,6 +363,42 @@ test.each(["exit", "throw", "json"] as const)("PR reread failure refuses publica
         : "the delivery pull request could not be verified; the stage cannot pass without it" });
     expect(reads).toBe(2);
     expect(f.waits).toEqual([1_000]);
+  } finally { f.close(); }
+});
+
+test("a PR merged at the accepted head proves the delivery; other landed shapes stay refused", async () => {
+  const f = await publishedHeadFixture();
+  try {
+    const head = f.row.headRefOid;
+    const reads: string[][] = [];
+    let row: Record<string, unknown> = { ...f.row, state: "MERGED" };
+    const exec: ExecPort = async (command, args) => {
+      expect(command).toBe("gh");
+      reads.push(args);
+      if (args[0] === "api") return { code: 0, stderr: "", stdout: "" };
+      return { code: 0, stderr: "", stdout: JSON.stringify(row) };
+    };
+    f.pipeline.delivery!.pullRequestRefusal = { epoch: f.pipeline.delivery!.epoch, sha: head, number: 17, head: null,
+      reason: "the delivery pull request differs in state (expected OPEN, received MERGED)" };
+    expect(await ensureStagePullRequest(f.pipeline, f.attempt, withoutGitProof(exec), undefined, f.timing)).toEqual({ ok: true });
+    expect(f.pipeline.delivery!.target.pr).toBe(17);
+    expect(f.pipeline.delivery!.pullRequestRefusal).toBeUndefined();
+    expect(reads).toHaveLength(1);
+    expect(f.waits).toEqual([]);
+
+    for (const [shape, error] of [
+      [{ state: "CLOSED" }, "the delivery pull request differs in state (expected OPEN, received CLOSED)"],
+      [{ state: "MERGED", headRefOid: "2".repeat(40) }, "the delivery pull request differs in state (expected OPEN, received MERGED), headRefOid"],
+      [{ state: "MERGED", baseRefName: "release" }, "the delivery pull request differs in state (expected OPEN, received MERGED), baseRefName (expected the lane's baseBranch; correct the PR base before retrying)"],
+      [{ state: "MERGED", headRefName: "other-head" }, "the delivery pull request differs in state (expected OPEN, received MERGED), headRefName"],
+    ] as const) {
+      reads.length = 0;
+      row = { ...f.row, ...shape };
+      expect(await ensureStagePullRequest(f.pipeline, f.attempt, withoutGitProof(exec), undefined, f.timing)).toEqual({ ok: false, error });
+      // Only a closed PR at the accepted head looks for its batch receipt.
+      expect(reads.map(args => args[0])).toEqual(shape.state === "CLOSED" ? ["pr", "api"] : ["pr"]);
+      expect(f.pipeline.delivery!.pullRequestRefusal).toMatchObject({ sha: head, reason: error });
+    }
   } finally { f.close(); }
 });
 
@@ -558,8 +608,11 @@ test("each reread validates the PR's other fields before accepting its head", as
   const f = await publishedHeadFixture();
   try {
     let reads = 0;
-    const exec: ExecPort = async () => ({ code: 0, stderr: "", stdout: JSON.stringify(++reads === 1
-      ? { ...f.row, headRefOid: "2".repeat(40) } : { ...f.row, state: "CLOSED" }) });
+    // A closed PR at the accepted head also reads its merge-batch receipts;
+    // this one has none, so the refusal stands.
+    const exec: ExecPort = async (_command, args) => args[0] === "api" ? { code: 0, stderr: "", stdout: "" }
+      : ({ code: 0, stderr: "", stdout: JSON.stringify(++reads === 1
+        ? { ...f.row, headRefOid: "2".repeat(40) } : { ...f.row, state: "CLOSED" }) });
     expect(await ensureStagePullRequest(f.pipeline, f.attempt, withoutGitProof(exec), undefined, f.timing))
       .toEqual({ ok: false, error: "the delivery pull request differs in state (expected OPEN, received CLOSED)" });
     expect(reads).toBe(2);

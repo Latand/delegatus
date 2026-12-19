@@ -11,6 +11,8 @@ import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
+import type { GithubRunner } from "@/lib/monitor/githubEvidence";
+import { readBatchLanding } from "@/lib/forge/batchLanding";
 import { pipelinePublicationTextSafe } from "./git";
 import { pipelineArtifactsDir } from "./store";
 import { settledPublicationForHead } from "./publicationEvidence";
@@ -271,6 +273,28 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       pr?.baseRefName !== pipeline.baseBranch
         ? "baseRefName (expected the lane's baseBranch; correct the PR base before retrying)" : null,
     ].filter(Boolean);
+    // A merger stage lands the PR it publishes: plainly (MERGED) or through a
+    // merge batch, which closes the original after landing it. Either is the
+    // delivery, but only at the accepted head and with every other field
+    // matching. A closed PR needs the batch's own landing proof.
+    if (mismatches.length === 1 && mismatches[0]!.startsWith("state (") && pr.headRefOid === acceptedHead) {
+      let landed = pr.state === "MERGED";
+      if (pr.state === "CLOSED") {
+        const gh: GithubRunner = async ghArgs => {
+          const read = await exec("gh", ghArgs, pipeline.worktreeDir, undefined, { timeoutMs });
+          if (read.code !== 0) throw new Error("the merge-batch landing read failed");
+          return read.stdout;
+        };
+        try {
+          landed = !!await readBatchLanding(repository, pr.number, pipeline.baseBranch,
+            { head: acceptedHead, repoDir: pipeline.repoDir }, gh);
+        } catch {
+          return { ok: false, number: pr.number,
+            error: `the delivery pull request differs in ${mismatches[0]}; its merge-batch landing could not be verified` };
+        }
+      }
+      if (landed) mismatches.length = 0;
+    }
     if (mismatches.length) return { ok: false, number: Number.isSafeInteger(pr?.number) ? pr.number : linked,
       error: `the delivery pull request differs in ${mismatches.join(", ")}`,
       ...(mismatches.length === 1 && mismatches[0] === "headRefOid" ? { retryHead: true, staleHead: pr.headRefOid, number: pr.number } : {}) };
