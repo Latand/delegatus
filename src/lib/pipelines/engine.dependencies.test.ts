@@ -2,7 +2,7 @@ import { expect, spyOn, test, fs, path, harness, create, tickPipelines, savePipe
 import { lockedFixture } from "./fixtures/lockedDependencies";
 import { realExec } from "../workflows/provision";
 import { prepareWorktreeDependencies } from "./worktreeDependencies";
-import { prepareLockedDependencies } from "./lockedDependencies";
+import { DEPENDENCY_WRITER_WAIT_MS, prepareLockedDependencies } from "./lockedDependencies";
 
 async function resumedLane(f: Awaited<ReturnType<typeof lockedFixture>>, h: ReturnType<typeof harness>) {
   const pipeline = await create(h.ports, [
@@ -205,6 +205,90 @@ test.each(["writer wait", "link commit"] as const)("pause supersedes a real acti
     clearTimeout(deadline);
     release?.(); proceed.resolve(); restore?.();
     await ticking?.catch(() => {});
+    if (previous === undefined) delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; else process.env.LLV_PIPELINE_ACTIVATION_DRAIN = previous;
+    savePipelines([]); f.close();
+  }
+}, 30_000);
+
+const WRITER_WAIT_DETAIL = "stage spawn deferred: waiting for another lane's dependency preparation to release the repository writer fence";
+
+async function laneBehindHeldWriter() {
+  const f = await lockedFixture();
+  const h = harness();
+  const pipeline = await resumedLane(f, h);
+  const warm = await f.addWorktree("cached");
+  await prepareLockedDependencies(warm);
+  savePipelines([pipeline]);
+  h.ports.exec = realExec;
+  const running = () => loadPipelines().find(row => row.id === pipeline.id)!;
+  return { f, h, pipeline, warm, running, local: path.join(pipeline.worktreeDir, "node_modules") };
+}
+
+test("an activation that finds another lane's dependency writer gives up its turn and launches once the writer releases", async () => {
+  const previous = process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
+  process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
+  const lane = await laneBehindHeldWriter();
+  const { f, h, pipeline, warm, running, local } = lane;
+  let release: (() => void) | undefined;
+  try {
+    release = f.holdWriter();
+    // The activation drain runs lanes one after another. Before this change
+    // it waited here for the whole 180-second budget, holding every lane.
+    const started = performance.now();
+    await tickPipelines([], h.ports);
+    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(h.spawnInputs).toHaveLength(0);
+    expect(fs.existsSync(local)).toBe(false);
+    const first = running().runs[0]!.attempts[0]!.activation?.dependencyWriterWait;
+    expect(first).toBeDefined();
+    expect(running().stateDetail).toBe(`${WRITER_WAIT_DETAIL}; retry at ${first!.retryAfter}`);
+
+    h.advanceWallClock(10_000);
+    await tickPipelines([], h.ports);
+    const second = running().runs[0]!.attempts[0]!.activation?.dependencyWriterWait;
+    expect(h.spawnInputs).toHaveLength(0);
+    expect(second?.since).toBe(first!.since);
+    expect(Date.parse(second!.retryAfter)).toBeGreaterThan(Date.parse(first!.retryAfter));
+
+    release();
+    h.advanceWallClock(10_000);
+    await tickPipelines([], h.ports);
+    expect(h.spawnInputs.map(input => input.clientAttemptId)).toEqual([`pipeline_${pipeline.id}_build_1`]);
+    expect(fs.realpathSync(local)).toBe(fs.realpathSync(path.join(warm, "node_modules")));
+    const attempts = running().runs[0]!.attempts;
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ n: 1, spawnCalls: 1, state: "running", error: null });
+    expect(attempts[0]!.activation?.dependencyWriterWait).toBeUndefined();
+  } finally {
+    release?.();
+    if (previous === undefined) delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; else process.env.LLV_PIPELINE_ACTIVATION_DRAIN = previous;
+    savePipelines([]); f.close();
+  }
+}, 30_000);
+
+test("a dependency writer wait keeps its bound across a reload and then stops with the wait as its reason", async () => {
+  const previous = process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
+  process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
+  const { f, h, running, local } = await laneBehindHeldWriter();
+  let release: (() => void) | undefined;
+  try {
+    release = f.holdWriter();
+    await tickPipelines([], h.ports);
+    const wait = running().runs[0]!.attempts[0]!.activation!.dependencyWriterWait!;
+    // Only the persisted record carries the wait into the next controller.
+    const stored = loadPipelines();
+    stored[0]!.runs[0]!.attempts[0]!.activation!.dependencyWriterWait = {
+      since: new Date(Date.parse(wait.retryAfter) - DEPENDENCY_WRITER_WAIT_MS - 60_000).toISOString(), retryAfter: wait.retryAfter };
+    savePipelines(stored);
+    h.advanceWallClock(10_000);
+    await tickPipelines([], h.ports);
+    expect(h.spawnInputs).toHaveLength(0);
+    expect(fs.existsSync(local)).toBe(false);
+    const stopped = running();
+    expect(stopped.stateDetail).toMatch(/held the repository writer fence for 2[12] min, beyond the wait bound; retry-stage after it finishes/);
+    expect(stopped.runs[0]!.attempts[0]!.state).not.toBe("running");
+  } finally {
+    release?.();
     if (previous === undefined) delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; else process.env.LLV_PIPELINE_ACTIVATION_DRAIN = previous;
     savePipelines([]); f.close();
   }
