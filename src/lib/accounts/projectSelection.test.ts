@@ -656,6 +656,19 @@ test("a primary past its reserve hands unpinned work to the fallback binding", (
     .toMatchObject({ kind: "exhausted", reserve: { accountIds: [RESERVED, SPARE] } });
 });
 
+test("a reserved primary cannot displace the only available recovery target over its project ceiling", () => {
+  const observations = [codexWeekly(RESERVED, 88), codexWeekly(SPARE, 96)];
+  const rows = [codexRow(RESERVED), codexRow(SPARE, { fallback: true })];
+  for (const blocks of [true, false]) {
+    const reserves = held(reserveStatus(RESERVED, blocks));
+    const input = codexInput(observations, rows);
+    const expected = blocks ? { kind: "available", accountId: SPARE } : { kind: "unavailable" };
+    expect(selectProjectAccount({ ...input, reserves, requestedId: SPARE, requireCapacity: true })).toMatchObject(expected);
+    expect(admitAutomaticAccountTarget({ ...input, reserves, targetId: SPARE })).toMatchObject(expected);
+    expect(selectProjectAccount({ ...input, reserves })).toMatchObject({ kind: "available", accountId: blocks ? SPARE : RESERVED });
+  }
+});
+
 test("seat rotation never ranks an account past its reserve", () => {
   const fresh = (accountId: string, used: number) => {
     const sample = codexWeekly(accountId, used);

@@ -288,7 +288,7 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   if (requestedId && over.has(requestedId)
     && accountQuotaVerdict([...input.observations], requestedId, now, input.model).capacity !== "exhausted"
     && permitted.some(account => account.id !== requestedId
-    && !unavailable.has(account.id) && !over.has(account.id)
+    && !unavailable.has(account.id) && !over.has(account.id) && !reserves.get(account.id)?.blocks
     && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], account.id, now, input.model).capacity))) {
     return { kind: "unavailable", allowedAccountIds: allowed ?? permitted.map(account => account.id) };
   }
@@ -366,7 +366,11 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   if (guarded) return { kind: "exhausted", ...guarded, allowedAccountIds: allowed ?? [targetId] };
   /* An automatic move onto an account past the operator's reserve parks this
      work with the reason, bound project or not. */
-  const targetReserve = reservesFor({ ...input, accounts: [{ id: targetId, authPresent: true }] }, input.now ?? Date.now()).get(targetId);
+  const now = input.now ?? Date.now();
+  // The target and its alternatives must use the same reserve snapshot.
+  const reserves = input.reserves ?? accountReserveStatuses(input.engine,
+    [...new Set([targetId, ...allowed ?? []])], input.observations, now, input.model);
+  const targetReserve = reserves.get(targetId);
   if (targetReserve?.blocks) return reserveRefusal([targetReserve], allowed ?? [targetId]);
   if (allowed === null) {
     /* An unbound migration already names its target. Preserve its historical
@@ -378,16 +382,15 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   }
   /* A target over its weekly ceiling parks only while another allowed account
      is under its own; when all are over, the move goes ahead as capacity says. */
-  const now = input.now ?? Date.now();
   const ceilingOf = (id: string) => effectiveCeiling(input.bindings, input.project, input.engine, id);
   const overCeiling = (id: string) => ceilingBreach(input.observations.find(item => item.accountId === id), ceilingOf(id), now, input.model);
-  if (overCeiling(targetId) && allowed.some(id => id !== targetId && !overCeiling(id)
+  if (overCeiling(targetId) && allowed.some(id => id !== targetId && !reserves.get(id)?.blocks && !overCeiling(id)
     && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], id, now, input.model).capacity))) {
     return { kind: "unavailable", allowedAccountIds: allowed };
   }
   const fallbackIds = fallbackAccountIdsForProject(input.project, input.engine, input.bindings);
   if (fallbackIds.includes(targetId)) {
-    const primary = selectProjectAccount({ ...input,
+    const primary = selectProjectAccount({ ...input, now, reserves,
       accounts: allowed.filter(id => !fallbackIds.includes(id)).map(id => ({ id, authPresent: true })) });
     if (primary.kind === "available") return { kind: "unavailable", allowedAccountIds: allowed };
   }
