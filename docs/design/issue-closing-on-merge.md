@@ -114,10 +114,15 @@ The set is the union of four sources:
    ignored.
 3. **A predecessor's links (new).** Some lanes continue another lane's work:
    - a lane created with `refreshOf`;
-   - a lane whose title leads with a PR number that the cache maps, through
-     `lanePullRequest`, to a hot lane sharing one of its tasks.
+   - a lane whose title references a PR recorded by an earlier lane sharing
+     one of its tasks, including an archived lane. A sole explicitly attached
+     PR can supply that record;
+   - a new owner of a delivery branch, when its previous lane shares a task
+     or owns the same pull request. When the title also matches that PR,
+     the previous branch owner supplies the inherited links.
 
-   Such a lane copies that lane's issue links, `part` markers included.
+   A successor copies those issue links with partial delivery intent. It can
+   explicitly mark full delivery for each issue it completes.
 4. **Issue links stored on the lane's tasks.** These are read at settlement, so a
    link added while the lane runs still counts.
 
@@ -153,13 +158,22 @@ title was the only place the reported lanes named their issue.
 **Marking.** Partial marking is API-only. `pipeline_action attach-link` takes
 `part: boolean`:
 
-- `true` sets the marker and `false` clears it;
-- leaving it out keeps the current value.
+- `true` marks partial delivery. `false` authorizes closure when the lane lands.
+- Omission preserves the stored value.
 
-The marker is stored as `StoredWorkLink.part?: true`, and only on lane records.
-To mark an issue inherited from a task, attach it to the lane with
-`part: true`. `editStoredWorkLinks` compares the existing marker and reports
-a change when it is set or cleared.
+Both values are stored on lane links. At settlement, a successor defaults to
+partial for unmarked links from its lane and tasks, including links stored before
+the change. The sweep uses a refresh reference, a delivery ownership epoch above
+one, or an earlier same-task lane with a recorded PR matching the title's
+repository and number. A reference to the current lane's own PR supplies no
+predecessor evidence.
+When several lanes claim the same PR on the same delivery branch, a higher
+ownership epoch taken by the verified landing time supersedes the earlier
+lane's delivery. The sweep includes archived ownership records and uses the
+carrier's confirmed merge time where applicable. When only ancestry proves
+arrival on the default branch, the sweep also fences the earlier lane against
+claims made by the time it observed that proof. The earlier lane records a
+final `skipped` outcome without an issue write.
 
 **On landing.** The step posts `Part of this issue landed in #P: <PR title>.`
 and leaves the issue open. If the PR's own closing reference closed the issue,

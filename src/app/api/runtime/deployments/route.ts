@@ -196,6 +196,12 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       });
       return NextResponse.json(receipt, { status: receipt.state === "accepted" ? 202 : 409 });
     }
+    if (body.approvedRevision !== undefined && body.reconcileOnly !== true
+      && !await service.updateGrantMayReplayOrAdmit(body.approvedRevision as string, body.idempotencyKey)) {
+      return NextResponse.json({ error: "the approved revision is no longer the newest verified update", code: "deploy_revision_refused",
+        outcome: "not-executed", evidence: "not-admitted", retryable: false }, { status: 422 });
+    }
+    authorize();
     const receipt = await requestViewerDeployment({ ...target, idempotencyKey: body.idempotencyKey, ...(body.reconcileOnly === true ? { reconcileOnly: true } : {}) }, authorize);
     await recordSeatDeploymentAdmission(body.idempotencyKey, receipt).catch(error => {
       console.error("[deploy admission] could not record the seat wake", error);

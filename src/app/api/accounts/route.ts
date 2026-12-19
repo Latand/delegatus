@@ -166,7 +166,8 @@ export async function GET() {
   const claudeNextChosen = selectNext("claude", claudeAccountList);
   const codexLogins = managedCodexRuntime().peekLogins(codexAccountList);
   const codexAccounts = codexAccountList.map((account) => {
-    const authenticated = liveFreshObservation(codexObservations[account.id], now);
+    const projection = accountProjection(codexObservations[account.id], account.authPresent, now);
+    const authenticated = projection.auth.state === "authenticated";
     const login = codexLogins.get(account.id) ?? { state: "idle" as const, attemptState: null, deviceAuth: null };
     const compatibilityPending = Boolean(account.loginPane && !authenticated);
     return {
@@ -182,7 +183,7 @@ export async function GET() {
       deviceAuth: login.deviceAuth,
       loginReason: authenticated || compatibilityPending ? null : login.reason ?? null,
       ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, projectDisplayNames) } : {}),
-      ...accountProjection(codexObservations[account.id], account.authPresent, now),
+      ...projection,
     };
   });
   const claudeLogins = claudeLoginSupervisor.forAccounts(claudeAccountList.map((account) => account.id));
@@ -193,7 +194,7 @@ export async function GET() {
     const providerObservation = claudeObservations[account.id];
     const credentialChangedAt = account.provider ? providerCredentialChangedAt(account.home) : null;
     const providerObservedNow = currentObservation(providerObservation, now)
-      && (credentialChangedAt === null || Date.parse(providerObservation!.authCheckedAt) > credentialChangedAt);
+      && (credentialChangedAt === null || Date.parse(providerObservation?.authCheckedAt ?? "") > credentialChangedAt);
     const messages = account.provider && providerHeadersSafe ? readProviderMessageHealth(account.home) : null;
     const providerAuthState = !account.authPresent || !providerHeadersSafe ? "error"
       : messages ? messages.state

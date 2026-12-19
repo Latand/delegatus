@@ -125,6 +125,7 @@ export function isRuntimeHostTransportFailure(error: unknown): boolean {
 export type RuntimeEffectPage = { version: string; unchanged: true } | { version?: string; effects: RuntimePendingEffect[] };
 
 export interface RuntimeReadOptions { timeoutMs?: number; signal?: AbortSignal }
+export interface RuntimeWriteOptions extends RuntimeReadOptions { authorizeBeforeWrite?: () => void }
 
 /** Read cancellation never changes mutation transport semantics. All issued
     reads close their socket before the release's startup barrier can settle. */
@@ -192,7 +193,7 @@ export interface RuntimeHostClient {
     operationId: string,
     status: Exclude<RuntimeReceiptStatus, "pending">,
     details?: RuntimeTransitionDetails,
-    options?: RuntimeTransitionOptions,
+    options?: RuntimeTransitionOptions & RuntimeWriteOptions,
   ): Promise<RuntimeOperationResult>;
   /** Releases the retention a terminal transition took out under
       `awaitProjection` (#1612), once its outcome is in the durable delivery
@@ -367,19 +368,21 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     operationId: string,
     status: Exclude<RuntimeReceiptStatus, "pending">,
     details?: RuntimeTransitionDetails,
-    options: RuntimeTransitionOptions = {},
+    options: RuntimeTransitionOptions & RuntimeWriteOptions = {},
   ): Promise<RuntimeOperationResult> {
     return this.call(options.confirmedDelivery ? "operation-confirm-delivery"
-      : options.requirePristineAdmission ? "operation-transition-pristine" : "operation-transition", {
+      : options.preserveOnWriterReplacement ? "operation-transition-pristine-recipient"
+        : options.requirePristineAdmission ? "operation-transition-pristine" : "operation-transition", {
       operationId,
       status,
       ...(details ? { details } : {}),
       ...(options.fromStatuses ? { fromStatuses: [...options.fromStatuses] } : {}),
       ...(options.requirePristineAdmission ? { requirePristineAdmission: true } : {}),
+      ...(options.preserveOnWriterReplacement ? { preserveOnWriterReplacement: true } : {}),
       ...(options.retirementClaim ? { retirementClaim: options.retirementClaim } : {}),
       ...(options.awaitProjection ? { awaitProjection: true } : {}),
       ...(options.confirmedDelivery ? { confirmedDelivery: true } : {}),
-    }) as Promise<RuntimeOperationResult>;
+    }, options.timeoutMs ?? this.timeoutMs, options.signal, false, options.authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
   }
   acknowledgeTerminalProjection(operationIds: readonly string[]): Promise<number> {
     return this.call("operation-projection-ack", { operationIds: [...operationIds] }) as Promise<number>;

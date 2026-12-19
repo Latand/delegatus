@@ -39,9 +39,10 @@ export interface NativeQueueExecutorPort {
   binding(conversationId: string): NativeQueueBinding | null;
   writerClaim?(conversationId: string): string | null;
   /** Synchronous account admission after journal/health waits. Cleanup stays available. */
-  authorizeDispatch?(conversationId: string): void;
+  authorizeDispatch?(conversationId: string, operationId: string, origin?: NativeQueueCommand["origin"]): void;
+  dispatchRefused?(conversationId: string, operationId: string, reason: string): Promise<void>;
   /** Revocable work must stay in our journal until an idle, guarded turn start. */
-  requiresDispatchGuard?(conversationId: string): boolean;
+  requiresDispatchGuard?(conversationId: string, origin?: NativeQueueCommand["origin"]): boolean;
   /** Registry evidence of a succession from this predecessor's generation chain. */
   succession?(conversationId: string, binding: NativeQueueBinding, admittedAt?: string):
     | { status: "pending" }
@@ -173,8 +174,8 @@ export class NativeQueueExecutor {
         return current;
       };
       const currentHealth = assertCurrent();
-      if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId) && !currentHealth.idle) {
-        this.port.authorizeDispatch?.(command.conversationId);
+      if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin) && !currentHealth.idle) {
+        this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
         note("awaiting-turn", "waiting for the current turn to finish");
         return false;
       }
@@ -198,8 +199,8 @@ export class NativeQueueExecutor {
       await transition({ phase: "prepared", input, ...(rebinding ? { binding } : {}) });
       prepared = true;
       const dispatchHealth = assertCurrent();
-      if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId);
-      const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId);
+      if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
+      const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin);
       if (guardedAdd && !dispatchHealth.idle) {
         await transition({ phase: "deferred", reason: "waiting for guarded idle dispatch" });
         return false;
@@ -208,8 +209,8 @@ export class NativeQueueExecutor {
       const authorizeWrite = () => {
         try {
           const current = assertCurrent();
-          if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId);
-          if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId))) {
+          if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
+          if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin))) {
             throw new StructuredDispatchDeferredError("native queue requires guarded idle dispatch");
           }
         } catch (error) {
@@ -295,9 +296,11 @@ export class NativeQueueExecutor {
         if (recovered && recovered.mutationOperationId !== command.operationId) return;
       }
       const refused = error instanceof NativeQueueProtocolRefusal || error instanceof NativeQueueNotSubmittedError || error instanceof StructuredSendRefusedError;
-      await transition({ phase: refused || !actuated ? "refused" : "uncertain",
-        reason: refused || !actuated ? (error instanceof Error ? error.message : String(error)).slice(0, 240)
-          : "native queue mutation outcome is unknown; no mutation was retried" });
+      const reason = refused || !actuated ? (error instanceof Error ? error.message : String(error)).slice(0, 240)
+        : "native queue mutation outcome is unknown; no mutation was retried";
+      await transition({ phase: refused || !actuated ? "refused" : "uncertain", reason });
+      if (!actuated && error instanceof StructuredSendRefusedError)
+        await this.port.dispatchRefused?.(command.conversationId, entry?.entryId ?? command.operationId, reason);
     }
   }
 

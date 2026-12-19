@@ -1,6 +1,6 @@
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
 import { runHeadlessClaudeOnce } from "@/lib/agent/claudeHeadless";
-import { readClaudeCredentials } from "@/lib/accounts/claudeCredentials";
+import { readClaudeCredentialsAsync } from "@/lib/accounts/claudeCredentials";
 import { paidCredits } from "@/lib/accounts/creditGuard";
 import { claudeTierDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import fs from "node:fs";
@@ -617,7 +617,7 @@ export async function fetchClaudeLimits(
     if (cli.status === "done" && terminal?.subtype === "success" && terminal.is_error !== true && terminal.local_command === "usage" && terminal.num_turns === 0) {
       const data = claudeCliWindows(cli.records, clock());
       if (data) {
-        const metadata = readClaudeCredentials(home);
+        const metadata = await readClaudeCredentialsAsync(home);
         const oauth = metadata.state === "present" ? metadata.document.claudeAiOauth : undefined;
         return { data: { ...data, ...claudePlan(oauth) }, reason: null, source: "live" };
       }
@@ -626,7 +626,7 @@ export async function fetchClaudeLimits(
   if (!subscriptionApiConsent().enabled) return { data: null, reason: "Claude CLI limits unavailable; direct subscription API calls are off", source: "unavailable" };
   // Read after the CLI wait: it may have refreshed or rotated credentials.
   // These values remain in this server closure and never reach a child argv.
-  const credentials = readClaudeCredentials(path.dirname(credentialsPath));
+  const credentials = await readClaudeCredentialsAsync(path.dirname(credentialsPath));
   if (credentials.state !== "present") {
     return { data: null, reason: credentials.state === "absent" ? "credentials absent" : "credential store unavailable", source: "unavailable" };
   }

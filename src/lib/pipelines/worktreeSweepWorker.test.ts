@@ -1045,6 +1045,35 @@ test("caps and crashes back off, deferrals and a lost release do not", () => bac
   expect(passState("temporary-data").last).toMatchObject({ outcome: "failed" });
 }));
 
+test("an error thrown by another bundled copy of the sweep errors is classified the same", () => backoffState(async () => {
+  // The production server bundles sweepWalkAdmission once per Next layer and
+  // keeps one worker on globalThis, so the class that threw is often not the
+  // class a catch compares against. A query specifier loads a second copy.
+  const specifier: string = "./sweepWalkAdmission.ts?bundled-copy";
+  const copy = await import(specifier) as typeof import("./sweepWalkAdmission");
+  expect(copy.SweepWalkDeferred).not.toBe(SweepWalkDeferred);
+  expect(new copy.SweepWalkDeferred("memory")).toBeInstanceOf(SweepWalkDeferred);
+  expect(new SweepWalkDeferred("memory")).toBeInstanceOf(copy.SweepWalkDeferred);
+  expect(new copy.SweepMemoryCapExceeded("temp sweep", 1, 1)).toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(new copy.SweepTimeCapExceeded("late")).toBeInstanceOf(SweepTimeCapExceeded);
+  expect(new copy.SweepWalkDeferred("memory")).not.toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(new Error("cleanup walk deferred (memory)")).not.toBeInstanceOf(SweepWalkDeferred);
+  const at = Date.UTC(2026, 11, 16, 16);
+  const run = (error: unknown, kind: "temp" | "worktrees", now = at) => scheduledSweep(kind,
+    () => Promise.reject(error), { tally: () => null, waiting: () => null, now: () => now, ownsRelease: () => true }).catch(() => null);
+  // A memory deferral from the other copy is a deferral, not a failed pass.
+  await run(new copy.SweepWalkDeferred("memory"), "worktrees");
+  expect(passState("worktrees")).toMatchObject({ last: null, failures: 0, notBefore: null, waiting: { reason: "memory" } });
+  // An RSS cap from the other copy is a memory cap, and repeated caps wait one interval, never a day.
+  await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp");
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + HOUR, last: { outcome: "memory-cap" } });
+  for (let failure = 2; failure <= 5; failure++) {
+    const now = at + (failure - 1) * HOUR;
+    await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp", now);
+    expect(passState("temp")).toMatchObject({ failures: failure, notBefore: now + HOUR });
+  }
+}));
+
 test("a long-running Viewer's deadline reaches a young helper as the same window", async () => {
   const { root, env } = productionFixture();
   const preload = path.join(root, "window-preload.ts"), seen = path.join(root, "window");
@@ -1080,6 +1109,11 @@ test("a long-running Viewer's deadline reaches a young helper as the same window
 test("a worktree pass tallies across its slices and attempt ticks count every removal path", () => {
   const slice = (removed: number, errors: number, complete: boolean, visited = 1) => ({ removed: Array(removed).fill({}), trimmed: [],
     errors: Array(errors).fill("e"), progress: { complete, visited } }) as unknown as Parameters<typeof worktreePassTally>[0];
+  expect(worktreePassTally({ ...slice(5, 0, true), mode: "dry-run" })).toEqual({ removed: 0, errors: 0 });
+  const resumed = slice(1, 0, true);
+  resumed.progress!.pass = { startedAt: new Date().toISOString(), slices: 3, visited: 12, discoveryMs: 0,
+    freedBytes: 1024, removedCount: 3, errorCount: 1 };
+  expect(worktreePassTally(resumed)).toEqual({ removed: 3, errors: 1 });
   expect(worktreePassTally(slice(0, 2, false))).toBeNull();
   expect(worktreePassTally(slice(1, 1, true))).toEqual({ removed: 1, errors: 3 });
   // A slice that visited nothing ends the continuation, so its tally is final.
