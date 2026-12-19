@@ -35,6 +35,12 @@ function fixture(tasks: BoardTask[]) {
 function diagnostics() {
   return fs.readdirSync(statePath("task-export-rejections")).map(name => JSON.parse(fs.readFileSync(path.join(statePath("task-export-rejections"), name), "utf8")));
 }
+/** The malformed-row warnings out of a console.warn spy. Store diagnostics
+ * such as a `[blocking-wait]` line for a slow SQLite connection share the
+ * channel and appear only under load, so exact counts read this subset. */
+function rejectionWarnings(warning: { mock: { calls: unknown[][] } }) {
+  return warning.mock.calls.filter(call => call[0] === "[links] skipped malformed task export row");
+}
 afterEach(() => {
   if (original === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = original;
   setSystemTime();
@@ -67,7 +73,7 @@ test("scan and log skip the legacy quarantine stub and preserve valid withheld r
     }
     readScanPage("", f.filter);
     expect(diagnostics()).toEqual([{ key: `t:${legacyId}`, field: "row" }]);
-    expect(warning.mock.calls).toEqual([["[links] skipped malformed task export row", { key: `t:${legacyId}`, field: "row" }]]);
+    expect(rejectionWarnings(warning)).toEqual([["[links] skipped malformed task export row", { key: `t:${legacyId}`, field: "row" }]]);
     expect(readLogPage(log.cursor, f.filter)).toMatchObject({ kind: "page", rows: [], more: false });
   } finally { warning.mockRestore(); }
 });
@@ -164,7 +170,10 @@ test("scan checkpoints an all-rejected task window and reaches the next valid ta
     expect(first.rows).toEqual([]);
     expect(first.next).toMatch(/^t:[0-9a-f-]{36}$/);
     const modulePath = path.join(import.meta.dir, "taskFeed.ts");
-    const program = `const { readScanPage } = await import(${JSON.stringify(modulePath)});
+    // The child shares the parent's frozen clock: on the real one the stored
+    // checkpoint is past its 30-day lifetime and the scan restarts.
+    const program = `Date.now = () => ${Date.now()};
+      const { readScanPage } = await import(${JSON.stringify(modulePath)});
       const filter = ${JSON.stringify({ ...f.filter, projects: [project] })};
       filter.projects = new Set(filter.projects);
       console.log(JSON.stringify(readScanPage(${JSON.stringify(first.next)}, filter)));`;
@@ -174,7 +183,7 @@ test("scan checkpoints an all-rejected task window and reaches the next valid ta
     const second = JSON.parse(stdout) as ReturnType<typeof readScanPage>;
     expect(second.rows.map(decodeWireRow).map(row => row.id)).toEqual([expected.id]);
     expect(second.next).toBeNull();
-    expect(warning).toHaveBeenCalledTimes(2_048);
+    expect(rejectionWarnings(warning)).toHaveLength(2_048);
   } finally { warning.mockRestore(); }
 });
 
@@ -194,7 +203,7 @@ test("log checkpoints an all-rejected long-key window and reaches the next valid
     if (second.kind !== "page") throw new Error("expected a log page");
     expect(second.rows.map(decodeWireRow).map(row => row.id)).toEqual([expected.id]);
     expect(second.more).toBe(false);
-    expect(warning).toHaveBeenCalledTimes(4_000);
+    expect(rejectionWarnings(warning)).toHaveLength(4_000);
     setSystemTime(new Date(Date.parse(at) + 31 * 24 * 60 * 60 * 1_000));
     expect(readLogPage(first.cursor, f.filter)).toEqual({ kind: "resync" });
   } finally { warning.mockRestore(); }
@@ -218,7 +227,7 @@ test("scan checkpoints rejected tombstones at the work limit", () => {
     const second = readScanPage(first.next!, f.filter);
     expect(second.rows).toEqual([{ id: validId, project, gone }]);
     expect(second.next).toBeNull();
-    expect(warning).toHaveBeenCalledTimes(2_048);
+    expect(rejectionWarnings(warning)).toHaveLength(2_048);
   } finally { warning.mockRestore(); }
 });
 
@@ -243,7 +252,7 @@ test("log checkpoints an all-rejected tombstone window and reaches the next vali
     if (second.kind !== "page") throw new Error("expected a log page");
     expect(second.rows).toEqual([{ id: validId, project, gone }]);
     expect(second.more).toBe(false);
-    expect(warning).toHaveBeenCalledTimes(4_000);
+    expect(rejectionWarnings(warning)).toHaveLength(4_000);
   } finally { warning.mockRestore(); }
 });
 
