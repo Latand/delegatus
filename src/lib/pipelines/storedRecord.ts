@@ -416,6 +416,7 @@ function isRestoreContinuation(value: unknown): boolean {
   return ["cutAt", "requestedAt", "deadline"].every(key => timestamp(record[key]))
     && ["conversationId", "transcriptPath"].every(key => typeof record[key] === "string" && record[key].length > 0)
     && (record.acceptedAt === undefined || timestamp(record.acceptedAt))
+    && (record.orphanStopAt === undefined || timestamp(record.orphanStopAt))
     && (record.promptBoundary === null || Number.isSafeInteger(record.promptBoundary) && Number(record.promptBoundary) >= 0)
     && Number.isSafeInteger(record.count) && Number(record.count) >= 1 && Number(record.count) <= 3
     && typeof record.clientMessageId === "string" && record.clientMessageId.length > 0 && record.clientMessageId.length <= 300;

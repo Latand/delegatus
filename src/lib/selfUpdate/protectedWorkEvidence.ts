@@ -4,7 +4,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
-import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
+import { restartCutEvidenceUnresolved, restartCutRecognitionComplete } from "@/lib/runtime/restartCutHold";
 import { structuredStartupAxis } from "@/lib/runtime/startupStatus";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
@@ -49,7 +49,10 @@ const durable: EvidencePorts = {
       && entry.claimEpoch > row.claimEpoch && host.writerClaimEpoch === entry.claimEpoch
       && sameRecordedProcessIdentity(host.process, row.process);
   },
-  recognitionComplete: key => structuredStartupAxis() === "ready" && !restartCutEvidenceUnresolved(key),
+  // Recognition finishes long before the startup pass reads ready on a large
+  // install; waiting for ready left every watched row owed past the deadline.
+  recognitionComplete: key => (restartCutRecognitionComplete() || structuredStartupAxis() === "ready")
+    && !restartCutEvidenceUnresolved(key),
 };
 
 function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
