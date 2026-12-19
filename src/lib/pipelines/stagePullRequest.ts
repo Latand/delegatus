@@ -160,6 +160,22 @@ async function inspectRepositoryText(part: "title" | "body", file: string, gate:
     elapsedMs, budgetMs: INSPECTION_BUDGET_MS, inputs, stderrTail: await diagnosticTail(checked.stderr) })}` };
 }
 
+/** The stage's newest own commit message without its trailer block, when it
+ * passes the static publication check; otherwise empty for the neutral body. */
+async function commitSummary(pipeline: Pipeline, head: string, exec: ExecPort): Promise<string> {
+  if (!/^[0-9a-f]{40}$/i.test(head)) return "";
+  const base = /^[0-9a-f]{40}$/i.test(pipeline.baseRef) && pipeline.baseRef !== head ? [`^${pipeline.baseRef}`] : [];
+  try {
+    const log = await exec("git", ["log", "-1", "--no-merges", "--format=%B", head, ...base, "--"],
+      pipeline.worktreeDir, undefined, { timeoutMs: 5_000 });
+    if (log.code !== 0) return "";
+    const paragraphs = log.stdout.trim().split(/\n[ \t]*\n/);
+    const trailers = paragraphs.length > 1 && paragraphs.at(-1)!.split("\n").every(line => /^[A-Za-z][A-Za-z0-9-]*: \S/.test(line));
+    const message = (trailers ? paragraphs.slice(0, -1) : paragraphs).join("\n\n").trim();
+    return message && (await inspectPullRequestText("body", publicationSummary(message))).ok ? message : "";
+  } catch { return ""; }
+}
+
 const HEAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 14_000];
 const HEAD_RETRY_BUDGET_MS = 30_000;
 type HeadRetryTiming = { now(): number; sleep(ms: number): Promise<void> };
@@ -390,9 +406,13 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     if (number !== null && attempt.pullRequestInspection) attempt.error = attempt.pullRequestInspection.detail;
     if (number === null || refresh) {
       const producer = stagePullRequestProducer(pipeline, attempt);
-      const rawSummary = producer.report?.summary?.trim() || producer.output?.trim() || "";
+      const resultOnly = refresh || producer.activatedBy?.edge === "fail";
+      // The final message is internal transcript prose; a lost report falls
+      // back to the published commit's own message, then to a neutral body.
+      const rawSummary = producer.report?.summary?.trim()
+        || (resultOnly ? "" : await commitSummary(pipeline, acceptedHead, exec));
       const rawResult = publicResult(producer);
-      const summary = refresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
+      const summary = resultOnly ? rawResult : rawSummary;
       const result = publicationSummary(rawResult);
       const update = `${RESULT_START}\n## Latest pipeline result\n\nHead: \`${acceptedHead}\`\n\n`
         + (recheck ? result : `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${result}`)

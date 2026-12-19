@@ -19297,11 +19297,14 @@ async function applyPipelinePatch(
         + (attempt?.publicationRepair ? publicationRepairDeliveryDetail(attempt.publicationRepair) : ""), status: 409 };
       if (stage && attempt?.publicationTextRepair && !attempt.pullRequestInspection) {
         const repair = attempt.publicationTextRepair;
-        if (repair.part === "body") {
+        // A producer without a stored report has no summary to rewrite: the
+        // retried body comes from its commit (stagePullRequest.ts commitSummary).
+        const reported = summaryRewriteWorker(pipeline, attempt)?.report;
+        if (repair.part === "body" && reported?.summary?.trim()) {
           // Keep the cumulative round for idempotency; renew a two-turn window.
           repair.maxRounds = repair.rounds + SUMMARY_REWRITE_LIMIT;
           repair.state = "pending";
-          repair.reportSeq = summaryRewriteWorker(pipeline, attempt)?.report?.seq ?? null;
+          repair.reportSeq = reported.seq ?? null;
           repair.requestedAt = ports.now();
           repair.rounds++;
           delete repair.delivered; delete repair.answeredAt;
@@ -19309,7 +19312,7 @@ async function applyPipelinePatch(
         attempt.state = "passed";
         pipeline.state = "running";
         pipeline.pausedState = null;
-        pipeline.stateDetail = `${repair.detail}; summary rewrite retry pending`;
+        pipeline.stateDetail = `${repair.detail}; ${repair.state === "pending" ? "summary rewrite retry pending" : "pull request retry pending"}`;
         await persist(); requestPipelineTick();
         return { pipeline };
       }
