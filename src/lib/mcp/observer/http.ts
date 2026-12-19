@@ -4,26 +4,40 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 
 import { PRODUCT_NAME } from "@/lib/brand";
-import { OBSERVER_CALLS_PER_MINUTE, oauthNotFound, oauthOrigin, withOAuthCors } from "@/lib/oauth/config";
-import { oauthNow, verifyObserverBearer } from "@/lib/oauth/server";
+import { MANAGE_CALLS_PER_MINUTE, MANAGE_SCOPE, OBSERVER_CALLS_PER_MINUTE, oauthNotFound, oauthOrigin, observerResource, scopeIncludes, withOAuthCors } from "@/lib/oauth/config";
+import { insufficientScope, oauthNow, verifyObserverBearer } from "@/lib/oauth/server";
+import type { OAuthGrant, OAuthRecords } from "@/lib/team/oauthStore";
+import type { TeamStore } from "@/lib/team/store";
 import { hardenedRedact } from "@/lib/view/compactText";
 
-import { MCP_MAX_REQUEST_BODY_BYTES } from "../inputLimits";
+import { MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS } from "../inputLimits";
+import {
+  isMutatingMcpTool, MCP_HTTP_CLIENT_ID, MCP_TOOL_NAMES, mcpTextResultClient, registerViewerMcpTools, viewerMcpInstructions,
+  type McpToolName, type McpToolResult, type McpToolService,
+} from "../server";
 import { observerPrincipal, productionObserverSources } from "./sources";
 import { callObserverTool, ObserverRefusal, OBSERVER_TOOL_NAMES, type ObserverPrincipal, type ObserverSources, type ObserverToolName } from "./tools";
 
 /*
- * The observer endpoint (docs/design/observer-mcp-oauth.md): ten read-only
- * tools over Streamable HTTP for a person's own MCP client, such as a Claude
- * custom connector. Stateless like `/api/mcp` (src/lib/mcp/http.ts): each POST
- * builds a server and a transport for itself, answers in JSON, and GET and
- * DELETE answer 405.
+ * The external MCP endpoint (docs/design/observer-mcp-oauth.md) for a person's
+ * own MCP client, such as a Claude custom connector, over Streamable HTTP.
+ * Stateless like `/api/mcp` (src/lib/mcp/http.ts): each POST builds a server
+ * and a transport for itself, answers in JSON, and GET and DELETE answer 405.
+ *
+ * A `delegatus.read` grant serves the ten read-only observer tools. A
+ * `delegatus.manage` grant serves those and the whole Delegatus MCP registry
+ * (`registerViewerMcpTools`), through the same tool service `/api/mcp` uses, so
+ * a tool added there appears here. Each call runs as the consenting member
+ * (`McpHttpCaller.oauthMember`): never a conversation or a seat, so tools that
+ * need one answer their own refusal; the owner acts with installation reach
+ * and any other member within their workspaces (`withWorkspaceMcpFence`).
  *
  * Identity is an OAuth access token this Delegatus issued, presented as a
  * bearer, and only on the configured public origin: the runtime host rewrites
  * `Authorization` for a loopback Host, so a bearer read there could be its own.
- * The grant and the member are read again on every POST, and the member's
- * workspace reach decides every project a tool answers about.
+ * The grant and the member are read again on every POST and again before each
+ * Delegatus tool call, and the member's workspace reach decides every project
+ * a tool answers about or acts on.
  */
 
 function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
@@ -31,6 +45,8 @@ function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
 }
 
 const OBSERVER_SERVER_NAME = "delegatus-observer";
+const MANAGE_SERVER_NAME = "delegatus";
+const VIEWER_TOOL_NAMES: ReadonlySet<string> = new Set(MCP_TOOL_NAMES);
 const RATE_WINDOW_MS = 60_000;
 
 const cursor = z.string().max(4096).optional().describe("The nextCursor of the previous page.");
@@ -86,6 +102,8 @@ const TOOLS: Record<ObserverToolName, { description: string; input: z.ZodRawShap
 export interface ObserverHttpDependencies {
   sources: () => ObserverSources;
   principal?: (store: Parameters<typeof observerPrincipal>[0], memberId: string) => ObserverPrincipal;
+  /** The Delegatus tool service a management grant reaches; production shares `/api/mcp`'s. */
+  service?: () => Promise<McpToolService>;
 }
 
 let testDependencies: ObserverHttpDependencies | null = null;
@@ -117,11 +135,26 @@ function redacted<T>(value: T): T {
   return value;
 }
 
-function observerServer(principal: ObserverPrincipal, toolSources: ObserverSources, onCall: (name: string, outcome: "ok" | "refused" | "failed", ms: number) => void): McpServer {
-  const server = new McpServer({ name: OBSERVER_SERVER_NAME, version: "1.0.0" }, {
-    instructions: `${PRODUCT_NAME} observer: read-only views of the board, Legatus, lifecycle events, deployments and pull requests, `
-      + "limited to the projects the person who connected this client can open. Nothing here changes anything.",
-  });
+async function viewerService(): Promise<McpToolService> {
+  if (testDependencies) {
+    if (!testDependencies.service) throw new Error("no tool service in this fixture");
+    return testDependencies.service();
+  }
+  return (await import("../http")).productionService();
+}
+
+function managementInstructions(): string {
+  return `${PRODUCT_NAME}, connected through OAuth: every call acts as the person who approved this connection, with their rights `
+    + "(the owner everywhere, another member in their workspaces). No conversation or orchestrator seat stands behind these calls, "
+    + "so stage and seat tools refuse. Start with list_projects or list_tasks. Mutations take a clientRequestId; repeat the same key to "
+    + `learn what became of a call whose answer was lost.\n\n${viewerMcpInstructions()}`;
+}
+
+function observerServer(principal: ObserverPrincipal, toolSources: ObserverSources, onCall: (name: string, outcome: "ok" | "refused" | "failed", ms: number) => void, manage: boolean): McpServer {
+  const server = new McpServer({ name: manage ? MANAGE_SERVER_NAME : OBSERVER_SERVER_NAME, version: "1.0.0" }, manage
+    ? { instructions: managementInstructions(), maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS }
+    : { instructions: `${PRODUCT_NAME} observer: read-only views of the board, Legatus, lifecycle events, deployments and pull requests, `
+      + "limited to the projects the person who connected this client can open. Nothing here changes anything." });
   for (const name of OBSERVER_TOOL_NAMES) {
     const tool = TOOLS[name];
     server.registerTool(name, {
@@ -145,6 +178,72 @@ function observerServer(principal: ObserverPrincipal, toolSources: ObserverSourc
   return server;
 }
 
+interface ManagedCall {
+  store: TeamStore;
+  records: OAuthRecords;
+  grant: OAuthGrant;
+  origin: string;
+}
+
+/** The grant and member again, for one tool call: a disconnect, a removal or a
+    lapse between the calls of one batch ends the next call. */
+function grantStillManages({ store, records, grant, origin }: ManagedCall): string | null {
+  const now = oauthNow();
+  const current = records.grant(grant.id);
+  if (!current || current.revokedAt !== null || current.expiresAt <= now || current.resource !== observerResource(origin)) return "the connection was revoked or has expired";
+  if (!scopeIncludes(current.scope, MANAGE_SCOPE)) return `this connection does not carry ${MANAGE_SCOPE}`;
+  if (store.member(current.memberId)?.status !== "active") return "the person who granted access is no longer a member";
+  return null;
+}
+
+/** The project a call names or answers about, for the audit; never another argument. */
+function auditedProject(args: Record<string, unknown>, result: McpToolResult | null): string | null {
+  const named = typeof args.project === "string" ? args.project : result?.ok && typeof result.project === "string" ? result.project : null;
+  return named ? named.slice(0, 200) : null;
+}
+
+/**
+ * The Delegatus tool service as one management grant reaches it: re-checked
+ * before each call, and each call audited with its tool, member, project and
+ * outcome, never its arguments.
+ */
+function managedService(service: McpToolService, call: ManagedCall): McpToolService {
+  const { records, grant } = call;
+  return { async callTool(name, args, context) {
+    const started = performance.now();
+    const mutating = VIEWER_TOOL_NAMES.has(name) && isMutatingMcpTool(name as McpToolName);
+    const audit = (outcome: "ok" | "refused" | "failed", result: McpToolResult | null) => records.audit(mutating ? "mutation" : "call", oauthNow(), {
+      grantId: grant.id, clientId: grant.clientId, memberId: grant.memberId,
+      detail: { tool: name, outcome, ...(mutating ? { project: auditedProject(args, result) } : {}),
+        ...(result && !result.ok ? { code: result.code } : {}), ms: Math.round(performance.now() - started) },
+    });
+    const lapsed = grantStillManages(call);
+    if (lapsed) {
+      const refused: McpToolResult = { ok: false, toolName: name, clientRequestId: typeof args.clientRequestId === "string" ? args.clientRequestId : null,
+        replayed: false, code: "oauth_grant_inactive", error: lapsed, retryable: false };
+      audit("refused", refused);
+      return refused;
+    }
+    let result: McpToolResult;
+    try { result = await service.callTool(name, args, context); }
+    catch (error) {
+      audit("failed", null);
+      throw error;
+    }
+    audit(result.ok ? "ok" : "refused", result);
+    return result;
+  } };
+}
+
+/** The Delegatus tools a read grant names in a tools/call, which it may not call. */
+function managementCalls(messages: Record<string, unknown>[]): string[] {
+  return messages.flatMap((message) => {
+    if (message.method !== "tools/call") return [];
+    const name = (message.params as { name?: unknown } | undefined)?.name;
+    return typeof name === "string" && VIEWER_TOOL_NAMES.has(name) ? [name] : [];
+  });
+}
+
 export async function handleObserverMcpRequest(request: Request): Promise<Response> {
   const origin = oauthOrigin(request);
   if (!origin) return oauthNotFound();
@@ -152,6 +251,7 @@ export async function handleObserverMcpRequest(request: Request): Promise<Respon
   const bearer = verifyObserverBearer(request, origin, now);
   if (!bearer.ok) return bearer.response;
   const { store, records, grant, member, tokenHash } = bearer;
+  const manage = scopeIncludes(grant.scope, MANAGE_SCOPE);
 
   const body = await readRequestBody(request, MCP_MAX_REQUEST_BODY_BYTES);
   if (body.tooLarge) return refusal(413, -32000, requestBodyTooLargeMessage(MCP_MAX_REQUEST_BODY_BYTES));
@@ -159,25 +259,48 @@ export async function handleObserverMcpRequest(request: Request): Promise<Respon
   try { parsed = JSON.parse(body.text); } catch { return refusal(400, -32700, "Parse error: the request body is not JSON."); }
   const messages = jsonRpcMessages(parsed);
 
-  /* Sixty calls a minute per access token, counted in the team store, so a
-     restart or a second Viewer process shares the same budget. Every request
-     message counts; notifications are free. */
+  /* Calls a minute per access token, counted in the team store, so a restart
+     or a second Viewer process shares the same budget. Every request message
+     counts; notifications are free. A management grant gets more, because an
+     agent steering the board reads and writes in parallel bursts. */
+  const perMinute = manage ? MANAGE_CALLS_PER_MINUTE : OBSERVER_CALLS_PER_MINUTE;
   const weight = Math.max(1, messages.filter((message) => message.id !== undefined && message.id !== null).length);
   const calls = records.countCall(tokenHash, now, RATE_WINDOW_MS, weight);
-  if (calls > OBSERVER_CALLS_PER_MINUTE) {
-    if (calls - weight <= OBSERVER_CALLS_PER_MINUTE) records.audit("rate_limited", now, { grantId: grant.id, clientId: grant.clientId, memberId: member.id });
-    return refusal(429, -32000, `Rate limit: at most ${OBSERVER_CALLS_PER_MINUTE} calls a minute per access token.`, { "retry-after": "60" });
+  if (calls > perMinute) {
+    if (calls - weight <= perMinute) records.audit("rate_limited", now, { grantId: grant.id, clientId: grant.clientId, memberId: member.id });
+    return refusal(429, -32000, `Rate limit: at most ${perMinute} calls a minute per access token.`, { "retry-after": "60" });
   }
   records.touchGrant(grant.id, now);
+
+  /* A read grant calling a Delegatus tool is told to connect again for
+     management (RFC 6750 insufficient_scope), before anything runs. */
+  const wanted = manage ? [] : managementCalls(messages);
+  if (wanted.length) {
+    records.audit("call", now, { grantId: grant.id, clientId: grant.clientId, memberId: member.id, detail: { tool: wanted[0], outcome: "refused", code: "insufficient_scope" } });
+    return insufficientScope(origin, `${wanted[0]} needs the ${MANAGE_SCOPE} scope; connect this application again and allow it to act for you`);
+  }
 
   const principal = (testDependencies?.principal ?? observerPrincipal)(store, member.id);
   const server = observerServer(principal, sources(), (name, outcome, ms) => {
     records.audit("call", oauthNow(), { grantId: grant.id, clientId: grant.clientId, memberId: member.id, detail: { tool: name, outcome, ms: Math.round(ms) } });
-  });
+  }, manage);
   try {
+    if (manage) {
+      let service: McpToolService;
+      try { service = await viewerService(); }
+      catch { return refusal(503, -32002, `The ${PRODUCT_NAME} tool service is not available yet; retry the call.`, { "retry-after": "1" }); }
+      registerViewerMcpTools(server, managedService(service, { store, records, grant, origin }), MCP_TOOL_NAMES,
+        mcpTextResultClient(request.headers.get("user-agent")?.split("/", 1)[0]));
+    }
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
     await server.connect(transport);
-    const response = await transport.handleRequest(request, { parsedBody: parsed });
+    const response = await transport.handleRequest(request, {
+      parsedBody: parsed,
+      /* The caller every Delegatus tool resolves: the member behind the grant,
+         with no launch capability, conversation or process to stand for it. */
+      ...(manage ? { authInfo: { token: `oauth:${grant.id}`, clientId: MCP_HTTP_CLIENT_ID, scopes: grant.scope.split(" "),
+        extra: { oauthMember: { memberId: member.id, grantId: grant.id }, cancelSignal: () => request.signal } } } : {}),
+    });
     return withOAuthCors(response);
   } finally {
     await server.close().catch(() => undefined);
