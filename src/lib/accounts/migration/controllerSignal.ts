@@ -13,6 +13,14 @@ export const HELD_DRAIN_PASS_BUDGET_MS = 5_000;
     conversation may start its own switch. */
 export const ADVANCEMENT_LEASE_MS = HELD_DRAIN_PASS_BUDGET_MS;
 
+/** Whether this installation switched automatic account migration off
+    (`LLV_ACCOUNT_CONTROLLER_DISABLED=1`). The Viewer then runs only the
+    held-delivery drain, which never advances a switch, so nothing may open an
+    automatic one: it would hold every later send until its deadline. */
+export function automaticAccountMigrationOff(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1";
+}
+
 interface ControllerSignalState {
   tick: MigrationTick | null;
   scheduled: boolean;

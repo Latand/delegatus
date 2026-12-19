@@ -25,7 +25,7 @@ import { readRetiredAccountIds } from "@/lib/accounts/accountsStore";
 import type { AgentEngine } from "@/lib/agent/cli";
 import { deliveryFence } from "@/lib/accounts/migration/coordinator";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { automaticAccountMigrationOff, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { actingOperation, actuationBusy, withConversationActuation, type ActuationLease } from "@/lib/deliveryActuation";
 import { orchestratorRecipientRefusal, orchestratorRecipientRefusalAsync } from "@/lib/orchestrator/seats";
 import { deputyDeliveryRefusal, deputyMessageKey, deputyNamingIn, productionDeputyPrincipal, readDeputyFileOrNull } from "@/lib/orchestrator/deputies";
@@ -651,7 +651,12 @@ interface HeldAdmissionWait {
     account the operator removed (a hidden Main, a retired one) names nothing:
     spawn admission refuses that account, so reseating onto it would fail the
     message. An unreadable accounts registry keeps the routing as it is. */
+/** The account a send moves its conversation to, or null when it stays where
+    it runs. With automatic migration off nothing would ever advance that move,
+    so a send never opens one (2026-12-18: every send to a seat on another
+    account waited for a switch that could not happen and was fenced). */
 function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine): string | null {
+  if (automaticAccountMigrationOff()) return null;
   const routed = registry.engineRouting(engine).activeAccountId;
   if (!routed || (engine !== "claude" && engine !== "codex")) return routed;
   const retired = readRetiredAccountIds(engine);

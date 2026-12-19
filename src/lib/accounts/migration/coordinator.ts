@@ -765,6 +765,9 @@ function productionProvider(): SuccessorProviderPort {
   return new RegisteredSuccessorProvider();
 }
 
+/** Switch phases before any successor work: rolling one back discards nothing. */
+const UNSTARTED_SWITCH_PHASES: ReadonlySet<string> = new Set(["waiting-turn", "requested"]);
+
 function terminalMigrationPhase(phase: string): boolean {
   return phase === "committed" || phase === "rolled-back" || phase === "failed-recoverable";
 }
@@ -1532,9 +1535,11 @@ export interface ReconcileMigrationsOptions extends MigrationCoordinatorOptions 
   servingStartedAt?: number;
   /** Drain only what senders already admitted: claim and deliver assigned
       reservations in admission order, reconcile uncertain ones and cancel
-      orphans. Never advance, create, roll back, clean up or complete a switch.
-      This is what a Viewer runs while automatic account migration is switched
-      off, so an accepted send no sender went on to claim is still delivered. */
+      orphans. Never advance, create, clean up or complete a switch, and roll
+      back only an automatic switch that has not started a successor, since
+      nothing else would ever move it. This is what a Viewer runs while
+      automatic account migration is switched off, so an accepted send no
+      sender went on to claim is still delivered. */
   deliveryOnly?: boolean;
 }
 
@@ -1606,6 +1611,41 @@ export async function reconcileMigrations(
     if (registry.openDeliveries(parked.id, ["assigned"]).some((item) => item.generationId === currentGeneration)) {
       await drainHeldDeliveries(parked.id, delivery, registry);
     }
+  };
+  /* 2026-12-18: with automatic migration off, a send to a seat on another
+     account than the routed one still opened a switch to the routed account.
+     Only this delivery-only pass ran, it never advances a switch, and every
+     send to the seat waited as "switch-after-turn" until its deadline fenced
+     it, three of three on one seat whose turn had ended hours earlier.
+
+     An automatic switch (engine-scoped, opened by routing, not by the operator
+     or a reconfigure) that has not started its successor has no owner while
+     advancement is off. It is rolled back here: its held sends go back to the
+     conversation's current generation, in admission order, and are delivered
+     on the account it runs on, resuming a dead host as any other send does.
+     A switch that has a provider receipt, or that an operator or a reconfigure
+     owns, is left to that owner. */
+  const releaseUnadvancedAutomaticSwitch = async (held: RegistryConversation) => {
+    const migration = held.migration;
+    if (!migration || !UNSTARTED_SWITCH_PHASES.has(migration.phase) || migration.providerReceipt !== null) return;
+    if (held.reconfigure?.status === "applying" || migration.creditGuard) return;
+    if ((registry.migrationIntent(migration.intentId)?.scope ?? "engine") !== "engine") return;
+    let released: { value: RegistryConversation } | null;
+    try {
+      released = await offLoop(registry, "migration.rollback", migration.operationId,
+        () => registry.rollbackConversationMigration(held.id, migration.revision));
+    } catch (error) {
+      /* Another writer moved or cleared the switch first; the next pass reads
+         what it left. */
+      if (error instanceof Error && (error.message === "migration revision is stale"
+        || error.message === "conversation has no migration")) return;
+      throw error;
+    }
+    if (!released) return;
+    console.warn("[held delivery drain] released an automatic account switch that nothing advances", {
+      conversationId: held.id, operationId: migration.operationId, phase: migration.phase, startedAt: migration.startedAt,
+    });
+    await drainHeldDeliveries(held.id, delivery, registry);
   };
   /* Whether the conversation has delivery or switch work this pass. */
   const hasWork = (snapshotConversation: RegistryConversation): boolean => {
@@ -1679,8 +1719,12 @@ export async function reconcileMigrations(
       return;
     }
     /* A switch in progress holds its sends; with advancement off nothing here
-       moves it, and its sends stay held for the switch's own owner. */
-    if (deliveryOnly) return;
+       moves it, and its sends stay held for the switch's own owner. An
+       automatic switch has no other owner, so this pass releases it. */
+    if (deliveryOnly) {
+      await releaseUnadvancedAutomaticSwitch(conversation);
+      return;
+    }
     const migration = conversation.migration;
     const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId)
       ?? conversation.generations.at(-1);

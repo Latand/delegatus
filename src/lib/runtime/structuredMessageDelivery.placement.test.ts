@@ -196,3 +196,25 @@ test("a send on an unbound project follows routing exactly as it always did", as
   expect(commands).toEqual([]);
   expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED });
 });
+
+test("with automatic account migration off, a send stays on the account its conversation runs on and goes out", async () => {
+  const previous = process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+  process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = "1";
+  try {
+    const { registry, conversation } = placedConversation();
+    quotas(registry, { [PLACED]: 40, [ROUTED]: 10 });
+    const commands: string[] = [];
+
+    const result = await send(registry, conversation.id, commands);
+
+    expect(result).toMatchObject({ ok: true, structured: true, outcome: "queued" });
+    expect(commands).toEqual(["keep going"]);
+    const after = registry.conversation(conversation.id)!;
+    expect(after.migration).toBeNull();
+    expect(after.generations.at(-1)?.accountId).toBe(PLACED);
+    expect(Object.values(registry.snapshot().migrationIntents)).toEqual([]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = previous;
+  }
+});

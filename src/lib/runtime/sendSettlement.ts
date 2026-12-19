@@ -459,6 +459,29 @@ export function heldWaitReason(file: RegistryFile, delivery: HeldDelivery): "swi
   return delivery.waitReason ?? "switching-accounts";
 }
 
+const SWITCH_HOLD_PHASES: ReadonlySet<string> = new Set(["waiting-turn", "requested", "preparing", "successor-starting", "verifying", "failed-recoverable"]);
+
+/**
+ * The account switch that kept a held send from its agent until the deadline
+ * fenced it, as the send's primary failure. On 2026-12-18 three sends to one
+ * seat were fenced as "never executed" with nothing saying that a switch which
+ * never moved had held each of them; this names it, so the sender learns what
+ * to fix rather than resending into the same hold. Undefined for a send no
+ * switch held.
+ */
+export function heldSwitchFailure(file: RegistryFile, delivery: HeldDelivery): RuntimeDeliveryFailure | undefined {
+  if (delivery.state !== "held") return undefined;
+  const migration = file.conversations[resolveConversationAlias(file, delivery.conversationId)]?.migration;
+  if (!migration || !SWITCH_HOLD_PHASES.has(migration.phase)) return undefined;
+  if (delivery.fencedBy && delivery.fencedBy !== migration.operationId) return undefined;
+  const wait = migration.phase === "failed-recoverable" ? "switch-failed"
+    : migration.phase === "waiting-turn" ? "switch-after-turn" : "switching-accounts";
+  return {
+    status: "failed",
+    reason: `held behind account switch ${migration.operationId} to account ${migration.targetId} (${wait}, phase ${migration.phase} since ${migration.startedAt ?? migration.updatedAt}); the switch never released it, so nothing was sent`,
+  };
+}
+
 /**
  * The settlement's answer in the shape a runtime receipt reader expects.
  *
@@ -1501,7 +1524,7 @@ async function settleSendReceipt(
         || !pristineReservation(row)) return false;
       // A matching live-turn observation can defer ordinary expiry, but a kill
       // or proven death fences the selected reservation immediately.
-      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost", null, heldSwitchFailure(current, row));
       return true;
     });
     ports.assertActive?.();

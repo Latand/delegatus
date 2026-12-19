@@ -7,7 +7,7 @@ import { AgentRegistry } from "@/lib/agent/registry";
 import { setBoardFileForTests } from "@/lib/board/store";
 import { conversationDeliveryQueue } from "@/lib/conversation/deliverability";
 
-import type { SuccessorProviderPort, ViewerConversationId } from "./contracts";
+import { emptyLaunchProfile, type SuccessorProviderPort, type ViewerConversationId } from "./contracts";
 import { reconcileMigrations, type HeldDeliveryPort } from "./coordinator";
 import { registerAccountMigrationTick, requestAccountMigrationTick } from "./controllerSignal";
 import { HeldDeliveryDrain, startHeldDeliveryDrain } from "./heldDeliveryDrain";
@@ -225,4 +225,122 @@ test("deliverability reports the sends that wait behind an unclaimed head, from 
   const drain = new HeldDeliveryDrain(store, recordingPort([]));
   await drain.tick();
   expect(conversationDeliveryQueue(store.snapshot(), seat)).toBeNull();
+});
+
+/** The 2026-12-18 seat: its conversation runs on account "a"; routing names
+    "b", and an automatic switch there was opened while a turn ran. The turn
+    then ended and the structured host exited, so the switch waits for a turn
+    end that already happened, and every send stays held behind it. */
+function seatHeldByAnUnadvancedSwitch(store: AgentRegistry, name: string, holdSends = 2) {
+  const pathname = `/sessions/${name}.jsonl`;
+  const observe = (turn: { state: "busy" | "terminal"; source: "tool" | "lifecycle"; terminalAt: string | null }, observedAt: string) =>
+    store.reconcileConversations([{ engine: "claude", path: pathname, accountId: "a",
+      launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }), turn, observedAt }]);
+  observe({ state: "busy", source: "tool", terminalAt: null }, "2026-12-18T16:33:30.000Z");
+  const conversation = store.conversationForPath(pathname)!;
+  const generation = conversation.generations.at(-1)!;
+  store.commitMigrationIntent({ engine: "claude", targetId: "b", origin: "manual", requestId: `${name}-routing`,
+    expectedRevision: store.engineRouting("claude").revision });
+  const migration = store.conversation(conversation.id)!.migration!;
+  expect(migration).toMatchObject({ phase: "waiting-turn", targetId: "b", providerReceipt: null });
+  const sends = Array.from({ length: holdSends }, (_, index) =>
+    store.holdDelivery(conversation.id, `order ${index + 1}`, `${name}-order-${index + 1}`));
+  for (const send of sends) expect(send).toMatchObject({ state: "held", fencedBy: migration.operationId });
+  observe({ state: "terminal", source: "lifecycle", terminalAt: "2026-12-18T16:33:59.574Z" }, "2026-12-18T20:04:55.151Z");
+  store.upsert({
+    key: { engine: "claude", sessionId: generation.id },
+    artifactPath: generation.path,
+    cwd: generation.launchProfile.cwd,
+    accountId: "a",
+    launchProfile: generation.launchProfile,
+    status: "dead",
+    host: null,
+    structuredHost: null,
+    claimEpoch: 1,
+    claimOwner: null,
+    pendingAction: null,
+  });
+  expect(store.conversation(conversation.id)!.turn.state).toBe("terminal");
+  return { conversationId: conversation.id, generationId: generation.id, migration, sends };
+}
+
+test("after a restart with account migration off, an automatic switch waiting on a turn that already ended on a dead host is released and its sends go out on the current account, in order", async () => {
+  const store = registry();
+  const { conversationId, generationId, migration, sends } = seatHeldByAnUnadvancedSwitch(store, "stale-switch-seat");
+
+  const restarted = new AgentRegistry(store.filename);
+  const calls: string[] = [];
+  const delivered: string[] = [];
+  const drain = new HeldDeliveryDrain(restarted, recordingPort(delivered));
+  await reconcileMigrations(untouchedProvider(calls), recordingPort(delivered), restarted, { passBudgetMs: 2_000, deliveryOnly: true });
+
+  expect(calls).toEqual([]);
+  expect(delivered).toEqual(sends.map(send => send.command.operationId));
+  const after = restarted.conversation(conversationId)!;
+  expect(after.migration).toMatchObject({ operationId: migration.operationId, phase: "rolled-back" });
+  expect(after.generations.map(generation => [generation.id, generation.accountId])).toEqual([[generationId, "a"]]);
+  for (const send of sends) {
+    expect(restarted.snapshot().heldDeliveries[send.id]).toMatchObject({ state: "delivered", attempts: 1, generationId });
+  }
+
+  // A later send is not held by the released switch, and nothing is sent twice.
+  const later = restarted.holdDelivery(conversationId, "a later order", "stale-switch-seat-later");
+  expect(later.state).toBe("assigned");
+  await drain.tick();
+  expect(delivered).toEqual([...sends, later].map(send => send.command.operationId));
+});
+
+test("a send that cannot be handed over yet stays assigned on the current account after the stale switch is released", async () => {
+  const store = registry();
+  const { conversationId, sends } = seatHeldByAnUnadvancedSwitch(store, "stale-switch-recovering", 1);
+  let hostReady = false;
+  const delivered: string[] = [];
+  const port: HeldDeliveryPort = {
+    async deliver({ delivery }) {
+      if (!hostReady) return "held" as const;
+      delivered.push(delivery.command.operationId);
+      return "delivered" as const;
+    },
+  };
+  await reconcileMigrations(untouchedProvider([]), port, store, { passBudgetMs: 2_000, deliveryOnly: true });
+  expect(store.conversation(conversationId)!.migration?.phase).toBe("rolled-back");
+  expect(store.pendingDeliveries(conversationId).map(row => row.state)).toEqual(["assigned"]);
+
+  hostReady = true;
+  await reconcileMigrations(untouchedProvider([]), port, store, { passBudgetMs: 2_000, deliveryOnly: true });
+  expect(delivered).toEqual([sends[0]!.command.operationId]);
+});
+
+test("a delivery-only pass leaves an operator's own switch for one conversation held while it waits for its turn", async () => {
+  const store = registry();
+  const pathname = "/sessions/operator-switch.jsonl";
+  store.reconcileConversations([{ engine: "claude", path: pathname, accountId: "a",
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+    turn: { state: "busy", source: "tool", terminalAt: null }, observedAt: "2026-12-18T16:33:30.000Z" }]);
+  const conversation = store.conversationForPath(pathname)!;
+  expect(store.requestConversationReseat(conversation.id, "b").migration).toMatchObject({ phase: "waiting-turn" });
+  const held = store.holdDelivery(conversation.id, "held for the operator's switch", "operator-switch-order");
+  expect(held.state).toBe("held");
+
+  const delivered: string[] = [];
+  await reconcileMigrations(untouchedProvider([]), recordingPort(delivered), store, { passBudgetMs: 2_000, deliveryOnly: true });
+
+  expect(delivered).toEqual([]);
+  expect(store.conversation(conversation.id)!.migration).toMatchObject({ phase: "waiting-turn", targetId: "b" });
+  expect(store.snapshot().heldDeliveries[held.id]).toMatchObject({ state: "held" });
+});
+
+test("an automatic switch that has already started its successor is left to its owner", async () => {
+  const store = registry();
+  const { conversationId, migration, sends } = seatHeldByAnUnadvancedSwitch(store, "started-switch", 1);
+  store.transitionConversationMigration(conversationId, migration.revision, ["waiting-turn"], { phase: "requested" });
+  const requested = store.conversation(conversationId)!.migration!;
+  store.transitionConversationMigration(conversationId, requested.revision, ["requested"], { phase: "preparing" });
+
+  const delivered: string[] = [];
+  await reconcileMigrations(untouchedProvider([]), recordingPort(delivered), store, { passBudgetMs: 2_000, deliveryOnly: true });
+
+  expect(delivered).toEqual([]);
+  expect(store.conversation(conversationId)!.migration?.phase).toBe("preparing");
+  expect(store.snapshot().heldDeliveries[sends[0]!.id]).toMatchObject({ state: "held" });
 });
