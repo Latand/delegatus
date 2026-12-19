@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Фабрика ПЗ, що вчиться · Короткий фільм · Delegatus</title>
+  <title>Delegatus · Фабрика ПЗ, що вчиться</title>
   <link rel="icon" href="../assets/delegatus-mark.svg">
   <link rel="stylesheet" href="film.css">
   <script defer src="../assets/uk/captions.js"></script>
@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html" aria-current="page">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>Фабрика&nbsp;ПЗ, <span>що вчиться</span></h1><p>У новій задачі агенти розробки застосовують уроки попередніх помилок.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>Фабрика&nbsp;ПЗ, <span>що вчиться</span></h1><p>Дайте задачу Оркестратору. Розробники пишуть код, а Рев’юери знаходять помилки. Наступний Розробник починає з уроками минулих задач.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Короткий фільм про Delegatus" src="media/film-uk.mp4"></video>
@@ -56,58 +56,58 @@
             <span>Українською<span> · 1:39</span></span>
             <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters">Розділи й субтитри</button>
           </div>
-          <label class="pick" hidden>Виберіть український фільм третього раунду <input type="file" accept="video/mp4"></label>
+          <label class="pick" hidden>Виберіть відеофайл українською <input type="file" accept="video/mp4"></label>
         </figcaption>
       </figure>
       <ol id="chapters" hidden>
-        <li><button type="button" data-start="0">Оркестратор</button></li>
-        <li><button type="button" data-start="11.383">Дошка проєкту</button></li>
-        <li><button type="button" data-start="21.467">Рішення з Легатом</button></li>
+        <li><button type="button" data-start="0">Запуск Оркестратора</button></li>
+        <li><button type="button" data-start="11.383">Задачі на Дошці</button></li>
+        <li><button type="button" data-start="21.467">Ви ухвалюєте рішення</button></li>
         <li><button type="button" data-start="36.817">Розробка й рев’ю</button></li>
-        <li><button type="button" data-start="56.867">Тікер</button></li>
-        <li><button type="button" data-start="67.533">Звіт</button></li>
-        <li><button type="button" data-start="80.55">Спільна пам’ять</button></li>
+        <li><button type="button" data-start="56.867">Нагадування про задачі, що застрягли</button></li>
+        <li><button type="button" data-start="67.533">Звіт і злиття змін</button></li>
+        <li><button type="button" data-start="80.55">Уроки для наступних задач</button></li>
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>Від коду до злиття без постійного нагляду</h2>
+      <h2>Що ви перестаєте робити вручну</h2>
       <article>
-        <h3>Агенти розв’язують типові конфлікти злиття</h3>
-        <p>Коли автозлиття ввімкнене, Delegatus може оновити гілку й доручити окремому Рев’юеру перевірити, як агент розв’язав конфлікт. У самому проєкті Delegatus ми також тестуємо сумісні зміни пакетами.</p>
+        <h3>Агенти самі розв’язують типові конфлікти</h3>
+        <p>Увімкніть автозлиття, і готові зміни доходять до основної гілки без вашої участі в конфліктах. Агенти оновлюють застарілу гілку й передають розв’язання конфлікту окремому Рев’юеру, а для пакетних перевірок проєкт додає власну процедуру.</p>
       </article>
       <article>
-        <h3>Ваш код може перевірити інша модель</h3>
-        <p>Codex може щоразу перевіряти останні зміни Claude в новому сеансі. Незапланована зміна в гілці, що чекає на злиття, зупиняє автозлиття.</p>
+        <h3>Незалежні Рев’юери захищають основну гілку</h3>
+        <p>Випадкові правки не потрапляють у код після перевірки, бо автозлиття приймає саме схвалений коміт і зупиняється після несподіваної зміни. На кожен раунд Delegatus запускає нового Рев’юера, а за вашим вибором код Claude перевіряє Codex.</p>
       </article>
       <article>
-        <h3>Робота може відновитися без вашого втручання</h3>
-        <p>Тікер перевіряє стан задач без виклику моделі. Якщо робота над задачею зупинилася, він може розбудити Оркестратора.</p>
+        <h3>Агенти працюють далі без вашого нагляду</h3>
+        <p>Ви не пильнуєте завислі запуски, бо Delegatus продовжує перервані етапи після перезапусків і скидання лімітів. Поки сервіс працює, Тікер перевіряє задачі без викликів моделі й будить Оркестратора, коли задача потребує дії.</p>
       </article>
       <article>
-        <h3>Куратор оновлює правила команди</h3>
-        <p>Куратор може об’єднати однакові поради різних Розробників в одне правило й перенести застарілі правила в архів.</p>
+        <h3>Уроки ролей не старіють і не дублюються</h3>
+        <p>Ви вказуєте на помилку один раз, і кожна робоча роль зберігає власні уроки, поки Рев’юери починають із чистого аркуша. Коли однакові уроки накопичуються, Куратор зводить їх в одне правило й прибирає ті, що більше не стосуються вашого коду.</p>
       </article>
       <details>
         <summary>Порівняти з Claude Code</summary>
         <div class="sources">
-          <h3>Хто виправить помилку після рев’ю?</h3>
-          <p><strong>Delegatus</strong> Рев’юер може одразу передати зауваження Розробнику на виправлення.</p>
-          <p><a lang="en" href="https://code.claude.com/docs/en/code-review#what-a-review-can-access">Claude Code Review</a> Claude коментує запит на злиття. Під час рев’ю код доступний лише для читання.</p>
+          <h3>Виправлення після рев’ю</h3>
+          <p><strong>Delegatus</strong> Рев’юер передає зауваження Розробнику, і той їх виправляє.</p>
+          <p><a lang="en" href="https://code.claude.com/docs/en/code-review#what-a-review-can-access">Claude Code Review</a> Claude залишає коментарі в запиті на злиття й не змінює код.</p>
         </div>
         <div class="sources">
-          <h3>Що буде, якщо я вийду?</h3>
-          <p><strong>Delegatus</strong> Якщо залишити Delegatus запущеним, агенти можуть працювати й після закриття вкладки браузера.</p>
-          <p><a lang="en" href="https://code.claude.com/docs/en/workflows#resume-after-you-leave-the-session">Claude Code dynamic workflows</a> Якщо ви вийдете із сеансу під час роботи, Claude має повторно запустити процес, щоб продовжити його.</p>
+          <h3>Після закриття вкладки</h3>
+          <p><strong>Delegatus</strong> Агенти працюють далі після закриття вкладки, поки Delegatus запущений.</p>
+          <p><a lang="en" href="https://code.claude.com/docs/en/workflows#resume-after-you-leave-the-session">Claude Code dynamic workflows</a> Якщо вийти із сеансу посеред роботи, процес доведеться запускати знову.</p>
         </div>
       </details>
     </section>
     <section class="interface" id="board">
       <div class="wrap">
-        <div class="section-head"><h2>Де потрібна ваша увага</h2><p>Уточніть у фінансистів правило округлення, щоб перенести рахунки в новий реєстр. Агенти тим часом тестують повернення платежів.</p></div>
-        <img class="board" width="1200" height="590" src="../round-2/board-uk.svg" alt="Дошка проєкту. Перенесення рахунків чекає на відповідь фінансистів, триває перевірка повернення платежів.">
+        <div class="section-head"><h2>Де потрібна ваша увага</h2><p>Відкрийте Дошку, щоб бачити роботу агентів на одному екрані без перемикання вкладок. Задачі, що чекають на рішення чи відповідь, стоять в окремій колонці.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-uk.svg" alt="Дошка проєкту: у середній колонці агенти тестують повернення платежів, а в колонці очікування стоять задачі щодо перенесення рахунків і вимкнення старої версії.">
       </div>
     </section>
-    <section class="install" id="install"><div class="wrap section-head"><div><h2>Встановити Delegatus</h2><p>Опишіть Оркестратору, як відтворити помилку у вашому проєкті. Попросіть виправити її та додати тест на цей випадок.</p></div>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Перевірте на реальній помилці</h2><p>Встановіть Delegatus двома командами й відкрийте свій проєкт. Дайте Оркестратору кроки для відтворення помилки та попросіть виправити її з тестом.</p></div>
       <pre><code>bun add -g delegatus-cli
 delegatus</code></pre></div>
     </section>

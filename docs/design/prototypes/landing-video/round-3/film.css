@@ -52,13 +52,13 @@
 video:focus-visible { outline-offset: -3px }
 video::cue { font: 16px "Geologica", sans-serif }
 
-.merge { border-top: 1px solid var(--edge); padding: 40px 0 54px }
-.merge h2 { margin-bottom: 32px }
+.merge { border-top: 1px solid var(--edge); padding: 40px 0 44px }
+.merge h2 { margin-bottom: 28px }
 .merge article, .sources {
   display: grid;
   grid-template-columns: 36% 1fr;
   gap: 4%;
-  padding: 23px 0;
+  padding: 17px 0;
   border-top: 1px solid var(--edge);
 }
 .merge h3 { font: 560 22px/1.32 var(--display); letter-spacing: -.035em; text-wrap: balance }
