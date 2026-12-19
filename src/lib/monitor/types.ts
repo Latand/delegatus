@@ -1570,6 +1570,8 @@ export interface SeatTickCheckInput {
   childrenUnavailable: SeatTickChildrenGap | null;
   /** Which part of the current lineage scan remains unverified. */
   discoveryDetail?: string;
+  /** Discovery is incomplete and this check moved none of it forward. */
+  discoveryStalled?: boolean;
   /** Catch-up polling still has snapshot tickets to visit, independent of the
       single highest-priority child source gap shown to the seat. */
   childrenCatchUpPending?: boolean;

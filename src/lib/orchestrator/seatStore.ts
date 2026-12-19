@@ -718,7 +718,7 @@ export function orchestratorSeatStoreSignature(): string | null {
 }
 
 /** The seat collection revision also moves for unrelated slot writes.
- * A cursor can cross those revisions when the change log proves the
+ * A cursor crosses those revisions while the change log proves the scanned
  * prefix intact. A replacement database or legacy file starts a new scan. */
 export function seatRevocationVersion() {
   const file = orchestratorSeatsLegacyPath();
@@ -729,45 +729,109 @@ export function seatRevocationVersion() {
   return signature === null ? null : { identity: `legacy:${file}:${signature}`, revision: 0 };
 }
 
-/** The ticker needs only the raw revocation fields, in durable key order.
- * Its caller checks the store signature on both sides of this read. Count
- * even unrelated and malformed rows against the page. */
-export function seatRevocationPage(after: string | undefined, limit: number, previousRevision?: number) {
+/** Change-log rows one page read may validate. Validation that stops short
+ * keeps its progress, so a stream of unrelated slot writes delays the proof
+ * that the scanned prefix is intact without ever resetting the cursor. */
+const REVOCATION_VALIDATION_ROWS = 4096;
+
+export interface SeatRevocationPage {
+  rows: { key: string; value: unknown }[];
+  complete: boolean;
+  /** The cursor the rows continue from; undefined when the scan restarted. */
+  after?: string;
+  /** The collection revision this page was read at. */
+  revision: number;
+  /** The newest revision through which the scanned prefix is proven intact. */
+  validatedThrough: number;
+}
+
+/** The ticker needs only the raw revocation fields, in durable key order,
+ * read in one snapshot. Count even unrelated and malformed rows against the
+ * page. Only a revocation change at or before the cursor restarts the scan;
+ * unrelated slot and history writes are skipped in bounded batches. */
+export function seatRevocationPage(after: string | undefined, limit: number, validatedThrough?: number): SeatRevocationPage | null {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4096) throw new Error("invalid revocation page limit");
   const file = orchestratorSeatsLegacyPath();
   const database = storeDatabase(file);
   const meta = readStateCollectionSelection(database, ORCHESTRATOR_SEAT_COLLECTION, { keys: [META_KEY] });
   if (!meta) {
     const legacy = legacySnapshot(file).parsed;
-    if (legacy === undefined) return { rows: [], complete: true };
+    if (legacy === undefined) return { rows: [], complete: true, revision: 0, validatedThrough: 0 };
     if (!isMeta(legacy)) return null;
     const entries = (legacy as Partial<OrchestratorSeatFile>).revocations;
     const start = Number(after ?? 0);
     if (!Number.isSafeInteger(start) || start < 0) return null;
     const rows = Array.isArray(entries) ? entries.slice(start, start + limit).map((value, i) => ({ key: String(start + i + 1), value })) : [];
-    return { rows, complete: !Array.isArray(entries) || start + limit >= entries.length, after };
+    return { rows, complete: !Array.isArray(entries) || start + limit >= entries.length, after, revision: 0, validatedThrough: 0 };
   }
   const header = meta.rows[0];
   if (header ? !isMeta(decodeStored(header).value) : meta.importGap && UNESTABLISHED_GAPS.has(meta.importGap)) return null;
   const prefix = SEQUENCE_PREFIX.revocations;
   if (after !== undefined && !after.startsWith(prefix)) return null;
   const db = sharedStateReadonlyDatabase(database);
-  if (after && previousRevision !== undefined && previousRevision !== meta.revision) {
-    const cursor = after;
-    const floor = db.query<{ change_floor: number }, [string]>(
-      "SELECT change_floor FROM state_collections WHERE collection = ?",
+  const ownsTransaction = !db.inTransaction;
+  if (ownsTransaction) db.exec("BEGIN");
+  try {
+    const collection = db.query<{ revision: number; change_floor: number }, [string]>(
+      "SELECT revision, change_floor FROM state_collections WHERE collection = ?",
     ).get(ORCHESTRATOR_SEAT_COLLECTION);
-    const changed = db.query<{ row_key: string }, [string, number, number]>(`
-      SELECT row_key FROM state_changes WHERE collection = ? AND revision > ? ORDER BY revision, row_key LIMIT ?
-    `).all(ORCHESTRATOR_SEAT_COLLECTION, previousRevision, limit + 1);
-    if (!floor || previousRevision < floor.change_floor || previousRevision > meta.revision || changed.length > limit
-      || changed.some(row => row.row_key.startsWith(prefix) && row.row_key <= cursor)) after = undefined;
+    if (!collection) return null;
+    let through = collection.revision;
+    if (after && validatedThrough !== undefined && validatedThrough !== collection.revision) {
+      const cursor = after;
+      const edited = (key: string) => key >= prefix && key <= cursor;
+      let restart = validatedThrough < collection.change_floor || validatedThrough > collection.revision;
+      if (!restart) {
+        const changes = db.query<{ revision: number; row_key: string }, [string, number, number]>(`
+          SELECT revision, row_key FROM state_changes WHERE collection = ? AND revision > ?
+          ORDER BY revision, row_key LIMIT ?
+        `).all(ORCHESTRATOR_SEAT_COLLECTION, validatedThrough, REVOCATION_VALIDATION_ROWS + 1);
+        // Only whole revisions count as validated.
+        const cut = changes.length > REVOCATION_VALIDATION_ROWS ? changes[REVOCATION_VALIDATION_ROWS]!.revision : null;
+        const examined = cut === null ? changes : changes.filter(change => change.revision < cut);
+        restart = examined.some(change => edited(change.row_key));
+        if (!restart && cut !== null && examined.length === 0) {
+          // One revision wider than the batch: its primary key bounds the check.
+          restart = !!db.query<{ hit: number }, [string, number, string, string]>(`
+            SELECT 1 AS hit FROM state_changes WHERE collection = ? AND revision = ? AND row_key >= ? AND row_key <= ? LIMIT 1
+          `).get(ORCHESTRATOR_SEAT_COLLECTION, cut, prefix, cursor);
+          through = cut;
+        } else if (!restart) through = cut === null ? collection.revision : cut - 1;
+      }
+      if (restart) { after = undefined; through = collection.revision; }
+    }
+    const rows = db.query<{ key: string; valueJson: string; rowRevision: number }, [string, string, number]>(`
+      SELECT row_key AS key, value_json AS valueJson, row_revision AS rowRevision FROM state_rows
+      WHERE collection = ? AND row_key > ? AND row_key < 'revocation;' ORDER BY row_key LIMIT ?
+    `).all(ORCHESTRATOR_SEAT_COLLECTION, after ?? prefix, limit + 1);
+    return { rows: rows.slice(0, limit).map(decodeStored), complete: rows.length <= limit, after, revision: collection.revision, validatedThrough: through };
+  } finally {
+    if (ownsTransaction && db.inTransaction) db.exec("COMMIT");
   }
-  const rows = db.query<{ key: string; valueJson: string; rowRevision: number }, [string, string, number]>(`
-    SELECT row_key AS key, value_json AS valueJson, row_revision AS rowRevision FROM state_rows
-    WHERE collection = ? AND row_key > ? AND row_key < 'revocation;' ORDER BY row_key LIMIT ?
-  `).all(ORCHESTRATOR_SEAT_COLLECTION, after ?? prefix, limit + 1);
-  return { rows: rows.slice(0, limit).map(decodeStored), complete: rows.length <= limit, after };
+}
+
+/** Whether any revocation at or before `through` changed after `revision`:
+ * a bounded change-log read, so a commit can refuse a page that went stale
+ * without reading the page again. Null when the log cannot answer. */
+export function seatRevocationsEditedSince(revision: number, through: string): boolean | null {
+  const database = storeDatabase(orchestratorSeatsLegacyPath());
+  const db = sharedStateReadonlyDatabase(database);
+  const ownsTransaction = !db.inTransaction;
+  if (ownsTransaction) db.exec("BEGIN");
+  try {
+    const collection = db.query<{ revision: number; change_floor: number }, [string]>(
+      "SELECT revision, change_floor FROM state_collections WHERE collection = ?",
+    ).get(ORCHESTRATOR_SEAT_COLLECTION);
+    if (!collection || revision < collection.change_floor || revision > collection.revision) return null;
+    if (revision === collection.revision) return false;
+    const changes = db.query<{ row_key: string }, [string, number, number]>(`
+      SELECT row_key FROM state_changes WHERE collection = ? AND revision > ? ORDER BY revision, row_key LIMIT ?
+    `).all(ORCHESTRATOR_SEAT_COLLECTION, revision, REVOCATION_VALIDATION_ROWS + 1);
+    if (changes.length > REVOCATION_VALIDATION_ROWS) return null;
+    return changes.some(change => change.row_key >= SEQUENCE_PREFIX.revocations && change.row_key <= through);
+  } finally {
+    if (ownsTransaction && db.inTransaction) db.exec("COMMIT");
+  }
 }
 
 /** The record read through the strict normalizer: any stored row that would

@@ -478,6 +478,64 @@ test("cold FIFO visits remain reserved beside a full priority backlog", () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("owner visits reserve ordinary turns beside a standing priority backlog under one cap", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounting-owner-visits-"));
+  try {
+    const accounting = new SeatTickAccounting(path.join(dir, "state.sqlite"), "project");
+    accounting.initialize(emptySeatTickState(), null);
+    const owners = Array.from({ length: 6 }, (_, n) => accounting.owner([CONVERSATION, n].join("_"), n + 1));
+    // Three finished owners rotate at the tail; three stay unfinished at the head.
+    accounting.discoverPages(owners.map((owner, n) => ({ owner, children: [], incomplete: n >= 3 })));
+    const target = (visits: ReturnType<typeof accounting.ownerVisits>) => visits.map(ticket => ticket.target);
+    const first = accounting.ownerVisits(4, 2);
+    expect(target(first)).toEqual([owners[0]!.key, owners[1]!.key, owners[3]!.key, owners[4]!.key]);
+    expect(accounting.pendingOwners(10)).toHaveLength(3);
+    // Each visit moves the finished owner to the tail, so every one recurs.
+    const visited = new Set<string>();
+    for (let check = 0; check < 3; check++) {
+      const visits = accounting.ownerVisits(4, 2);
+      expect(visits).toHaveLength(4);
+      const ordinary = visits.filter(ticket => !ticket.key.includes("/!"));
+      expect(ordinary).toHaveLength(2);
+      for (const ticket of ordinary) visited.add(ticket.target);
+      accounting.discoverPages(ordinary.map(ticket => ({ owner: accounting.get(ticket.target) as typeof owners[number], children: [], incomplete: false })));
+    }
+    expect([...visited].sort()).toEqual(owners.slice(0, 3).map(owner => owner.key).sort());
+    expect(accounting.ownerVisits(1, 2)).toHaveLength(1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a revocation page validated short of its revision keeps the cursor and stays incomplete", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounting-validation-"));
+  try {
+    const accounting = new SeatTickAccounting(path.join(dir, "state.sqlite"), "viewer");
+    accounting.initialize(emptySeatTickState(), null);
+    const row = (n: number) => ({ key: String(n).padStart(4, "0"), value: { project: "viewer", conversationId: [CONVERSATION, n].join("_"), seatEpoch: n, revokedAt: "2026-09-05T10:00:00.000Z" } });
+    let revision = 10;
+    let validated = 10;
+    const calls: unknown[][] = [];
+    const source = {
+      version: () => ({ identity: "seats", revision }),
+      matches: (project: string) => project === "viewer",
+      page: (after: string | undefined, limit: number, through?: number) => {
+        calls.push([after, through]);
+        return after === undefined ? { rows: [row(1), row(2)], complete: true, revision, validatedThrough: revision }
+          : { rows: [], complete: true, after, revision, validatedThrough: validated };
+      },
+    };
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(false);
+    revision = 20;
+    validated = 14;
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(true);
+    expect(accounting.row()!.ownerScan).toMatchObject({ revision: 14, after: "0002", gap: true });
+    validated = 20;
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(false);
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(false);
+    expect(calls).toEqual([[undefined, undefined], ["0002", 10], ["0002", 14]]);
+    expect(accounting.page("owner", 10)).toHaveLength(2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 /* Retirement (#1594) moves an attempt out of the fence and nowhere else. It is
    still the same attempt — key, payload, landing plan, dispatch record — and it
    is now the replaced seat's obligation rather than a hold on the successor's

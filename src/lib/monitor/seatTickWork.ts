@@ -136,6 +136,8 @@ export class SeatTickWork {
 export function seatTickWorkDetail(): string | undefined { return currentWork.getStore()?.detail(); }
 export function seatTickWorkSignal(): AbortSignal | undefined { return currentWork.getStore()?.signal; }
 export function seatTickWorkRemainingMs(): number | undefined { return currentWork.getStore()?.remainingMs; }
+/** The check's own monotonic clock, so bounded steps share its cutoff. */
+export function seatTickWorkNow(): number { return currentWork.getStore()?.clock() ?? performance.now(); }
 export function seatTickQueueSpan(phase: string): () => void {
   return currentWork.getStore()?.timings.begin(phase) ?? (() => {});
 }

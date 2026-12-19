@@ -174,7 +174,7 @@ function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: num
   if (guarded) {
     return t("seatTick.blocker.retryGuard", { reason: reasonWords([guarded.kind], t), wakes: guarded.wakes });
   }
-  if (state.sourceGap) {
+  if (state.sourceGap && sourceGapHolds(answer)) {
     const since = seatTickAge(state.sourceGap.since, now, t) ?? t("seatTick.unknown");
     const source = t(state.sourceGap.source === "pull-requests" ? "seatTick.source.pullRequests" : "seatTick.source.children");
     return t("seatTick.blocker.sourceGap", { source, since, gap: state.sourceGap.gap });
@@ -183,6 +183,25 @@ function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: num
     return t(state.accountingGap === "legacy-migration-pending" ? "seatTick.blocker.migrationPending" : "seatTick.blocker.migrationBlocked");
   }
   return null;
+}
+
+/** A pull-request gap withdraws the reasons resting on it, and most child
+    gaps withhold the harvest. Incomplete child discovery holds nothing while
+    checks keep delivering known work beside it, so it is a hold only when the
+    newest check stopped on it, or when no check can be read. */
+function sourceGapHolds(answer: SeatTickSettingsAnswer): boolean {
+  const gap = answer.state?.sourceGap;
+  if (!gap) return false;
+  if (gap.source !== "children" || gap.gap !== "discovery-incomplete") return true;
+  return answer.lastRun ? answer.lastRun.verdict === "error" : true;
+}
+
+/** The standing gap that holds nothing, said beside the wake schedule. */
+function sourceGapNote(answer: SeatTickSettingsAnswer, now: number, t: TFunction): string | null {
+  const gap = answer.state?.sourceGap;
+  if (!gap || sourceGapHolds(answer)) return null;
+  const since = seatTickAge(gap.since, now, t) ?? t("seatTick.unknown");
+  return t("seatTick.status.sourceGapNote", { source: t("seatTick.source.children"), since, gap: gap.gap });
 }
 
 /**
@@ -299,7 +318,8 @@ function statusDetail(
   }
   if (kind === "paused" || kind === "confirming") return null;
   const last = t("seatTick.status.lastWake", { value: lastWakeValue(answer, now, t) });
-  return `${last} · ${t("seatTick.status.nextWake", { value: nextWakeValue(answer, blocker, now, t) })}`;
+  const note = sourceGapNote(answer, now, t);
+  return `${last} · ${t("seatTick.status.nextWake", { value: nextWakeValue(answer, blocker, now, t) })}${note ? ` · ${note}` : ""}`;
 }
 
 function sentenceOf(

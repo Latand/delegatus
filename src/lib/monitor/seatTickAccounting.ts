@@ -37,6 +37,8 @@ export type OwnerDiscovery = {
   owner: AccountingOwner;
   children: readonly { child: AccountingChild; position?: TicketPosition }[];
   incomplete: boolean;
+  /** The visit found a child, moved an anchor or finished the owner. */
+  moved?: boolean;
 };
 type Ticket = Base & { kind: "poll" | "ready" | "owner-poll" | "running"; target: string };
 /** Where a ticket enters its queue (#1465). The queues are FIFO by sequence;
@@ -67,8 +69,22 @@ export interface SeatRevocationSource {
   /** Identity of the committed record; null when it cannot be read. */
   version(): { identity: string; revision: number } | null;
   matches(project: string): boolean;
-  page(after: string | undefined, limit: number, previousRevision?: number): { after?: string; rows: readonly { key: string; value: unknown }[]; complete: boolean } | null;
+  /** One snapshot page past `after`. `validatedThrough` is the revision the
+      scanned prefix is proven intact through (default: the version read). */
+  page(after: string | undefined, limit: number, validatedThrough?: number): {
+    after?: string; rows: readonly { key: string; value: unknown }[]; complete: boolean; revision?: number; validatedThrough?: number;
+  } | null;
+  /** Whether a page read at `revision` still stands through key `through`.
+      Absent: the page is trusted until the next check validates it. */
+  unchanged?(identity: string, revision: number, through: string): boolean;
 }
+/** A revocation page read outside the accounting lock, committed only while
+    the scan it continues is still the one on the project row. */
+export type RevokedOwnersPlan =
+  | { kind: "settled"; incomplete: boolean }
+  | { kind: "unreadable"; opening: OwnerScan | undefined; version: { identity: string; revision: number } }
+  | { kind: "page"; opening: OwnerScan | undefined; version: { identity: string; revision: number }; page: NonNullable<ReturnType<SeatRevocationSource["page"]>>;
+    matches: (project: string) => boolean; unchanged: (through: string) => boolean };
 /** Rows one transaction may touch importing legacy acknowledgments, so a
     crowd of them is imported in several bounded transactions rather than one
     unbounded one; each put is keyed, so a crash between two is replayed. */
@@ -466,30 +482,53 @@ export class SeatTickAccounting {
    * or the eligible project keys change. Returns true while incomplete.
    */
   discoverRevokedOwners(source: SeatRevocationSource, expired: () => boolean): boolean {
-    const opening = this.row()!;
+    return this.commitRevokedOwners(this.planRevokedOwners(source, expired), expired);
+  }
+  /** Read at most one revocation page, without holding the accounting lock,
+      so a retried commit never reads the seat record again. */
+  planRevokedOwners(source: SeatRevocationSource, expired: () => boolean): RevokedOwnersPlan {
+    const opening = this.row()!.ownerScan;
     const version = source.version();
-    if (!version) return true;
-    const scan = opening.ownerScan?.identity === version.identity ? opening.ownerScan : undefined;
-    if (scan?.revision === version.revision && (!scan.gap || !scan.after)) return scan.gap;
-    if (expired()) return true;
+    if (!version) return { kind: "settled", incomplete: true };
+    const scan = opening?.identity === version.identity ? opening : undefined;
+    if (scan?.revision === version.revision && (!scan.gap || !scan.after)) return { kind: "settled", incomplete: scan.gap };
+    if (expired()) return { kind: "settled", incomplete: true };
     const page = source.page(scan?.after, OWNER_LIMIT, scan?.revision);
-    const verified = source.version();
-    if (verified?.identity !== version.identity || verified.revision !== version.revision) return true;
+    // A replaced database or changed alias set makes this page another scan's.
+    if (source.version()?.identity !== version.identity) return { kind: "settled", incomplete: true };
     // A transient failure mid-scan leaves the last committed page intact.
-    if (!page && scan?.after) return true;
+    if (!page) return scan?.after ? { kind: "settled", incomplete: true } : { kind: "unreadable", opening, version };
+    const revision = page.revision ?? version.revision;
+    return { kind: "page", opening, version, page, matches: (project) => source.matches(project),
+      unchanged: (through) => source.unchanged?.(version.identity, revision, through) ?? true };
+  }
+  /** Commit a planned page with its tickets. A scan another controller moved
+      since the plan was read defers this page to the next check. */
+  commitRevokedOwners(plan: RevokedOwnersPlan, expired: () => boolean): boolean {
+    if (plan.kind === "settled") return plan.incomplete;
+    // Revalidate on every admission attempt without rereading the page: a
+    // revocation edited at or before it since the read defers the page.
+    const last = plan.kind === "page" ? plan.page.rows.at(-1)?.key : undefined;
+    if (last && !plan.unchanged(last)) return true;
     let incomplete = true;
     this.mutate((tx, row) => {
-      if (row.revision !== opening.revision) return;
-      if (!page) { row.ownerScan = { ...version, gap: true }; return; }
+      const current = row.ownerScan;
+      if (current?.identity !== plan.opening?.identity || current?.revision !== plan.opening?.revision
+        || current?.after !== plan.opening?.after || current?.gap !== plan.opening?.gap) return;
+      const { identity } = plan.version;
+      if (plan.kind === "unreadable") { row.ownerScan = { ...plan.version, gap: true }; return; }
+      const { page } = plan;
+      const revision = page.revision ?? plan.version.revision;
+      const validated = page.validatedThrough ?? revision;
       let after = page.after;
       for (const entry of page.rows) {
         if (expired()) {
-          if (after) row.ownerScan = { ...version, gap: true, after };
+          if (after && after !== plan.opening?.after) row.ownerScan = { identity, revision: validated, gap: true, after };
           return;
         }
         after = entry.key;
         const owner = (entry.value ?? {}) as Record<string, unknown>;
-        if (typeof owner.project !== "string" || !source.matches(owner.project)
+        if (typeof owner.project !== "string" || !plan.matches(owner.project)
           || typeof owner.conversationId !== "string" || !owner.conversationId.startsWith("conversation_")
           || !Number.isSafeInteger(owner.seatEpoch) || Number(owner.seatEpoch) < 1
           || typeof owner.revokedAt !== "string" || !Number.isFinite(Date.parse(owner.revokedAt))) continue;
@@ -507,14 +546,25 @@ export class SeatTickAccounting {
         tx.put(existing ? { ...existing, pollKey }
           : { ...this.base("owner", String(epoch)), kind: "owner", conversationId: owner.conversationId, epoch, after: null, pollKey });
       }
-      incomplete = !page.complete;
-      row.ownerScan = { ...version, gap: incomplete, after };
+      // Done only when the page ended the record and its prefix is proven intact.
+      incomplete = !page.complete || validated !== revision;
+      row.ownerScan = { identity, revision: validated, gap: incomplete, ...(after ? { after } : {}) };
     });
     return incomplete;
+  }
+  /** One check's owner visits under one cap: `ordinary` tail tickets first,
+      so completed owners keep rotating while a priority backlog stands, then
+      the priority FIFO. */
+  ownerVisits(limit: number, ordinary: number): Ticket[] {
+    const prefix = key("owner-poll", this.project);
+    const tail = this.collection.keyRange(`${prefix}0`, `${prefix}~`, Math.min(limit, ordinary))
+      .filter((ticket): ticket is Ticket => ticket.kind === "owner-poll");
+    return [...tail, ...this.pendingOwners(limit - tail.length)];
   }
   /** New and unfinished owners share the priority FIFO. Ordinary revisits
       rotate at the tail and do not hold discovery open. */
   pendingOwners(limit: number): Ticket[] {
+    if (limit < 1) return [];
     const prefix = key("owner-poll", this.project);
     return this.collection.keyRange(`${prefix}!`, `${prefix}0`, limit)
       .filter((ticket): ticket is Ticket => ticket.kind === "owner-poll");

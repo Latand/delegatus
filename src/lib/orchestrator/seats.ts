@@ -36,6 +36,7 @@ import {
   mutateOrchestratorSeatStore,
   orchestratorSeatStoreSignature,
   seatRevocationPage,
+  seatRevocationsEditedSince,
   seatRevocationVersion,
   readOrchestratorSeatStore,
   readOrchestratorSeatStoreStrict,
@@ -1203,16 +1204,23 @@ export function orchestratorSeatRevocationSource(project: string) {
   const keys = projectAliasKeys(project);
   const canonical = keys[0];
   const eligible = new Set(keys.sort());
+  const version = () => {
+    if (canonical !== project) return null;
+    const read = seatRevocationVersion();
+    if (!read) return null;
+    const identity = createHash("sha256").update(JSON.stringify([read.identity, ...eligible])).digest("hex");
+    return { identity, revision: read.revision };
+  };
   return {
-    version: () => {
-      if (canonical !== project) return null;
-      const version = seatRevocationVersion();
-      if (!version) return null;
-      const identity = createHash("sha256").update(JSON.stringify([version.identity, ...eligible])).digest("hex");
-      return { identity, revision: version.revision };
-    },
+    version,
     matches: (ownerProject: string) => eligible.has(ownerProject.trim()),
     page: seatRevocationPage,
+    /** A page read at `revision` still stands through `through`. */
+    unchanged: (identity: string, revision: number, through: string) => {
+      const current = version();
+      if (current?.identity !== identity) return false;
+      return current.revision === revision || seatRevocationsEditedSince(revision, through) === false;
+    },
   };
 }
 
