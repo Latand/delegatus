@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { readClaudeCredentials, replaceClaudeCredentials } from "./claudeCredentials";
+import { readClaudeCredentials, readClaudeCredentialsAsync, replaceClaudeCredentialsAsync, type ClaudeCredentialRead } from "./claudeCredentials";
 import type { ClaudeAccount } from "./claude";
-import { AccountAdmissionChangedError, claudeProbeCredentialIdentity } from "./accountMutation";
+import { AccountAdmissionChangedError, claudeProbeCredentialIdentity, claudeProbeCredentialIdentityAsync } from "./accountMutation";
 
 const CLAUDE_OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const APPROVED_CUSTOM_OAUTH_ORIGINS = new Set([
@@ -37,18 +37,18 @@ type OauthRecord = Record<string, unknown> & {
   clientId?: unknown;
 };
 
-type CredentialDocument = Record<string, unknown> & { claudeAiOauth?: OauthRecord };
-
-function readCredentialDocument(account: ClaudeAccount): CredentialDocument | null {
-  const read = readClaudeCredentials(account.home);
-  return read.state === "present" ? read.document : null;
+/** Unknown store access must survive both catalog discovery and this re-read. */
+export function claudeOauthMetadata(account: ClaudeAccount) {
+  if (account.credentialState === "unknown") return "unknown";
+  return account.authPresent ? oauthMetadata(readClaudeCredentials(account.home)) : null;
 }
 
-/** Unknown store access must survive both catalog discovery and this re-read. */
-export function claudeOauthMetadata(account: ClaudeAccount): { expiresAt: number; refreshable: boolean } | "unknown" | null {
+export async function claudeOauthMetadataAsync(account: ClaudeAccount) {
   if (account.credentialState === "unknown") return "unknown";
-  if (!account.authPresent) return null;
-  const read = readClaudeCredentials(account.home);
+  return account.authPresent ? oauthMetadata(await readClaudeCredentialsAsync(account.home)) : null;
+}
+
+function oauthMetadata(read: ClaudeCredentialRead): { expiresAt: number; refreshable: boolean } | "unknown" | null {
   if (read.state === "unknown") return "unknown";
   const oauth = read.state === "present" ? read.document.claudeAiOauth : null;
   return typeof oauth?.accessToken === "string" && oauth.accessToken.length > 0
@@ -69,10 +69,10 @@ function oauthTokenUrl(): string | null {
   return APPROVED_CUSTOM_OAUTH_ORIGINS.has(origin) ? `${origin}/v1/oauth/token` : null;
 }
 
-function concurrentRotationIsCurrent(account: ClaudeAccount, originalAccessToken: string, now: number): boolean {
-  const current = readCredentialDocument(account)?.claudeAiOauth;
-  if (!current || current.accessToken === originalAccessToken) return false;
-  const metadata = claudeOauthMetadata(account);
+async function concurrentRotationIsCurrent(account: ClaudeAccount, originalAccessToken: string, now: number): Promise<boolean> {
+  const read = await readClaudeCredentialsAsync(account.home);
+  if (read.state !== "present" || read.document.claudeAiOauth?.accessToken === originalAccessToken) return false;
+  const metadata = oauthMetadata(read);
   return metadata !== null && metadata !== "unknown" && metadata.expiresAt > now;
 }
 
@@ -159,7 +159,7 @@ async function refreshClaudeOauthLocked(
   dependencies: ClaudeOauthRefreshDependencies,
   expectedCredentialIdentity?: string,
 ): Promise<ClaudeOauthRefreshResult> {
-  const originalRead = readClaudeCredentials(account.home);
+  const originalRead = await readClaudeCredentialsAsync(account.home);
   if (expectedCredentialIdentity !== undefined
     && claudeProbeCredentialIdentity(account.home, () => originalRead) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
   if (originalRead.state !== "present") return originalRead.state === "absent" ? "invalid" : "unknown";
@@ -217,15 +217,15 @@ async function refreshClaudeOauthLocked(
     }
   } catch {
     if (expectedCredentialIdentity !== undefined
-      && claudeProbeCredentialIdentity(account.home) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
+      && await claudeProbeCredentialIdentityAsync(account.home) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
     return "unknown";
   }
 
   if (expectedCredentialIdentity !== undefined
-    && claudeProbeCredentialIdentity(account.home) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
+    && await claudeProbeCredentialIdentityAsync(account.home) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
 
   if (response.status === 400 || response.status === 401) {
-    if (concurrentRotationIsCurrent(account, accessBefore, dependencies.now())) return "refreshed";
+    if (await concurrentRotationIsCurrent(account, accessBefore, dependencies.now())) return "refreshed";
     return await rejectedRefreshResult(response);
   }
   if (!response.ok) return "unknown";
@@ -241,14 +241,14 @@ async function refreshClaudeOauthLocked(
   if (typeof payload.access_token !== "string" || payload.access_token.length === 0
     || typeof payload.expires_in !== "number" || !Number.isFinite(payload.expires_in) || payload.expires_in <= 0) return "unknown";
 
-  const currentRead = readClaudeCredentials(account.home);
+  const currentRead = await readClaudeCredentialsAsync(account.home);
   if (expectedCredentialIdentity !== undefined
     && claudeProbeCredentialIdentity(account.home, () => currentRead) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
   const current = currentRead.state === "present" ? currentRead.document : null;
   const currentOauth = current?.claudeAiOauth;
   if (!current || !currentOauth) return "unknown";
   if (currentOauth.accessToken !== accessBefore) {
-    return concurrentRotationIsCurrent(account, accessBefore, dependencies.now()) ? "refreshed" : "unknown";
+    return await concurrentRotationIsCurrent(account, accessBefore, dependencies.now()) ? "refreshed" : "unknown";
   }
 
   const access = payload.access_token;
@@ -266,7 +266,7 @@ async function refreshClaudeOauthLocked(
   }
 
   try {
-    if (replaceClaudeCredentials(account.home, originalRead, { ...current, claudeAiOauth: nextOauth })) return "refreshed";
+    if (await replaceClaudeCredentialsAsync(account.home, originalRead, { ...current, claudeAiOauth: nextOauth })) return "refreshed";
     if (expectedCredentialIdentity !== undefined) throw new AccountAdmissionChangedError();
     return "unknown";
   } catch (error) {

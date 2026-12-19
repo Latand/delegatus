@@ -1,11 +1,16 @@
 import type { NextConfig } from "next";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants";
+import { MAX_ATTACHMENT_JSON_BYTES } from "./src/lib/filePolicy";
 
 /* DELEGATUS_STANDALONE and DELEGATUS_DEV_ORIGINS fold into the LLV_ names
    read below (docs/design/rename-delegatus.md §5). */
 import "./bin/envAlias.mjs";
+
+const DefinePlugin = createRequire(import.meta.url)("next/dist/compiled/webpack/webpack").webpack.DefinePlugin;
 
 const nextConfig: NextConfig = {
   // The first microphone press can install the audio processor from the
@@ -17,24 +22,29 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: process.env.LLV_DEV_ORIGINS ? process.env.LLV_DEV_ORIGINS.split(",") : undefined,
   images: { unoptimized: true },
   experimental: {
-    // A send can carry 24 MiB of encoded images plus 40 MiB of files
-    // (about 54 MiB after base64). Keep room for its JSON envelope so the
-    // proxy forwards complete bodies to the existing attachment validators.
-    proxyClientMaxBodySize: 80 * 1024 * 1024,
+    proxyClientMaxBodySize: MAX_ATTACHMENT_JSON_BYTES,
   },
   outputFileTracingExcludes: {
     "*": ["node_modules/@img/**", "node_modules/sharp/**"],
   },
   outputFileTracingIncludes: {
+    "/api/memory-profile/publication": [
+      "scripts/privacy-publication-gate.ts", "scripts/privacy-known-value-fingerprints.json",
+      "scripts/generate-privacy-known-value-fingerprints.ts", "scripts/privacy-{safe-path,text-preparation,markup,fingerprint-cache,generator-runtime}.ts",
+      "src/lib/environmentIsolation.ts", "src/lib/privacy/{canonicalText,mailbox,staticDetectors}.ts", "node_modules/entities/**/*",
+    ],
     "/*": [
       "src/lib/accounts/protocol/*/stable.json",
       "src/lib/accounts/protocol/*/experimental.json",
+      "src/lib/runtime/attemptTempAllocationWorker.ts",
       ".next/server/file-scanner-worker.js",
       ".next/server/files-response-worker.js",
+      ".next/server/evidence-html-worker.js",
       ".next/server/task-page-worker.js",
       ".next/server/resource-collector-worker.js",
       ".next/server/account-migration-controller-worker.js",
       ".next/server/account-removal-worker.js",
+      ".next/server/provision-toolchain-worker.js",
       ".next/server/state-backup-worker.js",
       ".next/server/role-memory-delivery-index-worker.js",
       ".next/server/worktree-sweep-worker.js",
@@ -53,7 +63,26 @@ const nextConfig: NextConfig = {
       ".next/server/chunks/**",
     ],
   },
-  webpack(config, { isServer, nextRuntime }) {
+  webpack(config, { isServer, nextRuntime, dev }) {
+    if (isServer && nextRuntime === "nodejs" && !dev) {
+      // Embed provenance in the server bundle at build time. The launcher
+      // expectation is runtime input and must never define what build answers.
+      let revision: string | null = null;
+      try {
+        const value = execFileSync("git", ["rev-parse", "HEAD"], { cwd: __dirname, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        if (/^[a-f0-9]{40}$/.test(value)) revision = value;
+      } catch { /* packaged source may not carry .git */ }
+      if (!revision) {
+        try {
+          const value = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8")).gitHead;
+          if (typeof value === "string" && /^[a-f0-9]{40}$/.test(value)) revision = value;
+        } catch { /* an unversioned build cannot prove checkout readiness */ }
+      }
+      config.plugins ??= [];
+      config.plugins.push(new DefinePlugin({
+        __DELEGATUS_BUILD_REVISION__: JSON.stringify(revision),
+      }));
+    }
     if (isServer && nextRuntime === "nodejs") {
       // Bundled, ws's optional `bufferutil` peer resolves to an empty module,
       // so every client frame of 48 bytes or more threw `b.mask is not a
@@ -69,10 +98,12 @@ const nextConfig: NextConfig = {
         ...(typeof originalEntry === "function" ? await originalEntry() : originalEntry),
         "file-scanner-worker": "./src/lib/fileScanner.worker.ts",
         "files-response-worker": "./src/lib/filesResponse.worker.ts",
+        "evidence-html-worker": "./src/lib/artifact/evidenceHtml.worker.ts",
         "task-page-worker": "./src/lib/taskPage.worker.ts",
         "resource-collector-worker": "./src/lib/resourceCollector.worker.ts",
         "account-migration-controller-worker": "./src/lib/accountMigrationController.worker.ts",
         "account-removal-worker": "./src/lib/accountRemoval.worker.ts",
+        "provision-toolchain-worker": "./src/lib/pipelines/provisionToolchain.worker.ts",
         "state-backup-worker": "./src/lib/stateBackup.worker.ts",
         "role-memory-delivery-index-worker": "./src/lib/roleMemoryDeliveryIndex.worker.ts",
         "worktree-sweep-worker": "./src/lib/worktreeSweep.worker.ts",
@@ -113,10 +144,22 @@ export default function configureNext(phase: string): NextConfig {
       // Heavy gates have a three-CPU quota. Next otherwise sees the host's
       // online CPUs and starts 23 page-data workers in each lane. Leave one
       // CPU for their coordinator and bound their aggregate memory demand.
-      experimental: { ...nextConfig.experimental, cpus: 2, ...(process.env.LLV_GATE_FULL_TYPES === process.cwd() ? { useTypeScriptCli: true } : {}) },
+      experimental: {
+        ...nextConfig.experimental,
+        cpus: 2,
+        // Avoid retaining both string and Buffer copies of generated Webpack sources.
+        webpackMemoryOptimizations: true,
+        ...(process.env.LLV_GATE_FULL_TYPES === process.cwd() ? { useTypeScriptCli: true } : {}),
+      },
       // Runtime gates use Next's freshly generated route/page validators in
       // the single full-project check. Ordinary/hosted builds keep their scope.
-      typescript: { tsconfigPath: process.env.LLV_GATE_FULL_TYPES === process.cwd() ? "tsconfig.json" : "tsconfig.production.json" },
+      typescript: {
+        tsconfigPath: process.env.LLV_GATE_FULL_TYPES === process.cwd() ? "tsconfig.json" : "tsconfig.production.json",
+        // A pull request's runtime build leaves types to its required
+        // `typecheck` check, which types the whole repository against
+        // `next typegen` output. Every other build keeps its own pass.
+        ...(process.env.LLV_NEXT_BUILD_TYPES === "off" ? { ignoreBuildErrors: true } : {}),
+      },
     };
   }
   return nextConfig;

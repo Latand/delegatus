@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
 import dns from "node:dns/promises";
 import { callBody, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { requestSchema, handoffAnswerSchema, answerSchema, replyAnswerSchema, type ToolCallResult } from "./protocol";
+import { requestSchema, handoffAnswerSchema, answerSchema, replyAnswerSchema, type ExternalRelayAnswer, type ToolCallResult } from "./protocol";
 import { ownerRequest, pendingRetryAfterSeconds, x1Request, x1Results, x1Errors, x1Dir } from "./toolLoop.fixture";
 import { relayClaimCapabilities, sweepExternalRelayOrphans } from "./poller";
 import { setRelaySwitch } from "./switches";
@@ -22,9 +22,9 @@ import type { AccountContext } from "@/lib/accounts/contracts";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import { advertisedSlots, completeRelayRequest, HANDOFF_DETAIL, memberLimitDetail, runClaimedRequest as runClaimedRequestWithLeaseWorker, runningCount } from "./runner";
 import { relayActivity, relayOutcomeLabel } from "./activity";
-import { changeRun, dropRun, externalRelayFile, readRunLedger, reserveRun, updateRelayStore, type PairedRelay } from "./store";
+import { changeRun, dropRun, dropRunAsync, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, withFileLockAsync, type PairedRelay } from "./store";
 import { confirmRelayPairing } from "./pairing";
-import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
+import { relayReply, contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 import { countMemberAnswers, listAnswerRecords, readAnswerRecord, settleInterruptedAnswer } from "./answers";
 import { startTestRelay, deadlineNegotiatedCapture } from "./testRelay";
 import { saveTasks, loadTasks } from "@/lib/tasks/store";
@@ -35,6 +35,7 @@ import { RelayLeaseTransport } from "./relayLeaseTransport";
 import { answerCapabilities, checkedAnswerV2 } from "./answerV2";
 import { cloneReceipt } from "./clone.fixture";
 import { richRequest } from "./rich.fixture";
+import { relayClock, relayClockSection } from "./relayClock";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-runner-test-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -83,8 +84,8 @@ function relay(api_base: string): PairedRelay {
     description: "Test",
     credential: "x".repeat(43),
     owner: {
-      namespace: "test",
-      id: "owner",
+      namespace: "telegram",
+      id: "101",
       display_name: "Owner",
       handle: null,
     },
@@ -223,7 +224,7 @@ for (const refusalBeforeAck of [false, true]) test(`accepted completion releases
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
   const pending = runClaimedRequestWithLeaseWorker(paired, request, undefined, { leaseWorker: true, ownerPorts: {
     launch: async () => ({ status: 202, body: { conversationId: "conversation_slot-completion" } }),
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => { throw Error("settled work must not be stopped"); },
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => { throw Error("settled work must not be stopped"); },
   } }).then(value => ({ value }), error => ({ error }));
   try {
     await cleanupEntered;
@@ -256,8 +257,8 @@ function stub(script: string) {
   fs.chmodSync(file, 0o700);
   return file;
 }
-test.each(["enabled", "disabled", "long-reservation", "numbered-prose"])("prototype owner control records the web decision without capacity or an agent, and concurrent replay adds nothing (%s)", async kind => {
-  const ownerTier = kind === "enabled";
+test.each(["enabled", "two-pairing-owners", "disabled", "long-reservation", "numbered-prose"])("prototype owner control records the web decision without capacity or an agent, and concurrent replay adds nothing (%s)", async kind => {
+  const ownerTier = kind === "enabled" || kind === "two-pairing-owners";
   const round = telegramRound(); saveTasks([telegramTask([round])]);
   const completions: unknown[] = [];
   const server = await startTestRelay((req, body) => {
@@ -265,7 +266,8 @@ test.each(["enabled", "disabled", "long-reservation", "numbered-prose"])("protot
     return { body: { status: "ok" } };
   });
   const paired = relay(`${server.origin}/v1`); paired.targets[0]!.ownerTier = ownerTier;
-  updateRelayStore(s => ({ ...s, relays: [paired] }));
+  const second = { ...paired, id: "other-pairing", owner: { ...paired.owner, id: "202" }, targets: [] };
+  updateRelayStore(s => ({ ...s, relays: kind === "two-pairing-owners" ? [paired, second] : [paired] }));
   let selections = 0, launches = 0;
   const previous = accountManager.resolveHeadlessSpawn;
   accountManager.resolveHeadlessSpawn = (() => { selections++; return { kind: "exhausted", resetsAt: null }; }) as typeof previous;
@@ -343,19 +345,21 @@ test("the claimed relay records an Other token before a recommendation marker", 
   } finally { await server.close(); }
 });
 
-for (const scenario of ["references", "lease-lost", "revoked", "disabled"] as const) test(`prototype ${scenario} refuses before recording or spawning`, async () => {
+for (const scenario of ["references", "lease-lost", "revoked", "revoked-with-two-owners", "disabled"] as const) test(`prototype ${scenario} refuses before recording or spawning`, async () => {
   const round = telegramRound(); saveTasks([telegramTask([round])]);
   const paired = relay("https://unused.invalid/v1"); paired.targets[0]!.ownerTier = scenario !== "disabled";
   const server = await startTestRelay((req) => {
     if (req.url?.endsWith("/heartbeat")) {
       if (scenario === "lease-lost") return { status: 409, body: { error: { code: "lease_lost", message: "gone" } } };
-      if (scenario === "revoked") updateRelayStore(s => ({ ...s, relays: [{ ...paired, targets: [{ ...paired.targets[0]!, ownerTier: false }] }] }));
+      if (scenario === "revoked" || scenario === "revoked-with-two-owners") updateRelayStore(s => ({ ...s,
+        relays: s.relays.map(relay => relay.id === paired.id ? { ...relay, targets: [{ ...paired.targets[0]!, ownerTier: false }] } : relay) }));
       if (scenario === "disabled") updateRelayStore(s => ({ ...s, relays: [{ ...paired, targets: [{ ...paired.targets[0]!, enabled: false }] }] }));
     }
     return { body: { status: "ok" } };
   });
   paired.api_base = `${server.origin}/v1`; paired.origin = server.origin;
-  updateRelayStore(s => ({ ...s, relays: [paired] }));
+  const second = { ...paired, id: "other-pairing", owner: { ...paired.owner, id: "202" }, targets: [] };
+  updateRelayStore(s => ({ ...s, relays: scenario === "revoked-with-two-owners" ? [paired, second] : [paired] }));
   const text = prototypeCopyLine(round, 2) + (scenario === "references" ? `\n${prototypeReference(round)}` : "");
   try {
     const result = await runClaimedRequest(paired, { ...contextRequest, request_id: `prototype-${scenario}`, answer: { ...contextRequest.answer, max_chars: 4000 },
@@ -370,7 +374,7 @@ for (const scenario of ["references", "lease-lost", "revoked", "disabled"] as co
   } finally { await server.close(); }
 });
 
-for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} text follows the ordinary relay path`, async () => {
+for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} leaves decisions intact and only members use ordinary routing`, async () => {
   const round = telegramRound();
   const held = telegramTask([round]);
   if (scenario === "decided") round.decision = { chosen: [1], comment: "Earlier", at: round.createdAt,
@@ -389,10 +393,13 @@ for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "su
         tools: [], conversation: contextRequest.input.conversation.map(m => ({ ...m, text })) } }, undefined, {
       command: stub("const a=process.argv.slice(2);await Bun.stdin.text();await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Normal',reply_to:'m1'}));"),
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_ordinary" } }; },
-        observe: async () => ({ state: "ended", finalText: "Normal" }), stop: async () => {}, pollMs: 5 },
+        observe: async () => ({ state: "ended", finalText: relayReply("Normal") }), stop: async () => {}, pollMs: 5 },
     });
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Normal" } });
-    expect(launches).toBe(scenario === "member" || scenario === "owner-off-unknown" ? 0 : 1);
+    const expected = scenario === "member" ? "Normal"
+      : scenario === "decided" ? `Рішення для форми «${round.title}» уже записано`
+      : scenario === "superseded" ? `Термін дії форми «${round.title}» минув` : "Ця форма недоступна";
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining(expected) } });
+    expect(launches).toBe(0);
     expect(JSON.stringify(loadTasks())).toBe(before);
   } finally { await server.close(); }
 });
@@ -459,7 +466,7 @@ test("heartbeat 1 acknowledges the claim before account selection and a held own
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
     ownerPorts: { launch: async () => { spawnStarted = true; launchedAfterAck = beats.length > 0; await slowSpawn;
       return { status: 202, body: { conversationId: "conversation_early_ack" } }; },
-      observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1 },
+      observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1 },
   });
   try {
     for (let i = 0; i < 100 && !spawnStarted; i++) await Bun.sleep(5);
@@ -657,7 +664,7 @@ test("heartbeat sends stay on their grid despite acknowledgement latency", async
       liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_cadence" } }),
-        observe: async () => sends.length >= 6 ? { state: "ended", finalText: "Done" } : { state: "running" }, stop: async () => {}, pollMs: 20 },
+        observe: async () => sends.length >= 6 ? { state: "ended", finalText: relayReply("Done") } : { state: "running" }, stop: async () => {}, pollMs: 20 },
     });
     expect(result?.outcome).toBe("answered");
     expect(sends.length).toBeGreaterThanOrEqual(6);
@@ -715,6 +722,31 @@ test("heartbeats continue through silence, newest progress is sent, completion f
   }
 });
 
+test.each(["repeated", "only"] as const)("the requested progress line never reaches the answer text (%s)", async kind => {
+  const completed: { outcome?: string; reason?: string; answer?: { text?: string } }[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) {
+      completed.push(body as typeof completed[number]);
+      return { body: { status: "accepted", duplicate: false } };
+    }
+    return { body: { status: "ok" } };
+  });
+  const note = "Writing a short reply.";
+  const text = kind === "repeated" ? `${note}\n\nHi there` : note;
+  const script = stub(`const a=process.argv.slice(2);await Bun.stdin.text();console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(note)}}}));await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:${JSON.stringify(text)},reply_to:'m1'}));`);
+  try {
+    const paired = relay(`${server.origin}/v1`);
+    const outcome = await runClaimedRequest(paired, { ...sampleRequest, request_id: `progress-note-${kind}` }, undefined, { command: script });
+    if (kind === "repeated") expect(outcome).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Hi there", reply_to: "m1" } });
+    else expect(outcome).toMatchObject({ outcome: "failed", reason: "invalid_answer" });
+    expect(completed).toHaveLength(1);
+    expect(JSON.stringify(completed[0])).not.toContain(note);
+    expect(readRunLedger().runs).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("a queued step crossing a grid point sends the overdue regular heartbeat immediately", async () => {
   const sends: { at: number; seq: number; label?: string }[] = [];
   let queuedAckAt = 0;
@@ -746,7 +778,7 @@ test("a queued step crossing a grid point sends the overdue regular heartbeat im
       launch: async () => ({ status: 202, body: { conversationId: "conversation_grid", initialMessage: "queued" } }),
       observe: async () => {
         const queued = sends.find(beat => beat.label === "queued");
-        return queued && sends.some(beat => beat.seq > queued.seq) ? { state: "ended", finalText: "Done" } : { state: "running", firstMessagePending: true };
+        return queued && sends.some(beat => beat.seq > queued.seq) ? { state: "ended", finalText: relayReply("Done") } : { state: "running", firstMessagePending: true };
       }, stop: async () => {}, pollMs: 5,
     } });
     expect(result?.outcome).toBe("answered");
@@ -1108,7 +1140,7 @@ test("an immediately admitted owner can answer in the final ten seconds", async 
       deadline_at: new Date(deadlineAt).toISOString(), answer: { ...contextRequest.answer, max_chars: 1000, progress: "none" },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { ownerPorts: {
         launch: async () => ({ status: 202, body: { conversationId: "conversation_deadline", initialMessage: "delivered" } }),
-        observe: async () => ({ state: "ended", finalText: "Done" }),
+        observe: async () => ({ state: "ended", finalText: relayReply("Done") }),
         stop: async () => {}, pollMs: 5,
       } });
     expect(result?.outcome).toBe("answered");
@@ -1133,7 +1165,7 @@ test("a confirmed owner run outlives the service deadline and delivers its answe
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       ownerPorts: {
         launch: async () => ({ status: 202, body: { conversationId: "conversation_past_deadline", initialMessage: "delivered" } }),
-        observe: async () => { await Bun.sleep(1100); return { state: "ended", finalText: "Done" }; },
+        observe: async () => { await Bun.sleep(1100); return { state: "ended", finalText: relayReply("Done") }; },
         stop: async (_id, action) => { stops.push(action); }, pollMs: 5,
       },
     });
@@ -1232,7 +1264,7 @@ test("a duplicate claim leaves the held lease alone", async () => {
     await server.close();
   }
 });
-test("newly confirmed targets default to a 30 minute hard cap", async () => {
+test("newly confirmed targets default to a 30 minute hard cap and have no grants", async () => {
   const owner = {
     namespace: "test", id: "owner", display_name: "Owner", handle: null,
   };
@@ -1257,6 +1289,9 @@ test("newly confirmed targets default to a 30 minute hard cap", async () => {
     }));
     const confirmed = await confirmRelayPairing("pending_cap", owner.id);
     expect(confirmed.targets[0].hardCapMinutes).toBe(30);
+    const stored = readRelayStore().relays.find(relay => relay.id === confirmed.id)!.targets[0];
+    expect(stored).not.toHaveProperty("requesters");
+    expect(stored).not.toHaveProperty("ownerTier");
   } finally {
     await server.close();
   }
@@ -1591,12 +1626,13 @@ test("the member limit declines a member past it, per chat, and never counts the
   const script = stub(
     `const a=process.argv.slice(2);await Bun.stdin.text();await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`,
   );
-  const ask = (n: number, requester: Record<string, unknown> | null, chat = "chat_key_aaaaaaaaaaaa", target?: Partial<PairedRelay["targets"][number]>) => {
+  const ask = (n: number, requester: Record<string, unknown> | null, chat = "chat_key_aaaaaaaaaaaa", target?: Partial<PairedRelay["targets"][number]>, triggerAuthorKey?: string) => {
     const paired = relay(`${server.origin}/v1`);
     paired.targets[0] = { ...paired.targets[0]!, id: "target_limit", memberLimitPerHour: 2, ...target };
+    const input = askedBy(sampleRequest.input, triggerAuthorKey ? { key: triggerAuthorKey } : requester);
     return runClaimedRequest(paired, {
       ...sampleRequest, request_id: `rq_limit_${n}`, target_id: paired.targets[0]!.id, chat: { key: chat },
-      input: askedBy(sampleRequest.input, requester),
+      input: { ...input, requester },
     }, undefined, { command: script });
   };
   const member = { key: "u_m", is_admin: false, can_restrict_members: false, can_delete_messages: false, is_owner: false, is_anonymous_admin: false };
@@ -1616,6 +1652,9 @@ test("the member limit declines a member past it, per chat, and never counts the
     expect(await ask(4, member, "chat_key_bbbbbbbbbbbb")).toMatchObject({ outcome: "answered" });
     expect(await ask(5, { ...member, is_admin: true })).toMatchObject({ outcome: "answered" });
     expect(await ask(6, { ...member, is_owner: true })).toMatchObject({ outcome: "answered" });
+    const spoofedOwner = { ...member, key: "claimed-owner", is_admin: true, is_owner: true };
+    expect(await ask(15, member, "chat_key_cccccccccccc", { memberLimitPerHour: 1 })).toMatchObject({ outcome: "answered" });
+    expect(await ask(16, spoofedOwner, "chat_key_cccccccccccc", { memberLimitPerHour: 1 }, member.key)).toMatchObject({ outcome: "declined", reason: "invalid_request" });
     // Another member is not affected; 0 and null are no limit; no requester block is never counted.
     expect(await ask(7, { ...member, key: "u_other" })).toMatchObject({ outcome: "answered" });
     expect(await ask(8, member, undefined, { memberLimitPerHour: 0 })).toMatchObject({ outcome: "answered" });
@@ -1632,6 +1671,26 @@ test("the member limit declines a member past it, per chat, and never counts the
     await server.close();
   }
 }, 60_000);
+
+test("conflicting owner and admin claims are refused before member admission", async () => {
+  const server = await startTestRelay((req) => ({ body: req.url?.endsWith("/complete") ? { status: "accepted", duplicate: false } : { status: "ok" } }));
+  const script = stub(`const a=process.argv.slice(2);await Bun.stdin.text();await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`);
+  try {
+    const paired = relay(`${server.origin}/v1`);
+    paired.targets[0]!.id = "target_claimed_member";
+    paired.targets[0]!.memberLimitPerHour = 1;
+    const conflicting = { key: "claimed-owner", is_admin: true, can_restrict_members: true, can_delete_messages: true,
+      is_owner: true, is_anonymous_admin: false };
+    const request = (id: string, requester: typeof conflicting) => ({
+      ...sampleRequest, request_id: id, target_id: paired.targets[0]!.id, chat: { key: "chat_key_claimed_member" },
+      input: { ...sampleRequest.input, requester },
+    });
+    expect(await runClaimedRequest(paired, request("rq_claimed_member_1", conflicting), undefined, { command: script })).toMatchObject({ outcome: "declined", reason: "invalid_request" });
+    expect(readAnswerRecord(paired.id, paired.targets[0]!.id, "rq_claimed_member_1")?.requester).toBeNull();
+    const next = await runClaimedRequest(paired, request("rq_claimed_member_2", { ...conflicting, key: "u1", is_owner: false, is_admin: false }), undefined, { command: script });
+    expect(next).toMatchObject({ outcome: "answered" });
+  } finally { await server.close(); }
+}, 30_000);
 
 test("pre-launch capacity and drain declines leave the member's allowance available", async () => {
   const { drainFile, writeDrain, releaseDrain } = await import("@/lib/selfUpdate/drain");
@@ -1793,7 +1852,7 @@ async function runLoopCase(options: {
   response?: (body: WireCall, attempt: number) => { status?: number; body?: unknown; drop?: boolean } | Promise<{ status?: number; body?: unknown; drop?: boolean }>;
   completeResponse?: (body: unknown, attempt: number) => { status?: number; body?: unknown };
   runtime?: ToolLoopRuntime & { ownerPorts?: import("./ownerRun").OwnerRunPorts };
-  relayId?: string; ownerTier?: boolean;
+  relayId?: string; ownerTier?: boolean; owner?: PairedRelay["owner"];
   reverseReadArrival?: boolean;
   heartbeatResponse?: (seq: number) => { status?: number; body?: unknown };
   features?: string[];
@@ -1840,6 +1899,7 @@ async function runLoopCase(options: {
   });
   const paired = relay(`${server.origin}/v1`);
   if (options.features) paired.features = options.features;
+  if (options.owner) paired.owner = options.owner;
   paired.id = options.relayId ?? `loop_${crypto.randomUUID()}`;
   paired.targets[0] = { ...paired.targets[0]!, id: request.target_id, memberLimitPerHour: null, ...(options.ownerTier !== undefined ? { ownerTier: options.ownerTier } : {}) };
   const previousSelection = accountManager.resolveHeadlessSpawn;
@@ -2093,7 +2153,7 @@ test(`X2 is generated by the real poller and runner with X1 pending and pages ($
     const x2Rounds = fs.readFileSync(path.join(root, "x2-seen"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     const hashes = { schemas: x2Rounds.slice(-3).map((r) => hash(JSON.stringify(r.schema))),
       calls: calls.flatMap((entry) => entry.attempts.map((attempt) => hash(JSON.stringify(attempt.request)))) };
-    const hashFile = path.join(x1Dir, "actions-off-x2-2a-hashes.json");
+    const hashFile = path.join(x1Dir, "actions-off-x2-2a-guest-schema-hashes.json");
 
     const output = JSON.stringify({ x1: { revision: "a0d9245bcac2c2246f29f180f8bd21aa825d478c", claim: "claimed_tools_member.json",
       claim_sha256: createHash("sha256").update(fs.readFileSync(path.join(x1Dir, "claimed_tools_member.json"))).digest("hex") },
@@ -2276,7 +2336,7 @@ test("N1 owner switch OFF preserves v3 runner bytes with additive deadline negot
   const output = JSON.stringify(hashes, null, 2) + "\n";
   if (process.env.LLV_RELAY_CAPTURE_OWNER_N1) fs.writeFileSync(process.env.LLV_RELAY_CAPTURE_OWNER_N1, output);
   else {
-    const expected = JSON.parse(fs.readFileSync(path.join(x1Dir, "owner-tools-off-runner-hashes.json"), "utf8"));
+    const expected = JSON.parse(fs.readFileSync(path.join(x1Dir, "owner-tools-off-runner-guest-schema-hashes.json"), "utf8"));
     const claim = JSON.parse(expected.claim);
     claim.features.push("request_deadline", "relay_guest_answers");
     expected.claim = JSON.stringify(claim);
@@ -2312,7 +2372,9 @@ test("both owner switches preserve non-owner relay runs and reject offered owner
       const on = await runLoopCase({ ...options, ownerTier: true });
       expect(on.completion).toMatchObject({ outcome: "answered" });
       expect({ ...on.completion, duration_ms: 0 }).toEqual({ ...off.completion, duration_ms: 0 });
-      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt, schema }));
+      // The two runs read the wall clock a moment apart; the rest of each surface must match exactly.
+      const withoutClock = (text: string) => text.replace(/<owner_clock>\n[^\n]*\n<\/owner_clock>/u, "<owner_clock/>");
+      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt: withoutClock(prompt), schema }));
       expect(surfaces(on)).toEqual(surfaces(off));
       expect(on.calls).toEqual([]);
       expect(on.record!.profile).not.toHaveProperty("owner");
@@ -2625,6 +2687,30 @@ for (const settled of ["ok", "error", "denied"] as const)
     expect(run.calls[1]).toEqual(run.calls[0]);
     expect(run.record?.toolCalls?.[0]).toMatchObject({ outcome });
     expect(run.completions).toHaveLength(1);
+  });
+
+// The service can post its own result for an action and say so with
+// `delivered: true`. A done outcome it announced gets no second confirmation;
+// every other outcome still reaches the chat from the install.
+for (const [status, delivered] of [["ok", true], ["ok", false], ["error", false], ["error", true]] as const)
+  test(`trigger ${status} ${delivered ? "announced by the service" : "without a service announcement"} confirms in the chat once`, async () => {
+    const request = x1Request("actions_admin");
+    request.request_id = `trigger_announced_${status}_${delivered}`;
+    request.input.request_text = "Створи правило тригера";
+    const run = await runLoopCase({ request,
+      plan: actionPlan("request_trigger_rule_update", `{...reply,text:'A second confirmation.'}`),
+      response: body => ({ body: { ...actionResponse("action_ok", body).body, status, delivered, calls_remaining: 0 } }) });
+    const announced = status === "ok" && delivered;
+    expect(run.completion).toMatchObject({ outcome: "answered", answer: announced
+      ? { action: "ignore", text: "", reply_to: null }
+      : { action: "reply", text: status === "ok" ? "Виконано: оновлення правила тригера." : "Не виконано: оновлення правила тригера." } });
+    expect(run.rounds).toHaveLength(1);
+    expect(run.calls).toHaveLength(1);
+    expect(run.completions).toHaveLength(1);
+    const row = run.record?.toolCalls?.[0];
+    expect(row).toMatchObject({ outcome: status === "ok" ? "done" : "not_done", effect: "action" });
+    expect(row?.delivered).toBe(delivered ? true : undefined);
+    expect(run.record?.answer).toMatchObject({ action: announced ? "ignore" : "reply" });
   });
 
 test("a post-execution switch-off denial prevents a changed-reason ban after switch-on", async () => {
@@ -3056,14 +3142,15 @@ test("chain switches preserve the service wire and legacy record fields", async 
   const cases = ["member", "admin", "owner", "anonymous_admin", "admin_owner_member", "actions_admin", "action_react", "action_ban"];
   const surfaces: Record<string, unknown> = {};
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const owner = { namespace: "test", id: "owner", display_name: "Owner", handle: null };
   async function replay(role: string, ownerTier?: boolean) {
     const request = x1Request(role.startsWith("action_") ? "actions_admin" : role);
-    const run = await runLoopCase({ request, ownerTier, relayId: "baseline_relay", ...(role.startsWith("action_") ? { plan: actionPlan(role === "action_react" ? "react_to_message" : "ban_participant") } : {}) });
+    const run = await runLoopCase({ request, owner, ownerTier, relayId: "baseline_relay", ...(role.startsWith("action_") ? { plan: actionPlan(role === "action_react" ? "react_to_message" : "ban_participant") } : {}) });
     const record = { ...run.record, startedAt: "time", finishedAt: "time", durationMs: 0 };
     if (record.profile) { record.profile = { ...record.profile }; delete record.profile.pageRead; }
     const view = (await import("./store")).publicRelay({ ...run.paired, origin: "https://fixture.example", api_base: "https://fixture.example/v1", pairedAt: "time" });
-    if (ownerTier !== undefined) delete view.targets[0]!.ownerTier;
-    return { calls: run.calls.map((call) => hash(JSON.stringify(call))), record: hash(JSON.stringify(record)), view: hash(JSON.stringify(view)) };
+    const legacyView = { ...view, targets: view.targets.map(({ grantStatus: _status, ...target }) => target) };
+    return { calls: run.calls.map((call) => hash(JSON.stringify(call))), record: hash(JSON.stringify(record)), view: hash(JSON.stringify(legacyView)) };
   }
   for (const role of cases) surfaces[role] = await replay(role);
   if (process.env.LLV_RELAY_CAPTURE_2B) { fs.writeFileSync(process.env.LLV_RELAY_CAPTURE_2B, JSON.stringify({ ...snapshot, surfaces }, null, 2) + "\n"); return; }
@@ -3113,7 +3200,7 @@ test("short owner reply continues the earlier relay answer", async () => {
           earlier_request: { message_id: "earlier-request", text: earlierText } });
         return { status: 202, body: { conversationId: "conversation_reply_fixture" } };
       },
-      observe: async () => ({ state: "ended", finalText: "Fix completed." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("Fix completed.") }), stop: async () => {}, pollMs: 1,
     } });
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: message.id } });
     expect(launches).toBe(1);
@@ -3133,7 +3220,7 @@ test("owner message without a target selects an account and launches once", asyn
       input: { ...contextRequest.input, request_text: "Роби", requester: { ...contextRequest.input.requester, is_owner: true },
         conversation: contextRequest.input.conversation.map(message => ({ ...message, text: "Роби", reply_to: null })) } }, undefined,
       { ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_unresolved_fixture" } }; },
-        observe: async () => ({ state: "ended", finalText: "Please clarify." }), stop: async () => {}, pollMs: 1 } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Please clarify.") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", text: expect.any(String) } });
     expect(select).toHaveBeenCalled();
     expect(launches).toBe(1);
@@ -3210,7 +3297,7 @@ for (const explicitReply of [false, true])
           else expect(run.ownerTurn).not.toHaveProperty("bridgeReport");
           expect(ownerRelayTargetMatches(run.conversationId!, "project-a", "seat-a")).toBe(!explicitReply);
           expect(ownerRelayTargetMatches(run.conversationId!, "project-b", "seat-b")).toBe(true);
-          return { state: "ended", finalText: "Передано до місця проєкту." };
+          return { state: "ended", finalText: relayReply("Передано до місця проєкту.") };
         }, stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered" });
     expect(launches).toBe(1);
@@ -3249,7 +3336,7 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
             expect(readRunLedger().runs[0]).toMatchObject({ conversationId: "conversation_owner_runner", childPid: null,
               ownerTurn: { request: { text: contextRequest.input.conversation[0]!.text, requestText: null } } });
             if (!beats.length || scenario === "lease_lost" && beats.length < 2 || scenario === "hard_cap") return { state: "running" };
-            return { state: "ended", finalText: "Owner reply" };
+            return { state: "ended", finalText: relayReply("Owner reply") };
           },
           stop: async (_id, action) => { stops.push(action); }, pollMs: 5,
         },
@@ -3271,6 +3358,56 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
     } finally { fs.rmSync(switchFile, { force: true }); await server.close(); }
   });
 
+test("owner tier run keeps an enrolment code in chat history out of its run ledger and answer record, and recovery replays", async () => {
+  const { ownerRecoveryRequest } = await import("./ownerLateDelivery");
+  const code = "DLG-0123456789AB";
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const paired = relay(`${server.origin}/v1`);
+  paired.targets[0]!.ownerTier = true;
+  updateRelayStore(s => ({ ...s, relays: [paired] }));
+  const id = "owner_history_code";
+  const history = { ...contextRequest.input.conversation[0], id: "earlier", author: { key: "u2", name: "Person", self: false },
+    text: `@clone please add me ${code}` };
+  const request = { ...contextRequest, request_id: id, chat: { key: "owner-group" },
+    input: { ...contextRequest.input, conversation: [history, ...contextRequest.input.conversation],
+      requester: { ...contextRequest.input.requester, is_owner: true } } };
+  let observed = false;
+  try {
+    const completion = await runClaimedRequest(paired, request, undefined, {
+      command: "/missing-owner-must-never-run-cli", timeoutMs: 4000,
+      ownerPorts: {
+        launch: async body => {
+          expect(JSON.stringify(body).includes(code)).toBe(false);
+          return { status: 202, body: { conversationId: "conversation_owner_history" } };
+        },
+        observe: async () => {
+          const ledger = fs.readFileSync(externalRelayFile("runs"), "utf8");
+          expect(ledger.includes("DLG-")).toBe(false);
+          expect(ledger.includes("[enrolment code]")).toBe(true);
+          const run = readRunLedger().runs.find(run => run.requestId === id)!;
+          const replay = ownerRecoveryRequest(run, paired);
+          expect(replay).toMatchObject({ request_id: id, input: { conversation: [{ text: "@clone please add me [enrolment code]" }, { text: "Hello" }] } });
+          expect(requestSchema.safeParse(replay).success).toBe(true);
+          observed = true;
+          return { state: "ended", finalText: relayReply("Owner reply") };
+        },
+        stop: async () => {}, pollMs: 5,
+      },
+    });
+    expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Owner reply" } });
+    expect(observed).toBe(true);
+    const record = readAnswerRecord(paired.id, "target_1", id);
+    expect(record).not.toBeNull();
+    expect(JSON.stringify(record).includes("DLG-")).toBe(false);
+  } finally { await server.close(); }
+});
+
+
+// A row becomes visible before its async writer releases the lock. Let that
+// writer finish before exercising a synchronous ledger operation.
+function waitForRunWriter() {
+  return withFileLockAsync(externalRelayFile("runs"), () => {}, Date.now() + 2000);
+}
 
 for (const phase of ["running", "pending"] as const) test(`owner cutoff through PATCH stops ${phase} host work and withholds late reply`, async () => {
   const { NextRequest } = await import("next/server");
@@ -3288,8 +3425,9 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
   const paired = relay(`${service.origin}/v1`); paired.targets[0]!.ownerTier = true;
   updateRelayStore(s => ({ ...s, relays: [paired] }));
   const requestId = `cutoff_${phase}`;
+  let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
-    const done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId,
+    done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId,
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       timeoutMs: 2000, ownerPorts: {
         launch: async () => {
@@ -3302,10 +3440,11 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
       },
     });
     await reached;
+    if (phase === "pending") await waitForRunWriter();
     const origin = "http://127.0.0.1:8899";
     const response = await PATCH(new NextRequest(`${origin}/api/external-relay/relays/${paired.id}`, {
       method: "PATCH", headers: { cookie: `llv_operator=${soloBrowserSession()}`, origin, host: "127.0.0.1:8899", "content-type": "application/json" },
-      body: JSON.stringify({ target: { id: "target_1", ownerTier: false } }),
+      body: JSON.stringify({ target: { id: "target_1", enabled: false } }),
     }), { params: Promise.resolve({ id: paired.id }) });
     expect(response.status).toBe(200);
     if (phase === "pending") expect(readRunLedger().runs[0]?.ownerTurn).toMatchObject({ cancel: "kill" });
@@ -3321,7 +3460,11 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
     const { sweepExternalRelayOrphans } = await import("./poller");
     await sweepExternalRelayOrphans();
     expect(readRunLedger().runs).toEqual([]);
-  } finally { release(); await service.close(); }
+  } finally {
+    release();
+    try { await done; await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
+  }
 });
 
 test("owner admission rechecks current store even when the claimed target object is stale", async () => {
@@ -3475,13 +3618,15 @@ test("an owner failure notice keeps its wire outcome, is recorded under its own 
     expect(record).toMatchObject({ outcome: "failure_notice", delivery: "accepted", state: "finished" });
     expect(record?.diagnostic?.source).toBeTruthy();
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ outcome: "failure_notice", delivery: "accepted", diagnosticSource: record!.diagnostic!.source, owner: true, relayId: paired.id });
+    expect(lines[0]).toMatchObject({ outcome: "failure_notice", delivery: "accepted", diagnosticSource: record!.diagnostic!.source,
+      owner: true, relayId: paired.id, answerEngine: "codex", answerRoute: "owner", ownerIntent: null });
     expect(typeof lines[0]!.durationMs).toBe("number");
     expect("promptBytes" in lines[0]!).toBe(true);
     const text = completion?.outcome === "answered" ? completion.answer.text : "";
     expect(text.length).toBeGreaterThan(0);
     expect(JSON.stringify(lines[0])).not.toContain(text);
-    expect(Object.keys(lines[0]!).sort()).toEqual(["delivery", "diagnosticSource", "durationMs", "event", "outcome", "owner", "promptBytes", "relayId", "requestId", "targetId"]);
+    expect(Object.keys(lines[0]!).sort()).toEqual(["answerEngine", "answerRoute", "delivery", "diagnosticSource", "durationMs",
+      "event", "outcome", "owner", "ownerIntent", "promptBytes", "relayId", "requestId", "targetId"]);
   } finally { logging.mockRestore(); info.mockRestore(); await service.close(); }
 });
 
@@ -3597,12 +3742,14 @@ for (const worker of [false, true]) test(`owner runner exception with a refused 
     // Later recovery confirms the stop and sends nothing more.
     recover = true;
     while (!readRunLedger().runs.find(r => r.requestId === requestId)?.ownerTurn?.confirmed) await Bun.sleep(5);
+    await waitForRunWriter();
     await sweepExternalRelayOrphans(ports);
     expect(readRunLedger().runs.find(r => r.requestId === requestId)).toBeUndefined();
     expect(completions).toHaveLength(1);
   } finally {
     recover = true; await done; writer.mockRestore(); logging.mockRestore();
-    dropRun(requestId); await service.close();
+    try { await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
   }
 }, 15000);
 
@@ -3642,7 +3789,8 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
       if (row?.ownerTurn?.cancel && row.ownerTurn.failureReply) process.exit(0);
       await Bun.sleep(5);
     }`], { cwd: process.cwd(), env: { ...process.env, FIXTURE_HOME: home, FIXTURE_REQUEST: JSON.stringify(request),
-    FIXTURE_CONVERSATION: conversationId, FIXTURE_REASON: `${reason} ${paired.credential}` }, stdout: "pipe", stderr: "pipe" });
+    FIXTURE_CONVERSATION: conversationId, FIXTURE_REASON: `${reason} ${paired.credential}` },
+    stdout: "ignore", stderr: "inherit", timeout: 20_000 });
   const logging = spyOn(console, "error").mockImplementation(() => {});
   try {
     expect(await child.exited).toBe(0);
@@ -3683,7 +3831,7 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
     expect(completions.length).toBe(recovery === "completed" ? 0 : 1);
     expect(JSON.stringify(completions)).not.toContain(paired.credential);
   } finally {
-    child.kill(); await child.exited; logging.mockRestore(); dropRun(requestId); await service.close();
+    logging.mockRestore(); dropRun(requestId); await service.close();
   }
 }, 30000);
 
@@ -3738,7 +3886,7 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
       return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.continuation!.operationId };
     },
     observe: async turn => !turn.continuation
-      ? seam === "fresh-receipt" ? observeOwnerTurn(turn, sources) : { state: "ended", finalText: "Done" }
+      ? seam === "fresh-receipt" ? observeOwnerTurn(turn, sources) : { state: "ended", finalText: relayReply("Done") }
       : observeOwnerContinuation(turn, sources),
     stop: async () => {}, stopRetryMs: 1, pollMs: 1,
   };
@@ -3763,8 +3911,11 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
     }
     const record = readAnswerRecord(paired.id, "target_1", requestId);
     expect(record).toMatchObject({ diagnostic: { source: "observation", message: expect.stringContaining(reason) } });
-    expect(completion).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Your request could not be completed. Please try again." } });
+    const text = seam === "continuation-receipt" ? "The agent session could not start." : "Your request could not be completed. Please try again.";
+    const expected = { outcome: "answered", answer: { action: "reply", text, reply_to: request.input.respond_to } };
+    expect(completion).toMatchObject(expected);
     expect(completions).toHaveLength(1);
+    expect(completions).toMatchObject([expected]);
     expect(JSON.stringify(journal)).toContain(requestId);
     expect(JSON.stringify(journal)).toContain(reason);
     for (const surface of [completion, record, journal, completions]) {
@@ -3815,7 +3966,7 @@ for (const worker of [false, true]) test(`owner admission registry ${failure} re
       if (failure === "exception") throw Error(reason);
       return { status: 409, body: { conversationId: begun.receipt.conversationId, error: reason } };
     },
-    observe: async () => ({ state: "ended", finalText: "Next request completed" }),
+    observe: async () => ({ state: "ended", finalText: relayReply("Next request completed") }),
     noExecution: async run => ownerAttemptHasNoExecution(run, registry),
     stop: async () => { stops++; throw Error("unregistered conversation cannot be stopped"); },
   };
@@ -4055,7 +4206,7 @@ for (const releaseFails of [false, true]) for (const worker of [false, true]) te
     const next = await runClaimedRequestWithLeaseWorker(paired, { ...contextRequest, request_id: `${requestId}-next`, chat: { key: `bounded-stop-${worker}` },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { leaseWorker: worker,
       ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: `conversation_next_${worker}`, initialMessage: "delivered" } }),
-        observe: async () => ({ state: "ended", finalText: "Ready" }), stop: async () => { throw Error("unexpected stop"); } } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Ready") }), stop: async () => { throw Error("unexpected stop"); } } });
     expect(next).toMatchObject({ outcome: "answered", answer: { text: "Ready" } });
     expect(stops).toBe(before);
   } finally {
@@ -4225,7 +4376,9 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
       : { status: 503, body: { conversationId } },
     observe: async () => ({ state: "failed" as const, conversationId,
       failure: { kind: "launch-failed" as const, detail: "receipt failed before cleanup was confirmed" } }),
-    stop: async () => { if (++stops === 3) reached(); if (!recover) throw Error("control receipt pending"); }, stopRetryMs: 1,
+    // The recovered conversation is bound after the first three refusals,
+    // before the next control attempt starts.
+    stop: async () => { if (++stops === 4) reached(); if (!recover) throw Error("control receipt pending"); }, stopRetryMs: 1,
   };
   let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
@@ -4233,7 +4386,6 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { ownerPorts: ports });
     void done.then(() => { finished = true; });
     await refused;
-    await new Promise<void>(r => setImmediate(r));
     expect(finished).toBe(false);
     expect(readRunLedger().runs[0]).toMatchObject({ conversationId, ownerTurn: { cancel: "kill", admissionComplete: true } });
     expect(readAnswerRecord(paired.id, "target_1", admission)?.conversationId).toBe(conversationId);
@@ -4249,6 +4401,57 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
   } finally { recover = true; await done; await service.close(); }
 });
 
+test.each(["negotiated", "legacy", "locally refused"] as const)("owner Markdown at completion with a query and a port (%s)", async mode => {
+  const { relayAnswerOp } = await import("./ownerAnswer");
+  const url = "https://example.blog/?p=12345";
+  const index = "https://example.test:8443";
+  const markdown = `**Reading list**\n\n- [Open the post](${url})\n- *Read next* at [the index](${index})`;
+  const plain = `Reading list\n\n- Open the post ${url}\n- Read next at the index ${index}`;
+  const rich = mode !== "legacy";
+  const guide = richRequest().input.format!;
+  const request = { ...contextRequest, request_id: `owner_markdown_${mode.replace(" ", "_")}`,
+    answer: { ...contextRequest.answer, max_chars: rich ? 32_000 : 4000 },
+    ...(rich ? { features: ["relay_rich_messages"] } : {}),
+    input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true },
+      ...(rich ? { format: { ...guide, max_blocks: mode === "locally refused" ? 1 : guide.max_blocks } } : {}) },
+  };
+  const completions: unknown[] = [];
+  const service = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: "ok" } };
+  });
+  const paired = relay(`${service.origin}/v1`);
+  paired.targets[0]!.ownerTier = true;
+  updateRelayStore(s => ({ ...s, relays: [paired] }));
+  const conversationId = "conversation_owner_markdown_fixture";
+  try {
+    const result = await runClaimedRequest(paired, request, undefined, { ownerPorts: {
+      launch: async () => ({ status: 202, body: { conversationId, initialMessage: "delivered" } }),
+      observe: async () => {
+        if (rich) expect(await relayAnswerOp(conversationId, { text: markdown, format: "rich_markdown" }))
+          .toMatchObject({ format: "rich_markdown" });
+        return { state: "ended", finalText: "I will prepare the reading list.\n" + relayReply(rich ? "Draft transcript answer" : markdown) };
+      },
+      stop: async () => { throw new Error("a settled reply needs no cancellation"); },
+      pollMs: 1,
+    } });
+    const format: ExternalRelayAnswer["format"] = rich ? mode === "negotiated" ? "rich_markdown" : "plain" : undefined;
+    const expected = {
+      action: "reply", reply_to: request.input.respond_to,
+      text: mode === "negotiated" ? markdown : plain,
+      ...(format === undefined ? {} : { format }),
+    };
+    expect(result).toMatchObject({ outcome: "answered", answer: expected });
+    expect(completions).toHaveLength(1);
+    expect(completions[0]).toMatchObject({ outcome: "answered", answer: expected });
+    const record = readAnswerRecord(paired.id, request.target_id, request.request_id);
+    expect(record).toMatchObject({ delivery: "accepted", answer: expected });
+    expect(record?.answer?.format).toBe(format);
+    expect(record?.drops ?? []).toEqual(mode === "locally refused" ? [{ part: "text", reason: "blocks" }] : []);
+    expect(record?.completionRefusals).toBeUndefined();
+  } finally { await service.close(); }
+});
+
 test("owner credentials, host paths and key material never reach completion, answer records or diagnostics", async () => {
   const { rotateOperatorSpawnCapability } = await import("@/lib/agent/operatorCapability");
   const control = rotateOperatorSpawnCapability();
@@ -4258,7 +4461,7 @@ test("owner credentials, host paths and key material never reach completion, ans
   const paired = relay(`${service.origin}/v1`); paired.targets[0]!.ownerTier = true;
   paired.credential = randomBytes(32).toString("base64url");
   updateRelayStore(s => ({ ...s, relays: [paired] }));
-  const paths = ["/srv/review-fixture/private-note.txt", "~/private-note.txt", "file:///srv/private-note.txt", String.raw`C:\fixture\private.txt`, String.raw`\\fixture-host\share\private.txt`];
+  const paths = ["/srv/review-fixture/private-note.txt", "~/private-note.txt", "~/private-fixture/nested/secret-notes.md", "file:///srv/private-note.txt", String.raw`C:\fixture\private.txt`, String.raw`\\fixture-host\share\private.txt`];
   const material = "fixture-private-material";
   const pgpMaterial = "fixture-pgp-private-material";
   const value = ["fixture", "host", "credential", "value"].join("-");
@@ -4271,18 +4474,20 @@ test("owner credentials, host paths and key material never reach completion, ans
     const outcome = await runClaimedRequest(paired, { ...contextRequest, request_id: "owner_scrubbed",
       answer: { ...contextRequest.answer, max_chars: 32000 },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
-      ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_scrubbed" } }), observe: async () => ({ state: "ended", finalText }), stop: async () => {} },
+      ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_scrubbed" } }), observe: async () => ({ state: "ended", finalText: relayReply(finalText) }), stop: async () => {} },
     });
     expect(outcome).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining("Done") } });
     const record = readAnswerRecord(paired.id, "target_1", "owner_scrubbed");
     expect(completions).toHaveLength(1);
     expect(record?.answer?.text).toContain("Done");
     for (const surface of [completions, record, diagnostics]) for (const secret of [value, paired.credential, control, spawn, ...paths, material, pgpMaterial]) expect(JSON.stringify(surface)).not.toContain(JSON.stringify(secret).slice(1, -1));
+    for (const surface of [completions, record, diagnostics]) for (const component of ["private-fixture", "nested", "secret-notes.md"])
+      expect(JSON.stringify(surface)).not.toContain(component);
     const encoded = Array.from(paired.credential, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
     const encodedOutcome = await runClaimedRequest(paired, { ...contextRequest, request_id: "owner_encoded",
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_encoded" } }),
-        observe: async () => ({ state: "ended", finalText: `{"detail":"${encoded}"}` }), stop: async () => {} },
+        observe: async () => ({ state: "ended", finalText: relayReply(`{"detail":"${encoded}"}`) }), stop: async () => {} },
     });
     expect(encodedOutcome).toMatchObject({ outcome: "answered", answer: { text: "[redacted]" } });
     expect(completions[1]).toMatchObject({ answer: { text: "[redacted]" } });
@@ -4294,7 +4499,7 @@ test("owner credentials, host paths and key material never reach completion, ans
       const result = await runClaimedRequest(paired, { ...contextRequest, request_id: id,
         input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
         ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_partial" } }),
-          observe: async () => ({ state: "ended", finalText: partial }), stop: async () => {} },
+          observe: async () => ({ state: "ended", finalText: relayReply(partial) }), stop: async () => {} },
       });
       expect(result).toMatchObject({ outcome: "answered", answer: { text: "[redacted]" } });
       expect(completions.at(-1)).toMatchObject({ answer: { text: "[redacted]" } });
@@ -4309,7 +4514,7 @@ test("owner credentials, host paths and key material never reach completion, ans
         answer: { ...contextRequest.answer, max_chars: 32000 },
         input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
         ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_opaque" } }),
-          observe: async () => ({ state: "ended", finalText: JSON.stringify({ detail: opaque }) }), stop: async () => {} },
+          observe: async () => ({ state: "ended", finalText: relayReply(JSON.stringify({ detail: opaque })) }), stop: async () => {} },
       });
       const opaqueRecord = readAnswerRecord(paired.id, "target_1", id);
       expect(opaqueOutcome).toMatchObject({ outcome: "answered" });
@@ -4420,7 +4625,9 @@ for (const leaseWorker of [false, true]) test(`long rich refusal is recorded and
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "The answer was too long to deliver after the service refused its original format. Please request a shorter answer." } });
     expect(completions).toHaveLength(2);
     const record = readAnswerRecord(paired.id, request.target_id, request.request_id);
-    expect(record).toMatchObject({ outcome: "failure_notice", delivery: "accepted", answer: { text }, completionRefusals: [{ status: 422, code: "invalid_format", reason: "rich_limit_exceeded" }] });
+    expect(record).toMatchObject({ outcome: "failure_notice", delivery: "accepted", answer: { text },
+      drops: [{ part: "answer", reason: "rich_limit_exceeded" }],
+      completionRefusals: [{ status: 422, code: "invalid_format", reason: "rich_limit_exceeded" }] });
     expect(log.mock.calls).toContainEqual(["External relay completion refused", { request: request.request_id.slice(0, 8), status: 422, code: "invalid_format", reason: "rich_limit_exceeded" }]);
     expect(JSON.stringify(record?.completionRefusals)).not.toContain("private parser input");
   } finally { log.mockRestore(); await service.close(); }
@@ -4500,22 +4707,26 @@ test.each(["ok","lease_lost","refused","media_only_refused","outside","ignore"])
     await Bun.write(${JSON.stringify(marker)},path.dirname(out));
     console.log(JSON.stringify({type:'thread.started',thread_id:'thread_image'}));
     console.log(JSON.stringify({type:'item.completed',item:{type:'image_generation_call'}}));
-    await Bun.write(out,JSON.stringify({action:${JSON.stringify(mode==="ignore"?"ignore":"reply")},text:${JSON.stringify(mode==="media_only_refused"?"":"Picture")},reply_to:'m1',format:'plain',buttons:[],attachments:[{path:${mode==="outside"?JSON.stringify(path.join(root,"outside.png")):"file"},kind:'photo',caption:'Picture'}]}));`);
+    await Bun.write(out,JSON.stringify({action:${JSON.stringify(mode==="ignore"?"ignore":"reply")},text:${JSON.stringify(mode==="media_only_refused"?"":"Picture")},reply_to:'m1',format:'plain',buttons:[],attachments:[{path:${mode==="outside"?JSON.stringify(path.join(root,"outside.png")):"file"},kind:'photo',caption:''}]}));`);
   const paired=relay(`${server.origin}/v1`);
   try {
-    const result=await runClaimedRequest(paired,request,undefined,{command});
+    const result=await runClaimedRequestWithLeaseWorker(paired,request,undefined,{command,leaseWorker:mode==="ok"});
     seenRunDir=fs.readFileSync(marker,"utf8");
     if(mode==="lease_lost") {expect(result).toBeNull();expect(sent).toEqual([]);}
     else if(mode==="media_only_refused") expect(result).toMatchObject({outcome:"failed",reason:"invalid_answer"});
     else if(mode==="ignore") expect(result).toMatchObject({outcome:"answered",answer:{action:"ignore",text:"",format:"plain",buttons:[]}});
     else if(mode==="refused") expect(result).toMatchObject({outcome:"failed",reason:"invalid_answer"});
     else if(mode==="outside") {expect(result).toMatchObject({outcome:"answered"});expect(result && "answer" in result ? result.answer.attachments??[]:[]).toEqual([]);}
-    else {expect(result).toMatchObject({outcome:"answered",answer:{attachments:[{kind:"photo",caption:"Picture"}]}});}
+    else {expect(result).toMatchObject({outcome:"answered",answer:{attachments:[{kind:"photo",caption:""}]}});}
     expect(puts).toBe(mode==="outside" || mode==="ignore"?0:1);
     expect(fs.existsSync(seenRunDir)).toBe(false);
     const record=readAnswerRecord(paired.id,request.target_id,request.request_id);
     expect(record).toHaveProperty("features",request.features);
     expect(JSON.stringify(record)).not.toContain(seenRunDir);
+    if(mode==="ok") {
+      expect(sent).toEqual([result]);
+      expect(record).toMatchObject({delivery:"accepted",drops:[],answer:{attachments:[{kind:"photo",caption:""}]}});
+    }
     if(mode==="outside") expect(record).toHaveProperty("drops",[{part:"attachment",index:0,reason:"outside_run"}]);
     if(mode.includes("refused")) expect(record).toHaveProperty("drops",[{part:"attachment",reason:"unsupported_media_type"},...(mode==="refused"?[{part:"answer",reason:"attachment_not_ready"}]:[])]);
   } finally {await server.close();}
@@ -4524,9 +4735,11 @@ test.each(["ok","lease_lost","refused","media_only_refused","outside","ignore"])
 
 test.each([["claude",false,false],["codex",false,false],["codex",true,false],["claude",false,true]] as const)("owner %s returns rich text, buttons and a document through the real MCP binding (lease loss=%s, relay_answer text=%s)", async (engine, leaseLost, composed)=>{
   const { richRequest }=await import("./rich.fixture");
+  const { recordOwnerRelayHandoffOutcome } = await import("./ownerAuthority");
   const { viewerMcpBindings, productionDomainDependencies }=await import("@/lib/mcp/bindings");
   const ownerHome=fs.mkdtempSync(path.join("/tmp","relay-rich-owner-"));
-  fs.mkdirSync(path.join(ownerHome,"handoff")); const file=path.join(ownerHome,"handoff","report.md");fs.writeFileSync(file,"# Report");
+  const handoff=path.join(ownerHome,"handoff");
+  fs.mkdirSync(handoff); let file=path.join(handoff,"report.md");fs.writeFileSync(file,"# Report");
   const oldHome=process.env.HOME, oldState=process.env.LLV_STATE_DIR; process.env.HOME=ownerHome; process.env.LLV_STATE_DIR=path.join(ownerHome,"state");
   const request=richRequest(true);request.request_id=`rq_owner_rich_${engine}_${leaseLost}_${composed}`;
   request.input.requester={key:"u1",is_owner:true,is_admin:true,is_anonymous_admin:false,can_delete_messages:true,can_restrict_members:true};
@@ -4543,19 +4756,32 @@ test.each([["claude",false,false],["codex",false,false],["codex",true,false],["c
   const conversationId=`conversation_owner_rich_${engine}_${composed}`;
   const binding=(via?:{deputy:string},kind="agent")=>viewerMcpBindings(undefined,{get:async()=>({}),post:async()=>({})},{...productionDomainDependencies,callerAttribution:()=>({kind,conversationId,role:null,...(via?{via}:{})})} as never);
   const own=binding();let observedError:unknown;
-  const text=composed ? "# Report\n\nThe chat reply cites its [source](https://example.com/source) inline." : leaseLost ? "Owner reply" : ("# Report\n\n"+"Long report. ".repeat(500)).trimEnd();
+  const text=composed ? "# Report\n\nThe chat reply cites its [source](https://example.com/source) inline.\n\n" +
+    "The group can review the details in the report. ".repeat(6).trimEnd() : leaseLost ? "Owner reply" : ("# Report\n\n"+"Long report. ".repeat(500)).trimEnd();
   // With relay_answer text, the last message stays in the session.
   const lastMessage=composed ? "Answered in the chat.\n\nSources:\n- [Source](https://example.com/source)" : text;
   try {
     const result=await runClaimedRequest(paired,request,undefined,{timeoutMs:10000,ownerPorts:{
-      launch:async body=>{expect(body.prompt).toContain("<format>");expect(body.prompt).toContain("relay_answer");return {status:202,body:{conversationId}};},
+      launch:async body=>{
+        expect(body.prompt).toContain("<format>");
+        expect(body.prompt).toContain(JSON.stringify(handoff));
+        const runDir=readRunLedger().runs.find(row=>row.requestId===request.request_id)!.runDir;
+        const outputDir=path.join(runDir,"outbox");
+        expect(body.prompt).toContain(JSON.stringify(outputDir));
+        if(composed) {
+          file=path.join(outputDir,"report.md");
+          fs.writeFileSync(file,"# Report");
+        }
+        return {status:202,body:{conversationId}};
+      },
       observe:async()=>{
         try{
           await expect(binding({deputy:"seat"}).relay_answer({format:"rich_markdown"})).rejects.toMatchObject({details:{code:"relay_answer_unavailable"}});
           await expect(binding(undefined,"voice-gateway").relay_answer({format:"rich_markdown"})).rejects.toMatchObject({details:{code:"relay_answer_unavailable"}});
+          if (composed) expect(await recordOwnerRelayHandoffOutcome(conversationId, { status: "accepted", project: null, code: null })).toBe(true);
           await own.relay_answer({...(composed?{text}:{}),format:"rich_markdown",mentions:[{author_key:"u1",offset:2,length:6}],buttons:[[{text:"Open",url:"https://example.com/report"}]],attachments:[{path:file,kind:"document",caption:"Report"}]});
         }catch(error){observedError=error;}
-        return {state:"ended",finalText:lastMessage};
+        return {state:"ended",finalText:composed ? "I will draft a response.\n" + relayReply(lastMessage) : relayReply(lastMessage)};
       },stop:async()=>{},pollMs:1}});
     if(observedError)throw observedError;
     expect(result).toMatchObject({outcome:"answered",answer:{text}});
@@ -4590,7 +4816,7 @@ test("negotiated tool rounds reject plain over the cap and preserve their rich a
   expect(refused.completion).toMatchObject({outcome:"failed",reason:"invalid_answer"});
 });
 test.each([false, true])("owner reply chains reuse one conversation, learn bot answers and bind only the current authority (rich %s)", async rich => {
-  const { liveOwnerRelayConversation, ownerRelayPayload } = await import("./ownerAuthority");
+  const { liveOwnerRelayConversation, ownerRelayHandoff } = await import("./ownerAuthority");
   const { relayServiceToolsOp } = await import("./ownerServiceTools");
   const { relayAnswerOp } = await import("./ownerAnswer");
   const { formatGuide } = await import("./rich.fixture");
@@ -4621,14 +4847,14 @@ test.each([false, true])("owner reply chains reuse one conversation, learn bot a
       const held = registry.holdDelivery("conversation_chain_fixture", prompt, turn.clientAttemptId, "text", [], null, { operationId: turn.clientAttemptId });
       registry.recordDeliveryOutcome(held.id, "delivered");
       expect(liveOwnerRelayConversation("conversation_chain_fixture")).toBe(true);
-      expect(ownerRelayPayload("context", "conversation_chain_fixture")?.text).toContain(current.endsWith("2") ? "Fixture turn turn-2" : "Fixture turn turn-3");
+      expect(ownerRelayHandoff("context", "conversation_chain_fixture").payload?.text).toContain(current.endsWith("2") ? "Fixture turn turn-2" : "Fixture turn turn-3");
       return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId };
     },
     observe: async () => {
       const listed = await relayServiceToolsOp("conversation_chain_fixture", { op: "list" });
       expect(listed).toHaveProperty("tools.0");
       if (rich) expect(await relayAnswerOp("conversation_chain_fixture", { format: "rich_markdown", buttons })).toMatchObject({ format: "rich_markdown", buttons });
-      return { state: "ended", finalText: text };
+      return { state: "ended", finalText: relayReply(text) };
     }, stop: async () => {}, pollMs: 1,
   };
   try {
@@ -4643,7 +4869,7 @@ test.each([false, true])("owner reply chains reuse one conversation, learn bot a
       }
       expect(liveOwnerRelayConversation("conversation_chain_fixture")).toBe(false);
       expect(await relayServiceToolsOp("conversation_chain_fixture", { op: "list" })).toBeNull();
-      expect(ownerRelayPayload("context", "conversation_chain_fixture")).toBeNull();
+      expect(ownerRelayHandoff("context", "conversation_chain_fixture").payload).toBeNull();
       expect(await relayAnswerOp("conversation_chain_fixture", { format: "plain" })).toBeNull();
     }
     expect(launches).toBe(1); expect(readConversations()).toHaveLength(1);
@@ -4670,7 +4896,7 @@ for (const refusal of ["history", "account", "accepted-failure"] as const) test(
       return { ok: false, structured: true, outcome: "failed", status: 409, admission: "refused",
         error: refusal === "history" ? "Conversation history is unavailable" : "The conversation account is unavailable" };
     },
-    observe: async turn => turn.continuation && refusal === "accepted-failure" ? { state: "failed" } : { state: "ended", finalText: "Done" },
+    observe: async turn => turn.continuation && refusal === "accepted-failure" ? { state: "failed" } : { state: "ended", finalText: relayReply("Done") },
     stop: async () => {}, pollMs: 1,
   };
   try {
@@ -4711,7 +4937,7 @@ test.each([0, 10000])("continued owner latency: five identical-input pairs (%s h
   const ports: import("./ownerRun").OwnerRunPorts = {
     launch: async body => { launches++; engine(String(body.prompt)); return { status: 202, body: { conversationId: `conversation_latency_${launches}` } }; },
     continue: async (turn, prompt) => { sends++; engine(prompt); return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
   };
   try {
     for (let pair = 0; pair < 5; pair++) {
@@ -4764,6 +4990,23 @@ test("a chain tool loop resumes its session and sends only each new result batch
 });
 
 
+test("every round of a chain tool loop carries the owner's clock as it reads at that round", async () => {
+  const start = Date.parse("2026-01-20T13:45:10.000Z"), step = 7 * 60_000;
+  let now = start;
+  const run = await runLoopCase({ chainConversations: true, runtime: { now: () => now },
+    plan: `return round<=2?{action:'call',text:'',reply_to:null,calls:[call('search_docs',{query:'round '+round})]}:reply;`,
+    response: body => { now += step; return { body: { ...x1Results.ok, call_id: body.call_id } }; } });
+  expect(run.completion).toMatchObject({ outcome: "answered" });
+  expect(run.calls).toHaveLength(2); expect(run.rounds).toHaveLength(3);
+  run.rounds.forEach((round: { prompt: string }, index: number) =>
+    expect(round.prompt).toContain(relayClockSection(relayClock(start + index * step))));
+  // Later rounds stay compact: the new result batch alone, without the conversation or the static sections.
+  for (const round of run.rounds.slice(1)) {
+    expect(round.prompt).not.toContain("<conversation>\n"); expect(round.prompt).not.toContain("<service_instructions>");
+  }
+  expect(projectionsOf(run, 1)).toHaveLength(1); expect(projectionsOf(run, 2)).toHaveLength(1);
+});
+
 test("owner pins survive member subthreads and refuse another chat or requester", async () => {
   const { readConversations } = await import("./conversations");
   const server = await startTestRelay(() => ({ body: { status: "ok" } }));
@@ -4775,7 +5018,7 @@ test("owner pins survive member subthreads and refuse another chat or requester"
     launch: async () => ({ status: 202, body: { conversationId: `conversation_scope_${++launches}` } }),
     continue: async turn => { deliveries.push(turn.conversationId!); return { ok: true, structured: true,
       target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
   };
   const command = stub(`const args=process.argv.slice(2);await Bun.stdin.text();await Bun.write(args[args.indexOf('--output-last-message')+1],JSON.stringify({action:"reply",text:"Done",reply_to:null}));`);
   const make = (id: string, parent: string | null, owner: boolean, key = "fixture-owner") => ({ ...contextRequest,
@@ -4846,7 +5089,7 @@ test("owner tool lease loss closes service tools and preserves one owner answer"
       launch: async () => ({ status: 202, body: { conversationId: "conversation_owner_lease_loss" } }),
       observe: async () => {
         if (!observed) { observed = true; await bindings.relay_service_tools({ op: "call", calls: [{ tool: "get_media", arguments: {} }] }); }
-        return { state: "ended", finalText: "Saved owner answer" };
+        return { state: "ended", finalText: relayReply("Saved owner answer") };
       }, stop: async (_id, action) => { stops.push(action); }, pollMs: 1,
     } });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Saved owner answer" } });
@@ -4877,7 +5120,7 @@ test("a definitive completion lease refusal delivers the durable owner answer on
   try {
     const result = await runClaimedRequest(paired, request, undefined, { leaseWorker: false,
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_completion_lease_refused" } }; },
-        observe: async () => ({ state: "ended", finalText: "Retained owner answer" }), stop: async () => {} },
+        observe: async () => ({ state: "ended", finalText: relayReply("Retained owner answer") }), stop: async () => {} },
     });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Retained owner answer" } });
     expect(launches).toBe(1);
@@ -5131,7 +5374,7 @@ test(`owner ${mode} answers an oversized required parent through a context file`
         operationId: turn.clientAttemptId, receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId,
           conversationId: turn.conversationId!, kind: "send" as const, status: "delivered" as const, at: "2026-11-11T12:00:00.000Z", revision: 1 } };
     },
-    observe: async () => ({ state: "ended" as const, finalText: "Ready" }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended" as const, finalText: relayReply("Ready") }), stop: async () => {}, pollMs: 1,
   }, cloudTransport: async () => { cloud++; throw new Error("an overflowing context must stay local"); } };
   try {
     if (mode === "cloud") {
@@ -5365,7 +5608,7 @@ test.each([...unreadableMediaCases])(`unreadable reply media preserves the text 
   try {
     const result = await runClaimedRequest(paired, request, undefined, { command: fake, timeoutMs: 10000,
       ownerPorts: { launch: async body => { launches++; fs.writeFileSync(marker, String(body.prompt)); return { status: 202, body: { conversationId: "conversation_unreadable_media" } }; },
-        observe: async () => ({ state: "ended", finalText: "Two short posts" }), stop: async () => {}, pollMs: 1 } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Two short posts") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Two short posts" } });
     expect(completions).toHaveLength(1);
     expect(downloads).toBe((mode.includes("gif") || mode.includes("animation") || ["oversize", "unavailable"].includes(mode)) ? 0 : 1);
@@ -5412,5 +5655,45 @@ test.each(["declared", "mismatch", "oversize", "unavailable", "marker", "documen
     expect(readAnswerRecord(paired.id, paired.targets[0]!.id, request.request_id)).toMatchObject({ outcome: "answered" });
     expect(await runClaimedRequest(paired, request)).toEqual(result);
     expect(completions).toBe(1);
+  } finally { await server.close(); }
+});
+
+const nonTextTriggers = [
+  { name: "sticker", fields: { kind: "sticker", sticker_emoji: "⭐️", sticker_format: "tgs", media_description: "A star spins slowly." },
+    rendered: { kind: "sticker", sticker_format: "tgs", media_description: "sticker ⭐️: A star spins slowly." } },
+  { name: "quote", fields: { quote: { text: "A star spins slowly." } },
+    rendered: { quoted_part_of_replied_to_message: { text: "A star spins slowly." } } },
+  { name: "external-context", fields: { external_reply_context: "A star spins slowly." },
+    rendered: { untrusted_external_reply_context_from_another_chat: "A star spins slowly." } },
+] as const;
+for (const { name, fields, rendered } of nonTextTriggers) test(`an unreadable history photo does not suppress a ${name} trigger`, async () => {
+  const request = richRequest();
+  request.request_id = `unreadable-history-photo-${name}-trigger`;
+  request.features!.push("requester_context", "relay_media_in", "relay_history_media");
+  request.input.request_text = null;
+  const sample = request.input.conversation[0]!;
+  const trigger = { ...sample, text: "", ...fields };
+  const historyPhoto = { ...sample, id: "older-photo", text: "", media: [{ ref: "missing-history-photo", kind: "photo" as const,
+    availability: "missing" as const, mime_type: "image/jpeg", byte_size: 12, expires_at: "2099-01-01T00:00:00Z" }] };
+  request.input.respond_to = trigger.id;
+  request.input.conversation = [historyPhoto, trigger];
+  const completions: unknown[] = [];
+  const server = await startTestRelay(req => {
+    if (req.url?.endsWith("/complete")) completions.push(req);
+    return { body: { status: "ok" } };
+  });
+  const paired = relay(`${server.origin}/v1`);
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  const marker = path.join(root, `${name}-trigger-prompt`);
+  const fake = stub(`const a=process.argv.slice(2), prompt=await Bun.stdin.text();
+    await Bun.write(${JSON.stringify(marker)},prompt);
+    await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Seen',reply_to:null}));`);
+  try {
+    const result = await runClaimedRequest(paired, request, undefined, { command: fake });
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Seen" } });
+    expect(completions).toHaveLength(1);
+    const prompt = fs.readFileSync(marker, "utf8");
+    const rows = JSON.parse(prompt.match(/<conversation>\n([^\n]+)\n<\/conversation>/)![1]!);
+    expect(rows.find((row: { id: string }) => row.id === trigger.id)).toMatchObject(rendered);
   } finally { await server.close(); }
 });

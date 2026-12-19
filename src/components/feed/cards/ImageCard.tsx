@@ -5,8 +5,10 @@ import { useState, type SyntheticEvent } from "react";
 import { useIsMobile } from "@/hooks/useIsMobile";
 
 import { GlyphIcon } from "../../icons";
-import { artifactBasename, artifactContentUrl, artifactMetaUrl } from "../../preview/artifactResource";
+import { artifactBasename, artifactContentUrl, artifactMetaUrl, type FileGrant } from "../../preview/artifactResource";
+import { useFileGrant } from "../fileGrant";
 import { Lightbox } from "../Lightbox";
+import { ownPictureMeasure } from "../measure";
 import { tr, type ImageSource } from "../parse";
 
 type ImageView = "chip" | "thumb" | "full";
@@ -20,9 +22,9 @@ const FAILURE_KEY = {
 
 /* Why a file the card could not draw failed, from the artifact route's typed
    code: gone from disk, fenced out of the served folders, or anything else. */
-async function pathFailure(path: string): Promise<ImageFailure> {
+async function pathFailure(path: string, grant: FileGrant | null): Promise<ImageFailure> {
   try {
-    const res = await fetch(artifactMetaUrl(path), { cache: "no-store" });
+    const res = await fetch(artifactMetaUrl(path, grant), { cache: "no-store" });
     if (res.ok) return "unavailable";
     const code = ((await res.json().catch(() => ({}))) as { code?: unknown }).code;
     if (code === "not-found" || code === "not-a-file") return "gone";
@@ -36,7 +38,7 @@ async function pathFailure(path: string): Promise<ImageFailure> {
 /* How the card and the viewer name a picture and where its bytes load from.
    A loaded picture's natural size stands in for dimensions the transcript did
    not carry. */
-export function imageCardText(source: ImageSource, natural: { w: number; h: number } | null = null) {
+export function imageCardText(source: ImageSource, natural: { w: number; h: number } | null = null, grant: FileGrant | null = null) {
   const width = source.w ?? natural?.w;
   const height = source.h ?? natural?.h;
   const dims = width && height ? `${width}×${height}` : "";
@@ -51,7 +53,7 @@ export function imageCardText(source: ImageSource, natural: { w: number; h: numb
     name,
     caption: [dims, size].filter(Boolean).join(" · "),
     label: `${tr("render.image")} ${dims || name}`.trim(),
-    src: source.path !== undefined ? artifactContentUrl(source.path) : `data:${source.media};base64,${source.data}`,
+    src: source.path !== undefined ? artifactContentUrl(source.path, { grant }) : `data:${source.media};base64,${source.data}`,
   };
 }
 
@@ -66,21 +68,29 @@ export function imageCardText(source: ImageSource, natural: { w: number; h: numb
  * for a card that already sits under a tool line. `quietOutsideRoots` draws
  * nothing for a file the route's fence refuses: a live row's settled echo
  * shows that picture from the transcript's own bytes, so a pill there would
- * only flash and vanish.
+ * only flash and vanish. `own` is a picture the operator sent: it sits on their
+ * side of the conversation at the size their own message may take.
  */
-export function ImageCard({ inset = false, quietOutsideRoots = false, at, ...source }: ImageSource & { inset?: boolean; quietOutsideRoots?: boolean; at?: number }) {
+export function ImageCard({ inset = false, quietOutsideRoots = false, own = false, at, ...source }: ImageSource & { inset?: boolean; quietOutsideRoots?: boolean; own?: boolean; at?: number }) {
   const [view, setView] = useState<ImageView>("thumb");
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
-  const [failure, setFailure] = useState<ImageFailure | null>(null);
   const isMobile = useIsMobile();
   const path = source.path;
-  const { dims, size, name, caption, label, src } = imageCardText(source, natural);
-  const gutter = inset ? "" : "ml-9 ";
+  const grant = useFileGrant();
+  const { dims, size, name, caption, label, src } = imageCardText(source, natural, grant);
+  /* A failure belongs to the address that failed: the same picture asked for
+     a task that shows it loads again. */
+  const [failed, setFailed] = useState<{ src: string; failure: ImageFailure } | null>(null);
+  const failure = failed?.src === src ? failed.failure : null;
+  const setFailure = (next: ImageFailure) => setFailed({ src, failure: next });
+  /* No avatar column on the phone, and none on the operator's side. */
+  const gutter = inset || own || isMobile ? "" : "ml-9 ";
+  const measure = own ? ownPictureMeasure(isMobile) : null;
 
   if (failure === "outside" && quietOutsideRoots) return null;
   if (failure) {
     return (
-      <div className={`my-2 ${gutter}min-w-0`}>
+      <div className={`my-2 ${gutter}min-w-0${own ? " flex justify-end" : ""}`}>
         <span
           data-image-unavailable={failure}
           className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-sunken px-2.5 py-1 text-[11.5px] font-semibold text-muted"
@@ -99,7 +109,7 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, at, ...sou
       <button
         type="button"
         onClick={() => setView("thumb")}
-        className={`my-2 ${gutter}flex max-w-full items-center gap-2 rounded-[14px] border border-border bg-card px-3.5 py-2 text-[13px] shadow-1 [@media(pointer:coarse)]:min-h-11 ${isMobile ? "min-h-11" : ""}`}
+        className={`my-2 ${gutter}${own ? "ml-auto w-fit " : ""}flex max-w-full items-center gap-2 rounded-[14px] border border-border bg-card px-3.5 py-2 text-[13px] shadow-1 [@media(pointer:coarse)]:min-h-11 ${isMobile ? "min-h-11" : ""}`}
       >
         <span className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-lg bg-sunken">
           <GlyphIcon name="image" className="h-4 w-4" />
@@ -117,10 +127,10 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, at, ...sou
   };
   const onError = () => {
     if (path === undefined) return setFailure("unavailable");
-    void pathFailure(path).then(setFailure);
+    void pathFailure(path, grant).then(setFailure);
   };
   return (
-    <div className={`my-2 ${gutter}min-w-0`}>
+    <div data-own-picture={own ? "" : undefined} className={`my-2 ${gutter}min-w-0${measure ? ` ml-auto flex flex-col items-end ${measure.box}` : ""}`}>
       {/* next/image cannot serve a base64 data URI or a fenced local file. */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
@@ -132,10 +142,12 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, at, ...sou
         onLoad={onLoad}
         onError={onError}
         onClick={() => setView("full")}
-        className="block max-h-[240px] max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain"
+        className={`block ${measure ? measure.image : "max-h-[240px]"} max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain`}
       />
-      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 text-[12px] text-muted">
-        {caption ? <span data-image-caption className="tabular-nums">{caption}</span> : null}
+      <div className={`mt-1 flex min-w-0 flex-wrap items-center gap-x-2 text-[12px] text-muted${own ? " justify-end" : ""}`}>
+        {/* The operator knows their own picture: its pixel size and bytes are
+            the agent's business, and the full-size viewer still names them. */}
+        {caption && !own ? <span data-image-caption className="tabular-nums">{caption}</span> : null}
         <button type="button" onClick={() => setView("chip")} className="hover:text-primary [@media(pointer:coarse)]:min-h-11">
           {tr("common.collapse")}
         </button>

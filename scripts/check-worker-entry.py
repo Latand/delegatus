@@ -26,6 +26,10 @@ libc.process_vm_readv.restype = c.c_ssize_t
 MACHINES = {"x86_64": (0xC000003E, 317, (2, 257, 437), (59, 322)),
             "aarch64": (0xC00000B7, 277, (56, 437), (221, 281))}
 RECV, SEND, ID_VALID = 0xC0502100, 0xC0182101, 0x40082102
+# How long a finished command's adopted children may take to finish leaving
+# before they are survivors. It is OWNED_PROCESS_DRAIN_MS in
+# src/lib/testing/ownedDrain.ts, which the other owned-process checks share.
+OWNED_PROCESS_DRAIN_SECONDS = 3.0
 
 
 class Filter(c.Structure):
@@ -270,7 +274,11 @@ def cancel_children(sig):
     return signal_children(sig)
 
 
-def finish_children(cancelled):
+def finish_children(cancelled, survivor_record=None, drain_seconds=OWNED_PROCESS_DRAIN_SECONDS):
+    # `cancelled` is a flag or a callable read again while draining, so a
+    # cancellation that arrives then ends the drain at once.
+    is_cancelled = cancelled if callable(cancelled) else lambda: cancelled
+
     def reap():
         while True:
             try:
@@ -280,10 +288,8 @@ def finish_children(cancelled):
             if not pid:
                 return
 
-    settle_deadline = time.monotonic() + 0.02
-    while True:
-        reap()
-        remaining = set()
+    def running():
+        live = set()
         for pid in child_pids(os.getpid()):
             try:
                 fd = os.pidfd_open(pid)
@@ -293,22 +299,41 @@ def finish_children(cancelled):
                     exited = select.poll()
                     exited.register(fd, select.POLLIN)
                     if not exited.poll(0):
-                        remaining.add(pid)
+                        live.add(pid)
                 finally:
                     os.close(fd)
             except (FileNotFoundError, ProcessLookupError):
                 pass
+        return live
+
+    settle_deadline = None
+    drain_deadline = time.monotonic() + drain_seconds
+    while True:
+        reap()
+        remaining = running()
         # Terminal parents can have forked another child after our snapshot.
         # Reap them and refresh adoption before certifying an empty tree.
         reap()
         if remaining:
-            break
+            # An adopted child may still be acting on its teardown signal or
+            # ending because it saw its owner go. Judge it after the shared
+            # bounded drain; a cancellation cleans up at once.
+            if is_cancelled() or time.monotonic() >= drain_deadline:
+                break
+            settle_deadline = None
+            time.sleep(0.02)
+            continue
         pending = child_pids(os.getpid())
         if not pending:
             return False
+        # A child that exited between the reap and this snapshot gets its own
+        # short settle window, including one that ended while draining.
+        if settle_deadline is None:
+            settle_deadline = time.monotonic() + 0.02
         if time.monotonic() >= settle_deadline:
             remaining = pending
             break
+    cancelled = is_cancelled()
     leaked = not cancelled
     if leaked:
         # This is the owned runner's cleanup verdict even when the subreaper
@@ -323,7 +348,15 @@ def finish_children(cancelled):
             except (FileNotFoundError, ProcessLookupError):
                 identity = "null"
             identities.append(f"{pid} ({identity})")
-        print("owned runner: surviving owned processes: " + ", ".join(identities), file=sys.stderr)
+        diagnostic = "owned runner: surviving owned processes: " + ", ".join(identities)
+        if survivor_record:
+            try:
+                fd = os.open(survivor_record["file"], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as record:
+                    json.dump({"token": survivor_record["token"], "diagnostic": diagnostic}, record)
+            except OSError:
+                print("owned runner: could not record surviving owned processes", file=sys.stderr)
+        print(diagnostic, file=sys.stderr)
     # Finish before the runner's own TERM escalation. Cancellation already
     # signalled the tree while its main command was shutting down.
     grace = 0.3 if cancelled else 0.1
@@ -340,7 +373,7 @@ def finish_children(cancelled):
     raise RuntimeError("worker entry owned children survived cleanup")
 
 
-def reuse_listener():
+def reuse_listener(survivor_record):
     # Keep a nested runner's orphans under that runner. Execing the command
     # here would reparent its daemons to the outer listener, beyond the inner
     # broker's ancestry and cancellation authority. No second filter is set.
@@ -370,8 +403,8 @@ def reuse_listener():
             pid, status = os.waitpid(-1, 0)
             if pid == child:
                 result = os.waitstatus_to_exitcode(status)
-                leaked = finish_children(cancelled)
-                return (result if result >= 0 else 128 - result) or int(leaked)
+                leaked = finish_children(lambda: cancelled, survivor_record)
+                return result or int(leaked)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         os.close(fd)
@@ -380,9 +413,12 @@ def reuse_listener():
 def main():
     if platform.machine() not in MACHINES:
         raise RuntimeError("worker entry unsupported Linux architecture; command did not run")
+    # This capability belongs to the subreaper. The command and its
+    # descendants inherit neither the path nor the invocation token.
+    survivor_record = json.loads(os.environ.pop("LLV_OWNED_ENTRY_SURVIVORS", "null"))
     ancestor = ancestor_supervisor()
     if ancestor:
-        return reuse_listener()
+        return reuse_listener(survivor_record)
     group = os.environ.get("LLV_OWNED_TEST_RUN_CGROUP")
     if group and not os.environ.get("LLV_SIGNAL_SANDBOX"):
         with open("/proc/self/cgroup") as file:
@@ -796,8 +832,8 @@ def main():
                 if ticket[3] and time.monotonic() >= ticket[4]:
                     refuse(pid, "admission connect deadline expired")
                     close_ticket(pid)
-        leaked = finish_children(cancelled)
-        return (result if result >= 0 else 128 - result) or int(leaked)
+        leaked = finish_children(lambda: cancelled, survivor_record)
+        return result or int(leaked)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         for pid in list(tickets):
@@ -812,9 +848,23 @@ def main():
         os.close(wake_write)
 
 
+def exit_with_command_status(result):
+    if result >= 0:
+        sys.exit(result)
+    # Cleanup is complete. Mirror the kernel wait status so the owner can
+    # distinguish a signal from a command that explicitly exited with 128+N.
+    sig = -result
+    if sig != signal.SIGKILL:
+        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: avoid a second core dump.
+        signal.signal(sig, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {sig})
+    os.kill(os.getpid(), sig)
+    sys.exit(128 + sig)
+
+
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        exit_with_command_status(main())
     except Exception as error:
         print(f"worker entry refused: {error}", file=sys.stderr)
         sys.exit(69)

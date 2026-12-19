@@ -42,7 +42,9 @@ afterEach(() => { for (const unit of units.splice(0)) quiet("systemctl", ["--use
 afterAll(() => {
   setCpuPortsForTests(null);
   quiet("systemctl", ["--user", "stop", slices.offWork, slices.offAgents, slices.off, slices.workOff, slices.pinned, slices.work, slices.agents, slices.top]);
-  quiet("systemctl", ["--user", "revert", slices.work, slices.workOff, slices.pinned, slices.off, slices.offWork]);
+  // A plain revert reloads the entire user manager, even when all units
+  // being reverted belong to this fixture.
+  quiet("systemctl", ["--user", "--no-reload", "revert", slices.work, slices.workOff, slices.pinned, slices.off, slices.offWork]);
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
@@ -50,9 +52,13 @@ const cgroupOf = (pid: number | "self") => fs.readFileSync(`/proc/${pid}/cgroup`
 const control = (group: string, file: string) => fs.readFileSync(path.join("/sys/fs/cgroup", group, file), "utf8").trim();
 const ppid = (pid: number) => { const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); return Number(stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[1]); };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-/** Prints the command's own cgroup and kernel controls, then the parent's. */
-const REPORT = 'g=$(sed -n "s/^0:://p" /proc/self/cgroup); p=$(dirname "$g"); echo "$g|$(cat /sys/fs/cgroup$g/cpu.weight)|$(cat /sys/fs/cgroup$g/cpu.max)|$(cat /sys/fs/cgroup$g/memory.max)|$(cat /sys/fs/cgroup$p/cpu.max)"';
-const report = (stdout: string) => { const [group, weight, max, memory, parentMax] = stdout.trim().split("\n").at(-1)!.split("|"); return { group, weight, max, memory, parentMax }; };
+/** Prints the cgroup that holds the command's limits, then its parent's CPU ceiling. */
+const REPORT = 'g=$(sed -n "s/^0:://p" /proc/self/cgroup); case "$g" in */delegatus-gate-*.service/entry-*) g=${g%/*};; esac; p=$(dirname "$g"); echo "$g|$(cat /sys/fs/cgroup$g/cpu.weight)|$(cat /sys/fs/cgroup$g/cpu.max)|$(cat /sys/fs/cgroup$g/memory.max)|$(cat /sys/fs/cgroup$p/cpu.max)"';
+const report = (stdout: string) => {
+  const row = stdout.trim().split("\n").findLast(line => line.startsWith("/") && line.split("|").length === 5) ?? "";
+  const [group, weight, max, memory, parentMax] = row.split("|");
+  return { group, weight, max, memory, parentMax };
+};
 
 scopeTest("an operator host scope sits in the agents slice with weight 1000 and no ceiling", () => {
   const cpu = planAgentCpu("operator", env, ports)!;

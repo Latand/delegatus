@@ -254,6 +254,9 @@ async function checkoutFixture(options: { ignoreHostname?: boolean; unevaluableA
     copyFile(path.resolve("bin/telegram-connector-retire.mjs"), path.join(bin, "telegram-connector-retire.mjs")),
     copyFile(path.resolve("bin/viewer-helpers-retire.mjs"), path.join(bin, "viewer-helpers-retire.mjs")),
     copyFile(path.resolve("bin/launcher-service-proof.mjs"), path.join(bin, "launcher-service-proof.mjs")),
+    copyFile(path.resolve("bin/install-cpu-placement.mjs"), path.join(bin, "install-cpu-placement.mjs")),
+    copyFile(path.resolve("bin/service-manager.mjs"), path.join(bin, "service-manager.mjs")),
+    copyFile(path.resolve("bin/service-priority.mjs"), path.join(bin, "service-priority.mjs")),
     copyFile(path.resolve("bin/legacySystemd.mjs"), path.join(bin, "legacySystemd.mjs")),
     copyFile(path.resolve("bin/oomPolicy.mjs"), path.join(bin, "oomPolicy.mjs")),
     copyFile(path.resolve("bin/internalService.mjs"), path.join(bin, "internalService.mjs")),
@@ -748,7 +751,7 @@ test("an ordinary start prints only the URL and setup hint", async () => {
   await mkdir(fixture.env.TMPDIR!, { recursive: true });
   const port = await availablePort();
   const child = spawn(process.execPath, ["--bun", fixture.cli, "--no-open", "--port", String(port)], {
-    cwd: path.dirname(path.dirname(fixture.cli)), env: { ...fixture.env, LLV_LANG: "en" },
+    cwd: path.dirname(path.dirname(fixture.cli)), env: { ...fixture.env, LLV_LANG: "en", INVOCATION_ID: "fixture" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   children.add(child);

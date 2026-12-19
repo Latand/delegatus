@@ -35,7 +35,7 @@ for (const call of ["open", "openat"]) for (const [flags, admitted] of [
   ["os.O_PATH | os.O_WRONLY", true],
   ["os.O_PATH | os.O_TRUNC", true],
 ] as const) test.skipIf(process.platform !== "linux" || call === "open" && process.arch !== "x64")(`${call} preserves compiler admission for ${flags}`, () => {
-  const source = String.raw`import ctypes,os,platform,subprocess,sys,tempfile
+  const source = String.raw`import ctypes,os,platform,signal,subprocess,sys,tempfile
 with tempfile.TemporaryDirectory() as root:
  filename=os.path.join(root,"compiler")
  with open(filename,"w") as file: file.write("Micro"+"soft Corporation\nfunction cre"+"ateProgram(")
@@ -53,7 +53,7 @@ os.close(fd)
  result=subprocess.run(["python3","-I",sys.argv[1],"python3","-I","-c",command,filename,sys.argv[2],sys.argv[3],platform.machine()],env=env,capture_output=True,text=True,timeout=5)
  assert result.stdout == "opening\n",result
  if sys.argv[4] == "true":
-  assert result.returncode == 137,result
+  assert result.returncode == -signal.SIGKILL,result
  else:
   assert result.returncode == 0,result.stderr
 `;
@@ -112,6 +112,27 @@ assert int(os.environ["LLV_CHECK_ENTRY_PID"]) == 0
   expect(result.status, result.stderr).toBe(0);
 });
 
+test.skipIf(process.platform !== "linux")("worker entry preserves a real signal and an explicit shell-style exit as distinct results", () => {
+  const source = String.raw`import signal,subprocess,sys
+entry = [sys.executable, "-I", sys.argv[1]]
+command = [sys.executable, "-I", "-c"]
+terminate = """import os,signal,sys
+sig = int(sys.argv[1])
+if sig != signal.SIGKILL:
+ signal.signal(sig, signal.SIG_DFL)
+os.kill(os.getpid(), sig)
+"""
+for argv in (entry, entry + entry):
+ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
+  result = subprocess.run([*argv, *command, terminate, str(sig)], timeout=4)
+  assert result.returncode == -sig, result
+ result = subprocess.run([*argv, *command, "raise SystemExit(128 + 15)"], timeout=4)
+ assert result.returncode == 143, result
+`;
+  const result = spawnSync("python3", ["-I", "-c", source, entry], { encoding: "utf8", timeout: 10_000 });
+  expect(result.status, result.stderr).toBe(0);
+});
+
 test.skipIf(process.platform !== "linux" || !Bun.which("strace"))("a gated command can trace its child and inject ENOSPC", () => {
   const result = spawnSync("python3", ["-I", entry, "strace", "-f", "-e", "inject=symlinkat:error=ENOSPC:when=1", "ln", "-s", "source", "entry-injected-link"], { encoding: "utf8", timeout: 10_000 });
   expect(result.status, result.stderr).toBe(1);
@@ -166,13 +187,17 @@ finally:
   time.sleep(0.005)
  child.wait()
 `;
-  const result = spawnSync("python3", ["-I", "-c", source, entry, command, String(descendant)], { encoding: "utf8", timeout: 5_000 });
+  // A live adopted descendant is judged after the bounded survivor drain.
+  const result = spawnSync("python3", ["-I", "-c", source, entry, command, String(descendant)], { encoding: "utf8", timeout: 15_000 });
   expect(result.status, result.stderr).toBe(0);
-});
+}, 20_000);
 
-for (const live of [false, true]) test.skipIf(process.platform !== "linux")(`a nested entry reaps adopted children before its verdict live=${live}`, () => {
-  const command = live ? String.raw`import os,subprocess
-child=subprocess.Popen(["sleep","300"],start_new_session=True)
+// An adopted child still leaving when the command ends is drained; one that
+// would run on is a survivor and fails the verdict.
+for (const mode of ["exited", "leaving", "leaked"] as const) test.skipIf(process.platform !== "linux")(`a nested entry reaps adopted children before its verdict: ${mode}`, () => {
+  const live = mode === "leaked";
+  const command = mode !== "exited" ? String.raw`import os,subprocess
+child=subprocess.Popen(["sleep","${mode === "leaving" ? "1" : "300"}"],start_new_session=True)
 print(child.pid,flush=True)
 os._exit(0)
 ` : String.raw`import os,select
@@ -215,10 +240,12 @@ if int(sys.argv[3]):
  import re
  pid=int(result.stdout.strip())
  assert re.search(rf"owned runner: surviving owned processes: {pid} \({pid}:\d+\)",result.stderr),result.stderr
+else:
+ assert "surviving owned processes" not in result.stderr,result.stderr
 `;
   const result = spawnSync("python3", ["-I", "-c", source, entry, command, live ? "1" : "0"], { encoding: "utf8", timeout: 15_000 });
   expect(result.status, result.stderr).toBe(0);
-});
+}, 20_000);
 
 for (const nested of [false, true]) for (const stopped of [false, true]) test.skipIf(process.platform !== "linux")(`cancellation ends TERM-resistant commands and descendants nested=${nested} stopped=${stopped}`, () => {
   const command = String.raw`import os,signal,subprocess,sys
@@ -250,7 +277,7 @@ try:
    assert time.monotonic()<deadline,"fixture command did not stop"
    time.sleep(0.005)
  runner.terminate()
- assert runner.wait(timeout=2) in (137,143)
+ assert runner.wait(timeout=2) in (-signal.SIGKILL,-signal.SIGTERM)
  for fd in descriptors:
   poll=select.poll();poll.register(fd,select.POLLIN)
   assert poll.poll(0),"cancelled descendant still alive at supervisor exit"

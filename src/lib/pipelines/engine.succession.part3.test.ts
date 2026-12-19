@@ -481,7 +481,8 @@ test.each([false, true])("board actions refuse terminal budget extensions (legac
   const parked = (await driveLegacyTerminalRecheck(h)).pipeline;
   if (legacy) { delete parked.reviewPending; savePipelines([parked]); }
   expect(pipelineActionOptions(parked).find(option => option.action === "continue-review")?.refusal).toBe("budget-fixed");
-  expect(pipelineAnswers(parked, stage => stage.id)).toBeNull();
+  expect(pipelineActionOptions(parked).find(option => option.action === "accept-head")?.refusal).toBeNull();
+  expect(pipelineAnswers(parked, stage => stage.id)?.choices.map(choice => choice.action)).toEqual(["accept-head"]);
   const revision = pipelineRevision(loadPipelines()[0]!);
   expect((await continueReview(parked, "legacy-extension", 2)).status).toBe(409);
   expect(pipelineRevision(loadPipelines()[0]!)).toBe(revision);

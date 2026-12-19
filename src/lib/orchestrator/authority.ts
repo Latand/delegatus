@@ -47,6 +47,7 @@ export interface ManagerAuthoritySources {
   conversationFacts(conversationId: string): ManagerConversationFacts | null;
   /** Canonical id after migration aliasing; identity must survive migration. */
   resolveAlias(conversationId: string): string;
+  /** Resolves every alias in the callback against one stable registry snapshot. */
   withAliases?<T>(read: (resolve: (id: string) => string) => T): T;
 }
 
@@ -96,24 +97,117 @@ export function authorizedManagerSeats(sources: ManagerAuthoritySources, callerI
       if (callerId !== undefined && callerId !== id) continue;
       claims.set(id, [...(claims.get(id) ?? []), seat]);
     }
-    const current: AuthorizedManagerSeat[] = [];
-    if (!claims.size) return current;
-    const newest = new Map<string, number>();
-    for (const revoked of sources.revocations()) {
-      const id = resolve(revoked.conversationId);
-      if (claims.has(id)) newest.set(id, Math.max(newest.get(id) ?? 0, revoked.seatEpoch));
-    }
+    const surviving = new Map<string, OrchestratorSeat>();
+    let minEpoch = Infinity;
     for (const [conversationId, group] of claims) {
       const seat = group[0]!;
       if (group.some(other => other.project !== seat.project)) continue;
+      surviving.set(conversationId, seat);
+      if (seat.seatEpoch < minEpoch) minEpoch = seat.seatEpoch;
+    }
+    const current: AuthorizedManagerSeat[] = [];
+    if (!surviving.size) return current;
+    const newest = new Map<string, number>();
+    for (const revoked of sources.revocations()) {
+      // Even an alias for a current claimant cannot revoke a newer designation.
+      if (revoked.seatEpoch < minEpoch) continue;
+      const id = resolve(revoked.conversationId);
+      if (surviving.has(id)) newest.set(id, Math.max(newest.get(id) ?? 0, revoked.seatEpoch));
+    }
+    for (const [conversationId, seat] of surviving) {
       if ((newest.get(conversationId) ?? 0) >= seat.seatEpoch) continue;
       current.push({ conversationId, path: seat.path, project: seat.project });
     }
     return current;
   };
 
-  const candidates = sources.withAliases ? sources.withAliases(currentClaims) : currentClaims(id => sources.resolveAlias(id));
+  const candidates = sources.withAliases ? sources.withAliases(resolve => {
+    const resolved = new Map<string, string>();
+    return currentClaims(id => {
+      const cached = resolved.get(id);
+      if (cached !== undefined) return cached;
+      const canonical = resolve(id);
+      resolved.set(id, canonical);
+      return canonical;
+    });
+  }) : currentClaims(id => sources.resolveAlias(id));
   return candidates.filter(seat => factsPermit(sources.conversationFacts(seat.conversationId), seat.project));
+}
+
+/** The durable facts a rotation chain is read from. */
+export interface RotationRecord {
+  revocations: readonly OrchestratorRevocation[];
+  /** The project's designated seat now, or null. */
+  activeSeat(project: string): Pick<OrchestratorSeat, "conversationId"> | null;
+  /** Conversations whose seat authority stands revoked. */
+  revoked: ReadonlySet<string>;
+  resolve?(conversationId: string): string;
+}
+
+export interface RotationSuccessor {
+  conversationId: string;
+  project: string;
+}
+
+const ROTATION_CHAIN_LIMIT = 64;
+
+/**
+ * The designated seat that inherits a rotated-out seat conversation (16.12).
+ *
+ * Each revocation names the successor that replaced the seat it ended. The
+ * chain is followed from `conversationId`, through every successor a later
+ * rotation replaced in turn, until it reaches the conversation that holds the
+ * same project's seat now. Only the rotation record moves the chain; nothing
+ * a caller supplies does. Null for a conversation no rotation ended, one that
+ * holds a seat again, a successor recorded under another project, a successor
+ * that neither holds the seat nor was revoked, a cycle, or a chain longer
+ * than any real one.
+ */
+export function rotationSuccessorOf(conversationId: string, record: RotationRecord): RotationSuccessor | null {
+  const resolve = record.resolve ?? ((id: string) => id);
+  return followRotation(resolve(conversationId), newestRevocations(record.revocations, resolve), record, resolve);
+}
+
+/** Every revoked conversation of `seat.project` whose rotation chain ends at
+    the seat: the predecessors whose unconfirmed deliveries it inherits. */
+export function rotationPredecessorsOf(seat: RotationSuccessor, record: RotationRecord): string[] {
+  const resolve = record.resolve ?? ((id: string) => id);
+  const target = resolve(seat.conversationId);
+  const newest = newestRevocations(record.revocations, resolve);
+  const candidates = new Set<string>();
+  for (const [id, revocation] of newest) if (revocation.project === seat.project && id !== target) candidates.add(id);
+  return [...candidates].filter(id => followRotation(id, newest, record, resolve)?.conversationId === target).sort();
+}
+
+function newestRevocations(revocations: readonly OrchestratorRevocation[], resolve: (id: string) => string): Map<string, OrchestratorRevocation> {
+  const newest = new Map<string, OrchestratorRevocation>();
+  for (const revocation of revocations) {
+    const id = resolve(revocation.conversationId);
+    const known = newest.get(id);
+    if (!known || revocation.seatEpoch > known.seatEpoch) newest.set(id, revocation);
+  }
+  return newest;
+}
+
+function followRotation(start: string, newest: ReadonlyMap<string, OrchestratorRevocation>, record: RotationRecord,
+  resolve: (id: string) => string): RotationSuccessor | null {
+  if (!record.revoked.has(start)) return null;
+  let current = start;
+  let project: string | null = null;
+  const seen = new Set<string>([start]);
+  for (let step = 0; step < ROTATION_CHAIN_LIMIT; step++) {
+    const revocation = newest.get(current);
+    if (!revocation?.successorConversationId) return null;
+    if (project !== null && revocation.project !== project) return null;
+    project = revocation.project;
+    const next = resolve(revocation.successorConversationId);
+    const seat = record.activeSeat(project)?.conversationId;
+    if (seat && resolve(seat) === next) return { conversationId: next, project };
+    if (seen.has(next) || !record.revoked.has(next)) return null;
+    seen.add(next);
+    current = next;
+  }
+  return null;
 }
 
 /** The seat a live deputy stands for (docs/design/ghost-seat.md §4). */

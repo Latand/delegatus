@@ -1,3 +1,4 @@
+import type { ViewerOperation } from "./viewerLoopMonitor";
 import { requestWorkload } from "./requestWorkload";
 import { readAttribution } from "./readAttribution";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -36,13 +37,13 @@ export const performanceSites = [
 ] as const;
 export type PerformanceSite = typeof performanceSites[number];
 type Slice = { sequence: number; span: number; parent: number; site: number; kind: "sync" | "await" | "event";
-  start: number; end: number; count: number; totalMs: number; maxMs: number; rows: number; bytes: number; failed: boolean; correlation?: string; requestClass?: string };
+  start: number; end: number; count: number; totalMs: number; maxMs: number; rows: number; bytes: number; failed: boolean; correlation?: string; requestClass?: string; registryOperation?: ViewerOperation };
 const siteIds = new Map(performanceSites.map((site, index) => [site, index]));
 const capacity = 1024;
 const requestCapacity = 256;
 const monotonicNow = performance.now.bind(performance);
 
-export function createPerformanceSpans(now = monotonicNow) {
+export function createPerformanceSpans(now = monotonicNow, reads = readAttribution) {
   const context = new AsyncLocalStorage<number>();
   const correlations = new AsyncLocalStorage<string>();
   const records: Slice[] = [];
@@ -64,7 +65,7 @@ export function createPerformanceSpans(now = monotonicNow) {
     // separately from the enclosing interval, which can include a suspension.
     if (previous && record.kind === "sync" && previous.kind === "sync" && record.maxMs < 1 && previous.maxMs < 1
       && previous.site === record.site && previous.parent === record.parent && previous.correlation === record.correlation && previous.requestClass === record.requestClass
-      && record.start - previous.end < 0.1) {
+      && previous.registryOperation === record.registryOperation && record.start - previous.end < 0.1) {
       previous.end = record.end; previous.count++; previous.totalMs += record.totalMs;
       previous.maxMs = Math.max(previous.maxMs, record.maxMs); previous.rows += record.rows; previous.bytes += record.bytes;
       previous.failed ||= record.failed;
@@ -91,18 +92,22 @@ export function createPerformanceSpans(now = monotonicNow) {
   });
   const finish = (record: Slice) => { record.end = now(); record.totalMs = record.maxMs = record.end - record.start; add(record); };
   const { delegatusPerformanceSync: sync } = {
-    delegatusPerformanceSync<T>(site: PerformanceSite, work: () => T, rows = 0, bytes = 0): T {
+    delegatusPerformanceSync<T>(site: PerformanceSite, work: () => T, rows = 0, bytes = 0, operation?: ViewerOperation): T {
       if (!enabled) return work();
       const record = begin(site, "sync", rows, bytes);
+      if (site === "registry.keyed" && !record.requestClass && operation && operation !== "registry.read") {
+        record.registryOperation = operation;
+      }
       const parentSite = currentSite, parentSpan = currentSpan;
       currentSpan = record.span;
       currentSite = record.site; observeSite?.(currentSite);
       // A synchronous stack has no async context allocation per row.
-      try { return readAttribution.sync(site, work, 0, site === "runtime.parse" ? bytes : 0, site !== "state.json" && site !== "runtime.parse"); } catch (error) { record.failed = true; throw error; }
+      try { return reads.sync(site, work, 0, site === "runtime.parse" ? bytes : 0, site !== "state.json" && site !== "runtime.parse"); } catch (error) { record.failed = true; throw error; }
       finally { finish(record); currentSpan = parentSpan; currentSite = parentSite; observeSite?.(currentSite); }
     },
   };
   const recorder = {
+    reads,
     setEnabled(value: boolean) { enabled = value; },
     observeSite(observer?: (site: number) => void) { observeSite = observer; },
     request(id: string, method: string, timeoutMs?: number) {
@@ -115,7 +120,15 @@ export function createPerformanceSpans(now = monotonicNow) {
     async wait<T>(site: PerformanceSite, work: () => Promise<T>): Promise<T> {
       if (!enabled) return work();
       const record = begin(site, "await"); pending++;
-      try { return await awaitLeasedOperation(site, () => context.run(record.span, work)); }
+      try {
+        return await awaitLeasedOperation(site, () => {
+          // Only the invocation runs synchronously. The promise may stay
+          // pending across many polls, even when the callback yields at once.
+          const start = now();
+          try { return context.run(record.span, work); }
+          finally { reads.endInvocation(site, start, now()); }
+        });
+      }
       catch (error) { record.failed = true; throw error; }
       finally { pending--; finish(record); }
     },

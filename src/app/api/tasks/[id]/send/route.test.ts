@@ -26,6 +26,8 @@ test("task dispatch attributes an admitted agent caller and keeps human dispatch
     prototypeReviews: [{ id: `pr_${"a".repeat(32)}`, taskId: "task-agent-dispatch", project: "project-fixture", title: "Layout", publicationKey: "operator:fixture", inputDigest: "0", source: { conversationId: null },
       createdAt: "2026-09-26T00:00:00.000Z", variants: [{ number: 1, name: "Compact", description: "Compact layout.", frames: [], videos: [] }],
       decision: { chosen: [1], comment: "Private review comment", at: "2026-09-26T00:00:00.000Z", delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "prototype-decision:fixture", text: "Private delivery text" } } }],
+    prototypeReviewEvictions: [{ id: `pr_${"b".repeat(32)}`, project: "project-fixture", createdAt: "2026-09-25T00:00:00.000Z" }],
+    prototypeReviewHistoryTruncated: true,
   } as BoardTask;
   const origins: unknown[] = [];
   const dependencies = {
@@ -47,7 +49,7 @@ test("task dispatch attributes an admitted agent caller and keeps human dispatch
     expect(agent.status).toBe(200);
     /* A task's review belongs to its project: the dispatch answer carries none of it to an agent. */
     const agentBody = await agent.json();
-    for (const field of ["prototypeReviews", "prototypeReviewReplica", "prototypeReview"]) expect(agentBody.task).not.toHaveProperty(field);
+    for (const field of ["prototypeReviews", "prototypeReviewReplica", "prototypeReview", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"]) expect(agentBody.task).not.toHaveProperty(field);
     expect(JSON.stringify(agentBody)).not.toContain("Private");
     const operator = await send(false);
     expect(operator.status).toBe(200);

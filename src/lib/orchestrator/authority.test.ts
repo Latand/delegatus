@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { authorizedManagerSeats, deputyPrincipal, type DeputyPrincipalSources, type ManagerAuthoritySources, type ManagerConversationFacts } from "./authority";
+import { authorizedManagerSeats, deputyPrincipal, rotationPredecessorsOf, rotationSuccessorOf, type DeputyPrincipalSources, type ManagerAuthoritySources, type ManagerConversationFacts, type RotationRecord } from "./authority";
 import type { OrchestratorDeputy } from "./deputies";
 import type { OrchestratorRevocation, OrchestratorSeat } from "./seats";
 
@@ -97,24 +97,68 @@ test("identity survives migration: seats and revocations compare by canonical al
   }))).toEqual([{ conversationId: "conversation_new", path: null, project: "proj-a" }]);
 });
 
-test("revocations resolve once per decision and a later decision reads a new revocation", () => {
+test("a snapshot resolves each relevant alias once and a later decision reads a new revocation", () => {
   let resolutions = 0;
-  const revocations: OrchestratorRevocation[] = Array.from({ length: 100 }, (_, index) => ({
-    project: "project-a", conversationId: `conversation_revoked-${index}`, seatEpoch: 1,
-    revokedAt: "2026-10-01T00:00:00.000Z",
-  }));
+  const revocations: OrchestratorRevocation[] = [
+    ...Array.from({ length: 100 }, (_, index) => ({
+      project: "project-a", conversationId: `conversation_older-${index}`, seatEpoch: 1,
+      revokedAt: "2026-10-01T00:00:00.000Z",
+    })),
+    ...Array.from({ length: 10 }, (_, index) => ({
+      project: "project-a", conversationId: `conversation_peer-${index % 5}`, seatEpoch: 2,
+      revokedAt: "2026-10-01T00:00:30.000Z",
+    })),
+  ];
   const value = sources({
     activeSeats: () => [seat({ conversationId: "conversation_a", project: "project-a", seatEpoch: 2 }),
       seat({ conversationId: "conversation_b", project: "project-b", seatEpoch: 2 })],
     revocations: () => revocations,
-    resolveAlias: id => { resolutions++; return id === "conversation_old" ? "conversation_a" : id; },
+    withAliases: read => read(id => { resolutions++; return id === "conversation_old" ? "conversation_a" : id; }),
   });
   expect(ids(value)).toEqual(["conversation_a", "conversation_b"]);
-  expect(resolutions).toBe(102);
+  // 2 active seats + 5 unique peer revocations at epoch >= 2; all 100 epoch-1 rows skipped.
+  expect(resolutions).toBe(7);
   revocations.push({ project: "project-a", conversationId: "conversation_old", seatEpoch: 2, revokedAt: "2026-10-01T00:01:00.000Z" });
   resolutions = 0;
   expect(ids(value)).toEqual(["conversation_b"]);
-  expect(resolutions).toBe(103);
+  expect(resolutions).toBe(8);
+});
+
+test("conflicting multi-project seats skip revocation scans and caller-scoped minEpoch prunes unrelated history", () => {
+  let revocationReads = 0;
+  let resolutions = 0;
+  const conflict = sources({
+    activeSeats: () => [
+      seat({ conversationId: "conversation_a", project: "proj-a", seatEpoch: 1 }),
+      seat({ conversationId: "conversation_a", project: "proj-b", seatEpoch: 2 }),
+    ],
+    revocations: () => { revocationReads++; return []; },
+    resolveAlias: id => id,
+  });
+  expect(authorizedManagerSeats(conflict, "conversation_a")).toEqual([]);
+  expect(revocationReads).toBe(0);
+
+  const history: OrchestratorRevocation[] = Array.from({ length: 50 }, (_, index) => ({
+    project: "proj-old", conversationId: `conversation_hist_${index}`, seatEpoch: index + 1,
+    revokedAt: "2026-10-01T00:00:00.000Z",
+  }));
+  const scoped = sources({
+    activeSeats: () => [
+      seat({ conversationId: "conversation_old_seat", project: "proj-old", seatEpoch: 1 }),
+      seat({ conversationId: "conversation_fresh_seat", project: "proj-fresh", seatEpoch: 51 }),
+    ],
+    revocations: () => history,
+    resolveAlias: id => { resolutions++; return id === "conversation_alias" ? "conversation_fresh_seat" : id; },
+  });
+  expect(authorizedManagerSeats(scoped, "conversation_fresh_seat")).toEqual([
+    { conversationId: "conversation_fresh_seat", path: null, project: "proj-fresh" },
+  ]);
+  // Only the 2 active seats resolved; all 50 revocations with epoch < 51 skipped.
+  expect(resolutions).toBe(2);
+  history.push({ project: "proj-fresh", conversationId: "conversation_alias", seatEpoch: 51, revokedAt: "2026-10-01T00:01:00.000Z" });
+  resolutions = 0;
+  expect(authorizedManagerSeats(scoped, "conversation_fresh_seat")).toEqual([]);
+  expect(resolutions).toBe(3);
 });
 
 test("a named caller checks only its canonical claim, skipping history when no active seat matches", () => {
@@ -225,5 +269,55 @@ describe("deputyPrincipal", () => {
     expect(deputyPrincipal("conversation_ghost", principalSources({ revocations: () => [revoked] }))).toBeNull();
     const older: OrchestratorRevocation = { ...revoked, seatEpoch: 6 };
     expect(deputyPrincipal("conversation_ghost", principalSources({ revocations: () => [older] }))).not.toBeNull();
+  });
+});
+
+describe("rotation successor (16.12: a successor seat inherits its predecessor's unconfirmed deliveries)", () => {
+  const LEGATUS = "legatus:fixture";
+  const revocation = (conversationId: string, seatEpoch: number, successorConversationId: string | null, project = LEGATUS): OrchestratorRevocation =>
+    ({ project, conversationId, seatEpoch, revokedAt: `2026-12-${String(10 + seatEpoch).padStart(2, "0")}T00:00:00.000Z`, successorConversationId });
+  const record = (revocations: OrchestratorRevocation[], active: Record<string, string>, extra: Partial<RotationRecord> = {}): RotationRecord => ({
+    revocations,
+    activeSeat: project => active[project] ? { conversationId: active[project]! } : null,
+    revoked: new Set(revocations.map(entry => entry.conversationId).filter(id => !Object.values(active).includes(id))),
+    ...extra,
+  });
+
+  test("the chain follows each rotation to the project's designated seat", () => {
+    const chain = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_c")],
+      { [LEGATUS]: "conversation_c" });
+    expect(rotationSuccessorOf("conversation_a", chain)).toEqual({ conversationId: "conversation_c", project: LEGATUS });
+    expect(rotationSuccessorOf("conversation_b", chain)).toEqual({ conversationId: "conversation_c", project: LEGATUS });
+    expect(rotationPredecessorsOf({ conversationId: "conversation_c", project: LEGATUS }, chain)).toEqual(["conversation_a", "conversation_b"]);
+  });
+
+  test("the record decides; a conversation no rotation ended or that holds a seat again inherits nothing", () => {
+    const chain = record([revocation("conversation_a", 1, "conversation_b")], { [LEGATUS]: "conversation_b", other: "conversation_x" });
+    expect(rotationSuccessorOf("conversation_x", chain)).toBeNull();
+    expect(rotationSuccessorOf("conversation_b", chain)).toBeNull();
+    const redesignated = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_a")],
+      { [LEGATUS]: "conversation_a" });
+    expect(rotationSuccessorOf("conversation_a", redesignated)).toBeNull();
+    expect(rotationSuccessorOf("conversation_b", redesignated)).toEqual({ conversationId: "conversation_a", project: LEGATUS });
+  });
+
+  test("a chain that crosses into another project, loops, or ends at no seat names no successor", () => {
+    const crossing = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_c", "elsewhere")],
+      { [LEGATUS]: "conversation_c", elsewhere: "conversation_c" });
+    expect(rotationSuccessorOf("conversation_a", crossing)).toBeNull();
+    expect(rotationPredecessorsOf({ conversationId: "conversation_c", project: LEGATUS }, crossing)).toEqual([]);
+    const loop = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_a")], {});
+    expect(rotationSuccessorOf("conversation_a", loop)).toBeNull();
+    const vacant = record([revocation("conversation_a", 1, "conversation_b")], {});
+    expect(rotationSuccessorOf("conversation_a", vacant)).toBeNull();
+    const unrecorded = record([revocation("conversation_a", 1, null)], { [LEGATUS]: "conversation_b" });
+    expect(rotationSuccessorOf("conversation_a", unrecorded)).toBeNull();
+  });
+
+  test("aliases resolve on both sides of the chain", () => {
+    const aliases: Record<string, string> = { conversation_old_b: "conversation_b" };
+    const resolve = (id: string) => aliases[id] ?? id;
+    const chain = record([revocation("conversation_a", 1, "conversation_old_b")], { [LEGATUS]: "conversation_b" }, { resolve });
+    expect(rotationSuccessorOf("conversation_a", chain)).toEqual({ conversationId: "conversation_b", project: LEGATUS });
   });
 });

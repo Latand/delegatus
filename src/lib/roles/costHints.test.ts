@@ -46,5 +46,5 @@ test("a pinned Claude id with the claude- prefix lands on its family's size clas
 });
 
 test("GPT-6.2 Sol and Astra retain the large model cost class", () => {
-  for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) expect(modelSizeClass(model)).toBe(3);
+  for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) expect(modelSizeClass(model)).toBe(3);
 });

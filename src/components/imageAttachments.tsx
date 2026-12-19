@@ -147,7 +147,7 @@ function readImage(file: File): Promise<DecodedImage> {
       const base64 = dataUrl.slice(comma + 1);
       resolve({ base64, mime: file.type || "image/png", dataUrl });
     };
-    reader.onerror = () => reject(reader.error ?? new Error(translate(getLocale(), "img.readFailed")));
+    reader.onerror = () => reject(new Error(translate(getLocale(), "img.readFailed")));
     reader.onabort = () => reject(new Error(translate(getLocale(), "img.readAborted")));
     reader.readAsDataURL(file);
   });
@@ -198,6 +198,8 @@ export function useImageAttachments(handlers: {
   onAdded?: () => void;
   imageCapability?: RuntimeImageCapability | null;
   acceptFiles?: boolean;
+  /** The project a streamed upload is made for. */
+  uploadProject?: string;
 }) {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
@@ -258,12 +260,14 @@ export function useImageAttachments(handlers: {
       uploads.current.set(id, controller);
       void uploadComposerFile(file, controller.signal, percent => {
         if (uploads.current.get(id) === controller) patch(id, attachment => ({ ...attachment, uploadPercent: percent }));
-      }).then(upload => {
+      }, handlers.uploadProject).then(upload => {
         if (uploads.current.get(id) !== controller) return;
         patch(id, attachment => ({ ...attachment, status: "ready", base64: "", upload, uploadPercent: undefined }));
       }, error => {
         if (uploads.current.get(id) !== controller) return;
-        patch(id, attachment => ({ ...attachment, status: "error", error: error instanceof Error ? error.message : translate(getLocale(), "attach.error") }));
+        patch(id, attachment => ({ ...attachment, status: "error", error: refusalStatusText([{
+          name: attachment.name, reason: error instanceof Error ? error.message : translate(getLocale(), "attach.error"),
+        }]) }));
       }).finally(() => { if (uploads.current.get(id) === controller) uploads.current.delete(id); });
       return;
     }
@@ -603,21 +607,40 @@ export function ImagePreviewStrip({
     </span>
   );
 
+  /* A file that did not make it says why in words beside its tile: the tile's
+     tooltip is out of reach on a phone. */
+  const failed = attachments.filter((attachment) => attachment.kind === "file" && attachment.status === "error" && attachment.error);
+  const failures = failed.length ? (
+    <ul data-testid="attachment-errors" className={`flex min-w-0 basis-full flex-col gap-0.5 ${isMobile ? "overflow-y-auto overscroll-contain px-2 pb-1" : ""}`}>
+      {failed.map((attachment) => (
+        <li key={attachment.id} className="min-w-0 whitespace-pre-line break-words text-caption font-semibold text-danger">{attachment.error}</li>
+      ))}
+    </ul>
+  ) : null;
+
   if (isMobile) {
     /* One bounded, horizontally scrolling first row (issue #440). Compact
        thumbnails and in-row actions keep every slot reachable while the
-       transcript retains the remaining height. */
+       transcript retains the remaining height. The tray stays a direct child
+       of the composer's region, whose height floor for it is written against
+       that, so any error words are a row of their own after it. */
     return (
-      <div
-        data-testid="attachment-tray"
-        aria-label={countLabel}
-        className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-2 overflow-x-auto overscroll-x-contain px-2 pb-1 pt-2"
-      >
-        {attachments.map((attachment, idx) => (
-          <MobileAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
-        ))}
-        {clearAll}
-      </div>
+      <>
+        <div
+          data-testid="attachment-tray"
+          aria-label={countLabel}
+          /* 12 px above the tiles and beside each one is the band each
+             tile's corner badge and its 44 px target reach into, so the
+             scrollport clips neither (`MOBILE_STAGED_STRIP_PX`). */
+          className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-3 overflow-x-auto overscroll-x-contain pb-1 pl-2 pr-3 pt-3"
+        >
+          {attachments.map((attachment, idx) => (
+            <MobileAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
+          ))}
+          {clearAll}
+        </div>
+        {failures}
+      </>
     );
   }
   return (
@@ -627,6 +650,7 @@ export function ImagePreviewStrip({
       ))}
       {hint}
       {clearAll}
+      {failures}
     </div>
   );
 }
@@ -683,12 +707,14 @@ function Thumb({ attachment, index }: { attachment: PendingAttachment; index: nu
     );
   }
   if (attachment.status === "ready" && attachment.preview) {
+    /* Anchored at the top: a tall screenshot's middle is rows of text that
+       look alike in every one of them; its top is what tells them apart. */
     /* eslint-disable-next-line @next/next/no-img-element */
-    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover" />;
+    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover object-top" />;
   }
   if (attachment.preview) {
     /* eslint-disable-next-line @next/next/no-img-element */
-    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover opacity-60" />;
+    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover object-top opacity-60" />;
   }
   return <span className="flex h-full w-full items-center justify-center rounded border border-border bg-sunken text-muted" aria-hidden><ImageIcon className="h-4 w-4" /></span>;
 }
@@ -712,13 +738,17 @@ function MobileAttachmentTile({ attachment, index, onRemove, onRetry }: { attach
           <span className="min-w-0 truncate text-[11px] font-semibold text-secondary" title={attachment.name}>{attachment.name}</span>
         ) : null}
       </span>
-      {/* Persistent 44px remove target (touch has no hover): a 24px visual chip
-          with an inset-inflated hit area. */}
+      {/* Persistent 44px remove target (touch has no hover): a 20px badge on
+          the tile's corner, so it covers a corner of the picture rather than a
+          quarter of it. Its hit area reaches the strip's top and the gap
+          beside the tile and takes the rest downward and leftward, so the
+          scrollport clips none of it and no neighbour's target overlaps. The
+          insets count from inside the badge's 1 px border: 18 + 20 + 6 = 44. */}
       <button
         type="button"
         onClick={() => onRemove(attachment.id)}
         aria-label={labels.remove}
-        className="absolute right-0.5 top-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-border bg-card text-muted shadow-1 before:absolute before:-inset-2.5 before:content-[''] hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-card text-muted shadow-1 before:absolute before:-bottom-[19px] before:-left-[19px] before:-right-[7px] before:-top-[7px] before:content-[''] hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
         <X className="h-3 w-3" aria-hidden />
       </button>

@@ -11,9 +11,14 @@ interface SetupCustody {
    * fences still run synchronously before granting a native permit. */
   beforeExecOffLoop?(): Promise<void>;
   record(process: ProcessIdentity): void;
+  /** A native proxy that has not received permission to start the engine. */
+  recordWaiterOffLoop?(process: ProcessIdentity): Promise<void>;
+  startWithheld?(waiter: ProcessIdentity): void;
+  /** Roots whose whole tree the adapter stopped and verified gone. */
+  cleanupCovered?(roots: readonly ProcessIdentity[]): void;
   /** An adapter that already awaits readiness retains the same process while
    * a writer is busy; synchronous exec fences still use record(). */
-  recordOffLoop?(process: ProcessIdentity): Promise<void>;
+  recordOffLoop?(process: ProcessIdentity, unit?: string | null): Promise<void>;
 }
 const custody = new AsyncLocalStorage<SetupCustody>();
 function activeCustody(): SetupCustody | undefined {
@@ -35,14 +40,34 @@ export async function beforeStructuredSetupExecOffLoop(): Promise<void> {
 
 export function structuredSetupCustodyActive(): boolean { return activeCustody() !== undefined; }
 
+export function recordStructuredSetupStartWithheld(waiter: ProcessIdentity): void {
+  activeCustody()?.startWithheld?.(waiter);
+}
+
+/** Positive proof only: the adapter snapshotted each root while it was alive
+ * (or ended its whole signal domain) and then verified every captured process
+ * dead. A root that was merely found dead is never reported here. */
+export function recordStructuredSetupCleanupCovered(roots: readonly ProcessIdentity[]): void {
+  if (roots.length) activeCustody()?.cleanupCovered?.(roots);
+}
+
 export function retainStructuredSetupProcess(pid: number | undefined): void {
   if (pid && pid > 1) activeCustody()?.record(captureProcessIdentity(pid));
 }
 
-export async function retainStructuredSetupProcessOffLoop(pid: number | undefined): Promise<void> {
+export async function retainStructuredSetupProcessOffLoop(pid: number | undefined, unit?: string | null): Promise<void> {
   const current = activeCustody();
   if (!current || !pid || pid <= 1) return;
   const identity = captureProcessIdentity(pid);
-  if (current.recordOffLoop) await current.recordOffLoop(identity);
+  if (current.recordOffLoop) await current.recordOffLoop(identity, unit);
+  else current.record(identity);
+}
+
+export async function retainStructuredSetupWaiterOffLoop(pid: number | undefined): Promise<void> {
+  const current = activeCustody();
+  if (!current || !pid || pid <= 1) return;
+  const identity = captureProcessIdentity(pid);
+  if (current.recordWaiterOffLoop) await current.recordWaiterOffLoop(identity);
+  else if (current.recordOffLoop) await current.recordOffLoop(identity);
   else current.record(identity);
 }

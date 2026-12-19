@@ -1,8 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import type { ComponentProps } from "react";
-import { flushSync } from "react-dom";
-import { createRoot, type Root } from "react-dom/client";
+import type { Root } from "react-dom/client";
 
 import { setLocale, translate } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -11,7 +10,6 @@ import type { FileEntry } from "@/lib/types";
 import type { SchemeLayout } from "@/components/scheme/layout";
 import type { PatchBody, PatchResult, TaskMutationPorts } from "@/components/kanban/useTaskMutations";
 
-import { MobileKanban } from "./MobileKanban";
 import { createMobileNav, MobileNavContext, type MobileNav } from "./mobileNav";
 import { fakeHistory } from "./mobileNavTestHistory";
 import { receipts, useReceipt } from "./MobileReceipt";
@@ -43,9 +41,11 @@ import { timelineStorageKey } from "@/components/kanban/boardTimelineStore";
 
 const NOW = 1_800_000_000;
 const dom = new Window({ url: "http://localhost/", width: 390, height: 844 });
+Object.defineProperty(dom.HTMLElement.prototype, "scrollIntoView", { configurable: true, writable: true, value: () => {} });
 const G = globalThis as Record<string, unknown>;
 const OVERRIDES: Record<string, unknown> = {
   window: dom, document: dom.document, navigator: dom.navigator, Node: dom.Node, HTMLElement: dom.HTMLElement, Element: dom.Element,
+  HTMLInputElement: dom.HTMLInputElement, HTMLSelectElement: dom.HTMLSelectElement,
   Event: dom.Event, KeyboardEvent: dom.KeyboardEvent, MouseEvent: dom.MouseEvent, PointerEvent: dom.PointerEvent,
   sessionStorage: dom.sessionStorage, localStorage: dom.localStorage,
   requestAnimationFrame: (cb: (t: number) => void) => setTimeout(() => cb(0), 0) as unknown as number,
@@ -53,8 +53,11 @@ const OVERRIDES: Record<string, unknown> = {
 };
 const HAS: Record<string, boolean> = {};
 const SAVED: Record<string, unknown> = {};
+for (const key of Object.keys(OVERRIDES)) { HAS[key] = key in G; SAVED[key] = G[key]; G[key] = OVERRIDES[key]; }
+const { flushSync } = await import("react-dom");
+const { createRoot } = await import("react-dom/client");
+const { MobileKanban } = await import("./MobileKanban");
 beforeAll(() => {
-  for (const key of Object.keys(OVERRIDES)) { HAS[key] = key in G; SAVED[key] = G[key]; G[key] = OVERRIDES[key]; }
   setLocale("en");
 });
 afterAll(async () => {
@@ -244,17 +247,25 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   expect(first.getAttribute("data-edge")).toBe("warning");
   expect(q(first, "[data-phone-card-badge]")!.textContent).toBe(en("mobile2.board.badgeQuestion"));
   expect(q(first, "[data-phone-card-ask]")!.textContent).toContain("Which unit file stays?");
-  /* Working appears once in the motion line; the footer retains the agent count. */
+  /* Working appears once in the motion line; one agent that is working adds no second count word. */
   const workingCard = q(host, '[data-phone-card="task:a1"]')!;
   expect(q(workingCard, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
   const agentsLine = q(workingCard, "[data-phone-card-agents]")!;
-  expect(agentsLine.textContent).toContain(en("mobile2.kanban.agents", { count: 1 }));
+  expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.agents", { count: 1 }));
   expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.working", { count: 1 }));
   expect(q(workingCard, "[data-foot-working]")).toBeNull();
   expect(q(host, '[data-phone-card="task:i2"] [data-phone-card-agents]')!.textContent).toContain(en("mobile2.kanban.noAgents"));
   /* The loose working conversation is under Not on a task. */
   expect(q(host, "[data-phone-kanban-unlinked]")!.textContent).toBe(en("kanban.notOnTask", { count: 1 }));
   expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).toContain(en("mobile2.kanban.notOnTask"));
+});
+
+test("a card with two agents and one working keeps its agent count beside the motion line", () => {
+  const files = [working(1), file(2)];
+  const { host } = mount({ files, tasks: [task("w1", "assigned", [files[0]!.path, files[1]!.path])] });
+  const card = q(host, '[data-phone-card="task:w1"]')!;
+  expect(q(card, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
+  expect(q(card, "[data-phone-card-agents]")!.textContent).toContain(en("mobile2.kanban.agents", { count: 2 }));
 });
 
 test("a tab tap moves the column, writes no history entry, and presence follows the column on screen", () => {
@@ -379,11 +390,21 @@ test("a long-press opens the card's sheet; Move to moves the card at once with U
 
   click(q(sheet, '[data-phone-card-action="move-blocked"]'));
   expect(nav.getState().sheet).toBeNull();
+  expect(cardsIn(host, "blocked")).toEqual([]);
+  expect(cardsIn(host, "assigned")).toEqual(["task:a1", "task:a2"]);
+  const editor = q(host, '[data-phone-hold-editor="a2"] [data-hold-editor]')!;
+  expect(editor).toBeTruthy();
+  const select = q(editor, "select") as HTMLSelectElement;
+  flushSync(() => { select.value = "operator"; select.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event); });
+  const note = q(editor, "input") as HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => { setter.call(note, "Grant deployment access"); note.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event); });
+  click(q(editor, 'button[type="submit"]'));
   expect(cardsIn(host, "blocked")).toEqual(["task:a2"]);
-  expect(cardsIn(host, "assigned")).toEqual(["task:a1"]);
+  await sleep(20);
   expect(q(host, "[data-test-receipt]")!.textContent).toContain(en("mobile2.kanban.moved", { column: "Waiting" }));
   await sleep(20);
-  expect(patches.map((entry) => [entry.id, (entry.body as { status?: string }).status])).toEqual([["a2", "blocked"]]);
+  expect(patches.map((entry) => [entry.id, (entry.body as { status?: string; hold?: { note: string } }).status, (entry.body as { hold?: { note: string } }).hold?.note])).toEqual([["a2", "blocked", "Grant deployment access"]]);
 
   /* Undo moves it back through the same guarded queue. */
   click(q(host, "[data-test-undo]"));
@@ -479,7 +500,7 @@ test("Done opens twenty cards at a time and counts them all", () => {
   expect(q(host, "[data-phone-kanban-more]")).toBeNull();
 });
 
-test("a card whose pipeline waits on the operator says the lane's state and draws the chain", () => {
+test("a card whose pipeline parked draws the chain and asks nothing: the stop is its seat's", () => {
   const files = [file(1)];
   const parked = {
     id: "parked", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "needs_decision", taskIds: ["t1"],
@@ -493,10 +514,11 @@ test("a card whose pipeline waits on the operator says the lane's state and draw
   } as unknown as Pipeline;
   const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads and hidden-tab traffic")], pipelines: [parked], attention: [attentionKey.pipeline("parked")] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
-  expect(card.getAttribute("data-edge")).toBe("warning");
-  expect(q(card, "[data-phone-card-badge]")!.getAttribute("data-pstate")).toBe("needs_decision");
+  /* «Needs you» holds forms only (operator, 2026-12-04): no edge, no badge, no ⚠. */
+  expect(card.getAttribute("data-edge")).toBeNull();
+  expect(q(card, "[data-phone-card-badge]")).toBeNull();
   expect(q(card, '[data-density="card"]')!.getAttribute("data-pipeline")).toBe("parked");
-  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")!.textContent).toBe("1");
+  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")).toBeNull();
 });
 
 test("a tap on a stage pill of the card's lane opens that stage's agent, within 11 px of it; any other tap opens the task (2026-10-16)", () => {
@@ -724,11 +746,11 @@ test("released in place, a lifted card opens today's menu, and its click opens n
   expect(ghostOf()).toBeNull();
 });
 
-test("released over a column, a lifted card moves there with the usual receipt; the dock and the ghost go", async () => {
+test("released over Waiting, a lifted card opens the hold editor; saving the reason moves it and clears the dock and ghost", async () => {
   const { files, tasks } = board();
-  const patches: Array<{ id: string; status?: string }> = [];
+  const patches: Array<{ id: string; status?: string; note?: string }> = [];
   const ports: TaskMutationPorts = {
-    patch: async (id, patch) => { patches.push({ id, status: (patch as { status?: string }).status }); return { ok: true, task: task(id, (patch as { status: TaskStatus }).status, [], "Task a2") } as PatchResult; },
+    patch: async (id, patch) => { patches.push({ id, status: (patch as { status?: string }).status, note: (patch as { hold?: { note?: string } }).hold?.note }); return { ok: true, task: { ...task(id, (patch as { status: TaskStatus }).status, [], "Task a2"), hold: (patch as { hold?: BoardTask["hold"] }).hold } } as PatchResult; },
     read: async () => null, changed: () => {},
   };
   const { host } = mount({ files, tasks, ports });
@@ -741,10 +763,19 @@ test("released over a column, a lifted card moves there with the usual receipt; 
     expect(q(dock()!, '[data-phone-dock-tile="blocked"]')!.hasAttribute("data-over")).toBe(true);
     expect(q(dock()!, '[data-phone-dock-tile="inbox"]')!.hasAttribute("data-over")).toBe(false);
     fireOn(card, finger("pointerup", ...tileCenter("blocked")));
+    expect(cardsIn(host, "blocked")).toEqual([]);
+    const editor = q(host, '[data-phone-hold-editor="a2"] [data-hold-editor]')!;
+    expect(editor).toBeTruthy();
+    const select = q(editor, "select") as HTMLSelectElement;
+    flushSync(() => { select.value = "operator"; select.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event); });
+    const note = q(editor, "input") as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
+    flushSync(() => { setter.call(note, "Grant deployment access"); note.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event); });
+    click(q(editor, 'button[type="submit"]'));
     expect(cardsIn(host, "blocked")).toEqual(["task:a2"]);
-    expect(q(host, "[data-test-receipt]")!.textContent).toContain(en("mobile2.kanban.moved", { column: "Waiting" }));
     await sleep(20);
-    expect(patches).toEqual([{ id: "a2", status: "blocked" }]);
+    expect(q(host, "[data-test-receipt]")!.textContent).toContain(en("mobile2.kanban.moved", { column: "Waiting" }));
+    expect(patches).toEqual([{ id: "a2", status: "blocked", note: "Grant deployment access" }]);
     expect(dock()).toBeNull();
     expect(ghostOf()).toBeNull();
   } finally { restore(); }

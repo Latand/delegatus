@@ -18,9 +18,10 @@ const { setCompanionSessionsForTests } = await import("@/lib/voiceCompanion/serv
 const { GET, POST } = await import("./route");
 beforeEach(() => fs.rmSync(path.join(root, "state"), { recursive: true, force: true }));
 afterAll(() => { setCompanionSessionsForTests(undefined); fs.rmSync(root, { recursive: true, force: true }); });
-function fixture(reports: import("@/lib/bridge/types").BridgeReportV1[] = [], now?: () => number) {
-  const storage = new CompanionStorage(now); storage.updateSettings({ enabled: true });
+function fixture(reports: import("@/lib/bridge/types").BridgeReportV1[] = [], now?: () => number, backend: "api" | "codex" = "api") {
+  const storage = new CompanionStorage(now); storage.updateSettings({ enabled: true, backend });
   const provider = new FakeLiveProvider();
+  if (backend === "codex") Object.defineProperty(provider, "backend", { value: "codex" });
   const admission = new CompanionAdmission(storage, { recipient: () => null, send: async () => { throw new Error("unexpected send"); }, reports: () => reports }, now);
   const service = new CompanionLiveSessions(storage, admission, fixtureBoardReads({ tasks: () => [], pipelines: () => [], activity: async () => [], messages: async () => [] }),
     provider, { key: () => "synthetic-credential", timers: false, closeTimeoutMs: 20, ...(now ? { now } : {}) });
@@ -30,6 +31,40 @@ function fixture(reports: import("@/lib/bridge/types").BridgeReportV1[] = [], no
 function request(body: unknown, headers = {}) {
   return new NextRequest("http://127.0.0.1/api/voice-companion/session", { method: "POST", headers: { cookie: `llv_operator=${soloBrowserSession()}`, host: "127.0.0.1", "sec-fetch-site": "same-origin", ...headers }, body: JSON.stringify(body) });
 }
+
+for (const backend of ["api", "codex"] as const) test(`slice 4: ${backend} cut route validates the cursor, enforces browser authority and refuses a closed part`, async () => {
+  const f = fixture([], () => Date.UTC(2026, 10, 4, 12), backend);
+  const start = await POST(request({ action: "start", project: "fixture", locale: "en", sdp: "v=0", requestId: "cut-start" }));
+  expect(start.status).toBe(201);
+  const part = await start.json();
+  const send = (command: unknown, headers?: Record<string, string>) => POST(request({ action: "command", sessionId: part.sessionId, command }, headers));
+  const cut = { type: "cut", cutId: "ice-cut", cursor: { heard: { itemId: "live-companion-1", playedMs: 200 } } };
+  for (const invalid of [{ ...cut, cutId: [] }, { ...cut, cutId: "bad/id" }, { ...cut, cursor: null }, { ...cut, cursor: { text: "untrusted words" } },
+    { ...cut, cursor: { heard: { ...cut.cursor.heard, playedMs: -1 } } }, { ...cut, cursor: { unplayed: Array(65).fill("live-companion-1") } }]) {
+    const answer = await send(invalid);
+    expect(answer.status).toBe(400);
+    expect(await answer.json()).toMatchObject({ code: "INVALID_REQUEST" });
+  }
+  expect((await send(cut, { "sec-fetch-site": "cross-site" })).status).toBe(403);
+  expect((await send(cut, { "x-llv-spawn-capability": "invalid-agent" })).status).toBe(403);
+  f.provider.replay(part.providerId, { type: "session.output_transcript.delta", event_id: "cut-reply", delta: "The build passed.", start_ms: 0, end_ms: 900 });
+  await f.service.drain(part.sessionId);
+  const foreign = { ...cut, cutId: "foreign-cut", cursor: { heard: { itemId: "other-part", playedMs: 200 } } };
+  expect((await send(foreign)).status).toBe(200);
+  await f.service.events(part.sessionId, 0);
+  expect(f.provider.commands.filter(row => row.type === "session.commentary.append")).toHaveLength(0);
+  expect((await send(cut)).status).toBe(200);
+  await f.service.events(part.sessionId, 0);
+  f.provider.replay(part.providerId, { type: "session.output_transcript.delta", event_id: "cut-spoken", delta: "Shall I go on?", start_ms: 3000, end_ms: 3500 });
+  await f.service.drain(part.sessionId);
+  expect((await send({ ...cut, cursor: { unplayed: ["live-companion-2"] } })).status).toBe(200);
+  await f.service.events(part.sessionId, 0);
+  expect(f.provider.commands.filter(row => row.type === "session.commentary.append")).toHaveLength(1);
+  await f.service.close(part.sessionId, "transport");
+  const closed = await send(cut);
+  expect(closed.status).toBe(409);
+  expect(await closed.json()).toMatchObject({ code: "SESSION_CLOSED" });
+});
 
 test("browser drop causes and ICE episodes are validated and journalled without ending a recovered blip", async () => {
   const f = fixture([], () => Date.UTC(2026, 10, 4, 12));
@@ -361,7 +396,8 @@ test("a team call is private to its starting human across events, transcripts, c
     expect((await read(view, starter.cookie)).status).toBe(200);
   }
   for (const body of [input, { action: "close", requestId: input.requestId }, { action: "close", sessionId: minted.sessionId },
-    { action: "context", sessionId: minted.sessionId, project: null }, { action: "command", sessionId: minted.sessionId, command: { type: "mute", muted: true } }]) {
+    { action: "context", sessionId: minted.sessionId, project: null }, { action: "command", sessionId: minted.sessionId, command: { type: "mute", muted: true } },
+    { action: "command", sessionId: minted.sessionId, command: { type: "cut", cutId: "foreign-cut", cursor: {} } }]) {
     expect(await (await POST(request(body, cookie(owner.cookie)))).json()).toEqual({ code: "MEMBER_REQUIRED" });
   }
   expect(f.provider.attached).toBe(1);

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  CpuContainmentUnavailable, cpuScopeProperties, cpuSettings, invalidateCpuContainmentProbe, planAgentCpu, probeCpuContainment,
+  CpuContainmentUnavailable, cpuScopeProperties, cpuSettings, gateServiceProperties, invalidateCpuContainmentProbe, planAgentCpu, probeCpuContainment, resetCpuDiagnosticsForTests,
   verifyCpuScope, workAggregateCpuQuota, workloadForMemberships, workSliceProperties, wrapWorkCommand, type CpuContainment,
 } from "./cpuPlacement";
 
@@ -27,6 +27,13 @@ test("the work slice gets three quarters of the logical CPUs and each work scope
   expect(cpuScopeProperties({ weight: 100, quotaPercent: 300, periodMs: 20 })).toEqual(["-p", "CPUWeight=100", "-p", "CPUQuota=300%", "-p", "CPUQuotaPeriodSec=20ms"]);
   expect(cpuScopeProperties({ weight: 1000, quotaPercent: null, periodMs: 20 })).toEqual(["-p", "CPUWeight=1000"]);
   expect(workSliceProperties(1800)).toEqual(["CPUWeight=100", "CPUQuota=1800%", "CPUQuotaPeriodSec=20ms"]);
+});
+
+test("systemd gates stay on the agents branch with and without work quotas", () => {
+  const weights = ["-p", "CPUWeight=10", "-p", "IOWeight=10"];
+  expect(gateServiceProperties({ DELEGATUS_AGENT_CPU: "off" })).toEqual(["--slice=delegatus-agents.slice", ...weights]);
+  expect(gateServiceProperties({ LLV_OWNED_RUN_CPU_SLICE: "delegatus-agents-work.slice", LLV_OWNED_RUN_CPU_QUOTA: "300" }))
+    .toEqual(["--slice=delegatus-agents-work.slice", ...weights, "-p", "CPUQuota=300%", "-p", "CPUQuotaPeriodSec=20ms"]);
 });
 
 test("pipeline and flow members are work; seats and bare conversations serve the operator", () => {
@@ -109,6 +116,26 @@ test("a missing mechanism refuses work explicitly and leaves operator hosts runn
     const notApplicable = { probe: (): CpuContainment => ({ kind: "not-applicable", reason: "CPU placement uses Linux cgroups" }), runner: () => "" };
     expect(planAgentCpu("work", {}, notApplicable)).toBeNull();
   } finally { warn.mockRestore(); }
+});
+
+test.each([
+  ["darwin", "info"], ["win32", "info"], ["linux", "warn"], ["freebsd", "warn"],
+] as const)("CPU placement being off on %s is logged as %s", (platform, level) => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const quiet = process.env.LLV_QUIET_DIAGNOSTICS; delete process.env.LLV_QUIET_DIAGNOSTICS;
+  resetCpuDiagnosticsForTests();
+  try {
+    const ports = { platform, probe: (): CpuContainment => ({ kind: "not-applicable", reason: "CPU placement uses Linux cgroups" }), runner: () => "" };
+    // The line is written once per process; the second launch stays silent.
+    for (const workload of ["work", "operator"] as const) expect(planAgentCpu(workload, {}, ports)).toBeNull();
+    const line = "[delegatus] Agent CPU placement is off: CPU placement uses Linux cgroups.";
+    expect(warn.mock.calls.map(call => String(call[0]))).toEqual(level === "warn" ? [line] : []);
+    expect(info.mock.calls.map(call => String(call[0]))).toEqual(level === "info" ? [line] : []);
+  } finally {
+    if (quiet === undefined) delete process.env.LLV_QUIET_DIAGNOSTICS; else process.env.LLV_QUIET_DIAGNOSTICS = quiet;
+    warn.mockRestore(); info.mockRestore();
+  }
 });
 
 test("a first-party heavy command keeps its argv and runs in its own work scope", () => {

@@ -24,6 +24,11 @@ async function until(check: () => boolean) {
   }
 }
 
+test.skipIf(process.platform !== "linux")("slot reuse refuses a relative lock directory before contacting the broker", async () => {
+  const env = { ...process.env, LLV_GATE_LOCK_DIR: "locks" };
+  await expect(reuseGateSlot(env)).rejects.toThrow("LLV_GATE_LOCK_DIR must be an absolute path");
+});
+
 for (const abandoned of ["holder", "restrictive waiter"] as const) {
   test.skipIf(process.platform !== "linux")(`a nested request uses slack after an independent ${abandoned} crashes before the writer lock`, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "broker-crash-saturation-"));
@@ -312,7 +317,7 @@ test("an unverified host probe cannot release a still-running local worker", asy
 
 for (const state of ["held", "unregistered", "different lease", "different directory", "released"] as const) test.skipIf(process.platform !== "linux")(`slot broker rechecks its kernel lease: ${state}`, async () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),"slot-broker-")), ready=path.join(root,"ready");
-  const slot=path.join(root,"llv-heavy-gate.slot1.lock");
+  const slot=path.join(root,"llv-heavy-gate.slot2.lock");
   const holder=spawn("bash",["-c",'exec 9>"$1"; flock 9; printf ready >"$2"; exec sleep 60',"holder",slot,ready],{stdio:"ignore"});
   const broker=await startCheckBroker();
   let requester:ReturnType<typeof spawn>|undefined;
@@ -338,9 +343,9 @@ for (const state of ["held", "unregistered", "different lease", "different direc
   }
 },30_000);
 
-test.skipIf(process.platform !== "linux")("a private user namespace reuses its owned broker's slot without another admission", async () => {
+test.skipIf(process.platform !== "linux")("a private user namespace reuses its owned broker's slot above the caller's cap", async () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),"slot-namespace-")),ready=path.join(root,"ready");
-  const slot=path.join(root,"llv-heavy-gate.slot1.lock");
+  const slot=path.join(root,"llv-heavy-gate.slot2.lock");
   const holder=spawn("bash",["-c",'exec 9>"$1"; flock 9; printf ready >"$2"; exec sleep 60',"holder",slot,ready],{stdio:"ignore"});
   const broker=await startCheckBroker();let requester:ReturnType<typeof spawn>|undefined;
   try {
@@ -361,7 +366,7 @@ test.skipIf(process.platform !== "linux")("a private user namespace reuses its o
   } finally {if(requester)await stopFixtureProcess(requester);await stopFixtureProcess(holder);await broker.close().catch(()=>{});fs.rmSync(root,{recursive:true,force:true});}
 },30_000);
 
-for (const refusal of ["nonce","ancestor","self","host namespace","policy"] as const) test.skipIf(process.platform !== "linux")(`slot broker refuses ${refusal} before acknowledging reuse`, async()=>{
+for (const refusal of ["nonce","ancestor","self","host namespace","policy","relative directory"] as const) test.skipIf(process.platform !== "linux")(`slot broker refuses ${refusal} before acknowledging reuse`, async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),"slot-refusal-")),ready=path.join(root,"ready"),slot=path.join(root,"llv-heavy-gate.slot1.lock");
   const holder=spawn("bash",["-c",'exec 9>"$1"; flock 9; printf ready >"$2"; exec sleep 60',"holder",slot,ready],{stdio:"ignore"});
   const broker=await startCheckBroker(),address=JSON.parse(broker.address);
@@ -374,9 +379,12 @@ for (const refusal of ["nonce","ancestor","self","host namespace","policy"] as c
     expect(inheritedCpuSlot(env)).toEqual(lease);broker.provideCpuSlot(lease,env);
     socket=net.connect(address.port,"127.0.0.1");let response="";socket.on("data",v=>response+=v);
     const closed=new Promise(resolve=>socket!.once("close",resolve));
-    socket.once("connect",()=>socket!.write(JSON.stringify({nonce:refusal==="nonce"?"invalid":address.nonce,pid:refusal==="self"?process.pid:refusal==="policy"?child.pid:process.ppid,
-      hostPid:refusal==="host namespace"?process.pid:undefined,kind:"slot",lease:JSON.stringify(lease),directory:root,slots:refusal==="policy"?"0":"1"})+"\n"));
+    const pid = refusal === "self" ? process.pid : refusal === "policy" || refusal === "relative directory" ? child.pid : process.ppid;
+    socket.once("connect",()=>socket!.write(JSON.stringify({nonce:refusal==="nonce"?"invalid":address.nonce,pid,
+      hostPid:refusal==="host namespace"?process.pid:undefined,kind:"slot",lease:JSON.stringify(lease),
+      directory:refusal==="relative directory"?"locks":root,slots:refusal==="policy"?"0":"1"})+"\n"));
     await closed;expect(response).toContain("error");await expect(broker.close()).rejects.toThrow("check admission failed");
+    if (refusal === "relative directory") expect(JSON.parse(response).error).toBe("LLV_GATE_LOCK_DIR must be an absolute path");
   } finally {socket?.destroy();await stopFixtureProcess(child);await stopFixtureProcess(holder);await broker.close().catch(()=>{});fs.rmSync(root,{recursive:true,force:true});}
 });
 
@@ -413,7 +421,7 @@ for (const state of ["alive","ended","rebound"] as const) test.skipIf(process.pl
   } finally {if(requester)await stopFixtureProcess(requester);await stopFixtureProcess(holder);await broker.close().catch(()=>{});fs.rmSync(root,{recursive:true,force:true});}
 },30_000);
 
-for (const policy of ["directory", "slot count"] as const) test.skipIf(process.platform !== "linux")(`an unrelated ${policy} does not contact an inherited slot broker`, async () => {
+test.skipIf(process.platform !== "linux")("an unrelated lock directory does not contact an inherited slot broker", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "slot-policy-")), ready = path.join(root, "ready");
   const slot = path.join(root, "llv-heavy-gate.slot2.lock");
   const holder = spawn("bash", ["-c", 'exec 9>"$1"; flock 9; printf ready >"$2"; exec sleep 60', "holder", slot, ready], { stdio: "ignore" });
@@ -424,8 +432,8 @@ for (const policy of ["directory", "slot count"] as const) test.skipIf(process.p
     Object.assign(env, { LLV_GATE_LOCK_DIR: root, LLV_GATE_SLOTS: "2", LLV_GATE_SLOT_LEASE: JSON.stringify(lease), LLV_GATE_SLOT_BROKER: broker.address });
     expect(inheritedCpuSlot(env)).toEqual(lease);
     broker.provideCpuSlot(lease, env);
-    if (policy === "directory") { env.LLV_GATE_LOCK_DIR = path.join(root, "other"); fs.mkdirSync(env.LLV_GATE_LOCK_DIR); }
-    else env.LLV_GATE_SLOTS = "1";
+    env.LLV_GATE_LOCK_DIR = path.join(root, "other");
+    fs.mkdirSync(env.LLV_GATE_LOCK_DIR);
     // This process is the issuer, so it cannot enroll as its own descendant.
     // A different pool must not send it a request or poison its lifecycle.
     expect(await reuseGateSlot(env)).toBe(false);

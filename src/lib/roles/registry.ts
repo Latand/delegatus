@@ -108,11 +108,18 @@ function renderScaffold(definition: RoleDefinition, params: RoleParamValues, pro
     stage reads no stage wrapper. A blocked fix stage's structured fields are
     the stage wrapper's to state: it renders at every launch, so lanes stored
     with an older scaffold read them too. */
-export const APPLY_FIXES_GUIDANCE = `Fix round: your brief is a list of findings. Fix every handed finding and anything you notice yourself within the pinned specification, OVER-BUILT cuts and P0 findings included, and add or adjust focused checks where the project has them. ${FIX_ROUND_FINISH_LINE} Report the verification evidence. The reviewer judges the result against the pinned specification, so do not grade your own work. An observation outside the specification goes under Notes, and an issue you found yourself is never a reason to fail: fix it or note it. Your verdict is pass unless you are blocked: you cannot build, cannot run required checks, or a handed finding is impossible within the specification.`;
+export const APPLY_FIXES_GUIDANCE = `Fix round: your brief is a list of findings. Fix latency or long-task findings only at ≥2× base or if users would feel them. Record other timing readings as PR notes. Fix every other handed finding and anything else you notice yourself within the pinned specification, OVER-BUILT cuts and P0 findings included, and add or adjust focused checks where the project has them. ${FIX_ROUND_FINISH_LINE} Report the verification evidence. The reviewer judges the result against the pinned specification, so do not grade your own work. An observation outside the specification goes under Notes, and an issue you found yourself is never a reason to fail: fix it or note it. Your verdict is pass unless you are blocked: you cannot build, cannot run required checks, or a handed finding is impossible within the specification.`;
 
 /** The UI guidance a Builder with domain=frontend reads before the rendered
     rules, which a prototype-mode Builder reads too. */
 export const FRONTEND_GUIDANCE = "UI work: follow the approved interaction and visual contract, preserve accessible semantics and responsive behaviour, and keep every language the project ships in step. Reuse the colours, type, spacing and components the surrounding UI already uses; add no new colour, font, pill or card shape, or decorative label the brief does not ask for.";
+
+/** The builder's side of the visual critic's counted rules
+    (docs/design/visual-critic-slop-patterns.md §5.5). Prototype mode and a
+    frontend builder read it; a fix round gets the critic's findings instead
+    and has no room under the scaffold cap. The pipeline lookup leaves it out
+    of a stored override that fits the cap only without it. */
+const VISUAL_SELF_CHECK = "Before you hand over, count on each changed screen what the visual critic measures: three or more identical sibling boxes, a box inside a box, one action label more than three times, a second filled primary, a value shown twice, a zero count, an id or path, a value the surrounding UI does not use, decorative gradient, glow, blur or eyebrow label, and new chrome; keep each only where the brief asks for it.";
 
 /** The builder's opening as a fix round reads it: the fix-round paragraph
     carries its own finish line. */
@@ -128,7 +135,7 @@ const BUILDER_REVIEW_LINE = `${BUILDER_FINISH_LINE} Review your own diff before 
  * goes in front of the builder's work rules; a scaffold without them (an
  * override stored before they existed) gets it at its end.
  */
-export function roleScaffoldBody(definition: RoleDefinition, params: RoleParamValues, project = "", deferWorkerLimit = false): string {
+export function roleScaffoldBody(definition: RoleDefinition, params: RoleParamValues, project = "", deferWorkerLimit = false, visualSelfCheck = true): string {
   const original = renderScaffold(definition, params, project, deferWorkerLimit);
   const rendered = definition.id === "orchestrator" || original.includes(OPERATOR_CORRECTION_RULE)
     ? original : `${OPERATOR_CORRECTION_RULE}\n\n${original}`;
@@ -138,9 +145,10 @@ export function roleScaffoldBody(definition: RoleDefinition, params: RoleParamVa
   if (definition.id !== "builder") return rendered;
   const fixRound = params.mode === "apply-fixes";
   const frontend = params.domain === "frontend";
+  const renderedGuidance = fixRound || !visualSelfCheck ? RENDERED_RULES : `${RENDERED_RULES}\n${VISUAL_SELF_CHECK}`;
   const guidance = [
     ...(fixRound ? [APPLY_FIXES_GUIDANCE] : []),
-    ...(frontend ? [`${FRONTEND_GUIDANCE}\n${RENDERED_RULES}`] : params.mode === "prototype" ? [RENDERED_RULES] : []),
+    ...(frontend ? [`${FRONTEND_GUIDANCE}\n${renderedGuidance}`] : params.mode === "prototype" ? [renderedGuidance] : []),
   ];
   /* A fix round has one finish line, scoped to its findings. */
   const body = fixRound ? rendered.replace(BUILDER_REVIEW_LINE, "") : rendered;
@@ -153,8 +161,8 @@ export function roleScaffoldBody(definition: RoleDefinition, params: RoleParamVa
 
 /** How a spawned role agent ends (docs/design/agent-prompt-contract.md §2.2):
     it has no stage to report to, so it ends in a line the seat reads, in the
-    same three words a stage uses. The orchestrator reports outcomes and never
-    gets it. */
+    same three words a stage uses. The orchestrator and Legatus seats report
+    outcomes without a completion line. */
 export const SPAWN_COMPLETION = `When you finish, end your final message with one line: Verdict: pass, Verdict: fail or Verdict: needs_decision. pass: the brief's contract is complete, with any notes above that line. fail: the findings, listed above it. needs_decision: only the operator can unblock it; the question, what you tried, the options and your recommendation above it, and no findings. That line replaces any other ending the brief asks for (REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES, NO FINDINGS). ${EARLIER_ANSWERS_MECHANICS}`;
 
 /** Whether a brief carries the seat mandate: every delivered mandate carries
@@ -164,15 +172,16 @@ function carriesSeatMandate(text: string): boolean {
 }
 
 /** The first message of a role spawn: the scaffold, the caller's brief and the
-    completion line; a spawn without a role is the brief alone. An orchestrator
-    reports outcomes and gets no completion line; one launched without the
-    mandate gets the worker rule and the earlier-answers tools its mandate
-    would carry. */
+    worker completion line. A spawn without a role is the brief alone. Only an
+    orchestrator launched without its mandate needs the fallback rules. */
 export function roleSpawnPrompt(role: { role: RoleId; scaffold: string } | null, userPrompt: string): string {
   if (!role) return userPrompt;
-  const ending = role.role !== "orchestrator"
-    ? SPAWN_COMPLETION
-    : carriesSeatMandate(userPrompt) ? "" : `${ORCHESTRATOR_WITHOUT_MANDATE_RULES} ${EARLIER_ANSWERS_MECHANICS}`;
+  let ending = "";
+  if (role.role === "orchestrator") {
+    if (!carriesSeatMandate(userPrompt)) ending = `${ORCHESTRATOR_WITHOUT_MANDATE_RULES} ${EARLIER_ANSWERS_MECHANICS}`;
+  } else if (role.role !== "legatus") {
+    ending = SPAWN_COMPLETION;
+  }
   return [role.scaffold, userPrompt, ending].filter(Boolean).join("\n\n");
 }
 
@@ -194,7 +203,7 @@ export function configForParams(definition: RoleDefinition, params: RoleParamVal
 
 function resolveConfig(definition: RoleDefinition, params: RoleParamValues, explicit: ExplicitRoleConfig): { ok: true; value: RoleConfig } | { ok: false; error: string } {
   const config = { ...configForParams(definition, params), ...explicit };
-  if (config.engine !== "claude" && config.engine !== "codex") return { ok: false, error: "engine must be claude or codex" };
+  if (config.engine !== "claude" && config.engine !== "codex" && config.engine !== "antigravity") return { ok: false, error: "engine must be claude, codex or antigravity" };
   const locked = roleEngineRefusal(definition.id, config.engine);
   if (locked) return { ok: false, error: locked };
   const model = validateLaunchModel(config.engine, config.model);
@@ -238,7 +247,7 @@ export function resolveSpawnRole(body: { role?: unknown; roleParams?: unknown; c
   if (!base.ok) return base;
   const explicit: ExplicitRoleConfig = {};
   if (body.engine !== undefined) {
-    if (body.engine !== "claude" && body.engine !== "codex") return { ok: false, error: "engine must be claude or codex" };
+    if (body.engine !== "claude" && body.engine !== "codex" && body.engine !== "antigravity") return { ok: false, error: "engine must be claude, codex or antigravity" };
     if (body.engine !== base.value.config.engine && body.model === undefined) return { ok: false, error: "model is required when overriding a role engine" };
     explicit.engine = body.engine;
   }

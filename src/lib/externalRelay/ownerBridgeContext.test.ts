@@ -4,7 +4,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { startTestRelay } from "./testRelay";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { requestSchema } from "./protocol";
 import { ownerTierFor } from "./profile";
 import { runOwnerAgent } from "./ownerRun";
@@ -88,7 +88,7 @@ test("owner agent launches once with the explicit reply chain as context", async
           text: request.input.conversation[1]!.text, reply_to: request.input.conversation[0]!.id,
           earlier_request: { message_id: request.input.conversation[0]!.id, text: request.input.conversation[0]!.text } });
         return { status: 202, body: { conversationId: "conversation_reply_fixture" } };
-      }, observe: async () => ({ state: "ended", finalText: "Fix completed." }), stop: async () => {}, pollMs: 1 },
+      }, observe: async () => ({ state: "ended", finalText: relayReply("Fix completed.") }), stop: async () => {}, pollMs: 1 },
     }).done;
     expect(result).toMatchObject({ status: "done", answer: { action: "reply", reply_to: owner.messageId } });
     expect(bound).toHaveLength(1);
@@ -107,7 +107,7 @@ for (const missing of ["no-reply", "unknown", "empty", "whitespace"])
     const result = await runOwnerAgent({ request, owner, target, accountId: null, hardCapMs: 1000,
       onConversation: () => {},
       ports: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_unresolved_fixture" } }; },
-        observe: async () => ({ state: "ended", finalText: "Please clarify." }), stop: async () => {}, pollMs: 1 },
+        observe: async () => ({ state: "ended", finalText: relayReply("Please clarify.") }), stop: async () => {}, pollMs: 1 },
     }).done;
     expect(result).toMatchObject({ status: "done", answer: { action: "reply", reply_to: owner.messageId } });
     expect(result.answer).toHaveProperty("text", expect.any(String));

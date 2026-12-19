@@ -358,7 +358,12 @@ const POPOVER_WIDTH = 340;
  * Its popover is portalled for the same reason the tick's is: both hosts of
  * the row clip an in-flow popover.
  */
-export function SeatReportsChip({ project, projectName }: { project: string; projectName: string }) {
+export function SeatReportsChip({ project, projectName, labelled = true }: {
+  project: string;
+  projectName: string;
+  /** Off in a row of settings that names the reports beside the chip. */
+  labelled?: boolean;
+}) {
   const { t } = useLocale();
   const [openFor, setOpenFor] = useState<string | null>(null);
   const open = openFor === project;
@@ -379,9 +384,9 @@ export function SeatReportsChip({ project, projectName }: { project: string; pro
         className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-secondary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
         <Send className={`h-3 w-3 shrink-0 ${reading.chat ? "text-accent" : ""}`} aria-hidden />
-        <span data-seat-reports-label>{t("seatReports.label")}</span>
+        {labelled ? <span data-seat-reports-label>{t("seatReports.label")}</span> : null}
         <span data-seat-reports-value className="inline-flex min-w-0 items-center gap-1 font-normal">
-          <span aria-hidden className="text-muted">·</span>
+          {labelled ? <span aria-hidden className="text-muted">·</span> : null}
           <span data-seat-reports-face className="max-w-[112px] truncate">{reading.face}</span>
         </span>
       </button>

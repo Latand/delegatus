@@ -5,6 +5,10 @@
  * `&refuse=1` refuses every write. Dates read 4 Nov 2026 on the page's clock.
  */
 
+import type { PlanStatus } from "@/lib/chatgptPlan/public";
+import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
+import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
+
 const params = new URLSearchParams(location.search);
 export const SETTINGS_SCENE = params.get("settings");
 const REFUSE = params.get("refuse") === "1";
@@ -18,16 +22,21 @@ const L = (en: string, ukrainian: string) => uk() ? ukrainian : en;
 const telemetry = { enabled: true, locked: SETTINGS_SCENE === "privacy-locked", noticeDismissed: SETTINGS_SCENE !== "privacy-notice", swarmRules: SETTINGS_SCENE === "privacy-swarm" };
 if (telemetry.locked) telemetry.enabled = false;
 let consent = true;
+let commitAttribution: { value: boolean; changedAt: string } | null = null;
 
 /* ---- Telegram ---- */
 const MAIN = { name: "Delegatus Atlas", username: "atlas_delegatus_bot", receiving: true, tokenState: "ok" as const };
 const SENDING = { name: "Atlas Reports", username: "atlas_reports_bot", receiving: false, tokenState: "ok" as const };
 const chatBot = (over: Record<string, unknown>) => ({ name: MAIN.name, username: MAIN.username, assigned: false, member: true, status: "member", canPost: true, canSendPhotos: true, canSendDocuments: true, canManageTopics: false, reason: null, checkedAt: iso(9), ...over });
 const clone = chatBot({ name: "Nova", username: null, clone: { relay: "Celestia" }, status: null, canSendPhotos: false, canSendDocuments: false, reason: null, checkedAt: null });
-const chat = (over: Record<string, unknown>) => ({
-  chatId: "-1000000000101", title: "Atlas team", type: "supergroup", username: null, isForum: false, member: true, alias: "atlas-team", postAllowed: true, postable: true, seesAllMessages: false, readdToApply: false,
-  lastMessageAt: iso(12), lastPostAt: iso(40), lastPostBy: { conversationId: "conv_fixture", title: L("the atlas orchestrator", "оркестратор atlas") }, storedMessages: 12, ...over,
-});
+const chat = (over: Record<string, unknown>) => {
+  const row: Record<string, unknown> = {
+    chatId: "-1000000000101", title: "Atlas team", type: "supergroup", username: null, isForum: false, member: true, alias: "atlas-team", postAllowed: true, postable: true, seesAllMessages: false, readdToApply: false,
+    lastMessageAt: iso(12), lastPostAt: iso(40), lastPostBy: { conversationId: "conv_fixture", title: L("the atlas orchestrator", "оркестратор atlas") }, storedMessages: 12, ...over,
+  };
+  /* The service gives every group its intake switch, off until the operator turns it on. */
+  return row.type === "private" || row.intake ? row : { ...row, intake: { enabled: false, lastReadAt: null, reason: null } };
+};
 const senderOk = { at: iso(40), state: "sent", bot: { name: MAIN.name, username: MAIN.username }, refusals: [] };
 const CHATS = () => [
   chat({ bots: [chatBot({}), chatBot({ name: SENDING.name, username: SENDING.username })], lastDelivery: senderOk, isForum: true, seesAllMessages: true, reports: [{ name: "Atlas" }] }),
@@ -50,6 +59,8 @@ const SCENES: Record<string, () => Record<string, unknown>> = {
   "telegram-none": () => none,
   "telegram-clone": () => ({ ...none, chats: [chat({ chatId: "-1000000000202", title: L("Atlas support", "Підтримка Atlas"), alias: "atlas-support", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null }), chat({ chatId: "-1000000000707", title: L("Customer pilots", "Пілоти клієнтів"), alias: "customer-pilots", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null })] }),
   "telegram-rest": () => connected(),
+  "telegram-intake": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(1), reason: null } } : row) }),
+  "telegram-intake-refused": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(14), reason: "rate_limited" } } : row) }),
   "telegram-rejected": () => connected({ receiving: "token_rejected", bots: [{ ...MAIN, tokenState: "rejected" }, SENDING] }),
   "telegram-webhook": () => connected({ receiving: "webhook_elsewhere" }),
   "telegram-sending-rejected": () => connected({ bots: [MAIN, { ...SENDING, tokenState: "rejected" }] }),
@@ -85,6 +96,44 @@ const VOICE_SCENES: Record<string, Record<string, unknown>> = {
   "voice-timer": { timerTelegram: true },
 };
 const voice: Record<string, unknown> = { ...voiceBase, ...(VOICE_SCENES[SETTINGS_SCENE ?? ""] ?? {}) };
+const REMOTE_PLAN_PORT = 53682;
+const REMOTE_PLAN_PAGE = `https://auth.openai.com/api/accounts/authorize?redirect_uri=${encodeURIComponent(`http://127.0.0.1:${REMOTE_PLAN_PORT}/auth/callback`)}`;
+const REMOTE_PLAN_WAITING: PlanStatus = { state: "connecting", awaitingCallback: true, callbackPort: REMOTE_PLAN_PORT, pendingAuthorizeUrl: REMOTE_PLAN_PAGE };
+const PLAN_SCENES: Record<string, PlanStatus> = {
+  disconnected: { state: "not_connected" },
+  connecting: { state: "connecting" },
+  waiting: { state: "connecting", awaitingCallback: true },
+  refused: { state: "connecting", awaitingCallback: true },
+  remote: { state: "not_connected" },
+  "remote-denied": { state: "not_connected" },
+  // The page was reloaded or Settings reopened while the attempt waited.
+  "remote-returned": REMOTE_PLAN_WAITING,
+  ended: { state: "connecting", awaitingCallback: true },
+  connected: { state: "connected", account: { email: "Example account" }, acknowledged: true },
+  firstUse: { state: "connected", acknowledged: false },
+  missingModel: { state: "connected", planModels: { voiceBackend: false } },
+  disabled: { state: "plan_disabled" },
+  notEligible: { state: "plan_disabled", reason: "not_eligible" },
+  requestInvalid: { state: "plan_disabled", reason: "request_invalid" },
+  reconnect: { state: "reconnect_required", reason: "client_rejected" },
+  limit: { state: "plan_limit", usageUrl: "https://chatgpt.com/settings/usage" },
+  "retry-later": { state: "retry_later", usageUrl: "https://chatgpt.com/settings/usage" },
+  staging: { state: "off_staging" },
+  off: { state: "off" },
+  unsupported: { state: "off_unsupported_platform" },
+  declined: { state: "not_connected", reason: "declined" },
+  unconfirmed: { state: "not_connected", revocationConfirmed: false },
+  "connected-unconfirmed": { state: "connected", revocationConfirmed: false },
+  error: { state: "error", reason: "credential_file" },
+  // Exercise a plan status retained while the Keys page switches to a member.
+  member: { state: "connected", account: { email: "Example account" } },
+};
+const planScene = params.get("chatgptplan") ?? "";
+let planStatus = PLAN_SCENES[planScene] ?? { state: "not_connected" };
+if (planScene === "billing") voice.planBilling = { source: "plan" };
+if (planScene === "fallback") voice.planBilling = { source: "key", reason: "plan_limit" };
+if (planScene === "blocked") voice.planBilling = { source: "blocked", reason: "policy_denied" };
+
 
 const summary = (over: Record<string, unknown>) => ({ version: 1, state: "final", startedAt: NOW - 3_900_000, endedAt: NOW - 3_600_000, projects: ["atlas"], asked: [L("Review the current layout.", "Перевірити поточний макет.")], done: [], decided: [L("Keep the compact header.", "Лишити компактний заголовок.")], open: [L("Wait for the build report.", "Чекати на звіт збірки.")], privateOmitted: false, through: 10, model: "fixture", durationMs: 1000, inputTokens: 1000, outputTokens: 100, attempts: 1, ...over });
 const CALLS = () => params.get("calls") === "empty" ? [] : [
@@ -138,7 +187,7 @@ let services = [
   feature("voice", String(voice.backend === "api" ? "api" : "codex"), ["codex", "api"]),
 ];
 
-const KEYS = () => ({ staging: false, owner: true, keys: [
+const KEYS = () => ({ staging: planScene === "staging", owner: planScene !== "member", keys: [
   { id: "openrouter", variable: "OPENROUTER_API_KEY", source: "missing", masked: null },
   { id: "openai", variable: "OPENAI_API_KEY", source: voice.keySource, masked: voice.keySource === "missing" ? null : "sk-proj-••••••••2222" },
   { id: "elevenlabs", variable: "ELEVENLABS_API_KEY", source: "missing", masked: null },
@@ -148,14 +197,101 @@ const KEYS = () => ({ staging: false, owner: true, keys: [
 ] });
 
 /** The window's routes for this scene; null leaves a route to the fixture. */
+/* ---- Agent mapping (Roles and workers): the account read as each scene leaves it ----
+   `mapping-loading`: the read never answers; `mapping-failed`: it is refused; `mapping-connected`: Claude and the four
+   Codex accounts of the operator's case are signed in, their limits stale and used up; `mapping-arrive`: the reads wait
+   for the page's `mapping-answer` event, then find the same Codex accounts and a current Claude reading;
+   `mapping-codex-absent`: the read answered and no Codex account is signed in, and Claude's reading is current, so the
+   banner offers its move; `mapping-codex-absent-stale`: the same, with Claude's reading stale, so the banner is withheld.
+   Antigravity's `agy` is missing in every scene but `mapping-loading`, where its read is out too. */
+const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_DEFAULTS.map((role) => {
+  const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, unknown> | undefined;
+  return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
+}) };
+const stale = (used: number) => ({ state: "stale", session: { usedPercent: used, resetsAt: Math.floor(NOW / 1000) + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 99, resetsAt: Math.floor(NOW / 1000) + 86_400, windowMinutes: 10_080 }, tiers: [], checkedAt: iso(640) });
+const signedIn = (id: string, label: string, loginState: string, used: number) => ({ id, label, kind: "managed", authPresent: true, loginPending: false, loginState, attemptState: null, deviceAuth: null,
+  auth: { state: "unknown", method: null, email: null, plan: "pro", checkedAt: iso(640) }, limits: stale(used), resetCredits: null, effective: null });
+const CLAUDE_SIGNED_IN = { active: "main", cli: "found", accounts: [signedIn("main", "Main", "authenticated", 40)], hidden: [], migration: null, autoBalance: null };
+const CLAUDE_CURRENT = { ...CLAUDE_SIGNED_IN, accounts: [{ ...signedIn("main", "Main", "authenticated", 40), limits: { ...stale(40), state: "fresh", checkedAt: iso(3) } }] };
+const CODEX_SIGNED_IN = { active: "main", cli: "found", hidden: [], migration: null, autoBalance: null,
+  accounts: [signedIn("main", "Main", "authenticated", 100), signedIn("backup", "Backup", "idle", 100), signedIn("team", "Team", "idle", 99), signedIn("spare", "Spare", "idle", 100)] };
+const CODEX_SIGNED_OUT = { active: "main", cli: "found", hidden: [], migration: null, autoBalance: null,
+  accounts: [{ id: "main", label: "Main", kind: "managed", authPresent: false, loginPending: false, loginState: "idle", attemptState: null, deviceAuth: null, auth: { state: "signed_out", method: null, email: null, plan: null, checkedAt: iso(5) }, limits: null }] };
+const AGY_MISSING = { cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] };
+const never = () => new Promise<Response>(() => {});
+const answered = SETTINGS_SCENE === "mapping-arrive" ? new Promise<void>((resolve) => window.addEventListener("mapping-answer", () => resolve(), { once: true })) : null;
+const onAnswer = (response: Response) => answered!.then(() => response.clone());
+function mappingRoute(url: URL, method: string): Promise<Response> | Response | null {
+  if (!SETTINGS_SCENE?.startsWith("mapping-")) return null;
+  if (url.pathname === "/api/roles") return json(MAPPING_ROLES);
+  /* The section's Legatus row, on: the operator turned it on an hour and a half ago. */
+  if (url.pathname === "/api/operator/settings" && method === "GET") return json({ ok: true, locale: null, timeZone: null, commitAttribution: null, legatus: { enabled: true, changedAt: iso(90), changedBy: { kind: "operator" } } });
+  const accounts = () => SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json({ claude: CLAUDE_CURRENT, codex: CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} }))
+    : SETTINGS_SCENE === "mapping-loading" ? never()
+    : SETTINGS_SCENE === "mapping-failed" ? json({ error: "accounts unavailable" }, 503)
+      : json({ claude: SETTINGS_SCENE === "mapping-codex-absent" ? CLAUDE_CURRENT : CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" || SETTINGS_SCENE === "mapping-codex-absent-stale" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });
+  if (url.pathname === "/api/accounts" && method === "GET") return accounts();
+  if (url.pathname === "/api/accounts/cli") return SETTINGS_SCENE === "mapping-loading" ? never() : json({ claude: "found", codex: "found", antigravity: "missing", cliInstalls: {} });
+  if (url.pathname === "/api/accounts/antigravity" && method === "GET") return SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json(AGY_MISSING)) : SETTINGS_SCENE === "mapping-loading" ? never() : SETTINGS_SCENE === "mapping-failed" ? json({}, 503) : json(AGY_MISSING);
+  if (url.pathname === "/api/accounts/copilot") return json({ cli: { present: false, reason: null }, active: "", accounts: [] });
+  /* Dictation as its own section: ChatGPT through the Codex sign-in, the local model installed, no ElevenLabs or Soniox key. */
+  if (url.pathname === "/api/transcribe/backend") return json({ backend: "chatgpt", requested: "chatgpt", held: false, lockedByEnv: false, options: [
+    { id: "local", available: true, keyPath: "~/.local/share/delegatus/whisper/bin/python" },
+    { id: "chatgpt", available: true, keyPath: "~/.codex/auth.json" },
+    { id: "elevenlabs", available: false, keyPath: "~/.config/delegatus/elevenlabs-api-key", keySource: null },
+    { id: "soniox", available: false, keyPath: "~/.config/delegatus/soniox-api-key", keySource: null },
+    { id: "openai", available: true, keyPath: "~/.config/delegatus/openai-api-key", keySource: "file" },
+  ] });
+  if (url.pathname === "/api/accounts/install" && method === "GET") return json({ offer: { mode: "command", reason: null }, jobs: { claude: null, codex: null, antigravity: null } });
+  return null;
+}
+
 export async function settingsEvidenceRoute(url: URL, method: string, init?: RequestInit): Promise<Response | null> {
   if (!SETTINGS_SCENE) return null;
+  const mapping = mappingRoute(url, method);
+  if (mapping) return mapping;
   const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
   const write = method !== "GET";
+  if (url.pathname === "/api/chatgpt-plan") {
+    if (method === "GET") return json(planStatus);
+    if (REFUSE) return json({ reason: "retry_later" }, 503);
+    if (method === "DELETE") {
+      planStatus = { state: "not_connected", revocationConfirmed: true };
+      return json({ revocationConfirmed: true });
+    }
+    if (body.action === "sign-in" && planScene.startsWith("remote")) {
+      planStatus = REMOTE_PLAN_WAITING;
+      return json({ authorizeUrl: REMOTE_PLAN_PAGE, callbackPort: REMOTE_PLAN_PORT });
+    }
+    if (body.action === "cancel") planStatus = { state: "not_connected" };
+    // A pasted address from another attempt is refused and the attempt keeps waiting.
+    if (body.action === "paste" && planScene === "refused") return json({ reason: "paste_other_attempt" }, 400);
+    // The attempt ended before the address came (a Viewer succession, a Cancel in another tab): the next read shows it gone.
+    if (body.action === "paste" && planScene === "ended") {
+      planStatus = { state: "not_connected" };
+      return json({ reason: "paste_no_attempt" }, 409);
+    }
+    if (body.action === "paste") planStatus = { state: "connected", account: { email: "Example account" } };
+    if (body.action === "acknowledge") planStatus = { ...planStatus, acknowledged: true };
+    return json({ ok: true });
+  }
+
   if (url.pathname === "/api/telemetry") {
     if (write && REFUSE) return json({ error: "read-only" }, 500);
     if (write) Object.assign(telemetry, body);
     return json(telemetry);
+  }
+  if (url.pathname === "/api/operator/settings") {
+    if (write && typeof body.commitAttribution === "boolean") {
+      if (REFUSE) return json({}, 403);
+      commitAttribution = { value: body.commitAttribution, changedAt: iso(0) };
+    }
+    return json({
+      ok: true, locale: null, timeZone: null, commitAttribution,
+      commitAccount: SETTINGS_SCENE === "privacy-commit-account-unresolved"
+        ? { state: "unresolved" }
+        : { state: "resolved", login: "fixture-lane" },
+    });
   }
   if (url.pathname === "/api/subscription-api-consent") {
     if (SETTINGS_SCENE === "privacy-consent-failed") return json({}, 500);
@@ -164,9 +300,10 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     return json({ enabled: consent, source: "stored" });
   }
   if (url.pathname === "/api/telegram/bot") {
-    if (write && REFUSE) return json({ code: body.action === "test" ? "forbidden" : "storage_unsafe" }, 400);
+    if (write && REFUSE) return json({ code: body.action === "test" ? "forbidden" : body.action === "intake" ? "intake_not_owner_group" : "storage_unsafe" }, 400);
     const action = body.action;
     if (action === "chat") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, alias: body.alias || null, postAllowed: body.postAllowed, postable: Boolean(body.postAllowed && body.alias && row.member) } : row) };
+    if (action === "intake") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, intake: { ...(row.intake as object), enabled: body.enabled } } : row) };
     if (action === "chat_bot") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, assignedBot: body.bot } : row) };
     if (action === "documents") bot = { ...bot, documents: (body.roots as string[]).length ? { roots: body.roots, custom: true } : { roots: ["/srv/atlas/documents/delegatus"], custom: false } };
     if (action === "remove_bot") bot = { ...bot, bots: (bot.bots as { username: string }[]).filter((row) => row.username !== body.bot) };

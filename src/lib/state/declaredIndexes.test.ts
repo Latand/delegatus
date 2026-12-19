@@ -112,6 +112,105 @@ test("registry reopens with every declared index and preserves all table data", 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+for (const [name, definition] of [
+  ["registry_cold_archive", "registry_cold(archive_id)"],
+  ["registry_archive_retirements_due", "registry_archive_retirements(observed_at,id)"],
+  ["registry_archive_members_due", "registry_archive_members(generation,observed_at,id)"],
+] as const) {
+  test(`archive retirement indexes survive restricted opens and are repaired by full opens — ${name}`, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "archive-retirement-indexes-"));
+    const filename = path.join(root, "registry.sqlite");
+    const open = (allowArchiveMigration: boolean, deferColdKeyInitialization = false) => new SqliteAgentRegistryStore(filename, {
+      initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
+      normalize: normalizeRegistry, allowArchiveMigration, deferColdKeyInitialization,
+    }).close();
+    try {
+      open(true);
+      const db = new Database(filename);
+      try {
+        db.exec("INSERT INTO registry_archive_retirement_state VALUES ('fixture', 42)");
+        db.exec("INSERT INTO registry_rows VALUES ('receipts','current','{}',2)");
+        db.exec("INSERT INTO registry_archive VALUES (1,'receipts','current','{}',2),(2,'receipts','old','{}',1)");
+        db.exec("INSERT INTO registry_cold VALUES ('receipts','current',1)");
+        db.exec("INSERT INTO registry_archive_retirements VALUES (2,'receipts',2,100)");
+      } finally { db.close(); }
+      const before = data(filename);
+      const current = () => indexes(filename).find(row => row.name === name);
+      const original = current();
+      expect(original).toEqual({ name, sql: `CREATE INDEX ${name} ON ${definition}` });
+      const writer = new Database(filename);
+      try {
+        writer.exec(`DROP INDEX "${name}"`);
+        writer.exec("BEGIN IMMEDIATE");
+        open(false);
+        expect(current()).toBeUndefined();
+        expect(data(filename)).toBe(before);
+        expect(() => open(true,true)).toThrow("database is locked");
+        expect(current()).toBeUndefined();
+        writer.exec("ROLLBACK");
+        open(true);
+        expect(current()).toEqual(original);
+        expect(data(filename)).toBe(before);
+        writer.exec("BEGIN IMMEDIATE");
+        open(true);
+        expect(writer.inTransaction).toBe(true);
+        expect(current()).toEqual(original);
+        expect(data(filename)).toBe(before);
+      } finally {
+        if (writer.inTransaction) writer.exec("ROLLBACK");
+        writer.close();
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+const legacyLookups = ["conversationId", "artifactPath", "command.operationId", "alias"];
+const migrationLookups = [
+  "engine", "migration.phase", "migration.intentId", "deliveryId", "clientAttemptId",
+  "spawnCapabilityDigest", "pendingSpawnCapability.digest", "state", "status", "key.sessionId", "evidence.launchId",
+];
+const lookupName = (field: string) => `registry_lookup_${field.replaceAll(".", "_")}`;
+function expectedLookups(fields: string[]) {
+  return fields.map(field => {
+    const name = lookupName(field);
+    const jsonPath = field === "alias" ? "$" : `$.${field}`;
+    const predicate = field === "alias" ? " WHERE collection = 'conversationAliases'" : "";
+    return { name, sql: `CREATE INDEX ${name} ON registry_rows(collection, json_extract(value_json, '${jsonPath}'), row_order)${predicate}` };
+  }).sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+}
+
+test("a pre-upgrade registry keeps only legacy lookups until a normal reopen", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "registry-pre-upgrade-"));
+  const filename = path.join(root, "registry.sqlite");
+  const open = (allowArchiveMigration: boolean) => new SqliteAgentRegistryStore(filename, {
+    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
+    normalize: normalizeRegistry, allowArchiveMigration,
+  }).close();
+  const lookups = () => indexes(filename).filter(row => row.name.startsWith("registry_lookup_"));
+  const archive = () => {
+    const db = new Database(filename,{ readonly: true });
+    try { return db.query("SELECT name FROM sqlite_master WHERE name='registry_archive'").get(); }
+    finally { db.close(); }
+  };
+  try {
+    open(false);
+    expect(lookups()).toEqual(expectedLookups(legacyLookups));
+    expect(archive()).toBeNull();
+    const before = data(filename);
+    open(false);
+    expect(lookups()).toEqual(expectedLookups(legacyLookups));
+    expect(archive()).toBeNull();
+    expect(data(filename)).toBe(before);
+    open(true);
+    expect(archive()).toEqual({ name: "registry_archive" });
+    expect(lookups()).toEqual(expectedLookups([...legacyLookups,...migrationLookups]));
+    const upgraded = data(filename);
+    open(false);
+    expect(lookups()).toEqual(expectedLookups([...legacyLookups,...migrationLookups]));
+    expect(data(filename)).toBe(upgraded);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform !== "linux")("repeated refused registry initialization closes every SQLite handle", () => {
   const sandbox = ownershipSandbox();
   const directory = path.join(sandbox.home, ".config", "delegatus", "state");
@@ -279,7 +378,7 @@ test("every persistent index declaration has a reopen fixture", () => {
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts",
     "lib/state/pipelineControllerSchedule.ts", "lib/state/pipelineControllerReferences.ts", "lib/state/historyProjection.ts",
     "lib/state/pipelineEvidenceIndex.ts",
-    "lib/agent/sqliteRegistryStore.ts", "lib/agent/registryArchive.ts",
+    "lib/agent/sqliteRegistryStore.ts", "lib/agent/registryArchive.ts", "lib/agent/registryArchiveRetirement.ts",
     "lib/activity/store.ts", "lib/activity/tokenStore.ts", "lib/team/store.ts",
     "lib/telegram/bot/store.ts", "lib/telegram/bot/outbound.ts", "lib/runtime/handoffQueueStore.ts",
     "lib/runtime/deliveryProgress.ts", "lib/mcp/server.ts", "lib/memory/index.ts",
@@ -421,15 +520,17 @@ test("restricted registry opens refuse repair of every missing constructor index
     const seeded = run("viewer", "full");
     expect(seeded.exitCode, seeded.stderr.toString()).toBe(0);
     const deferredLookupIndexes = new Set([
+      ...migrationLookups.map(lookupName),
       "registry_lookup_launchId", "registry_lookup_requestDigest", "registry_lookup_supersedes_conversationId",
       "registry_lookup_structuredHost_kind", "registry_lookup_parentConversationId",
       "registry_lookup_launchProfile_parentConversationId", "registry_lookup_pendingSpawnCapability_operationId",
       // These belong to the archive migration, which restricted opens skip.
-      "registry_changes_collection_seq", "registry_hot_operation",
+      "registry_changes_collection_seq", "registry_hot_operation", "registry_cold_archive",
     ]);
     const declared = indexes(filename).filter(({ name }) =>
       !name.startsWith("registry_archive_") && !deferredLookupIndexes.has(name));
     expect(declared.length).toBeGreaterThan(15);
+    expect(declared).toEqual(expect.arrayContaining(expectedLookups(legacyLookups)));
     const before = data(filename);
     const complete = run("mcp", "restricted");
     expect(complete.exitCode, complete.stderr.toString()).toBe(0);

@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import * as sqliteReads from "@/lib/sqliteReadAttribution";
 
 import { AgentRegistry, normalizeRegistry, type RegistryFile } from "./registry";
 import { registryHasLookupIndex, registryRowProjection, registryRowsMatching, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
@@ -25,6 +26,15 @@ afterEach(() => {
   for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
+
+/** Drop every journal entry but the newest, as retention does to a reader that fell behind. */
+function trimJournal(filename: string): void {
+  const db = new Database(filename);
+  try {
+    const last = db.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+    db.query("DELETE FROM registry_changes WHERE seq < ?").run(last);
+  } finally { db.close(); }
+}
 
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-registry-readonly-view-"));
@@ -49,6 +59,45 @@ function fixture() {
 function transactionState(store: SqliteAgentRegistryStore) {
   return store as unknown as { db: Database; writerHeld: boolean };
 }
+
+test("a synchronous all-hot snapshot bounds receipt batches by rows and text size", () => {
+  const { initial, kept, open, filename } = fixture();
+  const template = initial.receipts[kept]!;
+  const keys = Array.from({ length: 36 }, (_, index) => `page-receipt-${35 - index}`);
+  const receipts = Object.fromEntries(keys.map((id, index) => [id, {
+    launchId: id, engine: template.engine, cwd: template.cwd, conversationId: template.conversationId,
+    createdAt: template.createdAt, state: template.state, title: index === 19 ? "x".repeat(20_000) : id,
+  }]));
+  initial.conversationRevision.codex = 37;
+  const expected = normalizeRegistry({ ...initial, receipts });
+  const reader = open();
+  const peer = new Database(filename);
+  try {
+    expect(peer.query("SELECT COUNT(*) AS n FROM registry_cold").get()).toEqual({ n: 0 });
+    // Compact stored receipts reach the row limit. One large title reaches the text limit.
+    peer.transaction(() => {
+      peer.run("DELETE FROM registry_rows WHERE collection='receipts'");
+      const insert = peer.query("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES ('receipts',?,?,?)");
+      keys.forEach((key, index) => insert.run(key, JSON.stringify(receipts[key]), index));
+    })();
+  } finally { peer.close(); }
+  const batches = spyOn(sqliteReads, "nextSqliteRows");
+  try {
+    const snapshot = reader.readOnlySnapshot();
+    expect(Object.keys(snapshot.file.receipts)).toEqual(keys);
+    expect(snapshot.file.receipts).toEqual(expected.receipts);
+    expect(snapshot.file.conversationRevision).toEqual(expected.conversationRevision);
+    const pages = batches.mock.results.map(r => r.value as { row_key: string; value_json: string }[])
+      .filter(rows => Array.isArray(rows) && rows[0]?.row_key?.startsWith("page-receipt-") && typeof rows[0].value_json === "string");
+    expect(pages.flatMap(rows => rows.map(row => row.row_key))).toEqual(keys);
+    expect(pages.some(rows => rows.length === 16)).toBe(true);
+    expect(pages.some(rows => rows.length < 16 && rows.at(-1)!.value_json.length >= 16_384)).toBe(true);
+    for (const rows of pages) {
+      expect(rows.length).toBeLessThanOrEqual(16);
+      expect(rows.slice(0, -1).reduce((n, row) => n + row.value_json.length, 0)).toBeLessThan(16_384);
+    }
+  } finally { batches.mockRestore(); }
+});
 
 test("a nested snapshot during stepwise journal replay borrows the open read transaction", () => {
   const { open, kept } = fixture();
@@ -527,6 +576,18 @@ test("cooperative preparation publishes one complete frozen view and follows pee
   } finally { db.close(); }
 });
 
+test("a caller joining snapshot preparation sees its completed slices", async () => {
+  const { open } = fixture();
+  const store = open();
+  let slices = 0;
+  const preparation = store.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false });
+  const concurrent = store.prepareReadOnlySnapshot(undefined, {
+    recoveryIndexes: false, onSlice: () => { slices++; },
+  });
+  expect((await concurrent).file).toBe((await preparation).file);
+  expect(slices).toBeGreaterThan(0);
+});
+
 test("a prepared reader cooperatively rebuilds its view after a peer archives a row", async () => {
   const { open, kept } = fixture();
   const reader = open();
@@ -562,7 +623,9 @@ test("a prepared reader cooperatively rebuilds its view after a peer archives a 
     } finally { syncSnapshot.mockRestore(); }
     const preparationSlices = performanceSpans.snapshot(started).records.filter(record =>
       record.kind === "sync" && ["registry.prepare.slice", "registry.headers"].includes(performanceSites[record.site]!));
-    expect(preparationSlices.length).toBeGreaterThan(1);
+    /* It yielded before its first slice (above); the replay of one archive
+       move can then finish within a single measured slice. */
+    expect(preparationSlices.length).toBeGreaterThan(0);
     expect(Object.keys(snapshot.file.receipts).filter(id => id.startsWith("archived-receipt-"))).toHaveLength(512);
     expect(Object.keys(snapshot.file.receipts).filter(id => id.startsWith("archived-receipt-")))
       .toEqual(Array.from({ length: 512 }, (_, index) => `archived-receipt-${index}`));
@@ -828,7 +891,7 @@ test("prepared readers reuse immutable archive projections and refresh a new arc
 });
 
 test("projection handoff stops within a slice when its last caller cancels", async () => {
-  const { open, kept } = fixture();
+  const { open, kept, filename } = fixture();
   const writer = open(), reader = open();
   const seed = writer.readOnlySnapshot().file.receipts[kept]!;
   writer.mutate(file => {
@@ -850,11 +913,17 @@ test("projection handoff stops within a slice when its last caller cancels", asy
       yield item;
     }
   } });
-  // More commits than a preparation replays in one step, so it hands the
-  // projections to a new reader.
-  for (let commit = 0; commit <= 256; commit++) {
-    writer.mutate(file => { file.receipts[kept]!.error = commit < 256 ? `generation ${commit}` : "next generation"; }, false);
+  // A journal that no longer reaches the published view hands the
+  // projections to a new reader. (A burst the journal still names is
+  // replayed on the published reader and copies nothing.)
+  for (let commit = 0; commit < 256; commit++) {
+    writer.mutate(file => {
+      const launchId = `cancel-burst-${commit}`;
+      file.receipts[launchId] = { ...structuredClone(seed), launchId, error: `generation ${commit}` };
+    }, false);
   }
+  writer.mutate(file => { file.receipts[kept]!.error = "next generation"; }, false);
+  trimJournal(filename);
   try {
     await expect(reader.prepareReadOnlySnapshot(controller.signal)).rejects.toThrow("projection caller cancelled");
     expect(copied).toBeGreaterThan(0);
@@ -1256,7 +1325,8 @@ test("the store's parse cache stays its own: the view shares no object with it, 
       const visit = (value: unknown) => {
         if (value === null || typeof value !== "object") return;
         if (viewObjects.has(value)) shared.push(value);
-        expect(Object.isFrozen(value)).toBe(false);
+        /* Freezing the view freezes none of these. (Under test the cache
+           freezes its own parses, to prove nothing writes to them.) */
         for (const child of Object.values(value)) visit(child);
       };
       visit(row);

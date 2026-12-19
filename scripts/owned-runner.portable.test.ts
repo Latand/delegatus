@@ -4,7 +4,8 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
+import { signalFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 
 for (const nested of [false, true]) test.skipIf(process.platform !== "linux")(`portable command receives its own PID and caller options nested=${nested}`, async () => {
@@ -125,5 +126,76 @@ for (const cache of ["explicit", "default"] as const) test(`direct test preloads
     expect(fs.readFileSync(report, "utf8")).toContain('name="private startup"');
   } finally {
     await stopFixtureProcess(child); fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+// Review regression: every command signal keeps its own 128+N status through
+// the admission worker, distinct from SIGKILL, and an explicit numeric exit or
+// the budget's own deadline is never rewritten.
+test.skipIf(process.platform !== "linux")("budget and portable runners return 128+N for each command signal and keep numeric exits and the budget deadline", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-runner-signal-status-"));
+  const env = withoutInheritedGate({ ...process.env });
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "TMPDIR", "LLV_STATE_DIR"]) { env[key] = path.join(root, key.toLowerCase()); fs.mkdirSync(env[key]!); }
+  Object.assign(env, { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_OWNED_RUN_TIMEOUT_MS: "20000", LLV_GATE_RUNNER: "off" });
+  const runner = path.join(import.meta.dir, "owned-runner.ts");
+  const terminate = (signal: number) => ["python3", "-I", "-c", `import os,signal\nsignal.signal(${signal},signal.SIG_DFL)\nos.kill(os.getpid(),${signal})`];
+  const status = (mode: string[], command: string[]) => Bun.spawnSync([process.execPath, runner, ...mode, ...command], { env, stdout: "ignore", stderr: "pipe", timeout: 30_000 }).exitCode;
+  try {
+    const observed: Record<string, number | null> = {};
+    for (const [mode, args] of [["budget", ["--budget", "10000"]], ["portable", ["--portable"]]] as const) {
+      for (const signal of [2, 10, 15, 34]) observed[`${mode} signal ${signal}`] = status([...args], terminate(signal));
+      observed[`${mode} exit 162`] = status([...args], ["python3", "-I", "-c", "raise SystemExit(162)"]);
+    }
+    observed["budget deadline"] = status(["--budget", "500"], ["sleep", "30"]);
+    expect(observed).toEqual({
+      "budget signal 2": 130, "budget signal 10": 138, "budget signal 15": 143, "budget signal 34": 162, "budget exit 162": 162,
+      "portable signal 2": 130, "portable signal 10": 138, "portable signal 15": 143, "portable signal 34": 162, "portable exit 162": 162,
+      "budget deadline": 124,
+    });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 120_000);
+
+// A detached grandchild that is still leaving when its command finishes is
+// drained, as the publication runners see under load; one that would run on
+// is still reported, fails the run and is ended. The command waits until the
+// guardian has had several polls to record the grandchild by its parent.
+for (const grandchild of ["leaving", "leaked"] as const) test.skipIf(process.platform !== "linux")(`a portable run drains a ${grandchild} grandchild${grandchild === "leaked" ? " and still refuses it" : ""}`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "portable-drain-"));
+  const env = withoutInheritedGate({ ...process.env });
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "TMPDIR", "LLV_STATE_DIR"]) { env[key] = path.join(root, key.toLowerCase()); fs.mkdirSync(env[key]!); }
+  Object.assign(env, { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_OWNED_RUN_TIMEOUT_MS: "20000", LLV_GATE_RUNNER: "off" });
+  const pidFile = path.join(root, "grandchild.pid");
+  const lifetime = grandchild === "leaving" ? "2.5" : "300";
+  const command = `const { spawn } = require("node:child_process"); const fs = require("node:fs");
+    const child = spawn("sleep", [${JSON.stringify(lifetime)}], { detached: true, stdio: "ignore" }); child.unref();
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    setTimeout(() => process.exit(0), 1_500);`;
+  const child = spawn(process.execPath, [path.join(import.meta.dir, "owned-runner.ts"), "--portable", process.execPath, "-e", command], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = ""; child.stderr!.on("data", data => { stderr += String(data); });
+  const closed = once(child, "close");
+  let leaked: ProcessIdentity | undefined;
+  try {
+    const deadline = performance.now() + 10_000;
+    while (!fs.existsSync(pidFile) || !fs.readFileSync(pidFile, "utf8")) {
+      if (performance.now() > deadline) throw new Error(`the command never started its grandchild: ${stderr}`);
+      await Bun.sleep(10);
+    }
+    leaked = captureProcessIdentity(Number(fs.readFileSync(pidFile, "utf8")));
+    expect(leaked.startIdentity).toBeTruthy();
+    const [code] = await closed;
+    if (grandchild === "leaving") {
+      expect(code, stderr).toBe(0);
+      expect(stderr).not.toContain("surviving owned processes");
+    } else {
+      expect(code, stderr).not.toBe(0);
+      // On Linux the worker entry adopts the orphan and reports it first;
+      // the guardian reports what an entry cannot hold.
+      expect(stderr).toMatch(new RegExp(`(?:owned runner|owned test child guardian): surviving owned processes: ${leaked.pid}\\b`));
+    }
+    expect(processIdentityStatus(leaked)).toBe("dead");
+  } finally {
+    await stopFixtureProcess(child);
+    if (leaked) signalFixtureIdentity(leaked, "SIGKILL");
+    fs.rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);

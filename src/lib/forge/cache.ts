@@ -77,7 +77,7 @@ export type ForgeRepositoryEntry = {
   /** When the last successful sweep started, which the next one's page must
       reach back to. */
   lastSweepAt: string | null;
-  /** When a sweep was last tried, successful or not. */
+  /** When the latest PR sweep finished. Older cache entries record its start. */
   lastAttemptAt: string | null;
   /** Coarse, as githubEvidence.ts reports it: never gh's stderr. */
   lastError: ForgeSweepError | null;
@@ -431,6 +431,7 @@ export function forgeViewOf(data: ForgeCacheFile, aliases: ReadonlyMap<string, s
       completeSince: entries.map(entry => entry.completeSince).filter((at): at is string => !!at).sort().at(-1) ?? null,
       pr: (number) => prs.get(number),
       byHead: (head) => heads.get(head) ?? [],
+      pulls: () => [...prs.values()],
       isIssue: (number) => issues.has(number) && !prs.has(number),
       proposalIssues: proposals?.issues ?? [],
     };

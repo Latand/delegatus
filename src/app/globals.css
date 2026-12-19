@@ -21,6 +21,9 @@
 /* Turbo's «Форсаж» switch and its mark (docs/design/turbo-mode.md §6). */
 @import "../components/orchestrator/turbo.css";
 
+/* The setup guide's two explainer shows (docs/design/onboarding-explainers). */
+@import "../components/onboarding/explainers/explainers.css";
+
 /* Role frames on agent conversations: drawn only under
    `html[data-role-frame]`, see src/lib/roleFrames.ts. */
 @import "../styles/roleFrames.css";
@@ -394,6 +397,8 @@ body {
 :root[data-composer-focused] [data-attention-pulse][data-attention-pulse],
 :root[data-composer-focused] .mglyph[data-live="1"]::before,
 :root[data-composer-focused] .mglyph[data-live="1"] *,
+:root[data-composer-focused] .emark-neon[data-live="1"]::before,
+:root[data-composer-focused] .emark-neon[data-live="1"] *,
 :root[data-composer-focused] .animate-pulse {
   animation-play-state: paused;
 }
@@ -509,6 +514,28 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .skeleton-pulse {
+    animation: none;
+  }
+}
+
+/* Work whose length nobody knows: a segment travels along the track. Under
+   reduced motion it stands still and the words beside it carry the state. */
+@keyframes profile-progress {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.profile-progress {
+  animation: profile-progress 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .profile-progress {
     animation: none;
   }
 }

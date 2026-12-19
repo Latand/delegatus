@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
 import { inboxImageExt, MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
+import type { ImageReach } from "@/lib/team/workspaceExecution";
 
 import { EXT_MIME, VALID_EXT } from "./attachmentModel";
 import type { BoardTask, TaskAttachment } from "./types";
@@ -34,6 +35,39 @@ export function readAttachment(sha256: string, ext: string): { data: Buffer; mim
   } catch {
     return null;
   }
+}
+
+/* Who uploaded each stored image. The bytes are shared by address, so the
+   record is one empty file per uploader, kept beside the store and outside the
+   directory the sweep lists. */
+function uploadersDir(dir: string, name: string): string {
+  return path.join(dir, "..", "task-uploaders", name);
+}
+
+function uploaderRecord(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): string {
+  const stored = attachmentPath(att);
+  return path.join(uploadersDir(path.dirname(stored), path.basename(stored)), crypto.createHash("sha256").update(owner).digest("hex"));
+}
+
+/** Notes that `owner` (see `composerUploadOwner`) uploaded these bytes. */
+export function recordAttachmentUploader(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): void {
+  const record = uploaderRecord(att, owner);
+  fs.mkdirSync(path.dirname(record), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(record, "", { mode: 0o600 });
+}
+
+/** The ref must be a validated one: it becomes part of a path. */
+export function attachmentUploadedBy(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): boolean {
+  return fs.existsSync(uploaderRecord(att, owner));
+}
+
+/** Whether a restricted caller may read or attach a stored image: a task of a
+    project they reach holds it, or they uploaded these bytes themselves. A
+    picture still waiting in a composer is on no task, so it stays with whoever
+    uploaded it. The ref must be a validated one. */
+export function attachmentWithinReach(att: Pick<TaskAttachment, "sha256" | "ext">, reach: ImageReach, tasks: readonly BoardTask[]): boolean {
+  return attachmentUploadedBy(att, reach.uploader) || tasks.some((task) =>
+    task.attachments?.some((held) => held.sha256 === att.sha256 && held.ext === att.ext) && reach.allows(task.project));
 }
 
 export type StoreAttachmentResult =
@@ -104,6 +138,7 @@ export function sweepAttachments(tasks: readonly BoardTask[], nowMs: number, dir
         const stat = fs.statSync(full);
         if (nowMs - stat.mtimeMs < TTL_MS) continue;
         fs.unlinkSync(full);
+        fs.rmSync(uploadersDir(dir, name), { recursive: true, force: true });
       } catch {
         /* raced by another sweep or a fresh write — leave it be */
       }

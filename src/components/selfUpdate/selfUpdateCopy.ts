@@ -3,6 +3,7 @@ import { shortId } from "@/lib/shortIds";
    takes, in the operator's language. The component renders what these
    answer; the DOM tests read the same answers through the rendered page. */
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
+import type { GreenVerdict } from "@/lib/selfUpdate/green";
 import { REFUSAL_CODES, type CheckState, type ProcessError, type ProcessView, type RefusalCode, type Revision, type Snapshot, type Step, type StepName } from "@/lib/selfUpdate/types";
 
 export type IconKind = "pending" | "running" | "done" | "failed" | "warning";
@@ -64,6 +65,32 @@ export function wholeInstallationPending(s: Snapshot): boolean {
 
 export interface HeaderStatus { icon: IconKind; text: string; next: string | null; edge: "warning" | "danger" | null }
 
+/** The revision the Update button would install now, and none while a check
+    runs. A managed install offers only the revision that passed every check:
+    its branch tip may still be measuring. */
+export function offeredRevision(s: Snapshot): Revision | null {
+  if (s.mode === "managed") return s.check.state !== "checking" && s.managedUpdate?.state === "ready" ? s.managedUpdate.target : null;
+  return s.check.state === "update-available" ? s.available : null;
+}
+
+/* A managed install with a newer branch tip: the header says what the
+   verification found, never that the tip itself is available. */
+function managedHeaderStatus(s: Snapshot, t: TFunction): HeaderStatus {
+  const selection = s.managedUpdate;
+  const time = clock(s.check.at);
+  const next = t("selfUpdate.status.nextCheck", { time: clock(s.check.nextPollAt) });
+  switch (selection?.state) {
+    case "ready":
+      return { icon: "warning", text: t("selfUpdate.status.verifiedAvailable", { commits: t("selfUpdate.changes.commits", { count: selection.behind }), time }), next: null, edge: "warning" };
+    case "measuring": return { icon: "pending", text: t("selfUpdate.status.measuring", { time }), next, edge: null };
+    case "none": return { icon: "warning", text: t("selfUpdate.status.nonePassed", { time }), next, edge: "warning" };
+    /* The Update card gives this one's reason and next check. */
+    case "unavailable": return { icon: "warning", text: t("selfUpdate.status.unverified", { time }), next: null, edge: "warning" };
+    case "up-to-date": return { icon: "done", text: t("selfUpdate.status.upToDate", { time }), next, edge: null };
+    default: return { icon: "pending", text: t("selfUpdate.status.idle"), next: null, edge: null };
+  }
+}
+
 export function headerStatus(s: Snapshot, t: TFunction): HeaderStatus {
   const branch = `origin/${s.meta.branch}`;
   const check = s.check;
@@ -87,6 +114,7 @@ export function headerStatus(s: Snapshot, t: TFunction): HeaderStatus {
     const text = [t("selfUpdate.status.upToDate", { time }), note].filter(Boolean).join(" · ");
     return { icon: "done", text, next: t("selfUpdate.status.nextCheck", { time: clock(check.nextPollAt) }), edge: null };
   }
+  if (check.state === "update-available" && s.mode === "managed") return managedHeaderStatus(s, t);
   if (check.state === "update-available") {
     const behind = check.relation === "diverged" ? t("selfUpdate.status.diverged", { branch }) : t("selfUpdate.status.behind", { branch, count: check.behind });
     return { icon: "warning", text: t("selfUpdate.status.available", { behind, time }), next: null, edge: "warning" };
@@ -166,15 +194,35 @@ export function runningStepNumber(steps: Step[]): number {
     or what the page itself saw (403 from the operator gate, another HTTP
     status, no answer at all). `detail` is machine output. */
 export type ActionError =
-  | { code: RefusalCode; detail?: string }
+  | { code: RefusalCode | "runtime-host-refused" | "deployment-unavailable"; detail?: string }
   | { code: "forbidden" }
   | { code: "http"; status: number }
   | { code: "offline" };
 
+export type ActionResponse = Partial<Snapshot> & {
+  code?: string;
+  detail?: string;
+  error?: string;
+  snapshot?: Snapshot;
+  green?: GreenVerdict;
+  optionalCheckFailures?: string[];
+  /** The agent route's answer: the update agent this press started or found. */
+  conversationId?: string;
+};
+
 /** A refusal as the page words it: the server's code when it sent one,
-    else what the page saw. The server's English `error` is for API readers. */
-export function actionError(status: number, payload: { code?: string; detail?: string } | null): ActionError {
+    else what the page saw. The server's English `error` is for API readers,
+    except where it is the only statement of why no agent started. */
+export function actionError(status: number, payload: ActionResponse | null): ActionError {
   const code = payload?.code;
+  if (code === "agent-unavailable") return { code, ...(payload?.error ? { detail: payload.error } : {}) };
+  if (code === "deployment-refused") {
+    const detail = payload?.detail;
+    const green = payload?.green;
+    if (green) return { code, detail: green.checks?.join(", ") || green.detail || green.state };
+    if (status === 503) return { code: "runtime-host-refused", detail };
+    if (!detail) return { code: "deployment-unavailable" };
+  }
   if (code && (REFUSAL_CODES as readonly string[]).includes(code)) {
     return { code: code as RefusalCode, ...(payload?.detail ? { detail: payload.detail } : {}) };
   }
@@ -185,6 +233,7 @@ export function actionError(status: number, payload: { code?: string; detail?: s
 export function refusalText(error: ActionError, t: TFunction): string {
   if (error.code === "http") return t("selfUpdate.refusal.http", { status: error.status });
   const text = t(`selfUpdate.refusal.${error.code}` as MessageKey);
+  if (error.code === "deployment-refused") return error.detail ? `${text} (${error.detail}).` : `${text}.`;
   return "detail" in error && error.detail ? `${text}: ${error.detail}` : text;
 }
 

@@ -316,6 +316,8 @@ function sources(over: {
   livenessThrows?: boolean;
   events?: LifecycleEvent[];
   latestDeployment?: ReturnType<SeatTickSources["latestDeployment"]>;
+  seatDeployments?: SeatTickSources["seatDeployments"];
+  deployment?: SeatTickSources["deployment"];
   settings?: ReturnType<SeatTickSources["settings"]>;
   livenessCalls?: { project?: string; conversationId?: string; stallAfterMs: number }[];
   openPullRequests?: OpenPullRequest[];
@@ -369,6 +371,8 @@ function sources(over: {
     },
     lifecycleJournal: () => journal(over.events ?? []),
     latestDeployment: () => over.latestDeployment ?? ({ state: "unreadable", error: "no ledger" }) as never,
+    ...(over.seatDeployments ? { seatDeployments: over.seatDeployments } : {}),
+    ...(over.deployment ? { deployment: over.deployment } : {}),
     retirementReport: () => null,
     ...(over.retirementJournal ? { retirementJournal: over.retirementJournal } : {}),
     settings: () => over.settings ?? defaultSeatTickSettings(PROJECT),
@@ -543,22 +547,28 @@ test("pause account conditions use fresh cached quota once per engine and refres
   const gathered = await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
   expect(reads).toBe(1);
   expect(gathered.pipelines.every(pipeline => pipeline.pauseConditionMet === false)).toBe(true);
-  expect(seatTickDecision(gathered).verdict.kind).toBe("quiet");
+  /* The lanes this seat is told to resume. Their stopped age is re-raised on
+     its own, whatever the condition says. */
+  const resumable = (input: typeof gathered) => {
+    const verdict = seatTickDecision(input).verdict;
+    return verdict.kind === "wake" ? verdict.items.filter(item => item.reminderKind === "pause").map(item => item.id) : [];
+  };
+  expect(resumable(gathered)).toEqual([]);
   observation.limits.weekly.usedPercent = 79;
   const recovered = refreshSeatTickInput(gathered, ports);
   expect(reads).toBe(2);
   expect(recovered.pipelines.every(pipeline => pipeline.pauseConditionMet === true)).toBe(true);
-  expect(seatTickDecision(recovered).verdict.kind).toBe("wake");
+  expect(resumable(recovered)).toEqual(["paused-first", "paused-second"]);
   observation.observedAt = pausedAt;
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
   observation.observedAt = new Date(NOW).toISOString();
   observation.limits.weekly.usedPercent = 80;
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
   observation.limits.weekly.usedPercent = 79;
   observation.engine = "claude";
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
   ports.registry = () => ({ ...registry, quotaObservations: () => { throw new Error("cached quota unavailable"); } }) as never;
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
 });
 
 test("an unrotated seat's next gather reads changed machine and project worker limits", async () => {
@@ -593,6 +603,60 @@ test("a failed prototype Telegram post is an actionable item in the project's se
   expect(JSON.stringify(decision)).toContain("forbidden");
   expect(JSON.stringify(decision)).toContain("resend_prototype_review_telegram");
   expect(JSON.stringify(decision)).not.toContain(foreign.id);
+});
+
+test("a Telegram failure a landed wake carried is not raised again, also not to the seat's successor after rotation", async () => {
+  const { telegramRound } = await import("@/lib/prototypeReview/telegram.fixture");
+  const { clearSeatRoundsForTests, insertSeatRound, findSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { mutatePrototypeRound } = await import("@/lib/prototypeReview/store");
+  const { seatTickStateForEpoch } = await import("./seatTickState");
+  const failed = (key: string, failureId: string) => {
+    const round = { ...telegramRound(key), taskId: null, project: PROJECT };
+    return { ...round, telegramPost: { key: round.id, state: "failed" as const, reason: "unavailable",
+      failureId, reasonDetail: "UnknownError[unavailable]: Telegram post failed unexpectedly", at: new Date(NOW).toISOString() } };
+  };
+  const raised = (input: Awaited<ReturnType<typeof gather>>) => input.signals.filter(s => s.id.startsWith("prototype-telegram:")).map(s => s.id).sort();
+  const id = (round: ReturnType<typeof failed>) => `prototype-telegram:failure:${round.id}:${round.telegramPost.failureId}`;
+  const carried = failed("carried-form", "first"), later = failed("later-form", "second"), answered = failed("answered-form", "answered");
+  answered.decision = { chosen: [1], comment: "", at: new Date(NOW).toISOString(),
+    delivery: { state: "acknowledged", clientMessageId: "answer", conversationId: CONVERSATION, text: "Answer" } };
+  clearSeatRoundsForTests();
+  try {
+    insertSeatRound(carried); insertSeatRound(answered);
+    const first = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 });
+    expect(raised(first)).toEqual([id(carried)]);
+    const decision = seatTickDecision(first);
+    expect(decision.verdict.kind).toBe("wake");
+    expect(JSON.stringify(decision.verdict)).toContain("UnknownError[unavailable]: Telegram post failed unexpectedly");
+    // The wake lands on the seat: its shown items are committed as production does.
+    const landed = seatTickWakeCommit({ ...decision.state, outstandingWake: { clientMessageId: "wake-7", conversationId: CONVERSATION, seatEpoch: 7,
+      operationId: null, commit: { proposal: false, reasons: [], fingerprint: "f", eventsThrough: 0, children: [] } } },
+    seatTickWakeCommitPlan(decision.verdict, { fingerprint: first.changeFingerprint, eventsThrough: 0 })!, NOW);
+    insertSeatRound(later);
+    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toBeUndefined();
+
+    // Rotation before any later check of seat A: the successor starts from the
+    // epoch-reset row, whose shown item versions were bound to seat A.
+    const successor = ["conversation", "5a1c0e55e2c0ffee"].join("_");
+    const rotated = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
+    expect(raised(rotated)).toEqual([id(later)]);
+    // The round records the seat the landed wake reached, not the successor.
+    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toMatchObject({ conversationId: CONVERSATION, seatEpoch: 7 });
+
+    // The same seat's next check does not raise it again either.
+    const second = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 }, landed);
+    expect(raised(second)).toEqual([id(later)]);
+
+    // A resend that fails again writes a new receipt, which is a new failure.
+    mutatePrototypeRound(null, carried.id, held => {
+      held.telegramPost = { key: `${carried.id}:resend:again`, state: "failed", reason: "unavailable",
+        failureId: "resend", at: new Date(NOW).toISOString() };
+    });
+    const resent = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
+    expect(raised(resent)).toEqual([`prototype-telegram:failure:${carried.id}:resend`, id(later)].sort());
+  } finally {
+    clearSeatRoundsForTests();
+  }
 });
 
 test("a note edited during evidence gathering renders the refreshed length", async () => {
@@ -985,6 +1049,38 @@ test("the deployment signal reports the latest deployment, and stays silent when
   /* A deployment still running is not an outcome to report at all. */
   const running = await gather({ latestDeployment: deployment({ phase: "promoting", terminal: false }) });
   expect(running.signals).toEqual([]);
+});
+
+test("a settled deploy wake carries the linked legacy seat pause and omits operator-held tasks", async () => {
+  const { gatherSeatTickDeployInput } = await import("./seatTickSources");
+  const { seatAgendaAsks } = await import("@/lib/attention/seatAgenda");
+  const pipelineId = "paused-after-deploy";
+  const task = { id: "task-after-deploy", project: PROJECT, text: "Resume the release", status: "blocked", placement: "unplaced", assignments: [],
+    createdAt: new Date(NOW - 60 * 60_000).toISOString(), updatedAt: new Date(NOW - 60 * 60_000).toISOString(),
+    hold: { kind: "external", note: "Paused for deployment", since: new Date(NOW - 60 * 60_000).toISOString(), by: "agent" } };
+  const operatorTask = { ...task, id: "operator-access-task", text: "Change account access", hold: { kind: "operator", note: "Grant access to the release account", since: new Date(NOW - 60 * 60_000).toISOString(), by: "operator" } };
+  const pipeline = lane({ id: pipelineId, state: "paused", taskIds: [task.id], pausedAt: new Date(NOW - 60 * 60_000).toISOString(),
+    stateDetail: `paused by builder ${CONVERSATION}`, pause: { reason: "Deploy in progress" } });
+  pipeline.taskIds = [task.id, operatorTask.id];
+  const settledAt = new Date(NOW - 30 * 60_000).toISOString();
+  const ports = sources({ now: NOW, pipelines: [pipeline], tasks: [task, operatorTask], seatDeployments: () => [{ deploymentId: "deployment-fixture", conversationId: CONVERSATION,
+    project: PROJECT, revision: "a".repeat(40), requestedAt: new Date(NOW - 45 * 60_000).toISOString() }],
+  deployment: () => ({ state: "ok", value: { deploymentId: "deployment-fixture", phase: "succeeded", revision: "a".repeat(40), updatedAt: settledAt, terminal: true } }) as never });
+  ports.workerAsks = async (project, seatId, selection) => {
+    expect(seatId).toBe(CONVERSATION);
+    expect(selection?.deployLaneIds).toEqual([pipelineId]);
+    const waits = new Map<string, string[]>();
+    const asks = seatAgendaAsks({ files: [], pipelines: ports.pipelines(), tasks: ports.tasks() }, NOW / 1000, project, waits, selection);
+    return { asks, forms: { rows: [], count: 0 }, pauseWaitingTasks: Object.fromEntries(waits) };
+  };
+  const gathered = await gatherSeatTickDeployInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+  expect(gathered?.pauseWaitingTasks).toEqual({ [pipelineId]: [task.id] });
+  const decision = seatTickDecision(gathered!);
+  if (decision.verdict.kind !== "wake") throw new Error("settled deploy should wake the seat");
+  const resumeLabel = decision.verdict.items.find(item => item.kind === "pipeline")?.label ?? "";
+  expect(resumeLabel).toContain(task.id);
+  expect(resumeLabel).toContain("pipeline_action resume");
+  expect(resumeLabel).not.toContain(operatorTask.id);
 });
 
 /* ------------------------------------------------------------------------- *
@@ -3304,6 +3400,45 @@ test("a seat's settled deploy is gathered, and one requested past the backlog bo
     deploymentId: "deploy-fresh", phase: "succeeded", sha: "c".repeat(40), error: null, settledAt: new Date(NOW - 60_000).toISOString(),
   }]);
   expect(ledgerReads).toEqual(["deploy-fresh"]);
+});
+
+test("the requesting seat receives one deploy wake with the separate protected-work decision", async () => {
+  const { gatherSeatTickDeployInput } = await import("./seatTickSources");
+  const { seatTickWakeMessage } = await import("./report");
+  const id = "checkout-seat-work";
+  const revision = "c".repeat(40);
+  const at = new Date(NOW).toISOString();
+  const deadline = NOW + 5 * MINUTE_MS;
+  let now = NOW;
+  const work: import("@/lib/runtime/contracts").DeploymentWorkVerdict = {
+    state: "observing", cutAt: at, deadlineAt: new Date(deadline).toISOString(), settledAt: null, owed: 2, recovered: 1, givenUp: 0,
+    items: [], inventory: `self-update/protected-work/${id}.json`,
+  };
+  const ports = sources({ pipelines: [], seatDeployments: caller => caller === CONVERSATION
+    ? [{ deploymentId: id, project: PROJECT, conversationId: caller, requestedAt: at, revision }] : [],
+    deployment: () => ({ state: "ok", value: { deploymentId: id, phase: "succeeded", terminal: true,
+      protectedWork: work, error: null, revision, updatedAt: at } as import("@/lib/runtime/contracts").ViewerDeploymentStatus }),
+  });
+  ports.now = () => now;
+  const state = withCursor(0, { lastWakeAt: at, seatEpoch: 7 });
+  const check = (current: SeatTickProjectState) => gatherSeatTickDeployInput(PROJECT, current, DEFAULT_SEAT_TICK_POLICY, ports);
+  expect(await check(state)).toBeNull();
+  now = deadline;
+  work.state = "needs_decision";
+  work.settledAt = work.deadlineAt;
+  const input = await check(state);
+  if (!input) throw new Error("Missing settled deployment for the requesting seat");
+  expect(input.settledDeploys).toHaveLength(1);
+  const decision = seatTickDecision(input);
+  if (decision.verdict.kind !== "wake") throw new Error(`Expected deployment wake, received ${decision.verdict.kind}`);
+  const item = decision.verdict.items.find(item => item.kind === "deploy" && item.id === id);
+  expect(item?.deploy).toMatchObject({ deploymentId: id, phase: "succeeded", error: null });
+  const text = seatTickWakeMessage({ project: PROJECT, ...decision.verdict, signals: input.signals, now });
+  expect(text).toContain("2 still owed");
+  expect(text).toContain(`Read deployment_status for ${id}`);
+  const plan = seatTickWakeCommitPlan(decision.verdict, { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText: text })!;
+  expect(plan.announcedDeploys).toEqual([id]);
+  expect(await check(seatTickWakeCommit(decision.state, plan, now))).toBeNull();
 });
 
 test("a child this seat launched with notices on is marked, one launched by someone else or opted out is not (spawn-completion-notice §6)", async () => {

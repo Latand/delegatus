@@ -25,7 +25,7 @@ import { spyOn } from "bun:test";
 
 import type { PipelineStageInput } from "./types";
 
-import { taskId, taskUrl, stage, pass, lane, attempt, privacyDigest, fixture, step, submitted } from "./engine.cloud.fixture";
+import { taskId, taskUrl, stage, pass, lane, attempt, privacyDigest, fixture, provisionBeforeDispatch, step, submitted } from "./engine.cloud.fixture";
 
 const privacyRule = "Preserve amber orchard receipts until the owning operation completes";
 
@@ -170,7 +170,7 @@ const setupRecipe = { command: ["sh", "setup.sh"], cwd: "." };
 async function setupBuilder(name: string, roleId: "builder" | "reviewer" = "builder") {
   const result = await fixture({ repoDir: path.join(setupRoot, name, "repo"), stages: [{ ...stage, id: "build",
     role: { roleId }, access: roleId === "builder" ? "read-write" : "read-only", sandbox: "restricted" }] });
-  await step(result.h);
+  await provisionBeforeDispatch(result.h);
   fs.mkdirSync(lane().worktreeDir, { recursive: true });
   fs.writeFileSync(path.join(lane().worktreeDir, "setup.sh"), "echo ready\n");
   const reviewed = await reviewSetupRecipe(lane().worktreeDir, setupRecipe);
@@ -286,8 +286,7 @@ test("Cloud keeps an activated empty relay instead of recovering an older output
 test.each(["default", "priority", "ultrafast"])("cloud admission refuses an explicit %s tier before any submission", async serviceTier => {
   const { h, submits } = await fixture();
   // Stored stages from an older release must hit the execution guard too.
-  await step(h);
-  const record = lane();
+  const record = await provisionBeforeDispatch(h);
   Object.assign(record.stages[0]!.effectiveRole, { serviceTier, serviceTierSource: "explicit" });
   savePipelines([record]);
   await step(h);

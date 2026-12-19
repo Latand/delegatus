@@ -27,10 +27,30 @@ for (const agent of ["claude", "codex"]) {
     expect(ukrainian.slice(0, ukrainian.indexOf("Наприкінці встановлення"))).toBe(prompt.slice(0, prompt.indexOf("At the end of the install")));
   });
 }
+for (const agent of ["claude", "codex"]) {
+  test(`${agent} prompt sets up WSL 2 itself on native Windows instead of stopping`, () => {
+    for (const lang of ["en", "uk"]) {
+      const prompt = installPrompt(agent, lang);
+      const flat = prompt.replace(/\s+/g, " ");
+      expect(flat).toContain("On native Windows, run `wsl --list --verbose`");
+      expect(flat).toContain("distribution at version 2");
+      expect(flat).toContain("from an elevated Windows PowerShell and ask me to approve the Windows prompt");
+      expect(flat).toContain("`wsl --install` on a fresh setup");
+      expect(flat).toContain("`wsl --install -d Ubuntu` if WSL exists without a distribution");
+      expect(flat).not.toContain("wsl --status");
+      expect(flat).toContain("a reboot may be needed and continue after it as the regular Linux user");
+      expect(flat).toContain("finish any first-run account prompt");
+      expect(flat).toContain("Once its Linux shell launches, run every step above inside WSL 2");
+      expect(flat).toContain("without asking me to do it by hand");
+      expect(prompt).not.toContain("stop after step 1");
+      expect(prompt).not.toContain("tell me to run this inside WSL 2");
+    }
+  });
+}
 test("desktop-specific advice names only the verified Codex bundle and Claude separate installer", () => {
   expect(installPrompt("claude")).toContain("Claude Desktop requires a separate Claude Code CLI");
   expect(installPrompt("codex")).toContain("/Applications/Codex.app/Contents/Resources/codex");
-  expect(installPrompt("codex")).toContain("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+  expect(installPrompt("codex")).toContain('curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null');
   expect(installPrompt("codex")).not.toContain("bun add -g @openai/codex");
 });
 
@@ -132,6 +152,27 @@ test("the new sections' fallback text is the English copy", () => {
   const { en } = strings();
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
   for (const key of Object.keys(en).filter((name) => /^(auto|mem|use)\.(title|c\d|tab\d|note)$/.test(name))) {
+    expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
+  }
+});
+
+test("both app downloads link to one official release and name their platform and file", () => {
+  const { en, uk } = strings();
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const links = Object.fromEntries([...html.matchAll(/data-download="(\w+)" href="([^"]+)"/g)].map((match) => [match[1]!, match[2]!]));
+  expect(Object.keys(links).sort()).toEqual(["deb", "mac"]);
+  const shown = /\/releases\/download\/v(\d+\.\d+\.\d+)\//.exec(links.mac ?? "")?.[1];
+  expect(shown).toMatch(/^\d+\.\d+\.\d+$/);
+  const release = `https://github.com/Latand/delegatus/releases/download/v${shown}/`;
+  /* The names publish.yml attaches; a copy of an installer elsewhere would break the prefix. */
+  expect(links.mac).toBe(`${release}Delegatus-${shown}-mac.dmg`);
+  expect(links.deb).toBe(`${release}delegatus_${shown}_all.deb`);
+  /* A no-break space keeps each format with its platform when the label wraps. */
+  expect(en["app.mac"]).toBe("Download for macOS\u00a0(.dmg)");
+  expect(en["app.deb"]).toBe("Download for Debian/Ubuntu\u00a0(.deb)");
+  expect(uk["app.mac"]).toEndWith(" macOS\u00a0(.dmg)");
+  expect(uk["app.deb"]).toEndWith(" Debian/Ubuntu\u00a0(.deb)");
+  for (const key of ["app.lead", "app.mac", "app.macNeeds", "app.deb", "app.debNeeds", "app.firstOpen"]) {
     expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
   }
 });

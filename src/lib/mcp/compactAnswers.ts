@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import type { AgentLivenessRecord, AgentLivenessSnapshot } from "@/lib/lifecycle/liveness";
@@ -34,7 +35,8 @@ export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
-      state: pipeline.remoteAction.state, ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
+      state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
+      ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.publicationAdmission ? { publicationAdmission: { id: pipeline.publicationAdmission.id, state: pipeline.publicationAdmission.state,
       ...(pipeline.publicationAdmission.error ? { error: clampChars(pipeline.publicationAdmission.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id,
@@ -269,6 +271,17 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
       startedAt: selected.startedAt ?? null,
       completedAt: selected.completedAt ?? null,
       error: clampChars(selected.error, ERROR_CHARS),
+      providerWait: selected.providerWait ? {
+        tries: selected.providerWait.tries,
+        resumeAt: selected.providerWait.resumeAt,
+        lastError: clampChars(selected.providerWait.text, ERROR_CHARS),
+        ...(selected.providerWait.hostRetirementBlockedBy ? {
+          hostRetirementBlockedBy: clampChars(selected.providerWait.hostRetirementBlockedBy, ERROR_CHARS),
+        } : {}),
+      } : undefined,
+      providerRecoveries: selected.providerRecoveries?.map(({ at, action, condition, summary }) => ({
+        at, action, condition: condition.label, summary: clampChars(summary, ERROR_CHARS + 100),
+      })),
     } : null,
   };
 }
@@ -300,6 +313,7 @@ export function compactDeployment(deployment: ViewerDeploymentStatus) {
     startedAt: deployment.createdAt ?? null,
     finishedAt: deployment.terminal ? deployment.updatedAt ?? null : null,
     error: clampChars(deployment.error, ERROR_CHARS),
+    ...(deployment.protectedWork ? { protectedWork: deployment.protectedWork } : {}),
     ...(deployment.servingProgress ? { servingProgress: clampChars(deployment.servingProgress, ERROR_CHARS)! } : {}),
   };
 }
@@ -319,7 +333,9 @@ function compactLivenessRow(row: AgentLivenessRecord) {
         }
       : row.reason === "question" && row.question
         ? { reason: row.reason, question: row.question }
-      : {}),
+        : row.reason === "claude_api_request_stalled"
+          ? { reason: row.reason, apiRequestAt: row.apiRequestAt }
+          : {}),
     verified: row.verified ?? row.evidenceSource === "transcript",
     ...(row.activity ? { activity: row.activity } : {}),
     ...(row.verified === false || row.evidenceSource !== "transcript" ? {} : { silentForMs: row.silentForMs, stalledForMs: row.stalledForMs }),
@@ -342,14 +358,18 @@ export function compactLiveness(snapshot: AgentLivenessSnapshot) {
   };
 }
 
-export type AccountLimitEngine = "claude" | "codex" | "copilot";
+export type AccountLimitEngine = "claude" | "codex" | "copilot" | "antigravity";
+
+type RequiredLimitEngine = "claude" | "codex" | "copilot";
 
 export type AccountLimitsInput = {
   engine?: AccountLimitEngine;
   accountId?: string;
-  accounts: Record<AccountLimitEngine, ReadonlyArray<{ accountId: string; authPresent?: boolean; spendCredits?: boolean }>>;
-  active: Record<AccountLimitEngine, string | null>;
-  observations: Record<AccountLimitEngine, Readonly<Record<string, DurableQuotaObservation>>>;
+  accounts: Record<RequiredLimitEngine, ReadonlyArray<{ accountId: string; authPresent?: boolean; spendCredits?: boolean }>>
+    & { antigravity?: ReadonlyArray<{ accountId: string; authPresent?: boolean; spendCredits?: boolean }> };
+  active: Record<RequiredLimitEngine, string | null> & { antigravity?: string | null };
+  observations: Record<RequiredLimitEngine, Readonly<Record<string, DurableQuotaObservation>>>
+    & { antigravity?: Readonly<Record<string, DurableQuotaObservation>> };
   /** Server-resolved project and bindings used by the actual automatic selector. */
   project?: string | null;
   bindings?: readonly AccountProjectBinding[];
@@ -373,17 +393,18 @@ function windowRow(window: LimitWindow | null | undefined) {
  * reaches a provider.
  */
 export function accountLimitRows(input: AccountLimitsInput) {
-  const engines: AccountLimitEngine[] = input.engine ? [input.engine] : ["claude", "codex", "copilot"];
+  const engines: AccountLimitEngine[] = input.engine ? [input.engine] : ["claude", "codex", "copilot", "antigravity"];
+  const nowSec = Math.floor(input.now / 1000);
   return engines.flatMap((engine) => {
-    const engineAccounts = input.accounts[engine];
-    const observationMap = input.observations[engine];
-    const nextChosen = engine === "copilot" ? null : selectProjectAccount({
+    const engineAccounts = input.accounts[engine] ?? [];
+    const observationMap = input.observations[engine] ?? {};
+    const nextChosen = engine === "copilot" || engine === "antigravity" ? null : selectProjectAccount({
       project: input.project ?? null,
       engine,
       accounts: engineAccounts.map((account) => ({ id: account.accountId, authPresent: account.authPresent ?? true })),
       observations: Object.values(observationMap),
       bindings: [...(input.bindings ?? [])],
-      preferredId: input.active[engine],
+      preferredId: input.active[engine] ?? null,
       model: input.model,
       now: input.now,
     });
@@ -392,14 +413,18 @@ export function accountLimitRows(input: AccountLimitsInput) {
       .filter((account) => !input.accountId || account.accountId === input.accountId)
       .map((account) => {
         const observation = observationMap[account.accountId];
-        const limits = observation?.limits ?? null;
+        const rawLimits = observation?.limits ?? null;
+        const antigravityExpired = engine === "antigravity"
+          && rawLimits?.session != null
+          && !isAntigravitySessionWindowActive(rawLimits.session, nowSec);
+        const limits = antigravityExpired ? null : rawLimits;
         return {
           engine,
           /* No label: it is free text the operator typed and may name a person;
              the account id is the one identity this answer carries. */
           accountId: account.accountId,
           ...(engine === "codex" ? { spendCredits: account.spendCredits === true, credits: limits?.credits ?? null } : {}),
-          active: input.active[engine] === account.accountId,
+          active: (input.active[engine] ?? null) === account.accountId,
           ...(nextChosenId ? { nextChosen: nextChosenId === account.accountId } : {}),
           /* Whether the observation is recent enough for the automatic switch to
              act on — the same test the accounts panel draws "stale" from. */

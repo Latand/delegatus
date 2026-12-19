@@ -18,9 +18,11 @@ import type { McpToolArgs, McpToolName } from "./server";
  *    (`@/lib/bridge/types`), so a non-orchestrator report is visibly attributed
  *    and can never impersonate the manager's voice. That happens in the
  *    binding, from the same identity resolved here.
- *  - DEPLOY EXECUTION. Only the designated orchestrator seat executes
- *    `deploy_exact_sha`; that authority is derived and refused in the deploy
- *    binding itself, from the same server-attributed identity chain.
+ *  - DEPLOY EXECUTION. The designated orchestrator seat, or a deployer launch
+ *    holding a live deploy grant for the approved SHA
+ *    (docs/design/deployer-deploy-grant.md), executes `deploy_exact_sha`; that
+ *    authority is derived and refused in the deploy binding itself, from the
+ *    same server-attributed identity chain.
  *  - BOARD ARCHIVING. `conversation_action archive|unarchive` is admitted only
  *    for the operator root and a durably designated orchestrator seat. The
  *    action retains conversation_action's existing cross-project reach.

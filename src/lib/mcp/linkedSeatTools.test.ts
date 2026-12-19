@@ -10,13 +10,22 @@ const previous = { ...process.env };
 for (const [key, folder] of Object.entries({ HOME: "home", TMPDIR: "tmp", LLV_STATE_DIR: "state", XDG_CONFIG_HOME: "config" })) {
   process.env[key] = path.join(root, folder); fs.mkdirSync(process.env[key]!, { recursive: true });
 }
-process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
+/* Empty linked-seat reads fall back to the Viewer's agent list. This file's own
+   server answers it with no agents and refuses every other request. */
+const viewer = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: request => request.method === "GET" && new URL(request.url).pathname === "/api/links/agents"
+    ? Response.json({ agents: [] })
+    : new Response(null, { status: 404 }),
+});
+process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
 const { agentRegistry } = await import("@/lib/agent/registry");
 const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
 const { recordProjectRemote } = await import("@/lib/projects/aliases");
-const { atomicWrite, linkFile, setShared } = await import("@/lib/links/state");
+const { atomicWrite, linkFile, readPeers, setShared, writePeers } = await import("@/lib/links/state");
 const { updateRemoteProjects, recordSeatMessages } = await import("@/lib/links/boardLinks");
-const { queueSeatMessage, resolveSeatMessageMachine, recoverSeatMessage, seatMessageRetryFence, drainSeatMessages } = await import("@/lib/links/seatMessages");
+const { queueSeatMessage, resolveSeatMessageMachine, recoverSeatMessage, seatMessageRetryFence, drainSeatMessages, seatMessagesPart, acceptSeatMessages } = await import("@/lib/links/seatMessages");
 const { acceptAgents, dropAgents } = await import("@/lib/links/agentFeed");
 const { viewerMcpBindings, viewerMcpRecoverableTools } = await import("./bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, FileMcpReceiptStore, SqliteMcpReceiptStore, McpDispatchUncertainError } = await import("./server");
@@ -24,6 +33,7 @@ import type { McpRequestBinding, McpToolResult, McpRecoveryReceiptStore } from "
 import type { ViewerMcpDomainDependencies } from "./bindings";
 
 afterAll(async () => {
+  viewer.stop(true);
   await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
   for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
   Object.assign(process.env, previous);
@@ -33,8 +43,11 @@ afterAll(async () => {
 const project = projectIdentityFromRemote("https://code.example.test/acme/widget", root)!;
 recordProjectRemote(project);
 setShared({ v: 1, all: false, projects: [project.project] });
-const selfId = randomUUID(), install = randomUUID();
-atomicWrite(path.join(process.env.LLV_STATE_DIR!, "links/self.json"), { v: 1, installId: selfId, label: "Here", publicUrl: null });
+const selfId = ["11223344", "5566", "4777", "8899", "aabbccddeeff"].join("-");
+const install = ["00112233", "4455", "4677", "8899", "aabbccddeeff"].join("-");
+const selfFile = path.join(process.env.LLV_STATE_DIR!, "links/self.json");
+const self = { v: 1, installId: selfId, label: "Here", publicUrl: null };
+atomicWrite(selfFile, self);
 atomicWrite(linkFile("peers"), { v: 1, peers: [{ id: install, install, grantId: randomUUID(), token: "fixture", label: "Other", url: "http://127.0.0.1:1", store: randomUUID(), state: "active", lastCall: Date.now(), error: null }] });
 updateRemoteProjects(install, [{ key: project.project, name: "widget" }], randomUUID());
 recordSeatMessages(`peer:${install}`, true);
@@ -46,6 +59,31 @@ const domain = {
   authorizedSeats: () => [{ project: project.project, conversationId: caller, path: null }],
   recoveryPredecessors: () => [],
 } as unknown as ViewerMcpDomainDependencies;
+
+test("an ambiguous machine label is refused before MCP claims or dispatches the message", async () => {
+  atomicWrite(selfFile, { ...self, label: "Other" });
+  const posts: string[] = [];
+  const control = { post: async (path: string) => {
+    posts.push(path);
+    throw new Error("Unexpected dispatch");
+  } };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = createMcpToolService(viewerMcpBindings(undefined, control, domain), receipts, undefined, { recovery: viewerMcpRecoverableTools(domain) });
+  const clientRequestId = "ambiguous-machine-label";
+  try {
+    const result = await service.callTool("send_message_to_orchestrator", {
+      project: project.project, machine: "Other", text: "Please hold the lock.", clientRequestId,
+    });
+    expect(result).toMatchObject({ ok: false, code: "machine_ambiguous", details: { outcome: "not-executed" } });
+    if (result.ok) throw new Error("Expected a refusal");
+    expect(result.error).toContain(selfId);
+    expect(result.error).toContain(install);
+    expect(posts).toEqual([]);
+    expect(receipts.lookup(`send_message_to_orchestrator:${clientRequestId}`)).toBeNull();
+  } finally {
+    atomicWrite(selfFile, self);
+  }
+});
 
 test("remote orchestrator recovery reads the queued outbound row after a lost reply and never dispatches twice", async () => {
   const posts: Record<string, unknown>[] = [];
@@ -62,8 +100,56 @@ test("remote orchestrator recovery reads the queued outbound row after a lost re
   const recovered = await create().callTool("send_message_to_orchestrator", args);
   expect(posts).toHaveLength(1);
   expect(posts[0]!.machine).toBe(install);
-  expect(recovered).toMatchObject({ outcome: "accepted", state: "queued" });
+  expect(recovered).toMatchObject({ outcome: "accepted", state: "queued", recipient: "remote-project-seat" });
   expect((await create().callTool("send_message_to_orchestrator", { ...args, text: "Different words" })).code).toBe("idempotency_conflict");
+});
+
+test("linked sends and receipts name the remote project seat through acceptance and replay", async () => {
+  const control = { post: async (_path: string, body: Record<string, unknown>) => {
+    const link = resolveSeatMessageMachine(String(body.machine), String(body.project))!;
+    return queueSeatMessage(link, String(body.project), String(body.text), caller, String(body.clientMessageId));
+  } };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = createMcpToolService(viewerMcpBindings(undefined, control, domain), receipts, undefined, { recovery: viewerMcpRecoverableTools(domain) });
+  const args = { project: project.project, machine: install, clientRequestId: "linked-receipt-scope", text: "Acknowledged." };
+  const sent = await service.callTool("send_message_to_orchestrator", args);
+  expect(sent).toMatchObject({ ok: true, state: "queued", recipient: "remote-project-seat" });
+  if (!sent.ok) throw new Error(sent.error);
+  const operationId = String(sent.operationId);
+  expect(sent.deliveryNote).toContain("It never delivers to Legatus.");
+  expect(sent.deliveryNote).toContain("To reach Legatus, use the local Legatus channel.");
+  const link = resolveSeatMessageMachine(install, project.project)!;
+  expect((seatMessagesPart(link).sm.out ?? []).some(row => `seatmsg_${row.id}` === operationId)).toBe(true);
+  acceptSeatMessages(link, { v: 1, ack: [{ id: operationId.slice("seatmsg_".length), st: "accepted" }] });
+  const accepted = await service.callTool("message_receipt", { operationId });
+  expect(accepted).toMatchObject({ ok: true, operationId, state: "accepted", recipient: "remote-project-seat",
+    deliveryNote: sent.deliveryNote });
+  const replay = await service.callTool("send_message_to_orchestrator", { ...args, recoveryOnly: true });
+  expect(replay).toMatchObject({ ok: true, operationId, state: "accepted", recipient: "remote-project-seat",
+    deliveryNote: sent.deliveryNote });
+});
+
+test("linked Legatus or explicit conversation destinations are refused before dispatch or claim", async () => {
+  const posts: string[] = [];
+  const control = { post: async (route: string) => { posts.push(route); throw new Error("Unexpected dispatch"); } };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = createMcpToolService(viewerMcpBindings(undefined, control, domain), receipts, undefined, { recovery: viewerMcpRecoverableTools(domain) });
+  const cases = [
+    { destination: { project: "Legatus" }, code: "linked_legatus_unreachable" },
+    { destination: { project: `legatus:${install}` }, code: "linked_legatus_unreachable" },
+    { destination: { project: project.project, conversationId: "conversation_fixture" }, code: "linked_recipient_unsupported" },
+  ];
+  for (const [index, { destination, code }] of cases.entries()) {
+    const clientRequestId = `unsupported-linked-recipient-${index}`;
+    const answer = await service.callTool("send_message_to_orchestrator", {
+      ...destination, machine: install, text: "A receipt for the named recipient.", clientRequestId,
+    });
+    expect(answer).toMatchObject({ ok: false, code, details: { outcome: "not-executed" } });
+    if (answer.ok) throw new Error("Expected a refusal");
+    expect(answer.error).toContain("local Legatus channel");
+    expect(receipts.lookup(`send_message_to_orchestrator:${clientRequestId}`)).toBeNull();
+  }
+  expect(posts).toEqual([]);
 });
 
 test("a linked-seat relay queues stored rules verbatim and replays the same operation", async () => {
@@ -601,7 +687,7 @@ test("get_orchestrator ignores a peer seat timestamp outside the JavaScript date
 });
 
 test("get_orchestrator distinguishes seats on linked installs with the same machine label", async () => {
-  const second = randomUUID();
+  const second = "22222222-2222-2222-2222-222222222222";
   atomicWrite(linkFile("peers"), { v: 1, peers: [install, second].map(id => ({ id, install: id, grantId: randomUUID(), token: "fixture", label: "Other", url: "http://127.0.0.1:1", store: randomUUID(), state: "active", lastCall: Date.now(), error: null })) });
   updateRemoteProjects(second, [{ key: project.project, name: "widget" }], randomUUID());
   for (const [id, engine] of [[install, "codex"], [second, "claude"]] as const) {
@@ -610,7 +696,19 @@ test("get_orchestrator distinguishes seats on linked installs with the same mach
   }
   const bindings = viewerMcpBindings(undefined, { post: async () => ({}) }, domain);
   expect(await bindings.get_orchestrator!({ project: project.project })).toMatchObject({ linkedSeats: [
-    { machine: "Other", install, seat: { engine: "codex" } },
-    { machine: "Other", install: second, seat: { engine: "claude" } },
+    { machine: install, install, seat: { engine: "codex" } },
+    { machine: second, install: second, seat: { engine: "claude" } },
   ] });
+});
+
+test("get_orchestrator advertises a full install ID when a peer label collides with here", async () => {
+  const peers = readPeers();
+  const peer = peers.peers.find(candidate => candidate.install === install)!;
+  writePeers({ ...peers, peers: [{ ...peer, label: "Here" }] });
+  try {
+    const bindings = viewerMcpBindings(undefined, { post: async () => ({}) }, domain);
+    expect(await bindings.get_orchestrator!({ project: project.project })).toMatchObject({ linkedSeats: [{ machine: install, install }] });
+  } finally {
+    writePeers(peers);
+  }
 });

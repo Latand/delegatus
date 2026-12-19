@@ -124,8 +124,11 @@ const NAMELESS_WORKER = "/sessions/nameless-worker.jsonl";
 const FILES: FileEntry[] = [
   conversation(LEDGER_BUILDER, LEDGER, "Builder of the ledger export"),
   conversation(ATLAS_REVIEWER, ATLAS, "Reviewer of the atlas legend"),
+  /* A planner a lane started in a project with no seat: «Needs you» holds its
+     question (docs/design/legatus/build-plan.md, slice 1). */
   conversation(MESH_PLANNER, MESH, "Planner of the mesh migration", {
     activity: "idle", proc: null, lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 600) * 1000 },
+    durableLineage: { kind: "spawn", role: "planner", depth: 1, parentConversationId: null, reviewsConversationId: null, memberships: [] },
     pendingQuestion: { kind: "question", toolUseId: "tool-mesh", transcriptPath: MESH_PLANNER, pid: 1, askedAt: iso(540), questions: [{ question: "Which schema stays?", header: "Schema", multiSelect: false, options: [] }] },
   } as Partial<FileEntry>),
   conversation(MESH_LOOSE, MESH, "Sweep the stale mesh caches"),
@@ -140,8 +143,8 @@ const TASKS: BoardTask[] = [
   task("t-off", ATLAS, "inbox", "An empty atlas task nobody started", null, { board: "hidden" } as Partial<BoardTask>),
 ];
 
-/* The ledger task's lane, parked on the operator: its card pins in Assigned,
-   and the bar's ⚠ counts it beside the mesh question. */
+/* The ledger task's lane, parked on a decision: its stop is its seat's, so
+   its card in Assigned draws no ⚠ and the bar's ⚠ does not count it. */
 const LANE = "lane-ledger-decide";
 const role = (roleId: string) => ({ roleId, access: roleId === "reviewer" ? "read-only" : "read-write", promptScaffold: null });
 const PIPELINES: Pipeline[] = [{
@@ -387,25 +390,6 @@ test("a conversation opens full screen, never inside a card: a row no task owns,
   expect(inlineConversation(host)).toBeFalsy();
 });
 
-test("the Needs-you sheet over the Overview opens its conversation full screen over the Overview", async () => {
-  const host = await mountOverview();
-  await until(() => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") === "2");
-
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  /* Overview groups by project, so select the intended conversation explicitly. */
-  const row = dom.document.querySelector('[data-attention-row="tool-mesh"]') as unknown as HTMLElement | null;
-  expect(row).not.toBeNull();
-  await tap(row);
-  await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
-  expect(conversationScreen(host, MESH_PLANNER)?.getAttribute("data-mobile2-conversation")).toBe(conversationId(MESH_PLANNER));
-  expect(inlineConversation(host)).toBeFalsy();
-
-  /* ‹ lands on the Overview, not on the conversation's project board. */
-  await back(host);
-  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-  expect(host.querySelector('[data-testid="overview-search"]')).not.toBeNull();
-});
-
 test("⋯ lists the hidden tasks of every project, and Show brings one back", async () => {
   const host = await mountOverview();
   await tap(host.querySelector('[data-mobile2-open="menu"]'));
@@ -471,84 +455,48 @@ test("a screen the Overview cannot place sends the stack home, and the next card
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-ledger"]')));
 });
 
-/* The ⚠ badge, the Needs-you sheet and the tabs' ⚠ marks are one list on the
-   Overview as they are in a project: every project's parked lanes included,
-   and a lane's row opens its pipeline screen over the Overview, from the board
-   or from another project's screen already open over it. */
-test("the Overview's ⚠ counts what its tabs mark, and a lane in its sheet opens the pipeline screen", async () => {
+/* The tabs' ⚠ marks count every project's waits on the Overview, and a
+   parked lane is no wait: its stop is its seat's. The bar's ⚠ counts forms
+   (operator, 2026-12-04), so the worker's question draws none there. */
+test("the Overview's tabs mark a worker's question and no parked lane, and the bar draws no ⚠ for them", async () => {
   const host = await mountOverview();
-  const marks = () => [...host.querySelectorAll("[data-phone-tab-needs]")].reduce((sum, mark) => sum + Number(mark.textContent), 0);
-  const badge = () => Number(host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? "0");
-  await until(() => badge() === 2);
-  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')?.textContent).toBe("1");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
+  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')).toBeNull();
   expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]')?.textContent).toBe("1");
-  expect(badge()).toBe(marks());
-
-  const laneRow = () => dom.document.querySelector(`[data-attention-row="${LANE}"]`) as unknown as HTMLElement | null;
-  const pipelineScreen = () => host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`);
-
-  /* From the Overview's board. */
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  expect(laneRow()).not.toBeNull();
-  await tap(laneRow());
-  await until(() => Boolean(pipelineScreen()));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "pipeline", id: LANE }]);
-  await back(host);
-  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-
-  /* From the mesh task's screen, another project's dashboard: the lane goes
-     on top, drawn by its own project's, and ‹ pops back to the mesh task. */
-  await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
-  await tap(cardTitled(host, "Unblock the mesh migration"));
-  await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(laneRow());
-  await until(() => Boolean(pipelineScreen()));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "pipeline", id: LANE }]);
-  expect(host.querySelector("[data-mobile2-task]")).toBeNull();
-  await back(host);
-  await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }]);
-  await back(host);
-  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-  expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("blocked");
+  expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
+  expect(host.querySelector('[data-mobile2-open="attention"]')).toBeNull();
 });
 
 /* A screen drawn over the Overview opens conversations of its own: the task
    screen's agent rows. The Overview stays the Viewer's project through it:
-   the ⚠ still counts every project, nothing stores the conversation's project
-   as the one to reopen, and a lane of another project still opens over it.
-   ‹ walks back through each screen to the Overview. */
+   nothing stores the conversation's project as the one to reopen, and no ⚠
+   comes up for waits that are not forms. ‹ walks back through each screen to
+   the Overview. */
 test("a conversation opened from a task screen over the Overview keeps the Overview's scope, and ‹ walks back through the stack", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => badge() === "2");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
   await tap(cardTitled(host, "Unblock the mesh migration"));
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
 
   await tap(host.querySelector(`[data-phone-task-agent="${MESH_PLANNER}"] button`));
   await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
   /* Past the hash the entry now carries, and its replay. */
   await act(async () => { await Bun.sleep(120); });
   expect(conversationScreen(host, MESH_PLANNER)).not.toBeNull();
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
   expect(inlineConversation(host)).toBeFalsy();
 
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(dom.document.querySelector(`[data-attention-row="${LANE}"]`) as unknown as HTMLElement);
-  await until(() => Boolean(host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`)));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }, { kind: "pipeline", id: LANE }]);
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }]);
 
-  await back(host);
-  await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
   await back(host);
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
   await back(host);
   await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
 });
 
@@ -574,7 +522,7 @@ test("Forward and a reload bring a conversation back over the Overview", async (
   await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
   await act(async () => { await Bun.sleep(120); });
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }]);
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
 
   /* A reload on it: a fresh Viewer and a fresh stack over the same entry. */
@@ -609,14 +557,14 @@ test("Forward and a reload bring a conversation back over the Overview", async (
 test("a search result on the Overview opens its conversation over it, and ‹ comes back to the Overview", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => badge() === "2");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
 
   await act(async () => { dom.location.hash = transcriptFocusHash(MESH_LOOSE); });
   await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
   await act(async () => { await Bun.sleep(120); });
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }]);
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
   expect(inlineConversation(host)).toBeFalsy();
 
@@ -626,4 +574,69 @@ test("a search result on the Overview opens its conversation over it, and ‹ co
   expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("inbox");
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }]);
   expect(dom.location.hash).toBe("");
+});
+
+/* F5 after closing a conversation: the phone's close is ‹, and the address it
+   lands on must no longer name the conversation, or a reload reopens it. */
+async function reloadPhone(): Promise<HTMLElement> {
+  const entry = dom.history.state;
+  const href = dom.location.href;
+  await act(async () => { mounted!.unmount(); });
+  mounted = null;
+  resetMobileNavForTests();
+  resetFilesClientCacheForTests();
+  dom.history.replaceState(entry, "", href);
+  dom.document.body.replaceChildren();
+  const again = dom.document.createElement("div");
+  dom.document.body.append(again);
+  const root = createRoot(again as unknown as HTMLElement);
+  mounted = root;
+  await act(async () => { root.render(<Viewer />); });
+  await act(async () => { await Bun.sleep(300); });
+  return again as unknown as HTMLElement;
+}
+
+test("F5 on an open conversation reopens it; after ‹ closes it, F5 shows the Overview", async () => {
+  const host = await mountOverview();
+  await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
+  await tap(cardTitled(host, "Sweep the stale mesh caches"));
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  expect(dom.location.hash).toContain("#c=");
+
+  const reopened = await reloadPhone();
+  await until(() => Boolean(conversationScreen(reopened, MESH_LOOSE)));
+  expect(dom.location.hash).toContain("#c=");
+
+  await back(reopened);
+  await until(() => Boolean(reopened.querySelector("[data-phone-kanban]")));
+  await act(async () => { await Bun.sleep(120); });
+  expect(dom.location.hash).not.toContain("#c=");
+
+  const afterClose = await reloadPhone();
+  await until(() => Boolean(afterClose.querySelector("[data-phone-kanban]")));
+  expect(conversationScreen(afterClose, MESH_LOOSE)).toBeNull();
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }]);
+  expect(dom.location.hash).not.toContain("#c=");
+});
+
+test("a link opened in a fresh tab: ‹ closes the conversation and F5 shows the Overview", async () => {
+  dom.history.replaceState(null, "", transcriptFocusHash(MESH_LOOSE));
+  const mountedHost = dom.document.createElement("div");
+  dom.document.body.append(mountedHost);
+  const root = createRoot(mountedHost as unknown as HTMLElement);
+  mounted = root;
+  await act(async () => { root.render(<Viewer />); });
+  const host = mountedHost as unknown as HTMLElement;
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  await act(async () => { await Bun.sleep(120); });
+
+  await back(host);
+  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
+  await act(async () => { await Bun.sleep(120); });
+  expect(dom.location.hash).not.toContain("#f=");
+  expect(dom.location.hash).not.toContain("#c=");
+
+  const reloaded = await reloadPhone();
+  await until(() => Boolean(reloaded.querySelector("[data-phone-kanban]")));
+  expect(conversationScreen(reloaded, MESH_LOOSE)).toBeNull();
 });

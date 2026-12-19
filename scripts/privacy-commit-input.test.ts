@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -24,7 +24,7 @@ function fixture() {
   for (const [key, name] of [["HOME", "home"], ["XDG_CONFIG_HOME", "config"], ["TMPDIR", "tmp"], ["LLV_STATE_DIR", "state"]]) {
     env[key] = join(root, name); mkdirSync(env[key]!);
   }
-  Object.assign(env, { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", GIT_AUTHOR_NAME: "Synthetic", GIT_COMMITTER_NAME: "Synthetic",
+  Object.assign(env, { LLV_GATE_LOCK_DIR: join(root, "slots"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", GIT_AUTHOR_NAME: "Synthetic", GIT_COMMITTER_NAME: "Synthetic",
     GIT_AUTHOR_EMAIL: "noreply@fixture.invalid", GIT_COMMITTER_EMAIL: "noreply@fixture.invalid",
     GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z" });
   const git = (...args: string[]) => {
@@ -88,6 +88,94 @@ test("three context lines are inspected; distant pre-existing content and remove
   refuses(await f.scan([], false), "home_path"); // Hosted/default retains whole-file coverage.
   f.write("content.txt", `${home}\nnearby addition\n`); f.commit();
   refuses(await f.scan(), "home_path");
+});
+
+test("copied text blobs share classification while retaining each path and hunk", async () => {
+  const f = fixture();
+  for (const name of ["first.txt", "second.txt", "third.txt"]) {
+    f.write(name, storedRule);
+    f.commit();
+  }
+  const blob = f.git("rev-parse", "HEAD:first.txt");
+  const trace = join(f.root, "git-events");
+  f.env.GIT_TRACE2_EVENT = trace;
+  const result = await f.scan();
+  refuses(result, "known_value");
+  expect(result.stdout.toString()).toContain("known_value: 3");
+  const calls = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .filter(event => event.event === "start").map(event => event.argv as string[]);
+  for (const kind of ["-s", "blob"]) {
+    expect(calls.filter(args => args.slice(-3).join(" ") === `cat-file ${kind} ${blob}`)).toHaveLength(1);
+  }
+  expect(calls.filter(args => args.slice(-2).join(" ") === "cat-file --batch")).toHaveLength(1);
+});
+
+test("a waiting local gate resumes after the holding process dies", async () => {
+  const f = fixture();
+  delete f.env.CI;
+  const ledger = join(f.root, "waits");
+  mkdirSync(ledger);
+  f.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
+  const slot = join(import.meta.dir, "privacy-publication-slot.ts");
+  const hold = `
+    const { acquirePrivacyPublicationSlot } = await import(process.argv[1]);
+    await acquirePrivacyPublicationSlot();
+    console.log("held");
+    setInterval(() => {}, 60_000);
+  `;
+  const owner = Bun.spawn([process.execPath, "-e", hold, slot], {
+    env: f.env, stdout: "pipe", stderr: "pipe",
+  });
+  const reader = owner.stdout.getReader();
+  const watchdog = setTimeout(() => owner.kill("SIGKILL"), 8000);
+  try {
+    expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("held");
+    const preload = join(f.root, "observe-wait.ts");
+    writeFileSync(preload, `
+      const sleep = Bun.sleep;
+      Bun.sleep = ms => { process.send("waiting"); return sleep(ms); };
+    `);
+    let waited = false;
+    const waiter = Bun.spawn([process.execPath, "--preload", preload, gate, "--repository", f.repo,
+      "--check-commits", "--base", "HEAD", "--require-known-values"], {
+      env: f.env, stdout: "pipe", stderr: "pipe",
+      ipc(message) {
+        if (message === "waiting" && !waited) { waited = true; owner.kill("SIGKILL"); }
+      },
+    });
+    const timer = setTimeout(() => waiter.kill("SIGKILL"), 8000);
+    try {
+      expect(await waiter.exited).toBe(0);
+      expect(waited).toBe(true);
+      const intervals = readdirSync(ledger).map(file => JSON.parse(readFileSync(join(ledger, file), "utf8")));
+      expect(intervals).toHaveLength(1);
+      expect(intervals[0].closed).toBe(true);
+      expect(intervals[0].end).toBeGreaterThan(intervals[0].start);
+      expect(await new Response(waiter.stdout).text()).toBe("PRIVACY GATE: PASS\n");
+    } finally {
+      clearTimeout(timer);
+      if (waiter.exitCode === null) waiter.kill("SIGKILL");
+      await waiter.exited;
+    }
+  } finally {
+    clearTimeout(watchdog);
+    reader.releaseLock();
+    if (owner.exitCode === null) owner.kill("SIGKILL");
+    await owner.exited;
+  }
+}, 20_000);
+
+test("an unavailable local slot returns a temporary failure and hosted scans run independently", async () => {
+  const f = fixture();
+  f.env.LLV_GATE_LOCK_DIR = join(f.root, "occupied");
+  writeFileSync(f.env.LLV_GATE_LOCK_DIR, "");
+  delete f.env.CI;
+  const local = await f.scan();
+  expect(local.exitCode).toBe(75);
+  expect(local.stdout.toString()).toBe("");
+  expect(local.stderr.toString().trim()).toBe("privacy publication slot unavailable");
+  f.env.CI = "true";
+  passes(await f.scan());
 });
 
 test("context joins an addition to the existing beginning of a split value", async () => {
@@ -275,6 +363,54 @@ for (const attributeState of ["dirty removal", "later committed removal"] as con
     f.git("rm", ".gitattributes"); f.commit();
   }
   refuses(await f.scan(), "known_value");
+});
+
+test("Git without check-attr --source reads historical attributes outside a cone sparse checkout", async () => {
+  const f = fixture();
+  const git = Bun.which("git", { PATH: f.env.PATH });
+  if (!git) throw new Error("fixture requires Git");
+  const bin = join(f.root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+check_attr=
+for arg do
+  case "$arg" in
+    check-attr) check_attr=yes ;;
+    -h)
+      if [ "$check_attr" = yes ]; then
+        echo 'usage: git check-attr [--cached] [--stdin] [-z] <attr>'
+        exit 129
+      fi ;;
+    --source|--source=*) if [ "$check_attr" = yes ]; then exit 129; fi ;;
+  esac
+done
+exec "$FIXTURE_GIT" "$@"
+`, { mode: 0o700 });
+  f.env.FIXTURE_GIT = git;
+  f.env.PATH = `${bin}:${f.env.PATH}`;
+  const marker = join(f.root, "index-hook-ran");
+  f.env.FIXTURE_INDEX_HOOK_MARKER = marker;
+  writeFileSync(join(f.repo, ".git", "hooks", "post-index-change"),
+    '#!/bin/sh\n: > "$FIXTURE_INDEX_HOOK_MARKER"\n', { mode: 0o700 });
+
+  mkdirSync(join(f.repo, "excluded"));
+  f.write("excluded/.gitattributes", "*.txt -diff\n");
+  f.write("excluded/data.txt", `synthetic catalog\n${"\n".repeat(10)}safe text\n${"\n".repeat(10)}end\n`);
+  f.commit();
+  passes(await f.scan());
+  f.rebase();
+  f.git("sparse-checkout", "init", "--cone");
+  f.git("sparse-checkout", "set", "included");
+  mkdirSync(join(f.repo, "excluded"), { recursive: true });
+  f.write("excluded/data.txt", `synthetic catalog\n${"\n".repeat(20)}phrase\n`);
+  f.git("add", "--sparse", "excluded/data.txt");
+  f.commit();
+  expect(f.inputs().map(input => ({ path: input.path, kind: input.kind }))).toEqual([{ path: "excluded/data.txt", kind: "blob" }]);
+  const index = f.git("ls-files", "--stage");
+
+  refuses(await f.scan(), "known_value");
+  expect(f.git("ls-files", "--stage")).toBe(index);
+  expect(existsSync(marker)).toBe(false);
 });
 
 test("new symbolic links are refused even when removed before HEAD", async () => {

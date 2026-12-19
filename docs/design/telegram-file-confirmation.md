@@ -1,5 +1,8 @@
 # Owner confirmation of one Telegram file send
 
+> Historical design for the retired Telegram file approval flow. See
+> [Agent file sends](telegram-bot-account.md#agent-file-sends) for current behavior.
+
 ## Observation on the starting main revision
 
 The starting revision is `4da1e129`. No Telegram delivery was attempted in
@@ -63,13 +66,20 @@ installation's saved public address, or its local control origin when none is
 saved, so an agent can relay a clickable link over Telegram. An untrusted
 response cannot choose a different route or origin. It authorizes no send.
 The paired installation owner signs in through the existing Telegram sign-in
-surface. The page follows the operator's choice of 2026-10-27, variant 2
+surface. A browser that cannot confirm yet is told the first missing step
+(`telegram-file-confirmation-auth.md`): no owner, another member, no paired
+Telegram, no linked Telegram, a different linked account, or a session that
+did not come from Telegram. The page offers that step itself and asks the
+server again after each one; it never redirects to the sign-in page on its own.
+The page follows the operator's choice of 2026-10-27, variant 2
 «warning first» of the prototype review: the strongest detector reason is the
 heading (a secret, else a hidden folder, else the folders outside the document
 roots), and a sentence names the agent's request, the chat and, when the
 requested name is a link, the file the bytes really come from. The other
-reasons follow as a short list. The primary answer is **Don't send**; **Send
-once anyway** is the secondary answer, drawn in the warning colour. Every word
+reasons follow as a short list. The primary answer is **Don't send**. For a document with a content-secret
+warning, the page explains that **Send and allow repeats** permits the same bot
+to send the same file to the same destination with the same options after the
+link expires. Path-only reviews offer **Send once anyway**. Every word
 comes from the stored view (`fileConfirmationSummary` in
 `src/lib/telegram/bot/fileConfirmationContract.ts`). The state is a dot beside
 the card's first row whose popover says it in words with its deadline or
@@ -93,8 +103,9 @@ transport boundary, including after its asynchronous membership checks. A chat
 migration requires another confirmation. Owner sends use a namespace agent
 send keys cannot claim.
 
-Only secret, dot-directory and outside-roots detector refusals can offer this
-confirmation. State-directory, regular-file, hard-link, descriptor, type,
+The bot screens document metadata before creating a confirmation or dispatching.
+A detected secret in a caption, filename or path requires correcting the metadata.
+Content-secret, dot-directory and outside-roots warnings can offer confirmation. State-directory, regular-file, hard-link, descriptor, type,
 size, decoding and chat restrictions still refuse. A hard refusal after a
 collected detector warning keeps the hard failure's code and reason and offers
 no confirmation. Strict loader consumers never pass the warning collector, so relay uploads keep their existing policy.
@@ -112,6 +123,12 @@ writes refuse SQLite contention immediately. A failed audit write consumes
 live authority before any dispatch; a repeated decision never resends. An
 ambiguous delivery keeps an uncertain result and requires checking Telegram.
 There is no automatic retry. No performance gain is claimed.
+
+At the final dispatch check, the service records reusable content-secret approval
+with the approving member, send digest and fingerprints of the reviewed warnings.
+The newest 256 grants survive link expiry and Viewer restarts. A repeat send
+checks the configured sender and current warnings again. Removing a reviewed
+warning preserves approval, while a new warning requires a decision.
 
 Audit records grant no authority. Their pending/approved states show as
 unavailable after a Viewer restart; the agent must request a fresh send.
@@ -152,7 +169,8 @@ The existing conversation-window driver contains the rendered cases, one per
 width and language: 390×844 under a touch pointer and 1440×900, en and uk,
 light and dark, in the states pending, details (the fold open), status (the
 dot's popover open), sending (the decision held in flight), sent, rejected,
-expired, uncertain, failed, unavailable and owner sign-in; plus 820×900
+expired, uncertain, failed, unavailable, owner sign-in and the six missing
+steps; plus 820×900
 pending in both languages, and two images and 70-character names at 390 in
 uk. The pending fixture uses a report-named symlink to a hidden credential
 file. Pressing the production answers must post exactly

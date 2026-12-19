@@ -14,6 +14,10 @@ import { SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { TurnSilence } from "@/lib/runtime/turnSilence";
+import type { HostState } from "@/lib/runtime/engineHost";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { FeedItem } from "@/components/feed/FeedItem";
@@ -243,13 +247,13 @@ test("spawn_agent rejects an explicit model outside the engine catalog before co
     (error: unknown) => error as Error & { details?: { violations?: Array<{ field: string; message: string; expected: string }> } },
   );
 
-  const message = "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra";
+  const message = "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra";
   expect(refusal?.name).toBe("McpToolRefusal");
   expect(refusal?.message).toBe(message);
   expect(refusal?.details?.violations).toEqual([{
     field: "model",
     message,
-    expected: "one of: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+    expected: "one of: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
   }]);
   expect(requests).toEqual([]);
 });
@@ -1770,7 +1774,8 @@ test("list_pipelines abandons the read when the caller's deadline has already pa
 
 test("task read tools expose the pipeline-linked durable read model", async () => {
   const tasks = [
-    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608" },
+    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608",
+      prototypeReviewEvictions: [{ id: `pr_${"a".repeat(32)}`, project: "viewer", createdAt: "2026-10-01T00:00:00.000Z" }], prototypeReviewHistoryTruncated: true },
     { id: "task_other", project: "other", status: "inbox", placement: "unplaced", text: "Other" },
   ];
   const bindings = viewerMcpBindings(undefined, undefined, {
@@ -1778,13 +1783,15 @@ test("task read tools expose the pipeline-linked durable read model", async () =
     getPipelines: () => ({ pipelines: [{ id: "pipeline_608", taskIds: ["task_viewer"] }] }),
   } as never);
 
+  const publicTask = { id: tasks[0]!.id, project: tasks[0]!.project, status: tasks[0]!.status,
+    placement: tasks[0]!.placement, text: tasks[0]!.text, pipelineIds: ["pipeline_608"] };
   expect(await bindings.list_tasks({ clientRequestId: "list-tasks", project: "viewer", full: true })).toMatchObject({
     count: 1,
-    tasks: [{ ...tasks[0], pipelineIds: ["pipeline_608"] }],
+    tasks: [publicTask],
   });
   expect(await bindings.get_task({ clientRequestId: "get-task", taskId: "task_viewer" })).toEqual({
     taskId: "task_viewer",
-    task: { ...tasks[0], pipelineIds: ["pipeline_608"] },
+    task: publicTask,
     remoteAgents: [],
     workLinks: { links: [], noPr: false },
   });
@@ -2629,6 +2636,27 @@ test("a refused pipeline close exposes its host report through MCP, not only pro
   expect(pauseActor).toEqual({ kind: "agent", role: "orchestrator", conversationId: "conversation_orchestrator" });
 });
 
+test("skip-stage keeps orchestrator role separate from verified seat designation", async () => {
+  const actors: unknown[] = [];
+  for (const caller of [
+    { kind: "manager" as const, conversationId: "conversation_designated_seat", role: "orchestrator" },
+    { kind: "agent" as const, conversationId: "conversation_ordinary_agent", role: "orchestrator" },
+  ]) {
+    const bindings = viewerMcpBindings(undefined, undefined, {
+      patchPipeline: async (_id: string, _request: unknown, _ports: unknown, actor: unknown) => {
+        actors.push(actor);
+        return { pipeline: { id: "pipeline_1", state: "running" } };
+      },
+      callerAttribution: () => caller,
+    } as never);
+    await bindings.pipeline_action({ clientRequestId: `skip-${caller.kind}`, pipelineId: "pipeline_1", action: "skip-stage" });
+  }
+  expect(actors).toEqual([
+    { kind: "agent", role: "orchestrator", conversationId: "conversation_designated_seat", designatedSeat: true },
+    { kind: "agent", role: "orchestrator", conversationId: "conversation_ordinary_agent" },
+  ]);
+});
+
 test("a graph edit through MCP carries the calling conversation and answers with its journal entry (graph slice 1)", async () => {
   const actors: Array<[string | undefined, unknown]> = [];
   const dismissals: unknown[] = [];
@@ -2775,6 +2803,95 @@ test("agent_activity reports the liveness snapshot and journals the stalls it fi
     lastRecordAt: "2026-07-26T02:27:33.000Z",
   });
   expect(journaled).toHaveLength(1);
+});
+
+test("agent_activity dates a Claude API stall from the request across bookkeeping", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-activity-claude-request-"));
+  sandboxes.push(directory);
+  process.env.LLV_STATE_DIR = directory;
+  const transcript = path.join(directory, "fixture.jsonl");
+  const requestAt = "2026-11-25T07:00:00.000Z";
+  const opened = Date.parse(requestAt);
+  const bookkeepingAt = new Date(opened + DEFAULT_STALL_AFTER_MS - 1).toISOString();
+  const request = { type: "api-request", id: "fixture-request", timestamp: requestAt };
+  const bookkeeping = { type: "session-owner", timestamp: bookkeepingAt };
+  const sessionId = "fixture-claude-api";
+  const turnId = "fixture-active";
+  const write = (...events: object[]) => fs.writeFileSync(transcript, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  write({ type: "user", timestamp: new Date(opened - 60_000).toISOString(), message: { role: "user", content: "Run the check." } }, request, bookkeeping);
+  let now = opened + DEFAULT_STALL_AFTER_MS - 1;
+  let live = true;
+  let childStartedAt: number | null = null;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    livenessSources: () => ({
+      now: () => now,
+      probe: { now: () => now, pidAlive: () => live, processIdentity: () => live ? "fixture-host" : null },
+      workProcesses: (pid: number) => pid === 42 && childStartedAt !== null
+        ? [{ startedAt: childStartedAt, command: "bun test fixture.test.ts" }] : [],
+      listFiles: async () => [{
+        path: transcript, project: "viewer", title: "Claude fixture", engine: "claude",
+        mtime: opened / 1000, conversationId: "conversation_request",
+      }],
+      registrySnapshot: () => ({ entries: {
+        [`claude:${sessionId}`]: { key: { engine: "claude", sessionId }, artifactPath: transcript,
+          status: "live", host: null, pendingAction: null, claimEpoch: 1,
+          structuredHost: { kind: "claude-broker", process: { pid: 42, startIdentity: "fixture-host" },
+            activeTurnRef: turnId, pendingAttention: [], eventCursor: 1, writerClaimEpoch: 1 } },
+      }, conversations: {} }),
+      pipelines: () => [],
+      describeTranscript: async () => null,
+      transcriptEvidence: readLivenessTranscriptEvidence,
+    }),
+    refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  expect(await bindings.agent_activity({})).toMatchObject({ count: 1, stalledCount: 0 });
+  now++;
+  const stalled = { conversationId: "conversation_request", lifecycle: "stalled", turnState: "busy",
+    verified: true, reason: "claude_api_request_stalled", apiRequestAt: requestAt,
+    stalledForMs: DEFAULT_STALL_AFTER_MS, silentForMs: 1 };
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 1, conversations: [stalled] });
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({
+    stalledCount: 1, conversations: [{ ...stalled, lastRecordAt: bookkeepingAt }],
+  });
+  live = false;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({
+    stalledCount: 1,
+    conversations: [{ lifecycle: "stalled", reason: "host_gone_turn_open", turnState: "busy" }],
+  });
+  live = true;
+  const response = { type: "assistant", uuid: "fixture-answer", timestamp: new Date(now).toISOString(),
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Finished." }] } };
+  write(request, bookkeeping, response);
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  write(request, bookkeeping, { ...request, id: "fixture-retry", timestamp: response.timestamp });
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  fs.appendFileSync(transcript, '{"type":');
+  now += DEFAULT_STALL_AFTER_MS;
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  live = true;
+  write(request);
+  let activityAt = opened - 1_000;
+  const watchdog = new TurnSilence({ engine: "claude", artifactPath: () => transcript,
+    state: () => ({ sessionKey: sessionId } as HostState), current: () => true, expire: () => {}, hold: () => {},
+  }, { now: () => activityAt, schedule: () => () => {} });
+  watchdog.observe({ kind: "turn-started", turnId });
+  activityAt = now - 1_000;
+  watchdog.observe({ kind: "delta", turnId, text: "Fixture provider progress." });
+  expect(await bindings.agent_activity({})).toMatchObject({
+    stalledCount: 0, conversations: [{ lifecycle: "running", turnState: "busy" }],
+  });
+  watchdog.stop();
+  now = opened + DEFAULT_STALL_AFTER_MS + 30_000;
+  write({ type: "user", timestamp: new Date(opened - 60_000).toISOString(),
+    message: { role: "user", content: "Run the check." } }, request);
+  childStartedAt = opened - 30_000;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({ stalledCount: 0,
+    conversations: [{ verified: true, lifecycle: "running", activity: { state: "checking", check: "bun test fixture.test.ts" } }],
+  });
+  childStartedAt = opened - 90_000;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({ stalledCount: 1,
+    conversations: [{ ...stalled, stalledForMs: DEFAULT_STALL_AFTER_MS + 30_000, silentForMs: DEFAULT_STALL_AFTER_MS + 30_000 }],
+  });
 });
 
 test("agent_activity exposes a provider throttle retryAt without journaling a stall", async () => {
@@ -3179,7 +3296,7 @@ test("create_pipeline batches every invalid stage model with each engine catalog
     "stages[0].model",
     "stages[1].model",
   ]);
-  expect(refusal?.message).toContain("valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra");
+  expect(refusal?.message).toContain("valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra");
   expect(refusal?.message).toContain("valid claude model ids: opus, fable, claude-fable-5-2, claude-fable-5-1, sonnet, claude-sonnet-5-5, haiku, claude-haiku-5-5, claude-haiku-4-5");
 });
 
@@ -4114,7 +4231,22 @@ test("send recovery maps the durable delivery record to the closed outcome set",
   }, { legacy }];
   const recover = tools.send_message!.recover;
 
+  /* A key with no delivery record asks the Viewer for control evidence. This
+     case's own server answers it; with no configured URL the lookup would go to
+     the stable control port of whatever Viewer runs on this machine. */
+  const lookups: string[] = [];
+  using viewer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: request => {
+      lookups.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json({}, { status: 404 });
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
+
   expect(await recover(...binding("absent"))).toMatchObject({ outcome: "unknown", evidence: "none", ids: {} });
+  expect(lookups).toEqual(["GET /api/internal/mcp-request"]);
   /* Admitted first: its attempt below may not start behind a later admission still waiting (#1709). */
   const held = registry.holdDelivery(recipient.id, "hold", "accepted-key", "text", [], null, { operationId: "op_accepted", kind: "send", policy: "queue" });
   /* Legacy: a send has no durable sender identity, so ownership is never established. */
@@ -4227,12 +4359,14 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
     roleParams: { sha: "a".repeat(40), pr: "26" },
   };
   const downstreamKey = `mcp_spawn_${crypto.createHash("sha256").update(args.clientRequestId).digest("hex")}`;
-  const body = spawnDispatchBody(args, downstreamKey);
+  const conversationId = "conversation_caller";
+  const body = spawnDispatchBody(args, downstreamKey, null, { kind: "operator-session", conversationId });
+  const callerAttribution = () => ({ kind: "gateway", conversationId, role: null });
   const binding = {
     version: 1,
     toolName: "spawn_agent",
     clientRequestId: args.clientRequestId,
-    caller: { kind: "worker", conversationId: "conversation_caller", project: null },
+    caller: { kind: "root", conversationId, project: null },
     target: { project: null, identity: sandbox },
     downstreamKey,
     owner: { pid: process.pid, startIdentity: null },
@@ -4241,6 +4375,7 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   let fence: SpawnAdmissionFence | null = null;
   let probes = 0;
   const recoverable = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => fence,
     validateSpawnAdmission: async (actual: Record<string, unknown>) => {
@@ -4272,7 +4407,24 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   expect(replay).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
   expect(probes).toBe(1);
 
+  const oldFence: SpawnAdmissionFence = {
+    version: 1, clientAttemptId: downstreamKey, requestDigest: spawnAdmissionBodyDigest(spawnDispatchBody(args, downstreamKey)),
+    status: 400, error: "deployer requires confirm: deploy", rejectedAt: "2026-09-08T12:00:00.000Z",
+  };
+  const readOldFence = (identified: boolean, storedFence: SpawnAdmissionFence | null) => viewerMcpRecoverableTools({
+    ...(identified ? { callerAttribution } : {}),
+    registrySnapshot: () => registry.readOnlySnapshot(),
+    readSpawnAdmissionFence: () => storedFence,
+    validateSpawnAdmission: async () => { probes++; throw new Error("unexpected spawn admission probe"); },
+  } as never).spawn_agent!.recover(binding, { legacy: false, args });
+  for (const identified of [true, false]) {
+    expect(await readOldFence(identified, oldFence)).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
+  }
+  expect(await readOldFence(false, null)).toMatchObject({ outcome: "unknown", evidence: "none" });
+  expect(probes).toBe(1);
+
   const bareRefusal = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => null,
     validateSpawnAdmission: async () => ({ admissible: false, fenced: false }),
@@ -4587,20 +4739,27 @@ test("MCP task writes normalize holds, preserve step operator reasons and server
     });
     const operatorRead = await call("get_task", { clientRequestId: "step-operator-read", taskId: normalizedCreate.taskId });
     const statuses = [];
+    let clamped;
     for (const status of ["inbox", "assigned", "blocked", "done"]) {
       const changed = await call("update_task", { clientRequestId: "legacy-status-" + status, taskId: created.taskId, full: true, status });
       statuses.push(changed.task.status);
+      if (status === "blocked") clamped = changed;
     }
+    const parked = await call("update_task", {
+      clientRequestId: "operator-task-hold", taskId: normalizedCreate.taskId, full: true, hold: { kind: "operator", note: "Choose release" },
+    });
     console.log(JSON.stringify({ createdTask, updatedTask: updated.task, readTask: read.task,
       createNotes: normalizedCreate.notes, updateNotes: unknownUpdate.notes, normalizedCreate: normalizedCreate.task, unknownUpdate: unknownUpdate.task, normalizedUpdate: normalizedUpdate.task,
-      operatorUpdate: operatorUpdate.task, operatorRead: operatorRead.task, statuses, overageRefusals, overageNoWrites }));
+      operatorUpdate: operatorUpdate.task, operatorRead: operatorRead.task, statuses, clamped, parked: parked.task, overageRefusals, overageNoWrites }));
     } finally { await client.close(); await server.close(); }
   `], { cwd: process.cwd(), env, stdout: "pipe", stderr: "pipe" });
   const output = await new Response(child.stdout).text();
   const error = await new Response(child.stderr).text();
   // Cold schema admission can finish successfully after the telemetry threshold.
   assertStateChildSuccess(await child.exited, error);
-  const result = JSON.parse(output) as { createNotes: string[]; updateNotes: string[]; createdTask: BoardTask; updatedTask: BoardTask; readTask: BoardTask; normalizedCreate: BoardTask; unknownUpdate: BoardTask; normalizedUpdate: BoardTask; operatorUpdate: BoardTask; operatorRead: BoardTask; statuses: string[]; overageRefusals: Array<{ ok: boolean; code: string; retryable: boolean; error: string; details: { field: string } }>; overageNoWrites: boolean[] };
+  const result = JSON.parse(output) as { createNotes: string[]; updateNotes: string[]; createdTask: BoardTask; updatedTask: BoardTask; readTask: BoardTask; normalizedCreate: BoardTask; unknownUpdate: BoardTask; normalizedUpdate: BoardTask; operatorUpdate: BoardTask; operatorRead: BoardTask; statuses: string[]; clamped: { task: BoardTask; notes: string[] }; parked: BoardTask; overageRefusals: Array<{ ok: boolean; code: string; retryable: boolean; error: string; details: { field: string } }>; overageNoWrites: boolean[] };
+  expect(result.createdTask.status).toBe("inbox");
+  expect(result.updatedTask.status).toBe("inbox");
   expect(result.createdTask.hold).toMatchObject({ kind: "pr", by: "agent", conversationId: "conversation_create_bound", note: "Waiting for capacity" });
   expect(result.updatedTask.hold).toMatchObject({ kind: "issue", by: "agent", conversationId: "conversation_update_bound", note: "Capacity is still full" });
   expect(result.updatedTask.hold?.since).toBe(result.createdTask.hold?.since);
@@ -4628,7 +4787,10 @@ test("MCP task writes normalize holds, preserve step operator reasons and server
     expect(refusal.error).toContain("200 UTF-16 code units");
     expect(refusal.error).toContain("actual length is 201");
   }
-  expect(result.statuses).toEqual(["inbox", "assigned", "blocked", "done"]);
+  expect(result.statuses).toEqual(["inbox", "assigned", "inbox", "done"]);
+  expect(result.clamped.task.hold).toMatchObject({ kind: "unstated", by: "agent" });
+  expect(result.clamped.notes).toEqual([expect.stringContaining('Use hold kind "operator"')]);
+  expect(result.parked).toMatchObject({ status: "blocked", hold: { kind: "operator", by: "agent", note: "Choose release" } });
 });
 
 
@@ -4923,7 +5085,7 @@ test("board reads keep main's exact-key selection only for a domain without a ca
   expect(rowReads).toBe(0);
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`spawn_agent admits ${model} before control-plane dispatch`, async () => {
     const requests: Record<string, unknown>[] = [];
     const spawn = viewerMcpBindings(undefined, { post: async (pathname, body) => {

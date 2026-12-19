@@ -2,10 +2,10 @@ import { readBackgroundTaskLedger, pendingBackgroundTasks } from "@/lib/pipeline
 import fs from "node:fs";
 import path from "node:path";
 import { activityFactsFromRecords } from "@/lib/lifecycle/agentActivityEvidence";
-import { activityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
+import { activityProcessReader, resourceActivityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
 import { tailRecordsResult } from "./activity";
 import type { FileEntry, ProjectCatalogEntry } from "../types";
-import { agentRegistry, RegistryReadError, resolveConversationAlias } from "../agent/registry";
+import { agentRegistry, RegistryReadError, resolveConversationAlias, type RegistryFile } from "../agent/registry";
 import { registryRowProjection, type RegistryRowProjector } from "../agent/sqliteRegistryStore";
 import type { ViewerConversationId } from "../accounts/migration/contracts";
 import { forEachCooperatively, yieldToRuntime } from "../cooperative";
@@ -26,11 +26,11 @@ import { describeFile } from "./describe";
 import { durableServiceTierIndexForPaths, entryEffort, entryEffortResult, entryServiceTier } from "./effort";
 import { linkEntries } from "./links";
 import { entryModelsResult } from "./model";
-import { agentProcesses, outputHolders } from "./process";
+import { agentProcesses, outputHolders, resourceAgentProcesses, resourceOutputHolders } from "./process";
 import { goalFor, planFor } from "./plan";
 import { pendingQuestionFor } from "./questions";
 import { pendingWakeupFor } from "./wakeup";
-import { assignTranscriptPids } from "./transcripts";
+import { assignTranscriptPids, assignTranscriptPidsAsync } from "./transcripts";
 import { scanRootEntries } from "./roots";
 import { createTranscriptPathCanonicalizer } from "./transcriptIdentity";
 import { observeCodexSubagentTranscripts } from "../runtime/codexSubagentDetection";
@@ -114,6 +114,8 @@ export interface FileCatalogScan {
   /** Worker-only transport; the parent publishes and removes it on receipt. */
   conversationCatalog?: ConversationCatalogEntry[];
   pinOverlayPaths?: string[];
+  /** Native membership observed by this generation. Null means unavailable. */
+  openCodeMembership?: string | null;
   complete: boolean;
 }
 
@@ -153,9 +155,7 @@ const PIN_MEMBERSHIPS: RegistryRowProjector<"memberships", Array<{ container: st
 export function pinnedPathsFor(value: string | readonly string[] | undefined): ReadonlySet<string> {
   const values = typeof value === "string" ? [value] : value?.filter(Boolean) ?? [];
   if (!values.length) return new Set();
-  try {
-    const registry = agentRegistry();
-    const snapshot = registry.readOnlySnapshot();
+  function familyPaths(snapshot: RegistryFile) {
     const canonical = (id: ViewerConversationId) => resolveConversationAlias(snapshot, id);
     const paths = new Set<string>();
     const latestByKnownPath = new Map<string, string>();
@@ -216,6 +216,9 @@ export function pinnedPathsFor(value: string | readonly string[] | undefined): R
       if (owner) addFamily(owner);
     }
     return paths;
+  }
+  try {
+    return agentRegistry().readForFileScan(familyPaths);
   } catch (error) {
     if (error instanceof RegistryReadError) return new Set(values.filter((pin) => !pin.startsWith("conversation_")));
     throw error;
@@ -234,6 +237,7 @@ export async function listFilesWithProjectCatalog(selectedProject?: string, opti
     after its current header confirms the same catalog identity. A replacement
     with different metadata belongs to the next discovery generation. */
 function refreshEntryIdentity(entry: FileEntry): boolean {
+  if (entry.root === "opencode-sessions") return true;
   let stat: fs.Stats;
   try {
     stat = fs.statSync(entry.path);
@@ -306,7 +310,7 @@ const HOSTED_TRANSCRIPT_PATH: RegistryRowProjector<"entries", string | null> = {
 export function hostedTranscriptPaths(): ReadonlySet<string> {
   const paths = new Set<string>();
   try {
-    for (const [, pathname] of registryRowProjection(agentRegistry().readOnlySnapshot(), HOSTED_TRANSCRIPT_PATH)) {
+    for (const [, pathname] of agentRegistry().readForFileScan(file => registryRowProjection(file, HOSTED_TRANSCRIPT_PATH))) {
       if (pathname) paths.add(pathname);
     }
   } catch (error) {
@@ -322,7 +326,9 @@ async function listFilesInternal(
 ): Promise<FileCatalogScan> {
   if (options.signal?.aborted) throw new DOMException("file scan cancelled", "AbortError");
   const persist = options.persist === true;
-  const stagedResourceScope = options.onResourceSnapshot !== undefined;
+  // The worker always uses asynchronous process observation, even when
+  // nobody subscribed to the early resource frame.
+  const stagedResourceScope = options.onResourceSnapshot !== undefined || process.env.LLV_FILE_SCANNER_WORKER === "1";
   const demote = stagedResourceScope
     ? undefined
     : archivedTranscriptPaths();
@@ -344,12 +350,17 @@ async function listFilesInternal(
     : { files: await discoverFiles(undefined, demote ?? archivedTranscriptPaths(), pin, hosted), projectCatalog: [], complete: true };
   if (options.signal?.aborted) throw new DOMException("file scan cancelled", "AbortError");
   const entries = scan.files;
-  if (options.fresh) agentProcesses(true);
+  if (options.fresh) {
+    if (stagedResourceScope) await resourceAgentProcesses(true);
+    else agentProcesses(true);
+  }
   // The /proc fd scan is only needed to attribute background-task outputs to a
   // live pid. When the shortlist has no such entries, skip the scan entirely;
   // activity() only consults holders on the same claude-tasks/.output path.
   const needsHolders = entries.some((entry) => entry.root === "claude-tasks" && entry.path.endsWith(".output"));
-  const holders = needsHolders ? outputHolders() : NO_HOLDERS;
+  const holders = needsHolders
+    ? stagedResourceScope ? await resourceOutputHolders() : outputHolders()
+    : NO_HOLDERS;
   const durableTiers = await durableServiceTierIndexForPaths(entries.map(entry => entry.path));
   const invalidTails = new Set<string>();
   const hydrateEntry = (entry: FileEntry) => {
@@ -357,7 +368,8 @@ async function listFilesInternal(
     entry.activity = verdict.state;
     entry.activityReason = verdict.reason;
     entry.derivationComplete = verdict.complete;
-    if (entry.path.endsWith(".jsonl") && (entry.engine === "claude" || entry.engine === "codex" || entry.engine === "openclaw" || entry.engine === "copilot")) {
+    if (entry.engine === "opencode") return;
+    if (entry.path.endsWith(".jsonl") && (entry.engine === "claude" || entry.engine === "codex" || entry.engine === "openclaw" || entry.engine === "copilot" || entry.engine === "antigravity")) {
       const authoritative = transcriptTurnResult(entry.path, entry.size, entry.mtime * 1000, entry.engine);
       entry.derivationComplete &&= authoritative.complete;
       if (authoritative.complete) {
@@ -409,12 +421,13 @@ async function listFilesInternal(
   await forEachEntryYielding(entries, (entry) => {
     applyProcessState(entry, holders);
   });
-  assignTranscriptPids(entries);
-  const activityProcesses = activityProcessReader();
+  if (stagedResourceScope) await assignTranscriptPidsAsync(entries);
+  else assignTranscriptPids(entries);
+  const activityProcesses = stagedResourceScope ? resourceActivityProcessReader() : activityProcessReader();
   // After pid assignment: the claude effort source is the live process argv.
   await forEachEntryBatchYielding(entries, async (entry) => {
     if (entry.agentActivity && entry.proc === "running" && entry.pid !== null) {
-      entry.agentActivity.workProcesses = activityProcesses(entry.pid);
+      entry.agentActivity.workProcesses = await activityProcesses(entry.pid);
       entry.agentActivity.turnStartedAt = entry.lastTurn?.endedAt === null ? entry.lastTurn.startedAt : entry.agentActivity.turnStartedAt;
     }
     entry.effort = entryEffort(entry);
@@ -442,6 +455,7 @@ async function listFilesInternal(
       ? { conversationCatalog: scan.conversationCatalog }
       : {}),
     ...(pinOverlayPaths?.length ? { pinOverlayPaths } : {}),
+    ...("openCodeMembership" in scan ? { openCodeMembership: scan.openCodeMembership } : {}),
     // A stable damaged transcript remains present with unknown turn evidence.
     // It cannot prevent unrelated conversations from reaching the inventory.
     // Changing identities and I/O failures still withhold this generation.

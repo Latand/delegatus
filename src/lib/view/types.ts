@@ -80,7 +80,7 @@ export interface SnapshotConversation {
   path: string;
   project: string;
   title: string;
-  engine: TranscriptEngine;
+  engine: TranscriptEngine | "opencode";
   model: string | null;
   activity: Activity;
   proc: FileEntry["proc"];
@@ -102,7 +102,7 @@ export interface SnapshotSpawnStub {
     state: "starting" | "pane-bound" | "host-verified" | "prompt-delivered" | "path-pending" | "completed" | "failed" | "conflicted";
     error: string | null;
     retrySafe: boolean;
-    engine: Extract<Engine, "claude" | "codex" | "copilot">;
+    engine: Extract<Engine, "claude" | "codex" | "copilot" | "antigravity">;
     cwd: string;
     createdAt: string;
   };
@@ -120,7 +120,7 @@ export interface ViewerSnapshotV1 {
   /** Additive (#342): unresolved spawn placeholders in scope. `truncated` and
       `omittedCount` then cover only genuine budget truncation. */
   stubs: SnapshotSpawnStub[];
-  scanner: { scannedAt: string; ageMs: number; durationMs: number; entryCount: number };
+  scanner: { scannedAt: string; ageMs: number; durationMs: number; entryCount: number; warning?: "memory-cap" | "time-cap" };
 }
 
 export interface BoardProjectStateV1 {

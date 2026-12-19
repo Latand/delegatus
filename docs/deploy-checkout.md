@@ -61,6 +61,13 @@ stdout at 4 MiB. A missing owner, folded live owner, unreadable or projected
 tail, failed store read, or more than 200 live owners refuses publication.
 The census refreshes immediately before the stop under the same bound.
 
+The refresh includes busy standalone mergers with a durable role, current
+native generation and verified host and writer identities. The switch writes
+these observations to the private `checkout-mergers.json` inventory before
+submitting the service stop. Pipeline merger attempts keep their existing
+controller ownership. The post-switch verdict accounts for each captured
+standalone conversation, including one first seen in the final refresh.
+
 The baseline MCP health read remains mandatory and unchanged. A baseline
 readiness refusal prints only the failing check names (`http`,
 `runtimeSocket`, `mcp`, `service`). Re-run the read-only preflight at most five
@@ -227,6 +234,29 @@ A terminal host-loss error without a live replacement
 records lost work. A stage's ordinary completed verdict also counts as completed
 work when its host exits.
 
+A surviving standalone merger keeps its original work. The replacement Viewer
+checks the captured host and writer before recording a continuation. It leaves
+live or unverifiable custody in place and checks again with the existing
+one-to-30-second startup backoff. The checkout recovery window is 15 minutes
+from the pre-stop capture. An explicit stop, a settled turn or a finished batch
+ends the recovery without starting a replacement. If the engine closed its
+turn while reporting the interruption, the pre-stop lock on the captured
+unfinished batch still calls for reconciliation, even if the driver removed
+the lock during shutdown.
+
+The existing interruption and delivery journals own the one continuation to
+the original conversation. A recovered switch outcome needs both a live host
+and the matching delivered continuation. Missing proof leaves the outcome
+unknown in the switch verdict. The continuation directs the original merger
+to verify its retained batch and each external operation before acting.
+Missing gate receipts grant no pass. Live, uncertain and terminal operations
+stay with their existing custody and evidence.
+
+After read-only preflight succeeds and while holding the install lock, the
+approved worker applies the persistent Delegatus priority drop-ins. It reloads
+the user manager when needed and verifies the loaded settings before changing the
+release pointer. The placement logic below still owns any stop and start.
+
 Every serving sample also checks placement: the unit must configure
 `Slice=delegatus.slice`, its `ControlGroup` must be that slice's own
 `ControlGroup` followed by the unit name, and the launcher, Viewer and runtime
@@ -237,9 +267,13 @@ the members that neither the serving generation nor an agent accounts for; the
 the kernel's `cpu.weight` in the actual cgroup must read `1000`: systemd
 accepts the setting even where the parent slice never enabled the cpu
 controller. Missing, invalid or unreadable weights fail the check. The sample
-records both as `weight` and `effectiveWeight`. The baseline is exempt in
-preflight, because reaching the required slice is what
-the switch does.
+records both as `weight` and `effectiveWeight`. For an installed service it also
+records the configured and kernel CPU and I/O weights of the Viewer and agent
+slice in `placement.priority`. An inactive agent slice has configured weights
+and no kernel readings. An undelegated I/O controller appears as a warning in
+the verdict and the System panel. A delegated controller with a missing or
+wrong effective weight fails the placement check. The baseline is exempt
+in preflight so a switch can repair placement.
 
 ## In-place relaunch
 

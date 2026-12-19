@@ -3,10 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { platformLimitDiagnostic } from "./platformLimit";
+import { AGENT_SLICE } from "../../../bin/service-priority.mjs";
+export { AGENT_SLICE } from "../../../bin/service-priority.mjs";
 
 /*
  * CPU placement for agent hosts and heavy work (docs/design/cpu-placement.md).
  *
+ * The serving unit and the agents slice compete as siblings. Their persistent
+ * CPU and I/O weights are installed by bin/install-cpu-placement.mjs.
  * Operator hosts keep their scopes in `delegatus-agents.slice` with a high CPU
  * weight. Pipeline and flow hosts, headless runs, gates and workflow setup
  * go to the subordinate `delegatus-agents-work.slice`,
@@ -21,7 +26,6 @@ import { randomUUID } from "node:crypto";
  */
 
 export type AgentWorkload = "operator" | "work" | "release";
-export const AGENT_SLICE = "delegatus-agents.slice";
 export const WORK_SLICE = "delegatus-agents-work.slice";
 export const OPERATOR_CPU_WEIGHT = 1000;
 export const WORK_CPU_WEIGHT = 100;
@@ -80,7 +84,14 @@ export type CpuRunner = (command: string, args: string[]) => string;
 // eslint-disable-next-line no-restricted-syntax -- Legacy systemd containment probes and scope setup during serving agent launches.
 const run: CpuRunner = (command, args) => execFileSync(command, args, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
 const diagnostics = new Set<string>();
-function diagnostic(key: string, message: string) { if (!diagnostics.has(key)) { diagnostics.add(key); console.warn(`[delegatus] ${message}`); } }
+/** Test seam: each line is written once per process, so a test that reads one starts from an empty set. */
+export function resetCpuDiagnosticsForTests(): void { diagnostics.clear(); }
+function diagnostic(key: string, message: string, platform?: NodeJS.Platform) {
+  if (diagnostics.has(key)) return;
+  diagnostics.add(key);
+  if (platform) platformLimitDiagnostic(`[delegatus] ${message}`, platform);
+  else console.warn(`[delegatus] ${message}`);
+}
 
 /** Entry points fold `DELEGATUS_X` into `LLV_X` (bin/envAlias.mjs); read both. */
 export function delegatusSetting(env: Readonly<Record<string, string | undefined>>, name: string): string | undefined {
@@ -123,11 +134,12 @@ export function workSliceProperties(aggregateQuotaPercent: number): string[] {
   return [`CPUWeight=${WORK_CPU_WEIGHT}`, `CPUQuota=${aggregateQuotaPercent}%`, `CPUQuotaPeriodSec=${CPU_QUOTA_PERIOD_MS}ms`];
 }
 
-/** Every check service stays subordinate, including without CPU placement. */
+/** Keep checks on the agents branch even when per-work quotas are disabled. */
 export function gateServiceProperties(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
-  return ["-p", `CPUWeight=${GATE_CPU_WEIGHT}`, "-p", `IOWeight=${GATE_IO_WEIGHT}`,
-    ...(env.LLV_OWNED_RUN_CPU_SLICE ? [`--slice=${env.LLV_OWNED_RUN_CPU_SLICE}`,
-      "-p", `CPUQuota=${env.LLV_OWNED_RUN_CPU_QUOTA}%`, "-p", `CPUQuotaPeriodSec=${CPU_QUOTA_PERIOD_MS}ms`] : [])];
+  return [`--slice=${env.LLV_OWNED_RUN_CPU_SLICE || AGENT_SLICE}`,
+    "-p", `CPUWeight=${GATE_CPU_WEIGHT}`, "-p", `IOWeight=${GATE_IO_WEIGHT}`,
+    ...(env.LLV_OWNED_RUN_CPU_SLICE ? ["-p", `CPUQuota=${env.LLV_OWNED_RUN_CPU_QUOTA}%`,
+      "-p", `CPUQuotaPeriodSec=${CPU_QUOTA_PERIOD_MS}ms`] : [])];
 }
 
 function firstLine(error: unknown): string {
@@ -186,6 +198,8 @@ export interface CpuPorts {
   /** Test seams; production uses the slices above. */
   agentSlice?: string;
   workSlice?: string;
+  /** Platform whose limits a not-applicable placement reports; defaults to this process's. */
+  platform?: NodeJS.Platform;
 }
 
 let cachedContainment: CpuContainment | null = null;
@@ -212,7 +226,7 @@ export function planAgentCpu(workload: AgentWorkload, env: Readonly<Record<strin
   const containment = ports.probe ? ports.probe() : cachedContainment ?? probeCpuContainment({ platform: process.platform, cgroupRoot: "/sys/fs/cgroup",
     uid: process.getuid?.() ?? -1, runner, container: fs.existsSync("/.dockerenv") || env.LLV_DOCKER_NSENTER_SHIMS === "1", slice: agentSlice });
   if (!ports.probe && containment.kind !== "missing") cachedContainment = containment;
-  if (containment.kind === "not-applicable") { diagnostic("cpu-na", `Agent CPU placement is off: ${containment.reason}.`); return null; }
+  if (containment.kind === "not-applicable") { diagnostic("cpu-na", `Agent CPU placement is off: ${containment.reason}.`, ports.platform ?? process.platform); return null; }
   if (containment.kind === "missing") {
     if (workload !== "operator") throw new CpuContainmentUnavailable(containment.reason);
     diagnostic("cpu-missing", `Operator agents run without CPU placement: ${containment.reason}.`);

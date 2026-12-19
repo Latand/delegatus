@@ -1,7 +1,9 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
+import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { recordHostStop, withHostStopOrigin } from "./hostExit";
+import { backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
+import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -9,8 +11,9 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { CODEX_MISSING_ROLLOUT_REASON, isMissingCodexRolloutError } from "./hostEndCause";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { forgetOrphanedHostGrace, orphanedHostFirstObservedAt, structuredHostOrphaned } from "./orphanedHost";
+import { forgetOrphanedHostGrace, orphanedHostFirstObservedAt, protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
+import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import type {
   AgentHostStatus,
   AgentRegistry,
@@ -36,9 +39,10 @@ import {
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { ClaudeStreamBrokerHost, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
 import type { CopilotAcpHost } from "./copilotAcpHost";
+import type { AntigravityAcpHost } from "./antigravityAcpHost";
 import { StructuredHostAdoptionCleanupError, type HostState } from "./engineHost";
 import { structuredHostsEnabled } from "./flags";
-import { conversationTurnLiveness, type TurnLivenessDependencies } from "./liveness";
+import { conversationTurnLiveness, readTranscriptCutEvidence, type TurnLivenessDependencies } from "./liveness";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import { verifiedSignalDomainProcesses } from "./agentSignalSandbox";
 import { isDeepStrictEqual } from "node:util";
@@ -47,6 +51,7 @@ import { registryConversationsForEntryKey, registryKeysMatchingBounded, registry
 import { entryRevision, readAgentProjection, subjectId as agentStateSubjectId } from "@/lib/agentState/store";
 import { cachedAgentObservationForRevision } from "@/lib/agentState/projectionCache";
 import { fileSignature } from "@/lib/agentState/transcript";
+import { hostTurnRecordIdentity } from "./eventStore";
 import type { StructuredHostTerminationDependencies } from "./structuredHostControl";
 import { assertMemberLaunchAllowed } from "@/lib/team/memberLaunchAuthority";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
@@ -85,14 +90,16 @@ async function memberAdoptionCustody(registry: AgentRegistry, entry: AgentRegist
       if (!active) return;
       if (persisted.structuredHost?.process) registry.completeStructuredHostAdoption(receipt.launchId, owner);
       else {
-        registry.confirmStructuredHostSetupCleanup(receipt.launchId, owner);
+        if (!registry.confirmStructuredHostSetupCleanup(receipt.launchId, owner))
+          throw new Error("structured setup exec custody evidence is unavailable");
         registry.releaseStructuredSpawnAdmissionOwner(receipt.launchId, owner);
       }
       active = false;
     },
     cleanup: async () => {
       await registry.deliveryWriteOrBusy({ label: "adoption.setup-cleanup", operationId: receipt.launchId }, () => {
-        registry.confirmStructuredHostSetupCleanup(receipt.launchId, owner);
+        if (!registry.confirmStructuredHostSetupCleanup(receipt.launchId, owner))
+          throw new Error("structured setup exec custody evidence is unavailable");
         registry.releaseStructuredSpawnAdmissionOwner(receipt.launchId, owner);
       });
       active = false;
@@ -210,6 +217,31 @@ export function copilotHostColumns(state: HostState, writerClaimEpoch: number): 
   };
 }
 
+export function antigravityHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
+  return {
+    ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
+    kind: "antigravity-acp",
+    endpoint: state.endpoint,
+    process: registryProcess(state),
+    eventCursor: state.eventCursor,
+    protocolVersion: state.protocolVersion,
+    writerClaimEpoch,
+    activeTurnRef: state.activeTurnRef,
+    attentionVerified: true,
+    ...(state.agentStateAttention ? { agentStateAttention: state.agentStateAttention } : {}),
+    agentStateTurnStartedAt: state.agentStateTurnStartedAt ?? null,
+    agentStateNativeTurnId: state.agentStateNativeTurnId ?? null,
+    agentStateNativePromptOrdinal: state.agentStateNativePromptOrdinal ?? null,
+    agentStateNativePromptAnchor: state.agentStateNativePromptAnchor ?? null,
+    pendingAttention: state.pendingAttention,
+    ...(state.memory ? { memory: state.memory } : {}),
+    ...(state.scope ? { scope: state.scope } : {}),
+    ...(state.signalDomain ? { signalDomain: state.signalDomain } : {}),
+    ...(state.signalBoundary ? { signalBoundary: state.signalBoundary } : {}),
+    activeFlags: state.activeFlags,
+  };
+}
+
 export async function persistCodexHost(
   registry: AgentRegistry,
   key: SessionKey,
@@ -281,7 +313,10 @@ function sameMaterialHostState(left: HostState, right: HostState): boolean {
     && sameStrings(left.activeFlags, right.activeFlags);
 }
 
-export type StructuredHostPersistenceStop = (() => Promise<void>) & { flush(): Promise<void> };
+export type StructuredHostPersistenceStop = (() => Promise<void>) & {
+  flush(): Promise<void>;
+  custody: AdoptedHostCustody;
+};
 
 const persistenceGlobal = globalThis as typeof globalThis & {
   __delegatusHostPersistence?: WeakMap<object, StructuredHostPersistenceStop>;
@@ -639,8 +674,10 @@ async function bindStructuredHostPersistence(
     throw error;
   }
   if (stopped) unsubscribe();
+  const { endpoint, process } = columnsFromState(initialState, writerClaimEpoch);
   const binding = Object.assign(stop, {
     flush: () => withoutOperationLease(() => enqueue(() => withoutOperationLease(persistPending))),
+    custody: { claimOwner, claimEpoch: writerClaimEpoch, writerEpoch: writerClaimEpoch, endpoint, process },
   });
   hostPersistence.set(host, binding);
   host.setPersistenceFlush?.(binding.flush);
@@ -734,18 +771,68 @@ export async function bindCopilotHostPersistence(
   );
 }
 
+export async function bindAntigravityHostPersistence(
+  registry: AgentRegistry,
+  key: SessionKey,
+  host: AntigravityAcpHost,
+  claimOwner: string,
+  writerClaimEpoch: number,
+  releasedStatus: "unhosted" | "dead" = "unhosted",
+  options: StructuredHostPersistenceOptions = {},
+): Promise<StructuredHostPersistenceStop> {
+  return bindStructuredHostPersistence(
+    registry,
+    key,
+    host,
+    claimOwner,
+    writerClaimEpoch,
+    releasedStatus,
+    antigravityHostColumns,
+    options,
+  );
+}
+
+export interface AdoptedHostCustody {
+  claimOwner: AgentRegistryEntry["claimOwner"];
+  claimEpoch: number;
+  writerEpoch: StructuredHostColumns["writerClaimEpoch"];
+  endpoint: string;
+  process: ProcessIdentity | null;
+}
+
+export function structuredHostCustody(entry: AgentRegistryEntry | null | undefined): AdoptedHostCustody | null {
+  if (!entry?.structuredHost) return null;
+  const { endpoint, process, writerClaimEpoch } = entry.structuredHost;
+  return { claimOwner: entry.claimOwner, claimEpoch: entry.claimEpoch, writerEpoch: writerClaimEpoch, endpoint, process };
+}
+
+export function matchesStructuredHostCustody(
+  custody: AdoptedHostCustody | null | undefined,
+  entry: AgentRegistryEntry | null | undefined,
+): boolean {
+  const host = entry?.structuredHost;
+  return Boolean(custody && entry && host && entry.claimOwner === custody.claimOwner && entry.claimEpoch === custody.claimEpoch
+    && host.writerClaimEpoch === custody.writerEpoch && host.endpoint === custody.endpoint
+    && (custody.process && host.process
+      ? sameRecordedProcessIdentity(host.process, custody.process) && host.process.bootEpoch === custody.process.bootEpoch
+      : host.process === custody.process));
+}
+
 export interface AdoptedCodexHost {
   key: SessionKey;
   host: CodexAppServerHost;
+  custody?: AdoptedHostCustody;
 }
 
 export interface AdoptedClaudeHost {
   key: SessionKey;
   host: ClaudeStreamBrokerHost;
+  custody?: AdoptedHostCustody;
 }
 
 export type StructuredHostAdoptionFilter = (entry: AgentRegistryEntry) => boolean;
 export type StructuredHostAdoptionProgress = (entry: AgentRegistryEntry) => void;
+type AdoptionOptions<T> = T & { memoryDelivery?: MemoryDeliveryReceipt };
 const STRUCTURED_CLAIM_PREFIX = "structured-host:";
 const ORPHAN_TERM_GRACE_MS = 250;
 const ORPHAN_KILL_GRACE_MS = 1_000;
@@ -830,6 +917,38 @@ async function terminateVerifiedProcess(processIdentity: ProcessIdentity): Promi
   return waitForVerifiedProcessExit(processIdentity, ORPHAN_KILL_GRACE_MS);
 }
 
+/** The Viewer owned the pipes. Losing it says nothing about the work still
+    owned by a seat's engine. Use the same row-scoped alias and membership
+    evidence for startup, terminal recovery and a queued send. */
+function orphanSeatEvidence(snapshot: RegistryFile) {
+  const signature = orchestratorSeatStoreSignature();
+  return { protectedSeat: !signature || protectsSeatRecipient(snapshot), signature };
+}
+
+function orphanArtifactVersion(entry: AgentRegistryEntry): string | null {
+  try { return entry.artifactPath ? fileSignature(fs.statSync(entry.artifactPath, { bigint: true })) : null; }
+  catch { return null; }
+}
+
+/** A checkpoint can predate the last tool call. Require an unchanged native
+    boundary as well as an idle registry before signalling a surviving seat. */
+async function seatStopGuard(entry: AgentRegistryEntry, { protectedSeat, signature }: ReturnType<typeof orphanSeatEvidence>) {
+  const process = entry.structuredHost?.process;
+  if (!process || processIdentityProvenDead(process)) return () => true;
+  // A designation during a grace or a wait for the writer invalidates the
+  // earlier permission to stop an ordinary orphan.
+  if (!protectedSeat) return () => orchestratorSeatStoreSignature() === signature;
+  const version = orphanArtifactVersion(entry);
+  const engine = entry.key.engine;
+  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex")
+    || entry.structuredHost?.activeTurnRef || entry.structuredHost?.pendingAttention.length) return null;
+  const evidence = await readTranscriptCutEvidence(engine, entry.artifactPath);
+  if (!evidence.verified || evidence.turn !== "terminal") return null;
+  return (current: AgentRegistryEntry | undefined) => !!current?.structuredHost
+    && !current.structuredHost.activeTurnRef && !current.structuredHost.pendingAttention.length
+    && current.artifactPath === entry.artifactPath && orphanArtifactVersion(current) === version;
+}
+
 /** Ends an orphaned engine process and every process it started, fenced on
     the identity the row records, and true only once all of them are proven
     gone (#2790). Signalling the recorded pid alone let a detached shell or
@@ -850,8 +969,12 @@ async function terminateVerifiedStructuredOrphan(
   decision?: StructuredTerminationDecisionContext,
 ): Promise<boolean> {
   if (claimOwnerBlocksOrphanReap(claimOwner)) return false;
-  const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const snapshot = startupHostSnapshot(registry, key);
+  const entry = snapshot.entries[sessionKeyId(key)];
+  if (!entry) return false;
   const custody = structuredCustodyIdentity(entry);
+  const seatIdle = await seatStopGuard(entry, orphanSeatEvidence(snapshot));
+  if (!seatIdle) return false;
   // Every recovery caller shares this fence, including terminal rows and
   // skipped adoption. A closed foreground turn does not settle native jobs.
   // A proven-dead root still owes the existing captured-descendant cleanup.
@@ -870,7 +993,7 @@ async function terminateVerifiedStructuredOrphan(
   }
   return endRecordedStructuredTree(registry, key, processIdentity, "structured-orphan-stop",
     (current) => structuredCustodyIdentity(current) === custody
-      && !claimOwnerBlocksOrphanReap(current?.claimOwner ?? null) && backgroundStands(current) && mayEnd(current), dependencies, decision);
+      && !claimOwnerBlocksOrphanReap(current?.claimOwner ?? null) && seatIdle(current) && backgroundStands(current) && mayEnd(current), dependencies, decision);
 }
 
 /** A native-settled stdio orphan cannot receive accepted work. Reap it only
@@ -901,6 +1024,7 @@ function settledOrphanWithPendingDelivery(registry: AgentRegistry, entry: AgentR
   if (!fresh || !proc.determined || proc.value.status !== "alive" || !sameRecordedProcessIdentity(proc.value.identity, process)
     || !owner.determined || owner.value !== "absent" || !turn.determined || turn.value.state === "open"
     || !attention.determined || attention.value.length !== 0 || !transcript.determined || !obligations.determined) return false;
+  if (turn.evidence.source === "operation-ledger" && hostTurnRecordIdentity(entry.key.sessionId) !== turn.evidence.ref) return false;
   const expectedProcessSignature = (() => {
     try { return fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })); } catch { return null; }
   })();
@@ -995,12 +1119,23 @@ async function endRecordedStructuredTree(
   const { startIdentity, bootEpoch } = processIdentity;
   if (!startIdentity || !bootEpoch) return false;
   const engine = key.engine;
-  if (engine !== "claude" && engine !== "codex" && engine !== "copilot") return false;
+  if (engine !== "claude" && engine !== "codex" && engine !== "copilot" && engine !== "antigravity") return false;
   const root: ProcessIdentity = { pid: processIdentity.pid, startIdentity, bootEpoch };
   const targetScope = recordedAgentScope(startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost);
   const recordedDomain = startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost?.signalDomain;
   const domainProcesses = recordedDomain ? verifiedSignalDomainProcesses(recordedDomain) : [];
   if (!domainProcesses || (recordedDomain && !sameRecordedProcessIdentity(recordedDomain.native, root))) return false;
+  /* Background commands the agent's transcript still holds running (a
+     remote test-runner client an hour into its job) outlive this stop, and the
+     resumed agent reads their result. */
+  let spared: BackgroundCommandSpare | null = null;
+  const spareSource = dependencies.spareBackgroundCommands !== undefined ? dependencies.spareBackgroundCommands
+    : () => backgroundCommandSpareFor(engine, key.sessionId,
+      startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.artifactPath, Date.now());
+  const spareBackgroundCommands = async () => {
+    spared = typeof spareSource === "function" ? await spareSource() : spareSource;
+    return spared;
+  };
   let capture: StructuredTerminationCapture | null = null;
   const authorize = (): { status: 409; error: string } | null => {
     const current = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
@@ -1040,8 +1175,22 @@ async function endRecordedStructuredTree(
         return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope);
       }),
     ...dependencies,
+    /* Recovery acts without an operator's request, so it ends only the
+       identities captured from the recorded root's tree. A process the agent
+       detached into its scope (a long test run) can outlive the engine by
+       hours; killing the whole cgroup once the root was dead ended such a run
+       during a startup retry. The row keeps the scope until systemd collects
+       it, which refuses a successor beside those processes meanwhile. */
+    scopeMembers: "verified",
+    spareBackgroundCommands,
   });
-  if (outcome.ok) return true;
+  if (outcome.ok) {
+    const left = spared as BackgroundCommandSpare | null;
+    if (left) console.error("[structured hosts] recovery left the agent's running background commands in place", {
+      key: sessionKeyId(key), pid: root.pid, source, tasks: left.taskIds,
+    });
+    return true;
+  }
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
     (await registry.deliveryWriteOrBusy({ label: "registry.recordStructuredTerminationSurvivors" }, registry.recordStructuredTerminationSurvivors.bind(registry, key, root, outcome.survivors)));
   }
@@ -1050,7 +1199,8 @@ async function endRecordedStructuredTree(
 
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
-  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope">;
+  "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState"
+  | "spareBackgroundCommands" | "scopeProcesses">;
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over
@@ -1106,7 +1256,8 @@ async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number):
  * reconnect it. It goes through the same identity-fenced ladder as every
  * other orphan stop.
  *
- * An orphan with work in flight gets a bounded grace first: it is left alone
+ * A surviving seat keeps its work through settlement or exit. Other
+ * orphans with work in flight get a bounded grace first and are left alone
  * until `graceMs` after the later of `admittedAt`, the durable admission of
  * the send that needs it, and the first durable observation of this orphan
  * with work in flight. A send that waited behind a handover longer than the
@@ -1126,7 +1277,8 @@ export async function stopOrphanedStructuredHost(
   options: { admittedAt: string | null; now: () => number; graceMs: number; refusedHoldMs: number; recheck?: () => void },
   dependencies: StructuredOrphanStopDependencies = {},
 ): Promise<OrphanedStructuredHostStop> {
-  const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const snapshot = startupHostSnapshot(registry, key);
+  const entry = snapshot.entries[sessionKeyId(key)];
   const engine = entry?.structuredHost?.process ?? null;
   if (!entry || !engine || !structuredHostOrphaned(entry) || claimOwnerBlocksOrphanReap(entry.claimOwner)) {
     return { state: "not-orphaned" };
@@ -1148,7 +1300,13 @@ export async function stopOrphanedStructuredHost(
   }
   const custody = structuredCustodyIdentity(entry);
   const now = options.now();
+  const seat = orphanSeatEvidence(snapshot);
+  const seatIdle = await seatStopGuard(entry, seat);
   const inFlight = await orphanedHostInFlightWork(entry, now);
+  if (!seatIdle || inFlight && seat.protectedSeat) {
+    return { state: "grace", until: now + options.graceMs,
+      detail: "the orchestrator engine still owns work or has no verified idle boundary; waiting for settlement or exit" };
+  }
   if (inFlight) {
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now);
     const until = Math.max(observed, Number.isFinite(admitted) ? admitted : observed) + options.graceMs;
@@ -1163,10 +1321,10 @@ export async function stopOrphanedStructuredHost(
     }
   }
   options.recheck?.();
-  const stopped = await endRecordedStructuredTree(registry, key, engine, "structured-orphan-owner-gone",
+  const stopped = await endRecordedStructuredTree(registry, key, engine, ORPHANED_HOST_REAP,
     /* Asked before every signal and again at retirement, when the engine is
        already gone: it pins custody and the gone owner, not the engine. */
-    current => structuredCustodyIdentity(current) === custody && current?.pendingAction === null
+    current => structuredCustodyIdentity(current) === custody && current?.pendingAction === null && seatIdle(current)
       && !claimOwnerBlocksOrphanReap(current.claimOwner ?? null), dependencies);
   console.error(`[structured hosts] orphaned host whose owner process is gone ${stopped ? "stopped" : "survived its stop"}`, {
     key: rowKey, pid: engine.pid, inFlight, graceEnded: inFlight !== null,
@@ -1375,7 +1533,7 @@ export function codexBootAdoptionRetired(entry: AgentRegistryEntry): boolean {
 /** Boot seam: resume selected durable Codex rows when structured hosting is enabled. */
 export async function adoptCodexRegistryHosts(
   registry: AgentRegistry,
-  optionsFor: (entry: AgentRegistryEntry) => CodexAppServerHostOptions | Promise<CodexAppServerHostOptions>,
+  optionsFor: (entry: AgentRegistryEntry) => AdoptionOptions<CodexAppServerHostOptions> | Promise<AdoptionOptions<CodexAppServerHostOptions>>,
   env: NodeJS.ProcessEnv = process.env,
   shouldAdopt: StructuredHostAdoptionFilter = () => true,
   processed?: StructuredHostAdoptionProgress,
@@ -1466,8 +1624,9 @@ export async function adoptCodexRegistryHosts(
           const memberCurrent = memberAdoptionGuard(registry, claimed);
           memberCurrent?.();
           const retainedProtocolVersion = claimed.structuredHost.protocolVersion;
+          const { memoryDelivery, ...preparedOptions } = await optionsFor(claimed);
           const options = {
-            ...await optionsFor(claimed),
+            ...preparedOptions,
             initialEventCursor: claimed.structuredHost.eventCursor,
             ...(socketOwner ? { socketOwner, readProtocolVersion: () => retainedProtocolVersion ?? "unknown" } : {}),
           };
@@ -1490,10 +1649,15 @@ export async function adoptCodexRegistryHosts(
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : CodexAppServerHost.adopt(entry.key.sessionId, options));
           memberCurrent?.();
-          await bindCodexHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
+          const binding = await bindCodexHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
             "unhosted", { onCheckpoint: custody?.checkpoint });
-          adopted.push({ key: entry.key, host });
-          dependencies.onAdopted?.({ key: entry.key, host });
+          if (!socketOwner) {
+            try { await confirmMemoryDelivery(memoryDelivery); }
+            catch (error) { await host.release(); await binding(); throw error; }
+          }
+          const item = { key: entry.key, host, custody: binding.custody };
+          adopted.push(item);
+          dependencies.onAdopted?.(item);
         } catch (error) {
           try { await custody?.cleanup(); } catch { /* live setup remains durably owned for reconciliation */ }
           if (error instanceof StructuredHostAdoptionCleanupError
@@ -1554,7 +1718,7 @@ export async function adoptCodexRegistryHosts(
 /** Boot seam: resume selected durable Claude broker rows when structured hosting is enabled. */
 export async function adoptClaudeRegistryHosts(
   registry: AgentRegistry,
-  optionsFor: (entry: AgentRegistryEntry) => ClaudeStreamBrokerHostOptions | Promise<ClaudeStreamBrokerHostOptions>,
+  optionsFor: (entry: AgentRegistryEntry) => AdoptionOptions<ClaudeStreamBrokerHostOptions> | Promise<AdoptionOptions<ClaudeStreamBrokerHostOptions>>,
   env: NodeJS.ProcessEnv = process.env,
   shouldAdopt: StructuredHostAdoptionFilter = () => true,
   processed?: StructuredHostAdoptionProgress,
@@ -1637,8 +1801,9 @@ export async function adoptClaudeRegistryHosts(
         try {
           const memberCurrent = memberAdoptionGuard(registry, claimed);
           memberCurrent?.();
+          const { memoryDelivery, ...preparedOptions } = await optionsFor(claimed);
           const options = {
-            ...await optionsFor(claimed),
+            ...preparedOptions,
             initialEventCursor: claimed.structuredHost.eventCursor,
           };
           const previousGuard = options.assertCurrent;
@@ -1659,10 +1824,13 @@ export async function adoptClaudeRegistryHosts(
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : ClaudeStreamBrokerHost.adopt(entry.key.sessionId, options));
           memberCurrent?.();
-          await bindClaudeHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
+          const binding = await bindClaudeHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
             "unhosted", { onCheckpoint: custody?.checkpoint });
-          adopted.push({ key: entry.key, host });
-          dependencies.onAdopted?.({ key: entry.key, host });
+          try { await confirmMemoryDelivery(memoryDelivery); }
+          catch (error) { await host.release(); await binding(); throw error; }
+          const item = { key: entry.key, host, custody: binding.custody };
+          adopted.push(item);
+          dependencies.onAdopted?.(item);
         } catch (error) {
           try { await custody?.cleanup(); } catch { /* live setup remains durably owned for reconciliation */ }
           if (error instanceof StructuredHostAdoptionCleanupError
@@ -1740,13 +1908,21 @@ export async function reconcileDeadStructuredRegistryHostsOffLoop(
   preparedSnapshot?: RegistryFile,
 ): Promise<void> {
   const reuse = preparedSnapshot && registryStartupSelectionUnchanged(preparedSnapshot) === true;
-  const prepared = reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot();
-  const rows = await startupStructuredHostEntries(prepared, assertActive);
-  for (const [index, selected] of rows.entries()) {
+  function* pagedRows() {
+    for (const key of registry.reaperKeys("structured")) {
+      const row = registry.reaperEntry(key);
+      if (row) yield row;
+    }
+  }
+  const rows = !reuse && registry.usesPagedInventory() ? pagedRows()
+    : await startupStructuredHostEntries(reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot(), assertActive);
+  let index = 0;
+  for (const selected of rows) {
+    assertActive();
     if (!selected.structuredHost?.process) continue;
     const observed = reuse ? startupHostSnapshot(registry, selected.key).entries[sessionKeyId(selected.key)] : selected;
     if (!observed?.structuredHost?.process) continue;
-    if (index > 0 && index % 16 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    if (++index % 16 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
     await registry.deliveryWriteOrBusy({ label: "registry.dead-hosts" }, () => {
       assertActive();
       const snapshot = startupHostSnapshot(registry, observed.key);
