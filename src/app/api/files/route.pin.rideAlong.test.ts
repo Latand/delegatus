@@ -152,3 +152,17 @@ test("the oversized elided transcript rides along by identity, not by being smal
   expect(pinned).toBeDefined();
   expect(pinned!.title).toBeTruthy();
 });
+
+test("a pinned conversation whose original left disk rides along from the search index", async () => {
+  const { indexTranscriptSources } = await import("@/lib/search/transcriptSearch");
+  const gone = rollout("archived-original", "/repo/archived", 4_000, 40);
+  const stat = fs.statSync(gone);
+  await indexTranscriptSources([{ path: gone, project: "archived-project", engine: "codex", size: stat.size, mtimeMs: (stat.mtimeMs / 1000) * 1000 }]);
+  fs.rmSync(gone);
+  await indexTranscriptSources([], { complete: true });
+
+  const pinned = (await files(gone)).find((file) => file.path === gone);
+
+  expect(pinned).toMatchObject({ path: gone, engine: "codex", fmt: "codex", project: "archived-project", title: "title archived-original", activity: "idle" });
+  expect((await files()).some((file) => file.path === gone)).toBe(false);
+});

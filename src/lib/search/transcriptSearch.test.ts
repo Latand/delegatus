@@ -21,6 +21,7 @@ import {
   searchTranscripts,
   TRANSCRIPT_RELEVANCE_PAGE_BYTES,
   pendingTranscriptSearchIndexBuilds,
+  requestTranscriptIndexPurge,
   transcriptSearchWorkerPath,
   type TranscriptIndexSource,
   type TranscriptSearchItem,
@@ -470,6 +471,7 @@ test("undated fallback times and tied IDs survive append, and deleted IDs are ne
   expect(rest.items.map((item) => item.timestamp)).toEqual([10, 10]);
   expect(searchTranscripts({ query: "opal" }).items[0].timestamp).toBe(20);
 
+  await requestTranscriptIndexPurge([pathname]);
   await indexTranscriptSources([], { complete: true });
   fs.writeFileSync(pathname, line("opal replacement"));
   await indexTranscriptSources([{ ...source(pathname, "claude", "ties"), mtimeMs: 1000 }]);
@@ -1474,6 +1476,7 @@ test("relevance paging retains surviving conversations when the preceding hit is
   const sources = await rankedFixture([["first", ["cobalt first"]], ["second", ["cobalt second"]], ["third", ["cobalt third"]]]);
   const expected = searchTranscripts({ query: "cobalt", order: "relevance" }).items.map((i) => i.transcriptPath);
   const first = searchTranscripts({ query: "cobalt", order: "relevance", limit: 1 });
+  await requestTranscriptIndexPurge([first.items[0].transcriptPath]);
   await indexTranscriptSources(sources.filter((s) => s.path !== first.items[0].transcriptPath), { complete: true });
   const remaining: string[] = [];
   let cursor = first.nextCursor;
@@ -2208,7 +2211,9 @@ test("stale migration retry timers never overwrite newer complete inventories ac
         try {
           const paths = probe.query<{ path: string }, []>("SELECT path FROM transcript_files ORDER BY path").all()
             .map((row) => path.basename(row.path));
-          expect(paths).toEqual(["newestinventory.jsonl"]);
+          // The seed's original is still on disk, so the complete pass keeps it;
+          // the superseded older feed was never indexed.
+          expect(paths).toEqual(["newestinventory.jsonl", "seed.jsonl"]);
         } finally {
           probe.close();
         }
@@ -2270,7 +2275,9 @@ test("stale migration retry timers never overwrite newer complete inventories ac
       try {
         const paths = probe.query<{ path: string }, []>("SELECT path FROM transcript_files ORDER BY path").all()
           .map((row) => path.basename(row.path));
-        expect(paths).toEqual(["mid-c.jsonl"]);
+        // B's feed was superseded before it indexed; the seed's original is
+        // still on disk, so the complete pass keeps it.
+        expect(paths).toEqual(["mid-c.jsonl", "seed.jsonl"]);
       } finally {
         probe.close();
       }
