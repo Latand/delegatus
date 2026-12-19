@@ -2450,8 +2450,12 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
       }
       const started = performance.now();
-      const commandEnv = { ...env, LLV_GATE_LOCK_DIR: gateLockDirectory };
-      const budget = cpuWaitBudget({ ...process.env, ...commandEnv });
+      // The exec port supplies the command's pool with the rest of its
+      // environment; pinning the Viewer's own value over it would move the
+      // preparer's nested gates into another pool, or into the machine's.
+      // The ledger and the launch record follow the same resolution.
+      const commandEnv = { ...process.env, LLV_GATE_LOCK_DIR: gateLockDirectory, ...env };
+      const budget = cpuWaitBudget(commandEnv);
       const execution = { deadline: new Date(Date.now() + (options?.timeoutMs ?? 60_000)).toISOString(), waitRoot: budget.directory };
       let executed: ExecResult;
       const preparerLaunch: { stamp?: PublicationPreparerStamp } = {};
@@ -2482,9 +2486,9 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         // exec environment; the record holds its digest.
         const proof = preparingChecks ? { [PUBLICATION_LAUNCH_PROOF_ENV]: newPublicationLaunchProof() } : {};
         const preparer = preparingChecks ? { onSpawn: (pid: number) => {
-          preparerLaunch.stamp = stampPublicationPreparer(pid, env?.LLV_GATE_PUBLICATION_ID, { ...process.env, ...commandEnv, ...proof });
+          preparerLaunch.stamp = stampPublicationPreparer(pid, env?.LLV_GATE_PUBLICATION_ID, { ...commandEnv, ...proof });
         } } : {};
-        executed = await exec(launch.command, launch.args, cwd, pipelineLiteralGitEnv({ ...commandEnv, ...proof,
+        executed = await exec(launch.command, launch.args, cwd, pipelineLiteralGitEnv({ ...env, ...proof,
           LLV_CPU_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS, LLV_CPU_WAIT_CONFIRM_ROOT: budget.directory, ...cpuPriorityEnv(instanceCpuPrioritySource(pipeline.taskIds)) }), { ...options, ...preparer, signal: abort.signal, inheritFd: descriptor, additionalInheritedFds: [...options?.additionalInheritedFds ?? [], runDescriptor!] });
       } finally {
         await preparerLaunch.stamp?.release();

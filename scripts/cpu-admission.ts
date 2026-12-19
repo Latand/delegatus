@@ -468,6 +468,31 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       return samePool(env("LLV_GATE_LOCK_DIR"), true);
     });
   };
+  // A top-level wrapper offers its command to the gate runner before it takes
+  // any local admission step, in every release that has a runner client. While
+  // its own sibling client is still running it holds no ticket and no slot
+  // here; if the runner declines, the wrapper queues like any other entrant.
+  const routedToRunner = (base: string, argv: string[]) => {
+    try {
+      const client = fs.realpathSync(path.resolve(readCwd(base)(), path.dirname(argv[1]!), "gate-runner", "client.ts"));
+      return [...childrenOf(base)].some(pid => {
+        const child = path.join(proc, pid);
+        try {
+          const fields = readStat(child);
+          if (fields[1] !== path.basename(base) || ["Z", "X", "x"].includes(fields[0]!)) return false;
+          const args = readArgv(child);
+          return isBun(args[0]) && Boolean(args[1]) && fs.realpathSync(path.resolve(readCwd(child)(), args[1]!)) === client;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+      });
+    } catch (error) {
+      // A wrapper without a runner client is judged as before.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  };
   const readCandidate = (entry: string, services: string[], inspectService = false) => {
     const base = path.join(proc, entry);
     try {
@@ -478,6 +503,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       if (["Z", "X", "x"].includes(fields[0]!)) return false;
       const identity = `${entry}:${fields[19]}`;
       if (waiting.has(identity) || (script === "gate-slot.sh" && argv[2] !== "--in-cpu-scope" && owner.startIdentity === identity)) return false;
+      if (script === "gate-slot.sh" && argv[2] !== "--in-cpu-scope" && routedToRunner(base, argv)) return false;
       if (script === "owned-runner.ts" && argv[2] === "--service") {
         if (!inspectService) { services.push(entry); return false; }
         // The user manager's supervisor has a clean environment. Its private
