@@ -2649,7 +2649,8 @@ test("full and summary rows explain admission from scoped evidence without savin
       });
     const hints = full.map(row => row.integrationHint);
     expect(filesReadSummary([], full).pipelines.map(row => row.integrationHint)).toEqual(hints);
-    expect(calls).toBe(1);
+    /* The setting is read once, and not at all when no lane gets a hint. */
+    expect(calls).toBe(hints.some(Boolean) ? 1 : 0);
     expect(lanes.every(row => !row.integrationHint && !row.merge)).toBe(true);
     return hints.map(hint => hint?.reason);
   };
@@ -2724,6 +2725,9 @@ test("an abandoned batch reservation stops holding lane creation and the queue a
   expect((await createPipelineWithDelivery(draft("creation-after"), target)).delivery?.disposition).toBe("owner");
   /* Past the lease the merger can no longer record an intent, so it never sends its merge. */
   expect(await markBatchLandingIntent("creation-abandoned", REPO)).toBe("Batch landing admission lease expired");
+
+  /* The rest runs on the frozen clock, which is earlier than these real-clock leases. */
+  await releaseBatchLanding("creation-abandoned", REPO);
 
   /* The queue: a merger recorded its intent and stopped. */
   savePipelines([completedLane("batch-held")]);
