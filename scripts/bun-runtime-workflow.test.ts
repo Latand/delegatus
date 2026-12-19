@@ -46,6 +46,12 @@ test("dispatch preserves both runtime verification processes", () => {
   expect(scripts).toContain('npm pack --pack-destination "$RUNNER_TEMP"');
 });
 
+test("the runtime build can reuse a matching compiler cache and has no fallback across source changes", () => {
+  const cache = steps.find(step => step.with?.path === ".next/cache")?.with;
+  expect(cache?.key).toContain("hashFiles('src/**'");
+  expect(cache?.["restore-keys"]).toBeUndefined();
+});
+
 test("no step can fail without failing the job", () => {
   for (const step of steps) {
     expect(step["continue-on-error"]).toBeUndefined();

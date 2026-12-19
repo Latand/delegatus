@@ -47,6 +47,7 @@ import { captureSeatAuthCredentialBaselineAsync } from "@/lib/accounts/seatAuthC
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
+import { saveSeatText } from "./seatText";
 import { automaticReplacementHold } from "./seatTurnFence";
 import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON, type SeatTransitionBlocker } from "./seatRecords";
 export type { SeatTransitionBlocker } from "./seatRecords";
@@ -1800,8 +1801,6 @@ function readablePredecessor(
   return null;
 }
 
-const HANDOFF_NOTES_CAP = 2_000;
-
 /**
  * THE shared entry point for `POST /api/orchestrator/rotate` (#1402).
  *
@@ -2058,7 +2057,7 @@ async function runOrchestratorRotation(
      they are not: the handover named that stillborn link anyway, and the
      successor's one instruction was to read a transcript that does not exist. */
   const readable = readablePredecessor(project, incumbent, dependencies);
-  const notes = text(rawBody.handoffNotes).slice(0, HANDOFF_NOTES_CAP);
+  const notes = typeof rawBody.handoffNotes === "string" ? rawBody.handoffNotes : "";
   const handoff: HandoffParts = {
     header: [
       isLegatusProject(project)
@@ -2074,6 +2073,12 @@ async function runOrchestratorRotation(
           `No conversation in this seat's lineage holds readable turns — the seat you are replacing has none, and neither does any predecessor on record. There is no handover transcript to read: reconstruct state from the board maintenance report and from the notes in this mandate, and do not go looking for the predecessor's transcript file.`,
         ]),
     ],
+    compactHeader: [
+      `You replace ${incumbent.conversationId} for ${project}. Its manager authority is revoked.`,
+      readable
+        ? `Read the last available predecessor before acting via ${predecessorReadCall(readable.conversationId)}. Follow cursors with fresh keys. Never open the transcript file.`
+        : "No predecessor has readable turns. Reconstruct state from the board and these notes.",
+    ],
     tasks: isLegatusProject(project) ? "Resume the installation agenda with the current project seats." : HANDOFF_BOARD_REPORT_POINTER,
     notes: notes || null,
   };
@@ -2088,9 +2093,8 @@ async function runOrchestratorRotation(
   const promptVersion = !legatus && (!requested || core === ORCHESTRATOR_SYSTEM_PROMPT)
     ? ORCHESTRATOR_PROMPT_VERSION
     : null;
-  /* Awaited ONLY when there is something to summarize. A rotation with nothing
-     to compact must reach its durable `begin` with no await point, which is
-     what serializes it against a concurrent designation for the same project. */
+  // Inline rotations without history still compose synchronously. Both
+  // summarization and file publication precede the incumbent epoch fence.
   const composition = composeRotationMandate({
     project,
     clientRequestId,
@@ -2102,6 +2106,10 @@ async function runOrchestratorRotation(
     autonomousAdmissionHeld: admission?.autonomous || triggeredBy?.kind === "agent" ? () => !!activeDrain() : undefined,
   }, dependencies);
   const composed = composition instanceof Promise ? await composition : composition;
+  if (composed.kind === "composed" && composed.handoff?.notesTruncatedTo != null) {
+    // Publish before the seat intent, then recheck the epoch after this await.
+    await saveSeatText(project, notes);
+  }
   const rotatedFrom = {
     conversationId: incumbent.conversationId,
     path: predecessor?.path ?? incumbent.path,
@@ -2292,6 +2300,7 @@ function renderRotationMandate(
   const overhead = launchOverheadBytes("spawn", input.roleParams);
   const roles = loadRoleDefinitionsOrDefaults();
   const composed = composeSuccessorMandate({
+    project: input.project,
     core,
     history,
     handoff: input.handoff,

@@ -31,7 +31,7 @@ const START = Date.parse("2026-01-01T00:00:00Z");
 let transport: InstanceType<typeof FakeBotTransport>;
 let service: InstanceType<typeof TelegramBotService>;
 let clock: number;
-let photo: Uint8Array;
+let photo: Uint8Array<ArrayBuffer>;
 const logged: string[] = [];
 const originalConsole = { log: console.log, warn: console.warn, error: console.error, info: console.info };
 
@@ -56,7 +56,7 @@ beforeEach(async () => {
   });
   setTelegramBotServiceForTests(service);
   installCache();
-  photo = new Uint8Array(await sharp({ create: { width: 160, height: 160, channels: 3, background: { r: 40, g: 120, b: 200 } } }).jpeg().toBuffer());
+  photo = Uint8Array.from(await sharp({ create: { width: 160, height: 160, channels: 3, background: { r: 40, g: 120, b: 200 } } }).jpeg().toBuffer());
   transport.script("getMe", ok({ id: BOT_ID, is_bot: true, first_name: "Report Bot", username: "report_test_bot" }));
   await service.connect(TOKEN);
   await service.stopPoller();
