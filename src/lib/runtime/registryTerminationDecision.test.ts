@@ -75,6 +75,7 @@ for (const [caller, recordedCaller] of [["adoption", "claude-adoption"], ["demot
     expect(processIdentityStatus(s.child)).toBe("alive");
     // Terminal cleanup requires a proven-dead root; a row label cannot retire live work.
     s.registry.recordStructuredTerminationSurvivors(key, s.native, [s.child]);
+    fs.writeFileSync(path.join(s.directory, "contained"), "collected agent scope");
     const successor = s.launch(`${caller}-held`);
     const output = collect(successor.stdout!);
     const error = collect(successor.stderr!);
@@ -152,10 +153,14 @@ test("a descendant of a proven-dead Claude host is still stopped with its refusa
   signalFixtureIdentity(s.native, "SIGKILL");
   await until(() => processIdentityStatus(s.native) === "dead");
   s.registry.recordStructuredTerminationSurvivors(key, s.native, [s.child]);
+  // Automatic retirement needs whole-tree custody: a collected agent scope.
+  const row = s.registry.hostEntry(key)!;
+  s.registry.upsert({ ...row, structuredHost: { ...row.structuredHost!,
+    scope: { unit: "delegatus-agent-planned-succession.scope", bootEpoch: s.native.bootEpoch ?? null } } });
   const decision: StructuredHostClaimDecision = { refusal: null };
   expect(s.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true, decision })).toBeNull();
   expect(decision.refusal).toBe("termination-survivors");
-  expect(await stopTerminalStructuredOrphan(s.registry, key, {}, decision)).toBe(true);
+  expect(await stopTerminalStructuredOrphan(s.registry, key, { scopeLoadState: async () => "not-found" }, decision)).toBe(true);
   expect(processIdentityStatus(s.child)).toBe("dead");
   const records = fs.readFileSync(path.join(s.directory, "host-termination-journal.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(records.findLast(record => record.event === "captured").decision).toMatchObject({
@@ -189,6 +194,7 @@ test("malformed persisted row values produce a bounded decision and complete ado
   raw.entries["claude:planned-succession"].claimEpoch = { payload };
   raw.entries["claude:planned-succession"].status = payload;
   fs.writeFileSync(filename, JSON.stringify(raw));
+  fs.writeFileSync(path.join(s.directory, "contained"), "collected agent scope");
   const successor = s.launch("adoption");
   const output = collect(successor.stdout!);
   const error = collect(successor.stderr!);

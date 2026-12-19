@@ -1,4 +1,5 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
+import { structuredResumeClaimRefusal, structuredTerminationUnverified } from "@/lib/agent/registry";
 import fs from "node:fs";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
@@ -1121,8 +1122,9 @@ async function endRecordedStructuredTree(
   const engine = key.engine;
   if (engine !== "claude" && engine !== "codex" && engine !== "copilot" && engine !== "antigravity") return false;
   const root: ProcessIdentity = { pid: processIdentity.pid, startIdentity, bootEpoch };
-  const targetScope = recordedAgentScope(startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost);
-  const recordedDomain = startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost?.signalDomain;
+  const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const targetScope = recordedAgentScope(entry?.structuredHost);
+  const recordedDomain = entry?.structuredHost?.signalDomain;
   const domainProcesses = recordedDomain ? verifiedSignalDomainProcesses(recordedDomain) : [];
   if (!domainProcesses || (recordedDomain && !sameRecordedProcessIdentity(recordedDomain.native, root))) return false;
   /* Background commands the agent's transcript still holds running (a
@@ -1144,6 +1146,7 @@ async function endRecordedStructuredTree(
       return { status: 409, error: "the row no longer records this process" };
     }
     if (!sameAgentScope(recordedAgentScope(current.structuredHost), targetScope)) return { status: 409, error: "agent scope target changed" };
+    if (!isDeepStrictEqual(current.structuredHost?.signalDomain, recordedDomain)) return { status: 409, error: "agent signal domain target changed" };
     if (!mayEnd(current)) return { status: 409, error: "a live writer claim owns this process" };
     return null;
   };
@@ -1300,6 +1303,7 @@ export async function stopOrphanedStructuredHost(
   }
   const custody = structuredCustodyIdentity(entry);
   const now = options.now();
+  await registry.observeOrphanRecovery(entry, now);
   const seat = orphanSeatEvidence(snapshot);
   const seatIdle = await seatStopGuard(entry, seat);
   const inFlight = await orphanedHostInFlightWork(entry, now);
@@ -1334,6 +1338,7 @@ export async function stopOrphanedStructuredHost(
     return { state: "stopped" };
   }
   const after = startupHostSnapshot(registry, key).entries[rowKey];
+  if (structuredTerminationUnverified(after)) return refused(structuredResumeClaimRefusal("termination-unverified", after));
   if (!after || !structuredHostOrphaned(after)) return { state: "not-orphaned" };
   const survivors = after.structuredTerminationSurvivors?.length ?? 0;
   return refused(survivors > 0
@@ -1468,15 +1473,11 @@ export async function demoteSkippedStructuredRegistryHosts(
         const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
         if (!current?.structuredHost || shouldAdopt(current)) return;
         if (current.structuredHost.process && processIdentityStatus(current.structuredHost.process) !== "dead") return;
-        /* A PID-only claim cannot prove ownership across reboot. Runtime and
-           transcript signals already excluded this row from adoption, so the
-           startup demotion may replace that unverifiable owner and settle the
-           retained receipt through the ordinary terminal path. */
         const claimDecision: StructuredHostClaimDecision = { refusal: null };
         let claimed = await admit(entry, () => {
           const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
           if (!latest?.structuredHost || structuredCustodyIdentity(latest) !== structuredCustodyIdentity(current) || shouldAdopt(latest)) return undefined;
-          return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, reclaimUnverifiedOwner: true, decision: claimDecision });
+          return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, decision: claimDecision });
         });
         if (claimed === undefined) return;
         if (!claimed) {
@@ -1490,7 +1491,7 @@ export async function demoteSkippedStructuredRegistryHosts(
             claimed = await admit(entry, () => {
               const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
               if (!latest?.structuredHost || structuredCustodyIdentity(latest) !== structuredCustodyIdentity(current) || shouldAdopt(latest)) return undefined;
-              return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, reclaimUnverifiedOwner: true, decision: claimDecision });
+              return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, decision: claimDecision });
             });
           }
         }

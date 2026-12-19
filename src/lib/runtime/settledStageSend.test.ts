@@ -16,12 +16,16 @@ import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migrati
 import { AgentRegistry } from "@/lib/agent/registry";
 import { buildPipeline, loadPipelines, pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import type { PipelineAttemptState, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { captureProcessIdentity } from "@/lib/processIdentity";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import type { RuntimeSnapshot } from "./contracts";
 import { DeliveryProgressStore } from "./deliveryProgress";
+import { FakeEngineHost } from "./fixtures/fakeEngineHost";
+import { recordHostStop } from "./hostExit";
+import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "./structuredMessageDelivery";
-import { recoverDeadStructuredConversation } from "./structuredRecovery";
+import { DEAD_STAGE_HOST_REASON, recoverDeadStructuredConversation } from "./structuredRecovery";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-settled-stage-send-"));
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
@@ -63,7 +67,7 @@ function stageConversation(options: { state?: PipelineAttemptState; stage?: bool
     structuredHost: { kind: "codex-app-server", endpoint: "stdio:released",
       process: { pid: 4040, startIdentity: "departed-process" }, eventCursor: 9, protocolVersion: "v2",
       writerClaimEpoch: 3, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-    claimEpoch: 3, claimOwner: "structured-host:departed-owner", pendingAction: null });
+    claimEpoch: 3, claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "previous-writer" })}`, pendingAction: null });
   if (options.stage !== false) {
     const pipeline = buildPipeline({ id: pipelineId, task: "Settled stage delivery", project: "fixture",
       repoDir: path.join(directory, "repo"), stages: [
@@ -198,6 +202,78 @@ test("a held send the runtime journal already admitted stays uncertain when its 
     expect(outcome).toBe("delivery-uncertain");
     expect(f.spawns()).toBe(0);
   } finally { f.journal.close(); f.registry.close(); }
+});
+
+test.each(["deploy-cut", "ordinary-stop"] as const)("the drain handles an active stage's original follow-up after %s", async stop => {
+  const now = new Date("2026-11-16T22:30:00Z");
+  setSystemTime(now);
+  const f = stageConversation({ state: "running" });
+  const key = { engine: "codex" as const, sessionId: f.generation.id };
+  const operationId = "active-stage-original";
+  const command = { kind: "send" as const, operationId, conversationId: f.conversation.id,
+    text: "continue the stage", idempotencyKey: operationId, policy: "queue" as const };
+  const journal = f.journal;
+  const client = {
+    snapshot: async () => journal.snapshot(),
+    readSession: async (target) => journal.readSession(target),
+    events: async (after) => journal.replay(after),
+    append: async (event) => journal.append(event),
+    appendSessionFenced: async (event) => journal.append(event),
+    command: async (request) => journal.executeOperation(request),
+    operationStatus: async (id) => journal.operationResult(id),
+    producerCursor: async (kind, prefix) => journal.producerCursor(kind, prefix),
+    effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
+    transitionOperation: async (...args) => journal.transitionOperation(...args),
+    acknowledgeTerminalProjection: async (ids) => journal.acknowledgeTerminalProjection(ids),
+  } satisfies Partial<RuntimeHostClient>;
+  const identity = captureProcessIdentity(process.pid);
+  const prior = { ...identity, startIdentity: `previous-stage-engine-${stop}` };
+  // The controller observes published hosts; this fixture never changes state.
+  const host = Object.assign(new FakeEngineHost(undefined, { ...await new FakeEngineHost().health(),
+    sessionKey: key.sessionId, pid: identity.pid, processStartIdentity: identity.startIdentity }),
+  { onStateChange: () => () => {} });
+  let recoveries = 0;
+  const dependencies = {
+    registry: f.registry, client: client as RuntimeHostClient, progress: f.progress,
+    settlementSweepMs: 0, watchdogIntervalMs: 0, hostlessSettleIntervalMs: 0,
+    recover: async (request: Parameters<typeof recoverDeadStructuredConversation>[0]) => {
+      expect(request.operationId).toBe(operationId);
+      recoveries++;
+      const successor = f.registry.claimStructuredHost(key, identity, { allowUnhosted: true })!;
+      f.registry.setStructuredHostClaimed(key, { ...successor.structuredHost!, process: identity }, "idle",
+        successor.claimOwner!, successor.claimEpoch);
+      await publishStructuredDeliveryHost({ key, host, writerEpoch: successor.claimEpoch });
+      return { conversationId: f.conversation.id, path: f.artifactPath, spawned: true, target: null };
+    },
+  };
+  try {
+    const entry = f.registry.hostEntry(key)!;
+    f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: prior } });
+    // The stop is recorded the way the Viewer records it, against the exact process.
+    recordHostStop(prior, "SIGTERM", stop);
+    /* The follow-up was admitted while the stage host still served; the stop
+       then recorded that host dead before any drain read the operation. */
+    const sessionStatus = (status: "hosted" | "dead") => journal.append({ scope: `session:${f.conversation.id}`, kind: "session-status", payload: {
+      conversationId: f.conversation.id, sessionKey: key, hostKind: "codex-app-server", host: status,
+      turn: "idle", provenance: "structured", artifactPath: f.artifactPath,
+      capabilities: { steer: true, structuredAttention: true },
+    } });
+    sessionStatus("hosted");
+    expect(journal.executeOperation(command).receipt.status).toBe("queued");
+    sessionStatus("dead");
+    expect(f.registry.hostEntry(key)?.orphanRecovery).toBeUndefined();
+    await bindStructuredDeliveryQueue([], dependencies);
+    expect(journal.operationResult(operationId)?.receipt).toMatchObject(stop === "deploy-cut"
+      ? { operationId, status: "delivered" }
+      : { operationId, status: "failed", reason: DEAD_STAGE_HOST_REASON });
+    expect(journal.executeOperation(command).replayed).toBeTrue();
+    await bindStructuredDeliveryQueue([], dependencies);
+    expect(recoveries).toBe(stop === "deploy-cut" ? 1 : 0);
+    expect(host.ledger.writes.map(write => write.id)).toEqual(stop === "deploy-cut" ? [operationId] : []);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: null });
+    journal.close(); f.registry.close(); setSystemTime();
+  }
 });
 
 test("the migration sweep calls only a reservation older than the serving process upgrade-era", async () => {

@@ -85,8 +85,15 @@ export function bootEpochProvesExit(previous: string | null | undefined, current
   if (!previous || !current || previous === current) return false;
   const priorLinux = /^linux:([^:]+):pidns:(.+)$/.exec(previous);
   const currentLinux = /^linux:([^:]+):pidns:(.+)$/.exec(current);
-  if (priorLinux && currentLinux && priorLinux[1] === currentLinux[1]) return false;
+  if (priorLinux) return !!currentLinux && priorLinux[1] !== currentLinux[1];
   return true;
+}
+
+/** Kernel-wide boot identity, independent of the namespace used to record PIDs. */
+export function kernelBootIdentity(epoch: string | null | undefined): string | null {
+  const linux = /^(linux:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):pidns:pid:\[\d+\]$/.exec(epoch ?? "");
+  if (linux) return linux[1]!;
+  return /^darwin:\d+:\d+$/.test(epoch ?? "") ? epoch! : null;
 }
 
 const defaultProbe: ProcessIdentityProbe = {
@@ -117,16 +124,21 @@ export function processIdentityStatus(
   probe: ProcessIdentityProbe = defaultProbe,
 ): ProcessIdentityStatus {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return "dead";
+  const currentBootEpoch = probe.bootEpoch();
+  if (identity.bootEpoch && currentBootEpoch && identity.bootEpoch !== currentBootEpoch) {
+    return bootEpochProvesExit(identity.bootEpoch, currentBootEpoch) ? "dead" : "unverified";
+  }
+  // Without a current namespace, a local PID lookup cannot disprove a
+  // Linux identity recorded in a known namespace.
+  if (!currentBootEpoch && identity.bootEpoch?.startsWith("linux:")) return "unverified";
   if (!probe.pidAlive(identity.pid)) return "dead";
   const currentStartIdentity = probe.processIdentity(identity.pid);
   if (identity.startIdentity === null || currentStartIdentity === null) return "unverified";
   if (currentStartIdentity !== identity.startIdentity) return "dead";
-  const currentBootEpoch = probe.bootEpoch();
   if (typeof identity.bootEpoch !== "string" || !identity.bootEpoch || currentBootEpoch === null) {
     return "unverified";
   }
-  if (currentBootEpoch === identity.bootEpoch) return "alive";
-  return bootEpochProvesExit(identity.bootEpoch, currentBootEpoch) ? "dead" : "unverified";
+  return "alive";
 }
 
 /** Whether an identity can still own a fence. Unknown evidence blocks takeover;
@@ -152,6 +164,7 @@ export function processIdentityMayRun(
   probe: ProcessIdentityProbe = defaultProbe,
 ): boolean {
   if (processIdentityStatus(identity, probe) === "dead") return false;
+  if (identity.bootEpoch?.startsWith("linux:") && identity.bootEpoch !== probe.bootEpoch()) return true;
   return !probe.processExited?.(identity.pid);
 }
 

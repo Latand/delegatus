@@ -3,7 +3,9 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
+import { spawn, spawnSync } from "node:child_process";
 import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
 
 /* Isolated state only: this suite writes real registry files and a real runtime
@@ -853,6 +855,88 @@ test("a dropped send settles as failed, and the fence stops the queue from deliv
   } finally {
     active.close();
   }
+});
+
+test.each(["orphan", "deploy", "handoff", "before-journal"] as const)("a queued send survives the %s stop and reaches the replacement host once", async mode => {
+  const started = Date.parse("2026-11-18T12:00:00Z");
+  let now = started;
+  setSystemTime(now);
+  const active = fixture(mode + "-queued-send", { engine: "claude", sqlite: true, now: () => now });
+  const native = ownFixtureTree(spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+  const key = { engine: "claude" as const, sessionId: active.generationId };
+  const entry = active.registry.hostEntry(key)!;
+  const { stopOrphanedStructuredHost } = await import("./registry");
+  const { ORPHANED_HOST_IN_FLIGHT_GRACE_MS: graceMs } = await import("./orphanedHost");
+  const stop = () => stopOrphanedStructuredHost(active.registry, key, {
+    admittedAt: new Date(started).toISOString(), now: () => now, graceMs, refusedHoldMs: 1000,
+  }, { graceMs: 100, deadlineMs: 3_000, stopScope: async (_scope, options) => { options.authorize(); } });
+  try {
+    const identity = captureProcessIdentity(native.pid!);
+    active.registry.upsert({ ...entry,
+      claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "predecessor" })}`,
+      structuredHost: { ...entry.structuredHost!, process: identity, activeTurnRef: "open",
+        ...(mode === "orphan" ? { scope: { unit: "delegatus-agent-settlement-fixture.scope", bootEpoch: identity.bootEpoch ?? null } } : {}) },
+    });
+    const text = "continue the queued work";
+    const clientMessageId = "accepted-before-stop";
+    const operationId = "op_accepted-before-stop";
+    let abandoned: ReturnType<typeof acceptSend>;
+    if (mode === "before-journal") {
+      /* An unclaimed reservation blocks every later claim for its generation
+         (#1709), so the send left to expire is admitted ahead of it here. */
+      abandoned = acceptSend(active, { clientMessageId: "bounded-wait" });
+      active.registry.holdDelivery(active.conversationId, text, clientMessageId, "text", [], null,
+        { operationId, kind: "send", policy: "queue" });
+      expect(active.journal.operationResult(operationId)).toBeNull();
+    } else {
+      acceptSend(active, { operationId, clientMessageId, text });
+      abandoned = acceptSend(active, { clientMessageId: "bounded-wait" });
+    }
+    now += mode === "deploy" ? 1 : SETTLEMENT_WINDOW_MS + 1;
+    const observed = now;
+    const ports = { registry: active.registry, client: active.client, now: () => now };
+    if (mode === "orphan") {
+      expect(await stop()).toMatchObject({ state: "grace", until: observed + graceMs });
+      expect((await resolveSendReceipt(operationId, ports))?.state).toBe("in-flight");
+      now += graceMs;
+      expect(await stop()).toEqual({ state: "stopped" });
+    } else {
+      if (mode === "handoff") expect(active.registry.markStructuredHostHandoff(key, identity)).toBe(true);
+      else {
+        const { recordHostStop } = await import("./hostExit");
+        recordHostStop(identity, "SIGTERM", "deploy-cut");
+      }
+      await stopFixtureTree(native);
+      expect(active.registry.hostEntry(key)?.orphanRecovery).toBeUndefined();
+      expect((await resolveSendReceipt(operationId, ports))?.state).toBe("in-flight");
+      if (mode === "before-journal") expect(active.journal.operationResult(operationId)).toBeNull();
+      else expect(active.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    }
+    expect(active.registry.hostEntry(key)?.orphanRecovery).toEqual({ claimEpoch: entry.claimEpoch, observedAt: observed, stopped: true });
+    expect((await settleDueSends(ports)).settled).toEqual([]);
+
+    const successor = captureProcessIdentity(process.pid);
+    const claimed = active.registry.claimStructuredHost(key, successor, { allowUnhosted: true,
+      setupHost: { ...entry.structuredHost!, process: null, activeTurnRef: null } });
+    expect(claimed?.claimEpoch).toBe(entry.claimEpoch + 1);
+    expect(active.registry.setStructuredHostClaimed(key, { ...claimed!.structuredHost!, process: successor,
+      activeTurnRef: null }, "idle", claimed!.claimOwner!, claimed!.claimEpoch)).toBeTruthy();
+    const { host, received } = recordingHost(active.generationId);
+    if (mode === "before-journal") {
+      const reservation = Object.values(active.registry.deliverySnapshotForOperation(operationId).heldDeliveries)[0]!;
+      expect(active.registry.beginDeliveryAttempt(reservation.id, active.generationId)).toBeTruthy();
+      active.journal.executeOperation({ kind: "send", operationId, conversationId: active.conversationId,
+        idempotencyKey: clientMessageId, text, policy: "queue" });
+    }
+    const port = stalePortFor(active, operationId, clientMessageId, text);
+    await new StructuredDeliveryQueue(port, () => host).drain();
+    expect((await resolveSendReceipt(operationId, ports))?.state).toBe("delivered");
+    await new StructuredDeliveryQueue(port, () => host).drain();
+    expect(received).toEqual([text]);
+
+    now = observed + SETTLEMENT_WINDOW_MS;
+    expect((await resolveSendReceipt(abandoned.operationId, ports))?.state).toBe("failed");
+  } finally { setSystemTime(); await stopFixtureTree(native); active.registry.close(); active.close(); }
 });
 
 test("a seat send waits across engine exit and settles once on the replacement", async () => {

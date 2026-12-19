@@ -74,7 +74,7 @@ export function nativeWaitOwnerRuntimeFlags(): string[] {
 /** A stdio engine retains its native PID, process group and pipes. Wait
  * ownership stays outside that group, so signals leave its durable writer alive. */
 export function spawnNativeWaitOwner(command: string, args: string[], options: SpawnOptionsWithoutStdio): ChildProcessWithoutNullStreams & {
-  spawnReady: Promise<void>; retainExit(enabled: boolean): void; abortLaunch(): Promise<void>;
+  waiterIdentity: ProcessIdentity; spawnReady: Promise<void>; retainExit(enabled: boolean): void; abortLaunch(): Promise<void>;
 } {
   // Engine scratch may be reclaimed before the native process exits. Keep
   // its wait binding with host evidence until the waiter itself removes it.
@@ -185,6 +185,7 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
     fs.rmSync(directory, { recursive: true, force: true });
   };
   return new Proxy(waiter, { get(target, key) {
+    if (key === "waiterIdentity") return waiterIdentity;
     if (key === "spawnReady") return spawnReady;
     if (key === "retainExit") return retainExit;
     if (key === "abortLaunch") return abortLaunch;

@@ -10,12 +10,13 @@ import { AgentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { loadTasks } from "@/lib/tasks/store";
-import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
+import { fixtureReport, ownFixtureTree, stopFixtureIdentity, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 
 import { recordedScopeProcess } from "./agentScope";
 import type { RuntimeHostClient } from "./client";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
-import { ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
+import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
+import { stopOrphanedStructuredHost, stopTerminalStructuredOrphan } from "./registry";
 import { surfaceOrphanedHosts } from "./orphanedHostAlarm";
 import { startupRowRetries } from "./startupRowRetries";
 import { StructuredDeliveryQueue, type StructuredDeliveryEffect } from "./structuredDeliveryQueue";
@@ -39,7 +40,8 @@ async function ended(): Promise<ProcessIdentity> {
   return identity;
 }
 
-function orphanRow(name: string, engine: ProcessIdentity, owner: ProcessIdentity, pendingAction: AgentRegistryEntry["pendingAction"] = null) {
+function orphanRow(name: string, engine: ProcessIdentity, owner: ProcessIdentity,
+  pendingAction: AgentRegistryEntry["pendingAction"] = null, contained = false) {
   const directory = fs.mkdtempSync(path.join(sandbox, `${name}-`));
   const sessionId = crypto.randomUUID();
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -51,14 +53,16 @@ function orphanRow(name: string, engine: ProcessIdentity, owner: ProcessIdentity
     key, artifactPath, cwd: directory, accountId: "default", launchProfile: emptyLaunchProfile({ cwd: directory }),
     status: "idle", host: null, claimEpoch: 1, claimOwner: `structured-host:${JSON.stringify(owner)}`, pendingAction,
     structuredHost: { kind: "claude-broker", endpoint: "stdio:orphaned", process: engine, eventCursor: 5, protocolVersion: "fixture",
-      writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+      writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+      ...(contained ? { scope: { unit: "delegatus-agent-orphan-fixture.scope", bootEpoch: engine.bootEpoch ?? null } } : {}) },
   });
   let spawns = 0;
   const recover = (request: { operationId?: string; admittedAt?: string }) => recoverDeadStructuredConversation({
     path: artifactPath, conversationId: conversation.id, ...request,
   }, {
     registry, client: {} as RuntimeHostClient, transportAvailable: () => true, park: () => null,
-    orphanStop: { graceMs: 200, deadlineMs: 3_000 },
+    orphanStop: { graceMs: 200, deadlineMs: 3_000,
+      ...(contained ? { stopScope: async (_scope, options) => { options.authorize(); } } : {}) },
     resolveAccount: () => ({ engine: "claude", accountId: "default", kind: "legacy", home: directory, transcriptRoot: directory, env: { NODE_ENV: "test" } }),
     spawn: async input => {
       spawns += 1;
@@ -91,8 +95,74 @@ function sendQueue(row: ReturnType<typeof orphanRow>, admittedAt: string) {
     transition: async (_operationId, next, details) => { transitions.push([next, details?.reason]); status = next; },
   }, () => (row.spawns() > 0 ? resumed : null), undefined, () => {}, async (_conversationId, admission) =>
     (await row.recover({ operationId: admission?.operationId, admittedAt: admission?.admittedAt }))?.spawned === true);
-  return { queue, transitions, status: () => status };
+  return { queue, transitions, writes: resumed.ledger.writes, status: () => status };
 }
+
+test("the first message after handover waits for the open turn, resumes once and reaches the replacement", async () => {
+  const engine = child();
+  const identity = captureProcessIdentity(engine.pid!);
+  const row = orphanRow("open-turn", identity, await ended(), null, true);
+  const now = Date.parse("2026-11-18T12:00:00Z");
+  setSystemTime(now);
+  try {
+    const entry = row.registry.hostEntry(row.key)!;
+    row.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, activeTurnRef: "interrupted" } });
+    const send = sendQueue(row, new Date(now).toISOString());
+    await send.queue.drain();
+    expect(send.status()).toBe("queued");
+    expect(row.spawns()).toBe(0);
+    setSystemTime(now + ORPHANED_HOST_IN_FLIGHT_GRACE_MS);
+    await send.queue.drain();
+    await send.queue.drain();
+    expect(processIdentityStatus(identity)).toBe("dead");
+    expect(send.status()).toBe("delivered");
+    expect(send.writes.map(write => write.text)).toEqual(["the merge gate finished"]);
+    expect(row.spawns()).toBe(1);
+  } finally { row.registry.close(); await stopFixtureTree(engine); }
+});
+
+test.skipIf(process.platform === "win32").each(["delivery", "terminal"] as const)(
+  "the published orphan's shutdown child keeps a successor claim fenced during %s recovery", async mode => {
+  const marker = path.join(sandbox, `orphan-shutdown-child-${mode}.json`);
+  const identityModule = path.resolve("src/lib/processIdentity.ts");
+  const engine = ownFixtureTree(spawn(process.execPath, ["-e", `
+    import fs from "node:fs";
+    import { captureProcessIdentity } from ${JSON.stringify(identityModule)};
+    process.on("SIGTERM", () => {
+      const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 15000)"],
+        { detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify(captureProcessIdentity(child.pid)));
+      process.exit(0);
+    });
+    console.log(JSON.stringify({ ready: true }));
+    setInterval(() => {}, 1000);
+  `], { detached: true, stdio: ["ignore", "pipe", "pipe"] }));
+  const identity = captureProcessIdentity(engine.pid!);
+  const row = orphanRow("shutdown-child", identity, await ended());
+  try {
+    await fixtureReport(engine, "shutdown-child engine", []);
+    const timing = { graceMs: 1_000, deadlineMs: 3_000 };
+    if (mode === "delivery") {
+      expect(await stopOrphanedStructuredHost(row.registry, row.key, {
+        admittedAt: null, now: Date.now, graceMs: 0, refusedHoldMs: 1_000,
+      }, timing)).toMatchObject({ state: "refused", detail: expect.stringContaining("uncontained") });
+    } else {
+      row.registry.upsert({ ...row.registry.hostEntry(row.key)!, status: "dead" });
+      expect(await stopTerminalStructuredOrphan(row.registry, row.key, timing)).toBeFalse();
+    }
+    const descendant: ProcessIdentity = JSON.parse(fs.readFileSync(marker, "utf8"));
+    expect(processIdentityStatus(identity)).toBe("dead");
+    expect(processIdentityStatus(descendant)).toBe("alive");
+    const decision: import("@/lib/agent/registry").StructuredHostClaimDecision = { refusal: null };
+    expect(row.registry.claimStructuredHost(row.key, captureProcessIdentity(process.pid), { allowUnhosted: true, decision })).toBeNull();
+    expect(decision.refusal).toBe("termination-unverified");
+    expect(row.registry.hostEntry(row.key)).toMatchObject({ claimEpoch: 1, structuredTerminationUncontained: identity });
+  } finally {
+    row.registry.close();
+    await stopFixtureTree(engine);
+    if (fs.existsSync(marker)) await stopFixtureIdentity(JSON.parse(fs.readFileSync(marker, "utf8")));
+  }
+});
 
 /* The engine's start identity cannot be read, so no signal can be fenced to
    it and its stop is refused. The send used to fail within milliseconds as
@@ -141,7 +211,7 @@ test("a send to an orphan whose stop is refused stays held for its bound, then f
 test("a send held behind a pending action resumes the orphan once the action ends", async () => {
   const engine = child();
   const engineIdentity = captureProcessIdentity(engine.pid!);
-  const row = orphanRow("pending", engineIdentity, await ended(), "spawn");
+  const row = orphanRow("pending", engineIdentity, await ended(), "spawn", true);
   const send = sendQueue(row, new Date().toISOString());
   try {
     await send.queue.drain();
@@ -167,7 +237,7 @@ test("a send held behind a pending action resumes the orphan once the action end
 test("an alarmed orphan that a send stops and resumes has its card closed without another startup pass", async () => {
   const engine = child();
   const engineIdentity = captureProcessIdentity(engine.pid!);
-  const row = orphanRow("closed-by-send", engineIdentity, await ended());
+  const row = orphanRow("closed-by-send", engineIdentity, await ended(), null, true);
   try {
     await surfaceOrphanedHosts({ registry: row.registry, rows: [{ key: row.key }], adopted: new Set(),
       retry: key => startupRowRetries(row.registry).get(key), sweepAbsent: true, assertActive: () => {} });
