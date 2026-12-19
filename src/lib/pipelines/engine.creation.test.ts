@@ -1,6 +1,7 @@
 import { startAutoAndSettle } from "./engineEnvironment.fixture";
 import { expect, spyOn, test, crypto, spawn, spawnSync, fs, os, path, monitorEventLoopDelay, Database, laneMovedAt, activeDrain, DRAIN_LEASE_MS, initialAuto, writeAuto, initialCheck, SelfUpdateService, idleCheck, idleUpdate, stoppedProcess, endRestartGate, restartGateFile, realExec, engineModule, adoptAttempt, defaultPipelinePorts, ensureTaskPipelineForAssignment, pipelineAttemptTargetForSource, setPipelineDismissal, tickPipelines, AgentRegistry, setAgentRegistryForTests, rawCreatePipelineFromRequest, createPipelineFromRequest, loadPipelines, savePipelines, pipelineIdentity, saveTasks, loadTasks, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, finishReported, realWorktreeLane, create, boardTask, FETCHED_SHA, slowRemote, provisionRetryClock, DNS_FAILURE, realProvisioningRepo } from "./engine.fixture";
 import type { ServiceDeps, Snapshot, LauncherRecord, PipelinePorts, BoardTask, Pipeline } from "./engine.fixture";
+import type { ProvisionExecPort } from "./git";
 
 test.each([[true, "master", false], [false, "master", false], [false, "master", true], [false, "heads/master", true]] as const)("a remote-less creation defaults to its checked-out branch (draft %s, branch %s, tag %s)", async (draft, branch, tag) => {
   savePipelines([]);
@@ -2052,6 +2053,18 @@ test("a failed attempt that already created the branch and worktree is adopted b
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 10_000);
 
+/** The production port, with the sixty-second checkout bound cut to half a
+    second. The bound is the port's own deadline, which kills the add's whole
+    process group as production does. A `timeout` wrapper kills only Git where
+    `timeout` is uutils coreutils (Ubuntu 26.04, the hosted CI image): the slow
+    smudge filter then outlives the kill and holds the output pipe open, so the
+    add never returns inside the test's own bound. */
+function halfSecondCheckoutBound(realProvisionExec: ProvisionExecPort): ProvisionExecPort {
+  return async (command, args, cwd, signal, options) => args[0] === "worktree" && args[1] === "add"
+    ? realProvisionExec(command, args, cwd, signal, { ...options, timeoutMs: 500 })
+    : realProvisionExec(command, args, cwd, signal);
+}
+
 test("a checkout killed at its bound is finished by the retry instead of parking on its initialization lock (#2176)", async () => {
   savePipelines([]);
   const { root, repo, git, realExec } = await realProvisioningRepo("killed-checkout");
@@ -2069,10 +2082,7 @@ test("a checkout killed at its bound is finished by the retry instead of parking
     const { advance, retryDelay } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
-    // The production port, with the sixty-second checkout bound cut to half a second.
-    h.ports.provisionExec = async (command, args, cwd, signal) => args[0] === "worktree" && args[1] === "add"
-      ? realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal)
-      : realProvisionExec(command, args, cwd, signal);
+    h.ports.provisionExec = halfSecondCheckoutBound(realProvisionExec);
     const created = await createPipelineFromRequest({ task: "Loaded host", repoDir: repo, baseRef: base, stages: RUN_STAGES as never, publication: "internal" }, h.ports);
     const lane = created.pipeline!;
 
@@ -2114,9 +2124,7 @@ test("interrupted checkout recovery preserves an untracked directory that blocks
     const { advance, retryDelay } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
-    h.ports.provisionExec = async (command, args, cwd, signal) => args[0] === "worktree" && args[1] === "add"
-      ? realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal)
-      : realProvisionExec(command, args, cwd, signal);
+    h.ports.provisionExec = halfSecondCheckoutBound(realProvisionExec);
     const created = await createPipelineFromRequest({ task: "Collision recovery", repoDir: repo, baseRef: base, stages: RUN_STAGES as never, publication: "internal" }, h.ports);
     const lane = created.pipeline!;
     await tickPipelines([], h.ports);
@@ -2156,9 +2164,7 @@ test("interrupted checkout recovery parks before overwriting a tracked edit", as
     const { advance } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
-    h.ports.provisionExec = async (command, args, cwd, signal) => args[0] === "worktree" && args[1] === "add"
-      ? realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal)
-      : realProvisionExec(command, args, cwd, signal);
+    h.ports.provisionExec = halfSecondCheckoutBound(realProvisionExec);
     const created = await createPipelineFromRequest({ task: "Edit recovery", repoDir: repo, baseRef: base, stages: RUN_STAGES as never, publication: "internal" }, h.ports);
     const lane = created.pipeline!;
     await tickPipelines([], h.ports);
