@@ -163,6 +163,25 @@ const defaultClock: CodexAppServerClock = {
   clearTimeout: (timer) => clearTimeout(timer),
 };
 
+/* A short-lived process that starts app-servers (the quota worker) can exit
+   while a probe still waits: the client's own shutdown runs only when the probe
+   settles, and the detached group outlives its starter. Such a process opts in,
+   and every group it started and has not yet killed is ended as it exits. */
+const exitReapedAppServers = new Set<CodexAppServerChild>();
+let reapAppServersOnExit = false;
+
+export function reapCodexAppServersOnExit(): void {
+  if (reapAppServersOnExit) return;
+  reapAppServersOnExit = true;
+  process.on("exit", reapLiveCodexAppServers);
+}
+
+/** Synchronously SIGKILLs every app-server group this process still owns. */
+export function reapLiveCodexAppServers(): void {
+  for (const child of exitReapedAppServers) signalDetachedProcessGroup(child, "SIGKILL");
+  exitReapedAppServers.clear();
+}
+
 export function codexAppServerEnvironment(home: string): NodeJS.ProcessEnv {
   return { ...withoutUnsupportedApiCredentials(process.env), CODEX_HOME: home };
 }
@@ -285,6 +304,7 @@ export class CodexAppServerClient {
     private readonly maxStdoutBufferBytes: number,
     private readonly signalProcess: ProcessSignal,
   ) {
+    if (reapAppServersOnExit) exitReapedAppServers.add(child);
     child.stdout.on("data", (chunk: Buffer | string) => this.acceptStdout(typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk)));
     child.stderr?.on("data", (chunk: Buffer | string) => {
       this.stderrTail = redactAppServerDetail((this.stderrTail + String(chunk)).slice(-2_000));
@@ -665,6 +685,7 @@ export class CodexAppServerClient {
     if (!this.shutdownTimer) {
       this.shutdownTimer = this.clock.setTimeout(() => {
         this.shutdownTimer = null;
+        exitReapedAppServers.delete(this.child);
         if (this.reaped) signalProcessGroup(this.child.pid, "SIGKILL", this.signalProcess);
         else signalDetachedProcessGroup(this.child, "SIGKILL", this.signalProcess);
       }, this.shutdownGraceMs);

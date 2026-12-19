@@ -289,6 +289,8 @@ export function probeTimeout(timeoutMs: number): Promise<never> {
   });
 }
 
+export interface QuotaRefreshResult { committed: boolean; failedAccounts: number }
+
 export class QuotaController {
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
@@ -356,7 +358,10 @@ export class QuotaController {
     await this.refresh(engine);
   }
 
-  async refresh(engine: QuotaEngine, ownsRelease: () => boolean = () => true): Promise<boolean> {
+  /** One engine's pass. `committed` says the pass reached the registry write
+      and it accepted the read; `failedAccounts` counts the accounts whose own
+      reading was not current, which stalls neither the pass nor the others. */
+  async refresh(engine: QuotaEngine, ownsRelease: () => boolean = () => true): Promise<QuotaRefreshResult> {
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
@@ -367,7 +372,8 @@ export class QuotaController {
       return { accounts: accountsBefore, revision,
         routing: this.registry.engineRouting(engine).revision, active: activeBefore };
     }, { holder: "quota snapshot" });
-    if (!snapshot || !ownsRelease()) return false; // The next tick reads the catalog that won.
+    // The next tick reads the catalog that won.
+    if (!snapshot || !ownsRelease()) return { committed: false, failedAccounts: 0 };
     const now = this.now();
     const results = await Promise.all(snapshot.accounts.map(async ({ account }) => {
       let credentialIdentity: string | null | undefined = null;
@@ -402,7 +408,7 @@ export class QuotaController {
       // invalidates the read. Never let an old probe restore retired state.
       if (!ownsRelease() || currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
         || snapshot.routing !== this.registry.engineRouting(engine).revision
-        || snapshot.active !== active) return [];
+        || snapshot.active !== active) return null;
       const observations: QuotaObservation[] = [];
       const previousByAccount = new Map(this.registry.quotaObservations(engine).map(row => [row.accountId, row]));
       for (const [index, result] of results.entries()) {
@@ -495,6 +501,7 @@ export class QuotaController {
       return observations;
     }));
     if (!accepted.acquired) throw new RegistryWriterBusyError("quota.commit");
+    if (accepted.value === null) return { committed: false, failedAccounts: 0 };
     const observations = accepted.value;
     if (engine === "codex") {
       recordLimitSamples("codex", observations.flatMap(observation => observation.authenticated && observation.limits
@@ -523,12 +530,13 @@ export class QuotaController {
         if (observation.limits) adoptClaudeLimitsSnapshot(observation.accountId, observation.limits, observation.observedAt, now);
       }
     }
-    return observations.length === results.length && results.every(result => result.reason === null)
-      && observations.every(row => {
-        if (row.provenance.staleSince || row.provenance.source === "cache") return false;
-        const account = current.get(row.accountId);
-        if (engine === "codex" && account && "authPresent" in account && account.authPresent) return row.provenance.source === "live";
-        return true;
-      });
+    const committedRows = new Map(observations.map(row => [row.accountId, row]));
+    const failedAccounts = results.filter(({ account, reason }) => {
+      const row = committedRows.get(account.id);
+      if (reason !== null || !row || row.provenance.staleSince || row.provenance.source === "cache") return true;
+      const listed = current.get(account.id);
+      return engine === "codex" && !!listed && "authPresent" in listed && listed.authPresent && row.provenance.source !== "live";
+    }).length;
+    return { committed: true, failedAccounts };
   }
 }

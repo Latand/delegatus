@@ -4,7 +4,12 @@
 
 **Observed.** The investigation began with the serving installation at `bae8e647`. The user journal for `delegatus.service`, from 03:24 through 07:11 UTC, recorded 15 inventory worker memory-limit terminations between 03:33:21 and 07:06:31. The last reported 1,649 MiB and SIGKILL against a 1,536 MiB limit. The durable `maintenance/account-migrations.json` recorded the same final memory-cap outcome. In `agent-registry.sqlite`, the Claude and Codex auto-balance records in `registry_meta` ended at 03:37:17.239 and 03:37:17.256 respectively. All four current Codex and three current Claude account observations came from that second and shared a boot identifier. The Antigravity observation also dated from that second. Historical rows were excluded from those counts.
 
-**Inferred from the records and the deployed code.** Viewer instrumentation started the accounts controller after release admission. Its fast reconciliation could take the initial reading. The autonomous timer belonged to the inventory worker. Each inventory pass had to finish its scan, reconciliation and routing before reaching quota. Memory termination discarded its progress and scheduled another inventory start after 15 minutes. This explains the single group of readings followed by silence across both providers. The records establish the repeated kills and the last writes. They do not identify which inventory allocation crossed the limit or record a hung provider call.
+**Inferred from the records and the deployed code.** Two paths could refresh quota in that release, and the records explain only one of them.
+
+- The inventory worker owned the autonomous per-minute timer. Each inventory pass had to finish its scan, reconciliation and routing before it reached quota. A memory termination discarded that progress and the next inventory start waited 15 minutes. With fifteen kills between 03:33:21 and 07:06:31, this path never reached quota after startup. The journal establishes this.
+- The Viewer's fast controller also ran quota, through `ownedQuotaTick`, on every requested migration tick. Structured message delivery, the pipeline engine and the account routes request such ticks. Whether any fast tick ran between 03:37:17 and 07:11 is not established: no retained record names fast ticks, and the journal for that day is no longer kept on the host. Two explanations fit the silence. First, no fast tick may have been requested in that window. Second, the startup quota owner may never have settled: one engine's tick can wait outside the 15-second per-account probe timeout (catalog lease, credential identity, commit wait, or a Copilot or Antigravity read). Every later fast tick then reattaches to the same unsettled owner and starts no new read. Both give one group of readings followed by silence.
+
+The records establish the repeated kills and the last writes. They do not identify which inventory allocation crossed the limit, whether a fast tick ran, or whether a provider call hung. The design below holds under each of these causes: quota no longer rides on either path, and a pass that does not finish is ended and followed by the next.
 
 Read-only sources included the following journal filter, the maintenance record, and SQLite connections opened with `mode=ro`. No provider request, refresh, deployment or process restart was used in the diagnosis.
 
@@ -15,9 +20,28 @@ journalctl --user -u delegatus.service --since '2026-12-02 03:24 UTC' \
 
 ## Refresh ownership
 
-The serving Viewer schedules quota at startup and 60 seconds after each completed pass. The quota worker uses the existing provider readers and the existing 15-second per-account timeout. Each engine commits its results independently. A failed account retains its previous evidence, including its original timestamp. A 45-second parent deadline ends a wedged pass. The next pass uses a fresh process. The Viewer appointment, worker stdin lifetime and an exclusive process-owned file lock cover release succession. The worker rechecks release ownership at admission and inside the quota write. Linux installations with `setpriv` also reap the worker on parent death in the kernel.
+The serving Viewer schedules quota at startup and 60 seconds after each completed pass. Each pass runs in a new worker process at background priority (`nice` 10, lowest best-effort I/O priority) inside a maintenance scope with a 1 GiB kernel memory limit, the same placement the inventory worker uses. The worker uses the existing provider readers and the existing 15-second per-account timeout. Each engine commits its results independently. A failed account retains its previous evidence, including its original timestamp.
 
-The `account-quota` maintenance record counts failures across restarts without delaying retries. `GET /api/accounts` returns the last outcome, failure count and `stalled` after three failed passes or three intervals of silence following a recorded pass. The per-account stale mark remains the visible indication. Inventory continues under its existing memory limit.
+A 45-second parent deadline ends a wedged pass. The parent first sends SIGTERM, and kills the worker five seconds later if it is still running. The next pass uses a fresh process. The worker ends every Codex app-server process group it started when it exits, whether it exits on its own after the controller stopped waiting for a probe, on SIGTERM, or because release ownership moved. These groups are detached, so nothing else would end one that ignores its closed input. A worker killed outright, by the kernel memory limit or after the grace, cannot run that cleanup; its app-servers then see their input close.
+
+The Viewer appointment, worker stdin lifetime and an exclusive process-owned file lock cover release succession. The worker rechecks release ownership at admission and inside the quota write. Linux installations with `setpriv` also reap the worker on parent death in the kernel.
+
+The worker reports its result in its exit status: every engine committed, every engine committed with a number of accounts that kept their previous evidence, or no commit. The `account-quota` maintenance record counts passes in a row without a commit across restarts, without delaying retries; accounts that failed inside a committed pass are its `errors` and do not count as a failed pass. `GET /api/accounts` returns the last pass, the consecutive count and `stalled`. `stalled` is true after three passes in a row without a commit, or after three intervals without a recorded pass, counted from the last record or, when the Viewer has recorded none, from the scheduler's start. One account that always fails therefore leaves the refresh healthy while its own stale mark stays visible. The per-account stale mark remains the visible indication in the interface. Inventory continues under its existing memory limit.
+
+## Cost of a pass
+
+A pass is new work for the Viewer's host: the base read quota inside the resident inventory worker or the Viewer, where the registry was already open. On 2026-12-19, around 13:00 UTC, the stage measured one pass as the worker runs it, at its priority (`nice` 10, best-effort I/O priority 7), on SQLite backup copies of the serving installation's registry (4,993,761,280 bytes, 35,182 conversation rows) and state database (3,098,329,088 bytes). A stub provider port supplied three Claude accounts, four Codex accounts and one Antigravity account and answered at once, so no credential or provider was touched; provider wait is network time the base paid too. Each run was a new Bun 1.4.0 process with a private HOME, TMPDIR and `LLV_STATE_DIR`. One warm-up run, whose first open of the copy took 20.2 s, was excluded. Twelve runs followed, at one-minute load averages from 5.8 to 6.6 on a 20-thread host.
+
+| Per pass, 12 runs | Median | Largest |
+| --- | ---: | ---: |
+| Module graph import | 227 ms | 296 ms |
+| Registry open | 1,531 ms | 1,784 ms |
+| Four engine reads and commits | 251 ms | 289 ms |
+| Wall time, process start to exit | 2.0 s | 2.3 s |
+| CPU time, user and system | 2.0 s | 2.3 s |
+| Peak resident memory | 117 MiB | 119 MiB |
+
+At one pass per minute or more, that is about 3% of one hardware thread at background priority. The 1 GiB scope limit leaves eight times the measured peak. Every run committed all four engines. A resident worker that keeps the registry open would remove the 1.5 s open but needs its own liveness protocol to stay killable per pass; it is deferred. The driver, its launcher and the samples are retained in the stage's evidence directory.
 
 ## Decisions from a stale observation
 
@@ -35,11 +59,7 @@ The stage copied both SQLite databases with the SQLite backup API, using a read 
 
 The scratch driver alternated the base and candidate sequentially, with one new Bun 1.4.0 process per side per pair, on the same database copies, Linux x86-64 host and CPUs 4–7 of 24. It timed the real GET through JSON response construction. Each process measured the first read with an open registry, a request with the normal startup snapshot prepared and a new version check in flight, then a request with warm CLI results. Registry construction was timed separately. The one-second fixture makes the CLI contribution reproducible. The original 5,065 ms browser measurement has no per-step trace.
 
-```sh
-"$TMPDIR/bench/paired-delivery" "$(command -v bun)"
-# Each side runs the instrumented handler under taskset -c 4-7,
-# with private HOME, XDG_CONFIG_HOME, TMPDIR and LLV_STATE_DIR.
-```
+Each side ran the instrumented handler under `taskset -c 4-7` with a private HOME, XDG_CONFIG_HOME, TMPDIR and `LLV_STATE_DIR`. That driver lived in the stage's scratch directory and was not retained; its samples were.
 
 Measurements ran from 07:33 through 07:39 UTC on December 2. Host load averages (one, five and fifteen minutes) ranged from 14.17–23.39, 15.80–18.79 and 13.18–14.94 on the base, and 14.38–23.51, 16.73–18.84 and 13.57–15.01 on the candidate. Each cell below summarizes 12 samples in milliseconds. Nearest-rank p95 is the largest of 12.
 

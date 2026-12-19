@@ -9,5 +9,7 @@ export const SWEEP_RSS_CAP_BYTES = 768 * 1024 ** 2;
 export const FILE_SCAN_RSS_CAP_BYTES = 3 * 1024 ** 3;
 /** The resident account-migration inventory restarts above this. */
 export const MIGRATION_RSS_CAP_BYTES = 1536 * 1024 ** 2;
+/** One account-quota pass: the registry open, the provider readers and the commit. */
+export const QUOTA_RSS_CAP_BYTES = 1024 * 1024 ** 2;
 export const RETENTION_RSS_CAP_BYTES = SWEEP_RSS_CAP_BYTES;
 export const MEMORY_SAMPLE_INTERVAL_MS = 1_000;

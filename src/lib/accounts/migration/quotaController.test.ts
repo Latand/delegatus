@@ -912,10 +912,48 @@ test("a hung probe times out without delaying or blanking the other accounts", a
         };
       },
     }, "boot-hung-probe-test", () => Date.parse("2026-07-10T12:00:00.000Z"), 50);
-    expect(await controller.refresh("codex")).toBe(false);
+    // The pass committed: two accounts kept their evidence, the third advanced.
+    expect(await controller.refresh("codex")).toEqual({ committed: true, failedAccounts: 2 });
     expect(registry.quotaObservations("codex").find(row => row.accountId === "account-c")?.provenance.reason).toBe("quota-probe-failed");
     expect(registry.snapshot().quotaObservations.codex.default?.provenance).toMatchObject({ source: "unavailable", reason: "quota-probe-timeout" });
     expect(registry.snapshot().quotaObservations.codex.managed?.limits?.session?.usedPercent).toBe(40);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pass reports a commit separately from its failing accounts, and a refused commit as none", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-commit-"));
+  try {
+    const registry = new AgentRegistry(path.join(root, "registry.json"));
+    const accounts: CodexAccount[] = [
+      { id: "default", label: "Main", kind: "legacy", home: "/homes/main", sessionsDir: "/homes/main/sessions", authPresent: true, loginPane: null, createdAt: 0 },
+      { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 },
+    ];
+    let clock = Date.parse("2026-12-02T03:37:17.000Z");
+    let active = "default";
+    let failing = "";
+    let switchDuringRead = false;
+    const controller = new QuotaController(registry, {
+      list: () => accounts,
+      active: () => active,
+      async probe(engine, account, now) {
+        if (switchDuringRead) active = "managed";
+        if (account.id === failing) throw new Error("read failed");
+        return { engine, accountId: account.id, authenticated: true, authCheckedAt: now, observedAt: now,
+          limits: { session: { usedPercent: 5, resetsAt: null }, weekly: null, plan: "pro", capturedAt: Math.floor(now / 1000) },
+          provenance: { source: "live" as const, reason: null, staleSince: null } };
+      },
+    }, "boot-commit-test", () => clock, 50);
+    expect(await controller.refresh("codex")).toEqual({ committed: true, failedAccounts: 0 });
+    clock += 60_000;
+    failing = "default";
+    expect(await controller.refresh("codex")).toEqual({ committed: true, failedAccounts: 1 });
+    expect(registry.quotaObservations("codex").find(row => row.accountId === "managed")?.observedAt).toBe(new Date(clock).toISOString());
+    clock += 60_000;
+    switchDuringRead = true;
+    expect(await controller.refresh("codex")).toEqual({ committed: false, failedAccounts: 0 });
+    expect(registry.quotaObservations("codex").find(row => row.accountId === "managed")?.observedAt).toBe(new Date(clock - 60_000).toISOString());
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

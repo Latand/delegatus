@@ -15,7 +15,7 @@ import {
   type AccountProjectBinding,
 } from "@/lib/accounts/projectBindings";
 import { readPassState } from "@/lib/maintenance/passLedger";
-import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } from "@/lib/accounts/migration/controllerSignal";
+import { quotaRefreshHealth } from "@/lib/accounts/migration/quotaRefresh";
 import { agentRegistry } from "@/lib/agent/registry";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { accountProjection, currentObservation, freshQuotaObservation, liveFreshObservation } from "@/lib/accounts/accountProjection";
@@ -212,8 +212,7 @@ export async function GET() {
   const antigravityCli = cli.antigravity.presence;
   const refresh = await readPassState("account-quota");
   return NextResponse.json({
-    quotaRefresh: { last: refresh.last, consecutiveFailures: refresh.failures,
-      stalled: refresh.failures >= 3 || !!refresh.last && now - Date.parse(refresh.last.at) > 3 * ACCOUNT_MIGRATION_PASS_INTERVAL_MS },
+    quotaRefresh: quotaRefreshHealth(refresh, now),
     codex: {
       active: listedOr(codexAccountList, snapshot.engineRouting.codex.activeAccountId) ?? listedOr(codexAccountList, activeCodexAccountId()) ?? "",
       cli: codexCli,

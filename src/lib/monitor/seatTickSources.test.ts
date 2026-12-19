@@ -531,6 +531,23 @@ test("accepted work is owned only by an open lane, including a hidden open lane"
   expect(seatTickDecision(fresh).verdict.kind).toBe("quiet");
 });
 
+test("a pause account condition waits for a current reading once its window's reset has passed", async () => {
+  const condition = { kind: "account-usage", engine: "codex", accountId: "fixture", window: "weekly", belowPercent: 80 };
+  const pipelines = [lane({ id: "paused-reset", state: "paused", pausedAt: new Date(NOW - DAY_MS).toISOString(),
+    pause: { reason: "wait for quota recovery", resumeCondition: condition,
+      actor: { kind: "agent", role: "orchestrator", conversationId: CONVERSATION } } })];
+  const ports = sources({ pipelines });
+  const registry = ports.registry();
+  const observation = { engine: "codex", accountId: "fixture", authenticated: true,
+    observedAt: new Date(NOW).toISOString(), authCheckedAt: new Date(NOW).toISOString(),
+    provenance: { source: "live" }, limits: { weekly: { usedPercent: 10, resetsAt: Math.floor(NOW / 1000) + 3_600 } } };
+  ports.registry = () => ({ ...registry, quotaObservations: () => [observation] }) as never;
+  const current = await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+  expect(current.pipelines[0]!.pauseConditionMet).toBe(true);
+  observation.limits.weekly.resetsAt = Math.floor(NOW / 1000);
+  expect(refreshSeatTickInput(current, ports).pipelines[0]!.pauseConditionMet).toBe(false);
+});
+
 test("pause account conditions use fresh cached quota once per engine and refresh after recovery", async () => {
   const pausedAt = new Date(NOW - 4 * DAY_MS).toISOString();
   const condition = { kind: "account-usage", engine: "codex", accountId: "fixture", window: "weekly", belowPercent: 80 };

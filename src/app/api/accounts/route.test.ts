@@ -909,13 +909,14 @@ test("three failed quota passes are visible until a successful pass, and a silen
     for (let minuteIndex = 0; minuteIndex < 3; minuteIndex++) {
       const now = start + minuteIndex * minute;
       clock.mockReturnValue(now);
-      recordPass("account-quota", { at: new Date(now).toISOString(), outcome: "time-cap", removed: 0, errors: 1 }, { backoff: false });
+      recordPass("account-quota", { at: new Date(now).toISOString(), outcome: "time-cap", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
       expect(await status()).toMatchObject({ consecutiveFailures: minuteIndex + 1, stalled: minuteIndex === 2 });
     }
     const last = start + 3 * minute;
     clock.mockReturnValue(last);
-    recordPass("account-quota", { at: new Date(last).toISOString(), outcome: "done", removed: 0, errors: 0 }, { backoff: false });
-    expect(await status()).toMatchObject({ consecutiveFailures: 0, stalled: false });
+    // A committed pass in which one account kept its old evidence.
+    recordPass("account-quota", { at: new Date(last).toISOString(), outcome: "done", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
+    expect(await status()).toMatchObject({ consecutiveFailures: 0, stalled: false, last: { outcome: "done", errors: 1 } });
     clock.mockReturnValue(last + 3 * minute + 1);
     expect(await status()).toMatchObject({ stalled: true, last: { outcome: "done" } });
   } finally { clock.mockRestore(); resetPassLedgerForTests(); }

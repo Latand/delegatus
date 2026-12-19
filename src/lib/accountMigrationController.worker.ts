@@ -4,18 +4,23 @@ exitWhenViewerOwnershipEnds();
 
 const quotaBootId = process.env.LLV_ACCOUNT_QUOTA_PASS;
 if (quotaBootId) {
+  const { prepareQuotaWorkerProcess, quotaWorkerExitCode, withQuotaRefreshOwnership } = await import("./accounts/migration/quotaRefresh");
+  await prepareQuotaWorkerProcess();
   const { QuotaController } = await import("./accounts/migration/quotaController");
-  const { withQuotaRefreshOwnership } = await import("./accounts/migration/quotaRefresh");
   const { agentRegistry } = await import("./agent/registry");
-  const success = await withQuotaRefreshOwnership(async () => {
+  const code = await withQuotaRefreshOwnership(async () => {
     const registry = agentRegistry();
     const controller = new QuotaController(registry, undefined, quotaBootId);
     const results = await Promise.allSettled((["claude", "codex", "copilot", "antigravity"] as const)
       .map(engine => controller.refresh(engine, viewerWorkerOwnsRelease)));
+    // The rollback mirror of the "read" backend mode; a no-op on sqlite.
     if (viewerWorkerOwnsRelease()) registry.checkpointRollbackMirror();
-    return results.every(result => result.status === "fulfilled" && result.value);
+    for (const result of results) {
+      if (result.status === "rejected") console.error("[account limits] quota pass failed", result.reason instanceof Error ? result.reason.message : String(result.reason));
+    }
+    return quotaWorkerExitCode(results);
   });
-  process.exit(success ? 0 : 1);
+  process.exit(code);
 }
 
 const { startAccountMigrationController } = await import("./accounts/migration/controller");

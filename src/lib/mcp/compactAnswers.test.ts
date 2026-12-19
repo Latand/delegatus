@@ -744,6 +744,27 @@ test("agent_activity compact rows drop paths, host detail and the reports (#1845
   for (const conversation of compact.conversations) expect(bytes(conversation)).toBeLessThan(250);
 });
 
+test("account_limits reports a reading as not fresh once a window's reset passed or its own reading aged", async () => {
+  const { accountLimitRows } = await import("./compactAnswers");
+  const now = Date.parse("2026-12-02T07:11:00.000Z");
+  const nowSec = now / 1000;
+  const read = (weekly: { usedPercent: number; resetsAt: number | null; observedAt?: number }) => accountLimitRows({
+    engine: "codex",
+    accounts: { claude: [], codex: [{ accountId: "codex-a" }], copilot: [] },
+    active: { claude: null, codex: "codex-a", copilot: null },
+    observations: { claude: {}, copilot: {}, codex: { "codex-a": {
+      engine: "codex", accountId: "codex-a", authenticated: true, bootId: "boot",
+      authCheckedAt: new Date(now - 60_000).toISOString(), observedAt: new Date(now - 60_000).toISOString(),
+      provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly, plan: null, capturedAt: nowSec - 60 },
+    } } },
+    now,
+  })[0]!;
+  expect(read({ usedPercent: 100, resetsAt: nowSec + 60 })).toMatchObject({ fresh: true, weekly: { usedPercent: 100 } });
+  expect(read({ usedPercent: 100, resetsAt: nowSec })).toMatchObject({ fresh: false, weekly: { usedPercent: 100 } });
+  expect(read({ usedPercent: 100, resetsAt: null, observedAt: nowSec - 301 })).toMatchObject({ fresh: false });
+});
+
 test("account_limits answers each account's windows and tiers, narrowed by engine and account (#1845)", async () => {
   const now = Date.parse("2026-09-19T09:00:00.000Z");
   const observation = (engine: "claude" | "codex" | "copilot" | "antigravity", accountId: string, session: number, weekly: number, tiers: Array<{ tier: string; usedPercent: number }> = []) => ({

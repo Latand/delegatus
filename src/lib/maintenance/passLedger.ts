@@ -112,14 +112,18 @@ export function noteDiskObservation(disk: DiskBaseline): void {
 }
 
 /** `backoff: false` records a job that has nothing to remove, such as a scan.
+ * With `countFailures` such a job still counts passes in a row that did not
+ * finish, without a back-off; its `errors` stay informational.
  * `persist: false` keeps a frequent record in memory only. A record is
  * advisory: failing to write one never fails the job it describes. */
 export function recordPass(kind: MaintenancePassKind, result: PassResult, options: {
-  scope?: string; backoff?: boolean; persist?: boolean; disk?: DiskBaseline;
+  scope?: string; backoff?: boolean; persist?: boolean; disk?: DiskBaseline; countFailures?: boolean;
 } = {}): void {
   try {
     const previous = passState(kind);
-    const failed = (kind === "account-quota" || options.backoff !== false) && passBacksOff(result);
+    const failed = options.backoff === false
+      ? options.countFailures === true && result.outcome !== "done"
+      : passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
     const disk = failed && options.backoff !== false ? options.disk ?? shared.__delegatusDiskObservation : undefined;
