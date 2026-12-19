@@ -142,7 +142,7 @@ test("a cold inventory pass reads a bounded working set over retained registry h
       await poll();
       expect(writer.mock.calls.flatMap(([batch]) => batch.map(row => row.path)))
         .toEqual(files.slice(0, count).map(file => file.path));
-      expect(Math.max(...writer.mock.calls.map(([batch]) => batch.length))).toBeLessThanOrEqual(4);
+      expect(Math.max(...writer.mock.calls.map(([batch]) => batch.length))).toBe(1);
       expect(snapshots).toBe(0);
       expect(largestRead).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
       expect(rowsRead).toBeLessThan(count * 30);
@@ -195,6 +195,105 @@ test("a child keeps its lineage when its parent is first observed beyond a write
     expect(registry.readOnlySnapshot().lineageEdges[child.id]?.parentConversationId).toBe(parent.id);
   } finally { registry.close(); }
 });
+
+test("an interrupted forward reference retries in catalog order without creating a cycle", async () => {
+  const { registry, transcript } = fixture();
+  const other = path.join(path.dirname(transcript), "other.jsonl");
+  finishedRollout(other, Date.parse("2026-09-22T10:00:04.000Z"));
+  const files = [entry(transcript, { parent: other }), entry(other, { parent: transcript })];
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let visits = 0;
+  registry.deliveryWriteOrBusy = (tag, operation) => {
+    if (tag.label === "inventory.reconcile" && ++visits === 3) throw new Error("interrupted lineage");
+    return write(tag, operation);
+  };
+  try {
+    publishInventoryCatalog(files);
+    await expect(pagedInventoryPoll(registry)()).rejects.toThrow("interrupted lineage");
+    const snapshot = registry.readOnlySnapshot();
+    expect(Object.keys(snapshot.conversations)).toHaveLength(2);
+    expect(Object.keys(snapshot.lineageEdges)).toHaveLength(0);
+  } finally { registry.close(); }
+  const resumed = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    await pagedInventoryPoll(resumed)();
+    const first = resumed.inventoryPathFacts("codex", transcript, null).conversation!;
+    const second = resumed.inventoryPathFacts("codex", other, null).conversation!;
+    const snapshot = resumed.readOnlySnapshot();
+    expect(Object.keys(snapshot.conversations)).toHaveLength(2);
+    expect(Object.keys(snapshot.lineageEdges)).toEqual([first.id]);
+    expect(snapshot.lineageEdges[first.id]?.parentConversationId).toBe(second.id);
+  } finally { resumed.close(); }
+});
+
+test("a queued spawn enters after one inventory slice even when the parent comes last", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-inventory-slices-"));
+  sandboxes.push(root);
+  const history = buildRegistryPerformanceDataset(root);
+  expect(history.rows).toBeGreaterThan(53_000);
+  const open = () => new AgentRegistry(path.join(root, "agent-registry.json"), undefined, undefined, {
+    sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
+  });
+  const worker = open();
+  const viewer = open();
+  const write = worker.deliveryWriteOrBusy.bind(worker);
+  const probe = viewer.deliveryWriteNow.bind(viewer);
+  const maxima: number[] = [];
+  const admitted: number[] = [];
+  const counts: number[] = [];
+  try {
+    for (let run = 0; run < 3; run++) {
+      const files = Array.from({ length: INVENTORY_PAGE_SIZE }, (_, index) => {
+        const filename = path.join(root, `family-${run}-${index}.jsonl`);
+        finishedRollout(filename, Date.parse("2026-09-22T10:00:04.000Z"));
+        return entry(filename, { engine: "claude", fmt: "claude" });
+      });
+      const parent = files.at(-1)!;
+      for (const child of files.slice(0, -1)) child.parent = parent.path;
+      const holds: number[] = [];
+      // Measure the reservation itself. Task membership then takes separate
+      // turns and must also finish, independently of the next inventory write.
+      viewer.deliveryWriteNow = (tag, operation, options) => {
+        const result = probe(tag, operation, options);
+        if (tag.label === "spawn admission" && result.acquired) admitted.push(holds.length);
+        return result;
+      };
+      let spawn: ReturnType<typeof viewer.beginSpawnRequestAsync> | undefined;
+      worker.deliveryWriteOrBusy = (tag, operation) => write(tag, () => {
+        if (tag.label !== "inventory.reconcile") return operation();
+        const start = performance.now();
+        if (!spawn) {
+          expect(probe({ label: "probe" }, () => {}).acquired).toBe(false);
+          spawn = viewer.beginSpawnRequestAsync({
+            engine: "codex", cwd: root, transport: "structured", clientAttemptId: `waiting-${run}`,
+            launchProfile: { title: "Queued inventory launch" },
+          });
+          // Observe a rejection immediately, then propagate it at the join.
+          void spawn.catch(() => {});
+        }
+        try { return operation(); }
+        finally { holds.push(performance.now() - start); }
+      });
+      publishInventoryCatalog(files);
+      try { await pagedInventoryPoll(worker)(); }
+      finally {
+        const result = await spawn;
+        expect(result?.kind).toBe("created");
+        expect(viewer.spawnReceipt(result!.receipt.launchId)?.membershipAdmitted).toBe(true);
+      }
+      maxima.push(Math.max(...holds));
+      counts.push(holds.length);
+      const parentId = viewer.inventoryPathFacts("claude", parent.path, null).conversation!.id;
+      const children = files.slice(0, -1).map(file => viewer.inventoryPathFacts("claude", file.path, null).conversation!);
+      expect(new Set(children.map(child => child.id)).size).toBe(files.length - 1);
+      for (const child of children) expect(child.generations[0]!.launchProfile.parentConversationId).toBe(parentId);
+    }
+    console.info("inventory slices", JSON.stringify({ rows: history.rows, counts, maxima, admitted }));
+    expect(counts.every(count => count > 1)).toBe(true);
+    expect(admitted).toEqual([1, 1, 1]);
+    expect(Math.max(...maxima)).toBeLessThan(500);
+  } finally { worker.close(); viewer.close(); }
+}, 120_000);
 
 test("a startup writer gets a turn within an inventory page and a failed suffix remains retryable", async () => {
   const { registry, transcript } = fixture();

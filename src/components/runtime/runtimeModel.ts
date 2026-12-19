@@ -994,6 +994,9 @@ export const RECEIPT_REASON_KEYS: Record<string, MessageKey> = {
      longer the live one. */
   "stale-generation": "receipt.human.staleKey",
   "stale-turn": "receipt.human.staleKey",
+  /* An interrupt that found no running turn: the host was idle and nothing
+     was written to the engine. */
+  "no-running-turn": "receipt.human.noRunningTurn",
   "unsupported-capability": "receipt.human.unsupportedCapability",
   /* #1214: the Claude compact control typed `/compact` into the conversation
      and no compaction boundary was ever observed. An outcome, not a refusal —

@@ -2,7 +2,15 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
+import {
+  CHROME_SOCKET_SUFFIX_BYTES, UNIX_SOCKET_PATH_BYTES, browserDriverEnvironment, browserDrivers, omitRequiredOwnerTests,
+  parseArguments, selectPullRequestTests, shardFiles, shortBrowserTemp,
+} from "./ci-pr-tests";
+import { batchTests, discover } from "./gate-plan";
+import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
+import { isolatedEnvironment } from "./local-gate";
 
 /* The job in `bun-runtime.yml` is the answer to "nobody here can reproduce
    that": it runs the runtime verification at the pull request's own commit so
@@ -28,22 +36,49 @@ interface WorkflowStep {
   env?: Record<string, string>;
 }
 
-const workflow = Bun.YAML.parse(workflowSource) as {
-  jobs: Record<string, { if?: string; needs?: string[]; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string } }; steps: WorkflowStep[] }>;
-};
+type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[]; driver?: string[] } }; steps: WorkflowStep[] };
+const workflow = Bun.YAML.parse(workflowSource) as { jobs: Record<string, WorkflowJob> };
+// The build job and the runtime checks that need no build.
 const steps = workflow.jobs["bun-runtime"].steps;
+const controlSteps = workflow.jobs["runtime-controls"].steps;
+const prSteps = workflow.jobs["pull-request-tests"].steps;
+const fetchBase = prSteps.findIndex(step => step.name === "Fetch the pull request's merge base");
 const scripts = steps.map((step) => step.run ?? "");
+const controlScripts = controlSteps.map((step) => step.run ?? "");
+const builtChecks = steps.find(step => step.name === "Verify the built Viewer and its package")!;
+const runtimeGate = workflow.jobs["runtime-gate"];
 
 test("dispatch preserves both runtime verification processes", () => {
   // The Viewer half: the compiled server runtimes load, and the served build
   // answers 200. The host half: a completed succession, endpoints held.
-  expect(scripts).toContain("bun scripts/verify-viewer-runtime.ts");
+  expect(builtChecks.run).toContain("bun scripts/verify-viewer-runtime.ts\n");
   // The Codex socket transport writes a masked frame from the built Viewer.
-  expect(scripts).toContain("bun scripts/verify-viewer-runtime.ts --codex-socket");
-  expect(steps.findIndex(step => step.name === "Build the Viewer"))
-    .toBeLessThan(scripts.indexOf("bun scripts/verify-viewer-runtime.ts --codex-socket"));
-  expect(scripts).toContain("bun scripts/verify-runtime-host.ts");
+  expect(builtChecks.run).toContain("bun scripts/verify-viewer-runtime.ts --codex-socket");
+  expect(steps.findIndex(step => step.name === "Build the Viewer")).toBeLessThan(steps.indexOf(builtChecks));
+  // The host runs from source, beside the build.
+  expect(controlScripts).toContain("bun scripts/verify-runtime-host.ts");
   expect(scripts).toContain('npm pack --pack-destination "$RUNNER_TEMP"');
+});
+
+test("the local gate keeps running the tests of both hosted runtime jobs", () => {
+  const runtime = discover(repositoryRoot, "HEAD", ["Dockerfile"]);
+  for (const file of [
+    "scripts/bun-runtime-workflow.test.ts", "src/runtime-host/hostRehearsalRun.test.ts",
+    "src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts", "src/runtime-host/candidateLiveHandoff.test.ts",
+    "src/lib/agent/spawnCommand.cleaner.test.ts", "src/lib/mcp/answerSizes.test.ts", "scripts/capture-readme-media.test.ts",
+  ]) expect(runtime.runtimeTests).toContain(file);
+});
+
+test("only a pull request's build leaves its type pass to the required typecheck, which types Next's routes", () => {
+  const build = steps.find(step => step.name === "Build the Viewer")!;
+  const value = (event: string) => new Function("github", `return ${build.env!.LLV_NEXT_BUILD_TYPES!.slice(3, -2).replaceAll("==", "===")}`)({ event_name: event });
+  expect(value("pull_request")).toBe("off");
+  for (const event of ["push", "schedule", "workflow_dispatch"]) expect(value(event)).toBe("");
+  const typecheck = (Bun.YAML.parse(fs.readFileSync(path.join(repositoryRoot, ".github/workflows/memory-selection.yml"), "utf8")) as
+    { jobs: Record<string, WorkflowJob> }).jobs.typecheck!.steps;
+  const generate = typecheck.findIndex(step => step.run === "bunx next typegen");
+  expect(generate).toBeGreaterThan(typecheck.findIndex(step => step.run === "bun install --frozen-lockfile"));
+  expect(typecheck.findIndex(step => step.run === "bunx tsc --noEmit")).toBeGreaterThan(generate);
 });
 
 test("the runtime build can reuse a matching compiler cache and has no fallback across source changes", () => {
@@ -53,13 +88,13 @@ test("the runtime build can reuse a matching compiler cache and has no fallback 
 });
 
 test("no step can fail without failing the job", () => {
-  for (const step of steps) {
+  for (const step of [...steps, ...controlSteps]) {
     expect(step["continue-on-error"]).toBeUndefined();
     // A conditional step is a step that can decline to run, and a check that
     // did not run reports nothing while the job still reports success.
     expect(step.if).toBeUndefined();
   }
-  for (const script of scripts) {
+  for (const script of [...scripts, ...controlScripts]) {
     for (const swallow of ["|| true", "|| echo", "set +e", "continue-on-error"]) {
       expect(script).not.toContain(swallow);
     }
@@ -70,8 +105,10 @@ test("no step can fail without failing the job", () => {
 });
 
 test("the interpreter under test is the pin the image ships, not a version written here", () => {
-  const setupBun = steps.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"));
-  expect(setupBun?.with?.["bun-version"]).toBe("${{ steps.pin.outputs.version }}");
+  for (const job of [steps, controlSteps]) {
+    expect(job.find((step) => step.uses?.startsWith("oven-sh/setup-bun@"))?.with?.["bun-version"]).toBe("${{ steps.pin.outputs.version }}");
+    expect(job.find(step => step.name === "Require the pinned interpreter")?.env?.EXPECTED_BUN).toBe("${{ steps.pin.outputs.version }}");
+  }
   // The Dockerfile's three pins agree — `dockerfile-permissions.test.ts` holds
   // that — so resolving them here is what makes a future move self-verifying.
   expect(workflowSource).toContain("npm install -g bun@[0-9]+\\.[0-9]+\\.[0-9]+");
@@ -82,7 +119,7 @@ test("the job proves its own checks can go red, and does not only report that th
   // The tests that hold both verdicts — an empty target list is a failure, and
   // every way the rehearsal can be let down produces `ok: false` — run in this
   // job, at the same commit, rather than in a suite no workflow invokes.
-  const held = scripts.find((script) => script.includes("bun scripts/ci-test.ts")) ?? "";
+  const held = controlScripts.find((script) => script.includes("bun scripts/ci-test.ts")) ?? "";
   for (const file of [
     "scripts/bun-runtime-workflow.test.ts",
     "scripts/verify-viewer-runtime.test.ts",
@@ -94,7 +131,7 @@ test("the job proves its own checks can go red, and does not only report that th
   // And end to end on the runner: each half is handed a subject that does not
   // hold. What makes these controls rather than ceremony is that a check which
   // stays green against one of them fails the job, so the refusals are named.
-  expect(scripts.some(script => script.includes("bun scripts/verify-bun-runtime-controls.ts"))).toBeTrue();
+  expect(controlScripts.some(script => script.includes("bun scripts/verify-bun-runtime-controls.ts"))).toBeTrue();
   const control = fs.readFileSync(path.join(repositoryRoot, "scripts/verify-bun-runtime-controls.ts"), "utf8");
   expect(control).toContain("app-page.runtime.prod.js");
   expect(control).toContain("LLV_RUNTIME_HOST_REHEARSAL_ROOT");
@@ -108,8 +145,14 @@ test("the job proves its own checks can go red, and does not only report that th
 });
 
 test("the job runs at the pull request's own commit", () => {
-  const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@"));
-  expect(checkout?.with?.ref).toContain("github.event.pull_request.head.sha");
+  for (const job of ["bun-runtime", "runtime-controls", "native-codex-runtime", "native-codex-latest"]) {
+    const checkout = workflow.jobs[job]!.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+    expect(checkout?.with?.ref).toContain("github.event.pull_request.head.sha");
+  }
+  expect(prSteps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.ref)
+    .toContain("github.event.pull_request.head.sha");
+  expect(fetchBase).toBeGreaterThanOrEqual(0);
+  expect(prSteps.findIndex(step => step.run?.includes("bun scripts/ci-pr-tests.ts"))).toBeGreaterThan(fetchBase);
 });
 
 test("the native queue campaign is manual-only and exercises twenty cases per supported CLI", () => {
@@ -125,18 +168,28 @@ test("the native queue campaign is manual-only and exercises twenty cases per su
   expect(workflow.jobs["bun-runtime"].if).toBe("github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign");
 });
 
-test("the native Codex matrices resolve the latest three reviewed pins at the proposed commit", () => {
+/** A GitHub expression evaluated with the workflow's own boolean, string and
+ * comparison operators, as the condition text appears in the workflow. */
+function evaluate(expression: string, context: { event: string; base?: string; head?: string; campaign?: boolean }) {
+  const body = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "").replace(/([!=])=/g, "$1==");
+  return new Function("github", "inputs", "startsWith", `return ${body}`)(
+    { event_name: context.event, base_ref: context.base ?? "", head_ref: context.head ?? "" },
+    { native_queue_campaign: context.campaign ?? false },
+    (value: string, prefix: string) => value.toLowerCase().startsWith(prefix.toLowerCase()));
+}
+
+test("the native Codex window resolves the latest three reviewed pins at the proposed commit", () => {
   const resolver = workflow.jobs["codex-versions"];
   expect(resolver.needs).toBeUndefined();
-  expect(resolver.if).toBeUndefined();
   expect(resolver.steps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.ref)
     .toBe("${{ github.event.pull_request.head.sha || github.sha }}");
   expect(resolver.outputs?.versions).toBe("${{ steps.versions.outputs.versions }}");
-  expect(resolver.outputs?.latest).toBe("${{ steps.versions.outputs.latest }}");
   for (const name of ["native-codex-runtime", "native-queue-campaign"]) {
     const job = workflow.jobs[name];
     expect(job.needs).toEqual(["codex-versions"]);
   }
+  // An ordinary PR's native shards wait for no other job.
+  expect(workflow.jobs["native-codex-latest"]!.needs).toBeUndefined();
   const step = resolver.steps.find(step => (step as WorkflowStep & { id?: string }).id === "versions")!;
   expect(step.if).toBeUndefined();
   expect(step["continue-on-error"]).toBeUndefined();
@@ -152,7 +205,6 @@ test("the native Codex matrices resolve the latest three reviewed pins at the pr
       return [line.slice(0, split), line.slice(split + 1)];
     }));
     const versions = JSON.parse(values.versions!);
-    expect(JSON.parse(values.latest!)).toEqual([SUPPORTED_CODEX_VERSIONS[0]]);
     expect(versions).toEqual(SUPPORTED_CODEX_VERSIONS);
     expect(versions).toHaveLength(3);
 
@@ -165,27 +217,69 @@ test("the native Codex matrices resolve the latest three reviewed pins at the pr
     });
     expect(failed.exitCode).toBe(23);
     expect(fs.readFileSync(output, "utf8")).toBe("");
+
+    // The ordinary PR's own resolver reads the newest pin and refuses a failed read.
+    const latest = workflow.jobs["native-codex-latest"]!.steps.find(step => step.name === "Resolve the newest reviewed Codex pin")!;
+    const own = Bun.spawnSync(["bash", "-c", latest.run!], {
+      cwd: repositoryRoot, env: { ...process.env, GITHUB_OUTPUT: output }, timeout: 5000,
+    });
+    expect(own.exitCode).toBe(0);
+    expect(fs.readFileSync(output, "utf8").trim()).toBe(`version=${SUPPORTED_CODEX_VERSIONS[0]}`);
+    fs.rmSync(output);
+    const refused = Bun.spawnSync([Bun.which("bash")!, "-c", latest.run!], {
+      cwd: repositoryRoot, env: { ...process.env, PATH: bin, GITHUB_OUTPUT: output }, timeout: 5000,
+    });
+    expect(refused.exitCode).not.toBe(0);
+    expect(fs.existsSync(output) ? fs.readFileSync(output, "utf8") : "").toBe("");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("supported Codex CLIs run the full native contracts at the proposed commit", () => {
-  const job = workflow.jobs["native-codex-runtime"];
-  expect(job.if).toBe(workflow.jobs["bun-runtime"].if);
-  expect(job.steps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.ref)
-    .toContain("github.event.pull_request.head.sha");
-  expect(job.steps.find(step => step.uses?.startsWith("oven-sh/setup-bun@"))?.with?.["bun-version"])
-    .toBe("${{ steps.pin.outputs.version }}");
-  expect(job.steps.some(step => step.run?.includes("@openai/codex@${{ matrix.codex }}"))).toBeTrue();
-  const interpreter = job.steps.find(step => step.name === "Require the pinned interpreter");
-  expect(interpreter?.env?.EXPECTED_BUN).toBe("${{ steps.pin.outputs.version }}");
-  expect(interpreter?.run).toContain('actual="$(bun --version)"');
-  expect(interpreter?.run).toContain('if [[ "$actual" != "$EXPECTED_BUN" ]]');
-  expect(interpreter?.run).toContain("exit 1");
-  expect(job.steps.some(step => step.run?.includes("bun scripts/verify-native-codex-runtime.ts") && !step.run.includes("--steering-only"))).toBeTrue();
-  for (const step of job.steps) {
-    expect(step.if).toBeUndefined();
-    expect(step["continue-on-error"]).toBeUndefined();
-    for (const swallow of ["|| true", "set +e"]) expect(step.run ?? "").not.toContain(swallow);
+test("supported Codex CLIs run the full native contracts at the proposed commit, three shards per pin", () => {
+  for (const name of ["native-codex-runtime", "native-codex-latest"]) {
+    const job = workflow.jobs[name]!;
+    expect(job.strategy?.matrix.shard).toEqual([1, 2, 3]);
+    expect(job.steps.find(step => step.uses?.startsWith("oven-sh/setup-bun@"))?.with?.["bun-version"])
+      .toBe("${{ steps.pin.outputs.version }}");
+    const interpreter = job.steps.find(step => step.name === "Require the pinned interpreter");
+    expect(interpreter?.env?.EXPECTED_BUN).toBe("${{ steps.pin.outputs.version }}");
+    expect(interpreter?.run).toContain('actual="$(bun --version)"');
+    expect(interpreter?.run).toContain('if [[ "$actual" != "$EXPECTED_BUN" ]]');
+    expect(interpreter?.run).toContain("exit 1");
+    const verify = job.steps.find(step => step.run?.includes("bun scripts/verify-native-codex-runtime.ts"))!;
+    expect(verify.run).not.toContain("--steering-only");
+    expect(verify.run).toContain('--shard "$SHARD"');
+    expect(verify.env?.SHARD).toBe("${{ matrix.shard }}/3");
+    for (const step of job.steps) {
+      expect(step.if).toBeUndefined();
+      expect(step["continue-on-error"]).toBeUndefined();
+      for (const swallow of ["|| true", "set +e"]) expect(step.run ?? "").not.toContain(swallow);
+    }
+  }
+  expect(workflow.jobs["native-codex-runtime"]!.steps.some(step => step.run?.includes("@openai/codex@${{ matrix.codex }}"))).toBeTrue();
+  expect(workflow.jobs["native-codex-latest"]!.steps.some(step => step.run?.includes("@openai/codex@${{ steps.codex.outputs.version }}"))).toBeTrue();
+});
+
+test("three native shards run every selected file exactly once, balanced by hosted time", () => {
+  const files = nativeBatches().flat();
+  const plan = [0, 1, 2].map(index => nativeShard(files, index, 3));
+  expect(plan.flat().sort()).toEqual([...files].sort());
+  // The heaviest files land on different shards.
+  const heavy = ["src/lib/runtime/claudeStreamBrokerHost.test.ts", "src/lib/runtime/nativeQueueHost.integration.test.ts",
+    "src/lib/runtime/codexAppServerHost.test.ts"];
+  expect(heavy.map(file => plan.findIndex(shard => shard.includes(file))).sort()).toEqual([0, 1, 2]);
+  // Input order is kept, and one shard is the whole selection.
+  for (const shard of plan) expect(shard).toEqual(files.filter(file => shard.includes(file)));
+  expect(nativeShard(files, 0, 1)).toEqual(files);
+  for (const selection of ["--engine-only", "--shared-only"] as const) {
+    const chosen = nativeBatches(selection).flat();
+    expect([0, 1, 2].flatMap(index => nativeShard(chosen, index, 3)).sort()).toEqual([...chosen].sort());
+  }
+  expect(() => nativeShard(files, 3, 3)).toThrow("Invalid native shard 4/3");
+  expect(parseNativeArguments(["/bin/codex", "--shard", "2/3"])).toEqual({ binary: "/bin/codex", selection: undefined, shard: { index: 1, count: 3 } });
+  expect(parseNativeArguments(["--shared-only"])).toEqual({ binary: undefined, selection: "--shared-only", shard: { index: 0, count: 1 } });
+  expect(parseNativeArguments(["/bin/codex", "--engine-only"])).toEqual({ binary: "/bin/codex", selection: "--engine-only", shard: { index: 0, count: 1 } });
+  for (const invalid of [["/bin/codex", "--shard"], ["/bin/codex", "--shard", "4/3"], ["/bin/codex", "--shard", "0/3"]]) {
+    expect(() => parseNativeArguments(invalid)).toThrow("--shard");
   }
 });
 
@@ -198,19 +292,20 @@ test.each([
   ["schedule", "", "", true],
   ["push", "", "", true],
   ["workflow_dispatch", "", "", true],
-] as const)("native matrix for %s %s <- %s selects full window: %s", (event, base, head, full) => {
-  const expression = workflow.jobs["native-codex-runtime"].strategy!.matrix.codex!;
-  // Execute this workflow expression's boolean, string and JSON primitives.
-  // The outputs come from the same reviewed window the resolver test executes.
-  const select = new Function("github", "needs", "fromJSON", "startsWith",
-    `return ${expression.slice(3, -2).replaceAll("needs.codex-versions", 'needs["codex-versions"]')}`);
-  const actual = select({ event_name: event, base_ref: base, head_ref: head }, {
-    "codex-versions": { outputs: {
-      versions: JSON.stringify(SUPPORTED_CODEX_VERSIONS),
-      latest: JSON.stringify(SUPPORTED_CODEX_VERSIONS.slice(0, 1)),
-    } },
-  }, JSON.parse, (value: string, prefix: string) => value.toLowerCase().startsWith(prefix.toLowerCase()));
-  expect(actual).toEqual(full ? SUPPORTED_CODEX_VERSIONS : SUPPORTED_CODEX_VERSIONS.slice(0, 1));
+] as const)("native contracts for %s %s <- %s run the full window: %s", (event, base, head, full) => {
+  const context = { event, base, head };
+  expect(evaluate(workflow.jobs["codex-versions"]!.if!, context)).toBe(full);
+  expect(evaluate(workflow.jobs["native-codex-runtime"]!.if!, context)).toBe(full);
+  expect(evaluate(workflow.jobs["native-codex-latest"]!.if!, context)).toBe(!full);
+  // The gate requires the native job that ran.
+  expect(evaluate(runtimeGate.steps[0]!.env!.NATIVE_WINDOW!, context)).toBe(full ? "1" : "0");
+  // The manual queue campaign keeps its own resolver and skips the runtime jobs.
+  if (event === "workflow_dispatch") {
+    expect(evaluate(workflow.jobs["codex-versions"]!.if!, { ...context, campaign: true })).toBeTrue();
+    for (const job of ["native-codex-runtime", "runtime-controls", "bun-runtime"]) {
+      expect(evaluate(workflow.jobs[job]!.if!, { ...context, campaign: true })).toBeFalse();
+    }
+  }
 });
 
 test("runtime CI checks main pushes and nightly runs as well as PRs and dispatch", () => {
@@ -222,38 +317,249 @@ test("runtime CI checks main pushes and nightly runs as well as PRs and dispatch
 });
 
 test("runtime CI requires installed-package MCP and audio smoke after prepack", () => {
-  const index = steps.findIndex(step => step.name === "Install the packed package and discover MCP tools and audio");
-  expect(index).toBeGreaterThan(steps.findIndex(step => step.name === "Build the Viewer"));
-  const step = steps[index]!;
-  expect(step.run).toContain("bash scripts/gate-slot.sh bun scripts/npm-package-smoke.mjs --mcp-assets");
-  expect(step.run).toContain("set -euo pipefail");
-  expect(step.if).toBeUndefined();
-  expect(step["continue-on-error"]).toBeUndefined();
-  for (const key of ["HOME", "XDG_CONFIG_HOME", "LLV_STATE_DIR", "TMPDIR"]) expect(step.env?.[key]).toContain("runner.temp");
-  expect(step.env?.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
+  expect(steps.indexOf(builtChecks)).toBeGreaterThan(steps.findIndex(step => step.name === "Build the Viewer"));
+  expect(builtChecks.run).toContain("bash scripts/gate-slot.sh bun scripts/npm-package-smoke.mjs --mcp-assets");
+  expect(builtChecks.run).toContain("set -euo pipefail");
+  expect(builtChecks.if).toBeUndefined();
+  expect(builtChecks["continue-on-error"]).toBeUndefined();
 });
 
-const runtimeGate = workflow.jobs["runtime-gate"];
 
-test("one stable runtime context requires both upstream jobs on every runtime run", () => {
-  expect(runtimeGate.needs).toEqual(["bun-runtime", "native-codex-runtime"]);
+test("one stable runtime context receives the PR selection and every runtime job", () => {
+  expect(runtimeGate.needs).toEqual(["runtime-controls", "bun-runtime", "native-codex-runtime", "native-codex-latest", "pull-request-tests"]);
   expect(runtimeGate.if).toBe(`always() && (${workflow.jobs["bun-runtime"]!.if})`);
-  expect(scripts.join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
-  expect(steps.findIndex(step => step.name === "Build the Viewer")).toBeLessThan(steps.findIndex(step => step.name?.startsWith("Enforce MCP")));
+  expect(workflow.jobs["runtime-controls"]!.if).toBe(workflow.jobs["bun-runtime"]!.if);
+  expect([...scripts, ...controlScripts].join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
+  // The checks that need no build do not wait for it.
+  expect(workflow.jobs["runtime-controls"]!.needs).toBeUndefined();
+  expect(controlSteps.some(step => step.name?.startsWith("Enforce MCP"))).toBeTrue();
+  const readmeRules = controlSteps.find(step => step.run?.includes("scripts/capture-readme-media.test.ts"));
+  expect(readmeRules?.run).toContain('CHROME_BIN="$(command -v google-chrome)"');
+  expect(readmeRules?.env?.LLV_STATE_DIR).toBe("${{ runner.temp }}/readme-rules-state");
+  expect(scripts.join("\n")).not.toContain("capture-readme-media.test.ts");
+  const shards = workflow.jobs["pull-request-tests"]!;
+  expect(shards.strategy?.matrix.shard).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
+  expect(prSteps.at(-1)!.run).toContain('--shard "$SHARD"');
+});
+
+test("browser drivers never start on a pull request and run one named driver by dispatch", () => {
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    expect(JSON.stringify(job.steps)).not.toContain("--browser");
+    expect(name).not.toContain("browser");
+  }
+  const browserWorkflow = Bun.YAML.parse(fs.readFileSync(path.join(repositoryRoot, ".github/workflows/browser-drivers.yml"), "utf8")) as {
+    on: Record<string, { inputs: Record<string, { options?: string[]; default?: string }> }>; jobs: Record<string, WorkflowJob & { "timeout-minutes": number }>;
+  };
+  expect(Object.keys(browserWorkflow.on)).toEqual(["workflow_dispatch"]);
+  expect(browserWorkflow.on.workflow_dispatch!.inputs.driver!.options).toEqual(browserDrivers.map(driver => driver.file));
+  const job = browserWorkflow.jobs["browser-driver"]!;
+  // The owned budget ends the driver with a verdict before the job limit.
+  expect(Number(browserWorkflow.on.workflow_dispatch!.inputs.budget_minutes!.default)).toBeLessThan(job["timeout-minutes"]);
+  const run = job.steps.at(-1)!;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "browser-dispatch-"));
+  try {
+    const bin = path.join(root, "bin"); fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "bun"), '#!/bin/bash\nprintf "%s\\n" "$@" > "$ARGS"\n', { mode: 0o755 });
+    for (const tests of ["", "board timeline"]) {
+      const args = path.join(root, "args");
+      const result = Bun.spawnSync(["bash", "-c", run.run!], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ARGS: args,
+        DRIVER_HEAD: "a".repeat(40), DRIVER_BASE: "b".repeat(40), DRIVER: browserDrivers[0]!.file, TESTS: tests, BUDGET: "170" } });
+      expect(result.exitCode).toBe(0);
+      const passed = fs.readFileSync(args, "utf8").trim().split("\n");
+      expect(parseArguments(passed.slice(1))).toEqual({ head: "a".repeat(40), base: "b".repeat(40), browser: browserDrivers[0]!.file,
+        budgetMinutes: 170, ...(tests ? { tests } : {}) });
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a dispatched driver gets its base revision, the isolation smoke cell and a short Chrome temp root", () => {
+  const isolated: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/tmp/home", TMPDIR: "/tmp/deep/isolated/tmpdir" };
+  for (const driver of browserDrivers) {
+    const env = browserDriverEnvironment(driver, "b".repeat(40), "/usr/bin/google-chrome", isolated, "/tmp/prc-AbCdEf", "/tmp/evidence");
+    expect(env[driver.flag]).toBe("1");
+    expect(env.LLV_HISTORY_BASE).toBe("b".repeat(40));
+    expect(env.ISOLATION_MODE).toBe("smoke");
+    for (const key of ["TMPDIR", "CLAUDE_CODE_TMPDIR", "LLV_CHROME_TMPDIR"]) expect(env[key]).toBe("/tmp/prc-AbCdEf");
+    expect(env.LLV_TEST_STARTUP_HOME).toBe("/tmp/home");
+  }
+  // A measurement that brings its own mode keeps it.
+  expect(browserDriverEnvironment(browserDrivers[0]!, "b".repeat(40), "/c", { ...isolated, ISOLATION_MODE: "structure" }, "/t", "/e").ISOLATION_MODE)
+    .toBe("structure");
+});
+
+test("PR test shards cover every selected file once and spread comparator fixtures first", () => {
+  const sizes: Record<string, number> = {
+    "scripts/local-gate-tests.test.ts": 60, "scripts/local-gate-tests.recovery.test.ts": 29,
+    "scripts/local-gate-tests.baseline.test.ts": 21, "scripts/local-gate-tests.retry.test.ts": 20,
+    "src/lib/scanner/describe.test.ts": 90, "src/lib/proc/index.test.ts": 3, "bin/bind-guard.test.ts": 10,
+  };
+  const files = Object.keys(sizes).reverse();
+  const plan = [0, 1, 2, 3].map(index => shardFiles(files, index, 4, file => sizes[file]!));
+  expect(plan.flat().sort()).toEqual([...files].sort());
+  // Each of the four comparator fixtures lands on its own shard.
+  expect(plan.map(shard => shard.filter(file => file.startsWith("scripts/local-gate-tests")).length)).toEqual([1, 1, 1, 1]);
+  expect(plan[0]).toEqual(["scripts/local-gate-tests.test.ts", "src/lib/scanner/describe.test.ts"]);
+  // Input order and duplicates do not change the plan.
+  expect([0, 1, 2, 3].map(index => shardFiles([...files, ...files].sort(), index, 4, file => sizes[file]!))).toEqual(plan);
+  expect(shardFiles(files, 0, 1, file => sizes[file]!)).toEqual([...files].sort());
+  expect(() => shardFiles(files, 4, 4, () => 1)).toThrow("Invalid shard 5/4");
+});
+
+test("PR test arguments select one shard or one browser driver", () => {
+  const head = "a".repeat(40), base = "b".repeat(40);
+  const driver = browserDrivers[0]!.file;
+  expect(parseArguments([head, base])).toEqual({ head, base, shard: { index: 0, count: 1 } });
+  expect(parseArguments([head, base, "--shard", "3/4"])).toEqual({ head, base, shard: { index: 2, count: 4 } });
+  expect(parseArguments([head, base, "--browser", driver])).toEqual({ head, base, browser: driver, budgetMinutes: 55 });
+  expect(parseArguments([head, base, "--browser", driver, "--tests", "a|b", "--budget-minutes", "90"]))
+    .toEqual({ head, base, browser: driver, tests: "a|b", budgetMinutes: 90 });
+  for (const invalid of [[head], [head, base, "--shard"], [head, base, "--shard", "5/4"], [head, base, "--shard", "0/4"],
+    [head, base, "--shard", "1/4", "extra"], [head, base, "--other", "1"], [head, base, "--browser", driver, "--tests"],
+    [head, base, "--browser", driver, "--budget-minutes", "0"], [head, base, "--browser", driver, "--tests", "a", "--tests", "b"],
+    [head, base, "--browser", driver, "--other", "1"]]) {
+    expect(() => parseArguments(invalid)).toThrow("usage:");
+  }
+});
+
+test.skipIf(process.platform === "win32")("a browser driver's temp root leaves room for Chrome's singleton socket", () => {
+  // The hosted job leaves TMPDIR unset, so its OS temp root is /tmp. The test
+  // preload gives this process a deeper one, so name the hosted parent.
+  const root = shortBrowserTemp("/tmp");
+  try {
+    expect(path.dirname(root)).toBe("/tmp");
+    const socket = path.join(root, "llv-test-run-AbCdEf", "delegatus-local-gate-AbCdEf", "com.google.Chrome.AbCdEf", "SingletonSocket");
+    expect(Buffer.byteLength(socket) - Buffer.byteLength(root)).toBe(CHROME_SOCKET_SUFFIX_BYTES);
+    expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(UNIX_SOCKET_PATH_BYTES);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  const deep = fs.mkdtempSync(path.join(os.tmpdir(), "x".repeat(40)));
+  try {
+    expect(() => shortBrowserTemp(deep)).toThrow("leaves no room for Chrome's singleton socket");
+    expect(fs.readdirSync(deep)).toEqual([]);
+  } finally { fs.rmSync(deep, { recursive: true, force: true }); }
+});
+
+test("scoped PR tests leave exact-head coverage to existing required owners", () => {
+  const selected = [
+    "scripts/bun-runtime-workflow.test.ts",
+    "scripts/privacy-publication-gate.test.ts",
+    "src/lib/pipelines/engine.test.ts",
+  ];
+  expect(omitRequiredOwnerTests(selected, true)).toEqual(["src/lib/pipelines/engine.test.ts"]);
+  expect(omitRequiredOwnerTests(selected, false)).toEqual([
+    "scripts/privacy-publication-gate.test.ts",
+    "src/lib/pipelines/engine.test.ts",
+  ]);
 });
 
 const runtimeVerdicts = ["success", "failure", "cancelled", "skipped", ""];
-test.each(runtimeVerdicts.flatMap(bun => runtimeVerdicts.map(codex => [bun, codex] as const)))(
-  "runtime gate verdict for Bun=%j and native Codex=%j", (bun, codex) => {
-    const run = Bun.spawnSync(["bash", "-c", runtimeGate.steps[0]!.run!], {
-      env: { ...process.env, BUN_RESULT: bun, CODEX_RESULT: codex },
-    });
-    expect(run.exitCode).toBe(bun === "success" && codex === "success" ? 0 : 1);
+type GateResults = { controls: string; bun: string; codex: string; latest: string; selection: string };
+const gateVariables = { controls: "CONTROLS_RESULT", bun: "BUN_RESULT", codex: "CODEX_RESULT", latest: "CODEX_LATEST_RESULT", selection: "PR_TEST_RESULT" } as const;
+function runtimeGateExit(event: string, window: "0" | "1", results: GateResults) {
+  const env: Record<string, string | undefined> = { ...process.env, GITHUB_EVENT_NAME: event, NATIVE_WINDOW: window };
+  for (const [key, name] of Object.entries(gateVariables)) env[name] = results[key as keyof GateResults];
+  return Bun.spawnSync(["bash", "-c", runtimeGate.steps[0]!.run!], { env }).exitCode;
+}
+const allSucceeded: GateResults = { controls: "success", bun: "success", codex: "success", latest: "success", selection: "success" };
+
+test.each(Object.keys(gateVariables).flatMap(job => runtimeVerdicts.map(verdict => [job, verdict] as const)))(
+  "runtime gate verdict when %s is %j", (job, verdict) => {
+    const results = { ...allSucceeded, [job]: verdict };
+    for (const [event, window] of [["pull_request", "0"], ["pull_request", "1"], ["push", "1"], ["schedule", "1"]] as const) {
+      // The gate requires the native job that this event runs and ignores the other one.
+      const required = ["controls", "bun", window === "1" ? "codex" : "latest", ...(event === "pull_request" ? ["selection"] : [])];
+      expect(runtimeGateExit(event, window, results)).toBe(required.includes(job) && verdict !== "success" ? 1 : 0);
+    }
   },
 );
 
+test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distinguishes new, reproducible and incomplete test results", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pr-verdict-"));
+  try {
+    const env = isolatedEnvironment(path.join(scratch, "env"), process.env);
+    Object.assign(env, {
+      GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+      LLV_GATE_TEST_RUNNERS: "4", LLV_GATE_LOCK_DIR: path.join(scratch, "locks"),
+    });
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+      { cwd, env, encoding: "utf8", stdio: "pipe" }).trim();
+    const origin = path.join(scratch, "fixture");
+    const engine = "src/lib/pipelines/engine.ts";
+    const exact = "src/lib/pipelines/engine.test.ts";
+    const sibling = "src/lib/pipelines/engine.cpuAdmissionPolling.test.ts";
+    fs.mkdirSync(path.join(origin, path.dirname(engine)), { recursive: true });
+    fs.mkdirSync(path.join(origin, ".github/workflows"), { recursive: true });
+    for (const name of ["bun-runtime.yml", "platform-tests.yml"]) {
+      const file = path.join(".github/workflows", name);
+      fs.copyFileSync(path.join(repositoryRoot, file), path.join(origin, file));
+    }
+    fs.writeFileSync(path.join(origin, exact), `
+      import { test, expect } from "bun:test";
+      import { admitted } from "./engine";
+      test("engine exposes an admission decision", () => expect(typeof admitted).toBe("boolean"));
+    `);
+    fs.writeFileSync(path.join(origin, sibling), `
+      import { test, expect } from "bun:test";
+      import { admitted, finish } from "./engine";
+      test("known baseline failure", () => expect(false).toBe(true));
+      test("produce a complete observation", () => { if (!finish) process.exit(0); });
+      test("new engine regression", () => expect(admitted).toBe(true));
+    `);
+    git(origin, "init");
+    const commit = (admitted: boolean, label: string, finish = true) => {
+      fs.writeFileSync(path.join(origin, engine), `export const admitted = ${admitted}; export const finish = ${finish}; // ${label}\n`);
+      git(origin, "add", ".");
+      git(origin, "commit", "-m", label);
+      return git(origin, "rev-parse", "HEAD");
+    };
+    const base = commit(true, "baseline");
+    const ready = commit(true, "ready");
+    const regression = commit(false, "regression");
+    const incompleteBase = commit(true, "incomplete baseline", false);
+    const incomplete = commit(true, "incomplete head", false);
+    const samples = [
+      { head: ready, mergeBase: base, expected: 0, evidence: /PRE-EXISTING .*known baseline failure/ },
+      { head: regression, mergeBase: base, expected: 1, evidence: /NEW .*new engine regression/ },
+      { head: incomplete, mergeBase: incompleteBase, expected: 1, evidence: /Incomplete test coverage/ },
+    ];
+    for (const { head, mergeBase, expected, evidence } of samples) {
+      const checkout = fs.mkdtempSync(path.join(scratch, "head-"));
+      git(checkout, "init");
+      git(checkout, "remote", "add", "origin", origin);
+      git(checkout, "fetch", "--depth=1", "origin", head);
+      git(checkout, "checkout", "--detach", head);
+      // Run the real shallow fetch and pin. Only the comparison API is offline.
+      const githubEnv = path.join(scratch, head);
+      execFileSync("bash", ["-c", `gh() { echo "$PR_BASE_SHA"; }\n${prSteps[fetchBase]!.run!}`], {
+        cwd: checkout, stdio: "pipe",
+        env: { ...env, PR_HEAD_SHA: head, PR_BASE_SHA: mergeBase, GITHUB_REPOSITORY: "test/fixture", GITHUB_ENV: githubEnv },
+      });
+      expect(fs.readFileSync(githubEnv, "utf8").trim()).toBe(`PR_MERGE_BASE=${mergeBase}`);
+      expect(git(checkout, "rev-parse", "refs/heads/pipeline-test-base")).toBe(mergeBase);
+      const exists = (file: string) => fs.existsSync(path.join(checkout, file));
+      expect(git(checkout, "diff", "--name-only", mergeBase, head)).toBe(engine);
+      expect(batchTests([engine], exists, false)).toEqual([exact]);
+      expect(selectPullRequestTests(checkout, head, mergeBase)).toEqual({ touched: [sibling, exact], linux: [] });
+      const result = Bun.spawnSync([process.execPath, path.join(repositoryRoot, "scripts/ci-pr-tests.ts"), head, mergeBase],
+        { cwd: checkout, env: { ...env, CI: "true", GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: undefined }, timeout: 60_000 });
+      const output = result.stdout.toString() + result.stderr.toString();
+      expect(result.exitCode, output).toBe(expected);
+      expect(output).toMatch(evidence);
+      if (head !== incomplete) expect(output).toMatch(/PRE-EXISTING .*known baseline failure/);
+      if (head !== regression) expect(output).not.toMatch(/^NEW /m);
+      expect(runtimeGateExit("pull_request", "0", { ...allSucceeded, codex: "skipped", selection: expected ? "failure" : "success" })).toBe(expected);
+      console.log(`PR control ${head}: exact=1 hosted=2, selection exit=${expected}, runtime-gate exit=${expected}`);
+      console.log(output.split("\n").filter(line => /^(?:NEW |PRE-EXISTING |Incomplete test coverage)/.test(line)).join("\n"));
+    }
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}, 210_000);
+
 test("parallel runtime controls require both processes to finish successfully", () => {
-  const script = scripts.find(script => script.includes("controls_pid="))!;
+  const script = controlScripts.find(script => script.includes("controls_pid="))!;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "runtime-pair-"));
   try {
     const bin = path.join(root, "bin"); fs.mkdirSync(bin);
@@ -287,53 +593,74 @@ exit "$CONTROL_EXIT"
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("README seed and all frame layouts run against the PR build with isolated state", () => {
-  const index = steps.findIndex(step => step.name === "Check README seed and frame layout");
-  expect(index).toBeGreaterThan(steps.findIndex(step => step.name === "Build the Viewer"));
-  const step = steps[index]!;
-  expect(step.if).toBeUndefined();
-  for (const name of ["HOME", "XDG_CONFIG_HOME", "LLV_STATE_DIR", "TMPDIR"]) expect(step.env?.[name]).toContain("${{ runner.temp }}/readme-");
-  expect(step.env?.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
-  expect(step.run).toContain("bash scripts/gate-slot.sh bun scripts/ci-test.ts scripts/capture-readme-media.test.ts");
-  expect(step.run).toContain("bash scripts/gate-slot.sh bun scripts/capture-readme-media.ts --check-layout");
-});
-
-test("README layout uses installed Chrome offline and preserves every failed check", () => {
-  const script = steps.find(step => step.name === "Check README seed and frame layout")!.run!;
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "readme-browser-"));
+test("built Viewer checks run at once, each in its own roots, and every failure fails the step", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "built-checks-"));
   try {
     const bin = path.join(root, "bin");
     fs.mkdirSync(bin);
-    for (const command of ["bash", "mkdir"]) fs.symlinkSync(Bun.which(command)!, path.join(bin, command));
-    // An installer call fails even when every test stub would succeed.
-    fs.writeFileSync(path.join(bin, "bun"), "#!/bin/bash\nexit 97\n", { mode: 0o755 });
+    for (const command of ["bash", "mkdir", "cat", "touch", "sleep"]) fs.symlinkSync(Bun.which(command)!, path.join(bin, command));
+    // Each stub records its call, then waits until the other two checks have
+    // started: run one after another, the first one would time out.
+    const record = `printf '%s|%s|%s|%s\\n' "$CHECK" "\${HOME:-}" "\${LLV_STATE_DIR:-}" "$*" >> "$RUNNER_TEMP/invocations"
+touch "$RUNNER_TEMP/started-$CHECK"
+for attempt in {1..300}; do
+  [[ -f "$RUNNER_TEMP/started-package" && -f "$RUNNER_TEMP/started-readme" && -f "$RUNNER_TEMP/started-serve" ]] && break
+  sleep 0.01
+done
+[[ -f "$RUNNER_TEMP/started-package" && -f "$RUNNER_TEMP/started-readme" && -f "$RUNNER_TEMP/started-serve" ]] || exit 90
+`;
+    fs.writeFileSync(path.join(bin, "bun"), `#!/bin/bash
+set -eu
+CHECK=serve
+${record}
+if [[ "$*" == *--codex-socket* ]]; then exit "$SOCKET_EXIT"; fi
+exit "$SERVE_EXIT"
+`, { mode: 0o755 });
     fs.mkdirSync(path.join(root, "scripts"));
     fs.writeFileSync(path.join(root, "scripts/gate-slot.sh"), `#!/bin/bash
 set -eu
-printf '%s|%s\\n' "$CHROME_BIN" "$*" >> "$RUNNER_TEMP/invocations"
-if [[ "$2" == scripts/ci-test.ts ]]; then exit "$SEED_EXIT"; fi
-exit "$LAYOUT_EXIT"
+if [[ "$2" == scripts/npm-package-smoke.mjs ]]; then CHECK=package; else CHECK=readme; fi
+${record}
+case "$2" in
+  scripts/npm-package-smoke.mjs) exit "$PACKAGE_EXIT" ;;
+  scripts/capture-readme-media.ts) [[ "$CHROME_BIN" == */google-chrome ]] || exit 91; exit "$LAYOUT_EXIT" ;;
+  *) exit 92 ;;
+esac
 `);
     const chrome = path.join(bin, "google-chrome");
-    for (const [installed, version, seed, layout] of [
-      [true, 0, 0, 0], [false, 0, 0, 0], [true, 19, 0, 0], [true, 0, 17, 0], [true, 0, 0, 23],
-    ] as const) {
+    type Sample = { chrome?: boolean; version?: number; tarballs?: number; package?: number; layout?: number; serve?: number; socket?: number };
+    const samples: Sample[] = [{}, { chrome: false }, { version: 19 }, { layout: 23 }, { package: 29 }, { tarballs: 0 },
+      { tarballs: 2 }, { serve: 31 }, { socket: 37 }];
+    for (const sample of samples) {
+      const { chrome: installed = true, version = 0, tarballs = 1 } = sample;
       if (installed) fs.writeFileSync(chrome, '#!/bin/bash\n[[ "$*" == --version ]] || exit 98\nexit "$VERSION_EXIT"\n', { mode: 0o755 });
-      else fs.rmSync(chrome);
+      else fs.rmSync(chrome, { force: true });
       const scratch = fs.mkdtempSync(path.join(root, "sample-"));
-      const result = Bun.spawnSync([Bun.which("bash")!, "-c", script], {
-        cwd: root, timeout: 5000, env: { ...process.env, PATH: bin, CHROME_BIN: undefined,
-          RUNNER_TEMP: scratch, HOME: path.join(scratch, "home"), XDG_CONFIG_HOME: path.join(scratch, "config"),
-          LLV_STATE_DIR: path.join(scratch, "state"), TMPDIR: path.join(scratch, "tmp"),
-          VERSION_EXIT: String(version), SEED_EXIT: String(seed), LAYOUT_EXIT: String(layout) },
+      for (let n = 0; n < tarballs; n++) fs.writeFileSync(path.join(scratch, `delegatus-cli-${n}.tgz`), "");
+      // A readme check that cannot start still lets the others finish.
+      if (!installed || version) fs.writeFileSync(path.join(scratch, "started-readme"), "");
+      if (tarballs !== 1) fs.writeFileSync(path.join(scratch, "started-package"), "");
+      const result = Bun.spawnSync([Bun.which("bash")!, "-c", builtChecks.run!], {
+        cwd: root, timeout: 20_000, env: { PATH: bin, RUNNER_TEMP: scratch, VERSION_EXIT: String(version),
+          PACKAGE_EXIT: String(sample.package ?? 0), LAYOUT_EXIT: String(sample.layout ?? 0),
+          SERVE_EXIT: String(sample.serve ?? 0), SOCKET_EXIT: String(sample.socket ?? 0) },
       });
-      expect(result.exitCode).toBe(installed ? version || seed || layout : 1);
-      const invocations = path.join(scratch, "invocations");
-      const calls = fs.existsSync(invocations) ? fs.readFileSync(invocations, "utf8").trim().split("\n") : [];
-      expect(calls).toEqual(!installed || version !== 0 ? [] : [
-        `${chrome}|bun scripts/ci-test.ts scripts/capture-readme-media.test.ts`,
-        ...(seed === 0 ? [`${chrome}|bun scripts/capture-readme-media.ts --check-layout`] : []),
-      ]);
+      const output = result.stdout.toString() + result.stderr.toString();
+      const failed = !installed || version || tarballs !== 1 || sample.package || sample.layout || sample.serve || sample.socket;
+      expect(result.exitCode, output).toBe(failed ? 1 : 0);
+      for (const check of ["package", "readme", "serve"]) expect(output).toMatch(new RegExp(`::group::${check} exited \\d+`));
+      const calls = fs.existsSync(path.join(scratch, "invocations"))
+        ? fs.readFileSync(path.join(scratch, "invocations"), "utf8").trim().split("\n").map(line => line.split("|")) : [];
+      const of = (check: string) => calls.filter(call => call[0] === check).map(call => call[3]);
+      expect(of("package")).toEqual(tarballs === 1 ? [`bun scripts/npm-package-smoke.mjs --mcp-assets ${scratch}/delegatus-cli-0.tgz`] : []);
+      // The README capture rules need no build and run in runtime-controls.
+      expect(of("readme")).toEqual(!installed || version ? [] : ["bun scripts/capture-readme-media.ts --check-layout"]);
+      expect(of("serve")).toEqual(["scripts/verify-viewer-runtime.ts", ...(sample.serve ? [] : ["scripts/verify-viewer-runtime.ts --codex-socket"])]);
+      // The package and README checks each run in their own isolated roots.
+      for (const check of ["package", "readme"]) for (const call of calls.filter(call => call[0] === check)) {
+        expect(call[1]).toBe(path.join(scratch, `${check}-home`));
+        expect(call[2]).toBe(path.join(scratch, `${check}-state`));
+      }
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+}, 60_000);

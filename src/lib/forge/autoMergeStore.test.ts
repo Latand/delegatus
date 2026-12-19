@@ -517,11 +517,15 @@ process.exit(1);
         await sweepTaskFinishes(ports);
         clock += MERGE_POLL_MS;
       }
+      // Draft readiness reads the policy and the PR once, again when its 60 s
+      // backoff ends, and then waits out the 120 s backoff after the second failure.
+      const draftReads = [`api repos/${REPO}/branches/main`, "api graphql"];
       expect({
         ref: fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main"),
         task: loadTasks().find(task => task.id === taskId)?.status,
         calls: fs.readFileSync(calls, "utf8").trim().split("\n"),
-      }).toEqual({ ref: fixture.base, task: "inbox", calls: ["pr view", "pr view", "pr view"] });
+      }).toEqual({ ref: fixture.base, task: "inbox",
+        calls: [...draftReads, "pr view", ...draftReads, "pr view", "pr view"] });
       expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: expect.stringContaining(reason) });
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
@@ -2260,7 +2264,7 @@ test("a timed-out lane retries old duplicate green checks and merges after a rea
   await sweepAutoMerge(ports);
   clock += MERGE_WAIT_LIMIT_MS;
   await sweepAutoMerge(ports);
-  expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for privacy-tracker-audit` });
   clock += 1;
   const unregister = registerPipelineTick(async () => {});
   try {
