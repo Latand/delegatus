@@ -58,7 +58,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
   delete process.env.LLV_CLEANER;
   const now = Date.UTC(2031, 10, 23), closed = new Date(now - 5 * 3600_000).toISOString();
   const id = createHash("sha256").update("cleaner scratch fixture").digest("hex").slice(0, 36);
-  const scan = { ownNamespace: "fixture", processes: [] as Array<{ pid: number; namespace: string; stamped: boolean; paths: string[] }> };
+  const scan = { ownNamespace: "fixture", processes: [] as Array<{ pid: number; namespace: string; stamped: boolean; cwd?: string; paths: string[] }> };
   let openFd: number | undefined;
   try {
     const repo = path.join(root, "repo");
@@ -98,7 +98,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
         if (name === "open-fd") {
           openFd = fs.openSync(file, "r");
           scan.processes.push({ pid: process.pid, namespace: "fixture", stamped: false,
-            paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
+            cwd: repo, paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
         }
         const lane = lanes[name] ?? closedLane;
         store.register({ directory, pipelineId: lane.id,
