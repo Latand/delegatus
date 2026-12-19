@@ -27,7 +27,7 @@ import { AccountRowOpening, revealRow } from "./AccountRowOpening";
 import { AccountSparkline, useWeeklySeries } from "./AccountSparkline";
 import { BurndownPanel } from "./BurndownPanel";
 import { AccountSpendCredits, paidSpendingActive, showsCreditsBlock } from "./AccountSpendCredits";
-import { AccountReserveControls, AccountReserveLine, reserveDotNote } from "./AccountReserve";
+import { AccountReserveControls, AccountReserveLine, reserveHoldNote } from "./AccountReserve";
 import { AccountRemovalRefusal, liveWorkHref, refusalText } from "./AccountRemovalRefusal";
 import { AccountCleanupFailed, AccountCleanupResult, AccountRemovalSummary, ArchivePath, HiddenAccountOffer } from "./AccountRemovalSummary";
 import { AccountStatusDot, type AccountDotTone } from "./AccountStatusDot";
@@ -755,7 +755,10 @@ function AccountRow({ account, engine, quota, surface }: {
   // The form shows only while its row is open; what was typed stays in the editor.
   const providerFormOpen = providerOpen && open;
   const word = facts.status === "pending" ? t("accounts.pendingLogin") : t(account.provider && facts.health === "error" ? "accounts.provider.credentialError" : AUTH_HEALTH_KEY[facts.health]);
-  const tone: AccountDotTone = facts.status === "pending" ? "pending" : facts.health === "authenticated" ? "success" : facts.health === "unknown" ? "muted" : facts.health === "signed_out" ? "warning" : "danger";
+  /* A reserve that holds new work now turns a quiet dot amber; its words are the popover's own line. */
+  const reserveHold = reserveHoldNote(account.reserve, now, t);
+  const healthTone: AccountDotTone = facts.status === "pending" ? "pending" : facts.health === "authenticated" ? "success" : facts.health === "unknown" ? "muted" : facts.health === "signed_out" ? "warning" : "danger";
+  const tone: AccountDotTone = reserveHold && (healthTone === "success" || healthTone === "muted") ? "warning" : healthTone;
   const claudeLoginShown = engine === "claude" && !account.provider && account.login != null
     && (NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase) || account.login.result?.status === "failure");
   const canSignIn = facts.status === "needsSignIn" && mobileSignInAvailable(engine, account) && !claudeLoginShown;
@@ -768,10 +771,8 @@ function AccountRow({ account, engine, quota, surface }: {
       ceiling: over.ceiling, used: Math.round(over.usedPercent), time: over.resetsAt === null ? "" : formatResetClock(over.resetsAt, now),
     })
     : null;
-  const reserveNote = reserveDotNote(account.reserve, now, t);
   const dotNote = [nextChosen ? t("accounts.nextForUnpinned") : null,
-    nextChosen && account.ceilingsIgnored ? t("projectAccounts.allOver") : null, ceilingNote,
-    reserveNote ? `${t("accounts.reserve.label")}: ${reserveNote}` : null].filter(Boolean).join(" · ") || null;
+    nextChosen && account.ceilingsIgnored ? t("projectAccounts.allOver") : null, ceilingNote].filter(Boolean).join(" · ") || null;
   return (
     <SizesContext.Provider value={s}>
       <div
@@ -799,6 +800,7 @@ function AccountRow({ account, engine, quota, surface }: {
             tone={tone}
             plan={planLabel(account.plan ?? quota.plan, t)}
             note={dotNote}
+            hold={reserveHold}
             phone={phone}
           />
           <RowToggle ref={toggleRef} account={account} active={isActive} open={open} onToggle={toggle} />
@@ -811,7 +813,7 @@ function AccountRow({ account, engine, quota, surface }: {
         <div data-account-below className={`flex flex-col gap-0.5 ${s.indent} ${s.below} empty:hidden`}>
           <WindowLines account={account} facts={facts} now={now} engine={engine} wide={wide} chart={surface.chart} />
           <RowNotes account={account} facts={facts} now={now} open={open} ceilingNote={ceilingNote} />
-          <AccountReserveLine account={account} now={now} className={s.line} />
+          <AccountReserveLine account={account} open={open} className={s.line} />
           {engine === "codex" ? <AccountSpendCredits account={account} state={state} quota={quota} phone={phone} column={s.column(wide)} className={`${s.line} ${s.credits}`} /> : null}
           <ResetLine account={account} state={state} facts={facts} now={now} receipts={receipts} />
           {challenge ? (
@@ -821,6 +823,8 @@ function AccountRow({ account, engine, quota, surface }: {
             ? <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn={canSignIn} inRow />
             : null}
           <AccountRowOpening open={open} phone={phone} onOpened={() => { if (rowRef.current) revealRow(rowRef.current); }}>
+            {/* What spending credits does stays under the credits switch, ahead of the row's settings. */}
+            {creditsOn ? <p data-account-line data-account-credits-note className={`break-words ${s.line} text-muted`}>{t("accounts.spendCreditsOnShort")}</p> : null}
             {surface.project ? <ProjectAccountLines account={account} engine={engine} context={surface.project} accountCount={state.accounts.length} phone={phone} /> : null}
             {!account.provider ? <AccountReserveControls account={account} engine={engine} state={state} phone={phone} className={s.line} /> : null}
             {/* The separate way to make an account the default, only where it can become one. */}
@@ -840,7 +844,6 @@ function AccountRow({ account, engine, quota, surface }: {
                 {t("accounts.makeDefault")}
               </button>
             ) : null}
-            {creditsOn ? <p data-account-line className={`break-words ${s.line} text-muted`}>{t("accounts.spendCreditsOnShort")}</p> : null}
             {engine === "codex" ? <NoResetsFact account={account} facts={facts} /> : null}
             {!account.provider && account.authPresent ? <RefreshLine account={account} state={state} facts={facts} receipts={receipts} engine={engine} chart={surface.chart} /> : null}
             {removal.armed ? null : <ToolActions account={account} state={state} facts={facts} removal={removal} onProvider={() => setProviderOpen(true)} />}

@@ -44,6 +44,8 @@ export type ReserveFrame = {
   todaySpend?: number | null;
   blocks?: boolean;
   untilInHours?: number | null;
+  /** The weekly used percent the state puts on the account's own reading. */
+  used?: number;
 };
 type Raw = Record<string, unknown> & { id: string; label: string };
 type Model = Record<RowEngine, { active: string; accounts: Raw[] }>;
@@ -148,6 +150,9 @@ export function accountRowRoutes() {
       control.refuse = { spend: false, remove: false, save: false, reserve: false }; control.calls = [];
       for (const engine of ["claude", "codex"] as const) for (const [id, frame] of Object.entries(reserves[engine] ?? {})) {
         const account = control.model[engine].accounts.find((row) => row.id === id);
+        // A state may set the weekly reading the reserve is judged against, so the bar and the hold agree.
+        const weekly = (account?.limits as { weekly?: { usedPercent: number } | null } | null | undefined)?.weekly;
+        if (weekly && frame.used !== undefined) weekly.usedPercent = frame.used;
         if (account) account.reserve = reserveView(account, frame);
       }
     },
@@ -336,7 +341,7 @@ async function pressTool(page: Page, id: string, tool: string) {
 /** States that only open, close or read: they send nothing. */
 const LONG_PACE: ReserveFrame = { shape: "pace", percent: 15, daytime: { start: 8, end: 23 }, pacePerDay: 6.2, todaySpend: 9.8, blocks: true, untilInHours: 6 };
 
-const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed", "reserve-night", "reserve-blocks", "reserve-pace", "reserve-pace-long", "reserve-pace-long-status", "reserve-controls", "reserve-claude"]);
+const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed", "reserve-night", "reserve-blocks", "reserve-pace", "reserve-pace-long", "reserve-pace-long-status", "reserve-controls", "reserve-claude", "reserve-under-ceiling", "reserve-at-ceiling", "reserve-at-pace", "reserve-over-open"]);
 
 export const ROW_STATES: RowState[] = [
   { id: "rest", set: "core", engine: "codex", run: async () => `${rowOf("night-shift")} [data-account-default-mark]` },
@@ -433,7 +438,7 @@ export const ROW_STATES: RowState[] = [
   // A night ceiling during the day: the reserve is set and open by day, its dot quiet.
   { id: "reserve-night", set: "core", engine: "codex", reserve: { studio: { shape: "ceiling", percent: 85, daytime: { start: 8, end: 23 }, active: false } },
     run: async (page) => { await expectReserve(page, "studio", false); return `[data-account-reserve="studio"]`; } },
-  // A ceiling that holds new work now: an amber dot on the line and the same words in the status popover, no pill.
+  // A ceiling that holds new work now: the row's status dot turns amber and its popover says the hold on its own line, no pill.
   { id: "reserve-blocks", set: "core", engine: "codex", reserve: { "night-shift": { shape: "ceiling", percent: 85, blocks: true, untilInHours: 48 } }, run: async (page) => {
     await expectReserve(page, "night-shift", true);
     await page.locator(`${rowOf("night-shift")} [data-account-status]`).click();
@@ -464,6 +469,24 @@ export const ROW_STATES: RowState[] = [
     await expectReserveChoices(page, "opus-main");
     return `[data-account-reserve-controls="opus-main"]`;
   } },
+  // Under its ceiling: one quiet line, the dot keeps its sign-in colour.
+  { id: "reserve-under-ceiling", set: "core", engine: "codex", reserve: { studio: { shape: "ceiling", percent: 85 } },
+    run: async (page) => { await expectReserve(page, "studio", false); return `[data-account-reserve="studio"]`; } },
+  // Exactly at its ceiling: the reserve holds, the dot is amber and the popover names the hold.
+  { id: "reserve-at-ceiling", set: "core", engine: "codex", reserve: { studio: { shape: "ceiling", percent: 85, used: 85, blocks: true, untilInHours: 72 } }, run: async (page) => {
+    await expectReserve(page, "studio", true);
+    await page.locator(`${rowOf("studio")} [data-account-status]`).click();
+    await settlePopover(page);
+    return `[data-account-status-popover="studio"]`;
+  } },
+  // Today's spend exactly at the pace: room is gone only past it, so nothing holds yet.
+  { id: "reserve-at-pace", set: "core", engine: "codex", reserve: { studio: { shape: "pace", percent: 5, pacePerDay: 8.1, todaySpend: 8.1 } },
+    run: async (page) => { await expectReserve(page, "studio", false); return `[data-account-reserve="studio"]`; } },
+  // An open row whose reserve holds, with credits on: the credits note stays under its switch, the selects say the setting once.
+  { id: "reserve-over-open", set: "core", engine: "codex", reserve: { "night-shift": { shape: "ceiling", percent: 85, blocks: true, untilInHours: 48 } }, run: async (page) => {
+    await openRow(page, "night-shift");
+    return `[data-account-reserve-controls="night-shift"]`;
+  } },
   { id: "reserve-save-failed", set: "core", engine: "codex", refuse: { reserve: true }, run: async (page) => {
     await openRow(page, "studio");
     await page.locator(`[data-account-reserve-select="studio"]`).selectOption("ceiling:85");
@@ -472,11 +495,13 @@ export const ROW_STATES: RowState[] = [
   } },
 ];
 
-/** The reserve line is drawn, and its dot says whether it holds new work now. */
+/** The reserve line is drawn, and the row's status dot is amber exactly while the reserve holds new work. */
 async function expectReserve(page: Page, id: string, blocks: boolean) {
   const line = page.locator(`[data-account-reserve="${id}"]`);
   await line.waitFor();
   if ((await line.getAttribute("data-account-reserve-blocks") === "true") !== blocks) throw new Error(`reserve ${id}: the line says blocks=${!blocks}, the state ${blocks}`);
+  const tone = await page.locator(`${rowOf(id)} [data-account-status]`).getAttribute("data-account-status-tone");
+  if ((tone === "warning") !== blocks) throw new Error(`reserve ${id}: the status dot is ${tone} while the reserve ${blocks ? "holds" : "does not hold"}`);
 }
 
 /** The open row offers the reserve presets and the daytime windows on the panel's select. */

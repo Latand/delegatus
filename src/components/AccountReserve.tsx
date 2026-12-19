@@ -36,35 +36,43 @@ export async function saveAccountReserve(engine: "claude" | "codex", accountId: 
   }
 }
 
-/** The short reserve note the row's status dot carries in its popover; null unless the reserve holds new work now. */
-export function reserveDotNote(reserve: AccountReserveView | undefined, now: number, t: ReturnType<typeof useLocale>["t"]): string | null {
+/** A clock range that never breaks across a line: word joiners hold the dash to both times. */
+export const reserveRange = (daytime: ReserveDaytime) => `${pad(daytime.start)}:00\u2060–\u2060${pad(daytime.end)}:00`;
+
+/** The reserve's hold in the words of the row's status popover, on its own line there; null unless the reserve holds new work now. */
+export function reserveHoldNote(reserve: AccountReserveView | undefined, now: number, t: ReturnType<typeof useLocale>["t"]): string | null {
   if (!reserve?.blocks) return null;
   return reserve.until === null ? t("accounts.reserve.holding") : t("accounts.reserve.holdingUntil", { time: formatResetClock(reserve.until, now) });
 }
 
 /**
- * The reserve line under an account's limits: the setting, the pace and
- * today's spend, led by a small dot that is amber while the reserve holds new
- * work back. Plain text in the row's own type, no pill.
+ * The reserve line under an account's limits, in the row's muted type: at
+ * most two facts, the setting with its hours and the day's pace with today's
+ * spend. Whether the reserve holds new work now is the status dot's: amber,
+ * with the hold on its own popover line. An open row's selects already say the
+ * setting and its hours, so there the line keeps only the pace.
  */
-export function AccountReserveLine({ account, now, className }: { account: AccountOption; now: number; className: string }) {
-  const { t } = useLocale();
+export function AccountReserveLine({ account, open, className }: { account: AccountOption; open: boolean; className: string }) {
+  const { t, locale } = useLocale();
   const reserve = account.reserve;
   if (!reserve) return null;
-  const parts = [reserve.shape === "ceiling"
-    ? t("accounts.reserve.ceilingLine", { percent: reserve.percent })
-    : t("accounts.reserve.paceLine", { percent: reserve.percent })];
-  if (reserve.daytime) parts.push(t("accounts.reserve.nightsOnly", { start: pad(reserve.daytime.start), end: pad(reserve.daytime.end) }));
-  if (reserve.shape === "pace" && reserve.pacePerDay !== null) {
-    parts.push(t("accounts.reserve.pace", { pace: reserve.pacePerDay }));
-    if (reserve.todaySpend !== null) parts.push(t("accounts.reserve.today", { spend: reserve.todaySpend }));
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  const facts: string[] = [];
+  if (!open) {
+    const key = reserve.shape === "ceiling"
+      ? reserve.daytime ? "accounts.reserve.ceilingLineNights" : "accounts.reserve.ceilingLine"
+      : reserve.daytime ? "accounts.reserve.paceLineNights" : "accounts.reserve.paceLine";
+    facts.push(t(key, { percent: reserve.percent, range: reserve.daytime ? reserveRange(reserve.daytime) : "" }));
   }
-  const note = reserveDotNote(reserve, now, t) ?? (reserve.active ? null : t("accounts.reserve.openByDay"));
-  if (note) parts.push(note);
+  if (reserve.shape === "pace" && reserve.pacePerDay !== null) {
+    const pace = number.format(reserve.pacePerDay);
+    facts.push(reserve.todaySpend === null ? t("accounts.reserve.pace", { pace }) : t("accounts.reserve.today", { spend: number.format(reserve.todaySpend), pace }));
+  }
+  if (facts.length === 0) return null;
+  const text = facts.join(" · ");
   return (
-    <p data-account-reserve={account.id} data-account-reserve-blocks={reserve.blocks ? "true" : undefined} data-account-line className={`flex items-baseline gap-1.5 break-words ${className}`}>
-      <span aria-hidden className={`inline-block h-1.5 w-1.5 shrink-0 translate-y-[-1px] rounded-full ${reserve.blocks ? "bg-warning" : "bg-muted/60"}`} />
-      <span className={reserve.blocks ? "text-warning" : "text-muted"}>{parts.join(" · ")}</span>
+    <p data-account-reserve={account.id} data-account-reserve-blocks={reserve.blocks ? "true" : undefined} data-account-line className={`break-words text-muted ${className}`}>
+      {text.charAt(0).toUpperCase() + text.slice(1)}
     </p>
   );
 }
@@ -106,20 +114,23 @@ export function AccountReserveControls({ account, engine, state, phone, classNam
   const daytimeChoices: string[] = (DAYTIME_CHOICES as readonly string[]).includes(shownDaytime) || shownDaytime === "always"
     ? [...DAYTIME_CHOICES] : [...DAYTIME_CHOICES, shownDaytime];
   const control = phone ? "min-h-11" : "";
+  const select = "max-w-full justify-self-start";
   const label = (value: string) => {
     const [shape, percent] = value.split(":");
     return shape === "ceiling" ? t("accounts.reserve.optionCeiling", { percent }) : t("accounts.reserve.optionPace", { percent });
   };
   return (
     <div data-account-reserve-controls={account.id} className="flex flex-col gap-1">
-      <label className={`flex flex-wrap items-center gap-x-2 gap-y-1 ${className}`}>
+      {/* One label column for both selects, so they start at the same x at every width. */}
+      <div className={`grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1 ${className}`}>
+      <label className="contents">
         <span className="text-muted">{t("accounts.reserve.label")}</span>
         <Select
           data-account-reserve-select={account.id}
           aria-label={t("accounts.reserve.aria", { label: account.label })}
           value={shownReserve}
           disabled={saving}
-          className={control}
+          className={`${select} ${control}`}
           onChange={(event) => void save(event.target.value, shownDaytime)}
         >
           <option value="none">{t("accounts.reserve.none")}</option>
@@ -127,25 +138,27 @@ export function AccountReserveControls({ account, engine, state, phone, classNam
         </Select>
       </label>
       {shownReserve !== "none" ? (
-        <label className={`flex flex-wrap items-center gap-x-2 gap-y-1 ${className}`}>
+        <label className="contents">
           <span className="text-muted">{t("accounts.reserve.when")}</span>
           <Select
             data-account-reserve-daytime={account.id}
             aria-label={t("accounts.reserve.whenAria", { label: account.label })}
             value={shownDaytime}
             disabled={saving}
-            className={control}
+            className={`${select} ${control}`}
             onChange={(event) => void save(shownReserve, event.target.value)}
           >
             <option value="always">{t("accounts.reserve.always")}</option>
             {daytimeChoices.map((value) => {
               const window = parseDaytime(value)!;
-              return <option key={value} value={value}>{t("accounts.reserve.outside", { start: pad(window.start), end: pad(window.end) })}</option>;
+              return <option key={value} value={value}>{t("accounts.reserve.outside", { range: reserveRange(window) })}</option>;
             })}
           </Select>
         </label>
       ) : null}
-      <p data-account-reserve-scope className={`break-words text-muted ${className}`}>{t("accounts.reserve.scope")}</p>
+      </div>
+      {/* What the reserve fences, said only once there is a reserve. */}
+      {shownReserve !== "none" ? <p data-account-reserve-scope className={`break-words text-muted ${className}`}>{t("accounts.reserve.scope")}</p> : null}
       {failed ? <p role="alert" data-account-reserve-failed className={`break-words text-danger ${className}`}>{t("accounts.reserve.saveFailed")}</p> : null}
     </div>
   );

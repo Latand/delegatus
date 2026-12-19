@@ -1359,6 +1359,23 @@ test("an opened row keeps a credit reading time that differs from the limits' by
   } finally { setSystemTime(); }
 });
 
+test("an opened row keeps what spending credits does directly under the credits switch, ahead of the reserve controls", async () => {
+  setLocale("en");
+  setSystemTime(new Date("2026-11-05T09:00:00Z"));
+  try {
+    const observed = "2026-11-05T08:00:00Z";
+    const account = { ...managedAcc, spendCredits: true, paidCredits: { balance: "100", checkedAt: observed },
+      limits: { freshness: "fresh" as const, session: null, weekly: { usedPercent: 99, resetsAt: null, windowMinutes: 10_080, observedAt: Date.parse(observed) / 1000 }, checkedAt: observed } };
+    const view = await mount(state(login({ phase: "authenticated" }), { engine: "codex", accounts: [account] }));
+    mounted.push(view);
+    openRow(view.host, account.id);
+    const lines = [...view.host.querySelectorAll("[data-account-spend-credits], [data-account-credits-note], [data-account-reserve-controls]")];
+    expect(lines.map((line) => line.hasAttribute("data-account-spend-credits") ? "switch" : line.hasAttribute("data-account-credits-note") ? "note" : "reserve"))
+      .toEqual(["switch", "note", "reserve"]);
+    expect(lines[1]!.textContent).toBe(translate("en", "accounts.spendCreditsOnShort"));
+  } finally { setSystemTime(); }
+});
+
 test("an opened row with a stale reading says when it was read once, on the Refresh line; the closed row keeps its note", async () => {
   const observedAt = Date.parse("2020-01-01T09:00:00.000Z") / 1000;
   const view = await mount(state(login({ phase: "authenticated" }), {
@@ -1626,7 +1643,7 @@ test.each(["en", "uk"] as const)("a reading at the ceiling is said once on the r
 
 /* ── The operator's account reserve on the row ─────────────────────────── */
 
-test.each(["en", "uk"] as const)("the row shows the reserve, its pace and today's spend, and the dot's popover says when it holds new work in %s", async (locale) => {
+test.each(["en", "uk"] as const)("the row shows the reserve with today's spend against the pace, and an amber dot whose popover says when it holds new work in %s", async (locale) => {
   const previous = getLocale();
   const now = 1_800_000_000;
   setSystemTime(new Date(now * 1000));
@@ -1641,16 +1658,31 @@ test.each(["en", "uk"] as const)("the row shows the reserve, its pace and today'
     mounted.push(view);
     const line = (id: string) => view.host.querySelector(`[data-account-reserve="${id}"]`)!;
     const words = (key: Parameters<typeof translate>[1], params: Record<string, string | number> = {}) => translate(locale, key, params);
+    const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+    const decimal = locale === "uk" ? "," : ".";
     const holding = words("accounts.reserve.holdingUntil", { time: formatResetClock(until, now) });
+    // Two facts at most: the setting, and today's spend against the pace in the locale's decimals. The hold is not on the line.
     expect(line("acc-a").getAttribute("data-account-reserve-blocks")).toBe("true");
-    expect(line("acc-a").textContent).toBe([words("accounts.reserve.paceLine", { percent: 5 }), words("accounts.reserve.pace", { pace: 7.9 }),
-      words("accounts.reserve.today", { spend: 8.1 }), holding].join(" · "));
+    expect(line("acc-a").textContent).toBe([words("accounts.reserve.paceLine", { percent: 5 }), words("accounts.reserve.today", { spend: `8${decimal}1`, pace: `7${decimal}9` })].join(" · "));
+    expect(line("acc-a").textContent).not.toContain(holding);
+    expect(line("acc-a").className).toContain("text-muted");
+    // The hours join the setting in one clause, the range held together by word joiners.
     expect(line("acc-b").getAttribute("data-account-reserve-blocks")).toBeNull();
-    expect(line("acc-b").textContent).toBe([words("accounts.reserve.ceilingLine", { percent: 85 }), words("accounts.reserve.nightsOnly", { start: "08", end: "23" }),
-      words("accounts.reserve.openByDay")].join(" · "));
-    // Status as a dot: the hold is said in the existing status dot's short popover, not in a pill.
-    flushSync(() => { (view.host.querySelector('[data-account-row="acc-a"] [data-account-status]') as HTMLButtonElement).click(); });
-    expect(document.body.querySelector('[data-account-status-popover="acc-a"]')!.textContent).toContain(`${words("accounts.reserve.label")}: ${holding}`);
+    expect(line("acc-b").textContent).toBe(words("accounts.reserve.ceilingLineNights", { percent: 85, range: "08:00\u2060–\u206023:00" }));
+    // Status as a dot: amber while the reserve holds, the hold on its own popover line, no pill.
+    const dot = (id: string) => view.host.querySelector<HTMLButtonElement>(`[data-account-row="${id}"] [data-account-status]`)!;
+    expect(dot("acc-a").getAttribute("data-account-status-tone")).toBe("warning");
+    expect(dot("acc-a").getAttribute("aria-label")).toContain(holding);
+    expect(dot("acc-b").getAttribute("data-account-status-tone")).not.toBe("warning");
+    flushSync(() => { dot("acc-a").click(); });
+    const popover = document.body.querySelector('[data-account-status-popover="acc-a"]')!;
+    expect(popover.querySelector("[data-account-status-hold]")?.textContent).toBe(capital(holding));
+    expect(popover.textContent).not.toContain(words("accounts.reserve.label"));
+    // An open row's selects say the setting and its hours, so the line keeps only the pace.
+    openRow(view.host, "acc-a");
+    expect(line("acc-a").textContent).toBe(capital(words("accounts.reserve.today", { spend: `8${decimal}1`, pace: `7${decimal}9` })));
+    openRow(view.host, "acc-b");
+    expect(view.host.querySelector('[data-account-reserve="acc-b"]')).toBeNull();
   } finally { setLocale(previous); }
 });
 
@@ -1666,13 +1698,14 @@ test("the open row sets the reserve and its hours through the operator route, an
     const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex", refresh: async () => { reads += 1; return true; } }), "header");
     mounted.push(view);
     openRow(view.host, "acc-a");
-    expect(view.host.querySelector('[data-account-reserve-scope]')?.textContent).toBe(translate(getLocale(), "accounts.reserve.scope"));
     const select = view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!;
     expect(select.value).toBe("none");
-    // The hours control appears only once there is a reserve to apply.
+    // The hours control and the running-turns line appear only once there is a reserve to apply.
     expect(view.host.querySelector('[data-account-reserve-daytime="acc-a"]')).toBeNull();
+    expect(view.host.querySelector('[data-account-reserve-scope]')).toBeNull();
     choose(select, "ceiling:85");
     await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(view.host.querySelector('[data-account-reserve-scope]')?.textContent).toBe(translate(getLocale(), "accounts.reserve.scope"));
     choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-daytime="acc-a"]')!, "8-23");
     await new Promise((resolve) => setTimeout(resolve, 0));
     choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "none");

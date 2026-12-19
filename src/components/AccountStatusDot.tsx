@@ -112,7 +112,7 @@ function placeBelowName(anchor: HTMLElement | null, bubble: HTMLElement): Bubble
  * carrier of the state; the popover adds the plan, the next-for-unpinned note
  * and the account id when it differs from the label.
  */
-export function AccountStatusDot({ accountId, label, word, tone, plan, note, phone }: {
+export function AccountStatusDot({ accountId, label, word, tone, plan, note, hold = null, phone }: {
   accountId: string;
   label: string;
   /** The sign-in state in words, shown first in the popover and named by the button. */
@@ -121,6 +121,8 @@ export function AccountStatusDot({ accountId, label, word, tone, plan, note, pho
   plan: string | null;
   /** The next-for-unpinned note, when this account carries it. */
   note: string | null;
+  /** Why new work is held back from this account now (the operator's reserve): its own line, and part of the button's name. */
+  hold?: string | null;
   phone: boolean;
 }) {
   const anchorRef = useRef<HTMLButtonElement>(null);
@@ -175,7 +177,7 @@ export function AccountStatusDot({ accountId, label, word, tone, plan, note, pho
         type="button"
         data-account-status={accountId}
         data-account-status-tone={tone}
-        aria-label={`${label}: ${word}`}
+        aria-label={hold ? `${label}: ${word}; ${hold}` : `${label}: ${word}`}
         aria-expanded={open}
         aria-describedby={open ? bubbleId : undefined}
         onPointerEnter={(event) => { if (event.pointerType === "mouse") setHovered(true); }}
@@ -209,6 +211,7 @@ export function AccountStatusDot({ accountId, label, word, tone, plan, note, pho
             <span className="font-semibold text-primary">{capital(word)}</span>
             {plan ? <span className="text-secondary"> · {capital(plan)}</span> : null}
             {note ? <span className="text-secondary"> · {note}</span> : null}
+            {hold ? <span data-account-status-hold className="block text-secondary">{capital(hold)}</span> : null}
             {accountId !== label ? <code data-account-id className="block break-all font-mono text-[10.5px] text-secondary">{accountId}</code> : null}
           </span>
         </TooltipBubble>
