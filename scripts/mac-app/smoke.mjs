@@ -589,9 +589,12 @@ async function notFoundCases() {
 const child = spawn(process.execPath, [${JSON.stringify(join(packageRoot, "dist/standalone/server.js"))}, process.argv.at(-1)], {stdio:'inherit'});
 process.on('SIGTERM', () => child.kill('SIGTERM'));
 child.on('exit', () => process.exit(0));\n`);
-      writeFileSync(join(packageRoot, "dist/standalone/server.js"), `import {existsSync,writeFileSync} from 'node:fs';
+      writeFileSync(join(packageRoot, "dist/standalone/server.js"), `import {existsSync,renameSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
-writeFileSync(${JSON.stringify(handshake)}, JSON.stringify({launcher:process.ppid,server:process.pid}));
+// The driver reads both cleanup PIDs as soon as the handshake exists.
+const handshake = ${JSON.stringify(handshake)};
+writeFileSync(handshake + '.tmp', JSON.stringify({launcher:process.ppid,server:process.pid}));
+renameSync(handshake + '.tmp', handshake);
 const server=createServer((request,response)=>{
  const diagnostics=request.url==='/api/onboarding/diagnostics';
  const status=diagnostics?(existsSync(${JSON.stringify(ready)})?204:404):${mode === "legacy-unready" ? 503 : 200};
