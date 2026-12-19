@@ -186,7 +186,7 @@ function ProjectMemorySourceRow({ project, phone = false, inset = false, readEve
         ) : null}
       </span>
       {inherited ? null : (
-        <SettingSwitch enabled={enabled} size={phone ? "sheet" : "row"} className={phone ? "-mr-1.5" : ""} aria-label={title} aria-describedby={stateId} disabled={!view || readFailed || saving || (enabled ? !view.trial : view.orchestrator === false)}
+        <SettingSwitch enabled={enabled} size={phone ? "sheet" : "row"} className={phone ? "-mr-1.5" : ""} aria-label={title} aria-describedby={stateId} disabled={!view || saving || (enabled ? !view.trial : view.orchestrator === false)}
           data-memory-source-switch="" onClick={() => void press()} />
       )}
     </div>
