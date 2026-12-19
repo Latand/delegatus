@@ -13,7 +13,7 @@ import { humanizeDuration } from "@/components/turnDuration";
 import { fmtAge } from "@/components/utils";
 import { WorkLinkRow, WorkLinkText } from "@/components/workLinks/WorkLinkChips";
 import { useWorkLinks, type WorkLinkTarget } from "@/components/workLinks/workLinksContext";
-import { CountCircle, identityTitle, StageIdentity, StagePlaceLine, StagePlaceMark } from "@/components/kanban/identityMarks";
+import { CountCircle, identityTitle, NextPill, StageIdentity, StagePlaceLine, StagePlaceMark } from "@/components/kanban/identityMarks";
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
 import { ChevronDown, ChevronRight, MoreGlyph, svgProps } from "@/components/kanban/kanbanGlyphs";
 import { STAGE_TONE } from "@/components/kanban/pipelineGraph";
@@ -39,7 +39,7 @@ import {
   stageCloudTaskUrl,
 } from "./pipelineModel";
 import {
-  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
+  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
@@ -164,6 +164,9 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
       </span>
       {chip.rounds ? <CountCircle n={chip.rounds} tone="neutral" label={t("kanban.stageAriaRounds", { stage: name, state, count: chip.rounds })} /> : null}
       {drawn(suffix) ? <ReturnSuffix arc={suffix.arc} title={suffix.title} /> : null}
+      {/* The glyph is what last ran; a configuration that moved on since says
+          what runs next, beside it, without a hover. */}
+      {identity?.next ? <NextPill next={identity.next} expanded={false} glyph /> : null}
       {identity?.place ? <StagePlaceMark place={identity.place} /> : null}
     </>
   );
@@ -519,17 +522,20 @@ function MergeStatusNote({ pipeline }: { pipeline: Pipeline }) {
   const { t } = useLocale();
   const word = laneMergeWord(pipeline);
   if (!word || mergeNeedsYou(pipeline)) return null;
-  if (word === "waiting" || word === "updating") return <p className="pb-merge-note" data-merge-note="waiting">{t("pipelineBlock.merge.waitingHint")}</p>;
+  if (word === "waiting" || word === "updating") {
+    const names = pendingCheckNames(pipeline.merge);
+    return <p className="pb-merge-note" data-merge-note="waiting">{names ? t("pipelineBlock.mergeReason.pending", { names }) : t("pipelineBlock.merge.waitingHint")}</p>;
+  }
   if (word === "merged" && pipeline.merge?.by === "auto-merge") return <p className="pb-merge-note" data-merge-note="merged">{t("pipelineBlock.merge.byDelegatus")}</p>;
   if (word === "stopped") return <p className="pb-merge-note" data-merge-note="stopped">{t("pipelineBlock.merge.reason", { reason: mergeReasonText(t, pipeline.merge?.reason ?? null) })}</p>;
   return null;
 }
 
-function MergeNote({ pipeline }: { pipeline: Pipeline }) {
+function MergeNote({ pipeline, checksInHeader }: { pipeline: Pipeline; checksInHeader?: boolean }) {
   const { t } = useLocale();
   const names = pipeline.merge?.optionalFailedChecks ?? [];
   return <>
-    <MergeStatusNote pipeline={pipeline} />
+    {!checksInHeader && <MergeStatusNote pipeline={pipeline} />}
     {names.length > 0 && <p className="pb-merge-note" data-merge-note="optional-failures">{t("pipelineBlock.merge.optionalFailures", { names: names.join(", ") })}</p>}
   </>;
 }
@@ -605,6 +611,8 @@ export interface PipelineBlockProps {
   /** Card density: the warning line naming why the lane stopped. The closed
       desktop card and the phone card leave it to their state line. */
   reasonLine?: boolean;
+  /** The task card already shows this lane's required checks. */
+  checksInHeader?: boolean;
   /** Screen density: a waiting stage's ⚙, which opens its configuration. */
   onConfigureStage?: (pipeline: Pipeline, stage: PipelineStage) => void;
   /** Screen density: what the host knows about a stage's conversation, which
@@ -815,7 +823,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
         managed.note ? <p className="pb-note" data-managed-on={managed.host}>{managed.note}</p> : null
       ) : (
         <>
-          {answers ? (
+          {answers?.kind === "merge" && props.checksInHeader ? null : answers ? (
             <AnswerPanel pipeline={pipeline} answers={answers} names={names} nameOf={nameOf} />
           ) : needs ? (
             <div className="pb-answer">
@@ -826,7 +834,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
           ) : null}
           <FinishWaitNote pipeline={pipeline} taskId={props.taskId} />
           <UnreviewedNote pipeline={pipeline} />
-          <MergeNote pipeline={pipeline} />
+          <MergeNote pipeline={pipeline} checksInHeader={props.checksInHeader} />
         </>
       )}
       {report ? <div className="pb-note"><StageReportLine pipeline={pipeline} entry={report} names={names} /></div> : null}

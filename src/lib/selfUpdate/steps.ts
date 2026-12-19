@@ -15,7 +15,7 @@ import { recordHelperGroup } from "@/lib/helperLease";
 import { wrapReleaseCommand, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { machineCpuPressureGate, waitForCpuPressure, type CpuPressureGate } from "@/lib/runtime/cpuPressure";
 import { runGit, TIP_REF } from "./git";
-import { OUTPUT_RECEIPT_VERSION, outputFingerprint, versionedOutputFingerprint, withOutputMutationGuard } from "./outputFingerprint";
+import { OUTPUT_RECEIPT_FORMAT, outputFingerprint, withOutputMutationGuard, type OutputReceiptFormat } from "./outputFingerprint";
 import { classifyStatus, disposableIgnoredPath } from "@/lib/pipelines/worktreeSweep";
 import { readStartIdentity, sameProcess, signalGroup, type RecordedPid } from "./pid";
 import { releaseDirFor, type Release } from "./release";
@@ -114,11 +114,13 @@ async function releaseOutputCheck(dir: string, ignored: string[], git: typeof ru
   try {
     const identity = await releaseIdentity(dir, checkout, git);
     const record = JSON.parse(await fs.readFile(identity.marker, "utf8"));
-    if ((record.version !== 1 && record.version !== OUTPUT_RECEIPT_VERSION) || record.sha !== identity.sha || record.directory !== identity.directory
+    // Each receipt is checked with the digest it was written with.
+    const format: OutputReceiptFormat | null = record.version === 1 || record.version === 2 ? record.version : null;
+    if (!format || record.sha !== identity.sha || record.directory !== identity.directory
       || record.device !== identity.device || record.inode !== identity.inode) return disposable;
     const entries = ignored.filter(entry => GENERATED_OUTPUTS.has(entry) && typeof record.outputs?.[entry] === "string");
     recordedDependencies = entries.includes("node_modules/");
-    const matches = async (entry: string) => record.outputs[entry] === await versionedOutputFingerprint(record.version, dir, entry, signal);
+    const matches = async (entry: string) => record.outputs[entry] === await outputFingerprint(dir, entry, signal, undefined, undefined, format);
     await withOutputMutationGuard(dir, entries, signal, async () => {
       for (const entry of entries) if (await matches(entry)) proven.add(entry);
       signal?.throwIfAborted();
@@ -158,7 +160,8 @@ async function withGeneratedOutputs(dir: string, sha: string, work: () => Promis
   const status = await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
   if (status.code) throw new Error("Cannot record generated release outputs");
   const outputs: Record<string, string> = {};
-  for (const entry of classifyStatus(status.stdout, true).ignored) if (GENERATED_OUTPUTS.has(entry)) outputs[entry] = await outputFingerprint(dir, entry, signal);
+  const inventory = (entry: string) => outputFingerprint(dir, entry, signal, undefined, undefined, OUTPUT_RECEIPT_FORMAT);
+  for (const entry of classifyStatus(status.stdout, true).ignored) if (GENERATED_OUTPUTS.has(entry)) outputs[entry] = await inventory(entry);
   signal.throwIfAborted();
   const identityAfterInventory = await releaseIdentity(dir, checkout, runGit);
   signal.throwIfAborted();
@@ -166,7 +169,7 @@ async function withGeneratedOutputs(dir: string, sha: string, work: () => Promis
     throw new Error("Release identity changed while inventorying outputs");
   signal.throwIfAborted();
   const temporary = `${identity.marker}.${process.pid}.tmp`;
-  const receipt = JSON.stringify({ version: OUTPUT_RECEIPT_VERSION, ...identity, marker: undefined, outputs });
+  const receipt = JSON.stringify({ version: OUTPUT_RECEIPT_FORMAT, ...identity, marker: undefined, outputs });
   let renamed = false;
   try {
     await fs.writeFile(temporary, receipt, { mode: 0o600, flag: "wx" });
@@ -182,7 +185,7 @@ async function withGeneratedOutputs(dir: string, sha: string, work: () => Promis
     await withOutputMutationGuard(dir, Object.keys(outputs), signal, async assertStable => {
       for (let pass = 0; pass < 2; pass++) {
         for (const [entry, fingerprint] of Object.entries(outputs)) {
-          if (fingerprint !== await outputFingerprint(dir, entry, signal)) throw new Error("Release output changed before provenance was consumed");
+          if (fingerprint !== await inventory(entry)) throw new Error("Release output changed before provenance was consumed");
           signal.throwIfAborted();
         }
       }

@@ -411,7 +411,8 @@ test.each([[2, "uncertain"], [20, "uncertain"], [180, "uncertain"], [20, "interr
   expect(released?.detail).toContain(status === "no-record" ? "arrival could not be verified" : diagnostic);
   if (age === 2) {
     expect(released?.detail).not.toContain(privatePath);
-    expect(released?.detail).toContain("problem.txt");
+    expect(released?.detail).toContain("[redacted-path]");
+    expect(released?.detail).not.toContain("problem.txt");
   }
   expect(released?.verdict).toBe("dropped");
   expect(f.row().eventsThrough).toBe(before.eventsThrough);

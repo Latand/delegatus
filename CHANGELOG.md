@@ -8,6 +8,17 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Opening a document from an evidence folder says why it fails.** The preview
+  serves only images from the evidence folder, so a Markdown or text report
+  linked from there showed "Access denied", which reads like a file-permission
+  fault. It now answers "This file type cannot be previewed" for any other type
+  under an evidence root and keeps "Access denied" for paths outside the allowed
+  roots. The Orchestrator role prompt and `docs/design/task-file-preview.md` say
+  where a document the operator should open belongs: the project checkout or
+  the stage scratch ([#5199]).
+
 ### Changed
 
 - **OpenAI dictation shows your words while you speak.** Words spoken before the
@@ -8629,3 +8640,4 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#4929]: https://github.com/Latand/delegatus/pull/4929
 [#4930]: https://github.com/Latand/delegatus/pull/4930
 [#4939]: https://github.com/Latand/delegatus/pull/4939
+[#5199]: https://github.com/Latand/delegatus/issues/5199

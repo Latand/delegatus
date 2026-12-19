@@ -5,7 +5,7 @@ import fs from "node:fs";
 import * as nativeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { outputFingerprint, versionedOutputFingerprint, withOutputMutationGuard } from "./outputFingerprint";
+import { outputFingerprint, withOutputMutationGuard } from "./outputFingerprint";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -19,8 +19,8 @@ function fixture() {
   return root;
 }
 
-// Independent reference for the original and current receipt formats.
-async function referenceFingerprint(dir: string, output: string, version = 2) {
+// The original receipt format, independent of the worker's implementation.
+async function legacyFingerprint(dir: string, output: string) {
   const hash = createHash("sha256"), pending = [output.replace(/\/$/, "")];
   let visited = 0;
   while (pending.length) {
@@ -30,8 +30,7 @@ async function referenceFingerprint(dir: string, output: string, version = 2) {
     if (stat.isDirectory()) {
       for (const name of (await fs.promises.readdir(file)).sort().reverse()) pending.push(`${entry}/${name}`);
     } else if (stat.isFile() || stat.isSymbolicLink()) {
-      hash.update(JSON.stringify([String(stat.size), String(stat.mtimeNs),
-        version === 2 && output === "node_modules/" && stat.isFile() ? null : String(stat.ctimeNs),
+      hash.update(JSON.stringify([String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs),
         stat.isSymbolicLink() ? await fs.promises.readlink(file) : null]));
     } else throw new Error("unsupported");
   }
@@ -48,16 +47,13 @@ function worker(transform: (source: string) => string, observe?: (child: ChildPr
   }) as typeof spawn;
 }
 
-test("matches both ordered digests with dangling and cyclic symlinks and ignores release configuration", async () => {
+test("matches the original ordered digest with dangling and cyclic symlinks and ignores release configuration", async () => {
   const root = fixture();
   fs.writeFileSync(join(root, ".env"), "BUN_OPTIONS=--preload ./missing-preload.ts\n");
   fs.writeFileSync(join(root, "bunfig.toml"), 'preload = ["./unexpected.ts"]\n');
   fs.writeFileSync(join(root, "unexpected.ts"), 'throw new Error("Release configuration was loaded");');
-  expect(await outputFingerprint(root, "node_modules/", undefined, worker(source => source))).toBe(await referenceFingerprint(root, "node_modules/"));
-  expect(await versionedOutputFingerprint(1, root, "node_modules/")).toBe(await referenceFingerprint(root, "node_modules/", 1));
-  fs.renameSync(join(root, "node_modules"), join(root, ".next"));
-  expect(await outputFingerprint(root, ".next/")).toBe(await referenceFingerprint(root, ".next/", 1));
-  expect(await outputFingerprint(root, ".next/a")).toBe(await referenceFingerprint(root, ".next/a", 1));
+  expect(await outputFingerprint(root, "node_modules/", undefined, worker(source => source))).toBe(await legacyFingerprint(root, "node_modules/"));
+  expect(await outputFingerprint(root, "node_modules/a")).toBe(await legacyFingerprint(root, "node_modules/a"));
 });
 
 for (const variant of ["add", "remove", "replace", "write", "symlink"]) {
@@ -68,8 +64,56 @@ for (const variant of ["add", "remove", "replace", "write", "symlink"]) {
     if (variant === "replace") { fs.renameSync(join(root, "node_modules/a"), join(root, "old")); fs.writeFileSync(join(root, "node_modules/a"), "first"); }
     if (variant === "write") fs.writeFileSync(join(root, "node_modules/a"), "changed");
     if (variant === "symlink") { fs.unlinkSync(join(root, "node_modules/sub/link")); fs.symlinkSync("elsewhere", join(root, "node_modules/sub/link")); }
-    expect(await outputFingerprint(root, "node_modules/")).toBe(await referenceFingerprint(root, "node_modules/"));
+    expect(await outputFingerprint(root, "node_modules/")).toBe(await legacyFingerprint(root, "node_modules/"));
     expect(await outputFingerprint(root, "node_modules/")).not.toBe(before);
+  });
+}
+
+// Bun links installed files from its shared cache; every other install or
+// removal of the same package version moves the shared inode's ctime.
+test("format 2 keeps its digest when another link to a file comes and goes; format 1 does not", async () => {
+  const root = fixture();
+  const v1 = await outputFingerprint(root, "node_modules/"), v2 = await outputFingerprint(root, "node_modules/", undefined, undefined, undefined, 2);
+  expect(v2).not.toBe(v1);
+  fs.linkSync(join(root, "node_modules/a"), join(root, "other-install"));
+  expect(await outputFingerprint(root, "node_modules/", undefined, undefined, undefined, 2)).toBe(v2);
+  fs.unlinkSync(join(root, "other-install"));
+  expect(await outputFingerprint(root, "node_modules/", undefined, undefined, undefined, 2)).toBe(v2);
+  expect(await outputFingerprint(root, "node_modules/")).not.toBe(v1);
+  expect(await outputFingerprint(root, "node_modules/")).toBe(await legacyFingerprint(root, "node_modules/"));
+});
+
+test("format 2 leaves Next's own cache out of the .next digest and keeps every other entry in it", async () => {
+  const root = fixture();
+  fs.mkdirSync(join(root, ".next/cache/webpack"), { recursive: true });
+  fs.mkdirSync(join(root, ".next/static"));
+  fs.writeFileSync(join(root, ".next/static/chunk.js"), "chunk");
+  fs.writeFileSync(join(root, ".next/cache/webpack/0.pack"), "pack");
+  const v2 = () => outputFingerprint(root, ".next/", undefined, undefined, undefined, 2);
+  const before = await v2();
+  fs.rmSync(join(root, ".next/cache/webpack"), { recursive: true });
+  fs.mkdirSync(join(root, ".next/cache/images"));
+  fs.writeFileSync(join(root, ".next/cache/images/served"), "runtime");
+  expect(await v2()).toBe(before);
+  fs.rmSync(join(root, ".next/cache"), { recursive: true });
+  expect(await v2()).toBe(before);
+  fs.writeFileSync(join(root, ".next/static/chunk.js"), "foreign");
+  expect(await v2()).not.toBe(before);
+  const edited = await v2();
+  fs.writeFileSync(join(root, ".next/static/foreign.png"), "foreign");
+  expect(await v2()).not.toBe(edited);
+});
+
+for (const variant of ["add", "remove", "replace", "write", "symlink"]) {
+  test(`format 2 changes the digest after ${variant}`, async () => {
+    const root = fixture(), digest = () => outputFingerprint(root, "node_modules/", undefined, undefined, undefined, 2);
+    const before = await digest();
+    if (variant === "add") fs.writeFileSync(join(root, "node_modules/new"), "new");
+    if (variant === "remove") fs.unlinkSync(join(root, "node_modules/a"));
+    if (variant === "replace") { fs.renameSync(join(root, "node_modules/a"), join(root, "old")); fs.writeFileSync(join(root, "node_modules/a"), "first"); }
+    if (variant === "write") fs.writeFileSync(join(root, "node_modules/a"), "changed");
+    if (variant === "symlink") { fs.unlinkSync(join(root, "node_modules/sub/link")); fs.symlinkSync("elsewhere", join(root, "node_modules/sub/link")); }
+    expect(await digest()).not.toBe(before);
   });
 }
 
@@ -240,7 +284,7 @@ test("cancellation during a real walk rejects after the child exits, then permit
   expect(controller.signal.aborted).toBe(true);
   expect(child!.signalCode).toBe("SIGKILL");
   expect(() => process.kill(child!.pid!, 0)).toThrow();
-  expect(await outputFingerprint(root, "node_modules/")).toBe(await referenceFingerprint(root, "node_modules/"));
+  expect(await outputFingerprint(root, "node_modules/")).toBe(await legacyFingerprint(root, "node_modules/"));
 });
 
 test("the deadline kills a stalled worker and waits for close", async () => {
@@ -265,7 +309,7 @@ test("accepts exactly 250000 entries and refuses one more in a fresh worker", as
     const count = bucket === 0 ? 998 : 999;
     for (let i = 1; i < count; i++) fs.linkSync(seed, join(directory, String(i)));
   }
-  expect(await outputFingerprint(root, "node_modules/")).toBe(await referenceFingerprint(root, "node_modules/"));
+  expect(await outputFingerprint(root, "node_modules/")).toBe(await legacyFingerprint(root, "node_modules/"));
   fs.writeFileSync(join(output, "extra"), "");
   await expect(outputFingerprint(root, "node_modules/")).rejects.toThrow("inventory failed");
 }, 120_000);

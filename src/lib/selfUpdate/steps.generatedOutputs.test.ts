@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareExistingRelease, realPorts, UpdateRunner } from "./steps";
 import { runGit } from "./git";
-import { versionedOutputFingerprint } from "./outputFingerprint";
+import { outputFingerprint } from "./outputFingerprint";
 import { ReleasePointer } from "./release";
 
 const roots: string[] = [];
@@ -153,7 +153,7 @@ test("unchanged version 1 dependencies still verify with their original ctime", 
   await realPorts(() => {}).withGeneratedOutputs!(h.release, h.sha, h.generate, h.root);
   const record = JSON.parse(fs.readFileSync(h.marker, "utf8"));
   record.version = 1;
-  record.outputs["node_modules/"] = await versionedOutputFingerprint(1, h.release, "node_modules/");
+  record.outputs["node_modules/"] = await outputFingerprint(h.release, "node_modules/", undefined, undefined, undefined, 1);
   fs.writeFileSync(h.marker, JSON.stringify(record));
   expect(await prepareExistingRelease(h.release, h.root)).toBeNull();
   fs.writeFileSync(join(h.release, "node_modules/asset.png"), "changed");
