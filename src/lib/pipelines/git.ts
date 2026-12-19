@@ -7,7 +7,7 @@ import { dependencyInstallFailure, prepareLockedDependencies } from "./lockedDep
 import { stateDir } from "@/lib/configDir";
 import { shortId } from "@/lib/shortIds";
 export { preparePipelineSetup } from "./setupRecipe";
-import { publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationPrivacyRefusal } from "./publicationHistory";
+import { INTERRUPTED_PUBLICATION_NOT_LANDED, notLandedPublicationPark, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationPrivacyRefusal, UNCONFIRMED_PUBLICATION_NOT_LANDED } from "./publicationHistory";
 export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -2682,17 +2682,17 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
         ? { ok: true, sha: operation.sha, remote: "published", ...(phaseTimings ? { phaseTimings } : {}) }
         : retained
           ? { ok: false, error: failure ? publicationFailureDetail(failure)
-            : retained.ok ? "publication did not leave its accepted head on the remote; the executor completed without confirmation"
+            : retained.ok ? UNCONFIRMED_PUBLICATION_NOT_LANDED
               : redactBounded(redactPublicationText(retained.error), 4500),
             ...(failure ? { failure } : {}), ...(!retained.ok && retained.outcome ? { outcome: retained.outcome } : {}),
             ...(phaseTimings ? { phaseTimings } : {}) }
-          : { ok: false, error: "interrupted publication did not leave its accepted head on the remote" };
+          : { ok: false, error: INTERRUPTED_PUBLICATION_NOT_LANDED };
       if (!result.ok && (!retained || (retained.ok && retained.uncertain))) result.outcome = "not-landed";
       const attempt = current.runs.find((run) => run.stageId === current.cursor?.stageId)?.attempts.at(-1);
       const publicationPark = current.stateDetail?.startsWith("publishing the passed stage:") === true
         || current.stateDetail?.startsWith("the worktree moved ") === true
         || current.stateDetail?.startsWith("the accepted head cannot be verified before completion:") === true
-        || current.stateDetail === "interrupted publication did not leave its accepted head on the remote";
+        || notLandedPublicationPark(current.stateDetail);
       // Older engines parked the accepted attempt itself. Preserve its pass
       // before replacing the legacy display prefix, and upgrade the operation
       // so subsequent recovery uses durable identity rather than diagnostics.

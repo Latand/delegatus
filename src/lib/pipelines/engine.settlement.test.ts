@@ -157,6 +157,51 @@ test.each([false, true])("own-id takeover resumes a delivery-refusal park withou
   expect(box.order).toEqual(["commit", `push:${box.passedSha}`]);
 });
 
+// 2026-12-19: four lanes stayed parked on the interrupted-publication text
+// after an own-id takeover, although their later publication landed.
+test.each([
+  ["publish", "lost"], ["publish", "retained"], ["settled", "lost"], ["settled", "retained"],
+] as const)("an interrupted publication taken over then published advances the lane (%s, executor result %s)", async (route, executorResult) => {
+  const { h, box, pipeline } = await interruptedPublication();
+  const id = pipeline.id;
+  pipeline.state = "needs_decision";
+  pipeline.stateDetail = `publishing the passed stage: publisher ${id} at epoch 1 is in flight or uncertain`;
+  // A restart can stop the publisher before it records any outcome.
+  if (executorResult === "lost") delete pipeline.delivery!.operation!.executor!.result;
+  savePipelines([pipeline]);
+  const notLanded = executorResult === "lost" ? "interrupted publication did not leave its accepted head on the remote"
+    : "publication did not leave its accepted head on the remote; the executor completed without confirmation";
+  expect((await patchPipeline(id, { action: "takeover", expectedOwner: id, expectedEpoch: 1,
+    reason: "recover the interrupted publisher" }, h.ports)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  const taken = loadPipelines()[0]!;
+  expect(taken).toMatchObject({ state: "needs_decision", stateDetail: notLanded,
+    cursor: { stageId: "build", state: "committing" }, remoteAction: { action: "takeover", state: "settled" },
+    delivery: { ownerId: id, epoch: 2, active: true } });
+  expect(taken.delivery!.operation).toBeUndefined();
+  expect(box.order).toEqual(["commit"]);
+  if (route === "publish") {
+    expect((await patchPipeline(id, { action: "publish" }, h.ports)).error).toBeUndefined();
+  } else {
+    // A lane an older engine left here: its publication landed at the new
+    // epoch while the park and the passed attempt stayed as they were.
+    box.setRemote(box.passedSha);
+    taken.delivery!.operation = { id: "landed-after-takeover", epoch: 2, sha: box.passedSha, requestKey: "pass:build:1",
+      state: "settled", result: { ok: true, sha: box.passedSha, remote: "published" } };
+    taken.publishedCommit = box.passedSha;
+    savePipelines([taken]);
+  }
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const advanced = loadPipelines()[0]!;
+  expect(advanced).toMatchObject({ state: "running", stateDetail: null, publishedCommit: box.passedSha,
+    cursor: { stageId: "review", activatedBy: { stageId: "build", attempt: 1, edge: "pass" } },
+    delivery: { epoch: 2, operation: { state: "settled", result: { ok: true, remote: "published", sha: box.passedSha } } } });
+  expect(advanced.runs[0]!.attempts).toHaveLength(1);
+  expect(advanced.runs[0]!.attempts[0]).toMatchObject({ state: "passed", verdict: { status: "pass" }, error: null });
+  expect(box.order).toEqual(route === "publish" ? ["commit", `push:${box.passedSha}`] : ["commit"]);
+});
+
 test.each(["paused", "closed"] as const)("a quiescent accepted publication settles while its lane is %s without reopening or republishing", async (state) => {
   const { h, box, pipeline } = await interruptedPublication();
   const operationId = pipeline.delivery!.operation!.id;
