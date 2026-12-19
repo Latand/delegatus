@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { bridgeReportsSetting, codexCloudEnvironmentId, mergeOnReviewSetting, reportTelegramChoice, resetProjectSettingsForTests, setCodexCloudEnvironmentId, setMergeOnReview, setReportTelegram, setPipelineStageRuntime, pipelineStageRuntimeSetting } from "./settings";
+import { autoMergeSetting, batchPublicationEnabled, bridgeReportsSetting, codexCloudEnvironmentId, publicationModeSetting, setPublicationMode, mergeOnReviewSetting, reportTelegramChoice, resetProjectSettingsForTests, setCodexCloudEnvironmentId, setMergeOnReview, setReportTelegram, setPipelineStageRuntime, pipelineStageRuntimeSetting } from "./settings";
 import { persistProjectAliases } from "./aliases";
 
 let directory: string;
@@ -100,4 +100,49 @@ test("legacy Cloud choices use canonical then sorted predecessor precedence, inc
   for (const project of ["repo-z", "repo-middle", "repo-a", "repo-current"]) expect(codexCloudEnvironmentId(project)).toBe("asenvcfg_current");
   expect(setCodexCloudEnvironmentId("repo-z", "")).toBe(true);
   for (const project of ["repo-z", "repo-middle", "repo-a", "repo-current"]) expect(codexCloudEnvironmentId(project)).toBe("");
+});
+
+test("a stored githubCiDecides choice reads as the publication mode with its audit, and the next write migrates the key", () => {
+  const file = path.join(directory, "project-settings.json");
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, projects: {
+    "repo-legacy-batch": { githubCiDecides: { enabled: true, changedAt: NOW, changedBy: "operator" } },
+    "repo-legacy-full": { githubCiDecides: { enabled: false, changedAt: NOW, changedBy: "member-a" } },
+    "repo-both": { githubCiDecides: { enabled: true, changedAt: NOW, changedBy: "operator" }, batchPublication: { enabled: false, changedAt: "2026-10-02T00:00:00Z", changedBy: "conversation_seat" } },
+    "repo-malformed": { githubCiDecides: { enabled: "yes", changedAt: NOW, changedBy: "operator" } },
+  } }));
+  expect(publicationModeSetting("repo-legacy-batch")).toEqual({ mode: "batch", changedAt: NOW, changedBy: "operator" });
+  expect(publicationModeSetting("repo-legacy-full")).toEqual({ mode: "full", changedAt: NOW, changedBy: "member-a" });
+  expect(publicationModeSetting("repo-both")).toEqual({ mode: "full", changedAt: "2026-10-02T00:00:00Z", changedBy: "conversation_seat" });
+  expect(publicationModeSetting("repo-malformed")).toEqual({ mode: "full", changedAt: null, changedBy: null });
+  expect(publicationModeSetting("repo-absent")).toEqual({ mode: "full", changedAt: null, changedBy: null });
+
+  expect(setMergeOnReview("repo-other", true, "operator", NOW)).not.toBeNull();
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")).projects;
+  expect(stored["repo-legacy-batch"]).toEqual({ batchPublication: { enabled: true, changedAt: NOW, changedBy: "operator" } });
+  expect(stored["repo-both"]).toEqual({ batchPublication: { enabled: false, changedAt: "2026-10-02T00:00:00Z", changedBy: "conversation_seat" } });
+  resetProjectSettingsForTests();
+  expect(publicationModeSetting("repo-legacy-batch")).toEqual({ mode: "batch", changedAt: NOW, changedBy: "operator" });
+
+  /* A write that changes nothing keeps the earlier audit. */
+  expect(setPublicationMode("repo-legacy-batch", "batch", "conversation_seat", "2026-10-03T00:00:00Z")).toEqual({ mode: "batch", changedAt: NOW, changedBy: "operator" });
+  expect(setPublicationMode("repo-legacy-batch", "full", "conversation_seat", "2026-10-03T00:00:00Z")).toEqual({ mode: "full", changedAt: "2026-10-03T00:00:00Z", changedBy: "conversation_seat" });
+  expect(setPublicationMode("repo-legacy-batch", "other" as never, "conversation_seat")).toBeNull();
+  expect(batchPublicationEnabled("repo-legacy-batch")).toBe(false);
+});
+
+test("batch publication holds the merge runner off and leaving it restarts the merge switch's clock", () => {
+  const project = "repo-batch-merge";
+  const T1 = "2026-10-01T00:00:00.000Z", T2 = "2026-10-02T00:00:00.000Z", T3 = "2026-10-03T00:00:00.000Z";
+  expect(autoMergeSetting(project)).toEqual({ enabled: false, changedAt: null, changedBy: null });
+  setMergeOnReview(project, true, "operator", T1);
+  expect(autoMergeSetting(project)).toEqual({ enabled: true, changedAt: T1, changedBy: "operator" });
+  setPublicationMode(project, "batch", "conversation_seat", T2);
+  expect(autoMergeSetting(project)).toEqual({ enabled: false, changedAt: T1, changedBy: "operator", batchPublication: true });
+  expect(mergeOnReviewSetting(project)).toEqual({ enabled: true, changedAt: T1, changedBy: "operator" });
+  setPublicationMode(project, "full", "operator", T3);
+  expect(autoMergeSetting(project)).toEqual({ enabled: true, changedAt: T3, changedBy: "operator" });
+  setMergeOnReview(project, false, "operator", T3);
+  setPublicationMode(project, "batch", "operator", "2026-10-04T00:00:00.000Z");
+  /* Off on its own: the runner's reason stays the switch, never batch publication. */
+  expect(autoMergeSetting(project)).toEqual({ enabled: false, changedAt: T3, changedBy: "operator" });
 });

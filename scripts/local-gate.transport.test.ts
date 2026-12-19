@@ -7,7 +7,7 @@ import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import { publicationCheckBinding, readPublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publishPipelineBranch } from "../src/lib/pipelines/git";
 import { recoverablePublication } from "../src/lib/pipelines/publicationHistory";
-import { setGithubCiDecides } from "../src/lib/projects/settings";
+import { setPublicationMode } from "../src/lib/projects/settings";
 import { pipelineCorpus } from "../src/lib/pipelines/fixtures/corpus";
 import { findPipelineRecord, loadPipelines, savePipelines } from "../src/lib/pipelines/store";
 import { realExec, type ExecPort } from "../src/lib/workflows/provision";
@@ -54,7 +54,7 @@ test.each(["pass", "whitespace", "privacy", "policy change"] as const)("GitHub C
   expect(recorded).not.toContain("scripts/local-gate-tests.ts");
 }, 90_000);
 
-test.each(["pass", "revoked", "privacy", "whitespace", "full"] as const)("publisher applies project policy to a cold head with a lockfile mismatch (%s)", async scenario => {
+test.each(["pass", "revoked", "privacy", "whitespace", "full"] as const)("publisher applies the project publication mode to a cold head with a lockfile mismatch (%s)", async scenario => {
   const f = fixture();
   fs.writeFileSync(f.writablePath("bun.lock"), JSON.stringify({ lockfileVersion: 1, configVersion: 1, workspaces: { "": { name: "fixture" } }, packages: {} }));
   fs.mkdirSync(f.writablePath("lint-tool"));
@@ -75,7 +75,7 @@ test.each(["pass", "revoked", "privacy", "whitespace", "full"] as const)("publis
     subject.delivery = { target: { repository: "repo-fixture", remote: http.remote, branch: "refs/heads/main" },
       disposition: "owner", publish: "enabled", active: true, ownerId: subject.id, epoch: 1, journal: [] };
     savePipelines([subject]);
-    setGithubCiDecides(project, scenario !== "full", "operator");
+    setPublicationMode(project, scenario !== "full" ? "batch" : "full", "operator");
     const installs: string[] = [], preparations: string[] = [];
     const exec: ExecPort = async (command, args, cwd, env, options) => {
       if (args[0] === "install") {
@@ -86,7 +86,7 @@ test.each(["pass", "revoked", "privacy", "whitespace", "full"] as const)("publis
       const result = await realExec(command, args, cwd, { ...f.env, ...env }, options);
       if (args.includes("--publication-prepare")) {
         preparations.push(result.stderr);
-        if (scenario === "revoked") setGithubCiDecides(project, false, "operator");
+        if (scenario === "revoked") setPublicationMode(project, "full", "operator");
       }
       return result;
     };
@@ -107,7 +107,7 @@ test.each(["pass", "revoked", "privacy", "whitespace", "full"] as const)("publis
       expect(f.calls().filter(call => call.args[0] === "scripts/privacy-publication-gate.ts")).toHaveLength(scenario === "pass" ? 2 : 1);
       expect(f.calls().some(call => call.args[0] === "scripts/local-gate-tests.ts")).toBe(false);
     }
-  } finally { setGithubCiDecides(project, false, "operator"); savePipelines(previous); http.close(); }
+  } finally { setPublicationMode(project, "full", "operator"); savePipelines(previous); http.close(); }
 }, 90_000);
 
 nativeTest("a first cold native publication completes one check phase before one gated push", async () => {

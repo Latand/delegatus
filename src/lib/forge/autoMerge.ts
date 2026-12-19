@@ -27,7 +27,7 @@ import { isReviewGate } from "@/lib/roles/sizing";
 import { hasLaterArchivedDeliveryOwner, loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
-import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
+import { autoMergeSetting, type AutoMergeSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
 import { patchTask } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasks, taskSelectionSource } from "@/lib/tasks/store";
 
@@ -113,7 +113,9 @@ export interface AutoMergePorts {
   /** Applies `change` to the live record under the pipeline lock and persists
       it when `change` answers true. False when the record is gone or unchanged. */
   mutate: (pipelineId: string, change: (pipeline: Pipeline) => boolean) => Promise<boolean>;
-  setting: (project: string) => MergeOnReviewSetting;
+  /** The effective switch (autoMergeSetting): off while the project
+      publishes in batches, and then marked `batchPublication`. */
+  setting: (project: string) => AutoMergeSetting;
   /** The one pull request the lane's own records join to it, else null. */
   pullRequestOf: (pipeline: Pipeline) => { repository: string; number: number } | null;
   /** What the forge cache last read for a pull request, for a merge the
@@ -599,6 +601,11 @@ export function resetAutoMergeForTests(): void {
 /* ── One step of one lane ───────────────────────────────────────────────── */
 
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Why a merge stops while the effective switch is off. */
+function settingOffReason(setting: AutoMergeSetting): string {
+  return setting.batchPublication ? MERGE_REASONS.batchPublication : MERGE_REASONS.settingOff;
+}
 
 function newMerge(pipeline: Pipeline, pr: { repository: string; number: number | null }, setting: MergeOnReviewSetting, now: number): PipelineMerge {
   return {
@@ -1510,7 +1517,7 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
       return;
     }
     if (!ports.setting(read.project).enabled) {
-      await fail(MERGE_REASONS.settingOff);
+      await fail(settingOffReason(ports.setting(read.project)));
       return;
     }
     const landingRepository = read.delivery!.target.prRepository ?? read.delivery!.target.repository;
@@ -1842,7 +1849,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
   /* A move on GitHub: the setting is read again first (§4.1), and the move
      is recorded before it is made, so a crash leaves a record that says so. */
   if (!setting.enabled) {
-    await commit(ports, read, (live) => { bookkeeping(live); live.state = "cancelled"; live.reason = MERGE_REASONS.settingOff; live.nextReadAt = null; });
+    await commit(ports, read, (live) => { bookkeeping(live); live.state = "cancelled"; live.reason = settingOffReason(setting); live.nextReadAt = null; });
     return;
   }
   if (!view.baseRefName || !policy) {
@@ -2162,7 +2169,7 @@ type MergeAdmissionPorts = Pick<AutoMergePorts, "setting" | "pullRequestOf" | "h
 /** Shared by the sweep and retry-merge. Call again against the live lane under
  * its write lock: a pre-lock observation grants no admission authority. */
 export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmissionPorts = {
-  setting: mergeOnReviewSetting, pullRequestOf: lanePullRequest, hasPublishedPrototype,
+  setting: autoMergeSetting, pullRequestOf: lanePullRequest, hasPublishedPrototype,
 }): { merge: PipelineMerge } | { reason: string } {
   const proactiveError = proactivePipelineExecutionError(pipeline);
   if (proactiveError) return { reason: proactiveError };
@@ -2170,6 +2177,7 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   if (pipeline.hiddenAt) return { reason: "lane is hidden" };
   if (pipeline.merge) return { reason: "lane already has a merge record" };
   const setting = ports.setting(pipeline.project);
+  if (setting.batchPublication) return { reason: MERGE_REASONS.batchPublication };
   if (!setting.enabled) return { reason: 'the project\'s "merge when the review passes" setting is off' };
   if (!setting.changedAt || !(Date.parse(pipeline.closedAt ?? "") >= Date.parse(setting.changedAt)))
     return { reason: "lane did not complete after the merge setting was enabled" };
@@ -2364,7 +2372,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
       continue;
     }
     if ((PIPELINE_MERGE_LIVE_STATES.has(merge.state) || merge.state === "refreshing") && merge.state !== "merging" && !setting.enabled) {
-      await commit(ports, pipeline, (live) => { live.state = "cancelled"; live.reason = MERGE_REASONS.settingOff; live.nextReadAt = null; });
+      await commit(ports, pipeline, (live) => { live.state = "cancelled"; live.reason = settingOffReason(setting); live.nextReadAt = null; });
       continue;
     }
     // Only retirement by this reserved refresh may reopen a cancelled parent.
@@ -2888,7 +2896,7 @@ export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pi
       await yieldToRuntime();
       return changed;
     },
-    setting: mergeOnReviewSetting,
+    setting: autoMergeSetting,
     pullRequestOf: lanePullRequest,
     cachedState: (repository, number) => forgeCacheView().repository(repository)?.pr(number)?.state ?? null,
     hasPublishedPrototype,

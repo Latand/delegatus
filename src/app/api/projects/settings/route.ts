@@ -21,7 +21,7 @@ import {
   type ClaudeCloudTask,
   setCodexCloudEnvironmentId,
   validCodexCloudEnvironmentId,
-  githubCiDecidesSetting, setGithubCiDecides,
+  publicationModeSetting, setPublicationMode, validPublicationMode, type PublicationMode,
   bridgeReportsSetting,
   mergeOnReviewSetting,
   effectiveReportTelegram,
@@ -79,7 +79,10 @@ export interface ProjectSettingsResponse {
   pipelineStageRuntime?: "local" | "codex-cloud";
   pipelineStageRuntimeSetting?: ReturnType<typeof pipelineStageRuntimeSetting>;
   mergeOnReview: MergeOnReviewSetting;
-  githubCiDecides: ReturnType<typeof githubCiDecidesSetting>;
+  /** "batch": lanes publish after privacy and `git diff --check` only, and
+      their PRs land only through the batch merger; "full" runs the whole
+      publication gate per lane. Stored as `githubCiDecides` before. */
+  publicationMode: ReturnType<typeof publicationModeSetting>;
   bridgeReports: BridgeReportsSetting;
   /** What the operator chose for reports besides the bridge log
       (docs/design/orchestrator-reports.md §5.6): a chat, "Log only"
@@ -120,7 +123,7 @@ function answer(project: string): ProjectSettingsResponse {
     pipelineStageRuntimeSetting: stageRuntime,
     agentMemoryMaxBytes: projectAgentMemoryMax(key),
     mergeOnReview: mergeOnReviewSetting(key),
-    githubCiDecides: githubCiDecidesSetting(key),
+    publicationMode: publicationModeSetting(key),
     bridgeReports: bridgeReportsSetting(key),
     reportTelegram: choice,
     reportDestination: effectiveReportTelegram(key),
@@ -158,9 +161,13 @@ async function workspaceGET(request: NextRequest): Promise<NextResponse> {
   return NextResponse.json(answer(project), { headers });
 }
 
-/** The operator's switches, either or both in one write, and the Telegram
-    report destination. Agents read the
-    settings (get_orchestrator, list_pipelines) and have no write path (§9). */
+/** The operator's switches, any of them in one write, and the Telegram
+    report destination. Agents read the settings (get_orchestrator,
+    list_pipelines, seat_tick_settings `publication: null`) and are refused
+    here. The project's designated orchestrator seat writes the publication
+    mode and "merge when the review passes" through seat_tick_settings
+    `publication`, which records its conversation as `changedBy`; every other
+    agent stays read-only (docs/design/merge-policy-and-task-finishing.md). */
 async function workspacePUT(request: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(request);
   if (rejection) { rejection.headers.set("Cache-Control", "no-store"); return rejection; }
@@ -173,7 +180,13 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
   }
   const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : null;
   const project = projectParam(record?.project);
-  const ci = record?.githubCiDecides;
+  /* `githubCiDecides` is the switch's name before batch publication; a
+     boolean there still selects batch (true) or full (false). */
+  const legacyCi = record?.githubCiDecides;
+  const modeInput = record?.publicationMode;
+  const mode: PublicationMode | undefined | null = modeInput !== undefined
+    ? (validPublicationMode(modeInput) && (legacyCi === undefined || legacyCi === (modeInput === "batch")) ? modeInput : null)
+    : legacyCi === undefined ? undefined : typeof legacyCi === "boolean" ? (legacyCi ? "batch" : "full") : null;
   const merge = record?.mergeOnReview;
   const bridge = record?.bridgeReports;
   const cloud = record?.codexCloudEnvironmentId;
@@ -194,7 +207,7 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
     && ((telegram as Record<string, unknown>).topicId === undefined || (Number.isSafeInteger((telegram as Record<string, unknown>).topicId) && ((telegram as Record<string, unknown>).topicId as number) > 0))
     && ((telegram as Record<string, unknown>).link === undefined || (telegram as Record<string, unknown>).topicId === undefined)
   );
-  const shapeOk = (ci === undefined || typeof ci === "boolean")
+  const shapeOk = mode !== null
     && (merge === undefined || typeof merge === "boolean")
     && (name === undefined || validProjectName(name))
     && (archived === undefined || typeof archived === "boolean")
@@ -203,11 +216,11 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
     && (stageRuntime === undefined || validPipelineStageRuntime(stageRuntime))
     && (bridge === undefined || typeof bridge === "boolean")
     && telegramShape
-    && (ci !== undefined || name !== undefined || archived !== undefined || merge !== undefined || bridge !== undefined || telegram !== undefined || cloud !== undefined || claudeTasks !== undefined || stageRuntime !== undefined || memory !== undefined);
+    && (mode !== undefined || name !== undefined || archived !== undefined || merge !== undefined || bridge !== undefined || telegram !== undefined || cloud !== undefined || claudeTasks !== undefined || stageRuntime !== undefined || memory !== undefined);
   if (!project || project.length > 256 || !shapeOk) {
     return NextResponse.json({ error: "INVALID_REQUEST", message: "project and a valid setting are required; name must be 1-80 characters or null, archived must be boolean" }, { status: 400, headers });
   }
-  if (cloud !== undefined || claudeTasks !== undefined || stageRuntime !== undefined || ci !== undefined) {
+  if (cloud !== undefined || claudeTasks !== undefined || stageRuntime !== undefined || mode !== undefined || merge !== undefined) {
     const authority = requireOperatorAuthority(request);
     if (!authority.ok) return NextResponse.json({ error: authority.error, code: "operator_only" }, { status: authority.status, headers });
   }
@@ -274,12 +287,12 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
       if (setReportTelegram(project, null, "operator") === false) return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
     }
   }
-  if (typeof ci === "boolean") {
+  if (mode) {
     const scope = requestWorkspaceScope(request);
     if (!requireOperatorAuthority(request).ok || (scope && (!scope.canAct(project) || !["owner", "manager"].includes(scope.access(project))))) {
       return NextResponse.json({ error: "project access changed", code: "workspace_denied" }, { status: 403, headers });
     }
-    if (!setGithubCiDecides(project, ci, actor.kind === "member" ? actor.memberId : "operator")) {
+    if (!setPublicationMode(project, mode, actor.kind === "member" ? actor.memberId : "operator")) {
       return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
     }
   }
@@ -312,7 +325,7 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
   }
   /* The runner reads the merge setting on the controller's cycle, so a cycle
      now cancels at once any merge that only waits when the switch went off. */
-  if (typeof merge === "boolean") requestPipelineTick();
+  if (typeof merge === "boolean" || mode) requestPipelineTick();
   return NextResponse.json({ ...answer(project), ...(reportMessage ? { message: reportMessage, notice: "topic_removed" } : {}) }, { headers });
 }
 

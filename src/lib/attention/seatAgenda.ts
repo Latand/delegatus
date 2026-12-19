@@ -79,6 +79,9 @@ function laneQuestion(pipeline: Pipeline): string {
 function mergeStep(pipeline: Pipeline): string {
   const reason = pipeline.merge?.reason ?? null;
   const target = `{kind:"pipeline", pipelineId:"${pipeline.id}"}`;
+  if (reason === MERGE_REASONS.batchPublication) {
+    return "the project publishes in batches: leave the PR open for the batch merger (docs/merge-batch.md), which gates the integrated branch once and lands it";
+  }
   if (reason === MERGE_REASONS.closed || reason === MERGE_REASONS.noPr || reason === MERGE_REASONS.settingOff) {
     return `a retry stops again at once: check whether the change reached main another way or the lane had nothing to merge, then clear it with dismiss_attention target ${target} and a one-line reason (the same write as «Leave the PR open»)`;
   }

@@ -292,9 +292,24 @@ are updated in the same slice.
   `seat-tick-settings.json` holds the monitor.
 - **Default**: off, and an absent entry reads as off. No project is seeded.
 - **Who writes**: the operator, from the board (`PUT /api/projects/settings`,
-  new route beside `src/app/api/projects/`). Agents read it: `get_orchestrator`
-  and `list_pipelines` rows gain `mergeOnReview: boolean`. An agent write path
-  is deferred (§9).
+  new route beside `src/app/api/projects/`), and the project's designated
+  orchestrator seat through `seat_tick_settings` `publication`. The seat's
+  conversation id is recorded as `changedBy`, beside the operator's own
+  writes. Every other agent reads it: `get_orchestrator` and `list_pipelines`
+  rows carry `mergeOnReview: boolean`, and `seat_tick_settings`
+  `publication: null` answers both publication settings with their audit.
+  The route refuses agent callers.
+- **Batch publication** (`publicationMode: "batch"`, stored as
+  `batchPublication`; it was `githubCiDecides` before, and that stored value
+  carries over). A lane publishes after the privacy gate and
+  `git diff --check` only (`ciPublicationPlan` in `scripts/gate-plan.ts`) and
+  its PR opens at once. The runner merges no single PR in such a project
+  whatever this switch stores: `autoMergeSetting` reads it as off, and a
+  waiting merge is cancelled with the batch-publication reason. PRs land
+  through the batch merger ([merge-batch](../merge-batch.md)), which runs the
+  full types and tests once on the integrated branch and excludes a culprit.
+  Leaving batch mode restarts the switch's clock, so a lane that completed in
+  batch mode is never merged alone afterwards.
 - **When it is read**: at the moment a lane completes, and again before each
   merge attempt. Turning it on makes lanes that complete afterwards merge.
   Turning it off cancels any merge that is only waiting (on checks, or in the
@@ -751,9 +766,6 @@ starts. S2 needs S1's engine; S3 edits the same components as S2 and reads the
 
 ## 9. Deferred — not currently justified
 
-- **An agent write path for the merge setting.** The operator asked for "a
-  setting" that they turn on. Agents read it (§4.1). Reconsider if an
-  orchestrator needs to pause merges during an incident.
 - **A per-pipeline merge override** ("never merge this one"). `stop-after-fix`
   and `accept-head` already give the operator a look before merge where they
   asked for one.
