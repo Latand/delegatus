@@ -969,7 +969,7 @@ test("Legatus decodes bounded reminder candidates and advances both queues on de
   const common = { project, status: "inbox" as const, placement: "unplaced" as const, assignments: [],
     text: "Reminder backlog fixture", createdAt: AT, updatedAt: AT, dueTz: "UTC" };
   const overdue = Array.from({ length: size }, (_, n) => ({
-    ...common, id: `overdue-${numbered(n)}`, priority: n === size - 1 ? "high" as const : "normal" as const,
+    ...common, id: `overdue-${numbered(n)}`, ...(n === size - 1 ? { priority: "high" as const } : {}),
     dueAt: new Date(NOW - (size - n) * MINUTE).toISOString(),
   }));
   const holds = Array.from({ length: size }, (_, n) => ({
