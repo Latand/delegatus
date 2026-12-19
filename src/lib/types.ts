@@ -934,8 +934,6 @@ export interface ResourcesPayload {
   filesResponseSweep?: ReturnType<typeof import("./scanner/filesResponseResults").filesResponseSweepStatus>;
   /** Delegatus's background maintenance: running processes and last results. */
   background?: import("./maintenance/types").BackgroundWork;
-  /** This machine's thermal stop policy and one current reading (docs/thermal-policy.md). */
-  thermal?: ReturnType<typeof import("./runtime/thermalPolicy").thermalPolicySection>;
   system: ResourcesSystem | null;
   sessions: ResourceSession[];
   /** When the session table was captured. The system block carries its own
