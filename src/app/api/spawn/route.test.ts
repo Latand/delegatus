@@ -4756,7 +4756,7 @@ test("structured spawn binds the launch tier as an inherited preference on a pri
   }
 });
 
-test("retired Codex pin replays a pre-upgrade receipt digest without dispatching twice", async () => {
+test("an explicit retired Codex model is refused before reservation while accepted replays keep their history", async () => {
   const { accountManager, resolveHealthySpawnAccount } = await import("@/lib/accounts/manager");
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "retired-model-digest-replay-"));
   const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -4801,40 +4801,68 @@ test("retired Codex pin replays a pre-upgrade receipt digest without dispatching
       title: "Continue Codex work", prompt, clientAttemptId }),
   }), dependencies);
   try {
-    const first = await post(attemptId);
+    // A new request that names the retired model is refused before any reservation.
+    const beforeReceipts = Object.keys(store.snapshot().receipts).sort();
+    const refusal = {
+      code: "model_retired",
+      error: "codex model \"gpt-6.1-sol\" is retired for new launches; choose \"gpt-6.2-sol\" or another current model",
+    };
+    const refused = await post("retired_model_fresh_20261120");
+    expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 400, body: refusal });
+    expect(store.spawnReceiptForClientAttempt("retired_model_fresh_20261120")).toBeNull();
+    expect(Object.keys(store.snapshot().receipts).sort()).toEqual(beforeReceipts);
+    expect({ dispatches, deferred: deferredWork.length }).toEqual({ dispatches: 0, deferred: 0 });
+    // The same refusal on a retry: stable text, still no work.
+    const again = await post("retired_model_fresh_20261120");
+    expect({ status: again.status, body: await again.json() }).toEqual({ status: 400, body: refusal });
+    expect({ dispatches, deferred: deferredWork.length, receipts: Object.keys(store.snapshot().receipts).sort() })
+      .toEqual({ dispatches: 0, deferred: 0, receipts: beforeReceipts });
+
+    // An eligible explicit model is the positive control.
+    const first = await post(attemptId, "gpt-6.2-sol");
     expect(first.status).toBe(202);
     const firstBody = await first.json() as { launchId: string };
     await deferredWork.shift()?.();
     expect(dispatches).toBe(1);
     const receipt = store.spawnReceiptForClientAttempt(attemptId)!;
-    const replacementAttemptId = "retired_model_replacement_20261120";
-    expect((await post(replacementAttemptId, "gpt-6.2-sol")).status).toBe(202);
-    await deferredWork.shift()?.();
-    expect(dispatches).toBe(2);
-    const replacementReceipt = store.spawnReceiptForClientAttempt(replacementAttemptId)!;
+    expect(receipt.launchProfile.model).toBe("gpt-6.2-sol");
+    const identity = (model: string) => spawnRequestDigests({
+      engine: receipt.engine, cwd: receipt.cwd, model,
+      effort: receipt.launchProfile.effort, fast: receipt.launchProfile.fast,
+      accountId: receipt.accountId, role: null, title: receipt.launchProfile.title!,
+      mcpServers: receipt.launchProfile.mcpServers,
+      ...(receipt.launchProfile.plugins.length ? { plugins: receipt.launchProfile.plugins } : {}),
+      parent: null, ["prompt"]: "Continue", images: [],
+    });
+    expect([identity("gpt-6.2-sol").current, identity("gpt-6.2-sol").withoutTitle]).toContain(receipt.requestDigest);
     const legacyState = store.snapshot();
-    // A genuine pre-retirement receipt retained the model that actually ran.
+    // A genuine pre-retirement receipt: the request named the retired model and it ran.
     legacyState.receipts[receipt.launchId]!.launchProfile.model = "gpt-6.1-sol";
+    legacyState.receipts[receipt.launchId]!.requestDigest = receipt.requestDigest === identity("gpt-6.2-sol").current
+      ? identity("gpt-6.1-sol").current : identity("gpt-6.1-sol").withoutTitle;
     fs.writeFileSync(store.filename, `${JSON.stringify(legacyState, null, 2)}\n`);
     const restarted = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
     dependencies.registry = () => restarted;
 
+    // Replaying that accepted request returns its history and creates no work.
     const replay = await post(attemptId);
     expect(replay.status).toBe(202);
     expect(await replay.json()).toMatchObject({ launchId: firstBody.launchId, conversationId: receipt.conversationId });
-    expect(dispatches).toBe(2);
+    expect(dispatches).toBe(1);
     expect((await post(attemptId, "gpt-6.1-sol", "Changed request")).status).toBe(409);
-    expect(dispatches).toBe(2);
+    expect(dispatches).toBe(1);
     expect(restarted.spawnReceiptForClientAttempt(attemptId)?.launchProfile.model).toBe("gpt-6.1-sol");
+    expect(Object.keys(restarted.snapshot().receipts)).toHaveLength(1);
     expect(deferredWork).toHaveLength(0);
-    // Transitional releases used the successor's digest for the old input.
-    legacyState.receipts[receipt.launchId]!.requestDigest = replacementReceipt.requestDigest;
+    // Transitional releases recorded the successor's digest for the old input.
+    legacyState.receipts[receipt.launchId]!.requestDigest = receipt.requestDigest;
     fs.writeFileSync(store.filename, JSON.stringify(legacyState));
     const transitional = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
     try {
       dependencies.registry = () => transitional;
       expect((await post(attemptId)).status).toBe(202);
       expect(deferredWork).toHaveLength(0);
+      expect(dispatches).toBe(1);
     } finally { transitional.close(); }
     restarted.close();
   } finally {

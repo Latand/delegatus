@@ -160,6 +160,20 @@ export function modelForLaunch<T extends string | null | undefined>(engine: stri
     ? CODEX_GPT62_SOL_MODEL : model;
 }
 
+/** Stable refusal code for a new launch that names a retired model. */
+export const MODEL_RETIRED = "model_retired";
+
+/** A request that names a retired model itself is refused before any work is
+    reserved. Saved selections (roles, drafts, stored stages) still resolve
+    through modelForLaunch; only an explicit new request is refused. */
+export function retiredLaunchModelError(engine: string, model: string | null | undefined): string | null {
+  const requested = model?.trim();
+  if (!requested) return null;
+  const replacement = modelForLaunch(engine, requested);
+  return replacement === requested ? null
+    : `${engine} model ${JSON.stringify(requested)} is retired for new launches; choose ${JSON.stringify(replacement)} or another current model`;
+}
+
 export type LaunchModelValidation = { model: string } | { error: string };
 
 /** Accepted wire ids, including reviewed models awaiting catalogue presentation.

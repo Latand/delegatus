@@ -114,7 +114,7 @@ import {
 } from "@/lib/accounts/projectBindings";
 import { agentRegistry, readOnlyConversationLookupFromSnapshot, RegistryWriterBusyError, type AgentRegistry, type ConversationLookup, type DeliveryUncertaintyAcknowledgement } from "@/lib/agent/registry";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
-import { launchModelIds, validateLaunchModel } from "@/lib/agent/models";
+import { launchModelIds, MODEL_RETIRED, retiredLaunchModelError, validateLaunchModel } from "@/lib/agent/models";
 import { nativeCallerSources } from "@/lib/attention/nativeCallerSources";
 import { nativeCallerRefusal, resolveNativeCaller, type NativeCallerReason } from "@/lib/attention/nativeCaller";
 import { processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentityProbe } from "@/lib/processIdentity";
@@ -1729,6 +1729,13 @@ function validateExplicitMcpLaunchModel(args: McpToolArgs, fallbackRole?: string
   if (args.engine === "claude" || args.engine === "codex" || args.engine === "copilot" || args.engine === "antigravity") engine = args.engine;
   else if (role?.ok && role.value) engine = role.value.config.engine;
   if (!engine) return;
+  const retired = retiredLaunchModelError(engine, model);
+  if (retired) {
+    throw new McpToolRefusal(retired, {
+      code: MODEL_RETIRED,
+      violations: [{ field: "model", message: retired, expected: `one of: ${launchModelIds(engine).join(", ")}` }],
+    });
+  }
   const validation = validateLaunchModel(engine, model);
   if (!("error" in validation)) return;
   throw new McpToolRefusal(validation.error, {

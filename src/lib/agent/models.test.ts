@@ -22,7 +22,7 @@ import {
   modelDisplayName,
   modelFromBody,
   normalizeClaudeLaunchModel,
-  validateLaunchModel, listedModels, claudeSpawnTier, claudeTierDisplayName } from "./models";
+  validateLaunchModel, listedModels, claudeSpawnTier, claudeTierDisplayName, retiredLaunchModelError } from "./models";
 
 test("the model catalog exposes Opus 5.5 and GPT-6.2-Sol as launch defaults while retaining the catalogue", () => {
   expect(ENGINE_MODELS.claude[0]).toEqual({ id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review" });
@@ -69,6 +69,17 @@ test("legacy Sol selections resolve to current Sol and retain the original catal
   expect(ENGINE_MODELS.codex.map((option) => option.id).slice(0, 6)).toEqual([CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL, CODEX_GPT61_TERRA_MODEL]);
   // Catalogue order does not determine the shipped launch fallback.
   expect(defaultModelFor("codex")).toBe(CODEX_GPT62_SOL_MODEL);
+});
+
+test("an explicit new request for a retired model is refused while current and saved choices pass", () => {
+  for (const engine of ["codex", "copilot", "antigravity"]) {
+    expect(retiredLaunchModelError(engine, ` ${CODEX_GPT61_SOL_MODEL} `))
+      .toBe(`${engine} model "gpt-6.1-sol" is retired for new launches; choose "gpt-6.2-sol" or another current model`);
+  }
+  for (const model of [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, "", null, undefined]) {
+    expect(retiredLaunchModelError("codex", model)).toBeNull();
+  }
+  expect(retiredLaunchModelError("claude", CODEX_GPT61_SOL_MODEL)).toBeNull();
 });
 
 test("spawn model validation accepts CLI ids and rejects control characters", () => {

@@ -258,6 +258,29 @@ test("spawn_agent rejects an explicit model outside the engine catalog before co
   expect(requests).toEqual([]);
 });
 
+test("spawn_agent refuses an explicit retired model before control-plane admission and forwards a current one", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const spawnAgent = viewerMcpBindings(undefined, {
+    post: async (_pathname, body) => {
+      requests.push(body);
+      return { launchId: "launch_current_model", conversationId: "conversation_current_model", path: null, state: "path-pending", initialMessage: "queued", transport: "structured" };
+    },
+  }).spawn_agent;
+  const attempt = (model: string, clientRequestId: string) => spawnAgent({ clientRequestId, engine: "codex", model, effort: "high", cwd: "/repo", ["prompt"]: "probe" })
+    .then(() => null, (error: unknown) => error as Error & { details?: { code?: string; violations?: Array<{ field: string; message: string }> } });
+
+  const message = "codex model \"gpt-6.1-sol\" is retired for new launches; choose \"gpt-6.2-sol\" or another current model";
+  for (const clientRequestId of ["mcp-retired-model", "mcp-retired-model-again"]) {
+    const refusal = await attempt("gpt-6.1-sol", clientRequestId);
+    expect({ name: refusal?.name, message: refusal?.message, code: refusal?.details?.code, field: refusal?.details?.violations?.[0]?.field })
+      .toEqual({ name: "McpToolRefusal", message, code: "model_retired", field: "model" });
+  }
+  expect(requests).toEqual([]);
+
+  expect(await attempt("gpt-6.2-sol", "mcp-current-model")).toBeNull();
+  expect(requests.map((request) => request.model)).toEqual(["gpt-6.2-sol"]);
+});
+
 test("MCP message delivery always presents authenticated service provenance with or without an agent capability", async () => {
   const requests: Array<{ headers?: Record<string, string> }> = [];
   const send = viewerMcpBindings(undefined, {

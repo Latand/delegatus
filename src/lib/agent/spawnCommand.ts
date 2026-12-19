@@ -43,7 +43,7 @@ import { ownerRelayHandoffSpawnAuthorized } from "@/lib/externalRelay/ownerAutho
 import { scheduledCleanerRunProvenance } from "@/lib/cleaner/store";
 import { grantedMcpServers, mcpServersForSession, normalizeSpawnMcpServers, SCHEDULED_REPORT_SESSION_CLASS, type McpSessionClass } from "@/lib/agent/mcpAllowlist";
 import { normalizeSpawnPlugins, pluginAllowlistForSession, SCHEDULED_REPORT_PLUGINS, sessionOriginFor } from "@/lib/agent/pluginAllowlist";
-import { CODEX_GPT61_SOL_MODEL, codexModelSupportsImages, defaultModelFor, modelForLaunch, modelFromBody, validateLaunchModel } from "@/lib/agent/models";
+import { CODEX_GPT61_SOL_MODEL, codexModelSupportsImages, defaultModelFor, MODEL_RETIRED, modelForLaunch, modelFromBody, retiredLaunchModelError, validateLaunchModel } from "@/lib/agent/models";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
@@ -586,6 +586,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
+  // A new request that names a retired model is refused before any
+  // reservation. A replay of an attempt accepted before the retirement keeps
+  // its receipt and goes through the ordinary replay match below.
+  const retiredModel = !existingAttempt && body.model !== undefined && body.model !== null
+    ? retiredLaunchModelError(engine, requestedModel) : null;
+  if (retiredModel) return NextResponse.json({ error: retiredModel, code: MODEL_RETIRED }, { status: 400 });
   const controlRequest = req.headers.get(CONTROL_REQUEST_HEADER);
   // Only the MCP service can attest which durable claim dispatched this launch.
   const requesterService = clientAttemptId && controlRequest && requestTime(controlRequest) !== null
