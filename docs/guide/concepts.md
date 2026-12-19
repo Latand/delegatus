@@ -78,8 +78,8 @@ pipeline a "lane".
 Each stage has a role, such as builder, reviewer, verifier, architect or
 visual critic. The role sets the engine, model and effort the stage runs on,
 and whether it may change the repository. Which engine and model each role
-uses is set in the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Roles: engine and
-model**.
+uses is set in the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Agent
+mapping**.
 
 Each stage ends with a verdict:
 
@@ -137,8 +137,8 @@ account has usage windows: five-hour and weekly for Claude and Codex, and a
 monthly allowance for Copilot.
 
 The sidebar's system block shows each account with what is left of its
-weekly limit, and **All windows** in its header lists every window with its
-reset time. A project can be limited to some of your accounts on the
+weekly limit, and **Windows + priority** in its header lists every window
+with its reset time and the service priority readings. A project can be limited to some of your accounts on the
 **Accounts** page of the board's ⋯ menu.
 
 When a pipeline stage hits a usage limit, Delegatus moves it to another

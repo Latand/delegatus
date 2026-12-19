@@ -21,6 +21,7 @@ const { registerPipelineTick } = await import("./controllerSignal");
 const { isStoredPipeline, loadPipelines, pipelineIdentity, savePipelines } = await import("./store");
 const { laneFinish } = await import("./laneFinish");
   const { hostTerminationKey } = await import("./hostTerminationProof");
+const { claimIdleStop, terminalIdleStopKey } = await import("./stageControlCustody");
 const { attemptTempAuthority } = await import("@/lib/runtime/attemptTempProduction");
 const { pipelineStageHostTerminated, recordedProcessTerminated, probePipelineStageHostTermination } = await import("./hostTermination");
 const { sessionKeyId } = await import("@/lib/agent/sessionKey");
@@ -578,6 +579,49 @@ test.each(["child", "pane", "waiter", "pending-waiter", "exit-process"] as const
   restores.push(() => { setAgentRegistryForTests(registry); sqlite.close(); });
   setAgentRegistryForTests(sqlite);
   expect(await pipelineStageHostTerminated(f.target)).toBeFalse();
+});
+
+test("a foreign launch waiter does not hold delivered exit proof for the original launch", async () => {
+  const original = host(31, { pid: MISSING_PID, startIdentity: "original-exited" });
+  const snapshot = structuredClone(registry.readOnlySnapshot());
+  const entry = snapshot.entries[sessionKeyId(original.key)]!;
+  entry.pendingHostExits = [{ process: captureProcessIdentity(process.pid), launchId: "replacement-launch" }];
+  writeRegistry(snapshot);
+  const { binding } = await claimIdleStop(terminalIdleStopKey(original.target), {
+    conversationId: original.target.conversationId!, sessionKey: original.key, transcriptPath: original.target.agentPath!,
+    revision: 7, writerClaim: "fixture-writer",
+  });
+  const survivor = captureProcessIdentity(process.pid);
+  entry.structuredTerminationSurvivors = [survivor];
+  writeRegistry(snapshot);
+  const withOriginalSurvivor = await probePipelineStageHostTermination(original.target, {
+    owner: "original-survivor-proof", identities: [{ pid: MISSING_PID, startIdentity: "original-exited" }],
+    parkedRefusalStop: { binding, delivered: true },
+  });
+  expect(withOriginalSurvivor.terminated).toBeFalse();
+  delete entry.structuredTerminationSurvivors;
+  writeRegistry(snapshot);
+  const withUnknownOriginal = await probePipelineStageHostTermination(original.target, {
+    owner: "unknown-original-proof", identities: [{ pid: process.pid, startIdentity: "unknown-original-start" }],
+    parkedRefusalStop: { binding, delivered: true },
+  });
+  expect(withUnknownOriginal.terminated).toBeFalse();
+  const proof = await probePipelineStageHostTermination(original.target, {
+    owner: "original-launch-proof", identities: [{ pid: MISSING_PID, startIdentity: "original-exited" }],
+    parkedRefusalStop: { binding, delivered: true },
+  });
+  expect(proof.terminated).toBeTrue();
+  entry.structuredHostOperationId = "replacement-launch";
+  entry.pendingHostExits = [
+    { process: survivor, launchId: "replacement-launch" },
+    { process: { pid: MISSING_PID, startIdentity: "untagged-original-exit" }, launchId: null },
+  ];
+  writeRegistry(snapshot);
+  const missingOriginalRow = await probePipelineStageHostTermination(original.target, {
+    owner: "missing-original-row-proof", identities: [{ pid: MISSING_PID, startIdentity: "original-exited" }],
+    parkedRefusalStop: { binding, delivered: true },
+  });
+  expect(missingOriginalRow.terminated).toBeTrue();
 });
 
 test("a live shared Viewer writer does not keep its dead native host unconfirmed", async () => {

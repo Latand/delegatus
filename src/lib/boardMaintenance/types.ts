@@ -21,7 +21,28 @@ export interface MaintenanceChange {
 export interface MaintenanceAttention { taskId: string; text: string; options: string[]; nextStep?: string }
 export interface MaintenanceLeftAlone { taskId: string; reason: string }
 export interface MaintenanceSeatHandoff { taskId: string; reason: string; action: string }
+/** Why board maintenance closed a stopped lane by itself. */
+export type StuckLaneRule = "on-main" | "stale";
+/** A lane the triage is about to close, or closed, with its evidence. */
+export interface StuckLaneClose { pipelineId: string; taskIds: string[]; rule: StuckLaneRule; evidence: string }
+export interface StuckLaneClosed extends StuckLaneClose { at: string }
+/** A stopped lane that stays for the seat, and what holds it. */
+export interface StuckLaneForSeat { pipelineId: string; taskIds: string[]; state: "needs_decision" | "needs_review" | "paused"; since: string; reason: string }
+/** One run's triage of stopped lanes. Closing rows are written before the first
+    close, so a restart finishes them. */
+export interface MaintenanceTriage {
+  at: string;
+  closing: StuckLaneClose[];
+  closed: StuckLaneClosed[];
+  seat: StuckLaneForSeat[];
+  /** Lanes for the seat beyond the stored bound. */
+  seatOmitted: number;
+  done: boolean;
+  /** Set when the triage could not run at all. */
+  error?: string;
+}
 export interface MaintenanceRunLog {
+  triage?: MaintenanceTriage;
   changes: MaintenanceChange[];
   omittedChanges: number;
   logGaps: number;

@@ -7,6 +7,7 @@ import { bindGateCheckRoot, runGateCheckTool } from "./gateCheckTool";
 import { cpuOwnerIdentity } from "./signalSandboxContext";
 import { custodyClock, physical } from "../recordedChecks/wire";
 import { FileRuntimeEventStore } from "./eventStore";
+import { gateCheckResultForRequest } from "./gateCheckResult";
 
 test("real gate responses round-trip through the receipt reader, including escaped tails and refusals", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-receipt-"));
@@ -51,6 +52,11 @@ test("real gate responses round-trip through the receipt reader, including escap
     expect(invalid.success).toBe(false);
     roundTrip({ ...pending, gateWait: {} });
     roundTrip({ ...pending, gateWait: { result: invalid }, dispatch: { digest: codexRequestDigest(invalid), at: pending.receivedAt } });
+    for (const legacyResult of [result, refused, invalid]) {
+      const structured = gateCheckResultForRequest({ supportedResultFormat: "structuredContent" }, legacyResult);
+      roundTrip({ ...pending, gateWait: { result: structured }, dispatch: { digest: codexRequestDigest(structured), at: pending.receivedAt } });
+      expect(validCodexRequestReceipt({ ...dispatched, gateWait: { runId, result: structured } })).toBe(false);
+    }
     for (const gateWait of ["run", [], null]) expect(validCodexRequestReceipt({ ...pending, gateWait } as unknown as CodexRequestReceipt)).toBe(false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

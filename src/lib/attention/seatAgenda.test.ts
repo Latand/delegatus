@@ -90,6 +90,28 @@ test.each(["fail-edge budget exhausted after 2 round(s)", "round limit reached"]
   expect(line!.label).not.toContain("asks");
 });
 
+test("the seat agenda gives a parked legacy terminal review an acceptance action", () => {
+  const lane = {
+    id: "legacy", task: "Check the panel", project: "project-a", state: "needs_decision", createdAt: at,
+    lastPassedCommit: "a".repeat(40), stateDetail: "resolve the retained review or close the lane",
+    stages: [{ id: "review", next: null, onFail: { to: "fix", maxRounds: 1 } }, { id: "fix", next: "review" }],
+    cursor: { stageId: "review" },
+    runs: [
+      { stageId: "review", attempts: [{ n: 2, state: "failed", completedAt: at, verdict: { status: "fail", findings: ["P2 Remaining gap"] },
+        activatedBy: { stageId: "fix", attempt: 1, edge: "pass", budgetRecheck: true } }] },
+      { stageId: "fix", attempts: [{ n: 1, state: "passed", completedAt: at }] },
+    ],
+    attentionRoute: { key: "lane:legacy:lane-decision:none", owner: "seat", seat: "conversation_seat" },
+  } as unknown as Pipeline;
+  lane.attentionRoute!.key = laneRouteKey(lane, "lane-decision");
+  const [line] = seatAgendaAsks({ files: [], pipelines: [lane] }, now, "project-a");
+  expect(line!.label).toContain("pipeline_action accept-head");
+  expect(line!.label).toContain("resume the lane and deliver the retained head");
+  expect(line!.label).toContain("If it completes, Delegatus can merge it when the project merge setting is on and required checks are green");
+  expect(line!.label).not.toContain("resolve-decision");
+  expect(line!.label).not.toContain("publish_prototype_review");
+});
+
 /* docs/design/calm-task-cards-build.md §7.2: a stopped merge's step follows
    its class, since a retry of a closed or missing PR stops again at once. */
 const mergeLane = (id: string, reason: string): Pipeline => ({
@@ -107,6 +129,7 @@ test("each stopped merge's class gets its own step, and the line names the class
     mergeLane("moving", "main keeps moving"),
     mergeLane("red", 'check "build" failed'),
     mergeLane("slow", "checks did not finish in 90 min"),
+    mergeLane("named", "checks did not finish in 90 min: waiting for ci"),
     mergeLane("draft", "the PR is a draft"),
   ];
   const labels = new Map(seatAgendaAsks({ files: [], pipelines: lanes }, now, "project-a").map((item) => [item.id, item.label] as const));
@@ -116,7 +139,7 @@ test("each stopped merge's class gets its own step, and the line names the class
     expect(labels.get(id)).not.toContain("retry-merge");
   }
   for (const id of ["conflict", "moving"]) expect(labels.get(id)).toContain("merges current main into this branch, resolves the conflict and has one review of the resolution, then pipeline_action retry-merge");
-  for (const id of ["red", "slow"]) expect(labels.get(id)).toContain("pipeline_action retry-merge to re-read required checks");
+  for (const id of ["red", "slow", "named"]) expect(labels.get(id)).toContain("pipeline_action retry-merge to re-read required checks");
   expect(labels.get("draft")).toContain("repair it and pipeline_action retry-merge");
 });
 

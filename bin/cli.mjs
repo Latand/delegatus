@@ -75,6 +75,7 @@ const MESSAGES = {
     usage: () => `Usage: delegatus [options]
 
   delegatus doctor [--json] [--port <n>]  Read-only onboarding diagnostics
+  delegatus memory-profile format         Show the private profile file format
 
 Options:
   -p, --port <n>       Port for the local server (default ${DEFAULT_PORT})
@@ -135,6 +136,7 @@ Commands:
     usage: () => `Використання: delegatus [опції]
 
   delegatus doctor [--json] [--port <n>]  Діагностика онбордингу лише для читання
+  delegatus memory-profile format         Показати формат файлів приватного профілю
 
 Опції:
   -p, --port <n>       Порт для локального сервера (типово ${DEFAULT_PORT})
@@ -1172,6 +1174,19 @@ async function main() {
   // shared trial. Claim startup custody before creating its controller.
   const startupLock = lockLauncherStartup(selfUpdate.record);
   assertLauncherAvailable(selfUpdate);
+  const refreshPriority = async () => {
+    const managedFixture = process.env.NODE_ENV === "test" && Boolean(process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS);
+    if (process.platform !== "linux" || !process.env.INVOCATION_ID && !managedFixture) return;
+    try {
+      const { refreshLauncherCpuPlacement } = await import("./install-cpu-placement.mjs");
+      await refreshLauncherCpuPlacement(packageRoot);
+    } catch (error) {
+      const fixtureReason = managedFixture && error instanceof Error ? ` ${error.message}` : "";
+      console.warn(`[delegatus] Could not verify CPU and disk priority. Check the System panel.${fixtureReason}`);
+    }
+  };
+  // Before starting either serving process, including after a launcher handoff.
+  await refreshPriority();
   let record = null;
   let runtimeHostSupervisor = null;
   const tailscaleProcessRef = { current: null };
@@ -1470,6 +1485,7 @@ async function main() {
       if (!recoverWeb) return "shutdown";
       /* A Viewer that crashed is replaced only once its generation is retired. */
       await boundedWait(serverRef.current?.state.retired, STOP_TIMEOUT_MS, "Viewer retirement timed out");
+      await refreshPriority();
       if (!recoverWeb) return "shutdown";
       const handle = launchWeb(release, true);
       const { readiness } = handle;
@@ -1556,6 +1572,8 @@ async function main() {
     };
     const restartHost = async () => {
       try {
+        await refreshPriority();
+        if (relaunch.isStopping()) return;
         const fellBack = await runtimeHostSupervisor.restart();
         if (fellBack) {
           record.set("runtimeHost", { state: "healthy", error: { kind: "fell-back", revision: fellBack.sha ? fellBack.sha.slice(0, 7) : null, detail: fellBack.detail } });
@@ -1923,6 +1941,13 @@ async function checkoutLauncher() {
 if (process.argv[2] === "service") {
   const { runServiceCommand } = await import("./login-service.mjs");
   process.exitCode = await runServiceCommand(process.argv.slice(3), { root: findPackageRoot(cliDir), lang: LANG });
+} else if (process.argv[2] === "memory-profile") {
+  if (process.argv.length === 4 && process.argv[3] === "format") {
+    process.stdout.write(readFileSync(join(cliDir, "memory-profile-format.json")));
+  } else {
+    console.error(LANG === "uk" ? "Використання: delegatus memory-profile format" : "Usage: delegatus memory-profile format");
+    process.exitCode = 2;
+  }
 } else if (process.argv[2] === "doctor") {
   // Stay outside launcher custody, release selection and startup side effects.
   try {

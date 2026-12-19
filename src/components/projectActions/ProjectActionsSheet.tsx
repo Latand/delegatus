@@ -1,12 +1,14 @@
 "use client";
 
-import { ArrowRightLeft, Check, RotateCcw } from "lucide-react";
+import { ArrowRightLeft, Check, Link2, RotateCcw, Share2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Archive, ArchiveRestore, ChevronLeft, ChevronRight, Crown, PencilLine, Trash2 } from "@/components/icons";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
+import { openLinkedSettings } from "../links/openLinkedSettings";
+import { useShareProject } from "../links/useShareProject";
 import { MobileSheetDivider, MobileSheetRow, MobileSheetSection } from "../mobile/MobileSheet";
 import { deleteProjectFiles, loadProjectConversations } from "../ProjectTrash";
 import { WorkspaceDot } from "../team/WorkspaceSwitch";
@@ -53,6 +55,7 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
   onDeleted: (project: string) => void;
 }) {
   const { t } = useLocale();
+  const share = useShareProject(target.project);
   const [page, setPage] = useState<Page>("rest");
   const [busy, setBusy] = useState(false);
   const [counting, setCounting] = useState(false);
@@ -235,6 +238,26 @@ export function ProjectActionsSheetBody({ target, view, rights, actions, loaded,
       />,
     );
   }
+  const shareOff = !rights.share || (share.disabled && !share.failed);
+  rows.push(
+    <MobileSheetRow
+      key="share"
+      icon={<Share2 className="h-[18px] w-[18px]" aria-hidden />}
+      label={<TwoLines title={t("links.shareProject")} line={rights.share ? t(share.line) : t("rail.row.ownerShares")} off={shareOff} />}
+      role="menuitemcheckbox"
+      checked={share.enabled}
+      attrs={{ "data-row-menu-item": "share", ...(shareOff ? CLOSED : {}) }}
+      trailing={share.enabled ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+      onSelect={() => { if (shareOff) return; if (share.view) void share.toggle(); else share.retry(); }}
+    />,
+    <MobileSheetRow
+      key="links"
+      icon={<Link2 className="h-[18px] w-[18px]" aria-hidden />}
+      label={<TwoLines title={t("links.title")} line={rights.share ? t("rail.row.linksHint") : t("rail.row.ownerShares")} off={!rights.share} />}
+      attrs={{ "data-row-menu-item": "links", ...(rights.share ? {} : CLOSED) }}
+      onSelect={() => { if (!rights.share) return; onDone(); openLinkedSettings(); }}
+    />,
+  );
   if (actions) {
     if (target.archived) {
       tail.push(

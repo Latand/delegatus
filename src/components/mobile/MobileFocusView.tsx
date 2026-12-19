@@ -17,7 +17,7 @@ import { projectDisplayName } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
-import { conversationFrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatRole, seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
@@ -40,6 +40,7 @@ import { conversationIdentity } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
 import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
+import { useOrchestratorIncumbent } from "@/components/orchestrator/useOrchestratorIncumbent";
 import { useSeatPanel } from "@/components/orchestrator/useSeatPanel";
 import { useSeatSurface } from "@/components/orchestrator/useSeatSurface";
 import { SessionTitle } from "@/components/session/SessionTitle";
@@ -424,12 +425,40 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const projectCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
   const seatRead = useOrchestratorSeat(project, projectCwd || undefined);
   const seatStatus = seatRead.status;
-  const seatConversationId = seatStatus?.exists ? seatStatus.seat?.conversationId ?? null : null;
+  // A missing activation path may already have recovered to a catalogued
+  // generation. Keep seat actions attached to that durable conversation id.
+  const seatConversationId = seatStatus?.seat?.conversationId ?? null;
+  const seatPath = seatStatus?.seat?.path ?? null;
+  /* The seat sheet over this conversation (§4.2, §4.5): the `⋯`'s first-group
+     «Orchestrator seat» row is the phone's only route to the seat's status,
+     mandate and rotation now that the pinned row went with the strip. */
+  const [seatSheetOpen, setSeatSheetOpen] = useState(false);
+  /* The status read is enabled below; its last answer is this project's. */
+  const [seatReadWanted, setSeatReadWanted] = useState(false);
+  const seatIncumbentRead = useOrchestratorIncumbent(project, seatReadWanted);
+  const seatCurrentPath = seatIncumbentRead.incumbent?.conversationId === seatConversationId
+    ? seatIncumbentRead.incumbent?.transcriptPath ?? null
+    : null;
+  /* A pane at the path a reading already names, or one holding the seat's id at
+     its recorded path, names the seat by itself. Otherwise only the server's
+     current path says which pane holds it (a replacement may be listed under its
+     own native id), so the read is paid for here too, as it is while the sheet
+     is open. */
+  const boardNamesSeat = layout.nodes.some(({ file }) => seatCurrentPath !== null
+    ? file.path === seatCurrentPath
+    : seatStatus?.exists !== false && file.conversationId === seatConversationId && (seatPath === null || file.path === seatPath));
+  const wantsSeatRead = seatConversationId !== null && (seatSheetOpen || !boardNamesSeat);
+  if (seatReadWanted !== wantsSeatRead) setSeatReadWanted(wantsSeatRead);
   const seatKey = useMemo(() => {
     if (!seatConversationId) return null;
-    const seated = layout.nodes.find((node) => node.file.conversationId === seatConversationId);
-    return seated?.file.path ?? seatStatus?.seat?.path ?? null;
-  }, [layout.nodes, seatConversationId, seatStatus]);
+    const seated = resolveSeatFile({
+      files: layout.nodes.map((node) => node.file),
+      conversationId: seatConversationId,
+      seatPath,
+      currentPath: seatCurrentPath,
+    });
+    return seated?.path ?? seatCurrentPath ?? seatPath;
+  }, [layout.nodes, seatConversationId, seatPath, seatCurrentPath]);
   /* Everything the retired chip strip could pin is a switcher row, so removing
      the strip costs no destination: the conversations, the review-round decks
      that stand in for a folded reviewer transcript (#325 — a deck names the
@@ -485,10 +514,6 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     [switchEntries, resolvedKey],
   );
 
-  /* The seat sheet over this conversation (§4.2, §4.5): the `⋯`'s first-group
-     «Orchestrator seat» row is the phone's only route to the seat's status,
-     mandate and rotation now that the pinned row went with the strip. */
-  const [seatSheetOpen, setSeatSheetOpen] = useState(false);
   /* The seat tick's own sheet, reached from the row inside the seat sheet
      (#1681). It REPLACES the seat sheet rather than stacking over it, and its
      close puts the seat sheet back. */
@@ -496,7 +521,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const [reportsSheetOpen, setReportsSheetOpen] = useState(false);
   const [seatHandoff, setSeatHandoff] = useState(false);
   const holdsSeat = resolvedKey !== null && seatKey !== null && resolvedKey === seatKey;
-  const seatPanel = useSeatPanel({ project, files, seat: seatRead, holdsSeat, open: seatSheetOpen });
+  const seatPanel = useSeatPanel({ project, files, seat: seatRead, holdsSeat, open: seatSheetOpen, incumbentRead: seatIncumbentRead });
   const openDecisions = useOpenDecisionCount(project);
   /* Whether the seat's turn is idle with its host alive, read ONCE for every
      phone surface that names the seat: the bar, the switcher row and the ⋯
@@ -504,13 +529,8 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
      file and surface are read here and not only through `useSeatPanel`, which
      answers while the seat itself is on screen. */
   const seatFile = useMemo(
-    () => resolveSeatFile({
-      files,
-      conversationId: seatConversationId,
-      seatPath: seatStatus?.seat?.path ?? null,
-      currentPath: null,
-    }),
-    [files, seatConversationId, seatStatus?.seat?.path],
+    () => resolveSeatFile({ files, conversationId: seatConversationId, seatPath, currentPath: seatCurrentPath }),
+    [files, seatConversationId, seatPath, seatCurrentPath],
   );
   const seatSurface = useSeatSurface(seatFile);
   const seatWaiting = seatPanel
@@ -599,8 +619,12 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
   const displayName = projectDisplayName(project, projectName);
-  /* The role frame: the seat's conversation is the orchestrator,
-     a stage attempt wears its stage's role, a review deck is a review. */
+  /* Where the seat's composer asks what to do: the project, or on Legatus's
+     own seat its name («Легат»), as the desktop seat's composer has it. */
+  const seatPlaceName = seatRole(project) === "legatus" ? t(seatTitleKey(project)) : displayName;
+  /* The role frame: the seat's conversation is the orchestrator (Legatus on
+     Legatus's own seat), a stage attempt wears its stage's role, a review
+     deck is a review. */
   const frameRole = activeFile
     ? conversationFrameRole({ seat: holdsSeat, stage: stage?.stage ?? null, file: activeFile })
     : activeDeck ? "reviewer" as const : null;
@@ -669,7 +693,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           onOpenPinned={() => nav.openSheet("pinned")}
           onOpenBackground={() => nav.openSheet("background")}
           attentionCount={host?.attentionCount ?? 0}
-          onAttention={(host?.attentionCount ?? 0) > 0 || host?.noticeDot ? () => nav.openSheet("attention") : undefined}
+          onAttention={(host?.attentionCount ?? 0) > 0 ? () => nav.openSheet("attention") : undefined}
           onReports={holdsSeat ? () => nav.push({ kind: "reports" }) : undefined}
           stage={stage}
           crowned={Boolean(favoritesApi?.has(conversationIdentity(activeFile)))}
@@ -725,7 +749,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           isRoot={activeNode.isRoot}
           showFavorite
           chromeInMenu
-          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: displayName }) } : {})}
+          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: seatPlaceName }) } : {})}
           onClose={() => onClose(activeNode.file.path)}
           relatedTasks={relatedTasksByPath.get(activeNode.file.path)}
           onOpenTask={openPipelineTask}
@@ -1006,9 +1030,9 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
     >
       <span className="flex min-w-0 items-baseline gap-1.5">
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
-          {seat ? t("orchPanel.title") : cleanTitle(renamed ?? file.title, 90)}
+          {seat ? t(seatTitleKey(file.project)) : cleanTitle(renamed ?? file.title, 90)}
         </span>
-        {seat ? null : <ChatAccountTag file={file} />}
+        {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
       {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
         <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
@@ -1074,7 +1098,7 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {entry.label}
         </span>
-        {entry.file ? <ChatAccountTag file={entry.file} /> : null}
+        {entry.file && entry.file.engine !== "opencode" ? <ChatAccountTag file={entry.file} /> : null}
       </span>
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>

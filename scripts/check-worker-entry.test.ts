@@ -187,13 +187,17 @@ finally:
   time.sleep(0.005)
  child.wait()
 `;
-  const result = spawnSync("python3", ["-I", "-c", source, entry, command, String(descendant)], { encoding: "utf8", timeout: 5_000 });
+  // A live adopted descendant is judged after the bounded survivor drain.
+  const result = spawnSync("python3", ["-I", "-c", source, entry, command, String(descendant)], { encoding: "utf8", timeout: 15_000 });
   expect(result.status, result.stderr).toBe(0);
-});
+}, 20_000);
 
-for (const live of [false, true]) test.skipIf(process.platform !== "linux")(`a nested entry reaps adopted children before its verdict live=${live}`, () => {
-  const command = live ? String.raw`import os,subprocess
-child=subprocess.Popen(["sleep","300"],start_new_session=True)
+// An adopted child still leaving when the command ends is drained; one that
+// would run on is a survivor and fails the verdict.
+for (const mode of ["exited", "leaving", "leaked"] as const) test.skipIf(process.platform !== "linux")(`a nested entry reaps adopted children before its verdict: ${mode}`, () => {
+  const live = mode === "leaked";
+  const command = mode !== "exited" ? String.raw`import os,subprocess
+child=subprocess.Popen(["sleep","${mode === "leaving" ? "1" : "300"}"],start_new_session=True)
 print(child.pid,flush=True)
 os._exit(0)
 ` : String.raw`import os,select
@@ -236,10 +240,12 @@ if int(sys.argv[3]):
  import re
  pid=int(result.stdout.strip())
  assert re.search(rf"owned runner: surviving owned processes: {pid} \({pid}:\d+\)",result.stderr),result.stderr
+else:
+ assert "surviving owned processes" not in result.stderr,result.stderr
 `;
   const result = spawnSync("python3", ["-I", "-c", source, entry, command, live ? "1" : "0"], { encoding: "utf8", timeout: 15_000 });
   expect(result.status, result.stderr).toBe(0);
-});
+}, 20_000);
 
 for (const nested of [false, true]) for (const stopped of [false, true]) test.skipIf(process.platform !== "linux")(`cancellation ends TERM-resistant commands and descendants nested=${nested} stopped=${stopped}`, () => {
   const command = String.raw`import os,signal,subprocess,sys

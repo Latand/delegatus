@@ -24,12 +24,15 @@ const LONG_MESSAGE_CHARS = 160;
  * An orchestrator relay opens with a fixed preamble. Here it is a short label
  * naming the source project, and the handoff's own words are the message.
  */
-export function DeliveryCheckCard({ operationId, text, status, statusShown, detail, pending = false, actionsFirst = false, children }: {
+export function DeliveryCheckCard({ operationId, text, status, statusShown, detail, detailFailed = false, pending = false, actionsFirst = false, children }: {
   operationId: string;
   text: string | null;
   status: string;
   statusShown: boolean;
   detail: string;
+  /** The sentence reports a control that did not take (a Discard refused
+      after its retries), so it is drawn as an error and announced. */
+  detailFailed?: boolean;
   /** The operation has not settled, which a message row publishes. */
   pending?: boolean;
   /** The status and the controls come before the message and the sentence. */
@@ -73,7 +76,9 @@ export function DeliveryCheckCard({ operationId, text, status, statusShown, deta
     </p>
   ) : null;
   const statusNode = <span role="status" className={statusShown ? "text-caption font-semibold text-warning" : "sr-only"}>{status}</span>;
-  const whyNode = <p className="min-w-0 break-words text-caption text-muted" data-receipt-uncertain-why>{detail}</p>;
+  const whyNode = detailFailed
+    ? <p role="alert" className="min-w-0 break-words text-caption text-danger" data-receipt-uncertain-why data-receipt-discard-failed>{detail}</p>
+    : <p className="min-w-0 break-words text-caption text-muted" data-receipt-uncertain-why>{detail}</p>;
   const controlsNode = (
     <div
       className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] font-semibold"

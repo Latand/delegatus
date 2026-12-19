@@ -124,6 +124,7 @@ export async function recordSeatDeploymentAdmission(idempotencyKey: string, rece
   await seatDeploymentTransaction(filePath, "the seat deployment admission is busy", () => {
     const pending = readPending(filePath).find(row => row.idempotencyKey === idempotencyKey);
     if (!pending || !revision.toLowerCase().startsWith(pending.revision.toLowerCase())) return;
+    if (state === "busy" && pending.revision.length !== revision.length) return;
     writeRecord(filePath, { ...pending, deploymentId, revision: revision.toLowerCase() });
   });
 }

@@ -13,4 +13,6 @@ if (process.argv[4] === "deliver") {
   writeSeatTickState(input.project, seatTickWakeCommit(decision.state, commit, input.now));
 }
 process.stdout.write(JSON.stringify({ kind: decision.verdict.kind,
-  ids: decision.verdict.kind === "wake" ? [...decision.verdict.items.map(item => item.id), ...(decision.verdict.taskPage?.rows ?? []).map(row => row.item.id)] : [] }));
+  ids: decision.verdict.kind === "wake" ? [...decision.verdict.items.map(item => item.id), ...(decision.verdict.taskPage?.rows ?? []).map(row => row.item.id)] : [],
+  /* Only an input with stopped lanes answers with their page. */
+  ...(input.pipelines.some(pipeline => pipeline.stopped) ? { lanes: decision.verdict.kind === "wake" ? (decision.verdict.lanePage?.rows ?? []).map(row => row.item.id) : [] } : {}) }));

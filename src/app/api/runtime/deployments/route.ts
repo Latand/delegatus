@@ -101,7 +101,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
  * server-attributed designated-seat identity. No confirmation proof exists
  * anywhere anymore, so nothing here forwards or verifies one.
  *
- * A request names its target one of two ways. `revision` is a full commit SHA:
+ * A request names its target one of two ways. `revision` names a commit by full SHA or unique tracked-branch prefix:
  * an exact-SHA deployment ships one immutable commit, and "deploy whatever the
  * host picks" is not a request. `ref` names a branch of the canonical
  * repository (#1033) and the host resolves it to a commit machine-to-machine,
@@ -141,19 +141,22 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       { status: 503 },
     );
   }
-  let body: { revision?: unknown; ref?: unknown; idempotencyKey?: unknown; reconcileOnly?: unknown };
+  let body: { trackedRevision?: unknown; approvedRevision?: unknown; revision?: unknown; ref?: unknown; idempotencyKey?: unknown; reconcileOnly?: unknown };
   try { body = await request.json() as typeof body; }
   catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   if (typeof body.idempotencyKey !== "string") return NextResponse.json({ error: "idempotencyKey is required" }, { status: 400 });
   if (reconcileOnly) body.reconcileOnly = true;
   if (body.reconcileOnly !== undefined && typeof body.reconcileOnly !== "boolean") return NextResponse.json({ error: "invalid reconciliation flag" }, { status: 400 });
-  if (body.ref !== undefined && body.revision !== undefined) {
+  if ([body.ref, body.revision, body.trackedRevision].filter(value => value !== undefined).length > 1) {
     return NextResponse.json(
       { error: "a deployment names either revision or ref, not both", reason: "target_ambiguous" },
       { status: 400 },
     );
   }
-  let target: { revision: string } | { ref: string };
+  let target: { revision: string } | { ref: string } | { trackedRevision: string; approvedRevision?: string };
+  if (body.approvedRevision !== undefined && (body.trackedRevision === undefined || typeof body.approvedRevision !== "string" || !/^[0-9a-f]{40}$/.test(body.approvedRevision))) {
+    return NextResponse.json({ error: "a grant requires a tracked target and a full approved SHA" }, { status: 400 });
+  }
   if (body.ref !== undefined) {
     if (typeof body.ref !== "string" || !isCanonicalBranchRef(body.ref)) {
       return NextResponse.json(
@@ -163,13 +166,15 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
     }
     target = { ref: body.ref };
   } else {
-    if (typeof body.revision !== "string" || !/^[0-9a-f]{7,40}$/i.test(body.revision)) {
+    const requested = body.trackedRevision ?? body.revision;
+    if (typeof requested !== "string" || !/^[0-9a-f]{7,40}$/i.test(requested)) {
       return NextResponse.json(
         { error: "revision must be a commit SHA or prefix of at least 7 characters", reason: "revision_invalid" },
         { status: 400 },
       );
     }
-    target = { revision: body.revision.toLowerCase() };
+    target = body.trackedRevision === undefined ? { revision: requested.toLowerCase() }
+      : { trackedRevision: requested.toLowerCase(), ...(typeof body.approvedRevision === "string" ? { approvedRevision: body.approvedRevision } : {}) };
   }
 
   try {
@@ -191,12 +196,22 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       });
       return NextResponse.json(receipt, { status: receipt.state === "accepted" ? 202 : 409 });
     }
+    if (body.approvedRevision !== undefined && body.reconcileOnly !== true
+      && !await service.updateGrantMayReplayOrAdmit(body.approvedRevision as string, body.idempotencyKey)) {
+      return NextResponse.json({ error: "the approved revision is no longer the newest verified update", code: "deploy_revision_refused",
+        outcome: "not-executed", evidence: "not-admitted", retryable: false }, { status: 422 });
+    }
+    authorize();
     const receipt = await requestViewerDeployment({ ...target, idempotencyKey: body.idempotencyKey, ...(body.reconcileOnly === true ? { reconcileOnly: true } : {}) }, authorize);
     await recordSeatDeploymentAdmission(body.idempotencyKey, receipt).catch(error => {
       console.error("[deploy admission] could not record the seat wake", error);
     });
     return NextResponse.json(receipt, { status: receipt.state === "busy" ? 409 : 202 });
   } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "deploy_revision_refused") {
+      return NextResponse.json({ error: error.message, code: error.code, outcome: "not-executed",
+        evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false }, { status: 422 });
+    }
     if (error && typeof error === "object" && "code" in error && error.code === "deploy_attempt_superseded") {
       return NextResponse.json({ error: "This admission attempt was refused before execution. Retry with the same request key.",
         code: "deploy_attempt_superseded", outcome: "not-executed", evidence: "not-admitted", nextAction: "retry-same-key", retryable: true }, { status: 409 });

@@ -1,7 +1,8 @@
 import { createServer, expect, fixture, path, readFileSync, root, source, spawn, test, writeFileSync } from "./local-gate-tests.fixture";
 import { ownFixtureTree, stopFixtureTree } from "../src/lib/testing/fixtureProcess";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 
-test.each(["reproduces", "stable", "withheld-release"] as const)("real confirmation processes rendezvous on both sides: %s", async mode => {
+test.skipIf(effectiveTestRunnerCap(process.env) < 2).each(["reproduces", "stable", "withheld-release"] as const)("real confirmation processes rendezvous on both sides: %s", async mode => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "paired-samples");
   const scheduled = `import { test, expect } from "bun:test";

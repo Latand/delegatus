@@ -1,13 +1,250 @@
+import { Database } from "bun:sqlite";
+import { SqliteStateCollection, type StateBoundedTransaction } from "@/lib/state/sqliteStateStore";
+import { realExec } from "@/lib/workflows/provision";
 import { FlowPipelineController } from "./controller";
 import { settlePipelineControllerJobs, startPipelineControllerJob } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
-import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLane, spyOn, test } from "./engine.fixture";
+import { BUILD_ONLY, create, createPipelineFromRequest, expect, fs, harness, path, realWorktreeLane, spyOn, test } from "./engine.fixture";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { findControllerPipeline, savePipelines, withPipelineMutation } from "./store";
-import { settleProvisioningJobsForTests } from "./provisioningJob";
+import { findControllerPipeline, loadPipelines, savePipelines, withPipelineMutation, withProvisioningCheckpoint } from "./store";
+import { advanceProvisioningJob, settleProvisioningJobsForTests } from "./provisioningJob";
+import { provisioningStripe, tryProvisioningLock } from "./provisionCheckoutCustody";
 import { driveProvisioning, fixtureLaunchCount, incompleteInstallerCensusRetryAt, replaceFixtureFile, startFixtureController, waitForFixture } from "./fixtures/provisioningJob.fixture";
 import { removeProvisioningFixture, seedProvisioningPackage } from "../../../scripts/verify-provisioning-release.mjs";
+import type { Pipeline } from "./types";
+
+test("concurrent provisions defer to a queued repository owner and all start their first stage", () => withControllerAuditState(async () => {
+  const { h, repo, root, base } = await realWorktreeLane("provision-queue-budget", BUILD_ONLY as never);
+  const commonDir = path.join(repo, ".git");
+  const stripe = provisioningStripe(commonDir);
+  const gates = Array.from({ length: 3 }, () => ({ reached: latch(), release: latch() }));
+  let wall = Date.parse("2026-11-24T10:00:00Z");
+  h.ports.now = () => new Date(wall).toISOString();
+  h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => 0, arm: () => () => {} };
+  const lock = await tryProvisioningLock(process.env.LLV_STATE_DIR!, "repo", stripe, false, new AbortController().signal, () => {});
+  try {
+    expect(lock).not.toBeNull();
+    const lanes = await Promise.all(gates.map(async (_, i) => {
+      const { pipeline, error } = await createPipelineFromRequest({ task: `Provision queued lane ${i + 1}`,
+        repoDir: repo, baseRef: base, publication: "internal", stages: BUILD_ONLY as never }, h.ports);
+      if (!pipeline) throw new Error(error);
+      return pipeline;
+    }));
+    const byId = new Map(lanes.map((lane, i) => [lane.id, gates[i]!]));
+    h.ports.observeProvisioningCheckpoint = async (id, step) => {
+      const gate = byId.get(id);
+      if (gate && step?.step === "resolvingRepository") {
+        gate.reached.resolve();
+        await gate.release.promise;
+      }
+    };
+    const jobs = lanes.map(row => advanceProvisioningJob(row, h.ports, { parked: () => {} }));
+    await until(Promise.all(gates.map(gate => gate.reached.promise)));
+    const waiting = async (i: number) => {
+      gates[i]!.release.resolve();
+      await jobs[i];
+      const row = await findControllerPipeline(lanes[i]!.id);
+      expect(row?.stateDetail).toContain("waiting-for-provisioning-turn");
+      expect(row?.runs[0]?.attempts).toHaveLength(0);
+      expect(row?.provisioningJob).toMatchObject({ status: "waiting", step: "waitingForTurn", resource: `repo:${stripe}` });
+      return row!.provisioningJob!;
+    };
+    const head = await waiting(0);
+    const second = await waiting(1);
+    expect(second.blockingOwnerToken).toBe(head.token);
+    lock!.close();
+    // Both resource locks are free, but the persisted repository queue still
+    // belongs to the first lane. The last lane must defer to that same owner.
+    const third = await waiting(2);
+    expect(third.blockingOwnerToken).toBe(head.token);
+    const countBefore = h.spawnInputs.length;
+    for (const [i, slot] of [head, second, third].entries()) {
+      wall = Math.max(wall, slot.retryAt!);
+      const current = (await findControllerPipeline(lanes[i]!.id))!;
+      expect(await advanceProvisioningJob(current, h.ports, { parked: () => {} })).toBe(true);
+      expect((await findControllerPipeline(current.id))?.state).toBe("running");
+    }
+    await driveProvisioning(h.ports, async () => {
+      const rows = await Promise.all(lanes.map(lane => findControllerPipeline(lane.id)));
+      return rows.every(row => row?.runs[0]?.attempts[0]?.state === "running");
+    });
+    for (const lane of lanes) {
+      const row = await findControllerPipeline(lane.id);
+      expect(row?.provisioningJob).toBeUndefined();
+      expect(row?.runs[0]?.attempts).toHaveLength(1);
+      expect(h.spawnInputs.slice(countBefore).filter(input => input.cwd === lane.worktreeDir)).toHaveLength(1);
+    }
+  } finally {
+    lock?.close();
+    for (const gate of gates) gate.release.resolve();
+    await settleProvisioningJobsForTests();
+    await settlePipelineControllerJobs();
+    await settlePipelineStopReadLanes();
+    await removeProvisioningFixture(root);
+  }
+}));
+
+test.each([[5, true], [9, false]] as const)("a %i-row provisioning checkpoint retries at most once (commits=%s)", (rows, commits) =>
+  withControllerAuditState(async () => {
+    const h = harness();
+    const lane = await create(h.ports, BUILD_ONLY as never);
+    let attempts = 0;
+    const checkpoint = withProvisioningCheckpoint(tx => {
+      attempts++;
+      const current = tx.get(lane.id)!;
+      expect(current.stateDetail).toBe(lane.stateDetail);
+      tx.put({ ...current, stateDetail: "checkpoint saved" });
+      for (let i = 3; i <= rows; i++) tx.get(`checkpoint-row-${i}`);
+    }, 500);
+    if (commits) await checkpoint;
+    else await expect(checkpoint).rejects.toThrow('state patch row budget exceeded (limit 8, operation 9, pipelines.get "checkpoint-row-9")');
+    expect(attempts).toBe(2);
+    expect((await findControllerPipeline(lane.id))?.stateDetail).toBe(commits ? "checkpoint saved" : lane.stateDetail);
+  }));
+
+test.each([false, true])("a provisioning replay that expires at lease admission keeps its original refusal (busy=%s)", busy =>
+  withControllerAuditState(async () => {
+    const lane = await create(harness().ports, BUILD_ONLY as never);
+    const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"), { readonly: true });
+    const revision = () => db.query("SELECT revision FROM state_collections WHERE collection='pipelines'").get();
+    const before = revision();
+    const nativeExec = Database.prototype.exec;
+    const nativePatch = SqliteStateCollection.prototype.boundedPatchAsync;
+    let attempts = 0, now = 0, atRetryLease = false, reached = false;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const patch = spyOn(SqliteStateCollection.prototype, "boundedPatchAsync").mockImplementation(function <R>(
+      this: SqliteStateCollection<unknown>, limit: number, operation: (tx: StateBoundedTransaction<unknown>) => R, waitMs?: number,
+    ) {
+      if (limit === 8) atRetryLease = true;
+      return (nativePatch<R>).call(this, limit, operation, waitMs);
+    });
+    const exec = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, sql, ...bindings) {
+      if (atRetryLease && !reached && sql === "BEGIN IMMEDIATE") {
+        reached = true;
+        now = 501;
+        if (busy) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return nativeExec.call(this, sql, ...bindings);
+    });
+    try {
+      try {
+        await expect(withProvisioningCheckpoint(tx => {
+          attempts++;
+          const current = tx.get(lane.id)!;
+          tx.put({ ...current, stateDetail: "checkpoint saved" });
+          for (let i = 3; i <= 5; i++) tx.get(`checkpoint-row-${i}`);
+        }, 500)).rejects.toThrow('state patch row budget exceeded (limit 4, operation 5, pipelines.get "checkpoint-row-5")');
+      } finally {
+        exec.mockRestore();
+        patch.mockRestore();
+        clock.mockRestore();
+      }
+      expect(reached).toBe(true);
+      expect(attempts).toBe(1);
+      expect(revision()).toEqual(before);
+      expect((await findControllerPipeline(lane.id))?.stateDetail).toBe(lane.stateDetail);
+    } finally { db.close(); }
+  }));
+
+test("a provisioning replay reads a replacement fence committed after rollback by another process", () => withControllerAuditState(async () => {
+  const { h, repo, root, base } = await realWorktreeLane("provision-replay-fence", BUILD_ONLY as never);
+  try {
+    await settleProvisioningJobsForTests();
+    await settlePipelineControllerJobs();
+    savePipelines([]);
+    const lane = (await createPipelineFromRequest({ task: "Provision a fenced lane", repoDir: repo, baseRef: base,
+      publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
+    const resource = `repo:${provisioningStripe(path.join(repo, ".git"))}`;
+    const replacementToken = "peer-provisioning-fence";
+    let wall = Date.parse("2026-11-24T10:00:00Z");
+    h.ports.now = () => new Date(wall).toISOString();
+    h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => 0, arm: () => () => {} };
+    const spawnCount = h.spawnInputs.length;
+    let before: Pipeline | null = null;
+    let firstWrite: Pipeline | undefined;
+    let replayToken: string | undefined;
+    const reached = latch(), peerCommitted = latch();
+    h.ports.observeProvisioningCheckpoint = async (id, step) => {
+      if (id !== lane.id || step?.step !== "resolvingRepository") return;
+      before = await findControllerPipeline(id);
+      wall++;
+    };
+    const nativePatch = SqliteStateCollection.prototype.boundedPatchAsync;
+    const patch = spyOn(SqliteStateCollection.prototype, "boundedPatchAsync").mockImplementation(async function <R>(
+      this: SqliteStateCollection<unknown>, limit: number, operation: (tx: StateBoundedTransaction<unknown>) => R, waitMs?: number,
+    ) {
+      const run = nativePatch<R>;
+      if (before && !firstWrite && limit === 4) {
+        return run.call(this, limit, tx => {
+          const result = operation({ ...tx, put: row => { firstWrite = row as Pipeline; tx.put(row); } });
+          for (let i = 1; i <= 4; i++) tx.get(`replay-budget-row-${i}`);
+          return result;
+        }, waitMs);
+      }
+      if (firstWrite && limit === 8) {
+        reached.resolve();
+        await peerCommitted.promise;
+        return run.call(this, limit, tx => operation({ ...tx, get: key => {
+          const row = tx.get(key) as Pipeline | null;
+          if (key === lane.id) replayToken = row?.provisioningJob?.token;
+          return row;
+        } }), waitMs);
+      }
+      return run.call(this, limit, operation, waitMs);
+    });
+    // Exclude the fixture barrier and process startup from the admission clock.
+    const nativeNow = performance.now.bind(performance);
+    let pausedAt: number | undefined, pausedMs = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => (pausedAt ?? nativeNow()) - pausedMs);
+    const job = advanceProvisioningJob(lane, h.ports, { parked: () => { throw new Error("superseded checkpoint parked"); } })!;
+    try {
+      await until(Promise.race([reached.promise, job.then(() => { throw new Error("checkpoint did not replay"); })]));
+      pausedAt = nativeNow();
+      const { executionDeadlineAt: originalDeadline, token: originalToken } = before!.provisioningJob!;
+      expect(firstWrite?.provisioningJob?.executionDeadlineAt).toBe(originalDeadline + 1);
+      const peer = await realExec(process.execPath, ["--eval", `
+        const { withDeliveryMutation } = await import(${JSON.stringify(path.join(import.meta.dir, "store.ts"))});
+        withDeliveryMutation(tx => {
+          const [id, token, resource, deadline, originalToken] = ${JSON.stringify([lane.id, replacementToken, resource, originalDeadline, originalToken])};
+          const row = tx.get(id);
+          if (row.provisioningJob.executionDeadlineAt !== deadline || row.provisioningJob.token !== originalToken
+            || tx.provisioningWaitHead(resource) !== undefined || row.runs[0].attempts.length !== 0) {
+            throw new Error("peer did not observe the rolled-back checkpoint");
+          }
+          row.provisioningJob = { ...row.provisioningJob, token, resource, status: "waiting", step: "waitingForTurn",
+            waitReason: "waiting-for-provisioning-turn", retryAt: deadline };
+          row.stateDetail = "checkpoint saved by peer";
+          tx.put(row);
+        });
+      `], process.cwd(), process.env, { timeoutMs: 5_000 });
+      expect(peer.code, peer.stderr).toBe(0);
+    } finally {
+      if (pausedAt !== undefined) {
+        pausedMs += nativeNow() - pausedAt;
+        pausedAt = undefined;
+      }
+      peerCommitted.resolve();
+      try { await job; }
+      finally { patch.mockRestore(); clock.mockRestore(); }
+    }
+    expect(replayToken).toBe(replacementToken);
+    const saved = await findControllerPipeline(lane.id);
+    expect(saved).toMatchObject({ state: "provisioning", stateDetail: "checkpoint saved by peer",
+      provisioningJob: { token: replacementToken, step: "waitingForTurn", resource } });
+    expect(loadPipelines().map(row => row.id)).toEqual([lane.id]);
+    const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"), { readonly: true });
+    try { expect(db.query("SELECT row_key, resource FROM pipeline_provision_wait").all()).toEqual([{ row_key: lane.id, resource }]); }
+    finally { db.close(); }
+    expect(saved?.runs[0]?.attempts).toEqual([]);
+    expect(h.spawnInputs).toHaveLength(spawnCount);
+  } finally {
+    await settleProvisioningJobsForTests();
+    await settlePipelineControllerJobs();
+    await settlePipelineStopReadLanes();
+    await removeProvisioningFixture(root);
+  }
+}));
 
 test.each(["before dispatch", "after dispatch"] as const)("superseding a provisioning lane around fetch preserves only the admitted-first ordering (%s)", async order => withControllerAuditState(async () => {
   const fixture = await realWorktreeLane(`provision-fetch-${order.replaceAll(" ", "-")}`, BUILD_ONLY as never);

@@ -31,7 +31,7 @@ const NOW = Date.parse("2026-10-16T08:00:00Z");
 const ID = "pr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MEMBER = "m_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OWNER = "123456";
-const request = () => new NextRequest("http://localhost", { headers: { host: "localhost" } });
+const request = () => new NextRequest("http://localhost", { headers: { host: "localhost", cookie: `llv_operator=${soloBrowserSession()}` } });
 const world = { ...prototypeWorld, orchestrator: () => "conversation_old" };
 function round(taskId: string | null = null): PrototypeReviewRound {
   return { id: ID, taskId, project: "project-a", title: "Choose delivery", createdAt: new Date(NOW).toISOString(),

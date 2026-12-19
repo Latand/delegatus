@@ -3,11 +3,14 @@ import { spawnSync } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { checkpointFixtures, serviceTest } from "./local-gate.checkpoints.fixture";
+import { descendantTestSlots, testRunnerCap } from "./gate-test-slots";
 
 const fixture = checkpointFixtures();
+const firstWave = Math.min(3, descendantTestSlots(process.env), testRunnerCap(process.env.LLV_GATE_TEST_RUNNERS));
 
 serviceTest.each(["shared", "introduced"] as const)("a remaining-budget cutoff compares a %s failure before deciding", kind => {
   const f = fixture();
+  f.env.LLV_GATE_TEST_RUNNERS = String(firstWave);
   const files = Array.from({ length: 9 }, (_, index) => `sample-${index}.test.ts`);
   const failedFile = files[0]!;
   const marker = path.join(f.root, "samples.txt");
@@ -17,7 +20,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 const marker = ${JSON.stringify(marker)};
 appendFileSync(marker, ${JSON.stringify(file + "\n")});
 test("fixture contract", async () => {
-  while (readFileSync(marker, "utf8").trim().split("\\n").length < 8) await Bun.sleep(5);
+  while (readFileSync(marker, "utf8").trim().split("\\n").length < ${firstWave}) await Bun.sleep(5);
   expect(${passes}).toBe(true);
 });`;
   for (const file of files) writeFileSync(path.join(f.repo, file), source(file, kind === "introduced" || file !== failedFile));
@@ -33,7 +36,7 @@ import { existsSync, readFileSync } from "node:fs";
 const marker = ${JSON.stringify(marker)};
 const stops = process.argv.at(-1) === "stop";
 Object.defineProperty(performance, "now", { value: () => stops && existsSync(marker)
-  && readFileSync(marker, "utf8").trim().split("\\n").length >= 8 ? 580_000 : 0 });
+  && readFileSync(marker, "utf8").trim().split("\\n").length >= ${firstWave} ? 580_000 : 0 });
 const lines: string[] = [];
 try {
   const result = await touchedTests(${JSON.stringify(f.repo)}, ${JSON.stringify(base)}, ${JSON.stringify(files)},
@@ -68,7 +71,7 @@ console.log("retryable=" + publicationDeadlineOnly(output));
   expect(stopped.output).not.toContain("NEW ");
   const resumed = run("continue");
   expect(resumed.status, resumed.output).toBe(0);
-  expect(resumed.output.match(/reused complete green head file/g)).toHaveLength(7);
+  expect(resumed.output.match(/reused complete green head file/g)).toHaveLength(firstWave - 1);
   expect(resumed.output).toContain(`PRE-EXISTING ${failedFile}: fixture contract`);
   expect(f.samples()[files.at(-1)!]).toBe(1);
 }, 60_000);
@@ -107,6 +110,7 @@ try {
 
 serviceTest("an observed cleanup refusal stays decisive when the next file exhausts the aggregate", () => {
   const f = fixture();
+  f.env.LLV_GATE_TEST_RUNNERS = String(firstWave);
   rmSync(path.join(f.repo, "a.test.ts")); rmSync(path.join(f.repo, "b.test.ts"));
   const files = Array.from({ length: 9 }, (_, index) => `sample-${index}.test.ts`);
   const marker = path.join(f.root, "samples.txt");
@@ -115,7 +119,7 @@ import { test, expect } from "bun:test";
 import { appendFileSync, readFileSync } from "node:fs";
 appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify(file + "\n")});
 test("fixture contract", async () => {
-  while (process.env.CLEANUP_CONTROL_MODE === "aggregate" && readFileSync(${JSON.stringify(marker)}, "utf8").trim().split("\\n").length < 8) await Bun.sleep(5);
+  while (process.env.CLEANUP_CONTROL_MODE === "aggregate" && readFileSync(${JSON.stringify(marker)}, "utf8").trim().split("\\n").length < ${firstWave}) await Bun.sleep(5);
   ${index === 0 ? `const child = Bun.spawn([process.execPath, "-e", 'require("node:child_process").spawn("sleep", ["300"], { detached: true, stdio: "ignore" }).unref(); process.exit(0);'], { stdout: "ignore", stderr: "ignore" });
   await child.exited;` : ""}
   expect(1).toBe(1);
@@ -128,7 +132,7 @@ import { publicationDeadlineOnly } from ${JSON.stringify(path.join(import.meta.d
 import { existsSync, readFileSync } from "node:fs";
 const aggregate = process.env.CLEANUP_CONTROL_MODE === "aggregate";
 Object.defineProperty(performance, "now", { value: () => aggregate && existsSync(${JSON.stringify(marker)})
-  && readFileSync(${JSON.stringify(marker)}, "utf8").trim().split("\\n").length >= 8 ? 1000000 : 0 });
+  && readFileSync(${JSON.stringify(marker)}, "utf8").trim().split("\\n").length >= ${firstWave} ? 1000000 : 0 });
 const lines: string[] = [];
 try {
   const result = await touchedTests(${JSON.stringify(f.repo)}, ${JSON.stringify(base)}, aggregate ? ${JSON.stringify(files)} : [${JSON.stringify(files[0])}],
@@ -151,6 +155,6 @@ console.log("retryable=" + publicationDeadlineOnly(lines.join("\\n") + "\\nowned
     expect(output).toContain("owned runner: surviving owned processes:");
     expect(output).toContain("retryable=false");
     expect(output).not.toContain("touched-tests: no verdict:");
-    expect(Object.keys(f.samples())).toHaveLength(mode === "aggregate" ? 8 : 1);
+    expect(Object.keys(f.samples())).toHaveLength(mode === "aggregate" ? firstWave : 1);
   }
 }, 60_000);

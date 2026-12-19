@@ -1,5 +1,5 @@
-import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
-import { BudgetExhausted, comparatorEnding } from "./local-gate-tests";
+import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, processTest, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { BudgetExhausted, comparatorEnding, compareTests, mergeFileRetry } from "./local-gate-tests";
 const assertion: TestSite = { file: "example.test.ts", suite: "", name: "target", kind: "test", occurrence: 0 };
 const run = (failures: TestSite[], passed: TestSite[] = []): TestRun =>
   ({ failures, passed, completed: [assertion.file], elapsedMs: 0 });
@@ -25,6 +25,131 @@ test("a mixed base confirmation with changed diagnostics stays blocking without 
   const result = await confirmFailures(run([matching], [assertion]), run([candidate]));
   expect(result.introduced).toEqual([candidate]);
   expect(result.preexisting).toEqual([]);
+});
+
+test.each([false, true] as const)("a newly ambiguous head name retains its initial unmatched failure through deadline=%s", async deadline => {
+  const failed: TestSite = { ...assertion, sourceLine: 9, registration: "shared" };
+  const namesake: TestSite = { ...failed, occurrence: 1 };
+  const base = run([], [failed]);
+  const head = run([failed]);
+  const error = await confirmFailures(base, head, side => {
+    if (side === "base" && deadline) throw new BudgetExhausted("baseline confirmation deadline");
+    return side === "base" ? base : run([failed], [namesake]);
+  }).catch(error => error);
+  if (deadline) {
+    const ending = comparatorEnding(error);
+    expect(ending.code).toBe(1);
+    expect(ending.line).toContain("NEW example.test.ts: target");
+    expect(ending.line).toContain("baseline confirmation deadline");
+  } else {
+    expect(error.introduced.some((site: TestSite) => site.name === failed.name)).toBeTrue();
+  }
+});
+
+test("an established duplicate excess remains blocking when a different confirmation baseline expires", async () => {
+  const failed = { ...assertion, occurrence: 0, registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true };
+  const peer = { ...failed, occurrence: 1 };
+  const transient = { ...assertion, name: "transient", occurrence: 0 };
+  const base = run([failed], [peer, transient]);
+  const head = run([failed, peer, transient]);
+  const error = await confirmFailures(base, head, async side => {
+    if (side === "base") throw new BudgetExhausted("transient baseline confirmation deadline");
+    return run([failed, peer], [transient]);
+  }).catch(error => error);
+  const ending = comparatorEnding(error);
+  expect(ending.code).toBe(1);
+  expect(ending.line).toContain("NEW example.test.ts: target");
+  expect(ending.line).toContain("transient baseline confirmation deadline");
+});
+
+test("a complete whole-file retry replaces the earlier duplicate inventory", () => {
+  const firstFailure = { ...assertion, occurrence: 1, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const firstPass = { ...assertion, occurrence: 0, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const retryFailure = { ...assertion, occurrence: 0, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const retryPass = { ...assertion, occurrence: 1, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const first = run([firstFailure], [firstPass]);
+  const retry = run([retryFailure], [retryPass]);
+  const head = retry;
+  const baseline = mergeFileRetry(first, retry);
+  const verdict = compareTests(baseline, head);
+  expect(verdict.introduced).toEqual([]);
+  expect(verdict.preexisting).toEqual([retryFailure]);
+});
+
+test("a complete head failure survives recovery of an incomplete baseline and clears only after paired confirmation", async () => {
+  const failed = { ...assertion, registration: "row", registrationFingerprint: "mapping", sourceLine: 9 };
+  const passed = { ...failed };
+  const firstBase: TestRun = { failures: [], passed: [], completed: [], incomplete: { [assertion.file]: "before registration" }, elapsedMs: 0 };
+  const retriedBase = run([], [passed]);
+  const firstHead = run([failed]);
+  const retriedHead: TestRun = { failures: [], passed: [], skipped: [passed], completed: [assertion.file], elapsedMs: 0 };
+  const baseline = mergeFileRetry(firstBase, retriedBase);
+  const head = mergeFileRetry(firstHead, retriedHead, { preserveCompleteFailures: true });
+  expect(head.failures).toEqual([failed]);
+  expect(head.skipped).toEqual([]);
+  const verdict = await confirmFailures(baseline, head, () => run([], [passed]));
+  expect(verdict.introduced).toEqual([]);
+  expect(verdict.flaky).toEqual([failed]);
+});
+
+test("baseline recovery keeps a different named same-line head failure", async () => {
+  const first: TestSite = { ...assertion, name: "first", registration: "shared line", registrationFingerprint: "first call", sourceLine: 9 };
+  const second: TestSite = { ...assertion, name: "second", registration: "shared line", registrationFingerprint: "second call", sourceLine: 9 };
+  const firstBase: TestRun = { failures: [], passed: [], completed: [], incomplete: { [assertion.file]: "partial baseline" }, elapsedMs: 0 };
+  const retriedBase: TestRun = { failures: [], passed: [first, second], completed: [assertion.file], elapsedMs: 0 };
+  const firstHead: TestRun = { failures: [first], passed: [second], completed: [assertion.file], elapsedMs: 0 };
+  const retriedHead: TestRun = { failures: [second], passed: [first], completed: [assertion.file], elapsedMs: 0 };
+  const base = mergeFileRetry(firstBase, retriedBase);
+  const head = mergeFileRetry(firstHead, retriedHead, { preserveCompleteFailures: true });
+  expect(head.failures.map(site => site.name)).toEqual(["first", "second"]);
+  const verdict = await confirmFailures(base, head, () => ({ failures: [], passed: [first], skipped: [second],
+    completed: [assertion.file], elapsedMs: 0 }));
+  expect(verdict.flaky.map(site => site.name)).toContain("first");
+  expect(verdict.introduced.map(site => site.name)).toContain("second");
+});
+
+test("duplicate confirmation keeps each unmatched row diagnostic across equal-count rounds", async () => {
+  const row = (occurrence: number, provenance: string): TestSite => ({ ...assertion, name: "same name", occurrence, provenance,
+    registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true });
+  const primary = row(0, "primary failure");
+  const secondary = row(1, "secondary failure");
+  const tertiary = row(2, "tertiary failure");
+  const transient = { ...assertion, name: "transient", occurrence: 0 };
+  const base = run([primary], [row(1, "passing secondary"), row(2, "passing tertiary"), transient]);
+  const head = run([primary, secondary, transient], [row(2, "passing tertiary")]);
+  let round = 0;
+  const verdict = await confirmFailures(base, head, side => {
+    if (side === "base") return base;
+    round++;
+    const current = round === 1 ? tertiary : row(1, "fourth failure");
+    return current.occurrence === 1
+      ? run([primary, current], [row(2, "passing tertiary"), transient])
+      : run([primary, current], [row(1, "passing secondary"), transient]);
+  });
+  const diagnostics = verdict.introduced.map(site => site.provenance);
+  expect(diagnostics).toContain("secondary failure");
+  expect(diagnostics).toContain("tertiary failure");
+});
+
+test("same duplicate row retains each distinct diagnostic observed during confirmation", async () => {
+  const row = (occurrence: number, provenance: string): TestSite => ({ ...assertion, name: "same name", occurrence, provenance,
+    registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true });
+  const primary = row(0, "primary failure");
+  const secondary = row(1, "secondary pass");
+  const trigger: TestSite = { ...assertion, name: "ordinary trigger" };
+  const base = run([primary], [secondary, trigger]);
+  const head = run([primary, row(1, "secondary offline"), trigger]);
+  let round = 0;
+  const verdict = await confirmFailures(base, head, side => {
+    if (side === "base") return base;
+    round++;
+    return run([primary, row(1, "secondary timed out"), trigger]);
+  });
+  const diagnostics = verdict.introduced.map(site => site.provenance);
+  expect(diagnostics).toContain("secondary offline");
+  expect(diagnostics).toContain("secondary timed out");
+  expect(diagnostics.filter(value => value === "secondary timed out")).toHaveLength(1);
+  expect(round).toBe(FLAKY_RERUNS);
 });
 
 test.each(["base", "head", "both", "neither"] as const)("paired workers overlap and retain refusals when %s sides exhaust their budget", async budgetSide => {
@@ -98,7 +223,7 @@ test("an extra candidate diagnostic occurrence remains a refusal after a peer de
   expect(comparatorEnding(error).line).toContain("NEW example.test.ts: <hook error> shared detail");
 });
 
-test.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
+processTest.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "retry-assertion-runs");
   const scheduled = `import { test, expect, describe } from "bun:test";
@@ -174,7 +299,7 @@ test.each(["base", "head"] as const)("diagnostic retry assertions retain later %
   }
 });
 
-test("the shared retry deadline blocks before another child starts", async () => {
+processTest("the shared retry deadline blocks before another child starts", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), source(false));
   let clock: ReturnType<typeof spyOn> | undefined;
@@ -188,7 +313,7 @@ test("the shared retry deadline blocks before another child starts", async () =>
   } finally { clock?.mockRestore(); }
 });
 
-test("a whole-file confirmation that exceeds its file budget retains the runner verdict", async () => {
+processTest("a whole-file confirmation that exceeds its file budget retains the runner verdict", async () => {
   const f = scheduledFixture([], [1, 2, 3, 4]);
   writeFileSync(path.join(f.dir, "example.test.ts"), `${scheduledSource(f.marker, [], [1, 2, 3, 4])}
 if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);`);
@@ -200,7 +325,7 @@ if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffe
   expect(ending.line).toContain("no verdict");
 }, 30000);
 
-test("an owned file deadline retries an assertion printed before JUnit exists", async () => {
+processTest("an owned file deadline retries an assertion printed before JUnit exists", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
 import { basename } from "node:path";

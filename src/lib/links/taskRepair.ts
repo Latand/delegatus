@@ -1,10 +1,11 @@
 import path from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
-import { mutateTasksFile, TASKS_FILE } from "@/lib/tasks/store";
+import { hasTaskMigration, mutateTasksFile, TASKS_FILE } from "@/lib/tasks/store";
 import { sharedLinkState } from "./runtimeState";
 import { linkedContext } from "./linked";
 
 const completed = sharedLinkState("taskRepair.completed", () => new Set<string>());
+const marker = "linkedArrivalsBoardV2";
 
 /** Runs on the next task exchange, inside the task-store transaction. The
  * marker commits with the rows, so retries and other bundles cannot reapply it. */
@@ -14,8 +15,11 @@ export function repairLinkedTasks(filePath = TASKS_FILE): void {
   if (!context.self || !context.all.size) return;
   const self = context.self;
   assertStateStartupMutation(path.dirname(path.resolve(filePath)), "linked task board repair");
+  // Every page build asks this first, in a worker of its own. The receipt is
+  // read without the task writer, which a busy board holds almost all the time:
+  // asking for it only to find the repair done failed every page of every sync.
+  if (hasTaskMigration(marker, filePath)) { completed.add(filePath); return; }
   mutateTasksFile((state) => {
-    const marker = "linkedArrivalsBoardV2";
     if (state.migrations?.[marker]) return { state: undefined, result: undefined };
     const tasks = state.tasks.map((task) => {
       if (!task.sync || !task.machine || task.machine === self.id || task.status !== "done") return task;

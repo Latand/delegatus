@@ -2,13 +2,15 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
+import { POST as uploadComposer } from "@/app/api/composer-upload/route";
+import { POST as controlStreams } from "@/app/api/streams/route";
 import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 import { config, proxy } from "./proxy";
 
 const ACCESS_KEY = "test-access-key";
-const names = ["LLV_TOKEN", "LLV_TS_HOST", "LLV_PUBLIC_HOST", "HOSTNAME"] as const;
+const names = ["LLV_TOKEN", "LLV_TS_HOST", "LLV_PUBLIC_HOST", "LLV_PUBLIC_ORIGIN", "HOSTNAME", "DELEGATUS_ALLOWED_HOSTS", "LLV_ALLOWED_HOSTS", "LLV_STREAM_MUX"] as const;
 const original = Object.fromEntries(names.map(name => [name, process.env[name]]));
 beforeEach(() => { for (const name of names) delete process.env[name]; });
 afterEach(() => {
@@ -118,6 +120,102 @@ test("the Telegram relay's production headers pass Host and write-origin checks"
     expect(rejectCrossOrigin(request)).toBeNull();
   }
 });
+
+test("operator-allowed Hosts admit only literal names and still require authentication", () => {
+  process.env.HOSTNAME = "0.0.0.0";
+  process.env.DELEGATUS_ALLOWED_HOSTS = "192.0.2.10, 100.64.0.7;board-pc  *.example.test [fd00::7]";
+  process.env.LLV_TOKEN = ACCESS_KEY;
+  for (const host of ["192.0.2.10:8898", "100.64.0.7:8898", "BOARD-PC:8898", "[fd00::7]:8898"]) {
+    expect(proxy(allowedHostRequest(host)).headers.get("x-middleware-next"), host).toBe("1");
+  }
+  for (const host of ["any.example.test", "192.0.2.11:8898", "board-pc.foreign.example.test", "board-pc:65536"]) {
+    expect(proxy(allowedHostRequest(host)).status, host).toBe(403);
+  }
+  for (const authorization of ["", "Bearer wrong-key"]) {
+    expect(proxy(allowedHostRequest("board-pc:8898", { authorization })).status).toBe(403);
+  }
+});
+
+test("operator-allowed Hosts are refused on an unkeyed Viewer", () => {
+  process.env.DELEGATUS_ALLOWED_HOSTS = "board-pc";
+  const request = allowedHostRequest("board-pc:8898", { origin: "http://board-pc:8898" }, "POST");
+  expect(proxy(request).status).toBe(403);
+  expect(rejectCrossOrigin(request)?.status).toBe(403);
+  expect(proxy(allowedHostRequest("localhost:8898")).headers.get("x-middleware-next")).toBe("1");
+});
+
+test("the legacy Host list works on a keyed Viewer and the canonical setting takes precedence", () => {
+  process.env.LLV_TOKEN = ACCESS_KEY;
+  process.env.LLV_ALLOWED_HOSTS = "board-pc";
+  const request = allowedHostRequest("board-pc:8898", { origin: "http://board-pc:8898" }, "POST");
+  expect(proxy(request).headers.get("x-middleware-next")).toBe("1");
+  expect(rejectCrossOrigin(request)).toBeNull();
+  process.env.DELEGATUS_ALLOWED_HOSTS = "";
+  expect(proxy(request).status).toBe(403);
+  expect(rejectCrossOrigin(request)?.status).toBe(403);
+});
+
+test("Proxy rejects writes involving an operator-allowed Host with a nonmatching browser origin", () => {
+  process.env.LLV_TOKEN = ACCESS_KEY;
+  process.env.DELEGATUS_ALLOWED_HOSTS = "board-pc,board-phone,[fd00::7]";
+  for (const [host, origin] of [
+    ["BOARD-PC:8898", "http://board-pc:8898"],
+    ["board-phone:80", "http://board-phone"],
+    ["[fd00::7]:8898", "http://[fd00::7]:8898"],
+  ]) {
+    const request = allowedHostRequest(host, { origin }, "POST");
+    expect(proxy(request).headers.get("x-middleware-next"), origin).toBe("1");
+    expect(rejectCrossOrigin(request), origin).toBeNull();
+  }
+  expect(rejectCrossOrigin(allowedHostRequest("board-pc:8898", {}, "POST"))).toBeNull();
+  for (const [host, origin] of [
+    ["board-pc:8898", "http://board-phone:8898"],
+    ["board-phone:8898", "http://board-pc:8898"],
+    ["localhost:8898", "http://board-pc:8898"],
+    ["board-pc:8898", "http://localhost:8898"],
+    ["board-pc:8898", "http://board-pc:8899"],
+    ["board-pc:8898", "https://board-pc:8898"],
+    ["board-pc:8898", "http://board-pc:8898/path"],
+    ["board-pc:8898", "null"],
+  ]) {
+    const request = allowedHostRequest(host, { origin, "x-forwarded-host": "board-phone:8898" }, "POST");
+    expect(proxy(request).status, `${origin} → ${host}`).toBe(403);
+    expect(rejectCrossOrigin(request)?.status, `${origin} → ${host}`).toBe(403);
+  }
+  const crossSite = allowedHostRequest("board-pc:8898", {
+    origin: "http://board-pc:8898", "sec-fetch-site": "cross-site",
+  }, "POST");
+  expect(proxy(crossSite).status).toBe(403);
+  expect(rejectCrossOrigin(crossSite)?.status).toBe(403);
+});
+
+for (const [pathname, post] of [["/api/streams", controlStreams], ["/api/composer-upload", uploadComposer]] as const) {
+  test(`self-gated writes enforce the Host, key and Origin on ${pathname}`, async () => {
+    process.env.LLV_TOKEN = ACCESS_KEY;
+    process.env.DELEGATUS_ALLOWED_HOSTS = "board-pc,board-phone,*.example.test";
+    const write = (host: string, origin: string, authorization = `Bearer ${ACCESS_KEY}`) =>
+      post(new NextRequest(`http://127.0.0.1:8898${pathname}`, { method: "POST", headers: { host, origin, authorization } }));
+    // An empty body meets the handler's own validation after admission.
+    expect((await write("board-pc:8898", "http://board-pc:8898")).status).toBe(400);
+    const crossHost = await write("board-pc:8898", "http://board-phone:8898");
+    expect(crossHost.status).toBe(403);
+    expect(await crossHost.json()).toEqual({ error: "forbidden: cross-origin request" });
+    for (const authorization of ["", "Bearer wrong-key"]) {
+      expect((await write("board-pc:8898", "http://board-pc:8898", authorization)).status).toBe(403);
+    }
+    for (const host of ["foreign.example.test", "board-pc:65536"]) {
+      expect((await write(host, "http://board-pc:8898")).status, host).toBe(403);
+    }
+    delete process.env.LLV_TOKEN;
+    expect((await write("board-pc:8898", "http://board-pc:8898")).status).toBe(403);
+  });
+}
+
+function allowedHostRequest(host: string, headers: Record<string, string> = {}, method = "GET"): NextRequest {
+  return new NextRequest("http://127.0.0.1:8898/api/files", {
+    method, headers: { host, authorization: `Bearer ${ACCESS_KEY}`, ...headers },
+  });
+}
 
 test("a configured IPv6 bind admits its bracketed HTTP authority", () => {
   process.env.HOSTNAME = "fd00::1234";

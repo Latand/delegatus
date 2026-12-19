@@ -230,6 +230,11 @@
  * real `GET /api/memory/source` on seeded private state, and measures its state
  * line from text ranges. MEMORY_SOURCE_RENDER_DIR names the frame directory.
  *
+ * With BOARD_CAPTURE_CASE=wsl-picker it frames the create-project folder
+ * picker with and without the WSL 2 part of the directories answer: the
+ * «Windows drives» group, a pasted Windows path and the drive line, and the
+ * same picker unchanged off WSL (see `wslPickerMain`).
+ *
  * With BOARD_CAPTURE_CASE=registry-history it opens the board over the
  * candidate performance gate's synthetic registry, 53,299 rows of
  * retained history (#2761), in eight real browser views that each pin their
@@ -2940,7 +2945,7 @@ function readHeader() {
   const bar = (bars[0] as HTMLElement | undefined) ?? null;
   /* A row under the bar would be the header's second row: none may be drawn. */
   const extraRows = [...document.querySelectorAll(".kb > .reason-filter-row")].filter(visible).length;
-  const open = "[data-bar-more-menu], [data-bar-filter-menu], [data-bar-recent-list], [data-needs-you-panel]";
+  const open = "[data-bar-more-menu], [data-bar-filter-menu], [data-bar-recent-list]";
   const selector = "[data-bar-control], .btn, input[type=search], [data-account-switch-engine] > button, h1, [data-bar-group=status], [data-attention-count], [data-attention-filter]";
   const elements: Element[] = [];
   if (bar) for (const element of bar.querySelectorAll(selector)) {
@@ -2999,7 +3004,6 @@ function readHeader() {
   const shown = (query: string) => [...(bar?.querySelectorAll(query) ?? [])].some(visible);
   const chip = bar?.querySelector("[data-attention-count]") ?? null;
   const toast = document.querySelector("[data-attention-toast]");
-  const panel = document.querySelector("[data-needs-you-panel]");
   const last = controls.reduce<HeaderControl | null>((best, control) => (!best || control.rect.x + control.rect.w > best.rect.x + best.rect.w ? control : best), null);
   /* Whether a label of the panel toggles is drawn: the words stand while the row has room. */
   const labels = [...(bar?.querySelectorAll("[data-fit-label]") ?? [])].map(visible);
@@ -3022,7 +3026,6 @@ function readHeader() {
     name: bar?.querySelector("h1") ? rect(bar.querySelector("h1")!) : null,
     chip: chip && visible(chip) ? { rect: rect(chip), text: (chip as HTMLElement).innerText.replace(/\s+/g, " ").trim(), last: last?.name === named(chip), fill: getComputedStyle(chip).backgroundColor } : null,
     toast: toast && visible(toast) ? rect(toast) : null,
-    panel: panel && visible(panel) ? rect(panel) : null,
     labelsShown: labels.length > 0 && labels.every(Boolean),
     labelsHidden: labels.length > 0 && labels.every((label) => !label),
     texts: bar?.textContent?.replace(/\s+/g, " ").trim() ?? "",
@@ -3098,10 +3101,9 @@ function readOnTop(which: string) {
 }
 
 /* The widths the operator works at. The rail is open (248 px), so the bar is 2 006, 1 712, 1 192 and
-   752 px wide, and 320 px less with the needs-you panel docked beside the board. */
+   752 px wide. «Needs you» opens the Legatus screen (docs/design/legatus/build-plan.md, slice 4), so
+   no panel docks beside the board any more. */
 const HEADER_WIDTHS = [2254, 1960, 1440, 1000] as const;
-/* Below this the needs-you panel has no room to dock beside the board, so the frame has no docked state. */
-const HEADER_DOCK_MIN = 1300;
 
 /**
  * BOARD_CAPTURE_CASE=header. The matrix is long, so `HEADER_WIDTHS=2254,1960`
@@ -3161,28 +3163,23 @@ async function headerMain(): Promise<void> {
     browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 
     const barSelector = "[data-kanban-board] header.bar";
-    const cases = widths.flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((colorScheme) =>
-      (width >= HEADER_DOCK_MIN ? (["closed", "docked"] as const) : (["closed"] as const)).map((panel) => ({ width, lang, colorScheme, panel })))));
-    for (const { width, lang, colorScheme, panel } of cases) {
-      const tag = `${width}-${lang}-${colorScheme}${panel === "docked" ? "-docked" : ""}`;
+    const cases = widths.flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((colorScheme) => ({ width, lang, colorScheme }))));
+    for (const { width, lang, colorScheme } of cases) {
+      const tag = `${width}-${lang}-${colorScheme}`;
       const shot = (state: string) => path.join(frames, `header-${tag}${state}.png`);
       const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme, reducedMotion: "reduce" });
       const entry: Record<string, unknown> = {};
       report[tag] = entry;
       try {
         await context.addInitScript(seedInit);
-        await context.addInitScript(({ lang: value, panel: state }: { lang: string; panel: string }) => {
-          localStorage.setItem("llv_lang", value);
-          localStorage.setItem("llvNeedsYouPanel", state === "docked" ? "open" : "closed");
-          localStorage.setItem("llvNeedsYouPlacement", "docked");
-        }, { lang, panel });
+        await context.addInitScript((value: string) => { localStorage.setItem("llv_lang", value); }, lang);
         const page = await context.newPage();
         /* The language is the operator's setting on the server, which a page adopts on load: answer
            it with this frame's language so one frame's choice never carries into the next. */
         await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
         await page.goto(`${baseUrl}/#p=${encodeURIComponent(project)}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
         await page.waitForSelector(barSelector, { timeout: 120_000 });
-        await page.waitForFunction(() => /[1-9]/.test(document.querySelector("[data-attention-island]")?.textContent ?? "") || document.querySelector("[data-needs-you-panel] li, [data-needs-you-panel] button") !== null, undefined, { timeout: 60_000 }).catch(() => {});
+        await page.waitForFunction(() => /[1-9]/.test(document.querySelector("[data-attention-island]")?.textContent ?? ""), undefined, { timeout: 60_000 }).catch(() => {});
         await page.waitForTimeout(3_000);
         /* The first-run telemetry notice sits over the board's foot in a fresh home; it is not the header's. */
         await page.addStyleTag({ content: "[data-telemetry-notice] { display: none !important; }" });
@@ -3219,22 +3216,17 @@ async function headerMain(): Promise<void> {
         must(reading.fit !== null, `${tag}: the bar carries no data-fit`);
         must(fit.includes("accounts") ? row.accounts === 0 : row.accounts === 2, `${tag}: ${row.accounts} account switches in the row at fit [${fit.join(" ")}]`);
         must(fit.includes("labels") ? reading.labelsHidden : reading.labelsShown, `${tag}: the panel toggles' words do not follow fit [${fit.join(" ")}]`);
-        /* The needs-you chip is the row's last item, in the flow; with the panel docked it leaves the row. */
-        if (panel === "docked") {
-          must(reading.panel !== null, `${tag}: the needs-you panel is not docked`);
-          must(reading.chip === null, `${tag}: the chip stays in the row beside the docked panel`);
-        } else {
-          must(reading.chip !== null && reading.chip.last, `${tag}: the needs-you chip is not the row's last item`);
-          must(reading.chip !== null && /[1-9]/.test(reading.chip.text), `${tag}: the chip reads «${reading.chip?.text}», nothing waiting`);
-          must(fit.includes("chip") ? /^\d+$/.test(reading.chip?.text ?? "") : /\D/.test(reading.chip?.text ?? ""), `${tag}: the chip reads «${reading.chip?.text}» at fit [${fit.join(" ")}]`);
-        }
+        /* The needs-you chip is the row's last item, in the flow. */
+        must(reading.chip !== null && reading.chip.last, `${tag}: the needs-you chip is not the row's last item`);
+        must(reading.chip !== null && /[1-9]/.test(reading.chip.text), `${tag}: the chip reads «${reading.chip?.text}», nothing waiting`);
+        must(fit.includes("chip") ? /^\d+$/.test(reading.chip?.text ?? "") : /\D/.test(reading.chip?.text ?? ""), `${tag}: the chip reads «${reading.chip?.text}» at fit [${fit.join(" ")}]`);
         must(reading.toast === null || (reading.bar !== null && reading.toast.y >= reading.bar.y + reading.bar.h + 4), `${tag}: the toast starts at y ${reading.toast?.y}, on the bar`);
         console.log(`${tag}: fit=[${fit.join(" ")}] bar=${reading.bar?.w.toFixed(0)}×${reading.bar?.h.toFixed(0)} overlaps=${reading.overlaps.length} truncated=${reading.truncated.length} covered=${reading.covered.length}`);
         /* A control another one covers takes no click: the frame is recorded and the menus are not driven. */
         if (rowOnly || reading.covered.length || !row.more) continue;
 
         /* The chip is drawn after ⋯, so a real Tab from ⋯ lands on it before anything in the board. */
-        if (panel === "closed") {
+        {
           await page.focus(`${barSelector} [data-bar-more]`);
           await page.keyboard.press("Tab");
           const tabAfterMore = await page.evaluate(() => {
@@ -3383,19 +3375,6 @@ async function headerMain(): Promise<void> {
         await page.waitForTimeout(200);
         must(await page.locator("[data-bar-recent-list]").count() === 0, `${tag}: the recent agents' list stays open after a press outside it`);
 
-        /* Where the needs-you panel has no room to dock it hangs from the chip, over the board: the chip
-           is in the row's flow, so its panel must still be the topmost paint and inside the window. */
-        if (width < HEADER_DOCK_MIN) {
-          await page.click(`${barSelector} [data-attention-count]`);
-          await page.waitForSelector("[data-needs-you-panel]", { timeout: 10_000 });
-          await page.waitForTimeout(400);
-          await page.mouse.move(1, 880);
-          entry.floatingPanel = await surface("the floating needs-you panel", "[data-needs-you-panel]");
-          clean(`${tag} needs-you panel floating`, await page.evaluate(readHeader));
-          await page.screenshot({ path: shot("-needs-you"), clip: { x: 0, y: 0, width, height: 520 } });
-          await page.click(`${barSelector} [data-attention-count]`);
-          await page.waitForSelector("[data-needs-you-panel]", { state: "detached", timeout: 10_000 }).catch(() => {});
-        }
       } catch (error) {
         entry.error = String(error);
         must(false, `${tag}: ${String(error)}`);
@@ -6013,7 +5992,7 @@ async function resourcesMain(): Promise<void> {
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
       must(closed.footer !== null, `${tag}: the resources footer did not render`);
-      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "All windows";
+      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "Windows + priority";
          the phone's sheet draws the full block with it. The open panel's Delegatus section is checked below. */
       if (shot.phone) must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
       must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
@@ -7786,7 +7765,9 @@ async function selfUpdateAutoMain(): Promise<void> {
         await openDialog();
         checkKept(`${tag}-reloaded`, await measure());
         await shot(page, `${tag}-reloaded`);
-        /* The standing Needs-you control carries the same decision; neither choice is submitted. */
+        /* «Needs you» lists the decision as a row of its own (the Legatus column on the desktop, its
+           sheet on the phone; docs/design/legatus/build-plan.md, slice 4), and the row opens the same
+           decision in the update dialog. Neither choice is submitted. */
         current = snapshot;
         if (width === 390) {
           // A hash change alone keeps the page, and with it the open dialog.
@@ -7797,22 +7778,20 @@ async function selfUpdateAutoMain(): Promise<void> {
           await page.goto(`${baseUrl}/`);
           await page.locator("[data-attention-island] > button").first().click();
         }
-        const fold = page.locator('[data-needs-you-fold="Delegatus"]');
-        if (await fold.count() && await fold.getAttribute("aria-expanded") === "false") await fold.click();
-        const choice = page.locator('[data-auto-drain-decision="drain-example"]').first();
-        await choice.waitFor({ state: "visible", timeout: 30_000 });
-        await choice.scrollIntoViewIfNeeded();
-        const choices = await choice.evaluate((element) => {
+        const waitRow = page.locator('[data-legatus-wait="update"]').first();
+        await waitRow.waitFor({ state: "visible", timeout: 30_000 });
+        await waitRow.scrollIntoViewIfNeeded();
+        const row = await waitRow.evaluate((element) => {
           const box = element.getBoundingClientRect();
-          const rows = [...element.querySelectorAll("li")].map((row) => row.textContent ?? "");
-          return { overflow: element.scrollWidth - element.clientWidth, left: box.left, right: box.right, rows, text: element.textContent ?? "",
-            choices: [...element.querySelectorAll("button")].map((button) => button.getBoundingClientRect().height) };
+          return { overflow: element.scrollWidth - element.clientWidth, left: box.left, right: box.right, height: box.height, text: element.textContent ?? "" };
         });
-        report.frames[`${tag}-needs-you`] = choices;
-        if (choices.overflow > 1 || opaque.test(choices.text) || choices.rows.length !== 5 || new Set(choices.rows).size !== 5
-          || choices.choices.length !== 2 || choices.choices.some((size) => size < 44)) report.failures.push(`${tag}: Needs-you decision is unreadable`);
-        if (width === 390 && (choices.left < 12 || choices.right > 378)) report.failures.push(`${tag}: Needs-you decision runs to the screen edge`);
+        report.frames[`${tag}-needs-you`] = row;
+        if (row.overflow > 1 || opaque.test(row.text) || row.height < 44) report.failures.push(`${tag}: the Needs-you row of the decision is unreadable`);
+        if (width === 390 && (row.left < 12 || row.right > 378)) report.failures.push(`${tag}: the Needs-you row of the decision runs to the screen edge`);
         await shot(page, `${tag}-needs-you`);
+        await waitRow.click();
+        await page.waitForSelector('[data-self-update-dialog] [data-auto-drain-decision="drain-example"]', { timeout: 30_000 });
+        await shot(page, `${tag}-needs-you-opened`);
       }
       await context.close();
     }
@@ -9437,7 +9416,231 @@ async function activityTokensMain(): Promise<void> {
   if (failures.length) process.exitCode = 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* BOARD_CAPTURE_CASE=wsl-picker: the create-project folder picker under WSL 2 */
+/* ------------------------------------------------------------------------- */
+
+/** The create-project folder picker (the rail's form on the desktop, the projects sheet on the phone)
+ * on the production build, twice: with every `/api/projects/directories` answer carrying the `wsl` part a
+ * Viewer inside WSL 2 adds (mount root `/mnt/`, two drives), the server's own `dirs` passed through; and
+ * with the server's answer untouched, which on this Linux machine is the off-WSL picker. Three states
+ * each — the list as it opens, `D:\projects\atlas` typed into the filter, and that root committed — at
+ * 1440, 900 and 390 px, en and uk, light and dark. Under WSL the open list must show the «Windows drives»
+ * group with both drives, the typed Windows path must be offered as `/mnt/d/projects/atlas`, and the drive
+ * line must be drawn whole inside the window, in the popup while typing and under the closed control once
+ * committed; off WSL there is no group, no line and no row for the Windows text. Every line is measured
+ * from its text ranges. WSL_PICKER_RENDER_DIR names the frame directory; WSL_PICKER_WIDTHS a subset of widths. */
+async function wslPickerMain(): Promise<void> {
+  seedHome();
+  const evidenceDir = process.env.WSL_PICKER_RENDER_DIR?.trim() || path.join(OUT_DIR, "wsl-picker");
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const WSL = { mountRoot: "/mnt/", distro: "Ubuntu", drives: ["/mnt/c", "/mnt/d"] };
+  const TYPED = "D:\\projects\\atlas";
+  const port = await freePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const report: { commit: string; frames: Record<string, unknown>[]; failures: string[] } = { commit: captureCommit(), frames: [], failures: [] };
+  let server: ChildProcess | null = null;
+  let browser: Browser | null = null;
+  try {
+    server = startServer(port);
+    await waitForServer(baseUrl, server);
+    const guide = await fetch(`${baseUrl}/api/onboarding`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ completed: true, walk: "skipped" }) });
+    if (!guide.ok) throw new Error(`the setup guide could not be marked done: ${guide.status}`);
+    await waitForBoard(baseUrl, false);
+    browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    /* WSL_PICKER_WIDTHS runs a part of the matrix, e.g. `390`; the record names what it ran. */
+    const widths = (process.env.WSL_PICKER_WIDTHS?.split(",").map(Number).filter((value) => [1440, 900, 390].includes(value))) || [];
+    for (const mode of ["wsl", "native"] as const) for (const width of widths.length ? widths : [1440, 900, 390]) for (const lang of ["en", "uk"] as const) for (const colorScheme of ["light", "dark"] as const) {
+      const phone = width === 390;
+      const height = phone ? 844 : 900;
+      const context = await browser.newContext(phone
+        ? { viewport: { width, height }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme, reducedMotion: "reduce" }
+        : { viewport: { width, height }, colorScheme, reducedMotion: "reduce" });
+      await context.addInitScript(seedInit);
+      await context.addInitScript((value: string) => localStorage.setItem("llv_lang", value), lang);
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
+      await page.route("**/api/projects/directories*", async (route) => {
+        const answer = await route.fetch();
+        const body = await answer.json() as Record<string, unknown>;
+        if (mode === "native") return route.fulfill({ response: answer, json: body });
+        return route.fulfill({ response: answer, json: { ...body, wsl: WSL } });
+      });
+      const t = (name: Parameters<typeof translate>[1]) => translate(lang, name);
+      const base = `wsl-picker-${mode}-${width}-${lang}-${colorScheme}`;
+      try {
+        await page.goto(`${baseUrl}/?frame=${encodeURIComponent(base)}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
+        await page.addStyleTag({ content: "[data-telemetry-notice] { display: none !important; }" });
+        if (phone) {
+          await page.locator('[data-mobile2-open="projects"]').click({ timeout: 60_000 });
+          await page.locator('[data-mobile2-sheet="projects"]').waitFor();
+          await page.locator("[data-mobile2-project-create]").click();
+          await page.locator("[data-mobile2-project-form]").getByRole("button", { name: t("rail.useExistingFolder"), exact: true }).click();
+        } else {
+          await page.locator(`button[aria-label="${t("rail.createProject")}"]`).first().click({ timeout: 60_000 });
+          await page.locator("[data-create-existing-toggle]").click();
+        }
+        const trigger = page.locator("[data-directory-trigger]");
+        await trigger.waitFor();
+        for (const state of ["open", "typed", "chosen"] as const) {
+          const tag = `${base}-${state}`;
+          if (state === "open") {
+            await trigger.click();
+            await page.locator('[data-directory-picker="open"]').waitFor();
+            if (mode === "wsl") await page.locator("[data-directory-drives]").waitFor({ timeout: 15_000 });
+            else await page.waitForTimeout(600);
+          } else if (state === "typed") {
+            await page.locator('[data-directory-picker="open"] input[role="combobox"]').fill(TYPED);
+            await page.waitForTimeout(500);
+          } else {
+            await page.locator('[data-directory-picker="open"] input[role="combobox"]').press("Enter");
+            await page.waitForTimeout(300);
+            /* Off WSL the Windows text is a filter word: Enter leaves the root empty, so the same path is
+               committed as Linux to show that a /mnt folder there gets no line. */
+            if (mode === "native") {
+              await trigger.click();
+              await page.locator('[data-directory-picker="open"] input[role="combobox"]').fill("/mnt/d/projects/atlas");
+              await page.locator('[data-directory-picker="open"] input[role="combobox"]').press("Enter");
+              await page.waitForTimeout(300);
+            }
+          }
+          /* The phone's sheet changes detent as the form grows; it is measured once it holds still. */
+          for (let wait = 0, last = ""; wait < 20; wait++) {
+            const now = await page.evaluate(() => JSON.stringify(document.querySelector("[data-mobile2-sheet]")?.getBoundingClientRect() ?? null));
+            if (now === last) break;
+            last = now;
+            await page.waitForTimeout(200);
+          }
+          /* The state's defining element is scrolled until it is whole: on the phone the form sits low in
+             the projects sheet, and the open popup reaches under the sheet's pinned System block. */
+          /* Only the form's own scroll container and the listbox move: `scrollIntoView` on a row nested in
+             the fixed sheet also scrolled the sheet itself and pushed the popup off the window. */
+          await page.evaluate(() => {
+            const picker = document.querySelector("[data-directory-picker]");
+            if (!picker) return;
+            const fit = (box: Element, target: Element) => {
+              const outer = box.getBoundingClientRect(), inner = target.getBoundingClientRect();
+              if (inner.bottom > outer.bottom) box.scrollTop += inner.bottom - outer.bottom + 4;
+              const moved = target.getBoundingClientRect();
+              if (moved.top < outer.top) box.scrollTop -= outer.top - moved.top + 4;
+            };
+            const list = picker.querySelector("[role='listbox']");
+            const group = picker.querySelector("[data-directory-drives]");
+            if (list && group) fit(list, group);
+            let scroller: HTMLElement | null = null;
+            /* The nearest scroller, overflowing or not: on the phone that is the sheet's body, and walking
+               past it to one that overflows scrolled the sheet's outer frame instead. */
+            for (let node = picker.parentElement; node && !scroller; node = node.parentElement) {
+              if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) scroller = node;
+            }
+            const subject = picker.querySelector(":scope > div.absolute") ?? picker.querySelector("[data-directory-wsl-hint]") ?? picker;
+            if (scroller) fit(scroller, subject);
+          });
+          await page.waitForTimeout(150);
+          const reading = await page.evaluate(() => {
+            const rects = (element: Element | null) => {
+              const out: DOMRect[] = [];
+              if (!element) return out;
+              const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange(); range.selectNodeContents(node);
+                out.push(...[...range.getClientRects()].filter((rect) => rect.width && rect.height));
+              }
+              return out;
+            };
+            /* A line is whole when every text rect sits inside the window and inside each clipping ancestor. */
+            const whole = (element: Element | null) => {
+              if (!element) return false;
+              const lines = rects(element);
+              if (!lines.length) return false;
+              const clips: DOMRect[] = [new DOMRect(0, 0, innerWidth, innerHeight)];
+              for (let node = element.parentElement; node; node = node.parentElement) {
+                const style = getComputedStyle(node);
+                if (/(hidden|auto|scroll|clip)/.test(style.overflowX + style.overflowY)) clips.push(node.getBoundingClientRect());
+              }
+              return lines.every((line) => clips.every((clip) => line.left >= clip.left - 0.5 && line.right <= clip.right + 0.5 && line.top >= clip.top - 0.5 && line.bottom <= clip.bottom + 0.5));
+            };
+            const picker = document.querySelector("[data-directory-picker]");
+            const popup = picker?.querySelector(":scope > div.absolute") ?? null;
+            const box = popup?.getBoundingClientRect() ?? null;
+            const hint = document.querySelector("[data-directory-wsl-hint]");
+            const group = document.querySelector("[data-directory-drives]");
+            const label = group ? document.getElementById(group.getAttribute("aria-labelledby") ?? "") : null;
+            /* Foreign text under the open popup would be drawn over. */
+            const covered = box ? [...document.querySelectorAll("form *")].filter((node) => !picker!.contains(node) && node.children.length === 0)
+              .flatMap((node) => rects(node)).filter((rect) => rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top).length : 0;
+            const hintRect = hint?.getBoundingClientRect() ?? null;
+            const hintOverlaps = hint ? [...document.querySelectorAll("form *, [data-directory-picker] *")]
+              .filter((node) => node !== hint && !hint.contains(node) && !node.contains(hint) && node.children.length === 0)
+              .flatMap((node) => rects(node)).filter((rect) => hintRect && rect.left < hintRect.right - 0.5 && rect.right > hintRect.left + 0.5 && rect.top < hintRect.bottom - 0.5 && rect.bottom > hintRect.top + 0.5).length : 0;
+            return {
+              open: picker?.getAttribute("data-directory-picker"),
+              value: document.querySelector("[data-directory-trigger]")?.getAttribute("data-directory-value") ?? "",
+              options: [...document.querySelectorAll("[data-directory-option]")].map((node) => node.getAttribute("data-directory-option")),
+              driveOptions: group ? [...group.querySelectorAll("[data-directory-option]")].map((node) => node.getAttribute("data-directory-option")) : [],
+              groupLabel: label?.textContent ?? null,
+              groupLabelWhole: whole(label),
+              hint: hint?.textContent ?? null,
+              hintWhole: whole(hint),
+              hintInPopup: Boolean(hint && popup?.contains(hint)),
+              hintOverlaps,
+              popupInView: box ? box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5 : null,
+              covered,
+              overflowX: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          const fail = (message: string) => report.failures.push(`${tag}: ${message}`);
+          const atlas = "/mnt/d/projects/atlas";
+          if (mode === "wsl") {
+            if (state === "open") {
+              if (reading.groupLabel !== t("dirPicker.windowsDrives")) fail(`group label «${reading.groupLabel}»`);
+              if (!reading.groupLabelWhole) fail("the group label is not whole on screen");
+              if (JSON.stringify(reading.driveOptions) !== JSON.stringify(WSL.drives)) fail(`drive rows ${JSON.stringify(reading.driveOptions)}`);
+              if (reading.hint) fail("a drive line with no drive chosen");
+            }
+            if (state === "typed") {
+              if (reading.options[0] !== atlas) fail(`the typed row is «${reading.options[0]}»`);
+              if (!reading.hintInPopup) fail("no drive line in the open popup");
+            }
+            if (state === "chosen") {
+              if (reading.value !== atlas) fail(`root committed as «${reading.value}»`);
+              if (reading.open !== "closed") fail("the picker stayed open");
+            }
+            if (state !== "open") {
+              if (reading.hint !== t("dirPicker.windowsDriveHint")) fail(`drive line «${reading.hint}»`);
+              if (!reading.hintWhole) fail("the drive line is cut by an edge");
+              if (reading.hintOverlaps) fail(`${reading.hintOverlaps} text lines under the drive line`);
+            }
+          } else {
+            if (reading.groupLabel !== null || reading.driveOptions.length) fail("a drive group off WSL");
+            if (reading.hint !== null) fail("a drive line off WSL");
+            if (state === "typed" && reading.options.length) fail(`rows for the Windows text: ${JSON.stringify(reading.options)}`);
+            if (state === "chosen" && reading.value !== atlas) fail(`root committed as «${reading.value}»`);
+          }
+          if (reading.popupInView === false) fail("the popup leaves the window");
+          if (reading.overflowX > 1) fail(`the page scrolls sideways by ${reading.overflowX}`);
+          if (pageErrors.length) fail(pageErrors.join("; "));
+          await page.screenshot({ path: path.join(evidenceDir, `${tag}.png`) });
+          report.frames.push({ tag, mode, width, lang, colorScheme, state, ...reading });
+          console.log(`wsl picker: ${tag}`);
+        }
+      } catch (error) {
+        report.failures.push(`${base}: ${String(error).split("\n")[0]}`);
+        await page.screenshot({ path: path.join(evidenceDir, `failed-${base}.png`) }).catch(() => {});
+      } finally { await context.close(); }
+    }
+  } finally { await browser?.close(); await stop(server); }
+  const scrub = (value: unknown) => JSON.parse(JSON.stringify(value).split(HOME).join("$HOME"));
+  fs.writeFileSync(path.join(evidenceDir, "readings.json"), JSON.stringify(scrub(report), null, 2) + "\n");
+  if (report.failures.length) throw new Error(report.failures.join("; "));
+  console.log(`wsl picker: ${report.frames.length} frames in ${evidenceDir}`);
+}
+
 if (process.env.BOARD_CAPTURE_CASE === "registry-history") await registryHistoryMain();
+else if (process.env.BOARD_CAPTURE_CASE === "wsl-picker") await wslPickerMain();
 else if (process.env.BOARD_CAPTURE_CASE === "hydration") await hydrationMain();
 else if (process.env.BOARD_CAPTURE_CASE === "twice-switched-link") await twiceSwitchedLinkMain();
 else if (process.env.BOARD_CAPTURE_CASE === "install-ping") await installPingMain();

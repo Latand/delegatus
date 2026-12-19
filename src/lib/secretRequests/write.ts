@@ -204,6 +204,26 @@ export async function declineSecretRequest(id: string, actor: "owner" | "operato
   return saved;
 }
 
+/** The requester withdraws its own pending request. A repeat after the
+ * withdrawal answers the same record; another caller learns nothing. */
+export async function withdrawSecretRequest(id: string, conversationId: string, now = Date.now()): Promise<SecretRequestRecord> {
+  if (isStagingMode()) throw new SecretRequestError("staging");
+  const own = (record: SecretRequestRecord | null) => record?.requester.conversationId === conversationId;
+  if (!own(findSecretRequestRecord(id))) throw new SecretRequestError("secret_request_not_found");
+  let transitioned = false;
+  const saved = await updateSecretRequest(id, current => {
+    if (!own(current)) throw new SecretRequestError("secret_request_not_found");
+    if (current.state === "cancelled" && current.transitions.at(-1)?.actor === "requester") return current;
+    if (current.state !== "pending") throw new SecretRequestError("secret_not_pending");
+    transitioned = true;
+    if (dueToExpire(current, now)) return { ...current, state: "expired", transitions: transition(current, "expired", "expiry", now) };
+    return { ...current, state: "cancelled", transitions: transition(current, "cancelled", "requester", now) };
+  }, now);
+  if (transitioned) auditTransition(saved);
+  if (saved.state === "expired") throw new SecretRequestError("secret_expired");
+  return saved;
+}
+
 /** Takes ownership of the supplied bytes and wipes them on every completion. */
 export async function writeSecretRequest(id: string, revision: string, value: Uint8Array, options: WriteOptions = {}): Promise<SecretRequestRecord> {
   const now = options.now ?? Date.now;

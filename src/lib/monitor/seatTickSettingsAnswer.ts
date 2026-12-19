@@ -1,5 +1,6 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { turboActive } from "./turbo";
-import { seatTickCheckErrorAlarm, seatTickDeliveryAlarm, type SeatTickCheckErrorAlarm, type SeatTickDeliveryAlarm } from "./seatTickWatchdog";
+import { SEAT_TICK_DELIVERY_ALARM_MS, seatTickCheckErrorAlarm, seatTickDeliveryAlarm, type SeatTickCheckErrorAlarm, type SeatTickDeliveryAlarm } from "./seatTickWatchdog";
 import { curationAnswer, readCurationPanel, type CurationAnswer } from "@/lib/memory/curation/answer";
 import { autonomyActive, proactiveActive, type AutonomySetting } from "./autonomy";
 import { viewerOwnProjectKeys } from "./seatTickSources";
@@ -18,6 +19,7 @@ import { SEAT_TICK_WAKE_INTERVAL_MS, seatTickPolicy, seatTickSettingsCardDetail 
 import {
   defaultSeatTickSettings,
   effectiveSeatTickSettings,
+  seatTickDefaultInterval,
   readSeatTickSettings,
   type SeatTickSettings,
   type SeatTickSettingsActor,
@@ -65,11 +67,16 @@ export interface SeatTickActualState {
   lastWakeAt: string | null;
   lastWakeReasons: SeatTickWakeReasonKind[];
   /**
-   * A wake the delivery layer accepted and nothing has landed. `dispatch` is
+   * A prepared wake the tick has yet to settle. `dispatch` is
    * the admission state only — never the token, which is a durable credential
    * for the one controller allowed inside transport.
    */
-  outstandingWake: { preparedAt: string | null; dispatch: "active" | "refused" | "returned" | null } | null;
+  outstandingWake: {
+    preparedAt: string | null;
+    dispatch: "active" | "refused" | "returned" | null;
+    /** The host queued this attempt. Expect reconciliation by the next check. */
+    confirmingUntil?: string;
+  } | null;
   /** Reason kinds whose wakes have changed nothing often enough for the retry
       guard to hold them back, with the run each has reached. */
   retryGuard: Array<{ kind: SeatTickWakeReasonKind; wakes: number }>;
@@ -208,7 +215,31 @@ function recorded(row: SeatTickProjectState): boolean {
     || row.accounting !== undefined;
 }
 
-function actualState(row: SeatTickProjectState, retryGuardWakes: number, now: number): SeatTickActualState {
+/** The host can queue a wake even for an idle seat. Allow one check for its
+    receipt, up to the existing alarm. Match the initial attempt here so the
+    compact seat poll can omit the journal and both identifiers. */
+function confirmationDeadline(
+  row: SeatTickProjectState, records: readonly SeatTickRunRecord[], checkIntervalMs: number | undefined, now: number,
+): string | undefined {
+  const wake = row.outstandingWake;
+  if (!checkIntervalMs || !wake?.preparedAt || wake.preparationTimeUnknown || !wake.operationId || wake.recovery) return;
+  const dispatch = wake.dispatch;
+  if (dispatch?.state !== "returned" || dispatch.uncertain || dispatch.reason || dispatch.legacy) return;
+  const latest = records.at(-1);
+  if (wake.seatEpoch !== row.seatEpoch || latest?.seatEpoch !== wake.seatEpoch || latest.at !== wake.preparedAt
+    || (latest.verdict !== "wake" && latest.verdict !== "proactive") || latest.delivery?.clientMessageId !== wake.clientMessageId
+    || (latest.delivery.outcome !== "queued" && latest.delivery.outcome !== "delivering")) return;
+  // Reconciliation can record an uncertain result before the same check
+  // appends its initial "queued" outcome.
+  if (records.some(entry => entry.at === wake.preparedAt && entry.delivery?.clientMessageId === wake.clientMessageId
+    && entry.verdict === "uncertain")) return;
+  const start = Date.parse(wake.preparedAt);
+  const alarmAt = Date.parse(row.wakeDecidedSince ?? wake.preparedAt) + SEAT_TICK_DELIVERY_ALARM_MS;
+  const until = Math.min(start + checkIntervalMs, alarmAt);
+  return start <= now && now < until ? new Date(until).toISOString() : undefined;
+}
+
+function actualState(row: SeatTickProjectState, retryGuardWakes: number, now: number, confirmingUntil?: string): SeatTickActualState {
   const guarded = Object.entries(row.wakesWithoutChange ?? {})
     .flatMap(([kind, wakes]) => (kind !== "interval" && typeof wakes === "number" && wakes >= retryGuardWakes
       ? [{ kind: kind as SeatTickWakeReasonKind, wakes }]
@@ -226,7 +257,7 @@ function actualState(row: SeatTickProjectState, retryGuardWakes: number, now: nu
     lastWakeAt: row.lastWakeAt,
     lastWakeReasons: [...(row.lastWakeReasons ?? [])],
     outstandingWake: row.outstandingWake
-      ? { preparedAt: row.outstandingWake.preparedAt ?? null, dispatch: row.outstandingWake.dispatch?.state ?? null }
+      ? { preparedAt: row.outstandingWake.preparedAt ?? null, dispatch: row.outstandingWake.dispatch?.state ?? null, confirmingUntil }
       : null,
     retryGuard: guarded,
     sourceGap: gap,
@@ -257,17 +288,7 @@ export function seatTickSettingsAnswer(
   const checkIntervalMinutes = policy ? Math.max(1, Math.round(policy.checkIntervalMs / 60_000)) : null;
   const retryGuardWakes = policy?.retryGuard ?? 2;
 
-  let autoAttempt: AutoRotationAttempt | undefined;
-  let state: SeatTickActualState | null = null;
-  let stateError: string | null = null;
-  try {
-    const row = (ports.readState ?? peekSeatTickState)(project);
-    autoAttempt = row.autoRotation?.lastAttempt;
-    state = recorded(row) ? actualState(row, retryGuardWakes, now) : null;
-  } catch (error) {
-    stateError = error instanceof Error ? error.message : "the tick's record could not be read";
-  }
-
+  let own: SeatTickRunRecord[] = [];
   let lastRun: SeatTickLastRun | null = null;
   let lastDelivery: { at: string; outcome: string } | null = null;
   let journalError: string | null = null;
@@ -275,9 +296,10 @@ export function seatTickSettingsAnswer(
   if (ports.skipJournal) {
     journalError = "the tick's journal was not read for this answer";
     const tail = ports.records ? ports.records(SKIP_JOURNAL_ALARM_RECORDS) : readSeatTickAlarmRecords(SKIP_JOURNAL_ALARM_RECORDS, undefined, project);
-    checkErrorAlarm = seatTickCheckErrorAlarm(tail.filter((entry) => entry.project === project));
+    own = tail.filter((entry) => entry.project === project);
+    checkErrorAlarm = seatTickCheckErrorAlarm(own);
   } else try {
-    const own = (ports.records ? ports.records(SEAT_TICK_RUN_HISTORY) : readSeatTickRecords(SEAT_TICK_RUN_HISTORY, undefined, project)).filter((entry) => entry.project === project);
+    own = (ports.records ? ports.records(SEAT_TICK_RUN_HISTORY) : readSeatTickRecords(SEAT_TICK_RUN_HISTORY, undefined, project)).filter((entry) => entry.project === project);
     checkErrorAlarm = seatTickCheckErrorAlarm(own);
     const record = own.at(-1) ?? null;
     lastRun = record
@@ -295,6 +317,17 @@ export function seatTickSettingsAnswer(
     journalError = error instanceof Error ? error.message : "the tick's journal could not be read";
   }
 
+  let autoAttempt: AutoRotationAttempt | undefined;
+  let state: SeatTickActualState | null = null;
+  let stateError: string | null = null;
+  try {
+    const row = (ports.readState ?? peekSeatTickState)(project);
+    autoAttempt = row.autoRotation?.lastAttempt;
+    state = recorded(row) ? actualState(row, retryGuardWakes, now, confirmationDeadline(row, own, policy?.checkIntervalMs, now)) : null;
+  } catch (error) {
+    stateError = error instanceof Error ? error.message : "the tick's record could not be read";
+  }
+
   if (ports.summary) {
     // Read only the persisted schedule and health above. No curation, account
     // catalogs, maintenance runs, release status or monitor/episode histories.
@@ -306,13 +339,13 @@ export function seatTickSettingsAnswer(
         reason: effective.reason, until: effective.until, updatedAt: effective.updatedAt,
         isDefault: effective.isDefault, configured: effective.configured, lapsed: effective.lapsed, monitorPrompt: null },
       defaults: defaultSeatTickSettings(project),
-      defaultWakeIntervalMinutes: Math.round(SEAT_TICK_WAKE_INTERVAL_MS / 60_000),
+      defaultWakeIntervalMinutes: Math.round(seatTickDefaultInterval(project, SEAT_TICK_WAKE_INTERVAL_MS) / 60_000),
       monitorPromptLength: settings.monitorPrompt?.length ?? 0, cardText: null,
       policy: { checkIntervalMinutes, staleAfterMinutes: checkIntervalMinutes === null ? null : checkIntervalMinutes * STALE_CHECKS,
         retryGuardWakes, intervalEligibility: SEAT_TICK_INTERVAL_ELIGIBILITY },
       switchState: {
         autonomy: { active: autonomyActive(settings.autonomy, now), until: settings.autonomy?.until ?? null },
-        turbo: { active: turboActive(settings.turbo, now), until: settings.turbo?.until ?? null, paid: settings.turbo?.credits.approved ?? false },
+        turbo: { active: turboActive(effective.turbo, now), until: effective.turbo?.until ?? null, paid: effective.turbo?.credits.approved ?? false },
       },
       state, stateError, lastRun, lastDelivery, journalError,
       ...(checkErrorAlarm ? { checkErrorAlarm } : {}),
@@ -348,12 +381,12 @@ export function seatTickSettingsAnswer(
       updatedAt: effective.updatedAt,
     },
     defaults: defaultSeatTickSettings(project),
-    defaultWakeIntervalMinutes: Math.round(SEAT_TICK_WAKE_INTERVAL_MS / 60_000),
+    defaultWakeIntervalMinutes: Math.round(seatTickDefaultInterval(project, SEAT_TICK_WAKE_INTERVAL_MS) / 60_000),
     monitorPromptLength: settings.monitorPrompt?.length ?? 0,
     /* The card the board carries while this stands, composed from the same
        helper the check composes it with. Null on the default, where there is
        no card to raise. */
-    cardText: effective.configured && !effective.isDefault
+    cardText: !isLegatusProject(project) && effective.configured && !effective.isDefault
       ? seatTickSettingsCardText({
         project,
         detail: seatTickSettingsCardDetail(effective),

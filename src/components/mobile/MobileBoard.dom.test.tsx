@@ -6,7 +6,6 @@ import { flushSync } from "react-dom";
 import { emptyStore } from "@/components/runtime/runtimeModel";
 import { applyBoardMutations } from "@/lib/board/mutations";
 import { translate, type Locale, type TFunction } from "@/lib/i18n";
-import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -51,7 +50,6 @@ const { MobileSheet } = await import("@/components/mobile/MobileSheet");
 const { getMobileNav, resetMobileNavForTests, topScreen } = await import("@/components/mobile/mobileNav");
 const { receipts } = await import("@/components/mobile/MobileReceipt");
 const { resetOrchestratorSeatCacheForTests } = await import("@/components/orchestrator/useOrchestratorSeat");
-const { buildMobileBoard, needsDecisionPipelineRows } = await import("@/components/mobile/mobileBoardModel");
 const { launchAge, startedRepeatsStateAge, statePhrase } = await import("@/components/mobile/MobileBoard");
 const { resetPhoneKanbanPlaces } = await import("@/components/mobile/phoneKanbanPlace");
 const { resetPendingOpensForTest } = await import("@/hooks/useBoardState");
@@ -333,28 +331,28 @@ test("with no conversation focused the phone leaf is the board: the seat card ab
   expect(board(root)!.getAttribute("data-phone-kanban-active")).toBe("assigned");
   expect(q(root, "[data-phone-kanban-empty=assigned] [data-phone-kanban-nearest]")!.getAttribute("data-phone-kanban-nearest")).toBe("inbox");
 
-  /* Inbox: what needs the operator first — the question, then the lane parked
-     on a decision — then the rest of what no task owns. */
+  /* Inbox: what needs the operator first — the question — then the rest of
+     what no task owns, the lane parked on a decision among them: its stop is
+     its seat's, since «Needs you» holds forms only (operator, 2026-12-04). */
   const cards = all(root, '[data-phone-kanban-column="inbox"] [data-phone-card]');
   expect(cards[0]!.getAttribute("data-phone-card-agent")).toBe(asking.path);
   expect(cards[0]!.textContent).toContain("Implement the export endpoint");
   expect(q(cards[0]!, "[data-phone-card-badge]")!.textContent).toBe(translate("en", "mobile2.board.badgeQuestion"));
   expect(cards[0]!.textContent).toContain("Which format?");
-  const lane = cards[1]!;
-  expect(lane.getAttribute("data-phone-card-kind")).toBe("pipeline");
+  const lane = cards.find((card) => card.getAttribute("data-phone-card-kind") === "pipeline")!;
+  expect(lane).toBeDefined();
   expect(lane.textContent).toContain("Fast conversation switching");
-  /* The pipeline card (#2072 slice 3): the badge in the desktop's state word,
-     the stage chain by the names the stage list gives, and the reason. */
-  /* It names its reason and the stage it stopped on (docs/design/needs-attention.md §4). */
-  expect(lane.querySelector(".pstate-chip")?.textContent).toBe(translate("en", "needs.laneDecisionStage", { stage: "review" }));
+  /* The pipeline card (#2072 slice 3): the stage chain by the names the stage
+     list gives, and the reason; no need badge, since nobody owes it an answer. */
+  expect(lane.querySelector("[data-phone-card-badge]")).toBeNull();
   expect([...lane.querySelectorAll(".pb-pill .pb-name")].map((node) => node.textContent)).toEqual(["Implement", "Review"]);
   expect(lane.querySelector("[data-pipeline-reason]")?.textContent).toBe(
     `${translate("en", "pipelineBlock.reason.failed", { stage: "Review" })} · ${translate("en", "pipelineVerdict.findings", { count: 2 })} · 1h`,
   );
-  /* Both of them carry the edge; nothing after them needs the operator. */
-  expect(cards.slice(0, 2).map((card) => card.getAttribute("data-needs"))).toEqual(["1", "1"]);
-  expect(cards.slice(2).some((card) => card.getAttribute("data-needs") === "1")).toBe(false);
-  expect(q(root, "[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")!.textContent).toBe("2");
+  /* The question carries the edge; nothing after it needs the operator. */
+  expect(cards[0]!.getAttribute("data-needs")).toBe("1");
+  expect(cards.slice(1).some((card) => card.getAttribute("data-needs") === "1")).toBe(false);
+  expect(q(root, "[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")!.textContent).toBe("1");
   /* The working conversation and the finished one are rows no task owns. */
   expect(q(root, "[data-phone-kanban-unlinked]")).not.toBeNull();
   expect(rowFor(root, running.path)).not.toBeNull();
@@ -382,30 +380,19 @@ test("the board has no Host section: background processes are rows in the host s
   expect(sheet.textContent).toContain(translate("en", "mobile2.host.pid", { pid: 41_822 }));
 });
 
-test("what Inbox pins is what the bar's badge counts: the conversations queued and the pipelines waiting on a decision", async () => {
-  const root = mount({ pipelines: [decisionPipeline, runningPipeline], mobileShell: host(2) });
+test("what Inbox pins is what the bar's badge counts: the form that waits, and never a lane parked on a decision", async () => {
+  const root = mount({ pipelines: [decisionPipeline, runningPipeline], mobileShell: host(1) });
   expect(await waitFor(() => board(root) !== null)).toBe(true);
+  /* «Needs you» holds forms only (operator, 2026-12-04): the question pins, and
+     the stopped lane goes to its project's seat, so it pins nothing here. */
   const pinned = all(root, '[data-phone-kanban-column="inbox"] [data-phone-card][data-needs="1"]');
-  expect(pinned).toHaveLength(2);
-  /* The count is not this leaf's arithmetic: the badge, the queue sheet and
-     its «Next ›» read ONE list, scoped to the project behind the badge, and
-     the Viewer composes it from the same pure answer that orders these pins
-     (`Viewer.switching.dom.test.tsx` proves the scoping over two projects).
-     What this asserts is that the answer under the pins and the number over
-     them are the same number. */
-  const model = buildMobileBoard({
-    files: [asking, running, finished],
-    pipelines: [decisionPipeline, runningPipeline],
-    project: PROJECT,
-    now: NOW,
-  });
-  expect(model.attentionCount).toBe(pinned.length);
-  expect(needsDecisionPipelineRows([decisionPipeline, runningPipeline], PROJECT, NOW)).toHaveLength(1);
-  expect(q(root, "[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")!.textContent).toBe(String(model.attentionCount));
+  expect(pinned.map((card) => card.getAttribute("data-phone-card-agent"))).toEqual([asking.path]);
+  expect(q(root, '[data-phone-kanban-column="inbox"] [data-phone-card-kind="pipeline"]')!.getAttribute("data-needs")).toBeNull();
+  expect(q(root, "[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")!.textContent).toBe(String(pinned.length));
   const badge = q(root, "[data-mobile2-attention-count]")!;
   expect(badge).not.toBeNull();
-  expect(badge.getAttribute("data-mobile2-attention-count")).toBe(String(model.attentionCount));
-  expect(badge.getAttribute("aria-label")).toBe(translate("en", "mobile2.bar.attention", { count: model.attentionCount }));
+  expect(badge.getAttribute("data-mobile2-attention-count")).toBe(String(pinned.length));
+  expect(badge.getAttribute("aria-label")).toBe(translate("en", "mobile2.bar.attention", { count: pinned.length }));
 });
 
 test("opening a board row stamps the card seen (#1244) and pushes the conversation over the board", async () => {
@@ -607,7 +594,7 @@ const hold = async (card: HTMLElement) => {
 const page = () => dom.document.body as unknown as HTMLElement;
 const receiptNow = () => q(page(), "[data-mobile2-receipt]");
 const sheetActions = () => all(page(), "[data-phone-card-sheet] [data-phone-card-action]").map((el) => el.getAttribute("data-phone-card-action"));
-const laneCard = (root: HTMLElement) => q(root, '[data-phone-card-kind="pipeline"][data-needs="1"]');
+const laneCard = (root: HTMLElement) => q(root, '[data-phone-card-kind="pipeline"]');
 
 for (const kind of ["root", "manual"] as const) {
   test(`conversation menu Reopen restores a closed ${kind} card through the board and survives a refresh`, async () => {
@@ -689,32 +676,21 @@ test("a close the server refuses brings the row back and says the close was not 
   expect(mutations.some((mutation) => mutation.kind === "close")).toBe(false);
 });
 
-test("a lane parked on a decision holds to Dismiss and Close lane: Dismiss clears it through the dismissal route, Close lane waits out its receipt", async () => {
+test("a lane parked on a decision holds to Close lane alone: its stop is its seat's, so the card offers no Dismiss; Close lane waits out its receipt", async () => {
   const root = mount({ pipelines: [decisionPipeline] });
   expect(await waitFor(() => board(root) !== null && laneCard(root) !== null)).toBe(true);
   inbox(root);
   await settle();
+  /* «Needs you» holds forms only (operator, 2026-12-04): the stopped lane draws no need. */
+  expect(laneCard(root)!.getAttribute("data-needs")).toBeNull();
   await hold(laneCard(root)!);
-  expect(sheetActions()).toEqual(["dismiss", "closeLane"]);
-  expect(page().textContent).toContain(translate("en", "needs.dismissRowHint"));
+  expect(sheetActions()).toEqual(["closeLane"]);
   expect(page().textContent).toContain(translate("en", "mobile2.board.closeLaneHint"));
   expect(q(page(), "[data-phone-card-sheet]")!.textContent).not.toMatch(/\b(Mute|Delete)\b/);
   /* The held press did not open the pipeline under it. */
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "board" });
-
-  /* docs/design/needs-attention.md §5: the one dismissal every surface sends,
-     attributed to the operator on the phone, and its Undo. */
-  click(q(page(), '[data-phone-card-action="dismiss"]'));
-  expect(getMobileNav().getState().sheet).toBeNull();
-  expect(await waitFor(() => dismissals.length === 1)).toBe(true);
-  /* It names the lane as the card drew it, so a lane that parked again
-     before the tap landed is not cleared. */
-  expect(dismissals[0]).toEqual({ target: { kind: "subjects", subjects: [{ kind: "pipeline", pipelineId: decisionPipeline.id, laneMovedAt: laneMovedAt(decisionPipeline) }] }, undo: false, surface: "phone" });
-  expect(receiptNow()!.textContent).toContain(translate("en", "needs.dismissedReceipt", { title: decisionPipeline.task }));
-  click(q(receiptNow()!, '[data-mobile2-receipt-undo="undo"]'));
-  expect(await waitFor(() => dismissals.length === 2)).toBe(true);
-  expect(dismissals[1]).toMatchObject({ undo: true, surface: "phone" });
-  expect(pipelinePatches).toHaveLength(0);
+  flushSync(() => getMobileNav().closeSheet());
+  expect(dismissals).toHaveLength(0);
 
   /* Close lane: the card goes on the tap, and nothing is sent inside the window. */
   expect(await waitFor(() => laneCard(root) !== null)).toBe(true);

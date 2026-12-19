@@ -68,6 +68,9 @@ const allocated = (directory: string): number => {
   return stat.blocks * 512 + (stat.isDirectory() ? fs.readdirSync(directory).reduce((sum, name) => sum + allocated(path.join(directory, name)), 0) : 0);
 };
 const empty: ProcessScan = { ownNamespace: null, processes: [] };
+const unreadableHolder: ProcessScan = { ownNamespace: null, processes: [
+  { pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "ssh-agent" },
+] };
 const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false, paths, references });
 /** Real reference observer and admission; fixed container, lane and custody observations. */
 const ports = (over: Partial<UnregisteredScratchPorts> = {}): UnregisteredScratchPorts => ({
@@ -112,6 +115,24 @@ test("an expired unregistered root with no live reference is deleted and journal
   expect(rows[1]!.bytes).not.toBe(4096); expect(rows[1]!.bytes as number).toBeLessThan(sparseSupported ? 40 * MIB : Infinity);
   expect(JSON.stringify(journalRows())).not.toContain(w.root);
   expect(report.totals).toEqual({ removedRoots: 1, removedBytes: expected });
+});
+
+test.each(["admission", "dispatch"] as const)("an incomplete process scan at %s retains an expired unregistered root until a clear pass", async boundary => {
+  const w = world();
+  const directory = make(w, "llv-stage-REFUSE");
+  const payload = path.join(directory, "cache", "data"), before = fs.readFileSync(payload);
+  const bytes = allocated(directory);
+  let snapshot = boundary === "admission" ? unreadableHolder : empty;
+  let referenceChecks = 0;
+  const held = await runUnregisteredScratchPass(w.store, ports({ scan: () => snapshot,
+    references: async () => { referenceChecks++; snapshot = unreadableHolder; return true; } }));
+  expect(referenceChecks).toBe(boundary === "admission" ? 0 : 1);
+  expect(held).toMatchObject({ examined: 1, removed: 0, removedBytes: 0, kept: { process_scan_unverified: 1 } });
+  expect(fs.readFileSync(payload)).toEqual(before);
+  expect(journalRows().map(row => row.phase)).toEqual(["skipped"]);
+  const clear = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 11 * MINUTE }));
+  expect(clear).toMatchObject({ examined: 1, removed: 1, removedBytes: bytes });
+  expect(fs.existsSync(directory)).toBeFalse();
 });
 
 test("a live process whose cwd, open file or command line is inside a root keeps it; the wait survives a restart", async () => {
@@ -548,6 +569,39 @@ test("roots the ledger owns stay with the ledger, while a root adopted without a
   expect(w.store.owner(owned)).not.toBeNull();
 });
 
+test.each(["owner", "custody"] as const)("a root acquiring %s during reference inspection is retained at dispatch", async kind => {
+  const w = world(), directory = make(w, "llv-stage-LATE01");
+  const payload = path.join(directory, "cache", "data"), before = fs.readFileSync(payload);
+  const owner = { directory, pipelineId: "active-lane", launchId: "active-launch", retainUntilClose: true, createdAt: NOW };
+  let inspected = false;
+  const report = await runUnregisteredScratchPass(w.store, ports({
+    references: async () => {
+      if (kind === "owner") w.store.register(owner);
+      inspected = true;
+      return true;
+    },
+    attributable: candidate => kind === "custody" && inspected && candidate === directory,
+  }));
+  expect(inspected).toBeTrue();
+  expect(report).toMatchObject({ examined: 1, removed: 0, removedBytes: 0, kept: { attributable_owner: 1 } });
+  expect(fs.readFileSync(payload)).toEqual(before);
+  if (kind === "owner") expect(w.store.owner(directory)).toMatchObject({ launchId: owner.launchId, pipelineId: owner.pipelineId });
+});
+
+test("finishing removal leaves a newly registered replacement at the original path", async () => {
+  const w = world(), directory = make(w, "llv-stage-REUSED");
+  const bytes = allocated(directory);
+  const report = await runUnregisteredScratchPass(w.store, ports({ remove: async (...args) => {
+    await removeTreeWithinAttemptBudget(...args);
+    fs.mkdirSync(directory);
+    w.store.register({ directory, pipelineId: null, launchId: "replacement-launch", retainUntilClose: false, createdAt: NOW });
+    fs.writeFileSync(path.join(directory, "new-payload"), "replacement");
+  } }));
+  expect(report).toMatchObject({ removed: 1, removedBytes: bytes });
+  expect(fs.readFileSync(path.join(directory, "new-payload"), "utf8")).toBe("replacement");
+  expect(w.store.owner(directory)?.launchId).toBe("replacement-launch");
+});
+
 test("the ordinary pass removes a bounded number of roots, the low-space pass many, oldest first", async () => {
   const w = world();
   // Index 0 is the oldest: its tree was last written 30 h + 59 min ago, the last one 30 h ago.
@@ -629,16 +683,19 @@ test("a crash mid-delete leaves a tombstone and the next pass finishes it, journ
   expect(fs.existsSync(path.join(w.scratch, left[0]!, "cache", "data"))).toBeTrue();
   // The crashed pass journaled its intent and never an outcome.
   expect(journalRows().map(row => row.phase)).toEqual(["intent"]);
-  const next = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + MINUTE })))!;
+  const payload = path.join(w.scratch, left[0]!, "cache", "data"), before = fs.readFileSync(payload);
+  const held = await runUnregisteredScratchPass(w.store, ports({ scan: () => unreadableHolder, now: () => NOW + MINUTE }));
+  expect(held).toMatchObject({ finishedInterrupted: 0, removedBytes: 0, kept: { process_scan_unverified: 1 } });
+  expect(fs.readFileSync(payload)).toEqual(before);
+  const next = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 12 * MINUTE })))!;
   expect(next).toMatchObject({ finishedInterrupted: 1, errors: 0 });
   expect(next.totals.removedRoots).toBe(1);
   expect(names(w)).toEqual([]);
   const rows = journalRows();
-  expect(rows.map(row => row.phase)).toEqual(["intent", "intent", "removed"]);
-  expect(rows[2]).toMatchObject({ reason: "interrupted-removal-finished", class: "attempt-temp" });
-  expect(rows[2]!.identity).toBe(rows[0]!.identity);
+  expect(rows.map(row => row.phase)).toEqual(["intent", "skipped", "intent", "removed"]);
+  expect(rows[3]).toMatchObject({ reason: "interrupted-removal-finished", class: "attempt-temp", identity: rows[0]!.identity });
   // Idempotent: a further pass finds nothing to do.
-  const again = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 2 * MINUTE })))!;
+  const again = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 13 * MINUTE })))!;
   expect(again).toMatchObject({ found: 0, finishedInterrupted: 0, removed: 0 });
   // A claim tombstone this pass never recorded is the attempt ledger's, and is left alone. One it recorded
   // that is not the inode its name says is kept, never deleted.
@@ -646,7 +703,7 @@ test("a crash mid-delete leaves a tombstone and the next pass finishes it, journ
   fs.mkdirSync(path.join(w.scratch, `${UNREGISTERED_CLAIM_PREFIX}-3-4-${uuid}`));
   fs.mkdirSync(path.join(w.scratch, `${UNREGISTERED_CLAIM_PREFIX}-1-2-${uuid}`));
   remembered(w, ledger => ledger.beginRemoval("1:2", "llv-stage-GONE01", NOW));
-  const forged = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 3 * MINUTE })))!;
+  const forged = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 14 * MINUTE })))!;
   expect(forged.finishedInterrupted).toBe(0);
   expect(forged.kept.path_not_admitted).toBe(1);
   expect(names(w)).toHaveLength(2);
@@ -667,6 +724,189 @@ test("a failed outcome write while finishing a tombstone neither stops the pass 
   expect(next.totals.removedRoots).toBe(2);
   expect(names(w)).toEqual([]);
   expect(fs.existsSync(later)).toBeFalse();
+});
+
+test("repeated interrupted removals retain the first name and a legacy intent missing it keeps the payload", async () => {
+  const w = world(), directory = make(w, "llv-stage-REPEAT");
+  const stat = fs.lstatSync(directory), identity = `${stat.dev}:${stat.ino}`;
+  const before = fs.readFileSync(path.join(directory, "cache", "data"));
+  for (const at of [NOW, NOW + MINUTE]) {
+    const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "unregisteredScratch.fixture.ts"), "--crash-mid-delete", String(at)],
+      { stdout: "ignore", stderr: "inherit" });
+    expect(await child.exited).toBe(137);
+    expect(remembered(w, ledger => ledger.removals())).toEqual([{ identity, name: path.basename(directory) }]);
+  }
+  const [claim] = names(w);
+  expect(claim).toStartWith(UNREGISTERED_CLAIM_PREFIX);
+  // Older helpers overwrote the original name when resuming a removal.
+  remembered(w, ledger => ledger.beginRemoval(identity, claim!, NOW + MINUTE));
+  const report = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 2 * MINUTE }));
+  expect(report).toMatchObject({ finishedInterrupted: 0, removedBytes: 0, kept: { path_not_admitted: 1 } });
+  expect(fs.readFileSync(path.join(w.scratch, claim!, "cache", "data"))).toEqual(before);
+});
+
+test("an unknown holder during a permission retry keeps the claimed tree until a clear pass", async () => {
+  const w = world(), directory = make(w, "llv-stage-REPAIR");
+  const before = fs.readFileSync(path.join(directory, "cache", "data"));
+  let snapshot = empty;
+  const held = await runUnregisteredScratchPass(w.store, ports({ scan: () => snapshot,
+    remove: (target, started, _run, identity, cpu) => removeTreeWithinAttemptBudget(target, started,
+      (async () => {
+        snapshot = { ...empty, unverified: true };
+        throw Object.assign(new Error("permission denied"), { stderr: "DELEGATUS_RM_CODE:EACCES" });
+      }) as never, identity, cpu) }));
+  expect(held).toMatchObject({ removed: 0, removedBytes: 0, kept: { process_scan_unverified: 1 } });
+  const leftovers = names(w);
+  expect(leftovers).toHaveLength(1);
+  expect(leftovers[0]).toStartWith(UNREGISTERED_CLAIM_PREFIX);
+  expect(fs.readFileSync(path.join(w.scratch, leftovers[0]!, "cache", "data"))).toEqual(before);
+  const clear = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 11 * MINUTE }));
+  expect(clear).toMatchObject({ finishedInterrupted: 1, errors: 0 });
+  expect(names(w)).toEqual([]);
+});
+
+async function interruptUnregisteredRemoval(w: World, original: string) {
+  const stat = fs.lstatSync(original), identity = `${stat.dev}:${stat.ino}`;
+  const suffix = [8, 4, 4, 4, 12].map(length => "0".repeat(length)).join("-");
+  const claim = path.join(w.scratch, `${UNREGISTERED_CLAIM_PREFIX}-${stat.dev}-${stat.ino}-${suffix}`);
+  const report = await runUnregisteredScratchPass(w.store, ports({ remove: async target => {
+    if (target === original) fs.renameSync(original, claim);
+    throw Object.assign(new Error("permission denied"), { code: "EACCES", claimedDirectory: claim });
+  } }));
+  expect(report).toMatchObject({ removed: 0, errors: 1, kept: { unremovable_permissions: 1 } });
+  expect(names(w)).toEqual([path.basename(claim)]);
+  w.restart();
+  expect(remembered(w, ledger => ledger.removals())).toEqual([{ identity, name: path.basename(original) }]);
+  return claim;
+}
+
+test.skipIf(process.platform !== "linux").each([
+  ["fresh", "open descriptor", "live_reference"],
+  ["fresh", "redirected parent", "changed_before_removal"],
+  ["replay", "open descriptor", "live_reference"],
+  ["replay", "redirected parent", "changed_before_removal"],
+] as const)("%s scratch retains its payload when a checkout read races with a %s", async (phase, change, reason) => {
+  const w = world(), original = make(w, "llv-stage-RACE01");
+  const target = phase === "replay" ? await interruptUnregisteredRemoval(w, original) : original;
+  const relative = path.join("cache", "data"), payload = path.join(target, relative), before = fs.readFileSync(payload);
+  const checkout = path.join(w.root, "checkout"), backups = statePath("backups");
+  fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  fs.mkdirSync(backups);
+  const movedScratch = path.join(backups, "scratch");
+  let fd: number | undefined, injected = false, claims = 0;
+  const readdirApi = fs.promises as unknown as { readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]> };
+  const readdir = readdirApi.readdir.bind(readdirApi);
+  const observed = spyOn(readdirApi, "readdir").mockImplementation(async (directory, options) => {
+    const listing = await readdir(directory, options);
+    if (!injected && directory === checkout) {
+      injected = true;
+      if (change === "open descriptor") fd = fs.openSync(payload, "r");
+      else {
+        fs.renameSync(w.scratch, movedScratch);
+        fs.symlinkSync(movedScratch, w.scratch, "dir");
+      }
+    }
+    return listing;
+  });
+  try {
+    const report = await runUnregisteredScratchPass(w.store, ports({
+      now: () => NOW + (phase === "replay" ? 7 * HOUR : 0),
+      scan: () => ({ ...empty, processes: [holder([checkout, ...(fd === undefined ? [] : [fs.readlinkSync(`/proc/self/fd/${fd}`)])])] }),
+      references: async () => true,
+      remove: async (...args) => { claims++; await removeTreeWithinAttemptBudget(...args); },
+    }));
+    expect(injected).toBeTrue();
+    expect(report).toMatchObject({ removed: 0, finishedInterrupted: 0, errors: 0, kept: { [reason]: 1 } });
+    expect(claims).toBe(0);
+    const physicalRoot = change === "redirected parent" ? path.join(movedScratch, path.basename(target)) : target;
+    expect(fs.readFileSync(path.join(physicalRoot, relative))).toEqual(before);
+  } finally {
+    observed.mockRestore();
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+});
+
+test.each(["original", "tombstone"] as const)("quarantine replay keeps a report image indexed by its %s name", async indexed => {
+  const w = world(), original = make(w, "llv-stage-MEDIA1");
+  const relative = path.join("cache", "shot.png");
+  fs.writeFileSync(path.join(original, relative), "report image");
+  setTimes(original, NOW - 30 * HOUR);
+  const claim = await interruptUnregisteredRemoval(w, original);
+  nameInReport(path.join(indexed === "original" ? original : claim, relative));
+  cleanups.push(() => fs.rmSync(reportMediaRoot(), { recursive: true, force: true }));
+
+  const kept = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 7 * HOUR }));
+  expect(kept).toMatchObject({ finishedInterrupted: 0, removedBytes: 0, errors: 0, kept: { linked_evidence: 1 } });
+  expect(fs.readFileSync(path.join(claim, relative), "utf8")).toBe("report image");
+  fs.rmSync(path.join(reportMediaRoot(), "index.json"));
+  const released = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 9 * HOUR }));
+  expect(released).toMatchObject({ finishedInterrupted: 1, errors: 0 });
+  expect(fs.existsSync(claim)).toBeFalse();
+});
+
+test.each([["checkout link", "checkout_changed"], ["open lane", "open_lane"], ["custody", "attributable_owner"]] as const)(
+  "a %s gained during the final awaited observer prevents a scratch claim", async (change, reason) => {
+    const w = world(), original = make(w, "llv-stage-OBSERV"), checkout = path.join(w.root, "checkout");
+    const payload = path.join(original, "cache", "data"), before = fs.readFileSync(payload);
+    fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+    let observations = 0, changed = false;
+    const report = await runUnregisteredScratchPass(w.store, ports({
+      scan: () => ({ ...empty, processes: [holder([checkout])] }),
+      references: async () => {
+        if (++observations === 2) {
+          if (change === "checkout link") fs.symlinkSync(original, path.join(checkout, "late-link"), "dir");
+          changed = true;
+        }
+        return true;
+      },
+      lanes: () => directory => changed && change === "open lane" && directory === original,
+      attributable: directory => changed && change === "custody" && directory === original,
+    }));
+    expect(changed).toBeTrue();
+    expect(report).toMatchObject({ removed: 0, errors: 0, kept: { [reason]: 1 } });
+    expect(fs.readFileSync(payload)).toEqual(before);
+  },
+);
+
+test.skipIf(process.platform !== "linux")("the same original-path argument holds a permission retry across a helper restart", async () => {
+  const w = world(), directory = make(w, "llv-stage-ORIGIN");
+  const before = fs.readFileSync(path.join(directory, "cache", "data")), bytes = allocated(directory);
+  const proc = path.join(w.root, "proc");
+  fs.mkdirSync(proc);
+  fs.symlinkSync("/proc/self", path.join(proc, "self"));
+  const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume(); console.log('ready')", "--", directory],
+    { cwd: w.root, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  try {
+    const reader = child.stdout.getReader();
+    try { expect(new TextDecoder().decode((await reader.read()).value)).toBe("ready\n"); }
+    finally { reader.releaseLock(); }
+    fs.symlinkSync(`/proc/${child.pid}`, path.join(proc, String(child.pid)));
+    const scan = () => scanProcesses(proc);
+    expect(scan().processes[0]?.references).toContain(directory);
+    // Supply the first helper the argv observation made by the holder's
+    // parent. Linux may refuse a sibling helper access to its /proc links.
+    const helper = Bun.spawn([process.execPath, path.join(import.meta.dir, "unregisteredScratch.fixture.ts"),
+      "--hold-at-permission-retry", String(NOW)], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    helper.stdin.write(JSON.stringify({ ...empty, processes: [{ pid: child.pid, namespace: null, stamped: false, paths: [], references: [directory] }] }));
+    await helper.stdin.end();
+    const first = await new Response(helper.stdout).json();
+    expect(await helper.exited).toBe(0);
+    expect(first).toMatchObject({ removed: 0, removedBytes: 0, kept: { live_reference: 1 } });
+    const [claim] = names(w);
+    expect(claim).toStartWith(UNREGISTERED_CLAIM_PREFIX);
+    const payload = path.join(w.scratch, claim!, "cache", "data");
+    expect(fs.readFileSync(payload)).toEqual(before);
+    const held = await runUnregisteredScratchPass(w.store, ports({ scan, now: () => NOW + 11 * MINUTE }));
+    expect(held).toMatchObject({ finishedInterrupted: 0, removedBytes: 0, kept: { live_reference: 1 } });
+    expect(fs.readFileSync(payload)).toEqual(before);
+    expect(remembered(w, ledger => ledger.removals().map(row => row.name))).toEqual([path.basename(directory)]);
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+  const clear = await runUnregisteredScratchPass(w.store, ports({ scan: () => scanProcesses(proc), now: () => NOW + 22 * MINUTE }));
+  expect(clear).toMatchObject({ finishedInterrupted: 1, removedBytes: bytes, totals: { removedRoots: 1, removedBytes: bytes } });
+  expect(names(w)).toEqual([]);
 });
 
 test("a tree this user cannot remove is kept and counted, and finished when the block lifts", async () => {
