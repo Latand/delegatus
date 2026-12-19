@@ -956,6 +956,9 @@ describe("ClaudeStreamBrokerHost", () => {
   test.each([
     { cursor: 0, gap: false },
     { cursor: 3, gap: false },
+    // The 16.12 handoff: the registry cursor ran ahead of the durable tail,
+    // and a background notification during discovery was sequenced from it.
+    { cursor: 9, gap: false },
     { cursor: 3, gap: true },
   ])("validates the ledger before background events during Viewer discovery %j", async ({ cursor, gap }) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-events-"));
@@ -989,7 +992,10 @@ describe("ClaudeStreamBrokerHost", () => {
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
       });
       if (gap) {
-        await expect(adopting).rejects.toThrow("sequence gap after 1");
+        // Every later start reads the same file: the refusal says which
+        // session cannot come back, from which ledger, and that it was kept.
+        await expect(adopting).rejects.toThrow(`Claude session ${sessionId} cannot start: its runtime event ledger `
+          + `(events/${encodeURIComponent(sessionId)}.jsonl) is unreadable and was left unchanged: runtime event ledger sequence gap after 1`);
         expect(fs.readFileSync(filename)).toEqual(before);
         expect(recovered).toEqual([]);
         expect(child.signals.length).toBeGreaterThan(0);
