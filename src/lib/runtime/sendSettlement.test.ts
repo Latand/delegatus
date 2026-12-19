@@ -881,6 +881,41 @@ test("a seat send waits across engine exit and settles once on the replacement",
   } finally { active.close(); }
 });
 
+test("settlement checks pending admissions without scheduling a turn for each batch of completed history", async () => {
+  const active = fixture("settlement-selection");
+  const { operationId, deliveryId } = acceptSend(active);
+  const direct = "direct-input";
+  active.registry.recordDirectAdmission({ handOff: { conversationId: active.conversationId, clientMessageId: "direct-key",
+    command: { operationId: direct, kind: "send", policy: "queue" }, text: "another input", contentDigest: null,
+    evidenceText: "another input", evidenceImageCount: 0 } });
+  const state = active.registry.snapshot();
+  const template = state.heldDeliveries[deliveryId]!;
+  for (let n = 0; n < 256; n++) {
+    const id = `ended-${n}`;
+    state.heldDeliveries[id] = { ...template, id, clientMessageId: id, state: "delivered",
+      command: { ...template.command, operationId: id } };
+  }
+  const filename = path.join(path.dirname(active.registryPath), "selection.json");
+  fs.writeFileSync(filename, JSON.stringify(state));
+  const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite",
+    sqliteFilename: path.join(path.dirname(filename), "selection.sqlite") });
+  try {
+    const snapshot = await registry.prepareReadOnlySnapshot();
+    expect(Object.keys(snapshot.heldDeliveries)).toHaveLength(257);
+    const deadlines: string[] = [];
+    let checks = 0;
+    const result = await settleDueSends({ registry, client: active.client, progress: null,
+      assertActive: () => { checks++; }, onDeadline: id => deadlines.push(id) });
+    expect(result).toEqual({ examined: 2, settled: [] });
+    expect(deadlines).toEqual([operationId, direct]);
+    expect(checks).toBeLessThan(50);
+  } finally {
+    registry.close();
+    active.registry.close();
+    active.close();
+  }
+});
+
 test("with no reader asking, the background deadline ends a dropped send and the queue never delivers it", async () => {
   /* Incident 2026-10-06: settlement ran only when somebody read the receipt.
      Here nobody does: the sweep the delivery controller runs on a timer is the

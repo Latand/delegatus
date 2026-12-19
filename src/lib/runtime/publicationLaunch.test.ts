@@ -112,7 +112,7 @@ test("launch records stay bounded and malformed rows are never read as launches"
 test.skipIf(process.platform !== "linux")("the Viewer stamps the spawned preparer in the queue its gates open and releases it", async () => {
   const { dir, file } = lockDir();
   const child = live();
-  const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir), dir);
+  const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir));
   await stamp.recorded;
   // The row carries the digest of the secret, never the secret itself.
   expect(rows(file)).toEqual([row(child.pid, "operation-one")]);
@@ -127,36 +127,31 @@ test.skipIf(process.platform !== "linux")("the Viewer stamps the spawned prepare
 test.skipIf(process.platform !== "linux")("no operation, no launch secret, or a child that already ended leaves no launch record", async () => {
   const { dir, file } = lockDir();
   const child = live();
-  const unnamed = stampPublicationPreparer(child.pid, undefined, launchEnv(dir), dir);
+  const unnamed = stampPublicationPreparer(child.pid, undefined, launchEnv(dir));
   await unnamed.recorded; await unnamed.release();
-  const unproved = stampPublicationPreparer(child.pid, "operation-one", { LLV_GATE_LOCK_DIR: dir }, dir);
+  const unproved = stampPublicationPreparer(child.pid, "operation-one", { LLV_GATE_LOCK_DIR: dir });
   await unproved.recorded; await unproved.release();
   const gone = await ended();
-  const late = stampPublicationPreparer(gone.pid, "operation-one", launchEnv(dir), dir);
+  const late = stampPublicationPreparer(gone.pid, "operation-one", launchEnv(dir));
   await late.recorded; await late.release();
   expect(fs.existsSync(file) ? rows(file) : []).toEqual([]);
 });
 
-test.skipIf(process.platform !== "linux")("a relative lock directory names the queue the preparer's gates open from its own directory", async () => {
+test.skipIf(process.platform !== "linux")("publication and its preparer require an absolute lock directory", async () => {
   const { dir } = lockDir();
-  const preparerDir = path.join(dir, "worktree");
-  fs.mkdirSync(path.join(preparerDir, "locks"), { recursive: true });
+  const locks = path.join(dir, "locks");
+  fs.mkdirSync(locks);
   const linked = path.join(dir, "linked");
-  fs.symlinkSync(preparerDir, linked);
-  // The gate helpers resolve LLV_GATE_LOCK_DIR against their working
-  // directory (scripts/cpu-admission.ts), which is the preparer's.
-  const relative = `locks-${path.basename(dir)}`;
-  directories.push(path.resolve(relative));
-  fs.mkdirSync(path.join(preparerDir, relative));
-  expect(publicationLaunchQueueFile({ LLV_GATE_LOCK_DIR: relative }, linked)).toBe(path.join(fs.realpathSync(preparerDir), relative, "admission.sqlite"));
+  fs.symlinkSync(locks, linked);
+  expect(() => publicationLaunchQueueFile(launchEnv("locks"))).toThrow("LLV_GATE_LOCK_DIR must be an absolute path");
+  const file = path.join(fs.realpathSync(locks), "admission.sqlite");
+  expect(publicationLaunchQueueFile(launchEnv(linked))).toBe(file);
   const child = live();
-  const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(relative), linked);
+  const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(linked));
   await stamp.recorded;
-  expect(rows(path.join(preparerDir, relative, "admission.sqlite"))).toEqual([row(child.pid, "operation-one")]);
-  // Nothing was written relative to the Viewer's own directory.
-  expect(fs.existsSync(path.resolve(relative))).toBe(false);
+  expect(rows(file)).toEqual([row(child.pid, "operation-one")]);
   await stamp.release();
-  expect(rows(path.join(preparerDir, relative, "admission.sqlite"))).toEqual([]);
+  expect(rows(file)).toEqual([]);
 });
 
 test.skipIf(process.platform !== "linux")("a held queue writer delays the stamp asynchronously and an exhausted deadline records nothing", async () => {
@@ -167,7 +162,7 @@ test.skipIf(process.platform !== "linux")("a held queue writer delays the stamp 
   try {
     holder.exec("BEGIN IMMEDIATE");
     const child = live();
-    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir), dir);
+    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir));
     // The call returned while the writer is still held in this same thread, so
     // it did not wait for the writer synchronously. One macrotask later the
     // record is still pending: the retry yields to the event loop instead of
@@ -185,7 +180,7 @@ test.skipIf(process.platform !== "linux")("a held queue writer delays the stamp 
 
     holder.exec("BEGIN IMMEDIATE");
     const other = live();
-    const refused = stampPublicationPreparer(other.pid, "operation-two", launchEnv(dir), dir, 100);
+    const refused = stampPublicationPreparer(other.pid, "operation-two", launchEnv(dir), 100);
     await refused.recorded;
     holder.exec("COMMIT");
     expect(warn.mock.calls.map(call => call[0])).toEqual(["[publication-launch] the preparer launch was not recorded (SQLITE_BUSY)"]);
@@ -211,7 +206,7 @@ test.skipIf(process.platform !== "linux")("a preparer that exits while the write
   try {
     holder.exec("BEGIN IMMEDIATE");
     const child = live();
-    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir), dir);
+    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir));
     child.kill();
     await child.exited;
     await stamp.recorded;
@@ -235,7 +230,7 @@ test.skipIf(process.platform !== "linux")("releasing while the writer is held re
   try {
     holder.exec("BEGIN IMMEDIATE");
     const child = live();
-    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir), dir);
+    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir));
     // The Viewer releases once the preparer's command has returned.
     await stamp.release();
     await stamp.recorded;
@@ -245,7 +240,7 @@ test.skipIf(process.platform !== "linux")("releasing while the writer is held re
 
     // A written record whose removal meets a held writer is left for the next
     // record to prune; the release does not wait for the writer either.
-    const written = stampPublicationPreparer(child.pid, "operation-two", launchEnv(dir), dir);
+    const written = stampPublicationPreparer(child.pid, "operation-two", launchEnv(dir));
     await written.recorded;
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -259,7 +254,7 @@ test.skipIf(process.platform !== "linux")("releasing while the writer is held re
     child.kill();
     await child.exited;
     const next = live();
-    const pruning = stampPublicationPreparer(next.pid, "operation-three", launchEnv(dir), dir);
+    const pruning = stampPublicationPreparer(next.pid, "operation-three", launchEnv(dir));
     await pruning.recorded;
     expect(rows(file)).toEqual([row(next.pid, "operation-three")]);
     await pruning.release();
@@ -279,7 +274,7 @@ test.skipIf(process.platform !== "linux")("a wall clock that moves backwards doe
   try {
     holder.exec("BEGIN IMMEDIATE");
     const child = live();
-    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir), dir, 100);
+    const stamp = stampPublicationPreparer(child.pid, "operation-one", launchEnv(dir), 100);
     await stamp.recorded;
     clock.mockRestore();
     expect(warn.mock.calls.map(call => call[0])).toEqual(["[publication-launch] the preparer launch was not recorded (SQLITE_BUSY)"]);

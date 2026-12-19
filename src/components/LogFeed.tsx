@@ -65,6 +65,7 @@ import { createFeedSession, rawUserTextFor, type FeedSession, type FeedSnapshot 
 import { claimFeedSession, releaseFeedSession, takeFeedSession } from "./feed/sessionPool";
 import { FeedItem, resolveDeliveredItem } from "./feed/FeedItem";
 import { MdMessageSourceContext, StreamingMd } from "./feed/markdown";
+import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
 import { READING_MEASURE } from "./feed/measure";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
 import { useConversationGallery } from "./feed/imageGallery";
@@ -975,7 +976,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
 
   /* The image viewer steps through this conversation's pictures, all of them
      and in feed order, read from the records when it opens (#2144). */
-  const gallery = useConversationGallery(feed.items, provenanceLookup);
+  /* The task this conversation belongs to: a workspace member reads the
+     pictures and files it shows for that task. */
+  const fileGrant = useConversationFileGrant(file);
+  const gallery = useConversationGallery(feed.items, provenanceLookup, fileGrant);
 
   /* Lazy raw-record provenance: a tool card resolves its source line(s) from
      the retained window, client-side, with no server round-trip. A line that
@@ -1932,6 +1936,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <RawLineProvider value={getRawLine}>
     <MessageProvenanceProvider value={provenanceLookup}>
     <ImageGalleryProvider value={gallery}>
+    <FileGrantContext.Provider value={fileGrant}>
     <MandateConversationContext.Provider value={memoryKey}>
     <div className="flex min-h-0 flex-1 flex-col">
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
@@ -2319,6 +2324,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     ) : null}
     </div>
     </MandateConversationContext.Provider>
+    </FileGrantContext.Provider>
     </ImageGalleryProvider>
     </MessageProvenanceProvider>
     </RawLineProvider>
