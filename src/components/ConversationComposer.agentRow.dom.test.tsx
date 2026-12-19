@@ -69,6 +69,7 @@ const subscribe = (listener: () => void) => {
 };
 
 import { resetOutboxForTests } from "./conversation/outbox";
+import { messageRowRecovery } from "./conversation/rowRecovery";
 import { RuntimeComposerReceipts, ConversationComposer } from "./ConversationComposer";
 
 const realFetch = globalThis.fetch;
@@ -234,6 +235,57 @@ test("while the agent works Stop is its own button beside Send, and Send stays S
     /* And it interrupts this conversation. */
     await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-interrupt]")!.click());
     expect(requests.some((request) => request.url.includes("interrupt") || JSON.stringify(request.body ?? "").includes("interrupt"))).toBe(true);
+  } finally {
+    flushSync(() => root.unmount());
+  }
+});
+
+/* «Interrupt and send» on a waiting message stops only the turn the operator
+   saw: the request names that turn, a turn the server says has moved stops
+   nothing and reports nothing, and a snapshot that has moved sends nothing. */
+test("the queue interrupt names the turn the operator saw and never stops a successor", async () => {
+  setLocale("uk");
+  let answer: () => object = () => ({ ok: true });
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    requests.push({ url: String(input), body });
+    const reply = body?.action === "interrupt" ? answer() : { ok: true };
+    const ok = (reply as { ok?: boolean }).ok !== false;
+    return { ok, status: ok ? 200 : 409, json: async () => reply } as Response;
+  }) as typeof fetch;
+  const interrupts = () => requests.filter((request) => (request.body as { action?: string } | null)?.action === "interrupt")
+    .map((request) => [request.url, (request.body as { turnId?: string }).turnId]);
+  const { host, root } = await mount({ working: true });
+  try {
+    const seen = messageRowRecovery(CONVERSATION)!.interruptQueue!;
+    await settle(() => { void seen(); });
+    expect(interrupts()).toEqual([["/api/conversation-host", "turn-1"]]);
+
+    /* The server's turn has moved: it refuses, and the composer says nothing. */
+    answer = () => ({ ok: false, outcome: "failed", code: "stale-turn", error: "the turn this interrupt was meant for is no longer running" });
+    await settle(() => { void messageRowRecovery(CONVERSATION)!.interruptQueue!(); });
+    expect(interrupts()).toHaveLength(2);
+    expect(host.textContent).not.toContain("no longer running");
+    expect(host.textContent).not.toContain(translate("uk", "composer.failedInterrupt"));
+
+    /* Another refusal is said in the operator's language, never the server's words. */
+    answer = () => ({ ok: false, outcome: "failed", error: "host is unavailable" });
+    await settle(() => { void messageRowRecovery(CONVERSATION)!.interruptQueue!(); });
+    expect(host.textContent).toContain(translate("uk", "composer.failedInterrupt"));
+    expect(host.textContent).not.toContain("host is unavailable");
+
+    /* The snapshot moves to turn-2: the action the row held for turn-1 sends nothing. */
+    answer = () => ({ ok: true });
+    runtimeView = { ...runtimeView!, session: { ...runtimeView!.session, activeTurnId: "turn-2", liveTurn: { turnId: "turn-2", text: "" } } };
+    await settle(() => notify());
+    await settle(() => { void seen(); });
+    expect(interrupts()).toHaveLength(3);
+    await settle(() => { void messageRowRecovery(CONVERSATION)!.interruptQueue!(); });
+    expect(interrupts().at(-1)).toEqual(["/api/conversation-host", "turn-2"]);
+
+    /* The composer's own Stop stays unbound: it stops whatever runs. */
+    await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-interrupt]")!.click());
+    expect(interrupts().at(-1)).toEqual(["/api/conversation-host", undefined]);
   } finally {
     flushSync(() => root.unmount());
   }

@@ -24,7 +24,7 @@ import type { RuntimeAdmissionLookup } from "@/hooks/useRuntime";
 import { useComposer } from "@/hooks/useComposer";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useCodexRealtime } from "@/hooks/useCodexRealtime";
-import { interruptRuntime, useRuntimeSelector, type CommandResult, type RuntimeSessionView } from "@/hooks/useRuntime";
+import { interruptFoundTurnMoved, interruptRuntime, useRuntimeSelector, type CommandResult, type RuntimeSessionView } from "@/hooks/useRuntime";
 import { parseSelectedContextRef, stripTaskReferenceLines, taskReferencePrelude, taskReferencesFromText, withSelectedTasks, type SelectedContextRef } from "@/lib/selection/selectedContext";
 import { composerSelectedContext } from "@/lib/selection/viewerSelectedContext";
 import { useComposerBox } from "@/hooks/useComposerBox";
@@ -5103,8 +5103,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
    * runtime and reconciles the same key. Nothing here sends a message.
    */
   rowRecovery.current = {
+    /* Only the turn the operator saw: the request names it, and the server
+       refuses it once another turn runs, so a successor is never stopped. */
     interruptQueue: async (turn) => {
-      if (interruptibleTurn === turn && !effectiveSendBlockedReason) await stopTurn();
+      if (interruptibleTurn === turn && !effectiveSendBlockedReason) await stopTurn(turn);
     },
     takeBack: (key) => {
       const entry = readOutbox(cardId).find((candidate) => candidate.id === key);
@@ -5874,13 +5876,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* Stop, from the composer instead of a strip the phone no longer shows. It
      routes exactly where this composer's own send does — the structured host
      it already resolved, or the legacy conversation-host action. */
-  const stopTurn = async () => {
-    if (slotBusy) return;
+  const stopTurn = async (turn?: string) => {
+    if (slotBusy || (turn !== undefined && !structuredSession)) return;
     setSlotBusy(true);
     setStatus(null);
     try {
       const result = structuredSession
-        ? await interruptRuntime(structuredSession.session.conversationId, mintIdempotencyKey())
+        ? await interruptRuntime(structuredSession.session.conversationId, mintIdempotencyKey(), turn)
         : await fetch("/api/conversation-host", {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -5889,7 +5891,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
             return { ok: response.ok && body.ok === true, error: body.error };
           });
-      if (!result.ok) setStatus({ kind: "err", text: result.error ?? t("composer.failedInterrupt") });
+      /* The turn ended on its own first: the waiting message goes next, and
+         there is nothing to report. */
+      if (turn !== undefined && interruptFoundTurnMoved(result)) return;
+      if (!result.ok) setStatus({ kind: "err", text: turn !== undefined ? t("composer.failedInterrupt") : result.error ?? t("composer.failedInterrupt") });
     } catch {
       setStatus({ kind: "err", text: t("common.serverUnavailable") });
     } finally {

@@ -3,6 +3,7 @@
 import { CircleAlert, CircleHelp, RefreshCw, RotateCcw } from "lucide-react";
 
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
+import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { Trash2 } from "@/components/icons";
 import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
 import { useLocale } from "@/lib/i18n";
@@ -41,6 +42,8 @@ export function UnconfirmedMessageRows({ conversation }: { conversation: string 
 
 function UnconfirmedMessageRow({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
   const { t } = useLocale();
+  // A team member's send is drawn under their name, as `OperatorMessageRow` draws it.
+  const sender = useMessageProvenance().senderForSubmission(item.key);
   const at = Date.parse(item.at);
   useReportUnconfirmedRow(conversation, item.key, Number.isFinite(at) ? at : 0);
   const actions: MessageMenuAction[] = [
@@ -57,7 +60,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
   ];
   return (
     <MessageDeliveryPresentation.Provider value={{
-      state: "unknown", local: false, sender: null,
+      state: "unknown", local: false, sender,
       controls: (text) => (
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
           icon={item.failure ? CircleAlert : CircleHelp} iconClassName={item.failure ? "text-danger" : "text-warning"}

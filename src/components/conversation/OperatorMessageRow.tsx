@@ -10,7 +10,7 @@ import { messageRowModel, messageRowOperationId, UNCONFIRMED_RECEIPT_PREFIX } fr
 import { operatorMessageCopy } from "./operatorMessageCopy";
 import { FeedMessageRow } from "./OutboxBubbles";
 import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
-import { useReportUnconfirmedRow } from "./unconfirmedDeliveries";
+import { isWaitingHead, useReportUnconfirmedRow, useWaitingHead } from "./unconfirmedDeliveries";
 
 /** Keep the same feed renderer from draft through adoption. Only the
  * delivery controls and their evidence change when custody passes to the
@@ -45,6 +45,10 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
   const Icon = waiting ? Hourglass : delivery.state === "lost" ? CircleAlert : delivery.state === "unknown" ? CircleHelp : Clock3;
   // The composer's counter counts exactly the bubbles that read unconfirmed.
   useReportUnconfirmedRow(menuScope, key, (projected || localRetry) && !readOnly && delivery.state === "unknown" ? entry?.at ?? 0 : null);
+  /* Only the oldest waiting message is the one the next turn takes; the
+     interrupt is offered there and nowhere else. A message with no local
+     send time cannot be placed in that order and is never offered it. */
+  const queueHead = useWaitingHead(conversationId, key, waiting && !readOnly && entry ? entry.at : null);
   // A hand-over in progress can still deliver the message: Discard waits.
   const handover = entry?.deliveryReceipt?.status === "delivering" || entry?.deliveryReceipt?.status === "applying";
   const actionsList: MessageMenuAction[] = [];
@@ -53,14 +57,15 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       if (entry && !canonical) actions?.onCheck?.(entry);
       check();
     } });
-  if (waiting && !readOnly && actions?.onInterruptQueue && !actions.sendBlockedReason) actionsList.push({
+  if (waiting && queueHead && !readOnly && actions?.onInterruptQueue && !actions.sendBlockedReason) actionsList.push({
     id: "interrupt", label: t("queue.interruptResendMessage"), icon: SkipForward, busy: interrupting,
     attrs: { "data-outbox-interrupt": key }, onSelect: () => {
+      if (interrupting) return;
       setInterrupting(true);
-      // The same message must still be the one waiting for this turn.
+      // The same message must still be the next one waiting for this turn.
       void (async () => {
         try {
-          if (await stillWaiting()) await actions.onInterruptQueue?.();
+          if (await stillWaiting() && isWaitingHead(conversationId, key)) await actions.onInterruptQueue?.();
         } finally { setInterrupting(false); check(); }
       })();
     } });

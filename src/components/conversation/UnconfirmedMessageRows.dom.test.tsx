@@ -245,3 +245,21 @@ test("with no feed to paint them, the composer keeps listing them itself and cou
     expect(host.querySelector("[data-receipts-chip]")).not.toBeNull();
   } finally { await act(async () => root.unmount()); }
 });
+
+/* Receipts cover every send to the conversation, a team member's included: a
+   member's unconfirmed message is drawn under that member's name. */
+test("a team member's unconfirmed message names that member, and the viewer's own names nobody", async () => {
+  const { MessageProvenanceProvider, provenanceLookupFor } = await import("@/components/feed/messageProvenance");
+  const peer = { memberId: "m_peer", name: "Member B", color: "teal", initials: "MB" } as const;
+  const lookup = provenanceLookupFor({ senders: { "theirs-key": peer } }, []);
+  const { host, root } = await render(<MessageProvenanceProvider value={lookup}>
+    <Surface receipts={[unknown("theirs", 10), unknown("mine", 20)]} />
+  </MessageProvenanceProvider>);
+  try {
+    const row = (id: string) => host.querySelector(`[data-unconfirmed-message='${id}']`)!;
+    const sender = row("theirs").querySelector("[data-message-sender]");
+    expect(sender?.getAttribute("data-message-sender")).toBe("m_peer");
+    expect(sender?.textContent).toBe("Member B");
+    expect(row("mine").querySelector("[data-message-sender]")).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});

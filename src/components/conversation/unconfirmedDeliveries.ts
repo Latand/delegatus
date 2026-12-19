@@ -62,6 +62,10 @@ interface Entry {
   open: { key: string; seq: number } | null;
   rows: Map<string, number>;
   ordered: readonly UnconfirmedRow[];
+  /** Messages drawn as waiting for the running turn, by key, sent at (ms). */
+  waiting: Map<string, number>;
+  /** The oldest of them: the one the queue hands the next turn. */
+  head: string | null;
 }
 
 const entries = new Map<string, Entry>();
@@ -82,7 +86,7 @@ function subscribe(listener: () => void): () => void {
 function entry(cardId: string): Entry {
   let found = entries.get(cardId);
   if (!found) {
-    found = { items: NONE, signature: "", painters: 0, open: null, rows: new Map(), ordered: NO_ROWS };
+    found = { items: NONE, signature: "", painters: 0, open: null, rows: new Map(), ordered: NO_ROWS, waiting: new Map(), head: null };
     entries.set(cardId, found);
   }
   return found;
@@ -90,7 +94,7 @@ function entry(cardId: string): Entry {
 
 function forget(cardId: string): void {
   const found = entries.get(cardId);
-  if (found && !found.items.length && !found.painters && !found.open && !found.rows.size) entries.delete(cardId);
+  if (found && !found.items.length && !found.painters && !found.open && !found.rows.size && !found.waiting.size) entries.delete(cardId);
 }
 
 /** What decides a repaint: every field the row draws. The actions' functions
@@ -177,6 +181,45 @@ function order(rows: Map<string, number>): readonly UnconfirmedRow[] {
 /** The rows of this conversation reading «delivery not confirmed», oldest first. */
 export function useUnconfirmedRows(cardId: string | null): readonly UnconfirmedRow[] {
   return useSyncExternalStore(subscribe, () => (cardId ? entries.get(cardId)?.ordered ?? NO_ROWS : NO_ROWS), () => NO_ROWS);
+}
+
+/**
+ * A row says it is drawn as waiting for the running turn (`at` set, when it
+ * was sent) and answers whether it is the oldest such message of the
+ * conversation. The queue keeps a conversation's messages in order and hands
+ * the next turn to the oldest, so only that one may offer «interrupt and
+ * send»: offered on a later message, the interrupt would release an earlier
+ * one instead, and a second press would stop that message's own turn.
+ */
+export function useWaitingHead(conversation: string | undefined | null, key: string, at: number | null): boolean {
+  useLayoutEffect(() => {
+    if (!conversation || at === null) return;
+    const target = entry(conversation);
+    target.waiting.set(key, at);
+    target.head = oldest(target.waiting);
+    announce();
+    return () => {
+      const found = entries.get(conversation);
+      if (!found || !found.waiting.delete(key)) return;
+      found.head = oldest(found.waiting);
+      forget(conversation);
+      announce();
+    };
+  }, [conversation, key, at]);
+  return useSyncExternalStore(subscribe, () => isWaitingHead(conversation, key), () => false);
+}
+
+/** Whether this message is, right now, the oldest one drawn as waiting. */
+export function isWaitingHead(conversation: string | undefined | null, key: string): boolean {
+  return Boolean(conversation && entries.get(conversation)?.head === key);
+}
+
+function oldest(waiting: Map<string, number>): string | null {
+  let head: [string, number] | null = null;
+  for (const candidate of waiting) {
+    if (!head || candidate[1] < head[1] || (candidate[1] === head[1] && candidate[0].localeCompare(head[0]) < 0)) head = candidate;
+  }
+  return head?.[0] ?? null;
 }
 
 /** Ask the feed to bring one message into view and open its menu (the

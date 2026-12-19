@@ -194,7 +194,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   // the synthetic request it built carries no session cookie.
   const inProcessPerson = trustedActor?.kind === "operator" || trustedActor?.kind === "member";
 
-  let body: { orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown };
+  let body: { orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown; turnId?: unknown };
   try {
     body = (await req.json()) as {
       pid?: unknown;
@@ -337,6 +337,8 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       ...(typeof body.operationId === "string" && body.operationId.trim()
         ? { operationId: body.operationId.trim() }
         : {}),
+      ...(explicitAction === "interrupt" && typeof body.turnId === "string" && body.turnId.trim()
+        ? { turnId: body.turnId.trim() } : {}),
       ...(explicitAction === "speed" ? { serviceTier: body.serviceTier } : {}),
       ...(typeof body.decision === "string" ? { decision: body.decision } : {}),
       ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
