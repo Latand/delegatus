@@ -880,12 +880,18 @@ test.each(["orphan", "deploy", "handoff", "before-journal"] as const)("a queued 
     const text = "continue the queued work";
     const clientMessageId = "accepted-before-stop";
     const operationId = "op_accepted-before-stop";
+    let abandoned: ReturnType<typeof acceptSend>;
     if (mode === "before-journal") {
+      /* An unclaimed reservation blocks every later claim for its generation
+         (#1709), so the send left to expire is admitted ahead of it here. */
+      abandoned = acceptSend(active, { clientMessageId: "bounded-wait" });
       active.registry.holdDelivery(active.conversationId, text, clientMessageId, "text", [], null,
         { operationId, kind: "send", policy: "queue" });
       expect(active.journal.operationResult(operationId)).toBeNull();
-    } else acceptSend(active, { operationId, clientMessageId, text });
-    const abandoned = acceptSend(active, { clientMessageId: "bounded-wait" });
+    } else {
+      acceptSend(active, { operationId, clientMessageId, text });
+      abandoned = acceptSend(active, { clientMessageId: "bounded-wait" });
+    }
     now += mode === "deploy" ? 1 : SETTLEMENT_WINDOW_MS + 1;
     const observed = now;
     const ports = { registry: active.registry, client: active.client, now: () => now };

@@ -7573,6 +7573,9 @@ describe("ClaudeStreamBrokerHost", () => {
     const nativePath = path.join(directory, "native.jsonl");
     fs.writeFileSync(nativePath, [...records.open, ...records.close].map(row => JSON.stringify(row)).join("\n") + "\n");
     const source = fixtureRegistry(directory, "claude", identity, null);
+    /* Automatic Claude retirement needs whole-tree custody: this host ran in
+       its own agent scope, which systemd has already collected. */
+    source.entries[`claude:${FIXTURE_SESSION}`]!.structuredHost!.scope = { unit: "delegatus-agent-settled-orphan-fixture.scope", bootEpoch: identity.bootEpoch ?? null };
     fs.writeFileSync(registryPath, JSON.stringify(source));
     const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
     let clock = Date.now();
@@ -7614,7 +7617,7 @@ describe("ClaudeStreamBrokerHost", () => {
         return { cwd: directory, eventStore: new MemoryEventStore(), deliveryLedger: ledger,
           readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai" as const, subscriptionType: "max" }),
           readTranscript: () => [], spawnProcess: fakeSpawn(replacement, {}) };
-      }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, () => true);
+      }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, () => true, undefined, { orphanStop: { scopeLoadState: async () => "not-found" } });
       expect(adopted, JSON.stringify({ row: registry.hostEntry(key), orphan: procBackend.processIdentity(orphan.pid!) })).toHaveLength(1);
       expect(optionsSawOrphanGone).toBe(true);
       const pendingReceipt = adopted[0]!.host.send({ id: deliveryId, text: message });
@@ -7755,7 +7758,7 @@ describe("ClaudeStreamBrokerHost", () => {
      refuses the claim, so neither a successor nor a lost identity follows. */
   async function terminalRowOverWriterTree(
     sessionId: string,
-    options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean } = {},
+    options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; contained?: boolean } = {},
   ) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-orphan-tree-"));
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
@@ -7782,6 +7785,7 @@ describe("ClaudeStreamBrokerHost", () => {
         activeTurnRef: null,
         pendingAttention: [],
         activeFlags: [],
+        ...(options.contained ? { scope: { unit: `delegatus-agent-${sessionId}.scope`, bootEpoch: tree.engine.bootEpoch ?? null } } : {}),
       },
       claimEpoch: 1,
       claimOwner: `structured-host:${JSON.stringify(goneViewer)}`,
@@ -7794,28 +7798,32 @@ describe("ClaudeStreamBrokerHost", () => {
   /* The tool outlives the ladder: it ignores SIGTERM and the deadline comes
      before the escalation would. */
   const incompleteCleanup = { graceMs: 60_000, deadlineMs: 300 };
+  /* Automatic Claude retirement needs whole-tree custody. The contained
+     fixtures record an agent scope that systemd has already collected; an
+     uncontained tree stays fenced (orphanedHostRecovery.test.ts). */
+  const collectedScope = { scopeLoadState: async () => "not-found" };
   const successor = () => captureProcessIdentity(process.pid);
 
   test("terminal cleanup of a living root refuses unreadable background evidence before capturing or signalling", async () => {
-    const fixture = await terminalRowOverWriterTree("orphan-tree-unreadable");
+    const fixture = await terminalRowOverWriterTree("orphan-tree-unreadable", { contained: true });
     const transcript = fixture.row().artifactPath!;
     try {
       fs.writeFileSync(transcript, '{"toolUseResult":{"backgroundTaskId":BROKEN}}\n');
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(false);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(false);
       expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: true, tool: true });
       expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
       fs.writeFileSync(transcript, "");
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(true);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(true);
       expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: false, tool: false });
     } finally { await fixture.stop(); }
   }, 15_000);
 
   for (const engineIgnoresTerm of [false, true]) {
     test(`a terminal-row orphan stop ends its detached writer before a successor claims the row${engineIgnoresTerm ? " (engine forced down)" : ""}`, async () => {
-      const fixture = await terminalRowOverWriterTree(`orphan-tree-stop-${engineIgnoresTerm}`, { engineIgnoresTerm });
+      const fixture = await terminalRowOverWriterTree(`orphan-tree-stop-${engineIgnoresTerm}`, { engineIgnoresTerm, contained: true });
       try {
         expect(fixture.registry.claimStructuredHost(fixture.key, successor(), { allowUnhosted: true })).toBeNull();
-        expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(true);
+        expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(true);
         expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: false, tool: false });
         expect(await fixture.tree.stillWriting()).toBe(false);
         /* The stopped root stays recorded; only the settled capture leaves. */
@@ -7829,9 +7837,9 @@ describe("ClaudeStreamBrokerHost", () => {
   }
 
   test("a writer that outlives the orphan stop stays captured on the row and refuses every successor claim", async () => {
-    const fixture = await terminalRowOverWriterTree("orphan-tree-incomplete", { toolIgnoresTerm: true });
+    const fixture = await terminalRowOverWriterTree("orphan-tree-incomplete", { toolIgnoresTerm: true, contained: true });
     try {
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, incompleteCleanup)).toBe(false);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, { ...incompleteCleanup, ...collectedScope })).toBe(false);
       expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: false, tool: true });
       expect(fixture.row().structuredHost?.process).toEqual(fixture.tree.engine);
       expect(fixture.row().structuredTerminationSurvivors).toContainEqual(fixture.tree.tool);
@@ -7839,7 +7847,7 @@ describe("ClaudeStreamBrokerHost", () => {
 
       /* With the engine gone, only the retained capture still names the tool.
          The next stop ends it from there and then lets the claim through. */
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(true);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(true);
       expect(fixture.tree.toolAlive()).toBe(false);
       expect(await fixture.tree.stillWriting()).toBe(false);
       expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
