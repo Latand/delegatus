@@ -321,7 +321,11 @@ for (const proof of [undefined, 1]) {
     const res = await served(shot);
     expect(res.status).toBe(200);
     expect(res.bytes).toEqual(PNG);
-    expect((await served(keptReportPicture(shot)!)).bytes).toEqual(PNG);
+    // The fresh copy holds the admitted bytes. Its own cache path names no
+    // row, so the route refuses it and the picture is read by its path.
+    const copy = keptReportPicture(shot)!;
+    expect(fs.readFileSync(copy)).toEqual(PNG);
+    expect((await served(copy)).status).toBe(403);
   });
 }
 

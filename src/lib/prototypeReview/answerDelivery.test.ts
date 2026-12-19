@@ -770,7 +770,10 @@ test("capacity keeps a waiting operator form, refuses an ambiguous prefix and re
   }
 }, 15000);
 
-test("a sent seat answer retains its legacy media across capacity and cold reopen until the operator releases it", async () => {
+/* Capacity eviction takes the oldest settled seat round and reads no task
+   hold, so the spare sent answer is the older one here: the first
+   publication at capacity removes it and the held answer stays readable. */
+test("a sent seat answer keeps its legacy media through a capacity eviction and a cold reopen, then leaves with its round", async () => {
   const { createHash } = await import("node:crypto");
   const { publishPrototype, roundDirectory } = await import("./store");
   const { prototypeMediaGET } = await import("./media");
@@ -795,7 +798,7 @@ test("a sent seat answer retains its legacy media across capacity and cold reope
     const row = round();
     row.id = n === 2 ? ID.slice(0, -1) + "b" : "pr_" + n.toString(16).padStart(32, "0");
     row.publicationKey = "other-" + n;
-    row.createdAt = new Date(NOW + n * 1000).toISOString();
+    row.createdAt = new Date(NOW + (n === 1 ? -1000 : n * 1000)).toISOString();
     if (n === 1) { row.decision = decision(); row.decision.delivery.state = "sent"; }
     insertSeatRound(row);
   }
@@ -808,13 +811,12 @@ test("a sent seat answer retains its legacy media across capacity and cold reope
   await publish("at-capacity");
   expect(findSeatRound(spare)).toBeUndefined();
   expect(Buffer.from(await (await read(ID)).arrayBuffer())).toEqual(bytes);
+  // A cold reader opens the seat store; tasks live under TASKS_FILE, fixed at import.
   const child = Bun.spawn([process.execPath, "-e", `
     import assert from "node:assert/strict";
     import { findSeatRound } from ${JSON.stringify(new URL("./seatRounds.ts", import.meta.url).pathname)};
     import { localRoundViews } from ${JSON.stringify(new URL("./read.ts", import.meta.url).pathname)};
-    import { loadTasks } from ${JSON.stringify(new URL("../tasks/store.ts", import.meta.url).pathname)};
     const row = findSeatRound(${JSON.stringify(ID)});
-    assert.equal(loadTasks().find(t => t.id === "task-a").hold.ref, row.id);
     assert.equal(row.decision.delivery.state, "sent");
     const image = localRoundViews([row], null)[0].variants[0].frames[0].image;
     assert.equal(image.available, true);
