@@ -22,7 +22,7 @@ const MODEL_SIZE: readonly (readonly [RegExp, 1 | 2 | 3])[] = [
   [/^gpt-oss-120b\b/, 2],
   [/^(?:claude-)?(opus|fable)\b/, 3],
   [/^gpt-5\.6-sol\b/, 3],
-  [/^gpt-6(?:\.[12])?-(astra|sol)\b/, 3],
+  [/^gpt-6(?:\.[12])?-(astra|sol)\b|^gpt-6\.3-astra\b/, 3],
   [/^gemini-4-(neon|hydrogen)\b/, 3],
   [/^gemini-pro-orchestrator-/, 3],
 ];

@@ -78,6 +78,8 @@ test("invalid_grant opens one new listener with the saved client and fresh PKCE 
   const first = params(await fixture.oauth.start(false, allowed));
   await http(callback(first));
   await until(() => (!!fixture.oauth.retryUrl) === true);
+  // The page offered while it waits is the new request's, with its own listener.
+  expect(fixture.oauth.pendingPage).toBe(fixture.oauth.retryUrl);
   const second = params(fixture.oauth.retryUrl);
   expect(second.get("client_id")).toBe(clientId);
   expect(second.has("agent_name_hint") || second.has("prompt")).toBe(false);
@@ -85,6 +87,7 @@ test("invalid_grant opens one new listener with the saved client and fresh PKCE 
   for (const key of ["state", "nonce", "code_challenge"]) expect(second.get(key)).not.toBe(first.get(key));
   await http(callback(second, { client_id: null }));
   await until(() => (fixture.oauth.pending) === false);
+  expect(fixture.oauth.pendingPage).toBeUndefined();
   expect(fixture.requests.filter(row => row.url === discovery.token_endpoint)).toHaveLength(2);
   expect(await fixture.store.credentials()).toMatchObject({ clientId, pendingRegistration: true });
 });

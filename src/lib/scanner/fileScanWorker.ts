@@ -8,12 +8,14 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { endLeasedHelper, leasedHelperInput, spawnLeasedHelper } from "@/lib/helperLease";
 import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
 import { FILE_SCAN_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
-import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
+import { passState } from "@/lib/maintenance/passLedger";
 import { watchProcessMemory } from "@/lib/maintenance/processUsage";
 import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 import { scheduleTranscriptIndex, type TranscriptIndexFeed } from "@/lib/search/transcriptFeed";
 import { MCP_PROBE_READ_ONLY_ENV } from "@/lib/stateOwnership";
 
+import { fileScanPaused, runFileScanPass, type ScanMetrics } from "./fileScanPass";
+import { FileScanIncompleteError } from "./incompleteScan";
 import type { FileCatalogScan, FileScanOptions } from "./index";
 import { transcriptIndexFeed } from "./discover";
 import { conversationSearchProjection } from "./conversationSearchProjection";
@@ -37,6 +39,7 @@ type FileScanWorkerMessage =
   | { type: "complete"; snapshot: FileCatalogScan };
 
 export interface FileScanWorkerRuntime {
+  metrics?: ScanMetrics;
   launch?: FileScanWorkerLaunch;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -118,7 +121,8 @@ export function collectFileScanInWorker(
   runtime: FileScanWorkerRuntime = {},
 ): Promise<FileCatalogScan> {
   if (runtime.signal?.aborted) return Promise.reject(abortError(runtime.signal.reason));
-  return withViewerOperation("scanner.worker", async () => {
+  if (fileScanPaused()) return Promise.reject(new FileScanIncompleteError());
+  const run = (metrics: ScanMetrics) => withViewerOperation("scanner.worker", async () => {
     const scheduler = runtime.scheduler ?? systemScheduler;
     const expiresAt = performance.now() + (runtime.timeoutMs ?? FILE_SCAN_WORKER_TIMEOUT_MS);
     // All launches and retry waits belong to one generation and one deadline.
@@ -129,7 +133,7 @@ export function collectFileScanInWorker(
       for (let attempt = 0; ; attempt++) {
         if (deadline.signal.aborted) throw abortError(deadline.signal.reason);
         try {
-          return await collectFileScanAttempt(options, onResourceSnapshot, { ...runtime, signal: deadline.signal }, expiresAt);
+          return await collectFileScanAttempt(options, onResourceSnapshot, { ...runtime, signal: deadline.signal, metrics }, expiresAt);
         } catch (error) {
           const delay = FILE_SCAN_BOOTSTRAP_BACKOFF_MS[attempt];
           if (!(error instanceof FileScannerBootstrapBusyError) || delay === undefined) throw error;
@@ -140,6 +144,9 @@ export function collectFileScanInWorker(
       deadline.release();
     }
   });
+  if (runtime.metrics) return run(runtime.metrics);
+  const generation = (passState("file-scan").last?.generation ?? 0) + 1;
+  return runFileScanPass(generation, "worker", runtime.signal, run);
 }
 
 function waitForBootstrapRetry(ms: number, signal: AbortSignal, scheduler: DeadlineScheduler): Promise<void> {
@@ -161,7 +168,7 @@ function waitForBootstrapRetry(ms: number, signal: AbortSignal, scheduler: Deadl
 function collectFileScanAttempt(
   options: SerializableFileScanOptions,
   onResourceSnapshot: ((snapshot: FileCatalogScan) => void) | undefined,
-  runtime: FileScanWorkerRuntime,
+  runtime: FileScanWorkerRuntime & { metrics: ScanMetrics },
   expiresAt: number,
 ): Promise<FileCatalogScan> {
   if (runtime.signal?.aborted) return Promise.reject(abortError(runtime.signal.reason));
@@ -189,8 +196,8 @@ function collectFileScanAttempt(
   }, undefined, { input: true, stdout: "pipe", stderr: "pipe", followRelease: false,
     ...(production ? { background: { memoryCapBytes: runtime.memory?.capBytes ?? FILE_SCAN_RSS_CAP_BYTES } } : {}) });
   trackBackgroundWorker("file-scan", child).job("file-scan");
-  const startedAt = Date.now();
-  let overMemory = false;
+  const { metrics } = runtime;
+  metrics.failure = undefined;
   const input = leasedHelperInput(child);
   return new Promise<FileCatalogScan>((resolve, reject) => {
     let settled = false;
@@ -208,13 +215,8 @@ function collectFileScanAttempt(
       if (settled) return;
       settled = true;
       memory?.stop();
-      // A cancelled scan says nothing about the scanner.
-      if (!runtime.signal?.aborted || overMemory) {
-        const outcome: PassOutcome = !error ? "done" : overMemory ? "memory-cap" : "failed";
-        const peak = memory?.peak();
-        recordPass("file-scan", { at: new Date().toISOString(), outcome, removed: 0, errors: error ? 1 : 0, durationMs: Date.now() - startedAt,
-          ...(typeof peak === "number" ? { peakRssBytes: peak } : {}) }, { backoff: false, persist: false });
-      }
+      const peak = memory?.peak();
+      if (typeof peak === "number") metrics.peakRssBytes = Math.max(metrics.peakRssBytes ?? 0, peak);
       if (listening) {
         runtime.signal?.removeEventListener("abort", onAbort);
         listening = false;
@@ -228,12 +230,13 @@ function collectFileScanAttempt(
       endLeasedHelper(child);
       if (child.exitCode !== null || child.signalCode !== null) finish(error);
     };
-    const fail = (message: string) => {
+    const fail = (reason: string, message: string) => {
+      if (settled || terminationError) return;
+      metrics.failure = reason;
       terminate(new Error(message));
     };
     const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, runtime.memory?.capBytes ?? FILE_SCAN_RSS_CAP_BYTES, () => {
-      overMemory = true;
-      fail("file scanner worker exceeded its memory cap");
+      fail("memory-cap", "file scanner worker exceeded its memory cap");
     }, { intervalMs: runtime.memory?.intervalMs });
     const onAbort = () => terminate(abortError(runtime.signal?.reason));
     const consume = (chunk: string, bytes: number) => performanceSpans.sync("scanner.ipc-frame", () => {
@@ -258,12 +261,12 @@ function collectFileScanAttempt(
         try {
           parsed = performanceSpans.sync("scanner.ipc-decode", () => JSON.parse(raw), 0, Buffer.byteLength(raw));
         } catch {
-          fail("file scanner worker emitted invalid JSON");
+          fail("invalid-json", "file scanner worker emitted invalid JSON");
           return;
         }
         const message = workerMessage(parsed);
         if (!message) {
-          fail("file scanner worker emitted an invalid message");
+          fail("invalid-frame", "file scanner worker emitted an invalid message");
           return;
         }
         receivedFrame = true;
@@ -287,7 +290,7 @@ function collectFileScanAttempt(
       const bytes = Buffer.byteLength(chunk);
       outputBytes += bytes;
       if (outputBytes > FILE_SCAN_WORKER_OUTPUT_MAX_BYTES) {
-        fail("file scanner worker exceeded output limit");
+        fail("output-limit", "file scanner worker exceeded output limit");
         return;
       }
       consume(chunk, bytes);
@@ -317,8 +320,8 @@ function collectFileScanAttempt(
         finish(terminationError);
         return;
       }
-      overMemory ||= endedByKernel(code, signal);
       if (code !== 0 || !completed) {
+        metrics.failure = endedByKernel(code, signal) ? "memory-cap" : `exit-${signal ?? code ?? "unknown"}`;
         const detail = stderr.trim() || inputError?.message || "";
         // Retry only a bootstrap refusal before any resource was published.
         // A later failure may follow scanner effects and remains decisive.
@@ -353,6 +356,6 @@ function collectFileScanAttempt(
       listening = true;
       if (runtime.signal.aborted) onAbort();
     }
-    input.end(JSON.stringify({ type: "scan", options, lockWaitMs: Math.max(0, expiresAt - performance.now()) }));
+    input.end(JSON.stringify({ type: "scan", options, resource: !!onResourceSnapshot, lockWaitMs: Math.max(0, expiresAt - performance.now()) }));
   });
 }

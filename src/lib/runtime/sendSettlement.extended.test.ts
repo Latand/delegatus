@@ -58,6 +58,7 @@ type QueueEntry = import("./engineHost").QueueEntry;
 type DeliveryReceipt = import("./engineHost").DeliveryReceipt;
 type ViewerConversationId = `conversation_${string}`;
 
+// A sweep left running would read the next fixture's notice store with the old registry.
 let startupRegistry: AgentRegistry | undefined;
 async function bindStartupReader(registry: AgentRegistry, client: RuntimeHostClient): Promise<void> {
   startupRegistry = registry;
@@ -850,7 +851,7 @@ test("original-key recovery follows the journal winner while canonical evidence 
     });
     let mcpRegistry = active.registry;
     const mcp = viewerMcpRecoverableTools({ sendSettlementPorts: () => ({ registry: mcpRegistry, client: active.client }) } as never);
-    const mcpBinding = { toolName: "send_message", downstreamKey: binding.clientMessageId, target: { identity: binding.conversationId } } as never;
+    const mcpBinding = { toolName: "send_message", caller: { conversationId: null }, downstreamKey: binding.clientMessageId, target: { identity: binding.conversationId } } as never;
     expect(await mcp.send_message!.recover!(mcpBinding, { legacy: false })).toMatchObject({
       outcome: "settled", reason: "delivery-discarded", facts: { state: "failed", resend: "verify-first", duplicateRisk: true },
     });
@@ -897,7 +898,7 @@ test("original-key recovery keeps canonical delivery when acknowledgement won fi
     expect(sendReceiptFor(active.registry.readOnlySnapshot(), operationId)).toMatchObject({ state: "failed", reason: SEND_UNVERIFIED_REASON });
     let mcpRegistry = active.registry;
     const mcp = viewerMcpRecoverableTools({ sendSettlementPorts: () => ({ registry: mcpRegistry, client: active.client }) } as never);
-    const mcpBinding = { toolName: "send_message", downstreamKey: "ack-canonical-key", target: { identity: active.conversationId } } as never;
+    const mcpBinding = { toolName: "send_message", caller: { conversationId: null }, downstreamKey: "ack-canonical-key", target: { identity: active.conversationId } } as never;
     expect(await mcp.send_message!.recover!(mcpBinding, { legacy: false })).toMatchObject({
       outcome: "settled", facts: { state: "delivered", resend: "not-needed", duplicateRisk: false },
     });
@@ -936,7 +937,7 @@ test("original-key recovery cannot report canonical delivery when journal arbitr
     }
     const mcp = viewerMcpRecoverableTools({ sendSettlementPorts: () => ({ registry: active.registry, client: unavailable }) } as never);
     expect(await mcp.send_message!.recover!({
-      toolName: "send_message", downstreamKey: "unavailable-canonical-key", target: { identity: active.conversationId },
+      toolName: "send_message", caller: { conversationId: null }, downstreamKey: "unavailable-canonical-key", target: { identity: active.conversationId },
     } as never, { legacy: false })).toMatchObject({
       outcome: "settled", facts: { state: "failed", resend: "verify-first", duplicateRisk: true },
       reason: expect.stringContaining("current runtime answer could not be read"),
@@ -2395,6 +2396,7 @@ for (const failure of ["throw", "timeout"] as const) for (const recover of [fals
       await resolveSendReceipt(operationId, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
       const original = active.journal.operationResult(operationId);
       const snapshot = active.registry.deliverySnapshotForOperation(operationId);
+      expect(readSendFailureNotice(operationId)).toMatchObject({ state: "pending" });
       const modulePath = new URL("./sendFailureNotice.ts", import.meta.url).pathname;
       const registryPath = new URL("../agent/registry.ts", import.meta.url).pathname;
       // Each failure runs in a new process against the same two durable stores.

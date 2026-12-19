@@ -1,6 +1,6 @@
 import { gateToolingFiles } from "./gateTooling";
 import { platformLimitDiagnostic, platformLimitSeverity } from "./platformLimit";
-import { gateAdmissionInterpreter, gateAdmissionLauncherParent } from "./gateAdmissionLauncher";
+import { gateAdmissionInterpreter, gateAdmissionLauncherParent, resolveGateAdmissionBun } from "./gateAdmissionLauncher";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -419,29 +419,35 @@ export function resolveSignalTooling(cwd = process.cwd()): { launcher: string; g
 }
 
 /** Route Linux admission calls from older helper copies through the installed
- * detector. An explicit LLV_GATE_BUN stays a check input. The launcher's
- * default is local to its caller: the image selects bun-container, and a
- * bridged agent uses bun from the host PATH. */
+ * detector. Only wait and claim use that detector. Lease reuse and the
+ * remaining operations stay with the invoking wrapper's helper. */
 export function installedGateAdmissionEnv(source: Readonly<Partial<NodeJS.ProcessEnv>> = process.env, localDefault?: string): Record<string, string> {
   if (process.platform !== "linux") return {};
+  // Launch and publication can both apply this binding. Keep the original
+  // check input (including absence) portable across releases and Cloud.
+  const recorded = gateAdmissionInterpreter(source.LLV_GATE_BUN);
+  const nativeBun = recorded === undefined ? source.LLV_GATE_BUN || "" : recorded ?? "";
+  const launcherBun = resolveGateAdmissionBun(nativeBun || localDefault, source.PATH);
   try {
     const helper = path.join(path.dirname(resolveSignalTooling().gate), "cpu-admission.ts");
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-    // Launch and publication can both apply this binding. Rebind the helper
-    // while retaining the caller's original interpreter, or its absence.
-    const recorded = gateAdmissionInterpreter(source.LLV_GATE_BUN);
-    const nativeBun = recorded === undefined ? source.LLV_GATE_BUN || "" : recorded ?? "";
-    // The image's admission default belongs to the launcher. Only a caller's
-    // explicit check input is recorded for reuse and Cloud submission.
-    const launcherBun = nativeBun || localDefault;
     const body = Buffer.from(`#!/bin/bash
 set -eu
+if [[ "$0" -ef ${quote(launcherBun)} ]]; then
+  echo "gate-admission: Bun interpreter is the launcher itself" >&2
+  exit 126
+fi
+if [[ \${LLV_GATE_BUN_LAUNCH_PID:-} == "$$" ]]; then
+  echo "gate-admission: refusing to execute the Bun launcher recursively" >&2
+  exit 126
+fi
+export LLV_GATE_BUN_LAUNCH_PID=$$
 if [[ $# -ge 2 && \${1##*/} == cpu-admission.ts ]]; then
   case $2 in
     --wait|--claim) shift; set -- ${quote(helper)} "$@" ;;
   esac
 fi
-exec ${launcherBun ? quote(launcherBun) : "bun"} "$@"
+exec ${quote(launcherBun)} "$@"
 `);
     const home = source.HOME?.trim() || process.env.HOME || os.homedir();
     const directory = cacheSignalTooling(gateAdmissionLauncherParent(home), new Map([["bun", body], ["interpreter", Buffer.from(nativeBun)]]));
@@ -490,7 +496,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
     // Main's launch path: the engine under its memory and CPU wrapper only.
     const child = start(launch.command, launch.args, routedOptions);
     await (child as ChildProcess & { spawnReady?: Promise<void> }).spawnReady;
-    await retainStructuredSetupProcessOffLoop(child.pid);
+    await retainStructuredSetupProcessOffLoop(child.pid, scope);
     recordSignalBoundaryOff(child, prepared.off, "managed");
     return child;
   }
@@ -521,7 +527,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
       if (fs.existsSync(receipt)) {
         const parsed = readReceipt(receipt);
         if ("off" in parsed) {
-          await retainStructuredSetupProcessOffLoop(child.pid);
+          await retainStructuredSetupProcessOffLoop(child.pid, scope);
           recordSignalBoundaryOff(child, parsed.off, "managed");
           if (assertCurrent) {
             if (!parsed.execAck) throw new Error("agent signal sandbox unavailable: fallback exec acknowledgement is unavailable");
@@ -539,7 +545,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
           && (!launcher || processIdentityStatus(launcher) === "alive") && agentSignalDomainAlive(domain);
         if (!verifiedLaunch()) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         domains.set(child, domain);
-        await retainStructuredSetupProcessOffLoop(domain.native.pid);
+        await retainStructuredSetupProcessOffLoop(domain.native.pid, scope);
         if (!verifiedLaunch()) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         if (launcher) managedLaunchers.set(child, launcher);
         if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);

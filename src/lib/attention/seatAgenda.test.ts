@@ -129,6 +129,7 @@ test("each stopped merge's class gets its own step, and the line names the class
     mergeLane("moving", "main keeps moving"),
     mergeLane("red", 'check "build" failed'),
     mergeLane("slow", "checks did not finish in 90 min"),
+    mergeLane("named", "checks did not finish in 90 min: waiting for ci"),
     mergeLane("draft", "the PR is a draft"),
   ];
   const labels = new Map(seatAgendaAsks({ files: [], pipelines: lanes }, now, "project-a").map((item) => [item.id, item.label] as const));
@@ -138,7 +139,7 @@ test("each stopped merge's class gets its own step, and the line names the class
     expect(labels.get(id)).not.toContain("retry-merge");
   }
   for (const id of ["conflict", "moving"]) expect(labels.get(id)).toContain("merges current main into this branch, resolves the conflict and has one review of the resolution, then pipeline_action retry-merge");
-  for (const id of ["red", "slow"]) expect(labels.get(id)).toContain("pipeline_action retry-merge to re-read required checks");
+  for (const id of ["red", "slow", "named"]) expect(labels.get(id)).toContain("pipeline_action retry-merge to re-read required checks");
   expect(labels.get("draft")).toContain("repair it and pipeline_action retry-merge");
 });
 

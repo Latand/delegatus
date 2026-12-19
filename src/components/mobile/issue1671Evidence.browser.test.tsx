@@ -8826,6 +8826,108 @@ describe("Legatus screen on the phone", () => {
   }, 1_800_000);
 });
 
+describe("Legatus «Answered for you» on the phone", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 8, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&answered=<read>`
+   * at 390, 475 and 560 px, uk and en, light and dark: the list under the
+   * Legatus card, with one «Why» open, «Change» open under its row, «Change»
+   * gone to Legatus's chat, «It's mine» saved, and the empty, owner-only and
+   * failed reads. Readings: the state's defining text is whole on screen once
+   * scrolled to, every line is whole inside the column, and «Why», «It's mine»
+   * and «Change» are 44 px tall. Frames go to
+   * `$LLV_EVIDENCE_DIR/legatus-screen/answered/phone/` with `readings-phone.json`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Answered for you"
+   */
+  browserTest("«Answered for you» under the Legatus card, every state", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "answered", "phone");
+    const bundle = path.resolve(".artifacts/legatus-answered-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const first = "pr_00000000000000000000000000000006";
+    const second = "pr_00000000000000000000000000000005";
+    const states = [["list", "list"], ["why", "list"], ["change", "list"], ["change-other", "list"], ["change-other-comment", "list"], ["change-saved", "list"], ["chat", "list"], ["mine", "list"], ["empty", "empty"], ["owner-only", "owner-only"], ["failed", "failed"]] as const;
+    try {
+      for (const [state, read] of states) for (const width of [390, 475, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-answered-${state}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-GB" });
+        try {
+          const page = await context.newPage();
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.goto(`${server.base}?lang=${lang}&legatus=normal&answered=${read}&scenario=forms&forms=2`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector('[data-legatus-screen] [data-legatus-column] [data-decision-tab="answered"]', { timeout: 20_000 });
+          await page.locator('[data-legatus-column] [data-decision-tab="answered"]').evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.click('[data-legatus-column] [data-decision-tab="answered"]');
+          await page.waitForSelector("[data-decision-answered] [data-answered-list], [data-decision-answered] [data-answered-state]:not([data-answered-state=loading])", { timeout: 20_000 });
+          const row = (id: string, part: string) => `[data-answered-row="${id}"] ${part}`;
+          /* The list outgrows a screen: its newest row is what the plain list state shows. */
+          let defining = `[data-answered-row="${first}"]`;
+          let expected: string | null = null;
+          if (state === "why") { await page.click(row(second, "[data-answered-why-toggle]")); defining = row(second, "[data-answered-why]"); }
+          if (state === "change") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); defining = row(first, "[data-answered-amend-save]"); }
+          if (state === "change-other") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-other="q"]')); defining = row(first, "[data-answered-amend-hint]"); expected = translate(lang, "proto.q.otherNeedsComment"); }
+          if (state === "change-other-comment") {
+            await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-other="q"]'));
+            await page.fill(row(first, "[data-answered-amend-comment]"), lang === "uk" ? "Чекаємо вікно підтримки: ввечері команда вже поза зв'язком." : "We wait for the support window: the team is offline tonight.");
+            await page.waitForSelector(`${row(first, "[data-answered-amend-save]")}:not([disabled])`);
+            defining = row(first, "[data-answered-amend-comment]");
+          }
+          if (state === "change-saved") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-option="q:1"]')); await page.click(row(first, "[data-answered-amend-save]")); await page.waitForSelector(row(first, "[data-answered-current]")); defining = row(first, "[data-answered-current]"); }
+          if (state === "chat") { await page.click(row(second, "[data-answered-change]")); await page.waitForSelector(row(second, "[data-answered-note]")); defining = row(second, "[data-answered-note]"); expected = translate(lang, "decisions.answered.changeInChat"); }
+          if (state === "mine") { await page.click(row(first, "[data-answered-mine]")); await page.waitForSelector(row(first, "[data-answered-mine-saved]")); defining = row(first, "[data-answered-mine-saved]"); }
+          if (state === "empty") { defining = "[data-decision-answered-empty]"; expected = translate(lang, "decisions.answeredEmpty"); }
+          if (state === "owner-only") { defining = '[data-answered-state="owner-only"]'; expected = translate(lang, "decisions.answered.ownerOnly"); }
+          if (state === "failed") { defining = '[data-answered-state="failed"] p'; expected = translate(lang, "decisions.answered.failed"); }
+          await page.locator(`[data-decision-answered] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const region = document.querySelector<HTMLElement>("[data-decision-answered]")!;
+            const frame = region.getBoundingClientRect();
+            const target = region.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            const cut = [...region.querySelectorAll<HTMLElement>("p, span, time, button")].filter((node) => node.children.length === 0 && node.textContent?.trim())
+              .filter((node) => !(node.hasAttribute("data-answered-where") && node.getAttribute("title") === node.textContent))
+              .filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5))
+              .map((node) => node.textContent ?? "");
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= (bar?.bottom ?? 0) && box.bottom <= innerHeight),
+              rows: region.querySelectorAll("[data-answered-row]").length,
+              actions: [...region.querySelectorAll<HTMLElement>("[data-answered-why-toggle], [data-answered-mine], [data-answered-change]")].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut,
+            };
+          }, defining);
+          readings[name] = reading;
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on screen`);
+          if (expected !== null && reading.text !== expected) fail(`«${reading.text}», not «${expected}»`);
+          if (reading.actions.some((height) => height < 44)) fail(`a row action under 44 px ${JSON.stringify(reading.actions)}`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
 describe("agent memory isolation", () => {
   browserTest("memory Needs-you row names the stage and limit in en and uk", async () => {
     const out = path.resolve(".artifacts/agent-memory-phone");
@@ -16903,3 +17005,113 @@ describe("a closed conversation does not come back through Forward or a reload o
     } finally { await browser.close(); stop(); }
   }, 240_000);
 });
+
+/* #5088: the phone answers a lane's question on the task screen, under the stage
+   that asked it, over the same `resolve-decision` the seat's tool sends. A stale
+   revision is refused with a refresh; the accepted answer then says it waits for
+   its stage. */
+browserTest("lane question: the phone task screen asks it, refuses a stale revision with a refresh and shows the waiting answer", async () => {
+  const { base, stop } = await serveFixture();
+  const browser = await launchChromium().catch((error) => { stop(); throw error; });
+  const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "lane-question-phone");
+  fs.mkdirSync(out, { recursive: true });
+  type LaneHook = { evidence: { pipelinePatches: Array<Record<string, unknown>>; touchLaneBeforeNextPatch: string | null } };
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  try {
+    for (const viewport of [{ width: 390, height: 844 }, { width: 360, height: 740 }]) for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+      const key = `${viewport.width}-${lang}-${theme}`;
+      const context = await browser.newContext({ viewport, isMobile: true, hasTouch: true, colorScheme: theme });
+      try {
+        await context.addInitScript(([locale, scheme]) => { localStorage.setItem("llv_lang", locale!); localStorage.setItem("llv-theme", scheme!); }, [lang, theme]);
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        await page.goto(`${base}/?kanban=1&stage-agent=needs_decision#p=atlas`);
+        await page.locator('[data-phone-card="task:t-data"]').waitFor();
+        await page.locator('[data-phone-card="task:t-data"]').click({ position: { x: 60, y: 20 } });
+        const lane = '[data-phone-task-lane="lane-decision"]';
+        const form = page.locator(`${lane} [data-lane-question]`);
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
+        await form.scrollIntoViewIfNeeded();
+        /* One status line states the stop, then the stage's question once, in the form; the form fits the screen. */
+        const asked = await form.evaluate((element) => {
+          const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+          const text = element.querySelector<HTMLElement>("[data-lane-question-text]");
+          const box = element.getBoundingClientRect();
+          const send = element.querySelector<HTMLElement>("[data-lane-question-send]")!.getBoundingClientRect();
+          return { status: status.innerText, title: status.title,
+            statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+            statusFirst: Boolean(text && status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
+            inside: box.left >= -0.5 && box.right <= innerWidth + 0.5, sendHeight: Math.round(send.height) };
+        });
+        const questions = page.locator(`${lane} [data-stage-question="design"]`);
+        if (await questions.count() !== 1 || await form.locator('[data-stage-question="design"]').count() !== 1) failures.push(`${key} the stage's question is not shown once, in the form`);
+        if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+        if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
+        if (asked.title !== translate(lang, "laneQuestion.tooltip", { id: "design", attempt: 2 })) failures.push(`${key} tooltip «${asked.title}»`);
+        if (!asked.inside) failures.push(`${key} the form leaves the screen`);
+        if (asked.sendHeight < 44) failures.push(`${key} the answer button is ${asked.sendHeight} px tall`);
+        /* The screen's head names the answer the lane waits on, never «no reason given»; the question stands bare. */
+        const headOf = () => page.locator("[data-phone-task-body]").evaluate((body) => {
+          const state = body.querySelector<HTMLElement>(".card-state");
+          const motion = body.querySelector<HTMLElement>(".motion-line");
+          return { owner: state?.dataset.cardState ?? null, words: state?.querySelector<HTMLElement>(".card-state-words")?.innerText ?? motion?.innerText ?? "" };
+        });
+        const head = await headOf();
+        if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain")) || head.words.includes(translate(lang, "kanban.steps.defaultReason.stopped"))) failures.push(`${key} question head «${head.words}» (${head.owner})`);
+        const boxed = await form.locator("[data-lane-question-text]").evaluate((text) => {
+          const style = getComputedStyle(text);
+          return parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor);
+        });
+        if (boxed) failures.push(`${key} the question is drawn as a box`);
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-1-head.png`) });
+        await form.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
+
+        const words = lang === "uk" ? "Компактне компонування." : "The compact layout.";
+        await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-decision"; });
+        await form.locator("[data-lane-question-field]").fill(words);
+        await form.locator("[data-lane-question-send]").click();
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="stale"]`, { timeout: 10_000 });
+        const staleNote = await form.locator("[data-lane-question-note]").innerText();
+        if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
+        await form.locator("[data-lane-question-refresh]").scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
+        await form.locator("[data-lane-question-refresh]").click();
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
+        if (await form.locator("[data-lane-question-field]").inputValue() !== words) failures.push(`${key} the refresh lost the typed answer`);
+        await form.locator("[data-lane-question-send]").click();
+        const delivery = page.locator(`${lane} [data-lane-answer-delivery="waiting"]`);
+        await delivery.waitFor({ timeout: 10_000 });
+        await delivery.scrollIntoViewIfNeeded();
+        const writes = (await page.evaluate(() => (window as unknown as LaneHook).evidence.pipelinePatches)).filter((patch) => patch.id === "lane-decision");
+        const revision = (n: number) => n.toString(16).padStart(64, "0");
+        if (writes.length !== 2) failures.push(`${key} ${writes.length} writes`);
+        for (const [index, body] of writes.entries()) {
+          if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "design" || body.expectedAttempt !== 2 || body.expectedRevision !== revision(index + 1)) failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
+        }
+        if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+        /* While the answer waits for its launch, nothing beside it says the stage runs: the row reads waiting and the line sits in its body. */
+        const stageRow = await page.locator(`${lane} li[data-stage="design"]`).evaluate((row, words) => ({
+          state: row.getAttribute("data-stage-state"), text: (row as HTMLElement).innerText,
+          running: (row as HTMLElement).innerText.toLocaleLowerCase().includes(words.toLocaleLowerCase()),
+          deliveryInside: row.querySelector('[data-lane-answer-delivery="waiting"]') !== null,
+        }), translate(lang, "kanban.graphState.running"));
+        if (stageRow.state !== "pending" || stageRow.running || !stageRow.deliveryInside) failures.push(`${key} the waiting stage reads ${JSON.stringify(stageRow)}`);
+        if (await page.locator(`${lane} [data-lane-answer-delivery]`).count() !== 1) failures.push(`${key} the delivery is said more than once`);
+        /* The head says the answer waits for its launch, as the row does: no working word. */
+        const waitingHead = await headOf();
+        if (waitingHead.owner !== "waiting" || waitingHead.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Design" })) failures.push(`${key} delivery head «${waitingHead.words}» (${waitingHead.owner})`);
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery-head.png`) });
+        readings.push({ key, status: asked.status, head: head.words, waitingHead: waitingHead.words, staleNote, delivery: await delivery.innerText(), writes: writes.length, stageRow });
+        if (errors.length) failures.push(`${key} page errors: ${errors.join("; ")}`);
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+  } finally { await browser.close(); stop(); }
+  expect(failures).toEqual([]);
+}, 600_000);

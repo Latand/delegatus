@@ -324,8 +324,8 @@ export class StructuredRecoverySynchronizingError extends Error {
 }
 
 /** The host's recorded owner process is gone while its engine still has work
-    in flight; recovery stops it once the grace ends. The
-    caller keeps its message held and asks again. */
+    in flight. A seat waits for a verified boundary or engine exit. Other
+    orphans get a bounded grace. The caller holds its message and retries. */
 export class StructuredOrphanGraceError extends Error {
   constructor(detail: string) {
     super(detail);
@@ -794,8 +794,8 @@ async function recoverCandidate(
     /* A live engine whose recorded owner process is gone, typically one
        that outlived a release handover. A Codex socket that could be reconnected was reconnected above;
        anything else is stopped through the identity-fenced orphan ladder, after
-       a bounded grace when it still has work in flight, and then resumed
-       below. A host whose owner may still run never reaches this. */
+       checking for surviving seat work or an ordinary orphan's grace.
+       A host whose owner may still run never reaches this. */
     if (current.ownerOrphaned && !ownership) {
       request.admissionGuard?.();
       const operationAdmittedAt = request.operationId ? registry.deliveryAdmissionAtForOperation(request.operationId) : null;

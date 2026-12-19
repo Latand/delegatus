@@ -1,5 +1,6 @@
 import { processIdentityStatus } from "@/lib/processIdentity";
 import {
+  compareDeliveryAdmission,
   conversationIdsResolvingTo,
   resumeSetupCustody,
   pendingResumeSetupReason,
@@ -17,6 +18,7 @@ import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { livenessProbe, receiptProcessEvidence } from "@/lib/agent/accountLiveness";
 import { registryHostEvidence } from "@/lib/lifecycle/owners";
 import { ORPHANED_HOST_REASON, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
+import { registryOpenDeliveryKeys } from "@/lib/agent/sqliteRegistryStore";
 
 const OPEN_RECEIPTS = new Set(["starting", "pane-bound", "host-verified", "prompt-delivered", "path-pending"]);
 
@@ -40,6 +42,20 @@ export type ConversationDeliverabilityCondition =
   | "superseded"
   | "unknown";
 
+/** What the delivery queue holds for the conversation, from the same durable
+    record. A host can be deliverable while accepted sends still wait: a send
+    left assigned and never claimed holds every later send's claim. */
+export interface ConversationDeliveryQueue {
+  /** Accepted sends not yet settled. */
+  open: number;
+  /** Of those, assigned and waiting for a delivery attempt to claim them. */
+  awaitingClaim: number;
+  /** The earliest assigned send; later sends are claimed only after it. */
+  headOperationId: string | null;
+  /** When that send was accepted. */
+  headAcceptedAt: string | null;
+}
+
 interface ConversationDeliverabilityRecord {
   conversationId: string | null;
   transcriptPath: string | null;
@@ -49,6 +65,8 @@ interface ConversationDeliverabilityRecord {
   processRecorded: boolean;
   reason: string;
   successorConversationId?: string;
+  /** Present when the conversation has accepted sends that are not settled. */
+  queue?: ConversationDeliveryQueue;
 }
 
 export type ConversationDeliverability = ConversationDeliverabilityRecord & (
@@ -64,6 +82,43 @@ export type ConversationDeliverability = ConversationDeliverabilityRecord & (
 export interface ConversationDeliverabilityTarget {
   conversationId?: string | null;
   transcriptPath?: string | null;
+}
+
+/** The host's deliverability together with what its delivery queue holds,
+    read from the same snapshot, for a caller deciding whether to send again. */
+export async function conversationDeliverabilityWithQueue(
+  snapshot: RegistryFile,
+  target: ConversationDeliverabilityTarget,
+): Promise<ConversationDeliverability> {
+  const result = await conversationDeliverabilityFromRecord(snapshot, target);
+  if (!result.conversationId) return result;
+  const queue = conversationDeliveryQueue(snapshot, result.conversationId);
+  if (!queue) return result;
+  const waiting = queue.awaitingClaim > 0 && queue.headAcceptedAt
+    ? `; ${queue.awaitingClaim} accepted send(s) wait for a claim behind ${queue.headOperationId}, accepted at ${queue.headAcceptedAt}`
+    : "";
+  return { ...result, reason: `${result.reason}${waiting}`, queue };
+}
+
+const QUEUE_PAGE = 256;
+
+/** Open admissions across the conversation's aliases. Bounded to one page per
+    identity; a count at the bound means at least that many. */
+export function conversationDeliveryQueue(snapshot: RegistryFile, conversationId: string): ConversationDeliveryQueue | null {
+  const identities = conversationIdsResolvingTo(snapshot, conversationId as `conversation_${string}`);
+  const rows = [...new Set(identities.flatMap(identity =>
+    registryOpenDeliveryKeys(snapshot, identity, ["held", "assigned", "delivery-uncertain"], "", QUEUE_PAGE)))]
+    .map(key => snapshot.heldDeliveries[key])
+    .filter((row): row is NonNullable<typeof row> => Boolean(row));
+  if (!rows.length) return null;
+  const assigned = rows.filter(row => row.state === "assigned").sort(compareDeliveryAdmission);
+  const head = assigned[0] ?? null;
+  return {
+    open: rows.length,
+    awaitingClaim: assigned.length,
+    headOperationId: head?.command.operationId ?? null,
+    headAcceptedAt: head?.createdAt ?? null,
+  };
 }
 
 /**

@@ -39,12 +39,33 @@
  *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
  *                         are still kept and only beyond the list's bound
  *                         (default 0: all of them are no longer kept)
+ *   &alarmDelivery=1      with `alarm=recovered`: the review lists five rows whose
+ *                         operator messages carry their delivery evidence
+ *                         (accepted, unknown, confirmed, lost) beside an agent's
+ *                         row, and counts the two still unconfirmed
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
+ *   &autonomy=            with `legatus=`: the installation switch the «How far Legatus
+ *                         decides alone» block reads (`GET /api/operator/settings`):
+ *                         `on`, `off` or `unread` (the read fails). Absent, the route
+ *                         is not answered, as before
+ *   &issuePolicy=         with `autonomy=on`: the issue-report policy (#4739), `on`,
+ *                         `off` (default) or `unread`
+ *   &answers=N            with `autonomy=`: N synthetic answers in Legatus's own log
+ *                         (`GET /api/legatus/decisions`, 100 to a page; default 7;
+ *                         `denied` answers 403, `unread` fails the read)
  *   &legatusSurface=      one surface of Legatus alone, beside the project's own:
  *                         `dock` the orchestrator dock, `feed` two messages another
  *                         conversation received, from Legatus and from an orchestrator
+ *   &answered=list|empty|owner-only|failed|long
+ *                         with `legatus=`: what «Answered for you» reads (slice 8):
+ *                         seven decisions Legatus took (two after the deadline,
+ *                         two without a memory line, one citing a retired rule,
+ *                         one changed by the operator, one already the
+ *                         operator's), none, the owner-only refusal,
+ *                         a failed read, or `list` with a long card title and an
+ *                         older page
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -553,6 +574,50 @@ const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, stat
   project, conversationId: null, path: null, engine, model: engine === "codex" ? "gpt-6.2-sol" : "claude-opus-5-5", remote: true,
   machine: REMOTE_MACHINES[machine].label, install: REMOTE_MACHINES[machine].install, state, url: REMOTE_MACHINES[machine].url, at: (now - ago) * 1_000,
 });
+/* ── &answered= (docs/design/legatus/build-plan.md, slice 8): what «Answered for you» reads. ── */
+const ANSWERED = params.get("answered");
+const answeredId = (n: number) => `pr_${n.toString(16).padStart(32, "0")}`;
+/* The answers «Change» offers on the newest row's form. */
+const answeredOptions = () => [{ label: say("Сьогодні ввечері", "Tonight"), recommended: true }, { label: say("Завтра вранці", "Tomorrow morning") }, { label: say("Після вихідних", "After the weekend") }];
+/* The operator's saved revision, which the log's next read reports as that row's current choice. */
+let answeredChange: { reviewId: string; current: unknown } | null = null;
+function answeredRows() {
+  const legatus = { kind: "legatus", conversationId: "conversation_legatus" };
+  const row = (n: number, ago: number, project: string, taskTitle: string | null, subject: string, labels: string[], over: Record<string, unknown> = {}) => ({
+    id: answeredId(n), reviewId: answeredId(n), at: iso(ago), project, taskId: taskTitle ? `task-answered-${n}` : null, ...(taskTitle ? { taskTitle } : {}),
+    subject, decidedBy: legatus, chosen: [{ questionId: "q", question: subject, labels, recommended: true }], ...over,
+  });
+  const rows = [
+    row(6, 12 * MIN, KEYS.shop, say("Перенести оплату на новий шлюз", "Move checkout to the new gateway"), say("Коли вмикати новий шлюз?", "When should the new gateway go live?"), [say("Сьогодні ввечері", "Tonight")],
+      { afterDeadline: true, decidedBy: { ...legatus, via: "deadline" } }),
+    row(5, 55 * MIN, KEYS.delegatus, null, say("Злити два лейни підряд?", "Merge two lanes in a row?"), [say("Так, по черзі", "Yes, one after the other")],
+      { rule: { id: "r_fixture_1", text: say("Зливати зелені пакети без окремого питання.", "Merge green batches without a separate question."), at: iso(9 * 24 * 60 * MIN), state: "active" } }),
+    row(4, 3 * 60 * MIN, KEYS.bot, say("Відповіді бота в групах", "Bot replies in groups"), say("Де бот відповідає?", "Where does the bot answer?"), [say("Лише в особистих", "Direct messages only")],
+      { current: { author: "operator", at: iso(2 * 60 * MIN), chosen: [{ questionId: "q", labels: [say("Усюди", "Everywhere")] }] },
+        rule: { id: "r_fixture_3", text: say("Бот мовчить у групах без згадки.", "The bot stays quiet in groups unless mentioned."), at: iso(20 * 24 * 60 * MIN), state: "active" } }),
+    row(3, 26 * 60 * MIN, KEYS.shop, say("Нічний деплой", "Night deploy"), say("Тримати нічний деплой?", "Hold the night deploy?"), [say("Тримати", "Hold")],
+      { afterDeadline: true, decidedBy: { ...legatus, via: "deadline" }, chosen: [{ questionId: "q", question: "", labels: [say("Тримати", "Hold")], recommended: false }] }),
+    row(2, 2 * 24 * 60 * MIN, KEYS.delegatus, say("Оновлення залежностей", "Dependency updates"), say("Які поверхні перевіряти?", "Which surfaces to check?"), [say("Комп’ютер", "Desktop"), say("Телефон", "Phone")],
+      { mine: { at: iso(30 * 60 * MIN), by: { kind: "operator" } },
+        rule: { id: "r_fixture_4", text: say("Залежності перевіряти на обох поверхнях.", "Check dependency updates on both surfaces."), at: iso(14 * 24 * 60 * MIN), state: "active" } }),
+    row(1, 4 * 24 * 60 * MIN, KEYS.bot, say("Ротація ключів API для бота та адмін-панелі з новим сховищем секретів", "Rotate the API keys for the bot and the admin panel into the new secret store"),
+      say("Ротувати ключі зараз чи після релізу?", "Rotate the keys now or after the release?"), [say("Після релізу", "After the release")],
+      { rule: { id: "r_fixture_2", text: say("Не чіпати секрети під час релізу.", "Leave secrets alone during a release."), at: iso(40 * 24 * 60 * MIN), state: "archived" } }),
+    row(0, 6 * 24 * 60 * MIN, KEYS.shop, say("Знижки до свят", "Holiday discounts"), say("Яку знижку показати?", "Which discount to show?"), [say("10 %", "10 %")],
+      { rule: { id: "r_fixture_5", text: say("Знижки не вищі за 10 % без власника.", "No discount above 10 % without the owner."), at: iso(30 * 24 * 60 * MIN), state: "active" } }),
+  ];
+  return rows.map((entry) => entry.reviewId === answeredChange?.reviewId ? { ...entry, current: answeredChange.current } : entry);
+}
+function answeredPage(before: string | null): { status: number; body: unknown } {
+  if (ANSWERED === "owner-only") return { status: 403, body: { error: "operator_only", message: "only the operator may read Legatus decisions" } };
+  if (ANSWERED === "failed") return { status: 503, body: { error: "unavailable" } };
+  if (ANSWERED === "empty") return { status: 200, body: { decisions: [], nextBefore: null } };
+  const rows = answeredRows();
+  if (ANSWERED === "long") return before ? { status: 200, body: { decisions: rows.slice(4), nextBefore: null } }
+    : { status: 200, body: { decisions: rows.slice(0, 4), nextBefore: `${rows[3]!.at}/${rows[3]!.reviewId}` } };
+  return { status: 200, body: { decisions: rows, nextBefore: null } };
+}
+
 /* ?legatus=order: eight seats on this machine and one on a linked one, to show the grid's order. Minutes
    between wakes (null: the tick is off) and when each last worked, in minutes ago. Two seats share
    five minutes, three have the tick off, and the remote seat publishes only its activity. */
@@ -827,6 +892,7 @@ const ALARM = params.get("alarm");
 const ALARM_SEAT = params.get("alarmSeat");
 const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
 const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
+const ALARM_DELIVERY = params.get("alarmDelivery") === "1";
 const fixtureWrites: Array<{ method: string; path: string }> = [];
 (window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
 /* The standing recovery alarm the seat read carries, as the server builds it. */
@@ -860,8 +926,66 @@ function unconfirmedFor(project: string) {
     operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
     text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
   }));
+  if (ALARM_DELIVERY) {
+    /* One operator row per delivery state the server reports, oldest first, around an agent's row. */
+    const states = [
+      { ago: 41 * MIN, delivery: { state: "accepted", wait: "awaiting-turn" }, uk: "Додай у звіт посилання на PR.", en: "Add the PR link to the report." },
+      { ago: 24 * MIN, sender: UNCONFIRMED_SAMPLES[1]!.sender, images: 1, uk: UNCONFIRMED_SAMPLES[1]!.uk, en: UNCONFIRMED_SAMPLES[1]!.en },
+      { ago: 19 * MIN, delivery: { state: "unknown" }, uk: UNCONFIRMED_SAMPLES[0]!.uk, en: UNCONFIRMED_SAMPLES[0]!.en },
+      { ago: 15 * MIN, delivery: { state: "confirmed", proof: "codex-queue" }, uk: UNCONFIRMED_SAMPLES[2]!.uk, en: UNCONFIRMED_SAMPLES[2]!.en },
+      { ago: 9 * MIN, delivery: { state: "lost", proof: "rejected" }, uk: "Запусти рев’ю ще раз.", en: "Run the review again." },
+    ];
+    const listed = states.map((sample, index) => ({
+      operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender ?? { kind: "operator" },
+      text: say(sample.uk, sample.en), images: sample.images ?? 0, settled: true, ...(sample.delivery ? { delivery: sample.delivery } : {}),
+    }));
+    return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total: listed.length, rows: listed, notListed: 0, notKept: 0,
+      unconfirmedListed: listed.filter(row => !row.delivery || row.delivery.state === "unknown").length };
+  }
   const notListed = Math.min(ALARM_BEYOND, total - rows.length);
   return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
+}
+/* ── ?autonomy=on|off|unread (the «How far Legatus decides alone» block) ──
+   Synthetic forms only: the log's rows are generated from a fixed list, newest
+   first, one every 37 minutes, with a cursor in the log's own `at/reviewId`
+   shape, so a count walks the same pages it walks against the server. */
+const AUTONOMY = params.get("autonomy");
+const ISSUE_POLICY = params.get("issuePolicy") ?? "off";
+const ANSWERS_PARAM = params.get("answers") ?? "7";
+const ANSWER_COUNT = /^\d+$/.test(ANSWERS_PARAM) ? Number(ANSWERS_PARAM) : 0;
+const ANSWER_FORMS = [
+  { project: KEYS.shop, uk: "Який кеш обрати для каталогу?", en: "Which cache should the catalog use?", options: [["Redis", "Redis"], ["У пам’яті", "In memory"]] },
+  { project: D, uk: "Злити лейни підряд чи по одному?", en: "Merge the lanes in a row or one at a time?", options: [["По одному", "One at a time"], ["Підряд", "In a row"]] },
+  { project: KEYS.bot, uk: "Повторити невдалу розсилку зараз чи вранці?", en: "Retry the failed broadcast now or in the morning?", options: [["Зараз", "Now"], ["Вранці", "In the morning"]] },
+  /* A question that wraps over several lines wherever it is drawn. */
+  { project: KEYS.shop, uk: "Перенести нічне перевбудовування пошукового індексу каталогу на ранок, коли навантаження нижче, чи лишити його вночі разом із резервними копіями й розсилкою дайджесту?",
+    en: "Move the nightly rebuild of the catalog's search index to the morning, when the load is lower, or keep it at night together with the backups and the digest broadcast?",
+    options: [["На ранок", "To the morning"], ["Лишити вночі", "Keep it at night"]] },
+] as const;
+const answerRow = (index: number) => {
+  const form = ANSWER_FORMS[index % ANSWER_FORMS.length]!;
+  const reviewId = `pr_${(index + 1).toString(16).padStart(32, "0")}`;
+  const pick = (index % 2) as 0 | 1;
+  const [ukLabel, enLabel] = form.options[pick];
+  const chosen = [{ questionId: "q1", question: say(form.uk, form.en), labels: [say(ukLabel, enLabel)] }];
+  /* Every fourth form held a second question. */
+  if (index % 4 === 3) chosen.push({ questionId: "q2", question: say("Чи потрібне ревʼю?", "Is a review needed?"), labels: [say("Так", "Yes")] });
+  return { id: reviewId, reviewId, at: iso((index + 1) * 37 * MIN), project: form.project, taskId: null, subject: say(form.uk, form.en),
+    decidedBy: { kind: "legatus", conversationId: legatusSeat ? idOf(legatusSeat) : "conversation_legatus-fixture" }, chosen };
+};
+function answersPage(limit: number, before: string | null) {
+  const start = before ? Number.parseInt(before.split("/pr_")[1] ?? "", 16) : 0;
+  const end = Math.min(ANSWER_COUNT, start + limit);
+  const rows = Array.from({ length: Math.max(0, end - start) }, (_, offset) => answerRow(start + offset));
+  const last = rows[rows.length - 1];
+  return { decisions: rows, nextBefore: end < ANSWER_COUNT && last ? `${last.at}/${last.reviewId}` : null };
+}
+function settingsRead() {
+  return {
+    ok: true, locale: { value: LANG, source: "chosen", changedAt: iso(86_400) }, timeZone: { value: Intl.DateTimeFormat().resolvedOptions().timeZone, changedAt: iso(86_400) },
+    commitAttribution: null, diskCleaner: null,
+    legatus: AUTONOMY === "on" ? { enabled: true, changedAt: iso(3_600), changedBy: { kind: "operator" } } : null,
+  };
 }
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
@@ -933,6 +1057,18 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({ project: LEGATUS_KEY, designated: true, conversationId: idOf(legatusSeat), predecessorConversationId: null, engine: "codex", model: "gpt-6.2-sol", effort: "low", accountId: "main", cwd: null,
       context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
   }
+  if (LEGATUS_STATE && AUTONOMY && method === "GET") {
+    if (url.pathname === "/api/operator/settings") return AUTONOMY === "unread" ? json({ error: "unavailable" }, 500) : json(settingsRead());
+    if (url.pathname === "/api/operator/settings/issue-report-policy") {
+      return ISSUE_POLICY === "unread" ? json({ error: "unavailable" }, 500)
+        : json({ policy: ISSUE_POLICY === "on" ? { operatorProof: true, enabled: true, changedAt: iso(7_200), changedBy: { kind: "operator" }, revision: "fixture-policy" } : null });
+    }
+    if (url.pathname === "/api/legatus/decisions") {
+      if (ANSWERS_PARAM === "denied") return json({ error: "operator_only" }, 403);
+      if (ANSWERS_PARAM === "unread") return json({ error: "unavailable" }, 500);
+      return json(answersPage(Number(url.searchParams.get("limit") ?? 50), url.searchParams.get("before")));
+    }
+  }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   /* An answer, as the server takes it: the form leaves the waiting list, and the answer is the project's next read. */
   if (STOPS && url.pathname === "/api/projects/decisions" && method === "POST") {
@@ -940,6 +1076,30 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const at = seatDecisions.findIndex((notice) => notice.reviewId === body.reviewId);
     if (at >= 0) seatDecisions.splice(at, 1);
     return json({ project: body.project, decisions: legatusDecisions(body.project), secretRequests });
+  }
+  if (LEGATUS_STATE && url.pathname === "/api/legatus/decisions" && method === "GET") {
+    const page = answeredPage(url.searchParams.get("before"));
+    return json(page.body, page.status);
+  }
+  if (LEGATUS_STATE && /^\/api\/legatus\/decisions\/pr_[0-9a-f]{32}\/mine$/.test(url.pathname) && method === "POST") {
+    return json({ id: url.pathname.split("/")[4], decidedBy: { kind: "legatus", conversationId: "conversation_legatus" }, mine: { at: new Date(now * 1_000).toISOString(), by: { kind: "operator" } } });
+  }
+  /* «Change» in «Answered for you»: the newest decision's form opens under its row; any other has left (a draft in Legatus's chat). */
+  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "GET" && url.searchParams.get("review")) {
+    const project = url.searchParams.get("project");
+    const subject = say("Коли вмикати новий шлюз?", "When should the new gateway go live?");
+    return json({ project, decisions: [], round: url.searchParams.get("review") !== answeredId(6) ? null : {
+      id: answeredId(6), taskId: "task-answered-6", project, title: subject, variants: [], createdAt: iso(70 * MIN), source: { conversationId: "conversation_legatus" },
+      questions: [{ id: "q", text: subject, other: true, options: answeredOptions() }],
+      decision: { chosen: [], comment: "", at: iso(12 * MIN), answers: [{ questionId: "q", options: [0] }], delivery: { state: "sent", retryable: false } },
+    } });
+  }
+  /* «Save change» there is accepted as the server accepts the operator's revision. */
+  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "POST") {
+    const body = JSON.parse(String(init?.body)) as { reviewId: string; answers: Array<{ questionId: string; options: number[] }> };
+    answeredChange = { reviewId: body.reviewId, current: { author: "operator", at: new Date(now * 1_000).toISOString(),
+      chosen: body.answers.map((answer) => ({ questionId: answer.questionId, labels: answer.options.flatMap((index) => answeredOptions()[index]?.label ?? []) })) } };
+    return json({ project: LEGATUS_KEY, decisions: [] });
   }
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
