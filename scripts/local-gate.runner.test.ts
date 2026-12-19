@@ -256,7 +256,7 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   // Platform tests run the same comparator against the same base; the backend
   // probe and the audit tests name no base and get none.
   const linux = dgRunRoute("Linux tests", tests(18), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
-  expect(linux.slice(0, linux.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-tests", "--base", base, "--report", "/sandbox/report.json"]);
+  expect(linux.slice(0, linux.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-tests", "--base", base, "--carry-green", "--report", "/sandbox/report.json"]);
   const backend = dgRunRoute("Linux backend", ["bun", "scripts/verify-platform-backend.ts", "--expect", "linux"], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
   expect(backend.slice(0, backend.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-backend", "--light", "--report", "/sandbox/report.json"]);
   const audit = dgRunRoute("audit retry tests", ["bun", "test", "./scripts/audit-with-retry.test.ts", "./scripts/supply-chain-check.test.ts"], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
@@ -724,3 +724,50 @@ test("steps the test machine runs take no local test runner slot, so a routed co
   // Run here, the same two share the one local slot and the comparator gives up.
   expect(await judgeSlots(false)).toBeInstanceOf(Error);
 }, 60_000);
+
+// A job on the test machine starts from an empty checkout and cache, so a
+// publication retry used to run every touched-test file again. With
+// --carry-green the wrapper keeps the comparator's green head records here,
+// under the captured tree, and sends them with the next job of that tree; a
+// new tree starts empty. Here the "comparator" prints one record for the lane's
+// test and reports what the job received.
+test("the comparator's green head files carry from one test machine job to the next job of the same tree, and only there", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-carry-")); roots.push(dir);
+  const { repo } = fixture(dir);
+  const bin = path.join(dir, "remote-bin"), dgRun = path.join(dir, "dg-run"), calls = path.join(dir, "calls.log"), wrapper = path.join(dir, "entry.ts");
+  mkdirSync(bin);
+  writeFileSync(dgRun, STUB_DG_RUN); chmodSync(dgRun, 0o755);
+  writeFileSync(path.join(bin, "bun"), STUB_BUN); chmodSync(path.join(bin, "bun"), 0o755);
+  writeFileSync(wrapper, entry(calls)); writeFileSync(calls, "");
+  const record = JSON.stringify({ key: "comparator-key", run: { failures: [], passed: [{ file: "lane.test.ts", suite: "", name: "x", kind: "test" }], elapsedMs: 5, completed: ["lane.test.ts"] } });
+  const script = `printf 'received out=%s in=%s\\n' "\${LLV_GATE_HEAD_CARRY_OUT:-none}" "$(cat "\${LLV_GATE_HEAD_CARRY_IN:-/dev/null}")"
+printf '%s\\n' ${JSON.stringify(`touched-tests: carry green head file ${record}`)}`;
+  const job = () => {
+    const result = spawnSync(process.execPath, [wrapper, "--dg-run", dgRun, "--project", "gate-lane-touched-tests", "--carry-green", "--pauses", "0,0",
+      "--report", path.join(dir, "report.json"), "--", "/bin/sh", "-c", script, "check", "./lane.test.ts"],
+    { cwd: repo, encoding: "utf8", env: { ...process.env, STUB_DG_MODE: "remote", STUB_DG_CALLS: calls, STUB_REMOTE_BIN: bin, STUB_PRIVACY: "pass", LLV_GATE_RUNNER: "off" } });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    return result;
+  };
+  const first = job();
+  expect(first.stdout).toContain("received out=1 in=\n");
+  expect(first.stdout).toContain("touched-tests: kept green head file lane.test.ts for a retry of this tree\n");
+  expect(first.stdout).not.toContain("carry green head file");
+  const second = job();
+  expect(JSON.parse(/received out=1 in=(.*)\n/.exec(second.stdout)![1]!)).toEqual([JSON.parse(record)]);
+  expect(second.stderr).toContain("sending 1 green head file an earlier test machine job finished for this tree");
+  // The same record again is no progress.
+  expect(second.stdout).not.toContain("kept green head file");
+  writeFileSync(path.join(repo, "a.txt"), "changed lane\n");
+  git(repo, "commit", "-q", "-am", "another head");
+  const changed = job();
+  expect(changed.stdout).toContain("received out=1 in=\n");
+  expect(changed.stdout).toContain("touched-tests: kept green head file lane.test.ts for a retry of this tree\n");
+}, 60_000);
+
+test("only the comparator steps carry green head files to the test machine", () => {
+  const route = (step: string) => dgRunRoute(step, ["bun", "scripts/local-gate-tests.ts", "--base", "b", "./a.test.ts"], { TMPDIR: "/t" }, {},
+    { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "dg-run", report: "r.json" }, "wrapper.ts")!.command;
+  for (const step of ["touched tests", "Linux tests"]) expect(route(step)).toContain("--carry-green");
+  for (const step of ["types", "eslint", "audit retry tests"]) expect(route(step)).not.toContain("--carry-green");
+});

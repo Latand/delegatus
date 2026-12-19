@@ -147,8 +147,10 @@ Privacy and isolated checks run concurrently
 and use the same publication budget as the pipeline's publisher: changes to
 the pipeline engine source/test family, `git.ts` or `parkedPublication.test.ts`
 get 25 minutes for the push, including one minute for the pack. Runtime inputs
-get 30 minutes and ordinary changes get 15. The publisher raises the budget to
-45 minutes on retries of a comparator-backed head after a recorded deadline.
+get 30 minutes and ordinary changes get 15. A change of more than 30 source
+and test files gets the comparator's larger phase allowance, at most 45
+minutes. The publisher raises the budget to 45 minutes on retries of any head
+after a recorded deadline.
 An explicit caller deadline remains authoritative. The shared rule is
 `src/lib/pipelines/gateBudget.ts`. Both must pass; a refusal or
 timeout stops the peer and waits for owned process cleanup. Privacy retains its
@@ -163,10 +165,15 @@ settings (`pipelinePublicationHookEnv`): on 2026-10-04 the Viewer's `LLV_LANG`
 reached a CLI test through the hook and parked five lanes that had changed
 nothing. A publication stopped only by an execution deadline retries after 1,
 5 and 15 minutes, then parks after those three retries with the cause on its
-first line. CPU admission waits do not spend the check budget, including the
+first line. A deadline retry whose hook kept new green test files
+(`touched-tests: kept green head file`) resumes from them and is not counted,
+for up to eight such retries of one head. CPU admission waits do not spend the check budget, including the
 handoff into the admitted hook process. A named failing assertion, another
 failed check or failed cleanup keeps the refusal decisive. Comparator budget
-exhaustion retains green file checkpoints for automatic retries, and a
+exhaustion retains green file checkpoints for automatic retries, on the test
+machine too: its jobs start empty, so `scripts/dg-run-step.ts --carry-green`
+keeps the comparator's green head files here and sends them with the next job
+of the same tree (`docs/design/gate-test-checkpoints.md`). A
 privacy report containing only `configuration_error` retries as an interruption
 when changed paths are known and exclude `scripts/privacy-*` and
 `scripts/generate-privacy-*`. A refused
