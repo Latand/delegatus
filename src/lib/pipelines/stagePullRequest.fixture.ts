@@ -9,9 +9,10 @@ const REMOTE = "https://github.com/example/widgets.git";
 const isBodyPatch = (args: string[]) => args[0] === "api" && args[1] === "-X" && args[2] === "PATCH";
 
 
-async function fixture(task?: string, reviewBudget = false) {
+async function fixture(task?: string, reviewBudget = false, engine?: "codex" | "claude") {
   const f = await realWorktreeLane("stage-pr", [
-    { id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build", next: "review" },
+    { id: "build", kind: "run", role: { roleId: "builder" }, ...(engine ? { engine } : {}), ...(engine === "claude" ? { model: "fable" } : {}),
+      access: "read-write", prompt: "Build", next: "review" },
     { id: "review", kind: "run", role: { roleId: "reviewer" }, access: "read-only", prompt: "Review", next: null,
       ...(reviewBudget ? { onFail: { to: "build", maxRounds: 1 } } : {}) },
   ], "remote-branch", false, false, { task: task ?? "stage-pr" });
