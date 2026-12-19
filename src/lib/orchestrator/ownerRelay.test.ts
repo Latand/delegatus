@@ -1147,7 +1147,7 @@ test(`a linked machine's seat receives the owner's relayed request with the owne
   });
   const { seatMessagesPart } = await import("@/lib/links/seatMessages");
   const { linkedContext } = await import("@/lib/links/linked");
-  const outbox = seatMessagesPart(linkedContext().links.find(link => link.install === linked.install) ?? null).out ?? [];
+  const outbox = seatMessagesPart(linkedContext().links.find(link => link.install === linked.install) ?? null).sm.out ?? [];
   if (caller === "owner") {
     expect(result).toMatchObject({ ok: true, operationId: `seatmsg_${outbox[0]?.id}`, machine: "Home PC" });
     expect(routed).toEqual(["/api/orchestrator/message"]);
@@ -1214,7 +1214,7 @@ function linkedTransport(lose: (post: number) => "after" | "before" | null) {
 async function linkedOutbox(install: string) {
   const { seatMessagesPart } = await import("@/lib/links/seatMessages");
   const { linkedContext } = await import("@/lib/links/linked");
-  return seatMessagesPart(linkedContext().links.find(link => link.install === install) ?? null).out ?? [];
+  return seatMessagesPart(linkedContext().links.find(link => link.install === install) ?? null).sm.out ?? [];
 }
 
 test("an owner relay's linked send recovers its seatmsg_ operation under the same key after a lost answer", async () => {
