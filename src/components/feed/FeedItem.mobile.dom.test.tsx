@@ -536,7 +536,11 @@ test("an agent's picture keeps its compact card; the phone drops only the avatar
   }
 });
 
-test("a completed chat picture shows its stored checkout before opening, then keeps it in the viewer", async () => {
+/* A chat mention binds no capture expectation (reportMedia/chat.test.ts: a
+   pinned ordinary picture stays unavailable-unbound), so even a witnessed
+   capture reads as its lane with no revision. The first visible frame is
+   the verified blob with that line, and the viewer keeps the same reading. */
+test("a completed chat picture shows its verified lane before opening, claims no revision, then keeps it in the viewer", async () => {
   const { withMaterialFixture } = await import("@/lib/artifact/materialFixture");
   const { projectEngineHostEvent, createEngineHostLedgerProjection } = await import("@/lib/runtime/engineHostEvents");
   const { keepChatPictures } = await import("@/lib/reportMedia/chat");
@@ -586,7 +590,8 @@ test("a completed chat picture shows its stored checkout before opening, then ke
         observer = new dom.MutationObserver(() => {
           const first = host.querySelector('img[alt="board"]');
           if (!first) return;
-          if (!first.getAttribute("src")?.startsWith("blob:") || !host.querySelector("[data-material-source]")?.textContent?.includes(revision.slice(0, 12)))
+          const line = host.querySelector("[data-material-source]")?.textContent ?? "";
+          if (!first.getAttribute("src")?.startsWith("blob:") || !line.includes(lane.id) || line.includes(revision.slice(0, 12)))
             reject(new Error("first visible frame has no matching verified source"));
           else resolve();
         });
@@ -597,10 +602,12 @@ test("a completed chat picture shows its stored checkout before opening, then ke
       await rendered;
       const verified = host.querySelector('img[alt="board"]')!;
       expect(verified.getAttribute("src")).toStartWith("blob:");
-      expect(host.querySelector("[data-material-source]")?.textContent).toContain(lane.branch);
+      const line = host.querySelector("[data-material-source]")?.textContent;
+      expect(line).toBe(`${translate("en", "material.lane", { id: lane.id })} · ${translate("en", "material.unknown")}`);
+      expect(line).not.toContain(lane.branch);
       flushSync(() => (verified as HTMLElement).click());
       const viewer = dom.document.querySelector('[role="dialog"]')!;
-      expect(viewer.querySelector("[data-material-source]")?.textContent).toContain(revision.slice(0, 12));
+      expect(viewer.querySelector("[data-material-source]")?.textContent).toBe(line);
       expect(viewer.querySelector("img")?.getAttribute("src")).toBe(verified.getAttribute("src"));
       expect(requests).toEqual([expected]);
     } finally {
