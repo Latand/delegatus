@@ -301,6 +301,13 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
       return projects;
     }
   }
+  if (route === "/api/prototype-reviews/scope" && input.mode === "publish-live"
+    && !supplied("taskId") && agentCapabilityClaim(request) === "valid") {
+    const caller = callerConversationId(request);
+    const { prototypeStageForConversation } = await import("@/lib/prototypeReview/world");
+    const stage = caller ? prototypeStageForConversation(caller) : null;
+    return stage?.taskIds.length === 1 ? [await taskProject(stage.taskIds[0]!)] : [null];
+  }
   // Taskless forms address the authenticated seat's project. The route has no
   // explicit task/project argument in this case; absence is not a global read.
   if (["/api/prototype-reviews", "/api/prototype-reviews/scope", "/api/prototype-reviews/read"].includes(route)

@@ -408,7 +408,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
     if (prior?.issueReportApproval) round.priorDelegatedReport = { at: prior.at, revision: prior.revision ?? 1 };
-    round.decision = { chosen, ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
+    round.decision = { chosen, ...(round.live ? { liveRevision: prior?.liveRevision ?? round.live.revision } : {}), ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
       ...(input.reject ? { rejected: true as const } : {}), ...(answers ? { answers } : {}), ...(skipped ? { skipped } : {}), comment: input.comment, at: new Date().toISOString(),
       ...(reportOperatorProof ? { reportOperatorProof } : {}),
       ...(issueReportApproval ? { issueReportApproval } : {}),

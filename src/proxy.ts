@@ -6,6 +6,7 @@ import { isNativeFormMediaRead, isTeamAuthPage, teamGate, teamPerimeter } from "
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
+import { LIVE_FRAME, liveFrameRefusal } from "@/lib/livePrototype/framePolicy";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
 
 const AUTH_COOKIE = "llv_auth";
@@ -71,7 +72,19 @@ export function proxy(request: NextRequest): NextResponse {
   // Host is a perimeter boundary even on keyless installs, peer routes and
   // signed frames. Credentials never authorize an attacker-chosen DNS name.
   const foreignHost = rejectForeignHost(request);
+  if (request.nextUrl.pathname.startsWith(LIVE_FRAME) || request.nextUrl.pathname === LIVE_FRAME.slice(0, -1)) {
+    if (foreignHost) return new NextResponse(null, liveFrameRefusal(403));
+    if (request.headers.has("next-action") || !["GET", "HEAD", "OPTIONS"].includes(request.method))
+      return new NextResponse(null, liveFrameRefusal(405));
+    if (!request.nextUrl.pathname.slice(LIVE_FRAME.length)) return new NextResponse(null, liveFrameRefusal(404));
+    return NextResponse.next();
+  }
   if (foreignHost) return foreignHost;
+  // Opaque documents cannot use Viewer APIs, including GETs whose handlers
+  // otherwise leave origin checks to the write perimeter. Existing signed
+  // artifact assets still need their own opaque-origin CORS reads.
+  if (request.nextUrl.pathname.startsWith("/api/") && !request.nextUrl.pathname.startsWith(FRAME_PREFIX)
+    && request.headers.get("origin") === "null") return rejectCrossOrigin(request)!;
   // Enforce the shared write-origin rule for every API mutation, including
   // handlers whose own authorization is a cookie or bearer token.
   if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)) {

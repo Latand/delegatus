@@ -174,7 +174,7 @@ async function getFrame(req: NextRequest, deadline: number): Promise<NextRespons
   if (!segments || segments.length < 2) return refuse(404, "not found");
   const [scope, ...inside] = segments as [string, ...string[]];
   const grant = verifyFrameScope(scope);
-  if (!grant) return refuse(403, "this report link has expired; reopen the preview");
+  if (!grant || grant.kind === "prototype") return refuse(403, "this report link has expired; reopen the preview");
   const { directory, kind } = grant;
   const forwardedProtocol = req.headers.get("x-forwarded-proto")?.split(",", 1)[0]?.trim();
   const requestUrl = new URL(req.url);

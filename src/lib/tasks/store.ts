@@ -1688,26 +1688,24 @@ export function loadPrototypeTask(taskId: string, filePath = TASKS_FILE): BoardT
   return task;
 }
 
-/** One prototype round update. Unlinked tasks need only their own row;
- * linked text changes keep the board writer's project watermark and stamps.
- * A round update cannot delete tasks or change the tombstone companion. */
-export function mutateTaskPrototypeRound<R>(taskId: string, reviewId: string,
-  change: (round: PrototypeReviewRound | undefined, task: BoardTask | null) => R, filePath = TASKS_FILE): R {
+/** One keyed review writer, preserving the linked board's project watermark
+ * when a local change alters its wire projection. */
+export function mutateTaskPrototypeHistory<R>(taskId: string,
+  change: (task: BoardTask | null) => { result: R; changed: boolean },
+  updatedAt: string | null, filePath = TASKS_FILE): R {
   const collection = taskCollection(filePath, "write")!;
   const sync = taskSyncWrite(filePath);
   return collection.boundedPatch(2, tx => {
     const raw = tx.get(`t:${taskId}`);
     const task = raw ? coerceTask(raw) : null;
     if (raw && !task) throw new Error("invalid persisted task row");
-    const round = task?.prototypeReviews?.find(round => round.id === reviewId);
-    if (!task || !round) return change(undefined, task);
+    if (!task) return change(null).result;
     const before = snapshotTasks([task]);
-    const previous = JSON.stringify(round);
     const ownGroups = sync?.write.linked.has(task.project)
       ? snapshotGroups([task], sync.write.linked, taskFingerprint) : undefined;
-    const result = change(round, task);
-    if (JSON.stringify(round) === previous) return result;
-    task.updatedAt = new Date().toISOString();
+    const { result, changed } = change(task);
+    if (!changed) return result;
+    if (updatedAt) task.updatedAt = updatedAt;
     if (sync && ownGroups) {
       const prior = ownGroups.get(task.id)!;
       const groupChanged = Object.entries(prior.digests).some(([group, digest]) =>
@@ -1723,6 +1721,17 @@ export function mutateTaskPrototypeRound<R>(taskId: string, reviewId: string,
     tx.put(row as TaskStateRow);
     return result;
   });
+}
+
+export function mutateTaskPrototypeRound<R>(taskId: string, reviewId: string,
+  change: (round: PrototypeReviewRound | undefined, task: BoardTask | null) => R, filePath = TASKS_FILE): R {
+  return mutateTaskPrototypeHistory(taskId, task => {
+    const round = task?.prototypeReviews?.find(round => round.id === reviewId);
+    if (!round || !task) return { result: change(undefined, task), changed: false };
+    const previous = JSON.stringify(round);
+    const result = change(round, task);
+    return { result, changed: JSON.stringify(round) !== previous };
+  }, new Date().toISOString(), filePath);
 }
 
 /** Notes and summaries are installation-local and cannot change replicated groups, task

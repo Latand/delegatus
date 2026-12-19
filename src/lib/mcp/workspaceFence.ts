@@ -64,7 +64,7 @@ const SEAT_TELEGRAM_TOOLS = new Set([
 ]);
 // These reach a Viewer route that applies the workspace fence itself to the
 // caller's forwarded capability, so the route judges their arguments.
-const ROUTE_FENCED_TOOLS = new Set(["publish_prototype_review", "read_prototype_review"]);
+const ROUTE_FENCED_TOOLS = new Set(["publish_prototype_review", "read_prototype_review", "publish_live_prototype"]);
 const COLLECTIONS = new Set(["list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
 const CONVERSATIONS = new Set(["conversationId", "expectedConversationId", "sourceConversationId", "srcConversationId", "seatConversationId", "parentConversationId", "launcherConversationId", "parent", "supersedes", "reviews", "src", "srcPath", "transcriptPath", "path", "paths", "voiceFor"]);
 const TASKS = new Set(["taskId", "taskIds", "parentTaskId", "sourceTaskId", "finishesTask"]);

@@ -162,8 +162,8 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
   const slides = useMemo(() => (round ? slidesOf(round) : []), [round]);
   /* A decided round opens on what was chosen: its first chosen variant. */
   const opening = round?.decision ? Math.max(0, slides.findIndex((entry) => round.decision!.chosen.includes(entry.variant.number))) : 0;
-  const index = Math.min(roundId ? active[roundId] ?? opening : 0, Math.max(0, slides.length - 1));
-  const variant = slides[index]?.variant ?? round?.variants[0] ?? null;
+  const index = Math.min(roundId ? active[roundId] ?? opening : 0, Math.max(0, (slides.length || round?.variants.length || 0) - 1));
+  const variant = slides[index]?.variant ?? round?.variants[index] ?? null;
   const elsewhere = data?.unavailable === "another-installation";
   /* The later decided round that retired this one: the operator already answered there. */
   const successor = round && !round.decision && round.supersededBy ? rounds.find((entry) => entry.id === round.supersededBy) ?? null : null;
@@ -402,6 +402,12 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
   /* A variant in the list: its number is the choice (a check once chosen), the
      rest of the row shows it on the stage. The accent belongs to the choice
      alone: a chosen row is tinted, and the row on the stage is only framed. */
+  const showVariant = (entry: Variant) => {
+    if (round?.live && !slides.length) {
+      setActive(held => ({ ...held, [round.id]: round.variants.indexOf(entry) }));
+      galleryRef.current?.querySelector(`[data-prototype-group="${entry.number}"]`)?.scrollIntoView({ block: "start" });
+    } else show(firstOf(entry));
+  };
   const variantRow = (entry: Variant) => {
     const chosen = round?.decision ? round.decision.chosen.includes(entry.number) : draft.chosen.includes(entry.number);
     const current = entry === variant;
@@ -425,7 +431,7 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
           aria-current={current ? "true" : undefined}
           data-prototype-show={entry.number}
           className="flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-          onClick={() => show(firstOf(entry))}
+          onClick={() => showVariant(entry)}
         >
           <span className="w-full min-w-0 break-words text-ui font-semibold text-primary">{chosen ? `${entry.number} · ${entry.name}` : entry.name}</span>
           {entry.description ? <span className="w-full whitespace-pre-line break-words text-label text-secondary">{entry.description}</span> : null}
@@ -450,7 +456,7 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
             data-chosen={chosen ? "1" : "0"}
             aria-pressed={entry === variant}
             className={`inline-flex h-11 max-w-[70vw] shrink-0 items-center gap-1.5 rounded-control border px-2.5 text-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${chosen ? `bg-accent-soft text-accent ${entry === variant ? "border-accent/60" : "border-accent/25"}` : entry === variant ? "border-strong bg-sunken text-primary" : "border-border bg-card text-secondary"}`}
-            onClick={() => show(firstOf(entry))}
+            onClick={() => showVariant(entry)}
           >
             <span className={`grid h-5 min-w-5 place-items-center rounded-sm px-1 text-caption font-bold tabular-nums ${chosen ? "bg-accent text-white" : "bg-sunken text-secondary"}`}>
               {chosen ? <Check className="h-3 w-3" aria-hidden /> : entry.number}
@@ -474,6 +480,11 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
           <p className="m-0 min-w-0 flex-1 text-label text-secondary [overflow-wrap:anywhere]">{entry.description}</p>
           {open ? <button type="button" role="checkbox" aria-checked={draft.chosen.includes(entry.number)} data-prototype-choose={entry.number} className={SECONDARY} onClick={() => toggle(entry.number)}>{t(draft.chosen.includes(entry.number) ? "proto.chosenOne" : "proto.chooseOne")}</button> : null}
         </div> : null}
+        {round.live && !round.mediaRemovedAt ? <a
+          className={SECONDARY}
+          href={`/api/live-prototypes/${round.live.prototypeId}/open?revision=${round.live.revision}&variant=${entry.number}&lang=${locale}`}
+          target="_blank" rel="noopener noreferrer"
+        >{t("proto.liveDraft")}</a> : null}
         <div data-prototype-grid="" className={`grid ${phone ? "grid-cols-2 gap-2" : "grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-3"}`}>
           {slides.filter(of => of.variant === entry).map(of => {
             const media = of.video ?? (shown(of.frame?.image, broken) ? of.frame?.image : of.frame?.original);

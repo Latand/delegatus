@@ -387,8 +387,12 @@ route modelled on the artifact frame route:
   connect-src <root>; frame-src <root>; worker-src <root>; form-action <root>
   ```
   It also carries the evidence frame's `permissions-policy`
-  (`route.ts:355`). A literal IPv6 authority gets the authority-only source
-  that `frameCsp` already uses (`frameScope.ts:124-128`).
+  (`route.ts:355`). Live prototypes require a hostname or IPv4 address so
+  the browser can enforce the path in each source. Literal IPv6 authorities
+  receive a refusal with guidance to use the installation hostname.
+- The slice 1 review link opens a minimal trusted frame host. Its own
+  `frame-src` binds child navigation to the signed path. The file route
+  refuses top-level browser documents.
 - `src/proxy.ts` lets the new prefix through on the grant, as it does for
   the artifact frame (`proxy.ts:133`).
 
@@ -396,7 +400,8 @@ route modelled on the artifact frame route:
 revision, the round id, the capture state and the frame list, with an `ETag`.
 The live view polls it every 2 seconds while visible, as the review window
 polls today, and receives 304 while nothing changed. Each poll reads one
-`meta.json` of at most 16 KiB, never the task store.
+`meta.json` of at most 16 KiB and one keyed task record to recheck current
+ownership, workspace access and media lifetime.
 
 ### 3.4 Isolation and safety
 

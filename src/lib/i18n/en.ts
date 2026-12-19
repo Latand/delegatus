@@ -2817,6 +2817,7 @@ export const en = {
   "proto.fullSize": "Open at full size",
   "proto.zoomAria": "{name}. Open at full size",
   "proto.noMedia": "This variant has no pictures or videos.",
+  "proto.liveDraft": "Open draft · no visual critic",
   "proto.gone": "The file is no longer available",
   "proto.goneElsewhere": "The pictures stay on the installation that published them",
   "proto.elsewhere": "This review was published on another installation. Its pictures and the choice are made there; here you see the variants and the decision.",
