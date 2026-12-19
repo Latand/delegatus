@@ -11,7 +11,7 @@ import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { messageOriginProject, sameMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { lookupOriginalSend, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { admittedVoiceBinding } from "@/lib/voiceCompanion/admission";
-import { hasRequesterRelayCustody, ownerRelayHandoff, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, ownerRelayHandoff, ownerRelayLinkedInstallAuthority, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 
 import { authorizedManagerSeats, type AuthorizedManagerSeat } from "./authority";
 import { deputyAskerOf } from "./deputyAsker";
@@ -288,6 +288,15 @@ export function resolveOrchestratorRelay(
   return { ok: true, ...payload, recipient, ...(operationId ? { operationId } : {}),
     ...(voiceRecoveryReceipt ? { voiceRecoveryReceipt } : {}),
     ...(terminalReceipt ? { terminalReceipt } : {}) };
+}
+
+/** Who may send a seat message over a link: the project's designated seat, or
+ * a live owner relay carrying the install owner's own request. Only a seat
+ * stamps its epoch; an owner relay's words arrive without seat authorship. */
+export function linkedRelaySender(conversationId: string | null, project: string): { conversationId: string; ownerRelay: boolean; seatEpoch?: number } | null {
+  const seat = linkedRelayCaller(conversationId, project);
+  if (seat) return { conversationId: seat.conversationId, ownerRelay: false, seatEpoch: seat.seatEpoch };
+  return conversationId && ownerRelayLinkedInstallAuthority(conversationId) ? { conversationId, ownerRelay: true } : null;
 }
 
 /** Remote senders must be a designated seat of this shared project. */

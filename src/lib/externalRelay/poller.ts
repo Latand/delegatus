@@ -266,7 +266,10 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
       const request = requestSchema.parse(recoveryRequest);
       const owner = held.ownerTurn.context ?? ownerTierFor({ ownerTier: true }, request);
       const diagnostic = { ...ownerTurnDiagnostic("exception", held.ownerTurn.continuation?.failureReason ?? "The owner retry was interrupted by another install restart. Resend the request.", [recoveryRelay.credential], held.ownerTurn.continuation?.primaryFailure),
-        ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const } : {}) };
+        ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const,
+          // Only a stop released on the durable no-execution proof shows the
+          // current send never ran; otherwise it may have reached the agent.
+          ...(held.ownerTurn.released?.reason === "no_execution" && !held.ownerTurn.diagnostic?.deliveryUnverified ? {} : { deliveryUnverified: true as const }) } : {}) };
       const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential], ownerFailureHandoffStatus(held.ownerTurn));
       if (answer) {
         changeRun(run.requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic,

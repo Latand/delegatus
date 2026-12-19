@@ -6,8 +6,8 @@ import { projectRootForCwd } from "@/lib/scanner/describe";
 import { projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { ExternalRelayError } from "./client";
-import { answerCapabilities, checkedAnswerV2, formatSection, richAnswerInstructions } from "./answerV2";
-import { relayPlainText } from "./answerText";
+import { answerCapabilities, checkedAnswerV2, formatSection, richAnswerInstructions, richTextRefusal } from "./answerV2";
+import { relayMarkdownFormatting, relayPlainText } from "./answerText";
 import { sealOwnerAnswer, ownerAnswerDrops, type OwnerAnswerParts } from "./ownerAnswer";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { lastAssistantMessageFromRecords } from "@/lib/scanner/lastAssistantMessage";
@@ -75,7 +75,7 @@ export class OwnerContinuationRefused extends Error {
 }
 export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean; finalTextWithheld?: true;
   /** finalText is this turn's own final assistant message, read within the turn's transcript bounds. */
-  finalTextTurnBound?: true; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
+  finalTextTurnBound?: true; deliveryFailure?: true; deliveryUnverified?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
 
 function ownerAttachmentInstructions(request: ExternalRelayRequest, owner: OwnerInstruction): string[] {
   if (request.input.respond_to !== owner.messageId || !callableReads(request).some(tool => tool.name === "get_media")) return [];
@@ -491,9 +491,15 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
     const raw = { action: "reply", text: answer, reply_to: owner.messageId, format: parts?.format ?? "rich_markdown", ...(parts?.mentions ? { mentions: parts.mentions } : {}), buttons: parts?.buttons ?? [], attachments: parts?.attachments.map(f => ({attachment_id:f.id})) ?? [] };
     const options = { handoff: true, ignore: true, stagedAttachments: parts?.attachments.length ?? 0, scrubPlain: scrub };
     const drops = ownerAnswerDrops(request.request_id);
-    if (raw.format === "rich_markdown") {
-      const checked = checkedAnswerV2(raw, request, caps, options, drops);
-      if (checked) return checked;
+    // A plain choice whose text carries Markdown would post its syntax
+    // literally: the service escapes plain text, so links would not be links.
+    // Outside the rich subset (an image by address) it posts as readable text.
+    if (raw.format === "rich_markdown" || relayMarkdownFormatting(answer)) {
+      if (raw.format === "rich_markdown" || !richTextRefusal(answer, caps)) {
+        raw.format = "rich_markdown";
+        const checked = checkedAnswerV2(raw, request, caps, options, drops);
+        if (checked) return checked;
+      }
       answer = relayPlainText(answer, scrub);
     }
     raw.format = "plain";
@@ -593,14 +599,31 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
   }
 }
 
+/** What the chat reads when a request never reached the agent. It says what
+ * happened in plain words and what happens next; the exact cause stays in
+ * custody and the journal. A failed turn breaks the chain, so the owner's
+ * next message starts a new conversation on an account that can run. A send
+ * whose fate is unknown may have reached the agent: the chat then says so and
+ * asks for a check, because a plain resend could carry the request out twice. */
 function continuationFailureText(diagnostic: OwnerTurnDiagnostic, ukrainian: boolean): string {
+  if (diagnostic.deliveryUnverified) return ukrainian
+    ? "Невідомо, чи дійшов цей запит до агента: доставку не вдалося підтвердити. Перш ніж надсилати його ще раз, перевірте, чи його вже виконано."
+    : "It is unknown whether this request reached the agent: its delivery could not be confirmed. Check whether it was already carried out before sending it again.";
   const cause = diagnostic.primaryFailure?.reason ?? diagnostic.message;
-  if (/history|transcript/i.test(cause)) return ukrainian ? "Історія розмови недоступна." : "The conversation history is unavailable.";
-  if (/account|quota/i.test(cause)) return ukrainian ? "Обліковий запис агента недоступний." : "The agent account is unavailable.";
-  if (/directory|project/i.test(cause)) return ukrainian ? "Папка проєкту недоступна." : "The project directory is unavailable.";
-  if (/different engine/i.test(cause)) return ukrainian ? "Ця розмова використовує інший рушій." : "This conversation uses a different engine.";
-  if (/host|runtime|structured delivery/i.test(cause)) return ukrainian ? "Не вдалося запустити сесію агента." : "The agent session could not start.";
-  return ukrainian ? "Не вдалося доставити продовження. Подробиці є в панелі чатів реле." : "Conversation continuation delivery failed. See the relay chats panel for details.";
+  const [uk, en] = /usage limit|rate limit|quota|limit reached|exhausted/i.test(cause) ? [
+    "обліковий запис агента, який веде цю розмову, вичерпав свій ліміт використання.",
+    "the account of the agent running this conversation has used up its usage limit."]
+    : /signed out|logged out|not logged in|log in|login|unauthori[sz]ed|authenticat|credential|account/i.test(cause) ? [
+      "обліковий запис агента, який веде цю розмову, вийшов із системи або вимкнений.",
+      "the account of the agent running this conversation is signed out or turned off."]
+    : /history|transcript/i.test(cause) ? ["історія цієї розмови агента більше недоступна.", "this conversation's history is no longer available."]
+    : /different engine/i.test(cause) ? ["цю розмову перевели на інший рушій агента.", "this conversation was moved to a different agent engine."]
+    : /directory|project/i.test(cause) ? ["папка проєкту для цієї розмови недоступна.", "the project folder for this conversation is unavailable."]
+    : /host|runtime|structured delivery/i.test(cause) ? ["сесія агента не запустилася.", "the agent session did not start."]
+    : ["повідомлення не дійшло до агента.", "the message did not reach the agent."];
+  return ukrainian
+    ? `Цей запит не виконано: ${uk} Надішліть його ще раз: наступне повідомлення почне нову розмову.`
+    : `This request was not carried out: ${en} Send it again; your next message starts a new conversation.`;
 }
 
 export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic,
@@ -637,7 +660,8 @@ export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerIn
     confirmation_pending: "Чекає підтвердження.", confirmation_expired: "Час згоди минув." }
     : { completed: "Done; context large.", unknown: "Outcome unknown.",
       confirmation_pending: "Confirm in chat.", confirmation_expired: "Confirmation expired." };
-  const compact = priorAction ? compactOutcomes[priorAction] : diagnostic.deliveryFailure ? (ukrainian ? "Збій доставки." : "Delivery failed.") : oversized ? (ukrainian ? "Скоротіть запит." : "Shorten the request.") : ukrainian ? "Спробуйте ще раз." : "Please try again.";
+  const compact = priorAction ? compactOutcomes[priorAction] : diagnostic.deliveryFailure ? diagnostic.deliveryUnverified ? (ukrainian ? "Невідомо; перевірте." : "Unknown; check first")
+    : (ukrainian ? "Не виконано. Ще раз." : "Not done. Resend.") : oversized ? (ukrainian ? "Скоротіть запит." : "Shorten the request.") : ukrainian ? "Спробуйте ще раз." : "Please try again.";
   const text = Array.from(clean).length <= caps.plainMax ? clean : Array.from(scrubOwnerOutput(compact, credentials)).slice(0, caps.plainMax).join("");
   // A failure reply carries no answer parts the interrupted agent staged.
   const answer = checkedAnswerV2({ action: "reply", text, reply_to: owner.messageId, ...(caps.rich ? { format: "plain", buttons: [] } : {}) }, request, caps, { handoff: false, ignore: false });
@@ -739,7 +763,8 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
   const accounts = engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
   const unavailable = accounts.filter(account => account.id !== generation.accountId).map(account => account.id);
   const account = accountManager.resolveHeadlessSpawn(engine!, generation.accountId, [], target.project, target.model, unavailable);
-  if (account.kind !== "available" || account.account.accountId !== generation.accountId) return refuse("The conversation account is unavailable");
+  if (account.kind === "exhausted") return refuse("The conversation account reached its usage limit");
+  if (account.kind !== "available" || account.account.accountId !== generation.accountId) return refuse("The conversation account is signed out or unavailable");
   try { authorizeGeneration(); } catch (error) { if (error instanceof OwnerContinuationRefused) return refuse(error.message); throw error; }
   // Enqueue may admit before invoking a later guard or losing its reply.
   // From this boundary, a deadline cannot certify a pre-effect refusal.
@@ -1077,12 +1102,14 @@ export async function settleOwnerContinuation(operationId: string, conversationI
 }
 
 export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">,
-  receipt: (operationId: string) => Promise<Pick<SendReceipt, "state" | "acceptedAt" | "settledAt" | "conversationId"> & Partial<Pick<SendReceipt, "reason" | "primaryFailure">> | null> = async operationId => {
+  receipt: (operationId: string) => Promise<Pick<SendReceipt, "state" | "acceptedAt" | "settledAt" | "conversationId"> & Partial<Pick<SendReceipt, "reason" | "primaryFailure" | "resend" | "duplicateRisk">> | null> = async operationId => {
     const { resolveSendReceipt } = await import("@/lib/runtime/sendSettlement"); return resolveSendReceipt(operationId);
   }, allowSilentTerminal = true, detectQuota = true): Promise<OwnerTurnObservation> {
   const id = run.conversationId!;
   const sent = await receipt(run.continuation!.operationId);
+  // A failed receipt that keeps its duplicate risk may have reached the agent.
   if (sent?.state === "failed" && sent.conversationId === id) return { state: "failed", conversationId: id, deliveryFailure: true,
+    ...(sent.duplicateRisk || sent.resend === "verify-first" ? { deliveryUnverified: true as const } : {}),
     ...(sent.primaryFailure ? { primaryFailure: sent.primaryFailure } : {}),
     failure: { kind: "launch-failed", detail: [sent.reason?.trim() ? sent.reason : "owner continuation delivery failed",
       ...(sent.primaryFailure ? [`primary ${sent.primaryFailure.status}: ${sent.primaryFailure.reason ?? "no reason recorded"}`] : [])].join("; ") } };
@@ -1497,6 +1524,12 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
   let continuationPrompt: string | null = null;
   let diagnostic: OwnerTurnDiagnostic | undefined;
   let pendingContinuationFailure: OwnerTurnDiagnostic | undefined;
+  // A continuation send whose receipt kept its duplicate risk, and a dispatched
+  // retry until an observation or the durable no-execution proof shows it was
+  // lost, may have reached the agent. Its failure text must then neither claim
+  // non-execution nor ask for a plain resend.
+  let continuationUnverified = false;
+  let retryFate: "none" | "unknown" | "lost" = "none";
   let failureCustody: ReturnType<typeof ownerFailureCustody> | undefined;
   // The first failure wins: a stop that stays pending cannot hide it and a
   // later cutoff cannot replace it. Every stop cutoff persists it (persistStop).
@@ -1510,8 +1543,10 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials, handoffStatus);
     if (custody?.ownerTurn && !custody.ownerTurn.diagnostic) custody = { ...custody, ownerTurn: { ...custody.ownerTurn, ...failureCustody } };
   };
-  const diagnose = (source: OwnerTurnDiagnostic["source"], reason: unknown, details: Partial<Omit<OwnerTurnDiagnostic, "source" | "message">> = {}) =>
-    adopt(pendingContinuationFailure ?? { ...ownerTurnDiagnostic(source, reason, input.credentials), ...details });
+  const diagnose = (source: OwnerTurnDiagnostic["source"], reason: unknown, details: Partial<Omit<OwnerTurnDiagnostic, "source" | "message">> = {}) => {
+    const value = pendingContinuationFailure ?? { ...ownerTurnDiagnostic(source, reason, input.credentials), ...details };
+    adopt(value.deliveryFailure && (continuationUnverified || retryFate === "unknown") ? { ...value, deliveryUnverified: true } : value);
+  };
   const deadline = input.deadline ?? relayRequestDeadline(input.request, started);
   let stopped: "interrupt" | "kill" | null = null;
   let cancelStatus: "timeout" | "cancelled" | "failed" = "cancelled";
@@ -1721,6 +1756,8 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     custody = { ...custody, ownerTurn: { ...custody.ownerTurn, continuation: next, admissionComplete: true } };
     let dispatchAttempted = false;
     const retainRefusedRetry = async () => {
+      // A retry refused before admission or before dispatch never executed.
+      retryFate = "none";
       clearTimeout(continuationRetryTimer);
       continuationRetryTimer = undefined;
       const consumed = { ...next, operationId: previous };
@@ -1742,6 +1779,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       await input.onConversation(turn.conversationId!, { operationId: next.operationId, initialMessage: "pending" });
       authorizeContinuation();
       dispatchAttempted = true;
+      retryFate = "unknown";
       continuationRetryTimer = setTimeout(() => {
         diagnose("admission-deadline", "Owner continuation retry reached its original request deadline");
         cancel("failed");
@@ -1760,6 +1798,15 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       throw error;
     }
     return true;
+  };
+  /** After a retry dispatch threw, only the durable no-execution proof shows
+   * the retry was lost; without it its fate stays unknown. */
+  const settleRetryFate = async () => {
+    if (retryFate !== "unknown" || !custody?.ownerTurn || !turn.continuation || !ports.noExecution) return;
+    try {
+      if (await bounded(ports.noExecution({ ...custody, ownerTurn: { ...custody.ownerTurn, admissionComplete: true, continuation: turn.continuation } }), 1000))
+        retryFate = "lost";
+    } catch { /* Without the proof the retry's fate stays unknown. */ }
   };
   const timer = setTimeout(() => { diagnose("hard-cap", "Owner turn exceeded its execution time limit", { executionLimitMs: input.hardCapMs }); cancel("timeout"); }, input.hardCapMs); timer.unref();
   const firstMessageDeadline = input.admissionDeadlineAt ?? (deadline.declineAt <= started ? deadline.at : deadline.declineAt);
@@ -1821,6 +1868,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
             const reason = sent!.receipt!.reason ?? terminal.reason ?? sent!.error ?? "Owner continuation delivery failed";
             pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials,
               terminal.primaryFailure), deliveryFailure: true };
+            if (terminal.disposition === "unverified") continuationUnverified = true;
             admitted = true;
             try { if (await retryContinuation(reason)) {
               launched = { status: 202, body: { conversationId: turn.conversationId!, initialMessage: "queued" } };
@@ -1828,6 +1876,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
               diagnose("observation", reason);
               cancel("failed"); await applyStop(); return;
             } } catch {
+              await settleRetryFate();
               diagnose("observation", reason);
               cancel("failed"); await applyStop(); return;
             }
@@ -1911,8 +1960,11 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           }
           if (input.continuation) pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials, observed.primaryFailure),
             ...(observed.deliveryFailure ? { deliveryFailure: true as const } : {}) };
+          // The observation reads the current operation: the retry once dispatched.
+          if (observed.deliveryFailure && retryFate !== "none") retryFate = observed.deliveryUnverified ? "unknown" : "lost";
+          else if (observed.deliveryUnverified) continuationUnverified = true;
           try { if (await retryContinuation(reason)) continue; }
-          catch { /* Preserve the primary send failure when proof, deadline or retry fails. */ }
+          catch { await settleRetryFate(); /* Preserve the primary send failure when proof, deadline or retry fails. */ }
           diagnose("observation", reason);
           if (guestSeatHandoff) {
             const evidence = custody && ownerHandoffEvidence(custody);

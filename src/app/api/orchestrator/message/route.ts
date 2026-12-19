@@ -7,7 +7,7 @@ import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
-import { admitOrchestratorRelay, linkedRelayCaller } from "@/lib/orchestrator/relay";
+import { admitOrchestratorRelay, linkedRelaySender } from "@/lib/orchestrator/relay";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { queueSeatMessage, resolveSeatMessageMachine, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
@@ -81,8 +81,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
     if (body.boundMachineInstall !== undefined && body.boundMachineInstall !== body.machine) {
       return NextResponse.json({ error: "bound machine identity does not match the selected machine", code: "malformed", admission: "refused" }, { status: 400 });
     }
-    const sender = linkedRelayCaller(caller, project);
-    if (!sender) return NextResponse.json({ error: "only this project's designated seat may relay over a link", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
+    const sender = linkedRelaySender(caller, project);
+    if (!sender) return NextResponse.json({ error: "only this project's designated seat or the owner's relay may relay over a link", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
     if (voice) return NextResponse.json({ error: "voice delegation requires the operator's confirmed proposal", code: "voice_admission_refused", admission: "refused" }, { status: 403 });
     try {
       const link = resolveSeatMessageMachine(body.machine, project, { exactInstallOnly: body.boundMachineInstall === body.machine });
@@ -90,7 +90,9 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
         if (body.conversationId !== undefined)
           return NextResponse.json({ error: LINKED_RECIPIENT_REFUSAL.message, code: LINKED_RECIPIENT_REFUSAL.code, admission: "refused" }, { status: 409 });
         return NextResponse.json(queueSeatMessage(link, project, body.text, sender.conversationId, body.clientMessageId,
-          typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined, sender.seatEpoch));
+          typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined, sender.seatEpoch,
+          // An owner relay asks for an answer it can read back and post in its chat.
+          { replyRequest: sender.ownerRelay }));
       }
     } catch (error) {
       if (error instanceof SeatMessageRefusal) return NextResponse.json({ error: error.message, code: error.code,

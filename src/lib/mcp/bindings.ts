@@ -65,7 +65,7 @@ import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
-import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayLinkedInstallAuthority, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -5315,7 +5315,7 @@ function callerCapabilityHeaders(): Record<string, string> {
 function linkedInstallsTool(action: "check" | "propose" | "share", args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext) {
   context?.signal?.throwIfAborted();
   context?.assertCaller?.();
-  if (!callerCapability()) throw new McpToolRefusal("Only a project's designated seat or the operator's own session manages linked installs.", { code: "not_permitted", status: 403, retryable: false });
+  if (!callerCapability()) throw new McpToolRefusal("Only a project's designated seat, the operator's own session or the owner's relay manages linked installs.", { code: "not_permitted", status: 403, retryable: false });
   const send = action === "check" ? control.post : dispatchControl(control);
   return send("/api/links/agent", { ...args, action }, callerCapabilityHeaders(), context);
 }
@@ -6707,9 +6707,11 @@ async function sendMessageToOrchestrator(
     if (link) {
       assertLinkedSeatRecipient(args);
       try {
+        const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
+        // The Viewer adds an owner relay's reply request outside the key's
+        // digest, so recovery rebuilds the same words from the binding.
         const message = bound?.sendPayload ? splitRelayMessageText(bound.sendPayload.text)?.body ?? bound.sendPayload.text
           : requiredMessageText(args);
-        const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
         const body = {
           project, machine: link.install, text: message,
           ...(bound?.target.identity?.startsWith("machine:") ? { boundMachineInstall: link.install } : {}),
@@ -9420,6 +9422,14 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   };
 }
 
+/** The owner's own relayed request reaches a linked machine as the owner's session would. */
+function ownerRelayLinkSender(project: string, dependencies: ViewerMcpDomainDependencies): boolean {
+  const caller = attributionOf(dependencies);
+  const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
+    .find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
+  return !seat && caller.kind === "agent" && !caller.via && !!caller.conversationId && ownerRelayLinkedInstallAuthority(caller.conversationId);
+}
+
 function refuseLinkedLegatus(): never {
   throw new McpToolRefusal(LINKED_LEGATUS_REFUSAL.message, { code: LINKED_LEGATUS_REFUSAL.code, outcome: "not-executed" });
 }
@@ -9434,8 +9444,9 @@ function resolveRemoteSeatMachine(machine: string, project: string, dependencies
   const caller = attributionOf(dependencies);
   const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
     .find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
-  if (!seat || caller.via || hasRequesterRelayCustody(seat.conversationId))
-    throw new McpToolRefusal("only this project's designated seat may relay over a link", { code: "orchestrator_relay_refused", retryable: false });
+  const ownerRelay = ownerRelayLinkSender(project, dependencies);
+  if (!ownerRelay && (!seat || caller.via || hasRequesterRelayCustody(seat.conversationId)))
+    throw new McpToolRefusal("only this project's designated seat or the owner's relay may relay over a link", { code: "orchestrator_relay_refused", retryable: false });
   try { return resolveSeatMessageMachine(machine, project, { exactInstallOnly }); }
   catch (error) {
     if (error instanceof SeatMessageRefusal) throw new McpToolRefusal(error.message, { code: error.code, outcome: "not-executed", nextAction: "new-request-permitted" });
