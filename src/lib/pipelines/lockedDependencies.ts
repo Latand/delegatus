@@ -9,7 +9,16 @@ import { createDependencyScratch, recoverDependencyScratch } from "./dependencyS
 import { dependencyPayloadScan } from "./dependencyPayloadScan";
 
 const CACHE_VERSION = "v4";
+/** Validation, cleanup and linking. Time spent waiting for another writer is
+ * not charged here, and a cold install carries its own budget. */
 const BUDGET_MS = 180_000;
+/** A cold install of this repository's graph took about 7.5 minutes on a
+ * loaded agent host (2026-12-18); a 180-second budget threw every one away
+ * and the next attempt started over while holding the writer fence. */
+export const COLD_INSTALL_BUDGET_MS = 15 * 60_000;
+/** A waiter outlasts a holder that stays within its own budgets: one cold
+ * install plus the validation and link work around it. */
+export const DEPENDENCY_WRITER_WAIT_MS = COLD_INSTALL_BUDGET_MS + 2 * BUDGET_MS;
 const VALIDATION_RETRY_MS = 100;
 /** A worktree's earlier private `node_modules` is moved aside when the shared
  * link replaces it, so an in-flight command keeps a complete tree. A day
@@ -371,6 +380,10 @@ type PreparationOptions = {
   assertCurrent?: () => void;
   repository?: string;
   budgetMs?: number;
+  /** Bound for the cold install and its seal; defaults to COLD_INSTALL_BUDGET_MS. */
+  installBudgetMs?: number;
+  /** Bound for waiting on another writer; defaults to DEPENDENCY_WRITER_WAIT_MS. */
+  writerWaitMs?: number;
   privatePreparationFollows?: boolean;
   onWriterWait?: (identity: string) => void | Promise<void>;
   onWriterAcquired?: (fence: DependencyCacheFence) => Promise<void>;
@@ -587,6 +600,15 @@ class DependencyDeadline extends Error {
   retry?: "validation" | "permission repair";
 }
 
+/** Thrown by a caller's onWriterWait to give up its turn instead of waiting;
+ * it passes through unwrapped so the caller can defer and retry later. */
+export class DependencyWriterBusy extends Error {
+  readonly kind = "dependency-writer-busy";
+  constructor(readonly identity: string) {
+    super("another dependency preparation holds the repository writer fence");
+  }
+}
+
 /** Retry one validation or repair deadline with fresh reads and attempt budget.
  * The prior attempt has already released its writer and temporary link. */
 export async function prepareLockedDependencies(cwd: string, options: PreparationOptions = {}): Promise<boolean> {
@@ -604,7 +626,7 @@ export async function prepareLockedDependencies(cwd: string, options: Preparatio
  * pointing at its graph can verify it independently of the writer. */
 async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOptions): Promise<boolean> {
   const exec = options.exec ?? worktreeDependencyExec;
-  const deadline = Date.now() + (options.budgetMs ?? BUDGET_MS);
+  let deadline = Date.now() + (options.budgetMs ?? BUDGET_MS);
   type Phase = "validation" | "wait" | "commit";
   const elapsed: Record<Phase, number> = { validation: 0, wait: 0, commit: 0 };
   let phase: Phase = "validation", operation = "worktree identity";
@@ -742,13 +764,29 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
         remaining();
         assertFence();
       };
+      // The wait has its own bound and is not charged to this caller's work
+      // budget: a holder's cold install would otherwise exhaust it.
+      const waitStarted = Date.now();
+      const waitDeadline = waitStarted + (options.writerWaitMs ?? DEPENDENCY_WRITER_WAIT_MS);
+      const waitRemaining = () => {
+        options.signal?.throwIfAborted();
+        options.assertCurrent?.();
+        assertFence();
+        const ms = waitDeadline - Date.now();
+        if (ms <= 0) {
+          throw new DependencyDeadline(`another dependency preparation held the repository writer fence for ${Math.round((Date.now() - waitStarted) / 1_000)} s, beyond the wait bound`);
+        }
+        return ms;
+      };
       for (;;) {
-        assertWriter();
+        waitRemaining();
         held = tryLockFenceExclusive({ fd: fd.fd, filename });
         if (held) break;
         await options.onWriterWait?.(identity);
-        await delay(Math.min(50, remaining()), undefined, { signal: options.signal });
+        await delay(Math.min(50, waitRemaining()), undefined, { signal: options.signal });
       }
+      deadline += Date.now() - waitStarted;
+      remaining();
 
       await options.onStep?.("preparingToolchain");
       await options.onWriterAcquired?.({ identity, fd: fd.fd });
@@ -844,6 +882,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
         }
 
         enter("commit", "cold install and seal");
+        deadline = Math.max(deadline, Date.now() + (options.installBudgetMs ?? COLD_INSTALL_BUDGET_MS));
         const build = path.join(cache, `building-${plan.key}`);
         if (await stat(build)) throw new Error("unowned dependency build directory; preserve it for inspection");
         assertWriter();
@@ -1036,6 +1075,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
       }
     }
   } catch (error) {
+    if (error instanceof DependencyWriterBusy) throw error;
     const failedPhase = phase;
     const failedOperation = operation;
     enter(phase, operation);

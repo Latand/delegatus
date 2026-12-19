@@ -14,7 +14,7 @@ import { lockedFixture } from "./fixtures/lockedDependencies";
 import { buildPipeline } from "./store";
 import { provisionPipelineWorktree, provisionPipelineWorktreeAsync, publishPipelineBranch, publicationFailureCause } from "./git";
 import { findPipelineRecord, savePipelines } from "./store";
-import { dependencyInstallFailure, prepareLockedDependencies } from "./lockedDependencies";
+import { COLD_INSTALL_BUDGET_MS, DEPENDENCY_WRITER_WAIT_MS, dependencyInstallFailure, prepareLockedDependencies } from "./lockedDependencies";
 import { realExec, type ExecPort } from "../workflows/provision";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../processIdentity";
 
@@ -1192,7 +1192,7 @@ test("two linked hooks pass a held writer while a first link waits and performs 
 
     const source = `import {prepareLockedDependencies} from ${JSON.stringify(path.resolve("src/lib/pipelines/lockedDependencies.ts"))};
       let contended=false;
-      try { await prepareLockedDependencies(${JSON.stringify(newcomer)}, {budgetMs:250,onWriterWait(){contended=true;}}); process.stdout.write(JSON.stringify({contended,result:"admitted"})); }
+      try { await prepareLockedDependencies(${JSON.stringify(newcomer)}, {writerWaitMs:250,onWriterWait(){contended=true;}}); process.stdout.write(JSON.stringify({contended,result:"admitted"})); }
       catch (error) { process.stdout.write(JSON.stringify({contended,error:String(error)})); }`;
     const contender = Bun.spawn([process.execPath, "-e", source], { cwd: path.resolve("."), stdout: "pipe", stderr: "pipe" });
     try {
@@ -1200,7 +1200,7 @@ test("two linked hooks pass a held writer while a first link waits and performs 
       expect(code).toBe(0);
       const result = JSON.parse(output);
       expect(result.contended).toBe(true);
-      expect(result.error).toMatch(/deadline exceeded \[wait: repository writer fence, wait \d+ ms, validation \d+ ms, commit 0 ms\]/);
+      expect(result.error).toMatch(/held the repository writer fence for \d+ s, beyond the wait bound \[wait: repository writer fence, wait \d+ ms, validation \d+ ms, commit 0 ms\]/);
       expect(fs.existsSync(path.join(newcomer, "node_modules"))).toBe(false);
     } finally { if (contender.exitCode === null) contender.kill("SIGKILL"); }
 
@@ -1238,6 +1238,77 @@ test("a linked graph admits while a different key installs and seals under the r
     await expect(cold).resolves.toBe(true);
     expect(fs.realpathSync(path.join(peer, "node_modules"))).not.toBe(fs.realpathSync(path.join(f.worktreeDir, "node_modules")));
   } finally { finishInstall.resolve(); await cold?.catch(() => {}); f.close(); }
+}, 30_000);
+
+test("a writer-fence wait longer than the work budget is not charged to the waiter", async () => {
+  const f = await lockedFixture();
+  let release: (() => void) | undefined;
+  let now = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    await prepareLockedDependencies(f.worktreeDir);
+    const modules = fs.realpathSync(path.join(f.worktreeDir, "node_modules"));
+    const newcomer = await f.addWorktree("waits-for-install");
+    release = f.holdWriter();
+    let waits = 0;
+    // The holder spends a whole cold install; the waiter's 180-second work
+    // budget would be gone three times over before the fence is released.
+    await expect(prepareLockedDependencies(newcomer, { onWriterWait() {
+      if (++waits === 1) { now += 9 * 60_000; release!(); }
+    } })).resolves.toBe(true);
+    expect(waits).toBe(1);
+    expect(fs.realpathSync(path.join(newcomer, "node_modules"))).toBe(modules);
+  } finally { release?.(); clock.mockRestore(); f.close(); }
+}, 30_000);
+
+test("a waiter past its own wait bound refuses with the wait as its reason and links nothing", async () => {
+  const f = await lockedFixture();
+  let release: (() => void) | undefined;
+  let now = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    await prepareLockedDependencies(f.worktreeDir);
+    const newcomer = await f.addWorktree("waits-too-long");
+    release = f.holdWriter();
+    let waits = 0;
+    const waiting = prepareLockedDependencies(newcomer, { onWriterWait() {
+      waits++;
+      // Just inside the bound, then just past it.
+      now += waits === 1 ? DEPENDENCY_WRITER_WAIT_MS - 1 : 1;
+    } });
+    await expect(waiting).rejects.toThrow(`held the repository writer fence for ${DEPENDENCY_WRITER_WAIT_MS / 1_000} s, beyond the wait bound [wait: repository writer fence,`);
+    expect(waits).toBe(2);
+    expect(fs.existsSync(path.join(newcomer, "node_modules"))).toBe(false);
+    release();
+    await expect(prepareLockedDependencies(newcomer)).resolves.toBe(true);
+  } finally { release?.(); clock.mockRestore(); f.close(); }
+}, 30_000);
+
+test.each(["within", "beyond"] as const)("a cold install %s its own budget past the work budget", async fit => {
+  const f = await lockedFixture();
+  let now = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const exec: ExecPort = async (...args) => {
+      const result = await realExec(...args);
+      // A real install on a loaded host takes minutes, beyond the 180-second
+      // validation and link budget.
+      if (args[0] === "bun") now += fit === "within" ? 7.5 * 60_000 : COLD_INSTALL_BUDGET_MS + 1;
+      return result;
+    };
+    const preparing = prepareLockedDependencies(f.worktreeDir, { exec });
+    if (fit === "within") {
+      await expect(preparing).resolves.toBe(true);
+      const modules = fs.realpathSync(path.join(f.worktreeDir, "node_modules"));
+      expect(JSON.parse(fs.readFileSync(path.join(path.dirname(modules), "installed.json"), "utf8")).key).toBe(path.basename(path.dirname(modules)));
+    } else {
+      await expect(preparing).rejects.toThrow(/deadline exceeded \[commit: cold install and seal,/);
+      expect(fs.existsSync(path.join(f.worktreeDir, "node_modules"))).toBe(false);
+      expect(fs.readdirSync(f.cache).filter(name => name.startsWith("building"))).toEqual([]);
+    }
+    // The fence is free again for the next writer.
+    f.holdWriter()();
+  } finally { clock.mockRestore(); f.close(); }
 }, 30_000);
 
 test("an equal key in a peer namespace cannot admit a foreign link or a copied worktree registration", async () => {
@@ -1409,7 +1480,9 @@ test.each(["validation", "before commit", "after commit"] as const)("a deadline 
       const symlink = fs.promises.symlink;
       const hook = spyOn(fs.promises, "symlink").mockImplementation(async (...args) => {
         await symlink(...args);
-        now += 180_001;
+        // This fresh checkout installed cold, so its link runs under the
+        // install budget that began before it.
+        now += COLD_INSTALL_BUDGET_MS + 1;
       });
       restore = () => hook.mockRestore();
       await expect(prepareLockedDependencies(f.worktreeDir)).rejects.toThrow(/deadline exceeded \[commit: worktree link/);
