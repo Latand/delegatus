@@ -184,7 +184,9 @@ test.skipIf(process.platform !== "linux")("leaves accepted runtime input intact 
     try {
       peer.exec(`CREATE TRIGGER fixture_abort_revision BEFORE UPDATE ON registry_meta
         WHEN NEW.key='revision' BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END`);
-      expect(f.run().exitCode).toBe(1);
+      const refused = f.run();
+      expect(refused.exitCode).toBe(1);
+      expect(refused.stderr.toString()).toBe("checkout resume maintenance refused\n");
       expect(f.receiptRows()).toEqual(before);
       expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
       peer.exec("DROP TRIGGER fixture_abort_revision");
@@ -256,6 +258,14 @@ test.skipIf(process.platform !== "linux")("conversation aliases keep their unres
     const runtimeStore = new SqliteAgentRegistryStore(runtimeCopy, { normalize: normalizeRegistry, initialSnapshot: runtimeAlias });
     try { expect(runtimeStore.resumeSetupHasActiveDelivery(LAUNCH, f.approval.conversationId)).toBe(true); }
     finally { runtimeStore.close(); }
+    const before = f.receiptRows(runtimeCopy);
+    const approval = { ...f.approval, registryIdentity: databaseFileIdentity(runtimeCopy)!, expectedRowSha256: sha256(before[0]!) };
+    expect(() => repairAttestedResumeSetup({
+      state: f.state, filename: runtimeCopy, journalFile: f.journal, backupDirectory: f.backupDirectory,
+      approval, approvalSha256: sha256(JSON.stringify(approval)),
+      now: () => Date.parse(OBSERVED), assertAuthority: () => {}, withAuthority: run => run(),
+    })).toThrow("launch or conversation still owns registry work");
+    expect(f.receiptRows(runtimeCopy)).toEqual(before);
   } finally { f.registry.close(); }
 });
 
@@ -375,14 +385,15 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("the apply
     const env: NodeJS.ProcessEnv = { ...process.env, LLV_STATE_DIR: f.state, LLV_RESUME_REPAIR_POINTER_DIGEST: pointerDigest };
     delete env.LLV_VIEWER_DEPLOY_TARGET;
     const pythonCheck = `
-import json, pathlib, runpy, subprocess, sys
+import contextlib, fcntl, json, pathlib, runpy, subprocess, sys
 wrapper_path = sys.argv[1]
 wrapper = runpy.run_path(wrapper_path)
-config, approval, digest, backup, artifact_sha, artifact = sys.argv[2:]
+config, approval, digest, backup, artifact_sha, artifact, scenario = sys.argv[2:]
 plan = json.loads(pathlib.Path(config).read_text())
 class Adapter:
     def __init__(self):
-        self.plan, self.state, self.install = plan, pathlib.Path(plan['stateDir']), plan['installId']
+        self.plan = {**plan, 'checkoutHead': None} if scenario == 'changed-plan' else plan
+        self.state, self.install = pathlib.Path(plan['stateDir']), plan['installId']
         self.checkout, self.release = pathlib.Path(plan['checkout']), pathlib.Path(plan['releaseDir'])
         self.baseline, self.target = plan['baselinePointer'], plan['target']
         update = self.state / 'self-update'
@@ -395,13 +406,15 @@ class Adapter:
         if pathlib.Path(target) == self.checkout: return plan['checkoutHead']
         if pathlib.Path(target) == self.release: return plan['target']
         raise AssertionError('unexpected head target')
-    def command(self, *args, **kwargs): return []
-    def pending_update(self): return False
+    def command(self, *args, **kwargs):
+        if scenario == 'dependency-error': raise RuntimeError(config)
+        return scenario == 'dirty'
+    def pending_update(self): return scenario == 'custody'
     def jobs(self): return []
     def serving(self): return {}
     def close(self): pass
 deploy = {'Checkout': lambda unused: Adapter(), 'path_present': lambda unused: False,
-          'ready': lambda *unused, **kwargs: True,
+          'ready': lambda *unused, **kwargs: scenario != 'serving',
           'census_environment': lambda state: {
               key: value for key, value in __import__('os').environ.items()
               if key in {'PATH','HOME','TMPDIR','LANG','LANGUAGE','LC_ALL','LC_CTYPE','TZ'}
@@ -410,24 +423,84 @@ real_run_path = runpy.run_path
 runpy.run_path = lambda filename, *args, **kwargs: (
     deploy if pathlib.Path(filename).name == 'deploy-checkout.py' else real_run_path(filename, *args, **kwargs))
 sys.argv = [wrapper_path, '--config', config, '--approval', approval, '--approval-digest', digest,
-            '--artifact-sha', artifact_sha, '--backup-dir', backup, '--check-only']
-raise SystemExit(wrapper['main']())
+            '--artifact-sha', artifact_sha, '--backup-dir', backup]
+if scenario != 'apply': sys.argv.append('--check-only')
+if scenario == 'timeout':
+    def time_out(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+    subprocess.run = time_out
+with contextlib.ExitStack() as stack:
+    if scenario == 'held-lock':
+        lock = stack.enter_context(open(Adapter().state / 'deploy-verdicts' / ('lock-' + plan['installId']), 'a'))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    raise SystemExit(wrapper['main']())
 `;
-    const wrapperCheck = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
-      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
-      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    const wrapper = path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py");
+    const runWrapper = (scenario = "check", approvalDigest = digest) => Bun.spawnSync(
+      ["python3", "-c", pythonCheck, wrapper, config, plan, approvalDigest, f.backupDirectory,
+        "d".repeat(40), path.resolve(import.meta.dir, "../../.."), scenario],
+      { env, stdout: "pipe", stderr: "pipe", timeout: 15_000 },
+    );
+    function expectWrapperRefusal(result: ReturnType<typeof runWrapper>, reason: string) {
+      expect(result.exitCode).toBe(2);
+      expect(result.stdout.toString()).toBe("");
+      expect(result.stderr.toString()).toBe(`${reason}\n`);
+    }
+    const refusal = "Checkout resume maintenance refused";
+    const before = f.receiptRows();
+    const wrapperCheck = runWrapper();
     expect(wrapperCheck.stderr.toString()).toBe("");
     expect(wrapperCheck.exitCode).toBe(0);
     expect(JSON.parse(wrapperCheck.stdout.toString())).toMatchObject({ outcome: "checked", mode: "apply", authority: "checkout-install" });
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
     expect(fs.readdirSync(f.backupDirectory)).toEqual([]);
 
-    write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: "e".repeat(40) });
-    const mismatchedTarget = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
-      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
+    for (const [scenario, reason] of [
+      ["changed-plan", "checkout plan changed"],
+      ["dirty", "clean reviewed maintenance revision required"],
+      ["held-lock", "checkout installation lock busy"],
+      ["custody", "checkout installation custody changed"],
+      ["serving", "serving checkout identity unavailable"],
+      ["timeout", "checkout resume maintenance child timed out"],
+    ]) expectWrapperRefusal(runWrapper(scenario), `${refusal}: ${reason}`);
+    expectWrapperRefusal(runWrapper("dependency-error"), refusal);
+    expectWrapperRefusal(Bun.spawnSync(["python3", wrapper, "--config", "--fixture-private-argument"], {
       env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    }), `${refusal}: valid maintenance arguments required`);
+    expectWrapperRefusal(runWrapper("check", sha256("other approval")), `${refusal}: approval digest mismatch`);
+    fs.chmodSync(verdicts, 0o777);
+    expectWrapperRefusal(runWrapper(), `${refusal}: checkout installation lock directory unavailable`);
+    fs.chmodSync(verdicts, 0o775);
+    fs.unlinkSync(lock);
+    fs.symlinkSync(plan, lock);
+    expectWrapperRefusal(runWrapper(), `${refusal}: checkout installation lock unavailable`);
+    fs.unlinkSync(lock);
+    write(config, { ...planValue, target: "e".repeat(40) });
+    expectWrapperRefusal(runWrapper(), `${refusal}: checkout plan differs from approved repair`);
+    write(config, { ...planValue, stateDir: path.join(f.state, "foreign-state") });
+    const mismatchedState = Bun.spawnSync(["python3", wrapper, "--config", config, "--approval", plan,
+      "--approval-digest", digest, "--artifact-sha", "d".repeat(40), "--backup-dir", f.backupDirectory,
+      "--check-only"], { env, stdout: "pipe", stderr: "pipe", timeout: 15_000 });
+    expectWrapperRefusal(mismatchedState, `${refusal}: LLV_STATE_DIR must explicitly match the plan`);
+    write(config, planValue);
+    const validRecord = fs.readFileSync(launcher);
+    write(launcher, { ...JSON.parse(validRecord.toString()), checkout: "/fixture/foreign-checkout" });
+    expectWrapperRefusal(runWrapper(), `${refusal}: checkout launcher topology differs from plan`);
+    fs.writeFileSync(launcher, validRecord);
+    expect(f.receiptRows()).toEqual(before);
+    expect(fs.readdirSync(f.backupDirectory)).toEqual([]);
+    const journalWriter = new Database(f.journal);
+    try {
+      journalWriter.exec("BEGIN IMMEDIATE");
+      const busy = runWrapper("apply");
+      expect(busy.exitCode).toBe(1);
+      expect(busy.stdout.toString()).toBe("");
+      expect(busy.stderr.toString()).toBe("SQLITE_BUSY\n");
+    } finally { journalWriter.close(); }
+    expect(f.receiptRows()).toEqual(before);
+
+    write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: "e".repeat(40) });
+    const mismatchedTarget = runWrapper();
     expect(mismatchedTarget.exitCode).not.toBe(0);
     expect(mismatchedTarget.stderr.toString()).toContain("serving checkout authority changed");
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
@@ -437,10 +510,7 @@ raise SystemExit(wrapper['main']())
       mode: "sqlite", releaseRevision: "e".repeat(40), updatedAt: OBSERVED,
       activationReadyAt: OBSERVED, releaseReadyAt: OBSERVED });
     write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: approval.baselineSha });
-    const mismatchedAuthority = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
-      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
-      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    const mismatchedAuthority = runWrapper();
     expect(mismatchedAuthority.exitCode).not.toBe(0);
     expect(mismatchedAuthority.stderr.toString()).toContain("serving checkout authority changed");
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
@@ -461,7 +531,7 @@ os.chmod(directory, 0o775)
 original = os.getuid; os.getuid = lambda: original() + 1
 assert not module['owned_lock_directory'](directory)
 `;
-    expect(Bun.spawnSync(["python3", "-c", lockValidation, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"), verdicts], {
+    expect(Bun.spawnSync(["python3", "-c", lockValidation, wrapper, verdicts], {
       stdout: "pipe", stderr: "pipe", timeout: 5_000,
     }).exitCode).toBe(0);
 
@@ -481,9 +551,7 @@ with open(sys.argv[1], "a") as lock:
       stdout: "pipe", stderr: "pipe", timeout: 15_000,
     }).stderr.toString()).toContain("checkout release pointer changed");
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
-    const settled = Bun.spawnSync(["python3", "-c", locked, lock, ...args], {
-      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    const settled = runWrapper("apply");
     expect(settled.stderr.toString()).toBe("");
     expect(settled.exitCode).toBe(0);
     expect(f.registry.launchSetupBlocker()).toBe(LIVE);

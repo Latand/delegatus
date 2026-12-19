@@ -1,8 +1,9 @@
+import { SQLiteError } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 
 import {
-  openResumeSetupRegistry, readResumeSetupApproval, repairAttestedResumeSetup, sha256,
+  openResumeSetupRegistry, readResumeSetupApproval, repairAttestedResumeSetup, ResumeSetupRefused, sha256,
 } from "@/lib/agent/ownerAttestedResumeRepair";
 import { registryBackendDescriptorPath, resolveRegistryBackend } from "@/lib/agent/registryBackendIdentity";
 import { processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
@@ -13,20 +14,20 @@ import { readHotStateAuthority, readHotStateReleaseTarget, withHotStateAuthority
 import { isOperatorOwnedDirectory } from "@/lib/stateOwnership";
 
 function privateDirectory(filename: string): string {
-  if (!path.isAbsolute(filename) || fs.realpathSync(filename) !== filename) throw new Error("canonical directory required");
+  if (!path.isAbsolute(filename) || fs.realpathSync(filename) !== filename) throw new ResumeSetupRefused("canonical directory required");
   const stat = fs.lstatSync(filename);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
-    throw new Error("operator-owned private directory required");
+    throw new ResumeSetupRefused("operator-owned private directory required");
   return filename;
 }
 
 function privateFile(filename: string, limit = Infinity): Buffer {
-  if (!path.isAbsolute(filename) || fs.realpathSync(filename) !== filename) throw new Error("canonical file required");
+  if (!path.isAbsolute(filename) || fs.realpathSync(filename) !== filename) throw new ResumeSetupRefused("canonical file required");
   const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || stat.mode & 0o077 || stat.size > limit)
-      throw new Error("operator-owned private file required");
+      throw new ResumeSetupRefused("operator-owned private file required");
     // Large database files only need the descriptor inspection.
     if (limit === Infinity) return Buffer.alloc(0);
     const bytes = Buffer.alloc(limit + 1);
@@ -35,13 +36,13 @@ function privateFile(filename: string, limit = Infinity): Buffer {
       count = fs.readSync(fd, bytes, length, bytes.length - length, null);
       if (!count) break;
     }
-    if (length > limit) throw new Error("private file exceeds its bound");
+    if (length > limit) throw new ResumeSetupRefused("private file exceeds its bound");
     return bytes.subarray(0, length);
   } finally { fs.closeSync(fd); }
 }
 
 const requireAbsent = (filename: string) => {
-  if (fs.lstatSync(filename, { throwIfNoEntry: false })) throw new Error("competing checkout custody");
+  if (fs.lstatSync(filename, { throwIfNoEntry: false })) throw new ResumeSetupRefused("competing checkout custody");
 };
 
 function main(): void {
@@ -50,7 +51,7 @@ function main(): void {
   const checkOnly = mode === "check-apply";
   if (process.platform !== "linux" || (applying && !process.getuid?.()) || !["inspect-copy", "copy", "apply", "check-apply"].includes(mode ?? "")
     || !process.env.LLV_STATE_DIR || !input || extra || applying !== Boolean(lockDescriptor))
-    throw new Error("explicit checkout maintenance mode and state required");
+    throw new ResumeSetupRefused("explicit checkout maintenance mode and state required");
   const state = privateDirectory(process.env.LLV_STATE_DIR);
   const legacy = path.join(state, "agent-registry.json");
   const descriptor = registryBackendDescriptorPath(legacy);
@@ -58,21 +59,21 @@ function main(): void {
   const backend = resolveRegistryBackend(legacy, {});
   const filename = backend.sqliteFilename;
   if (backend.source !== "descriptor" || backend.mode !== "sqlite" || backend.pendingJsonImport || !filename)
-    throw new Error("initialized SQLite registry authority required");
+    throw new ResumeSetupRefused("initialized SQLite registry authority required");
   privateFile(filename);
   if (!applying) {
-    if (isOperatorOwnedDirectory(state)) throw new Error("copy must be outside operator state");
+    if (isOperatorOwnedDirectory(state)) throw new ResumeSetupRefused("copy must be outside operator state");
     requireAbsent(path.join(state, "self-update"));
   }
   if (mode === "inspect-copy") {
     if (!approvedDigest || !/^[0-9a-f]{16}$/.test(approvedDigest) || backupDir || !/^[0-9a-f-]{36}$/.test(input))
-      throw new Error("one full launch id and install id required");
+      throw new ResumeSetupRefused("one full launch id and install id required");
     const journal = path.join(state, `runtime-events-${approvedDigest}.sqlite`);
     privateFile(journal);
     const store = openResumeSetupRegistry(filename);
     try {
       const raw = store.resumeSetupRow(input);
-      if (!raw) throw new Error("launch unavailable");
+      if (!raw) throw new ResumeSetupRefused("launch unavailable");
       const { state: receiptState, conversationId, ownerAttestedResumeSettlement } = JSON.parse(raw);
       console.log(JSON.stringify({ stateIdentity: databaseFileIdentity(state), registryIdentity: databaseFileIdentity(filename),
         journalIdentity: databaseFileIdentity(journal), expectedRowSha256: sha256(raw), conversationId, receiptState,
@@ -80,16 +81,16 @@ function main(): void {
     } finally { store.close(); }
     return;
   }
-  if (!approvedDigest || !backupDir) throw new Error("approval digest and private backup directory required");
+  if (!approvedDigest || !backupDir) throw new ResumeSetupRefused("approval digest and private backup directory required");
   const approval = readResumeSetupApproval(privateFile(input, 16 * 1024), approvedDigest);
-  if (approval.mode !== (checkOnly ? "apply" : mode)) throw new Error("approval mode mismatch");
+  if (approval.mode !== (checkOnly ? "apply" : mode)) throw new ResumeSetupRefused("approval mode mismatch");
   if (applying) {
     const descriptor = Number(lockDescriptor);
     const lockPath = path.join(state, "deploy-verdicts", `lock-${approval.installId}`);
     if (!Number.isSafeInteger(descriptor) || descriptor < 3 || descriptor > 1024
       || databaseFileIdentity(`/proc/self/fd/${descriptor}`) !== databaseFileIdentity(lockPath)
       || !/^lock:\s+\d+: FLOCK\s+ADVISORY\s+WRITE\s+/m.test(fs.readFileSync(`/proc/self/fdinfo/${descriptor}`, "utf8")))
-      throw new Error("checkout installation lock required");
+      throw new ResumeSetupRefused("checkout installation lock required");
   }
   const backups = privateDirectory(backupDir);
   const journal = path.join(state, `runtime-events-${approval.installId}.sqlite`);
@@ -102,18 +103,18 @@ function main(): void {
   const hotReleaseTarget = applying ? readHotStateReleaseTarget(state) : null;
   const checkoutInstall = applying && hotAuthority === null && hotReleaseTarget === null;
   const verifyAuthority = (owner: ProcessIdentity) => {
-    if (!privateFile(descriptor, 4096).equals(backendAtOpen)) throw new Error("registry backend authority changed");
+    if (!privateFile(descriptor, 4096).equals(backendAtOpen)) throw new ResumeSetupRefused("registry backend authority changed");
     if (!applying) {
       requireAbsent(update);
       return;
     }
     requireAbsent(request);
     requireAbsent(launcherControlFile(request, "trial"));
-    if (activeDrain(path.join(update, "auto-drain.json"))) throw new Error("deployment drain owns checkout custody");
+    if (activeDrain(path.join(update, "auto-drain.json"))) throw new ResumeSetupRefused("deployment drain owns checkout custody");
     const record = readLauncherRecord(launcher);
     const pointerBytes = privateFile(pointer, 16 * 1024);
     if (sha256(pointerBytes) !== process.env.LLV_RESUME_REPAIR_POINTER_DIGEST)
-      throw new Error("checkout release pointer changed");
+      throw new ResumeSetupRefused("checkout release pointer changed");
     const release = JSON.parse(pointerBytes.toString("utf8"));
     const authority = readHotStateAuthority(state);
     const releaseTarget = readHotStateReleaseTarget(state);
@@ -132,20 +133,20 @@ function main(): void {
       || owner.bootEpoch !== epoch || processIdentityStatus(owner) !== "alive"
       || [record.launcher, record.runtimeHost].some(entry => entry.pid === null || !entry.startIdentity
         || processIdentityStatus({ pid: entry.pid, startIdentity: `${entry.pid}:${entry.startIdentity}`, bootEpoch: epoch }) !== "alive"))
-      throw new Error("serving checkout authority changed");
+      throw new ResumeSetupRefused("serving checkout authority changed");
   };
   if (checkOnly) {
     if (databaseFileIdentity(state) !== approval.stateIdentity
       || databaseFileIdentity(filename) !== approval.registryIdentity
       || databaseFileIdentity(journal) !== approval.journalIdentity)
-      throw new Error("approved maintenance store identity changed");
+      throw new ResumeSetupRefused("approved maintenance store identity changed");
     const reader = openResumeSetupRegistry(filename);
     try {
       const raw = reader.resumeSetupRow(approval.launchId);
       const row = raw ? JSON.parse(raw) as { launchId?: string; conversationId?: string; state?: string; admissionOwner?: ProcessIdentity } : null;
       if (!raw || sha256(raw) !== approval.expectedRowSha256 || row?.launchId !== approval.launchId
         || row.conversationId !== approval.conversationId || row.state !== "starting" || !row.admissionOwner)
-        throw new Error("approved receipt revision changed");
+        throw new ResumeSetupRefused("approved receipt revision changed");
       verifyAuthority(row.admissionOwner);
       console.log(JSON.stringify({ outcome: "checked", mode: "apply",
         authority: checkoutInstall ? "checkout-install" : "published-hot-state" }));
@@ -164,9 +165,13 @@ function main(): void {
 if (import.meta.main) {
   try { main(); }
   catch (error) {
-    // Native IO and SQLite errors can contain private paths or values.
-    console.error(error instanceof Error && error.constructor === Error && !("code" in error)
-      ? error.message : "checkout resume maintenance refused");
+    // Emit only our fixed reasons and recognized codes. Dependency errors can
+    // include paths or values even when they are plain Errors.
+    if (error instanceof ResumeSetupRefused) console.error(error.message);
+    else if (error instanceof SQLiteError && error.code === "SQLITE_BUSY") console.error("SQLITE_BUSY");
+    // Preserve the maintenance writer's fixed contention reason.
+    else if (error instanceof Error && error.message === "agent registry writer busy") console.error("agent registry writer busy");
+    else console.error("checkout resume maintenance refused");
     process.exitCode = 1;
   }
 }

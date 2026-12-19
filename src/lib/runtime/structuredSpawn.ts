@@ -3022,7 +3022,7 @@ function processKey(identity: ProcessIdentity): string {
 /** Merge one cleanup observation into another without discarding identities. */
 export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanupEvidence,
   from: Partial<StructuredSetupCleanupEvidence>): void {
-  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld"] as const) {
+  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld", "execAckWithheld"] as const) {
     const incoming = from[field];
     if (!incoming?.length) continue;
     const known = new Set((into[field] ?? []).map(processKey));
@@ -3054,8 +3054,10 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
   }
   const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
     ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
+  const withheldExec = [...(setup?.execAckWithheld ?? []), ...(evidence.execAckWithheld ?? [])];
   mergeStructuredSetupCleanupEvidence(evidence,
-    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
+    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root))
+      && !withheldExec.some(known => known.bootEpoch === root.bootEpoch && sameRecordedProcessIdentity(known, root)))));
 }
 
 /** Replay the original owner's failure write within the foreground budget.
@@ -3936,6 +3938,9 @@ export async function spawnStructuredConversation(
           setupWaiter = native;
         },
         startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
+        execAckWithheld: (roots: readonly ProcessIdentity[]) => {
+          mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { execAckWithheld: [...roots] });
+        },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
         } }
