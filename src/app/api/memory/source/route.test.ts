@@ -86,8 +86,12 @@ test("a switch, flip and manual undo affect one project and keep both stores", a
   const reverted = await PUT(request(undo));
   expect(reverted.status).toBe(200);
   const restored = await reverted.json();
-  expect(restored).toMatchObject({ choice: "engines", trial: { id, undo: { at: expect.any(String), by: "operator" } } });
-  expect(Number.isFinite(Date.parse(restored.trial.undo.at))).toBe(true);
+  // Read the time before matching: an asymmetric matcher inside toMatchObject
+  // can be written back into the received object under Bun.
+  const undoneAt: unknown = restored.trial?.undo?.at;
+  expect(typeof undoneAt).toBe("string");
+  expect(Number.isFinite(Date.parse(undoneAt as string))).toBe(true);
+  expect(restored).toMatchObject({ choice: "engines", trial: { id, undo: { at: undoneAt, by: "operator" } } });
   expect(await selectProjectMemorySource("atlas", id, () => false, "2026-12-17T13:00:00.000Z")).toBeNull();
   expect(await (await get("atlas")).json()).toEqual(restored);
   expect(engineMemoryOff({ project: "atlas" })).toBe(false);
