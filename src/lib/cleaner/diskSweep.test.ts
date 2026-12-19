@@ -11,7 +11,7 @@ import { AttemptTempStore } from "@/lib/runtime/attemptTempRetention";
 import { finishedLane } from "@/lib/runtime/attemptTempRetention.testSupport";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { createCleanerJournal, cleanerJournalFile, diskCleanerStateFile } from "./diskJournal";
-import { ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
+import { OWNERS_UNREADABLE_HOLD, ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
 import * as attemptTempFilesystem from "@/lib/runtime/attemptTempFilesystem";
 import { diskCleanerAllowed } from "./diskState";
 import { createTask } from "@/lib/tasks/commands";
@@ -322,7 +322,7 @@ test.skipIf(process.platform !== "linux")("a bare Git evidence repository is pre
   }
 }, 30_000);
 
-test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks nothing, and one that loses them stops at that root", async () => {
+test.skipIf(process.platform !== "linux")("an unreadable owner holds the items it may hold and the slice goes on to every later root", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-owners-"));
   const saved = { state: process.env.LLV_STATE_DIR, port: process.env.PORT, cleaner: process.env.LLV_CLEANER };
   process.env.LLV_STATE_DIR = path.join(root, "state"); delete process.env.PORT; delete process.env.LLV_CLEANER;
@@ -354,24 +354,25 @@ test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks
     let containers = 0;
     const ports = (scan: NonNullable<Parameters<typeof runCleanerSweep>[1]>["scan"]) =>
       ({ scan, now: () => now, containerReferences: async () => { containers++; return true; } });
+    const hold = expect.objectContaining({ reason: expect.stringContaining(OWNERS_UNREADABLE_HOLD) });
     for (const request of [{ id, class: "owners" }, { id, class: "attempt-temp", after: "" }, { id, class: "evidence" }] as const) {
-      expect(await runCleanerSweep(request, ports(unreadable))).toEqual({ kept: [], errors: 1,
-        errorDetails: [{ reason: "process reference inventory contains unreadable owners" }], next: null, more: false, ownersUnreadable: true });
+      const result = await runCleanerSweep(request, ports(unreadable));
+      // The pass goes on: an unreadable owner holds its items and ends nothing.
+      expect(result.ownersUnreadable).toBeUndefined();
+      // The evidence class has no candidate here, so it never asks.
+      if (request.class !== "evidence") expect(result.kept).toContainEqual(hold);
     }
-    expect(measure).not.toHaveBeenCalled();
     expect(containers).toBe(0);
-    expect(fs.readFileSync(cleanerJournalFile(id), "utf8")).toBe("");
-    // Readable at the start, unreadable at the first root's proof: the later roots are not walked.
+    expect(fs.readFileSync(cleanerJournalFile(id), "utf8")).not.toContain("removed");
+    // Readable at the start, unreadable at the first root's proof: every root
+    // is still asked about, each with a fresh inventory, and each is held.
     const readable = { ownNamespace: "fixture", processes: [] };
+    let asked = 0;
     const result = await runCleanerSweep({ id, class: "attempt-temp", after: "" },
-      ports(roots => roots.length > 1 ? unreadable() : readable));
-    expect(result).toMatchObject({ ownersUnreadable: true, next: null, more: false });
-    expect(result.errors).toBeGreaterThan(0);
-    expect(result.errorDetails).toHaveLength(result.errors);
-    expect(result.errorDetails).toContainEqual({
-      path: directories[0], reason: expect.stringContaining("process reference inventory contains unreadable owners"),
-    });
-    expect(measure).toHaveBeenCalledTimes(1);
+      ports(roots => roots.length > 1 ? (asked++, unreadable()) : readable));
+    expect(result.ownersUnreadable).toBeUndefined();
+    expect(result.kept).toContainEqual(hold);
+    expect(asked).toBeGreaterThanOrEqual(directories.length);
     for (const directory of directories) expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("preserve");
     expect(await runCleanerSweep({ id, class: "owners" }, ports(() => readable))).toEqual({ kept: [], errors: 0, next: null, more: false });
   } finally {

@@ -27,6 +27,14 @@
  * ancestor, and its last line sits inside the page. PNGs go to
  * LANDING_RENDER_DIR.
  *
+ * `--check-downloads` renders the footer's install section with the app
+ * downloads at 1440, 900 and 390 wide, in both languages and colour schemes,
+ * and fails unless each button and line reads whole in the page's language,
+ * links to a release asset, is at least 44 px tall and reaches 4.5:1 contrast,
+ * and the first-open link matches the band's terminal link in size, colour,
+ * underline and height.
+ * PNGs and downloads-check.json go to LANDING_RENDER_DIR.
+ *
  * `--check-conversation` opens the «A conversation» frame at 1440 in both
  * languages and fails unless the agent window fills the frame and its reader
  * wears the plain border, without the role ribbon or a focus ring nobody asked for.
@@ -655,6 +663,124 @@ if (promptCheck) {
   } finally { await browser.close(); server.stop(true); }
   for (const failure of failures) console.error(failure);
   console.log(failures.length ? `${failures.length} clipped prompt(s)` : "every expanded prompt reads to its last line");
+  process.exit(failures.length ? 1 : 0);
+}
+
+/* The app downloads in the footer band, at 1440×900, at 900 (between the two
+   named widths) and at 390×844, in both languages and under a dark and a light
+   colour scheme. Each label, requirement line and the first-open note must lie
+   whole inside its link or the window, read in the page's language, link to
+   the release asset, stay a comfortable target, and reach 4.5:1 against the
+   band; the page must not scroll sideways. */
+async function checkDownloads(): Promise<string[]> {
+  const failures: string[] = [];
+  const rows: unknown[] = [];
+  const widths = [VIEWPORTS[0], { name: "900", width: 900, height: 900, phone: false }, VIEWPORTS[1]] as const;
+  for (const lang of ["en", "uk"] as Locale[]) {
+    for (const viewport of widths) {
+      for (const scheme of ["dark", "light"] as const) {
+        const label = `${lang}-${viewport.name}-${scheme}`;
+        if (only && !label.startsWith(only)) continue;
+        const context = await browser.newContext({
+          viewport: { width: viewport.width, height: viewport.height }, deviceScaleFactor: viewport.phone ? 3 : 1, colorScheme: scheme,
+          ...(viewport.phone ? { hasTouch: true, isMobile: true } : {}),
+        });
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        await page.goto(`${base}?lang=${lang}`);
+        /* Measured as the window shows them, scrolled until the block is whole. */
+        await page.locator(".get-app").evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await settle(page, 400);
+        await page.screenshot({ path: path.join(out, `downloads-${label}-window.png`) });
+        const seen = await page.evaluate(() => {
+          const strings = (window as unknown as { DLG: { copy: { strings: Record<string, Record<string, string>> } } }).DLG.copy.strings;
+          const lang = document.documentElement.lang;
+          const probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+          const rgb = (color: string) => {
+            probe.clearRect(0, 0, 1, 1);
+            probe.fillStyle = color;
+            probe.fillRect(0, 0, 1, 1);
+            return [...probe.getImageData(0, 0, 1, 1).data].slice(0, 3);
+          };
+          const luminance = (color: string) => {
+            const [r, g, b] = rgb(color).map((v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+            return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+          };
+          const band = getComputedStyle(document.querySelector(".band")!).backgroundColor;
+          const contrast = (el: Element) => {
+            const [a, b] = [luminance(getComputedStyle(el).color), luminance(band)].sort((x, y) => y - x);
+            return Math.round(((a! + 0.05) / (b! + 0.05)) * 100) / 100;
+          };
+          const textRects = (el: Element) => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            return [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+          };
+          const outside = (el: Element, box: DOMRect) => textRects(el).some((rect) => rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.top < box.top - 0.5 || rect.bottom > box.bottom + 0.5);
+          const view = new DOMRect(0, 0, innerWidth, innerHeight);
+          const links = [...document.querySelectorAll<HTMLAnchorElement>(".dl-btn")].map((link) => {
+            const text = link.querySelector("span")!;
+            const box = link.getBoundingClientRect();
+            const style = getComputedStyle(link);
+            const inner = new DOMRect(box.left + parseFloat(style.paddingLeft), box.top, box.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight), box.height);
+            return {
+              kind: link.dataset.download, href: link.href, text: text.textContent, expected: strings[lang]![`app.${link.dataset.download}`],
+              width: Math.round(box.width), height: Math.round(box.height), lines: new Set(textRects(text).map((rect) => Math.round(rect.top))).size,
+              cutByLink: outside(text, inner), cutByWindow: outside(text, view), contrast: contrast(text),
+            };
+          });
+          const lines = [...document.querySelectorAll(".get-app-lead, .dl-needs, .get-app-note, .get-app-note a")].map((el) => ({
+            text: el.textContent!.trim().replace(/\s+/g, " "), cutByWindow: outside(el, view), contrast: contrast(el),
+          }));
+          /* The first-open link reads as the band's other text link. */
+          const linkLook = (el: Element) => {
+            const style = getComputedStyle(el);
+            return { fontSize: style.fontSize, color: style.color, decoration: style.textDecorationColor, offset: style.textUnderlineOffset, height: Math.round(el.getBoundingClientRect().height) };
+          };
+          const firstOpen = linkLook(document.querySelector(".get-app-note a")!);
+          const sibling = linkLook(document.querySelector(".band .legacy-link")!);
+          return {
+            links, lines, firstOpen, sibling,
+            expectedLines: ["app.lead", "app.macNeeds", "app.debNeeds"].map((key) => strings[lang]![key]!.replace(/\s+/g, " ")),
+            overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        });
+        for (const link of seen.links) {
+          if (link.text !== link.expected) failures.push(`${label}: the ${link.kind} button reads ${JSON.stringify(link.text)}, not ${JSON.stringify(link.expected)}`);
+          if (!/^https:\/\/github\.com\/Latand\/delegatus\/releases\/download\/v\d+\.\d+\.\d+\/[^/]+\.(dmg|deb)$/.test(link.href)) failures.push(`${label}: the ${link.kind} button links to ${link.href}`);
+          if (link.cutByLink) failures.push(`${label}: the ${link.kind} label runs out of its button`);
+          if (link.cutByWindow) failures.push(`${label}: the ${link.kind} label runs out of the window`);
+          if (link.height < 44) failures.push(`${label}: the ${link.kind} button is ${link.height}px tall`);
+          if (link.contrast < 4.5) failures.push(`${label}: the ${link.kind} label has contrast ${link.contrast}`);
+        }
+        for (const [index, key] of seen.expectedLines.entries()) {
+          if (seen.lines[index]!.text !== key) failures.push(`${label}: line ${index} reads ${JSON.stringify(seen.lines[index]!.text)}`);
+        }
+        for (const line of seen.lines) {
+          if (line.cutByWindow) failures.push(`${label}: ${JSON.stringify(line.text)} runs out of the window`);
+          if (line.contrast < 4.5) failures.push(`${label}: ${JSON.stringify(line.text)} has contrast ${line.contrast}`);
+        }
+        for (const key of ["fontSize", "color", "decoration", "offset", "height"] as const) {
+          if (seen.firstOpen[key] !== seen.sibling[key]) failures.push(`${label}: the first-open link's ${key} is ${seen.firstOpen[key]}, the band's terminal link's is ${seen.sibling[key]}`);
+        }
+        if (seen.overflowX > 0) failures.push(`${label}: the page scrolls sideways by ${seen.overflowX}px`);
+        if (errors.length) failures.push(`${label}: page errors ${errors.join("; ")}`);
+        await page.locator(".band-inner").screenshot({ path: path.join(out, `downloads-${label}.png`) });
+        rows.push({ label, ...seen, errors });
+        await context.close();
+      }
+    }
+  }
+  fs.writeFileSync(path.join(out, "downloads-check.json"), `${JSON.stringify(rows, null, 2)}\n`);
+  return failures;
+}
+
+if (process.argv.includes("--check-downloads")) {
+  let failures: string[] = [];
+  try { failures = await checkDownloads(); } finally { await browser.close(); server.stop(true); }
+  for (const failure of failures) console.error(failure);
+  console.log(failures.length ? `${failures.length} download problem(s)` : `both downloads read whole in every case; renders in ${out}`);
   process.exit(failures.length ? 1 : 0);
 }
 
