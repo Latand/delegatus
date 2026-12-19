@@ -253,6 +253,7 @@ test("an activation that finds another lane's dependency writer gives up its tur
     release();
     h.advanceWallClock(10_000);
     await tickPipelines([], h.ports);
+    await tickPipelines([], h.ports);
     expect(h.spawnInputs.map(input => input.clientAttemptId)).toEqual([`pipeline_${pipeline.id}_build_1`]);
     expect(fs.realpathSync(local)).toBe(fs.realpathSync(path.join(warm, "node_modules")));
     const attempts = running().runs[0]!.attempts;

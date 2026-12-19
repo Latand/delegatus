@@ -1480,7 +1480,9 @@ test.each(["validation", "before commit", "after commit"] as const)("a deadline 
       const symlink = fs.promises.symlink;
       const hook = spyOn(fs.promises, "symlink").mockImplementation(async (...args) => {
         await symlink(...args);
-        now += 180_001;
+        // This fresh checkout installed cold, so its link runs under the
+        // install budget that began before it.
+        now += COLD_INSTALL_BUDGET_MS + 1;
       });
       restore = () => hook.mockRestore();
       await expect(prepareLockedDependencies(f.worktreeDir)).rejects.toThrow(/deadline exceeded \[commit: worktree link/);

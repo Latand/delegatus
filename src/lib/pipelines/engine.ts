@@ -9357,7 +9357,6 @@ async function spawnCorrelatedRunStage(
           exec: ports.exec, signal: setupAbort.signal, assertCurrent: assertSetupCurrent, repository: pipeline.repoDir,
           ...(deferBusyWriter && attempt.activation ? { onWriterWait: dependencyWriterTurn(attempt, ports) } : {}),
         }));
-      if (attempt.activation?.dependencyWriterWait) delete attempt.activation.dependencyWriterWait;
       assertSetupCurrent();
       if (!lockedDependencies) isolateWorktreeDependencies(pipeline);
       await preparePipelineSetup(pipeline, stage, attempt, ports.now, persist, ports.executeProjectSetup, setupAbort.signal, assertSetupCurrent);
@@ -9483,6 +9482,8 @@ async function spawnCorrelatedRunStage(
     assertSetupCurrent();
     assertInputCurrent();
     spawnInput = preparedInput;
+    // The writer wait ended; the next persist of this attempt drops the mark.
+    if (attempt.activation?.dependencyWriterWait) delete attempt.activation.dependencyWriterWait;
     if (attempt.activation?.prepareInput || prepareInput) {
       if (attempt.activation) {
         attempt.activation.input = spawnInput;
