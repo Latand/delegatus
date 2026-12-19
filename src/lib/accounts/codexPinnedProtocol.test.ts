@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
 import { beforeEach, describe, expect, test } from "bun:test";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { CodexPinnedProtocol, codexSchemaScratchRoot, generateCodexSchemas, resetCodexProtocolAdmissionsForTest, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
 import { CodexAppServerClient } from "./codexAppServer";
 import { NativeCodexQueue, type NativeQueueInput } from "../runtime/nativeCodexQueue";
@@ -550,6 +552,12 @@ else cp "$FIXTURE_SCHEMAS/stable.json" "$out/codex_app_server_protocol.schemas.j
     const pidsFile = path.join(root, "pids");
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
     const started = () => fs.existsSync(pidsFile) ? fs.readFileSync(pidsFile, "utf8").split(/\s+/).filter(Boolean).map(Number) : [];
+    // Record each reported pid's start identity while the hung fixture still runs;
+    // cleanup signals only those identities, never a pid read back later.
+    const identities = new Map<number, ProcessIdentity>();
+    const recording = setInterval(() => {
+      for (const pid of started()) if (!identities.has(pid)) identities.set(pid, captureProcessIdentity(pid));
+    }, 5);
     try {
       const binary = path.join(root, "codex");
       fs.writeFileSync(binary, `#!/bin/sh
@@ -592,7 +600,8 @@ else cp "$FIXTURE_SCHEMAS/stable.json" "$4/codex_app_server_protocol.schemas.jso
         if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
       }
     } finally {
-      for (const pid of started()) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+      clearInterval(recording);
+      for (const identity of identities.values()) signalFixtureIdentity(identity, "SIGKILL");
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 10_000);

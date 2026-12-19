@@ -1810,6 +1810,56 @@ test("a stage the lane stopped on after it passed says the stop's reason in its 
   expect(answers.map((button) => [button.dataset.paneAnswer, button.textContent, button.disabled])).toEqual([["retry-stage", translate("en", "kanban.pipelineAct.label.retry-stage", { stage: "Fix" }), false]]);
 });
 
+/* #5088: a question the engine settled is answered in the stop's own form, with
+   the board's pipeline ports, and not in the stage conversation's composer. */
+test("a settled question is answered in its pane's form with the stage, attempt and revision the board read", async () => {
+  const question = { seq: 1, at: new Date(0).toISOString(), actor: { kind: "agent" }, verdict: { status: "needs_decision", findings: [] }, summary: "Keep the header row in the CSV?", provenance: { state: "complete", outputs: [] }, calls: 1 };
+  const record = shapeLane([stage("design", "architect", "build"), stage("build", "builder", null)],
+    { design: [attempt(1, "passed", implement1, 3000)], build: [attempt(1, "needs_decision", implement2, 600, { report: question, completedAt: iso(300), verdict: { status: "needs_decision", findings: [] } })] }, "needs_decision", "build");
+  const { host, route } = mount(record, { files: [implement1, implement2] });
+  await tick();
+  /* The open card asks it too, with the question in words. */
+  const onCard = card(host).querySelector<HTMLElement>("[data-lane-question]");
+  expect(onCard?.querySelector("[data-lane-question-text]")?.textContent).toBe("Keep the header row in the CSV?");
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  const view = pane(host, "build")!;
+  const form = view.querySelector<HTMLElement>("[data-pane-stop] [data-lane-question]")!;
+  expect(form.getAttribute("data-lane-question-read")).toBe("ready");
+  /* One status line states the stop, then the question once, in the form; the
+     hint that sent the answer to the composer is gone. */
+  const asked = view.querySelectorAll("[data-stage-question]");
+  expect([...asked].map((element) => [element.textContent, form.contains(element)])).toEqual([["Keep the header row in the CSV?", true]]);
+  expect(view.querySelectorAll("[data-pane-stop] .stage-report, [data-pane-stop] [data-lane-stop]")).toHaveLength(0);
+  const status = form.querySelector("[data-lane-question-status]")!;
+  expect(status.compareDocumentPosition(asked[0]!) & dom.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(view.querySelector("[data-answer-hint]")).toBeNull();
+  expect(view.querySelectorAll("[data-pane-answer]")).toHaveLength(0);
+  type(form.querySelector<HTMLTextAreaElement>("[data-lane-question-field]")!, "Keep it.");
+  click(form.querySelector("[data-lane-question-send]"));
+  await tick(20);
+  expect(route.patches).toHaveLength(1);
+  const body = route.patches[0]!.body as PatchPipelineRequest & { clientRequestId: string };
+  expect(route.patches[0]!.id).toBe(record.id);
+  expect({ ...body, clientRequestId: body.clientRequestId.startsWith("board-answer-") }).toEqual({
+    action: "resolve-decision", clientRequestId: true, answer: "Keep it.", expectedStageId: "build", expectedAttempt: 1, expectedRevision: REVISION,
+  });
+});
+
+test("a question carried only in the stage's output is answered in the form, with no retry beside it", async () => {
+  const record = shapeLane([stage("design", "architect", "build"), stage("build", "builder", null)],
+    { design: [attempt(1, "passed", implement1, 3000)], build: [attempt(1, "needs_decision", implement2, 600, { output: "Keep the header row in the CSV?", completedAt: iso(300), verdict: { status: "needs_decision", findings: [] } })] }, "needs_decision", "build");
+  const { host } = mount(record, { files: [implement1, implement2] });
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  const view = pane(host, "build")!;
+  expect(view.querySelector("[data-pane-stop] [data-lane-question] [data-lane-question-text]")?.textContent).toBe("Keep the header row in the CSV?");
+  /* Retry would run the stage again without the answer. */
+  expect(view.querySelectorAll("[data-pane-answer]")).toHaveLength(0);
+  expect(view.querySelector("[data-answer-hint]")).toBeNull();
+});
+
 test("a stage that asked a question points to the composer under its conversation and offers no retry button", async () => {
   const question = { seq: 1, at: new Date(0).toISOString(), actor: { kind: "agent" }, verdict: { status: "needs_decision", findings: [] }, summary: "Keep the header row in the CSV?", provenance: { state: "complete", outputs: [] }, calls: 1 };
   const record = shapeLane([stage("design", "architect", "build"), stage("build", "builder", null)],

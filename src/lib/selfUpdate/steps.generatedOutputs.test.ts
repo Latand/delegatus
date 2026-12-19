@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareExistingRelease, realPorts, UpdateRunner } from "./steps";
 import { runGit } from "./git";
+import { outputFingerprint } from "./outputFingerprint";
 import { ReleasePointer } from "./release";
 
 const roots: string[] = [];
@@ -100,6 +101,63 @@ test("final cross-root mutation withdraws the receipt without a publication call
     expect(nodeWorkers).toBe(4);
     expect(fs.existsSync(h.marker)).toBe(false);
   } finally { intercept.mockRestore(); }
+});
+
+test("a ready release is published without reinstalling or rebuilding after another checkout links a dependency", async () => {
+  const h = fixture(), pointer = new ReleasePointer(join(h.root, "pointer.json"), h.root);
+  const ports = realPorts((release, guard) => pointer.publish(release, guard));
+  const asset = join(h.release, "node_modules/asset.png");
+  await ports.withGeneratedOutputs!(h.release, h.sha, async () => {
+    await h.generate();
+    fs.mkdirSync(join(h.release, ".next"));
+    fs.writeFileSync(join(h.release, ".next/BUILD_ID"), "fixture");
+    ports.markBuilt!(h.release, h.sha);
+    return 0;
+  }, h.root);
+  const before = fs.statSync(asset, { bigint: true });
+  fs.linkSync(asset, join(h.root, "other-install"));
+  const after = fs.statSync(asset, { bigint: true });
+  expect(after.nlink).toBe(before.nlink + BigInt(1));
+  expect(after.ctimeNs).not.toBe(before.ctimeNs);
+  expect(after.mtimeNs).toBe(before.mtimeNs);
+
+  const commands: string[] = [];
+  ports.run = async (argv, { cwd }) => {
+    commands.push(argv[1]!);
+    return argv[0] === "git" ? (await runGit(argv.slice(1), cwd)).code : 1;
+  };
+  const runner = new UpdateRunner({ checkout: h.root, remote: h.root, branch: "main", bun: process.execPath,
+    logDir: join(h.root, "logs"), releasesDir: h.root, env: {} }, ports, () => {});
+  await runner.start(h.sha);
+  expect(runner.state.state).toBe("done");
+  expect(commands).toEqual(["fetch", "checkout"]);
+  expect(await pointer.current()).toEqual({ sha: h.sha, dir: h.release });
+}, 15_000);
+
+test("a same-size edit through a hardlink invalidates a recorded JS dependency", async () => {
+  const h = fixture(), cache = join(h.root, "cached.js");
+  fs.writeFileSync(cache, "export default 1");
+  fs.utimesSync(cache, 1_700_000_000, 1_700_000_000);
+  await realPorts(() => {}).withGeneratedOutputs!(h.release, h.sha, async () => {
+    fs.mkdirSync(join(h.release, "node_modules"));
+    fs.linkSync(cache, join(h.release, "node_modules/index.js"));
+    return 0;
+  }, h.root);
+  expect(await prepareExistingRelease(h.release, h.root)).toBeNull();
+  fs.writeFileSync(cache, "export default 2");
+  expect(await prepareExistingRelease(h.release, h.root)).toContain("cannot be proven generated");
+});
+
+test("unchanged version 1 dependencies still verify with their original ctime", async () => {
+  const h = fixture();
+  await realPorts(() => {}).withGeneratedOutputs!(h.release, h.sha, h.generate, h.root);
+  const record = JSON.parse(fs.readFileSync(h.marker, "utf8"));
+  record.version = 1;
+  record.outputs["node_modules/"] = await outputFingerprint(h.release, "node_modules/", undefined, undefined, undefined, 1);
+  fs.writeFileSync(h.marker, JSON.stringify(record));
+  expect(await prepareExistingRelease(h.release, h.root)).toBeNull();
+  fs.writeFileSync(join(h.release, "node_modules/asset.png"), "changed");
+  expect(await prepareExistingRelease(h.release, h.root)).toContain("cannot be proven generated");
 });
 
 test("the receipt writer's real output is accepted by a fresh process and checked again after a later edit", async () => {

@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "../../src/lib/processIdentity";
 
 const SCRIPT = path.join(import.meta.dir, "provision.sh");
 const REAL_GIT = Bun.which("git")!;
@@ -15,10 +16,13 @@ const FIXED_DATE = "2026-01-01T00:00:00Z";
 const STEP4_TIMEOUT_MS = 60_000;
 
 const made: string[] = [];
-const started: number[] = [];
+const started: ProcessIdentity[] = [];
 afterEach(() => {
-  // Only the stand-in timer runs this test started, each by its recorded group.
-  for (const group of started.splice(0)) { try { process.kill(-group, "SIGKILL"); } catch { /* already gone */ } }
+  // Only the stand-in timer runs this test started, each by its recorded group
+  // and only while that group's leader is still the process the stand-in recorded.
+  for (const leader of started.splice(0)) {
+    if (processIdentityStatus(leader) === "alive") { try { process.kill(-leader.pid, "SIGKILL"); } catch { /* already gone */ } }
+  }
   for (const dir of made.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 function scratch(): string {
@@ -82,6 +86,7 @@ n=$(find "$MARKS" -maxdepth 1 -name 'timer-*.started' | wc -l)
 : > "$MARKS/timer-$n.started"
 setsid env -u FIRE_TIMER_DURING_CHECKOUT bash -c '"$HOME/bin/refresh-mirror" > "$MARKS/timer-'$n'.log" 2>&1; echo $? > "$MARKS/timer-'$n'.exit"' < /dev/null > /dev/null 2>&1 &
 echo $! > "$MARKS/timer-$n.pid"
+sed -E 's/^.*\) //' /proc/$!/stat 2>/dev/null | cut -d' ' -f20 > "$MARKS/timer-$n.start"
 `, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/bash
 if [[ $1 == checkout ]]; then
@@ -125,7 +130,11 @@ mkdir -p node_modules
     const run = spawnSync("/bin/bash", [SCRIPT, "--warm", "--repository", source], { cwd: dir, env: env(extra), encoding: "utf8", timeout: 60_000 });
     for (const name of fs.readdirSync(marks)) {
       const match = /^timer-(\d+)\.pid$/.exec(name);
-      if (match) { const pid = Number(fs.readFileSync(path.join(marks, name), "utf8")); if (!started.includes(pid)) started.push(pid); }
+      if (!match) continue;
+      // The stand-in records its run's start ticks while it runs; a run that ended first records none and is never signalled.
+      const pid = Number(fs.readFileSync(path.join(marks, name), "utf8"));
+      const ticks = read(`timer-${match[1]}.start`)?.trim();
+      if (!started.some(leader => leader.pid === pid)) started.push({ pid, startIdentity: ticks ? `${pid}:${ticks}` : null, bootEpoch: systemBootEpoch() });
     }
     return run;
   };
