@@ -13,7 +13,7 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { registryHostEvidence } from "@/lib/lifecycle/owners";
 import { livenessProbe } from "@/lib/agent/accountLiveness";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
-import { AgentRegistry } from "@/lib/agent/registry";
+import { AgentRegistry, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -2171,6 +2171,9 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
   activeTurnRef?: string | null;
   records?: string;
   sqlite?: boolean;
+  /** Automatic orphan retirement needs whole-tree custody, so by default the
+      engine ran in its own agent scope, which systemd has already collected. */
+  contained?: boolean;
 }) {
   const sessionId = crypto.randomUUID();
   const cwd = fs.mkdtempSync(path.join(sandbox, `orphan-${engine}-`));
@@ -2188,6 +2191,7 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
       kind: engine === "claude" ? "claude-broker" : "codex-app-server",
       endpoint: "stdio:orphaned", process: options.host, eventCursor: 5, protocolVersion: "fixture",
       writerClaimEpoch: 1, activeTurnRef: options.activeTurnRef ?? null, pendingAttention: [], activeFlags: [],
+      ...(options.contained === false ? {} : { scope: { unit: `delegatus-agent-${engine}-orphan-fixture.scope`, bootEpoch: options.host.bootEpoch ?? null } }),
     },
   });
   let spawnCalls = 0;
@@ -2197,7 +2201,7 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
     transportAvailable: () => true,
     park: () => null,
     now: () => now,
-    orphanStop: { graceMs: 200, deadlineMs: 3_000 },
+    orphanStop: { graceMs: 200, deadlineMs: 3_000, scopeLoadState: async () => "not-found" },
     resolveAccount: (): AccountContext => ({ engine, accountId: "default", kind: "legacy", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
     spawn: async (input: Parameters<NonNullable<Parameters<typeof recoverDeadStructuredConversation>[1]>["spawn"] & {}>[0]) => {
       spawnCalls += 1;
@@ -2287,7 +2291,7 @@ test.each(["designation", "new work"] as const)("orphan stop checks again before
 test.each(["same", "successor", "unverified"] as const)("resume cleanup keeps the exact writer fence (%s)", async scenario => {
   const waiter = orphanFixtureChild();
   const owner = captureProcessIdentity(process.pid);
-  const f = orphanHostFixture("claude", { host: owner, owner, sqlite: true });
+  const f = orphanHostFixture("claude", { host: owner, owner, sqlite: true, contained: false });
   const { registry, key, artifactPath } = f;
   try {
     const entry = registry.hostEntry(key)!;
@@ -2314,10 +2318,14 @@ test.each(["same", "successor", "unverified"] as const)("resume cleanup keeps th
     expect(registry.resumeFencedUntilReboot(key)).toBeNull();
     if (scenario === "successor") {
       expect(registry.releaseStructuredHostClaim(key, claim.claimOwner!, claim.claimEpoch)).toBeTrue();
-      expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
+      // No successor writer starts while the failed setup's waiter may run.
+      const decision: StructuredHostClaimDecision = { refusal: null };
+      expect(registry.claimStructuredHost(key, owner, { decision })).toBeNull();
+      expect(decision.refusal).toBe("resume-cleanup");
     }
     await stopFixtureTree(waiter);
     await reconcile();
+    if (scenario === "successor") expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
     expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBe(scenario === "unverified" ? undefined : true);
     expect(registry.hostEntry(key)?.claimOwner).toBe(scenario === "same" ? null : claim.claimOwner);
     expect(!!registry.claimStructuredHost(key, owner)).toBe(scenario === "same");
