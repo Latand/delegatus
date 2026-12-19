@@ -1054,6 +1054,33 @@ test.skipIf(process.platform === "win32")("a large unrelated checkout allows rec
   } finally { store.close(); await exec("rm", ["-rf", "--", parent], { timeout: 60_000 }); }
 }, 150_000);
 
+test.skipIf(process.platform === "win32")("a process with an open file under one scratch root and its cwd in a checkout holds only that root", async () => {
+  // The disk cleaner merges the release observer's rows into the full scan.
+  // Those rows carry only the paths under the observed root and no cwd, so
+  // the first path of one can be an open log. It must not be read as a cwd.
+  const parent = root();
+  const held = path.join(parent, "llv-stage-held"), unrelated = path.join(parent, "llv-stage-unrelated");
+  fs.mkdirSync(path.join(held, "tmp"), { recursive: true }); fs.mkdirSync(unrelated);
+  const log = path.join(held, "tmp", "remote.log"); fs.writeFileSync(log, "streamed output");
+  fs.writeFileSync(path.join(unrelated, "payload"), "finished attempt");
+  const checkout = path.join(parent, "lane-checkout"); fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  const full = { pid: 42, namespace: null, stamped: false, cwd: checkout, paths: [checkout, log], references: ["ssh"] };
+  const observer = { pid: 42, namespace: null, stamped: false, paths: [log], references: [] };
+  const scan: ProcessScan = { ownNamespace: null, processes: [full, observer] };
+  const reasons: string[] = [];
+  const clear = (directory: string) => attemptReferencesClear(directory, directory, scan, async () => true,
+    new RepositoryLinkInventory(), reason => reasons.push(reason));
+
+  expect(await clear(unrelated)).toBeTrue();
+  expect(await clear(held)).toBeFalse();
+  expect(reasons).toEqual(["process_reference"]);
+
+  // The recorded cwd still names the checkout whose links are read.
+  fs.symlinkSync(path.join(unrelated, "payload"), path.join(checkout, "dependency"));
+  expect(await clear(unrelated)).toBeFalse();
+  expect(reasons).toEqual(["process_reference", "checkout_link_reference"]);
+});
+
 test("an absent checkout is never a successful empty inventory", async () => {
   const inventory = new RepositoryLinkInventory();
   const repository = path.join(root(), "gone");
