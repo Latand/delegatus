@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { Z } from "@/components/layers";
 import { useModalLayer } from "@/components/modalLayer";
+import { ChatAvatar } from "@/components/telegram/ChatAvatar";
 import { AddChatForm, ERROR_KEYS, TokenForm } from "@/components/TelegramBot";
 import { useTelegramBot } from "@/hooks/useTelegramBot";
 import { useLocale, type TFunction } from "@/lib/i18n";
@@ -22,7 +23,8 @@ import { useLocale, type TFunction } from "@/lib/i18n";
  * The opt-in stays explicit: a project that never chose reports to the log
  * only, and switching Telegram on writes nothing until a group is picked and
  * saved. Switching it off on a project that posts stores "Log only". The group
- * picker lists the chats the bot may post in, and a chat can be added by its
+ * picker lists the chats the bot may post in, each with its Telegram photo
+ * (`ChatAvatar`, read through the bot on the server), and a chat can be added by its
  * id or @username right there, for a post-only bot that never hears of the
  * groups it joins. The desktop opens it from a chip in the seat's own row, the
  * phone from a row in the seat sheet.
@@ -233,6 +235,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
         <span aria-hidden className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border-2 ${checked ? "border-accent" : "border-strong"}`}>
           {checked ? <span className="h-2 w-2 rounded-full bg-accent" /> : null}
         </span>
+        <ChatAvatar chat={value} name={title(value)} size={phone ? 32 : 28} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className={`truncate font-semibold text-primary ${phone ? "text-body" : "text-ui"}`}>{title(value)}{value === stored && settings?.reportTelegram?.topicId ? ` · ${t("telegram.reportTopic", { id: settings.reportTelegram.topicId })}` : ""}</span>
           <span className="truncate font-mono text-caption text-muted">{value}</span>

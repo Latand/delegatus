@@ -182,6 +182,36 @@ test("every density says what the desktop says: the stage names, the stage state
   expect(texts(screen, ".pb-loops li")).toEqual([`↺ ${t("kanban.loopRest", { from: "Verify", to: "Implement", count: 2 })}`]);
 });
 
+/* #5088: the operator answered Verify's question; the engine recorded the answer with a pending continuation. */
+test("an answer waiting for its stage's launch reads waiting on that stage, never running, and says the delivery there", () => {
+  for (const lang of ["en", "uk"] as const) for (const state of ["pending", "spawning"] as const) {
+    setLocale(lang);
+    const asked = { ...attempt(2, "needs_decision", 1200), completedAt: iso(600), verdict: { status: "needs_decision", findings: [] }, report: { summary: "Keep the alias?" } };
+    const answered = searchPipeline({
+      runs: searchPipeline().runs.map((run) => (run.stageId === "verify"
+        ? { ...run, attempts: [run.attempts[0]!, asked, { ...attempt(3, state, 0), startedAt: null, conversationId: null, agentPath: null, decisionAnswerId: "board-answer-1" }] }
+        : run)),
+      decisionAnswers: [{ clientRequestId: "board-answer-1", expectedRevision: "r", stageId: "verify", attempt: 2, nextAttempt: 3, question: "Keep the alias?", answer: "Yes.", actor: { kind: "operator" }, at: iso(30) }],
+    } as unknown as Partial<Pipeline>);
+    const host = mount(<PipelineBlock summary={summarizePipeline(answered)} density="screen" nowMs={NOW_MS} />);
+    const row = host.querySelector<HTMLElement>('.pb-stage[data-stage="verify"]')!;
+    const delivery = host.querySelectorAll<HTMLElement>("[data-lane-answer-delivery]");
+    /* One delivery line, in the stage's own body, in place of its running line. */
+    expect([...delivery].map((line) => [line.dataset.laneAnswerDelivery, row.contains(line)])).toEqual([[state === "pending" ? "waiting" : "starting", true]]);
+    expect(row.querySelector("[data-stage-now]")).toBeNull();
+    if (state === "pending") {
+      expect(row.getAttribute("data-stage-state")).toBe("pending");
+      expect(row.querySelector(".pb-stage-state")?.textContent).toBe(translate(lang, "kanban.graphState.pending"));
+      expect(row.textContent).not.toContain(translate(lang, "kanban.graphState.running"));
+    } else {
+      /* Launching with the answer: the stage starts, and its row says it runs. */
+      expect(row.querySelector(".pb-stage-state")?.textContent).toBe(translate(lang, "kanban.graphState.running"));
+    }
+    for (const root of roots.splice(0)) flushSync(() => root.unmount());
+    host.remove();
+  }
+});
+
 test("a paused pipeline keeps its held stage neutral without requesting attention (#2279)", () => {
   for (const lang of ["en", "uk"] as const) {
     setLocale(lang);
