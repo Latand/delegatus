@@ -470,7 +470,9 @@ export function leaveOperatorLessons(input: Omit<LessonWriteInput, "source" | "n
 }
 
 /** The refusal names why the rule is the operator's, so a wrong attribution
-    can be traced to its form or message and corrected. */
+    can be traced to its form or message and corrected. It reads only the
+    rule's own record: walking old merge ancestry here would spend the write's
+    bounded row budget; the rules window shows the full ancestry. */
 function operatorGuidanceRefusal(rule: RoleMemoryRule, seat: boolean): string {
   const provenance = decisionProvenance(rule);
   const why = [
@@ -565,7 +567,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       // quoted word, which the caller verified against a delivered message.
       const seatQuote = input.source.origin === "seat" && input.operatorQuote ? input.operatorQuote : undefined;
       if ((operatorAccepted(target) || target.keptByOperatorAt) && input.source.origin !== "operator" && !seatQuote) {
-        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(withDecisionAncestry(target, id => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? row : null; }), input.source.origin === "seat"));
+        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(target, input.source.origin === "seat"));
       }
       if (sameRule(target.rule, input.rewrite.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "rewrite must change the rule text");
       const by = input.source.origin === "operator" ? "operator" : "agent";

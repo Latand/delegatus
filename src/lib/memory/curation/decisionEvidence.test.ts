@@ -206,6 +206,7 @@ test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can ame
 
 test("a seat amends adopted operator guidance only on the operator's quoted chat word, audited and reversible", async () => {
   lesson();
+  chooseSource("active");
   startSeat();
   const registry = agentRegistry();
   const seatConversation = registry.ensureConversation("codex", path.join(sandbox, "legatus-quote.jsonl"), "fixture-account");
