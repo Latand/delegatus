@@ -743,7 +743,7 @@ test.each([
       if (scenario === "vanished") fs.rmSync(directory, { recursive: true });
     }
     const scan = (): ProcessScan => ({ ownNamespace: null, processes: scenario === "process"
-      ? [{ pid: 123, namespace: null, stamped: false, paths: [path.join(directory, "tmp")] }] : [] });
+      ? [{ pid: 123, namespace: null, stamped: false, cwd: path.join(directory, "tmp"), paths: [path.join(directory, "tmp")] }] : [] });
     // For the early release, preparation skips the recent measurement.
     clock.mockReturnValue(WORK_TICK - 2);
     const first = (await runAttemptTempSweep({
@@ -1539,7 +1539,7 @@ test("a process first seen by retirement scan reports its live reference", async
   try {
     const report = await runAttemptTempSweep({ ...workPorts, references,
       scan: () => ++scans < 4 ? emptyScan() : ({ ownNamespace: null, processes: [
-        { pid: 41, namespace: null, stamped: false, paths: [directory!] },
+        { pid: 41, namespace: null, stamped: false, cwd: directory!, paths: [directory!] },
       ] }),
     }, workMode);
     expect(report).toMatchObject({ checked: 1, removed: 0, outcomes: [expect.objectContaining({
@@ -1598,7 +1598,7 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
         // runs two. Each check observes references twice before the scan.
         if (!quarantine || !injected && quarantineReads !== (replay ? 4 : 2)) return emptyScan();
         injected = true;
-        return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [quarantine] }] };
+        return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, cwd: quarantine, paths: [quarantine] }] };
       },
     }, workMode);
     expect(injected).toBeTrue();
@@ -1843,7 +1843,7 @@ test("a checkout link created after the first authority inventory keeps its atte
     const report = await sweepAttemptTemps(store, { now: () => 2, maxRoots: 1, capBytes: 0,
       state: (owner, current) => { inventory = current; return attemptTempState(owner, current); },
       references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true, inventory!),
-      scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, paths: [pipeline.worktreeDir!] }] }) });
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, cwd: pipeline.worktreeDir!, paths: [pipeline.worktreeDir!] }] }) });
     expect(injected).toBeTrue();
     expect(report).toMatchObject({ removed: 0, errors: 0, held: 1, liveHeld: 1 });
     expect(fs.existsSync(directory)).toBeTrue();
@@ -1868,7 +1868,7 @@ test.skipIf(process.platform !== "linux")("unregistered retirement refreshes che
   try {
     const report = await runUnregisteredScratchPass(store, {
       mode: "on", now: () => Date.now(), availableBytes: () => 100e9,
-      scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, paths: [checkout] }] }),
+      scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, cwd: checkout, paths: [checkout] }] }),
       references: async () => true,
       remove: async (target, ...args) => {
         const result = await removeTreeWithinAttemptBudget(target, ...args);
@@ -1902,7 +1902,7 @@ test.skipIf(process.platform !== "linux")("unregistered quarantine replay rechec
   const store = new AttemptTempStore(); let now = Date.now(), calls = 0;
   const ports = (remove?: typeof removeTreeWithinAttemptBudget) => ({ mode: "on" as const, now: () => now,
     availableBytes: () => 100e9,
-    scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, paths: [checkout] }] }),
+    scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, cwd: checkout, paths: [checkout] }] }),
     references: async () => true, ...(remove ? { remove } : {}) });
   try {
     const refused = async (target: string, mutationStarted: () => void, runner?: Parameters<typeof removeTreeWithinAttemptBudget>[2],
@@ -2104,7 +2104,7 @@ test.each([0, 1, 2, 3, 4])("a restored checkout holds scratch across consumer aw
         }
         return clear;
       },
-      scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, paths: [repository] }] }) });
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, cwd: repository, paths: [repository] }] }) });
     if (boundary === 0) {
       expect(report).toMatchObject({ removed: 1, errors: 0 });
       expect(observations).toBeGreaterThanOrEqual(4);
@@ -2160,7 +2160,7 @@ test.each(["first launch", "rehost"])("production schedules scratch on attempt c
   const directories = [access.scratchDirectory!, sandbox!];
   let liveScratch = false;
   const scan = () => ({ ownNamespace: null, processes: liveScratch
-    ? [{ pid: 41, namespace: null, stamped: false, paths: [access.scratchDirectory!] }] : [] });
+    ? [{ pid: 41, namespace: null, stamped: false, cwd: access.scratchDirectory!, paths: [access.scratchDirectory!] }] : [] });
   const tick = (mode = "on") => runAttemptTempSweep({ scan, references }, { NODE_ENV: "test", LLV_TEMP_SWEEP: mode });
   const store = new AttemptTempStore();
   const deadlines = () => directories.map(directory => store.retentionExpiry(directory));
@@ -2610,7 +2610,7 @@ test.each(["closed", "completed"] as const)("an absent open-lane checkout holds 
     // consumer still owns its link even after the producer lane closes.
     fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
     fs.symlinkSync(directory, path.join(repository, "dependency"), "dir");
-    processes.push({ pid: 42, namespace: null, stamped: false, paths: [repository] });
+    processes.push({ pid: 42, namespace: null, stamped: false, cwd: repository, paths: [repository] });
     now += 60001;
     expect(await sweep()).toMatchObject({ removed: 0, liveHeld: 1, errors: 0 });
     pipeline.runs[0]!.attempts[0]!.completedAt = "2026-10-22T12:01:00Z";

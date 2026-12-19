@@ -98,7 +98,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
         if (name === "open-fd") {
           openFd = fs.openSync(file, "r");
           scan.processes.push({ pid: process.pid, namespace: "fixture", stamped: false,
-            paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
+            cwd: repo, paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
         }
         const lane = lanes[name] ?? closedLane;
         store.register({ directory, pipelineId: lane.id,
