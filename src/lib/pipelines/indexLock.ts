@@ -119,6 +119,32 @@ function unchangedLock(file: string, expected: fs.BigIntStats): boolean {
     && actual.mtimeNs === expected.mtimeNs && actual.size === expected.size && actual.nlink === expected.nlink;
 }
 
+/** Linux has no unlink-if-inode. Move the name to a fresh private one, which
+    is atomic, and check what moved. A file that is not the expected one goes
+    back under its name with link, which refuses an occupied destination; if
+    that fails it stays under the private name. Nothing unexpected is removed. */
+type Claim = { claimed: true; aside: string } | { claimed: false; preserved: string | null };
+function claimName(file: string, kind: "fence" | "discard", matches: (actual: fs.BigIntStats) => boolean): Claim {
+  const aside = path.join(path.dirname(file), `.delegatus-index-lock-${kind}-${process.pid}-${crypto.randomUUID()}`);
+  try { fs.renameSync(file, aside); }
+  catch (error) {
+    if (missing(error)) return { claimed: false, preserved: null };
+    throw error;
+  }
+  const taken = fs.lstatSync(aside, { bigint: true, throwIfNoEntry: false });
+  if (taken && matches(taken)) return { claimed: true, aside };
+  try { fs.linkSync(aside, file); }
+  catch { return { claimed: false, preserved: aside }; }
+  const back = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const returned = !!back && !!taken && sameInode(back, taken);
+  if (returned) fs.unlinkSync(aside);
+  return { claimed: false, preserved: returned ? file : aside };
+}
+
+// rename and link change ctime, so a moved name keeps only these fields.
+const movedFrom = (expected: fs.BigIntStats) => (actual: fs.BigIntStats) => actual.isFile() && sameInode(actual, expected)
+  && actual.mtimeNs === expected.mtimeNs && actual.size === expected.size && actual.nlink === expected.nlink;
+
 // A Git writer can claim the name as soon as our fence is gone. link fails
 // atomically on an occupied destination, leaving the quarantine for inspection.
 function restoreQuarantine(quarantine: string, lock: string, expected: fs.BigIntStats): boolean {
@@ -128,7 +154,9 @@ function restoreQuarantine(quarantine: string, lock: string, expected: fs.BigInt
   // Creating the link changes ctime and the link count on the original inode.
   const restored = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
   if (!restored || !sameInode(restored, expected) || !unchangedLock(quarantine, restored)) return false;
-  fs.unlinkSync(quarantine);
+  const extra = claimName(quarantine, "discard", movedFrom(restored));
+  if (!extra.claimed) return false;
+  fs.unlinkSync(extra.aside);
   return true;
 }
 
@@ -268,9 +296,13 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
         let fenceIdentity: fs.BigIntStats;
         try { fenceIdentity = fs.fstatSync(fenceFd, { bigint: true }); }
         finally { fs.closeSync(fenceFd); }
+        // Only the fence this recovery created may leave index.lock. A file
+        // renamed over it, even between a check and the removal, stays.
         const releaseFence = () => {
           if (!unchangedLock(anchored, fenceIdentity)) return false;
-          fs.unlinkSync(anchored);
+          const fence = claimName(anchored, "fence", movedFrom(fenceIdentity));
+          if (!fence.claimed) return false;
+          fs.unlinkSync(fence.aside);
           return true;
         };
         const moved = movedLock();
@@ -291,10 +323,18 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
           }
           return refusal;
         }
+        // The scan was asynchronous: remove only the inode it inspected, with
+        // the metadata it had after the rename. A substituted file stays.
         if (!unchangedLock(anchored, fenceIdentity) || !unchangedLock(quarantined, moved)) return unresolved;
+        const stale = claimName(quarantined, "discard", movedFrom(moved));
+        if (!stale.claimed) {
+          return stale.preserved
+            ? `${unresolved}; an unexpected file replaced the quarantine and is preserved as ${path.basename(stale.preserved)}`
+            : `${unresolved}; the quarantine disappeared before removal`;
+        }
         let released: boolean;
         try {
-          fs.unlinkSync(quarantined);
+          fs.unlinkSync(stale.aside);
           fs.writeFileSync(journal, JSON.stringify({ at: new Date().toISOString(), operation, detail: "removed stale index.lock",
             quarantine: quarantineName, dev: String(index.dev), ino: String(index.ino) }) + "\n");
           await syncFile(journal);

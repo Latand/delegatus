@@ -279,11 +279,40 @@ linuxTest.each(["index.lock", "the worktree Git directory"] as const)("catches a
   }
 });
 
-linuxTest.each(["live writer", "closed writer", "cancelled scan", "claim during restore", "quarantine replacement", "metadata change"] as const)(
+// Run `action` once at the moment recovery takes a name away: an unlink of it
+// or a rename of it to one of recovery's private names.
+function onRemoval(name: (file: string) => boolean, aside: string, when: "before" | "after", action: () => void) {
+  const unlink = fs.unlinkSync;
+  const rename = fs.renameSync;
+  let fired = false;
+  const fire = (file: fs.PathLike, moved?: fs.PathLike) => {
+    if (fired || !name(path.basename(String(file))) || (moved !== undefined && !String(moved).includes(aside))) return false;
+    fired = true;
+    return true;
+  };
+  fs.unlinkSync = (file => {
+    const hit = fire(file);
+    if (hit && when === "before") action();
+    unlink(file);
+    if (hit && when === "after") action();
+  }) as typeof fs.unlinkSync;
+  fs.renameSync = ((file: fs.PathLike, moved: fs.PathLike) => {
+    const hit = fire(file, moved);
+    if (hit && when === "before") action();
+    rename(file, moved);
+    if (hit && when === "after") action();
+  }) as typeof fs.renameSync;
+  return () => { fs.unlinkSync = unlink; fs.renameSync = rename; return fired; };
+}
+
+linuxTest.each(["live writer", "closed writer", "cancelled scan", "claim during restore", "claim at fence release",
+  "quarantine replacement", "replacement at removal", "metadata change"] as const)(
   "refuses to retry Git after a second-scan conflict (%s)", async conflict => {
     const box = await realWorktreeLane("index-lock-second-scan", stages);
     const list = fs.promises.readdir;
     const unlink = fs.unlinkSync;
+    const rename = fs.renameSync;
+    let restore: (() => boolean) | undefined;
     let writer: number | undefined;
     try {
       const lane = loadPipelines().find(row => row.id === box.id)!;
@@ -308,12 +337,18 @@ linuxTest.each(["live writer", "closed writer", "cancelled scan", "claim during 
               fs.renameSync(next, quarantine);
             } else if (conflict === "metadata change") {
               fs.utimesSync(quarantine, 1, 1);
-            } else if (conflict === "claim during restore") {
-              fs.unlinkSync = file => {
-                unlink(file);
-                if (path.basename(String(file)) === "index.lock") fs.renameSync(next, lock);
-              };
+            } else if (conflict === "claim during restore" || conflict === "claim at fence release") {
+              // A rename-over writer arrives just after, or just before, the fence leaves index.lock.
+              restore = onRemoval(file => file === "index.lock", "-fence-",
+                conflict === "claim during restore" ? "after" : "before", () => rename(next, lock));
               controller.abort();
+            } else if (conflict === "replacement at removal") {
+              // The quarantine passes its post-scan check, then is swapped as it is removed.
+              const name = path.basename(quarantine);
+              restore = onRemoval(file => file === name, "-discard-", "before", () => {
+                rename(quarantine, aside);
+                rename(next, quarantine);
+              });
             } else {
               if (conflict === "live writer") writer = fs.openSync(next, "r+");
               fs.renameSync(next, lock);
@@ -332,6 +367,7 @@ linuxTest.each(["live writer", "closed writer", "cancelled scan", "claim during 
       const result = await recover("git", ["reset", "--quiet", "HEAD", "--", "stage.txt"], box.worktree,
         undefined, { signal: controller.signal });
       expect(scans).toBe(2);
+      if (restore) expect(restore()).toBe(true);
       expect(exits).toEqual([128]);
       expect(result.code).toBe(128);
       if (conflict === "live writer") expect(result.stderr).toContain(`PID ${process.pid} holds the worktree Git directory`);
@@ -344,19 +380,21 @@ linuxTest.each(["live writer", "closed writer", "cancelled scan", "claim during 
       expect(rows[0]).toMatchObject({ detail: "index.lock removal intent", dev: String(original.dev), ino: String(original.ino) });
       expect(result.stderr).toContain(`unresolved quarantine ${rows[0].quarantine}`);
       const quarantine = path.join(gitDir, rows[0].quarantine);
-      const preserved = conflict === "quarantine replacement" ? aside : quarantine;
+      const swapped = conflict === "quarantine replacement" || conflict === "replacement at removal";
+      const preserved = swapped ? aside : quarantine;
       expect(fs.lstatSync(preserved, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino });
       expect(fs.readFileSync(preserved, "utf8")).toBe("original lock\n");
       if (conflict === "metadata change") {
         expect(fs.lstatSync(quarantine).mtimeMs).toBe(1000);
       } else {
-        const claimed = conflict === "quarantine replacement" ? quarantine : lock;
+        const claimed = swapped ? quarantine : lock;
         expect(fs.lstatSync(claimed, { bigint: true })).toMatchObject({ dev: replacement.dev, ino: replacement.ino });
         expect(fs.readFileSync(claimed, "utf8")).toBe("writer lock\n");
       }
     } finally {
       fs.promises.readdir = list;
       fs.unlinkSync = unlink;
+      fs.renameSync = rename;
       if (writer !== undefined) fs.closeSync(writer);
       fs.rmSync(box.root, { recursive: true, force: true });
     }
