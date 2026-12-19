@@ -1950,28 +1950,111 @@ export function readStateCollectionRows(filename: string, collection: string): u
   return readStateCollectionsRows(filename, [collection]).get(collection) ?? null;
 }
 
-/** Return project membership without decoding or materializing persisted rows. */
-export function readStateProjectKeys(
-  filename: string,
-  collections: readonly string[] = ["tasks", "pipelines", "pipelines_archive", "flows"],
-): string[] {
-  if (!fs.existsSync(filename)) return [];
-  if (collections.length === 0) return [];
-  const db = connectReadonlyDatabase(filename);
+/** One SQL value per selected row of a collection, as of `revision`. `rows`
+ * is null when the selection holds more than {@link MAX_STATE_ROW_PROJECTION}
+ * rows; the caller then answers from its own bounded query. */
+export type StateRowProjection = { revision: number; rows: ReadonlyMap<string, string | number> | null };
+
+export type StateRowProjectionRequest = {
+  collection: string;
+  /** An SQL expression over one `state_rows` row. A row is selected when it is
+   * not NULL, and its value is retained. */
+  expression: string;
+  /** Restrict the selection to row keys starting with one of these prefixes. */
+  prefixes?: readonly string[];
+  prior?: StateRowProjection | null;
+  /** Row bound; {@link MAX_STATE_ROW_PROJECTION} unless a test lowers it. */
+  maxRows?: number;
+};
+
+/** Bound on the rows one projection retains. */
+export const MAX_STATE_ROW_PROJECTION = 200_000;
+
+function prefixRange(prefix: string): [string, string] { return [prefix, `${prefix}\uffff`]; }
+
+/**
+ * Carry row projections forward through the collection change log, in one
+ * read snapshot. A whole pass evaluates the expression over every stored
+ * row; on a long-lived installation that parses 50 MB of tasks, 65 MB of
+ * lanes or 37 MB of rules, and those revisions move every few seconds. After
+ * the first pass a moved revision evaluates only the rows `state_changes`
+ * names between the two revisions. A projection whose log no longer reaches
+ * the prior revision (an import or pruning raised `change_floor`), whose
+ * revision went backwards, or that moved with no logged row is read whole,
+ * as the collection read cache does. An unchanged revision returns the prior
+ * projection itself; an absent collection answers null.
+ */
+export function readStateRowProjections(filename: string, requests: readonly StateRowProjectionRequest[]): (StateRowProjection | null)[] {
+  const result: (StateRowProjection | null)[] = requests.map(() => null);
+  if (requests.length === 0 || !fs.existsSync(filename)) return result;
+  const db = sharedStateReadonlyDatabase(filename);
+  let begun = false;
   try {
-    const placeholders = collections.map(() => "?").join(", ");
-    const bindings = [...collections] as [string, ...string[]];
-    return db.query<{ project: string | null }, [string, ...string[]]>(`
-      SELECT DISTINCT json_extract(value_json, '$.project') AS project
-      FROM state_rows
-      WHERE collection IN (${placeholders})
-        AND json_valid(value_json)
-        AND json_type(value_json, '$.project') = 'text'
-    `).all(...bindings).flatMap(row => row.project ? [row.project] : []);
+    db.exec("BEGIN");
+    begun = true;
+    const metaOf = db.query<{ revision: number; change_floor: number }, [string]>(
+      "SELECT revision, change_floor FROM state_collections WHERE collection = ?");
+    requests.forEach((request, index) => {
+      const meta = metaOf.get(request.collection);
+      if (!meta) return;
+      const held = request.prior ?? null;
+      const maxRows = request.maxRows ?? MAX_STATE_ROW_PROJECTION;
+      if (held?.revision === meta.revision) { result[index] = held; return; }
+      // The same key ranges a prefix scan uses: above the prefix, below prefix + U+FFFF.
+      const ranges = request.prefixes?.flatMap(prefixRange) ?? [];
+      const inRanges = request.prefixes ? `(${request.prefixes.map(() => "(row_key > ? AND row_key < ?)").join(" OR ")})` : "1";
+      // One bounded statement: a row past the bound ends the read, and no
+      // statement stays open across the COMMIT to pin this read snapshot. The
+      // inner LIMIT -1 keeps SQLite from flattening the subquery, which would
+      // evaluate the expression, and parse each stored row, twice.
+      const full = (): StateRowProjection => {
+        const selected = db.query<{ row_key: string; value: string | number }, SQLQueryBindings[]>(`
+          SELECT row_key, value FROM (SELECT row_key, ${request.expression} AS value FROM state_rows
+            WHERE collection = ? AND ${inRanges} LIMIT -1) WHERE value IS NOT NULL LIMIT ?
+        `).all(request.collection, ...ranges, maxRows + 1);
+        return { revision: meta.revision, rows: selected.length > maxRows ? null : new Map(selected.map((row) => [row.row_key, row.value])) };
+      };
+      if (!held?.rows || held.revision > meta.revision || held.revision < meta.change_floor) { result[index] = full(); return; }
+      const changed = db.query<{ row_key: string }, [string, number, number]>(`
+        SELECT DISTINCT row_key FROM state_changes WHERE collection = ? AND revision > ? AND revision <= ?
+      `).all(request.collection, held.revision, meta.revision).map((change) => change.row_key);
+      if (changed.length === 0) { result[index] = full(); return; }
+      const rows = new Map(held.rows);
+      for (const key of changed) rows.delete(key);
+      for (let start = 0; start < changed.length; start += CHANGE_READ_CHUNK) {
+        const chunk = changed.slice(start, start + CHANGE_READ_CHUNK);
+        for (const row of db.query<{ row_key: string; value: string | number | null }, SQLQueryBindings[]>(`
+          SELECT row_key, ${request.expression} AS value FROM state_rows
+          WHERE collection = ? AND row_key IN (${chunk.map(() => "?").join(", ")}) AND ${inRanges}
+        `).all(request.collection, ...chunk, ...ranges)) if (row.value !== null) rows.set(row.row_key, row.value);
+      }
+      result[index] = rows.size > maxRows ? full() : { revision: meta.revision, rows };
+    });
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    if (begun) rollbackQuietly(db);
+    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return requests.map(() => null);
+    throw error;
+  }
+}
+
+// CASE, unlike AND, guarantees json_type never sees a row json_valid refused.
+export const ROW_PROJECT_SQL = `CASE WHEN json_valid(value_json) THEN CASE WHEN json_type(value_json, '$.project') = 'text'
+  THEN json_extract(value_json, '$.project') END END`;
+
+/** Return project membership without decoding or materializing persisted
+ * rows: the bounded fallback for a projection above its row bound. */
+export function readStateProjectKeys(filename: string, collections: readonly string[]): string[] {
+  if (!fs.existsSync(filename) || collections.length === 0) return [];
+  try {
+    return sharedStateReadonlyDatabase(filename).query<{ project: string | null }, SQLQueryBindings[]>(`
+      SELECT DISTINCT ${ROW_PROJECT_SQL} AS project FROM state_rows WHERE collection IN (${collections.map(() => "?").join(", ")})
+    `).all(...collections).flatMap((row) => row.project ? [row.project] : []);
   } catch (error) {
     if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return [];
     throw error;
-  } finally { db.close(); }
+  }
 }
 
 /** Read several authoritative collections through one snapshot connection. */

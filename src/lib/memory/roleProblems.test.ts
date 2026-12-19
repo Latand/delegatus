@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import { claimPass, patchPass } from "./curation/store";
 import { CURATION_INTERVAL_MS } from "./roleTypes";
 import { drainFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import { stopWorktreeSweepWorker } from "@/lib/pipelines/worktreeSweepWorker";
+import { roleProblemRowKeys } from "./roleViewSource";
 
 let root: string;
 let previous: string | undefined;
@@ -177,4 +179,23 @@ test("a summarized problem points to a complete local report even after delivery
   problems.memoryProblemSignals(PROJECT, [seatTickSignalVersion(signal, null)]);
   expect(lessonRequest(source.pipelineId, source.stageId, source.attempt)?.problemDeliveredAt).toBeTruthy();
   expect(problems.readMemoryProblem(PROJECT, signal.id)).toEqual(problem);
+});
+
+test("problem keys follow reports logged after the first read, in collection order, without rereading unchanged rules", () => {
+  const first = report();
+  const keys = roleProblemRowKeys();
+  expect(keys).toEqual([`q:${first.pipelineId}:${first.stageId}:${first.attempt}`]);
+  // Unlogged: a read that parsed every stored rule again would drop it.
+  const db = new Database(path.join(root, "state.sqlite"));
+  try {
+    db.query("UPDATE state_rows SET value_json = json_remove(value_json, '$.problem') WHERE collection = 'role_memory' AND row_key = ?").run(keys[0]!);
+  } finally { db.close(); }
+  const second = { project: PROJECT, pipelineId: "problem-lane-two", stageId: "build", attempt: 2, roleId: "builder", conversationId: "problem-conversation-two", fixRound: false };
+  recordLessonRequest({ ...second, taskId: "problem-task-two", at: new Date(NOW + 1).toISOString() });
+  leaveLessons({ request: second, source: second, lessons: [], none: null, problem });
+  expect(roleProblemRowKeys()).toEqual([keys[0], `q:${second.pipelineId}:${second.stageId}:${second.attempt}`]);
+  // A request without a problem never enters the selection.
+  const quiet = { ...second, pipelineId: "quiet-lane" };
+  recordLessonRequest({ ...quiet, taskId: "quiet-task", at: new Date(NOW + 2).toISOString() });
+  expect(roleProblemRowKeys()).toHaveLength(2);
 });
