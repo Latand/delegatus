@@ -461,7 +461,7 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
   if (bodyLimit) {
     // The full unmarked first part is exactly at the advertised boundary.
     await setProjectPresentation(round.project, { name: "project-a" }, "operator");
-    limits.max_body_bytes = 5884;
+    limits.max_body_bytes = 5919;
   }
   let descriptorReads = 0;
   let publicationSupported = mode !== "legacy-body-limit";
@@ -586,8 +586,8 @@ test.each(["exact legacy limit", "PNG-only relay", "impossible limit"] as const)
   round.variants = [{ number: 1, name: "Preview", description: "", videos: [], frames }];
   saveTasks([telegramTask([round])]);
   const pairing = destinationRelay();
-  // The unmarked continuation with the original PNG is 5987 bytes.
-  const limits = { ...cloneMethodLimits(), max_files: 1, max_body_bytes: mode === "impossible limit" ? 1200 : 5987,
+  // The unmarked continuation with the original PNG is 6001 bytes.
+  const limits = { ...cloneMethodLimits(), max_files: 1, max_body_bytes: mode === "impossible limit" ? 1200 : 6001,
     ...(mode === "impossible limit" ? { max_total_file_bytes: 1 } : {}) };
   if (mode === "PNG-only relay") limits.files.photo!.mime_types = ["image/png"];
   const received = new Map<string, { bytes: Buffer; kind: unknown; frameIds: string[]; messageId: number }>();
@@ -678,9 +678,36 @@ test("clone carousel batches preserve variant frame order across ten image bound
     expect((await postPrototypeReviewToTelegram(round))?.state).toBe("sent");
     for (const request of requests) expect(request).not.toHaveProperty("publication_kind");
     expect(requests.every(request => request.rich_message.media.length <= 10)).toBe(true);
+    for (const { rich_message } of requests.slice(1)) {
+      const blocks = rich_message.markdown.split("\n\n---\n\n");
+      expect(blocks[0]).toContain("Кадри прототипу");
+      expect(blocks.at(-1)).toContain("Дайте текстову відповідь");
+      const variants = new Set(rich_message.media.map(media => media.id.split("f")[0]));
+      expect(blocks.slice(1, -1)).toHaveLength(variants.size);
+      for (const block of blocks.slice(1, -1)) expect(block).toStartWith("<tg-slideshow>");
+    }
     expect(requests.flatMap(request => request.rich_message.media.map(media => media.id)))
       .toEqual([...Array.from({ length: 26 }, (_, i) => `v1f${i + 1}`), ...Array.from({ length: 24 }, (_, i) => `v2f${i + 1}`)]);
   } finally { await server.close(); }
+});
+
+test.each([1, 4])("separates the header, %i questions and closing instructions", count => {
+  const round = telegramRound();
+  round.variants = [];
+  round.questions = Array.from({ length: count }, (_, index) => ({
+    id: `question-${index}`, text: `Choice ${index + 1}?`, options: [{ label: "Yes" }, { label: "No" }],
+  }));
+  const message = renderPrototypeTelegram(round, []);
+  for (const blocks of [message.markdown.split("\n\n---\n\n"), message.plainText!.split("\n\n────────\n\n")]) {
+    expect(blocks).toHaveLength(count + 2);
+    expect(blocks[0]).toContain("Проєкт");
+    round.questions.forEach((_, index) => {
+      expect(blocks[index + 1]).toContain(`Питання ${index + 1}/${count}`);
+      expect(blocks[index + 1]).toContain("b) No");
+    });
+    expect(blocks.at(-1)).toContain("Повне рев’ю у Delegatus");
+    expect(blocks.at(-1)).toContain("Дайте текстову відповідь");
+  }
 });
 
 test.each(["unavailable", "text-only", "text-only-malformed-cooldown", "uncertain"] as const)("owner review uses clone text when the descriptor is %s", async mode => {
@@ -996,6 +1023,9 @@ test("bounded media previews and the definite-limit fallback preserve full quest
   }));
   for (const payload of [renderPrototypeTelegram(round, slides), renderPrototypeTelegramSummary(round, slides)]) {
     expect(Buffer.byteLength(payload.markdown)).toBeLessThanOrEqual(32_768);
+    const blocks = payload.markdown.split("\n\n---\n\n");
+    expect(blocks).toHaveLength(1 + 7 + 9 + 1);
+    round.variants.forEach((variant, index) => expect(blocks[8 + index]).toStartWith(`**${variant.number} · `));
     expect(payload.images.length).toBeLessThanOrEqual(9);
     expect(payload.plainText!.match(/&{299}\?/g)).toHaveLength(7);
     for (const [index, option] of round.questions![0]!.options.entries()) {
