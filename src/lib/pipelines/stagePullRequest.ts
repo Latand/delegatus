@@ -300,8 +300,6 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     if (mismatches.length) return { ok: false, number: Number.isSafeInteger(pr?.number) ? pr.number : linked,
       error: `the delivery pull request differs in ${mismatches.join(", ")}`,
       ...(mismatches.length === 1 && mismatches[0] === "headRefOid" ? { retryHead: true, staleHead: pr.headRefOid, number: pr.number } : {}) };
-    if (reviewRefresh && (typeof pr.body !== "string" || typeof pr.title !== "string"))
-      return { ok: false, number: pr.number, unavailable: true, error: "the review pass refresh needs a complete PR body and title read" };
     return { ok: true, number: pr.number,
       body: typeof pr.body === "string" ? pr.body : undefined, title: typeof pr.title === "string" ? pr.title : undefined };
   };
