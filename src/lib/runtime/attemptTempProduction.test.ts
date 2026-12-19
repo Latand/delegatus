@@ -1598,7 +1598,7 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
         // runs two. Each check observes references twice before the scan.
         if (!quarantine || !injected && quarantineReads !== (replay ? 4 : 2)) return emptyScan();
         injected = true;
-        return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, cwd: quarantine, paths: [quarantine] }] };
+        return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [quarantine] }] };
       },
     }, workMode);
     expect(injected).toBeTrue();
