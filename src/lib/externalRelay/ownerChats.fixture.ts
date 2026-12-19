@@ -63,6 +63,8 @@ export async function ownerChatDouble() {
   const state = {
     fenceOff: false, requests: 0, exchanges: [] as OwnerChatExchange[], uploads: [] as UploadedPart[][],
     forced: null as Answer | null, forcedOnce: null as Answer | null,
+    /** Apply the request, then drop the connection before the answer. */
+    dropAfterEffect: false,
     replies: new Map<string, { digest: string; chat: number; status: string; message_id: number | null; refusal_code?: string }>(),
     writes: new Map<string, { digest: string; saved: { status: "saved"; document_id: number; kind: string; topic_id: number | null } }>(),
     effects: 0, nextDocument: 5000, pinnedUsed: 0, pinnedLimit: 2000,
@@ -108,11 +110,11 @@ export async function ownerChatDouble() {
       if (!q || q.chat_id !== undefined || !valid("OwnerClonePrivateQuery", { ...q, limit: q.limit ?? 50, chat_id: chat })) return error(400, "malformed");
       if (!syntheticPrivateChats.some(entry => entry.chat_id === chat)) return error(404, "not_found");
       const first = q.cursor === undefined;
-      const message = (id: number) => ({ message_id: id, sent_at: `2026-12-18T0${id}:00:00+00:00`, edited_at: null,
+      const message = (id: number) => ({ message_id: id, sent_at: `2026-12-18T0${id}:00:00Z`, edited_at: null,
         author: { user_id: 10 + id, name: `Synthetic person ${id}`, username: null }, from_assistant: id === 2, thread_id: null,
         reply_to_message_id: null, text: `Synthetic private message ${id}`, media: null, truncated: false });
       return ok("OwnerHistoryPage", { chat_id: chat, title: `Synthetic person ${chat - 700}`, timezone: q.tz, start: "2026-12-18T00:00:00+00:00",
-        end: "2026-12-19T00:00:00+00:00", oldest_stored_at: "2026-12-01T00:00:00+00:00",
+        end: "2026-12-19T00:00:00+00:00", oldest_stored_at: "2026-12-01T00:00:00Z",
         messages: first ? [message(1), message(2)] : [message(3)], next_cursor: first ? scopedHistoryCursor("Pq") : null });
     }
     if (path === "/v1/owner/business/chats" && req.method === "GET") {
@@ -208,7 +210,8 @@ export async function ownerChatDouble() {
   }
   const server = await startTestRelay((req, body, raw) => {
     const url = new URL(req.url!, "http://double.example");
-    const answer = handle(req, body, raw ?? Buffer.alloc(0));
+    let answer = handle(req, body, raw ?? Buffer.alloc(0));
+    if (state.dropAfterEffect) { state.dropAfterEffect = false; answer = { drop: true }; }
     state.exchanges.push({ method: req.method!, path: url.pathname, query: [...url.searchParams], body,
       contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ? Number(req.headers["content-length"]) : null });
     return answer;

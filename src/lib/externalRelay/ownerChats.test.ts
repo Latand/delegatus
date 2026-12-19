@@ -29,7 +29,7 @@ let resets = 0;
 function reset() {
   double.relay.id = `paired-chats-${++resets}`;
   enabled = true; zone = "Europe/Kyiv"; features = [...ALL_FENCES]; freshFeatures = undefined; descriptorReads.length = 0;
-  Object.assign(double.state, { fenceOff: false, forced: null, forcedOnce: null, afterResponse: null });
+  Object.assign(double.state, { fenceOff: false, forced: null, forcedOnce: null, afterResponse: null, dropAfterEffect: false, pinnedUsed: 0 });
   now += 3_600_000;
 }
 const sample: Record<OwnerChatAction, Record<string, unknown>> = {
@@ -257,11 +257,19 @@ test("C7 refusals keep their codes; a lost write answer is uncertain and its ide
   }
   reset();
   const effects = double.state.effects;
-  double.state.forcedOnce = { drop: true };
+  double.state.dropAfterEffect = true;
   expect(await run({ ...sample.memory_save, clientRequestId: "dropped" })).toMatchObject({ available: false, reason: "outcome_unknown" });
-  expect(await run({ ...sample.memory_save, clientRequestId: "dropped" })).toMatchObject({ available: true, status: "saved" });
-  expect(await run({ ...sample.memory_save, clientRequestId: "dropped" })).toMatchObject({ available: true, status: "saved" });
   expect(double.state.effects).toBe(effects + 1);
+  const replayed = await run({ ...sample.memory_save, clientRequestId: "dropped" });
+  expect(replayed).toMatchObject({ available: true, status: "saved" });
+  expect(await run({ ...sample.memory_save, clientRequestId: "dropped" })).toEqual(replayed);
+  expect(double.state.effects).toBe(effects + 1);
+  // A lost Business proposal is uncertain too; the same key finds the first proposal.
+  double.state.dropAfterEffect = true;
+  const proposal = { action: "business_reply", chat: "901", clientRequestId: "dropped-reply", content: "Synthetic" };
+  expect(await run(proposal)).toMatchObject({ available: false, reason: "outcome_unknown", replyId: ownerChatKey("business_reply", context.caller, "901", "dropped-reply") });
+  expect(await run(proposal)).toMatchObject({ available: true, status: "ready" });
+  expect(double.state.effects).toBe(effects + 2);
   reset(); double.state.forcedOnce = { status: 500, body: { error: { code: "server_error", message: "server error" } } };
   expect(await run({ ...sample.business_reply, file: undefined, content: "Synthetic" })).toMatchObject({ reason: "outcome_unknown", status: 500 });
   reset(); double.state.forcedOnce = { status: 500, body: { error: { code: "server_error", message: "server error" } } };
