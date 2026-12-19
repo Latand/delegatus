@@ -26,7 +26,7 @@ test("an expired publication ticket releases the queue before launching a check"
   } finally { f.close(); }
 });
 
-function publicationQueueFixture() {
+function publicationQueueFixture(lockTimeoutMs?: number) {
   const f = fixture(), minute = 60_000, start = Date.UTC(2030, 0, 1);
   const clock = path.join(f.dir, "clock"), preload = path.join(f.dir, "clock.ts"), bun = path.join(f.dir, "gate-bun");
   const advance = (minutes: number) => {
@@ -48,7 +48,7 @@ function publicationQueueFixture() {
   const head = "a".repeat(40), lane = "waiting-lane";
   const launch = (deadline: number, acceptedHead = head, waitingLane = lane) => realExec("bash", f.command("admitted").slice(1), process.cwd(), {
     ...f.env, ...cpuPriorityEnv(low), DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1",
-    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: "250", LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
+    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: lockTimeoutMs?.toString(), LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
     LLV_GATE_LANE_ID: waitingLane, LLV_GATE_PUSH_HEAD: acceptedHead, LLV_GATE_PUBLICATION_ADMIT_BY: String(start + deadline * minute),
   }, { timeoutMs: 30_000, signal: AbortSignal.any([control.signal, AbortSignal.timeout(30_000)]) });
   const ticket = () => f.db.query<{ since: number; fifo_seq: number }, []>(
@@ -59,7 +59,7 @@ function publicationQueueFixture() {
 }
 
 test.skipIf(process.platform === "win32")("a publication keeps its FIFO age through a writer lock timeout and two hook expiries", async () => {
-  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture();
+  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture(250);
   let running: ReturnType<typeof launch> | undefined;
   try {
     peer("initial");
@@ -133,9 +133,16 @@ test.skipIf(process.platform !== "linux")("a legacy holder timeout preserves the
     await until(() => !!ticket(), 10_000);
     const first = ticket();
     expect(first?.since).toBe(start);
+    // Registration commits before the legacy holder probe. Let the wrapper
+    // finish a wait cycle with the holder live before expiring its ticket.
+    advance(1);
+    await until(() => !!f.db.query("SELECT 1 FROM tickets WHERE fifo_seq = ? AND polled > ?").get(first!.fifo_seq, start), 10_000);
+    expect(saved()).toEqual(first);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
     advance(12);
     const expired = await running;
     expect(expired.code, expired.stderr).toBe(75);
+    expect(expired.stderr).toContain("Waiting for legacy heavy commands to drain");
     expect(expired.stderr).toContain("legacy heavy-command ownership is unverified");
     expect(ticket()).toBeNull();
     expect(saved()).toEqual(first);
@@ -523,6 +530,46 @@ for (const [kind, title] of [
     expect(results.map(result => result.code), JSON.stringify(results)).toEqual([0, 0]);
     expect(output()).toBe("holder\nreleased\nentrant\n");
     expect(f.count()).toBe(0);
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled(pending);
+    f.close();
+  }
+}, 40_000);
+
+test.skipIf(process.platform !== "linux")("a wrapper whose command runs on the gate runner is no legacy holder for a local entrant", async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "entrant-stderr");
+  const env = { ...f.env, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", DELEGATUS_CPU_PRESSURE: "off", CPU_SLOT_RELEASE: release };
+  const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  try {
+    // An earlier admission arms the legacy holder scan; no slot is held now.
+    const first = await realExec("bash", f.command("first").slice(1), process.cwd(), env, { timeoutMs: 15_000 });
+    expect(first.code, first.stderr).toBe(0);
+    expect(f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last).not.toBeNull();
+    // The current wrapper, whose runner client keeps the command remote.
+    const routed = path.join(f.dir, "routed");
+    fs.mkdirSync(path.join(routed, "scripts", "gate-runner"), { recursive: true });
+    for (const name of ["gate-slot.sh", "cpu-admission.ts"]) fs.symlinkSync(path.resolve("scripts", name), path.join(routed, "scripts", name));
+    fs.writeFileSync(path.join(routed, "scripts", "gate-runner", "client.ts"), `import fs from "node:fs";
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-start\\n");
+      while (!fs.existsSync(process.env.CPU_SLOT_RELEASE)) await Bun.sleep(20);
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-end\\n");`);
+    pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", "exit 0"], routed,
+      { ...env, LLV_GATE_RUNNER: "fixture", NODE_ENV: "production" }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output() === "first\nremote-start\n", 10_000, () => new Error("routed wrapper did not start: " + output()));
+    pending.push(realExec("/bin/bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "local-entrant", ...f.command("entrant")],
+      process.cwd(), { ...env, CPU_SLOT_STDERR: stderr }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output().includes("entrant\n"), 10_000, () => new Error("local entrant did not start: " + log()));
+    expect(output()).toBe("first\nremote-start\nentrant\n");
+    expect(log()).not.toContain("legacy heavy commands");
+    fs.writeFileSync(release, "release");
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), JSON.stringify(results)).toEqual([0, 0]);
+    expect(output()).toBe("first\nremote-start\nentrant\nremote-end\n");
   } finally {
     fs.writeFileSync(release, "release");
     control.abort();

@@ -488,8 +488,10 @@ export const REMOTE_BUN = "@DG_RUN_BUN@", REMOTE_CODEX = "@DG_RUN_CODEX@", REMOT
 const FORWARDED = ["NODE_OPTIONS", "LLV_GATE_TEST_RUNNERS", "LLV_GATE_COMPARE_BASE"] as const;
 const BUILD_FORWARDED = ["NODE_ENV", "NEXT_TELEMETRY_DISABLED", "NEXT_PUBLIC_RUNTIME_UI", "LLV_GATE_FULL_TYPES"] as const;
 /** Execution time each routed step keeps back from its queue budget (at most
- * half of what is left of the deadline): the full compile took about five
- * minutes there, one comparator file has five, and lint a minute or two. */
+ * half of what is left of the deadline) when its queue wait cannot be
+ * credited to a CPU wait ledger: the full compile took about five minutes
+ * there, one comparator file has five, and lint a minute or two. A credited
+ * wait moves every enclosing deadline instead, so the run keeps all of it. */
 export const EXECUTION_RESERVE_MS: Readonly<Record<string, number>> = { types: 8 * 60_000, "touched tests": 6 * 60_000, "Linux tests": 6 * 60_000,
   eslint: 2 * 60_000, "Linux backend": 60_000, "audit retry tests": 60_000, "runtime verdict tests": 3 * 60_000, "Viewer build": 10 * 60_000,
   "MCP size budgets": 2 * 60_000, "Viewer runtime": 3 * 60_000, "runtime host": 3 * 60_000, "runtime negative controls": 2 * 60_000,
@@ -1265,7 +1267,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         if (step.name === "Viewer build") env.LLV_GATE_FULL_TYPES = REMOTE_ROOT;
         const routed = dgRunRoute(step.name, command, env, workerEnv, { runner: routeRunner, setting: dgRun,
           branch: spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim(),
-          dgRun: Bun.which("dg-run", { PATH: workerEnv.PATH ?? "" }) ?? [path.join(machineHome(), ".local", "bin", "dg-run")].find(file => existsSync(file)), report: path.join(sandbox, `dg-run-${randomUUID()}.json`), base, deadline: until, root },
+          dgRun: Bun.which("dg-run", { PATH: workerEnv.PATH ?? "" }) ?? [path.join(machineHome(), ".local", "bin", "dg-run")].find(file => existsSync(file)), report: path.join(sandbox, `dg-run-${randomUUID()}.json`), base,
+          // Waits credited earlier in this plan (another step's queue) already moved it.
+          deadline: until + cpuInheritedWaitMs(waitEnv), root },
         path.join(import.meta.dir, "dg-run-step.ts"), process.execPath, needs)!;
         console.error(`${mode}: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
         return { command: routed.command, env: routed.env, remote: routed.remote };
@@ -1375,7 +1379,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       }
       // A publisher that reserved machine admission before opening Git holds it
       // until Git exits. The fresh scan takes its nested lock in private scratch.
-      if (process.env.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED === "1") privacyEnv.LLV_GATE_LOCK_DIR = sandbox;
+      if (process.env.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED === "1") privacyEnv.LLV_GATE_LOCK_DIR = path.resolve(sandbox);
       const privacy = publicationPrivacyFiles(privacyEnv);
       await runSteps(mode, steps.filter(step => step.name === "privacy"), options);
       assertPublicationInputs("privacy checks", privacy);

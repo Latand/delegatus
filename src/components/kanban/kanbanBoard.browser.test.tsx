@@ -53775,6 +53775,66 @@ describe("seat tick summary arrives before panel details", () => {
   }, 600_000);
 });
 
+describe("seat tick delivery confirmation", () => {
+  browserTest("a queued wake shows a pending dot and a matching tooltip and panel until the next check", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+    const { defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+    const { emptySeatTickState } = await import("@/lib/monitor/types");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "tick-confirmation");
+    fs.mkdirSync(out, { recursive: true });
+    const preparedAt = "2026-11-12T10:00:00.000Z";
+    const now = new Date("2026-11-12T10:00:27.000Z");
+    const actor = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+    const tick = seatTickSettingsAnswer("atlas", false, actor, {
+      now: () => now.getTime(),
+      settings: () => ({ ...defaultSeatTickSettings("atlas"), wakeIntervalMinutes: 40, updatedAt: preparedAt, reason: "Review queued work" }),
+      readState: () => ({ ...emptySeatTickState(), seatEpoch: 7, lastCheckAt: preparedAt,
+        outstandingWake: { preparedAt, seatEpoch: 7, conversationId: "seat", operationId: "operation", clientMessageId: "wake",
+          dispatch: { state: "returned", token: "fixture" },
+          commit: { proposal: false, reasons: ["interval"], fingerprint: "fp", eventsThrough: 3, children: [] } } }),
+      records: () => [{ schemaVersion: 1, at: preparedAt, project: "atlas", seatEpoch: 7, verdict: "wake", reasons: ["interval"],
+        items: 0, deferred: 0, eventsThrough: 3, delivery: { clientMessageId: "wake", outcome: "queued" }, detail: null }],
+    });
+    const server = await serveEvidenceFixture(out, undefined, { "/api/monitor/seat-tick/settings": tick });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const expired of [false, true]) {
+          const tag = `${width}-${lang}-${theme}-${expired ? "expired" : "pending"}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&tick=driver`,
+            { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, expired ? new Date("2026-11-12T13:00:00Z") : now);
+          try {
+            await page.addStyleTag({ content: "[data-attention-toast] { display: none !important; }" });
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            else {
+              await page.locator("[data-kanban-seat]").waitFor();
+              if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.locator("[data-kanban-seat] [data-seat-collapse]").click();
+            }
+            const control = page.locator('[data-seat-tick-switch]:visible').first();
+            const dot = `[data-seat-tick-dot="${expired ? "warn" : "pending"}"]`;
+            await control.locator(dot).waitFor({ timeout: 10_000 });
+            const clause = expired ? (lang === "uk" ? "3 год тому" : "3h ago")
+              : (lang === "uk" ? "надіслано 27 с тому, чекаємо на підтвердження" : "sent 27s ago, awaiting confirmation");
+            expect(await control.getAttribute("title"), tag).toContain(clause);
+            expect(await control.getAttribute("aria-valuetext"), tag).toContain(clause);
+            await control.locator("[data-seat-tick-thumb]").click();
+            const status = page.locator("[data-seat-tick-status]:visible").first();
+            await status.locator(`[data-seat-tick-summary] ${dot}`).waitFor({ timeout: 10_000 });
+            await page.evaluate(() => document.fonts.ready);
+            expect(await status.innerText(), tag).toContain(clause);
+            expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth), tag).toBe(true);
+            await status.screenshot({ path: path.join(out, `${tag}.png`) });
+            expect(pageErrors, tag).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 180_000);
+});
+
 describe("seat tick toggle shows its state in the card's first frame", () => {
   browserTest("the seat answer's summary paints the toggle while its own read is still held, at phone, tablet and desktop widths", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -55980,6 +56040,166 @@ describe("relay target project choice in the relay card", () => {
       fs.rmSync(assetRoot, { recursive: true, force: true });
     }
   }, 300_000);
+});
+
+/* #5088: a lane stage that stopped with a question for the operator is answered
+   from the lane's card, over the same `resolve-decision` the seat's tool sends,
+   so a dead seat leaves the operator able to answer. The fixture's route keeps
+   the engine's fences: the revision the card read, then its stage and attempt. */
+describe("a lane's question is answered from its card (#5088)", () => {
+  browserTest("the card asks the question, refuses a stale revision with a refresh, and says the answer waits for its stage, in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "lane-question");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
+      server.stop(); sockets.close(); throw error;
+    });
+    type LaneHook = { evidence: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }>; touchLaneBeforeNextPatch: string | null } };
+    const lane = card("t-lane-question");
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    /* A button as drawn: its own fill, border and padding, and its words' contrast on that fill (WCAG 2 ratio). */
+    const drawn = (page: Page, selector: string) => page.locator(selector).evaluate((button) => {
+      const rgb = (value: string) => {
+        const parts = value.match(/[\d.]+/g)?.map(Number) ?? [];
+        return parts.length >= 3 ? { r: parts[0]!, g: parts[1]!, b: parts[2]!, a: parts[3] ?? 1 } : null;
+      };
+      const luminance = (c: { r: number; g: number; b: number }) => [c.r, c.g, c.b]
+        .map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+      const style = getComputedStyle(button);
+      const fill = rgb(style.backgroundColor);
+      const ink = rgb(style.color);
+      /* What the button stands on: its nearest ancestor with a fill of its own. */
+      let holder = button.parentElement;
+      while (holder && (rgb(getComputedStyle(holder).backgroundColor)?.a ?? 0) === 0) holder = holder.parentElement;
+      const card = holder ? rgb(getComputedStyle(holder).backgroundColor) : null;
+      const edge = rgb(style.borderTopColor);
+      const ratio = fill && ink ? (Math.max(luminance(fill), luminance(ink)) + 0.05) / (Math.min(luminance(fill), luminance(ink)) + 0.05) : 0;
+      return {
+        fill: style.backgroundColor, ink: style.color, opacity: style.opacity,
+        filled: Boolean(fill && fill.a === 1 && card && (fill.r !== card.r || fill.g !== card.g || fill.b !== card.b)),
+        border: parseFloat(style.borderTopWidth),
+        /* An outlined button's edge shows against what it stands on. */
+        edgeShows: Boolean(edge && card && (edge.r !== card.r || edge.g !== card.g || edge.b !== card.b)),
+        paddingX: parseFloat(style.paddingLeft), height: button.getBoundingClientRect().height,
+        ratio: Math.round(ratio * 100) / 100,
+        disabled: (button as HTMLButtonElement).disabled,
+      };
+    });
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
+        const key = `${lang}-${theme}-${width}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=lane-question`, { width, height: 1000 }, theme, lang, "reduce", false);
+        try {
+          const form = page.locator(`${lane} [data-lane-question]`);
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
+          await form.scrollIntoViewIfNeeded();
+          /* The question in words, whole inside its card, behind a status line that leads with the status. */
+          const asked = await form.evaluate((element) => {
+            const holder = element.closest(".card")!.getBoundingClientRect();
+            const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+            const text = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
+            const box = element.getBoundingClientRect();
+            return {
+              status: status.innerText, statusTitle: status.title, text: text.innerText,
+              inside: box.left >= holder.left - 0.5 && box.right <= holder.right + 0.5 && box.right <= innerWidth,
+              textWhole: text.scrollHeight <= text.clientHeight + 0.5 && text.scrollWidth <= text.clientWidth + 0.5,
+              send: (element.querySelector("[data-lane-question-send]") as HTMLButtonElement).disabled,
+              /* One line states the stop in the answer panel: the form's, above the question. */
+              statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+              statusFirst: Boolean(status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
+            };
+          });
+          if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+          if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
+          if (asked.status !== translate(lang, "laneQuestion.status")) failures.push(`${key} status «${asked.status}»`);
+          if (asked.statusTitle !== translate(lang, "laneQuestion.tooltip", { id: "implement", attempt: 1 })) failures.push(`${key} status tooltip «${asked.statusTitle}»`);
+          if (asked.text.length < 100) failures.push(`${key} question text «${asked.text}»`);
+          if (!asked.inside) failures.push(`${key} the form leaves its card`);
+          if (!asked.textWhole) failures.push(`${key} the question is clipped`);
+          if (!asked.send) failures.push(`${key} an empty answer can be sent`);
+          /* The card's head leads with the operator's answer, amber, under the
+             stage's own name; the stop is said at most twice in the card, and
+             the question stands bare, so only the answer field reads as one. */
+          const head = await page.locator(lane).evaluate((element, stop) => {
+            const state = element.querySelector<HTMLElement>(".card-state")!;
+            const question = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
+            const style = getComputedStyle(question);
+            const visible = (element as HTMLElement).innerText;
+            return {
+              owner: state.dataset.cardState, words: state.querySelector<HTMLElement>(".card-state-words")!.innerText,
+              stops: visible.split(stop).length - 1,
+              rawId: /(^|[^\p{L}])implement([^\p{L}]|$)/u.test(visible),
+              questionBox: parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor),
+            };
+          }, translate(lang, "cardState.whyShort.question"));
+          if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain"))) failures.push(`${key} head «${head.words}» (${head.owner})`);
+          if (head.stops > 2) failures.push(`${key} the card says the question stop ${head.stops} times`);
+          if (head.rawId) failures.push(`${key} the raw stage id is visible`);
+          if (head.questionBox) failures.push(`${key} the question is drawn as a box`);
+          await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
+          await form.screenshot({ path: path.join(out, `${key}-1-question-form.png`) });
+          const words = lang === "uk" ? "Так, випускайте без підпису." : "Yes, ship it unsigned.";
+          /* The enabled Answer button is a filled button whose words read on its fill. */
+          await form.locator("[data-lane-question-field]").fill(words);
+          const answer = await drawn(page, `${lane} [data-lane-question-send]`);
+          if (answer.disabled || !answer.filled || answer.paddingX < 8 || answer.height < 30 || answer.ratio < 4.5 || answer.opacity !== "1") failures.push(`${key} Answer drawn ${JSON.stringify(answer)}`);
+          await form.screenshot({ path: path.join(out, `${key}-1b-answer-enabled.png`) });
+
+          /* Another write lands between the card's read and the answer: refused, with a refresh that keeps the words. */
+          await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-question"; });
+          await form.locator("[data-lane-question-field]").fill(words);
+          await form.locator("[data-lane-question-send]").click();
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="stale"]`, { timeout: 10_000 });
+          const staleNote = await form.locator("[data-lane-question-note]").innerText();
+          if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
+          if (await form.locator("[data-lane-question-refresh]").count() !== 1) failures.push(`${key} no refresh beside the refusal`);
+          const refresh = await drawn(page, `${lane} [data-lane-question-refresh]`);
+          if (refresh.border < 1 || !refresh.edgeShows || refresh.paddingX < 8 || refresh.height < 28 || refresh.ratio < 4.5) failures.push(`${key} Refresh drawn ${JSON.stringify(refresh)}`);
+          await form.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
+          await form.locator("[data-lane-question-refresh]").click();
+          await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
+          if (await form.locator("[data-lane-question-field]").inputValue() !== words) failures.push(`${key} the refresh lost the typed answer`);
+
+          /* Sent against the fresh read: the card drops the question and says the answer waits for its stage. */
+          await form.locator("[data-lane-question-send]").click();
+          const delivery = page.locator(`${lane} [data-lane-answer-delivery="waiting"]`);
+          await delivery.waitFor({ timeout: 10_000 });
+          await delivery.scrollIntoViewIfNeeded();
+          const patches = (await page.evaluate(() => (window as unknown as LaneHook).evidence.pipelinePatches)).filter((patch) => patch.id === "lane-question").map((patch) => patch.body);
+          const revision = (n: number) => n.toString(16).padStart(64, "0");
+          if (patches.length !== 2) failures.push(`${key} ${patches.length} writes`);
+          for (const [index, body] of patches.entries()) {
+            if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "implement" || body.expectedAttempt !== 1 || body.expectedRevision !== revision(index + 1)) {
+              failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
+            }
+          }
+          if (patches.length === 2 && patches[0]!.clientRequestId === patches[1]!.clientRequestId) failures.push(`${key} the refused request id was reused`);
+          const deliveryTitle = await delivery.getAttribute("title");
+          if (deliveryTitle !== translate(lang, "laneQuestion.delivery.tooltip", { id: String(patches[1]?.clientRequestId), attempt: 2 })) failures.push(`${key} delivery tooltip «${deliveryTitle}»`);
+          if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+          /* The question it answered is past: the card no longer reports it under the delivery. */
+          if (await page.locator(`${lane} [data-stage-report-status="needs_decision"]`).count() !== 0) failures.push(`${key} the past question's report stays under the delivery`);
+          /* While the answer waits for its launch nothing says the lane works: the head names the wait and no chip draws running. */
+          const waiting = await page.locator(lane).evaluate((element) => ({
+            owner: element.querySelector<HTMLElement>(".card-state")?.dataset.cardState ?? null,
+            words: element.querySelector<HTMLElement>(".card-state-words")?.innerText ?? "",
+            running: element.querySelectorAll(".pb-pill.st-running").length,
+          }));
+          if (waiting.owner !== "waiting" || waiting.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Implement" })) failures.push(`${key} delivery head «${waiting.words}» (${waiting.owner})`);
+          if (waiting.running) failures.push(`${key} ${waiting.running} chips draw running while the answer waits`);
+          await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
+          readings.push({ key, status: asked.status, staleNote, delivery: await delivery.innerText(), writes: patches.length, answer, refresh });
+          if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
 });
 
 /*

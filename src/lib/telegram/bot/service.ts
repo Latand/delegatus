@@ -59,6 +59,7 @@ import {
   saveSendingBotToken, removeSendingBotToken, removeSendingBotTokens, withSendingBotTokens,
   saveBotToken,
   withStoredBotToken,
+  validBotFilePath,
   type BotCallResult,
   type BotTransport,
 } from "./transport";
@@ -402,6 +403,9 @@ function lookupFailure(result: Extract<BotCallResult, { ok: false }>): TelegramB
   if (result.status !== null && result.status >= 500) return new TelegramBotError("telegram_failed", "Telegram failed to handle the request");
   return new TelegramBotError("chat_unknown", "Telegram knows no chat by that id or username that this bot can see; add the bot to the chat first");
 }
+
+/** What {@link TelegramBotService.chatPhoto} read. */
+export type ChatPhotoRead = { kind: "photo"; bytes: Uint8Array } | { kind: "none" } | { kind: "failed" };
 
 type TelegramTextSendInput = {
   conversationId: string | null;
@@ -1241,6 +1245,51 @@ export class TelegramBotService {
     };
   }
 
+  /** The numeric id of a chat this Viewer knows by its alias or id, or null.
+      The avatar route looks up only such chats, so it cannot be used to
+      probe Telegram for arbitrary ones. */
+  knownChatId(reference: string): string | null {
+    try {
+      return this.store().resolveChat(reference)?.chatId ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A known chat's small Telegram photo: `getChat` → `photo.small_file_id` →
+   * `getFile` → the file endpoint, through each native bot in turn until one
+   * can see the chat. For a private chat that is the person's profile photo as
+   * the bot sees it. `none` is a chat without a photo, or one no bot can see or
+   * whose photo exceeds `maxBytes`; `failed` is a transient failure (network,
+   * Telegram's 5xx or flood wait) worth asking again later. Nothing here holds
+   * or returns the token: each request goes through the bot's transport.
+   */
+  async chatPhoto(chatId: string, options: { maxBytes: number; signal?: AbortSignal; timeoutMs?: number }): Promise<ChatPhotoRead> {
+    if (!this.storedBotId() || !/^-?\d{1,20}$/.test(chatId) || !Number.isSafeInteger(Number(chatId))) return { kind: "none" };
+    const timeoutMs = options.timeoutMs ?? 8_000;
+    const transient = (result: { kind: string; status: number | null }) => result.kind !== "http" || result.status === 429 || (result.status ?? 0) >= 500;
+    let failed = false;
+    for (const bot of this.postingBots()) {
+      if (bot.clone || !bot.transport.download) continue;
+      const found = await bot.transport.call<{ id?: unknown; photo?: { small_file_id?: unknown } }>("getChat", { chat_id: Number(chatId) }, { signal: options.signal, timeoutMs });
+      if (!found.ok) { failed ||= transient(found); continue; }
+      if (String(found.result?.id) !== chatId) continue;
+      const fileId = found.result.photo?.small_file_id;
+      if (typeof fileId !== "string" || fileId === "") return { kind: "none" };
+      const file = await bot.transport.call<{ file_path?: unknown; file_size?: unknown }>("getFile", { file_id: fileId }, { signal: options.signal, timeoutMs });
+      if (!file.ok) { failed ||= transient(file); continue; }
+      const filePath = file.result?.file_path;
+      if (!validBotFilePath(filePath)) { failed = true; continue; }
+      if (typeof file.result.file_size === "number" && file.result.file_size > options.maxBytes) return { kind: "none" };
+      const read = await bot.transport.download(filePath, { maxBytes: options.maxBytes, signal: options.signal, timeoutMs });
+      if (read.ok) return { kind: "photo", bytes: read.bytes };
+      if (read.kind === "too_large") return { kind: "none" };
+      failed ||= transient(read);
+    }
+    return { kind: failed ? "failed" : "none" };
+  }
+
   private resolveChat(store: TelegramBotStore, reference: unknown): ChatRow {
     const chat = typeof reference === "string" ? store.resolveChat(reference) : null;
     if (!chat) {
@@ -1370,7 +1419,37 @@ export class TelegramBotService {
     return this.#exclusiveSend("text", input.conversationId, input.clientRequestId, () => this.sendText(input));
   }
 
-  private async sendText(input: TelegramTextSendInput): Promise<TelegramBotSendAnswer> {
+  /**
+   * The alert route's send (`POST /api/telegram/bot/notify`): plain text to
+   * the one configured chat, under the alert key's own caller key
+   * (`alert:<key id>`), so its request ids never meet an agent's. A key opens
+   * at most `limit` send rows per rolling `windowMs`, counted from the stored
+   * rows so a restart does not reset the bound. A request id the store
+   * already settled answers its receipt without counting again. The count and
+   * the claim run in one synchronous stretch, so no other request of this
+   * process lands between them.
+   */
+  async sendAlert(input: { alertKeyId: string; chat: string; clientRequestId: string; text: string; limit: number; windowMs: number }): Promise<TelegramBotSendAnswer> {
+    const callerKey = `alert:${input.alertKeyId}`;
+    return this.#exclusiveSend("text", callerKey, input.clientRequestId, () => {
+      const store = this.store();
+      const sendKey = `text:${callerKey}`;
+      const existing = store.sendRow(sendKey, input.clientRequestId);
+      const reclaims = !existing || (existing.state === "failed" && existing.messageIds.length === 0);
+      if (reclaims) {
+        const now = this.deps.now().getTime();
+        const recent = store.sendsSince(sendKey, new Date(now - input.windowMs));
+        if (recent.count >= input.limit) {
+          const freesAt = recent.earliest ? Date.parse(recent.earliest) + input.windowMs : now + input.windowMs;
+          const retryAfterSeconds = Math.max(1, Math.ceil((freesAt - now) / 1000));
+          throw new TelegramBotError("rate_limited", `this alert key already sent ${input.limit} alerts in the last hour; retry later`, { retryAfterSeconds });
+        }
+      }
+      return this.sendText({ conversationId: null, clientRequestId: input.clientRequestId, chat: input.chat, text: input.text, format: "plain" }, callerKey);
+    });
+  }
+
+  private async sendText(input: TelegramTextSendInput, alertCallerKey?: string): Promise<TelegramBotSendAnswer> {
     const connected = this.storedBotId() !== null;
     const store = this.store();
     if (!connected && (typeof input.chat !== "string" || !store.resolveChat(input.chat))) {
@@ -1388,9 +1467,9 @@ export class TelegramBotService {
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const callerKey = input.conversationId ?? "unidentified";
+    const callerKey = alertCallerKey ?? input.conversationId ?? "unidentified";
     const clientRequestId = input.clientRequestId.trim();
-    const legacyRow = store.sendRow(callerKey, clientRequestId);
+    const legacyRow = alertCallerKey ? null : store.sendRow(callerKey, clientRequestId);
     const legacyKind = legacyRow ? store.sendKind(callerKey, clientRequestId) : null;
     const sendCallerKey = legacyRow && legacyKind !== "photo" ? callerKey : `text:${callerKey}`;
 

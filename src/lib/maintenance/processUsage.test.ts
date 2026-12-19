@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 
 import { processTreeUsage, watchProcessMemory } from "./processUsage";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 const linux = process.platform === "linux";
 
@@ -12,10 +14,12 @@ async function tree(script: string) {
   `], { stdout: "pipe", stderr: "inherit" });
   const reader = parent.stdout.getReader();
   const ready = new TextDecoder().decode((await reader.read()).value);
+  // The child is this test's own: record its identity when it reports ready,
+  // then end only that identity, then the parent that waits on it.
+  const reported = Number(/ready (\d+)/.exec(ready)?.[1]);
+  const child = reported > 0 ? captureProcessIdentity(reported) : null;
   return { parent, ready, stop: async () => {
-    // The child is this test's own: end it by the pid it reported, then the parent that waits on it.
-    const child = Number(/ready (\d+)/.exec(ready)?.[1]);
-    if (child > 0) process.kill(child, "SIGKILL");
+    if (child) signalFixtureIdentity(child, "SIGKILL");
     await parent.exited;
     reader.releaseLock();
   } };
