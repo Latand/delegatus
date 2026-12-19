@@ -161,12 +161,23 @@ function main(): void {
     backupSha256: result.receipt.backup.sha256 }));
 }
 
+/** Native IO and SQLite messages can carry private paths or values, while
+ *  their codes (`SQLITE_BUSY`, `ENOENT`) are fixed names that still say
+ *  whether a retry can help. Only this script's own plain errors keep their
+ *  fixed message. */
+function refusalText(error: unknown): string {
+  if (!(error instanceof Error)) return "checkout resume maintenance refused";
+  const code = "code" in error ? error.code : undefined;
+  if (code !== undefined)
+    return typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+      ? `checkout resume maintenance refused (${code})` : "checkout resume maintenance refused";
+  return error.constructor === Error ? error.message : "checkout resume maintenance refused";
+}
+
 if (import.meta.main) {
   try { main(); }
   catch (error) {
-    // Native IO and SQLite errors can contain private paths or values.
-    console.error(error instanceof Error && error.constructor === Error && !("code" in error)
-      ? error.message : "checkout resume maintenance refused");
+    console.error(refusalText(error));
     process.exitCode = 1;
   }
 }

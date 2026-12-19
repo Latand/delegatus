@@ -13,16 +13,27 @@ import stat
 import subprocess
 import sys
 
+# The maintenance child gets this long, in seconds, to settle under the lock.
+CHILD_TIMEOUT_SECONDS = 300
+
+
+class MaintenanceRefusal(Exception):
+    """A refusal this wrapper raises itself.
+
+    Its text is always a fixed literal that names the failed check and no
+    path or value, so it is the one exception text the wrapper prints.
+    """
+
 
 def private_read(filename, limit):
     with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
                 or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > limit):
-            raise RuntimeError("private operator file required")
+            raise MaintenanceRefusal("private operator file required")
         data = stream.read(limit + 1)
         if len(data) > limit:
-            raise RuntimeError("operator file exceeds its bound")
+            raise MaintenanceRefusal("operator file exceeds its bound")
         return data
 
 
@@ -36,52 +47,59 @@ def apply(args, deploy, artifact):
     config = json.loads(private_read(args.config, 65536))
     raw = private_read(args.approval, 16384)
     if hashlib.sha256(raw).hexdigest() != args.approval_digest:
-        raise RuntimeError("approval digest mismatch")
+        raise MaintenanceRefusal("approval digest mismatch")
     approval = json.loads(raw)
     if approval.get("mode") != "apply":
-        raise RuntimeError("explicit apply approval required")
+        raise MaintenanceRefusal("explicit apply approval required")
     adapter = deploy["Checkout"](args.config)
     try:
         if adapter.plan != config:
-            raise RuntimeError("checkout plan changed")
+            raise MaintenanceRefusal("checkout plan changed")
         if (adapter.head(artifact) != args.artifact_sha
                 or adapter.command(["git", "status", "--porcelain", "--untracked-files=all"], cwd=artifact)):
-            raise RuntimeError("clean reviewed maintenance revision required")
+            raise MaintenanceRefusal("clean reviewed maintenance revision required")
         if (approval["installId"] != adapter.install or approval["baselineSha"] != adapter.baseline["sha"]
                 or approval["targetSha"] != adapter.target
                 or adapter.head(adapter.checkout) != adapter.plan["checkoutHead"]
                 or adapter.head(adapter.release) != adapter.target):
-            raise RuntimeError("checkout plan differs from approved repair")
+            raise MaintenanceRefusal("checkout plan differs from approved repair")
         lock_dir = adapter.state / "deploy-verdicts"
         if not owned_lock_directory(lock_dir):
-            raise RuntimeError("checkout installation lock directory unavailable")
+            raise MaintenanceRefusal("checkout installation lock directory unavailable")
         lock_file = lock_dir / ("lock-" + adapter.install)
         with os.fdopen(os.open(lock_file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as lock:
             info = os.fstat(lock.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                raise RuntimeError("checkout installation lock unavailable")
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise MaintenanceRefusal("checkout installation lock unavailable")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise MaintenanceRefusal("checkout installation lock is held by another process") from None
             pointer = adapter.pointer.read_bytes()
             if (json.loads(pointer) != adapter.baseline
                     or adapter.pending_update() or adapter.jobs()
                     or deploy["path_present"](adapter.request_file) or deploy["path_present"](adapter.trial_file)):
-                raise RuntimeError("checkout installation custody changed")
+                raise MaintenanceRefusal("checkout installation custody changed")
             record = json.loads(adapter.record_file.read_bytes())
             if (pathlib.Path(record["checkout"]).resolve() != adapter.checkout
                     or pathlib.Path(record["releasePointer"]).resolve() != adapter.pointer
                     or pathlib.Path(record["requestFile"]).resolve() != adapter.request_file
                     or pathlib.Path(record["releasesDir"]).resolve() / adapter.target[:12] != adapter.release):
-                raise RuntimeError("checkout launcher topology differs from plan")
+                raise MaintenanceRefusal("checkout launcher topology differs from plan")
             if not deploy["ready"](adapter.serving(), adapter.baseline["sha"], placement=False):
-                raise RuntimeError("serving checkout identity unavailable")
+                raise MaintenanceRefusal("serving checkout identity unavailable")
             environment = deploy["census_environment"](adapter.state)
             environment["LLV_RESUME_REPAIR_POINTER_DIGEST"] = hashlib.sha256(pointer).hexdigest()
-            status = subprocess.run(
-                [adapter.plan["bun"], "--no-env-file", str(artifact / "scripts/repair-checkout-resume.ts"),
-                 "check-apply" if args.check_only else "apply", args.approval, args.approval_digest,
-                 args.backup_dir, str(lock.fileno())],
-                cwd=artifact, env=environment, stdin=subprocess.DEVNULL,
-                timeout=300, pass_fds=(lock.fileno(),), check=False).returncode
+            try:
+                status = subprocess.run(
+                    [adapter.plan["bun"], "--no-env-file", str(artifact / "scripts/repair-checkout-resume.ts"),
+                     "check-apply" if args.check_only else "apply", args.approval, args.approval_digest,
+                     args.backup_dir, str(lock.fileno())],
+                    cwd=artifact, env=environment, stdin=subprocess.DEVNULL,
+                    timeout=CHILD_TIMEOUT_SECONDS, pass_fds=(lock.fileno(),), check=False).returncode
+            except subprocess.TimeoutExpired:
+                # run() has already killed and reaped the child.
+                raise MaintenanceRefusal("maintenance child exceeded its time bound; replay the identical approval") from None
             return status if status >= 0 else 128 - status
     finally:
         adapter.close()
@@ -104,6 +122,9 @@ def main():
     try:
         deploy = runpy.run_path(str(artifact / "scripts/deploy-checkout.py"))
         return apply(args, deploy, artifact)
+    except MaintenanceRefusal as refusal:
+        print("Checkout resume maintenance refused: " + str(refusal), file=sys.stderr)
+        return 2
     except Exception as error:
         # Exceptions from subprocesses and file reads can carry private values.
         print("Checkout resume maintenance refused (" + type(error).__name__ + ")", file=sys.stderr)

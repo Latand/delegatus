@@ -167,6 +167,33 @@ test.skipIf(process.platform !== "linux")("refuses a stale or foreign approval a
   } finally { f.registry.close(); }
 });
 
+test.skipIf(process.platform !== "linux")("a coded refusal prints its code and no path or value", () => {
+  const f = fixture();
+  try {
+    const before = f.receiptRows();
+    const bytes = JSON.stringify(f.approval);
+    fs.writeFileSync(path.join(f.state, "approval.json"), bytes, { mode: 0o600 });
+    const missing = Bun.spawnSync([process.execPath, "--no-env-file", cli, "copy", path.join(f.state, "approval.json"),
+      sha256(bytes), path.join(f.state, "absent-backups")], {
+      env: { ...process.env, LLV_STATE_DIR: f.state }, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+    });
+    expect(missing.stderr.toString()).toBe("checkout resume maintenance refused (ENOENT)\n");
+    expect(missing.exitCode).toBe(1);
+
+    // A runtime writer holds the journal: the repair never waits on it.
+    const journal = new Database(f.journal);
+    try {
+      journal.exec("BEGIN IMMEDIATE");
+      const busy = f.run();
+      expect(busy.stderr.toString()).toBe("checkout resume maintenance refused (SQLITE_BUSY)\n");
+      expect(busy.exitCode).toBe(1);
+      journal.exec("ROLLBACK");
+    } finally { journal.close(); }
+    expect(f.receiptRows()).toEqual(before);
+    expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
+  } finally { f.registry.close(); }
+});
+
 test.skipIf(process.platform !== "linux")("leaves accepted runtime input intact and rolls back an interrupted registry write", () => {
   const f = fixture();
   try {
@@ -378,7 +405,7 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("the apply
 import json, pathlib, runpy, subprocess, sys
 wrapper_path = sys.argv[1]
 wrapper = runpy.run_path(wrapper_path)
-config, approval, digest, backup, artifact_sha, artifact = sys.argv[2:]
+config, approval, digest, backup, artifact_sha, artifact, case = sys.argv[2:]
 plan = json.loads(pathlib.Path(config).read_text())
 class Adapter:
     def __init__(self):
@@ -411,23 +438,41 @@ runpy.run_path = lambda filename, *args, **kwargs: (
     deploy if pathlib.Path(filename).name == 'deploy-checkout.py' else real_run_path(filename, *args, **kwargs))
 sys.argv = [wrapper_path, '--config', config, '--approval', approval, '--approval-digest', digest,
             '--artifact-sha', artifact_sha, '--backup-dir', backup, '--check-only']
+if case == 'child-timeout':
+    wrapper['main'].__globals__['CHILD_TIMEOUT_SECONDS'] = 0.001
+if case == 'contended':
+    import fcntl
+    held = open(pathlib.Path(plan['stateDir']) / 'deploy-verdicts' / ('lock-' + plan['installId']), 'a')
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
 raise SystemExit(wrapper['main']())
 `;
-    const wrapperCheck = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
-      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
-      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    const runWrapper = (wrapperCase = "plain", approvalDigest = digest) =>
+      Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
+        config, plan, approvalDigest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../.."), wrapperCase], {
+        env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+      });
+    const wrapperCheck = runWrapper();
     expect(wrapperCheck.stderr.toString()).toBe("");
     expect(wrapperCheck.exitCode).toBe(0);
     expect(JSON.parse(wrapperCheck.stdout.toString())).toMatchObject({ outcome: "checked", mode: "apply", authority: "checkout-install" });
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
     expect(fs.readdirSync(f.backupDirectory)).toEqual([]);
 
+    // Each wrapper refusal names its own check in fixed text and no path or value.
+    for (const [refused, reason] of [
+      [runWrapper("plain", sha256("another approval")), "approval digest mismatch"],
+      [runWrapper("contended"), "checkout installation lock is held by another process"],
+      [runWrapper("child-timeout"), "maintenance child exceeded its time bound; replay the identical approval"],
+    ] as const) {
+      expect(refused.stderr.toString()).toBe(`Checkout resume maintenance refused: ${reason}\n`);
+      expect(refused.stdout.toString()).toBe("");
+      expect(refused.exitCode).toBe(2);
+    }
+    expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
+    expect(fs.readdirSync(f.backupDirectory)).toEqual([]);
+
     write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: "e".repeat(40) });
-    const mismatchedTarget = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
-      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
-      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    const mismatchedTarget = runWrapper();
     expect(mismatchedTarget.exitCode).not.toBe(0);
     expect(mismatchedTarget.stderr.toString()).toContain("serving checkout authority changed");
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
@@ -437,10 +482,7 @@ raise SystemExit(wrapper['main']())
       mode: "sqlite", releaseRevision: "e".repeat(40), updatedAt: OBSERVED,
       activationReadyAt: OBSERVED, releaseReadyAt: OBSERVED });
     write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: approval.baselineSha });
-    const mismatchedAuthority = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
-      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
-      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-    });
+    const mismatchedAuthority = runWrapper();
     expect(mismatchedAuthority.exitCode).not.toBe(0);
     expect(mismatchedAuthority.stderr.toString()).toContain("serving checkout authority changed");
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
