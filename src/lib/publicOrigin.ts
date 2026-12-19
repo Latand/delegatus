@@ -1,7 +1,10 @@
 /** An operator-selected public HTTPS origin. Request headers cannot configure
- * it. Like LLV_PUBLIC_HOST, it is admitted only with the access key enabled. */
+ * it. Like LLV_PUBLIC_HOST, it is admitted only with the access key enabled.
+ * `DELEGATUS_PUBLIC_ORIGIN` is the documented name and wins over the legacy
+ * `LLV_PUBLIC_ORIGIN`; it is read here too, so the value counts even in a
+ * process whose entry point did not fold `DELEGATUS_*` into `LLV_*`. */
 export function configuredPublicOrigin(): URL | null {
-  const value = process.env.LLV_PUBLIC_ORIGIN;
+  const value = process.env.DELEGATUS_PUBLIC_ORIGIN || process.env.LLV_PUBLIC_ORIGIN;
   if (!process.env.LLV_TOKEN || !value) return null;
   try {
     const url = new URL(value);

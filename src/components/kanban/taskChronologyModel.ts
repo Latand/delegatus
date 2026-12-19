@@ -201,6 +201,8 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
     else if (HOST_LOST.test(error)) entries.push({ ...base, key: row.key, kind: "attempt-lost", attempt: row.n });
     else if (row.state === "skipped") entries.push({ ...base, key: row.key, kind: "attempt-skipped", attempt: row.n });
     else if (row.state === "passed" && row.verdict !== "fail") entries.push({ ...base, key: row.key, kind: "attempt-passed", attempt: row.n });
+    /* An attempt that asked the operator and was answered (#5088) stopped on its question; it did not fail. */
+    else if (row.state === "needs_decision" && attempt?.verdict?.status === "needs_decision" && !attempt.decisionRequested) entries.push({ ...base, key: row.key, kind: "attempt-stopped", attempt: row.n, stopKind: "question" });
     else entries.push({ ...base, key: row.key, kind: "attempt-failed", attempt: row.n, count: findingCount(attempt) });
   }
 

@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, test } from "bun:test";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { NextRequest } from "next/server";
 
 import type { RuntimeHostClient } from "@/lib/runtime/client";
@@ -184,6 +186,12 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 2 conversation-
     let journal: import("@/runtime-host/journal").RuntimeJournal | null = null;
     let liveHost: import("@/lib/runtime/antigravityAcpHost").AntigravityAcpHost | null = null;
     const allTrackedPids = new Set<number>();
+    // Each PID's start identity is captured when it is first seen; cleanup signals only those.
+    const trackedIdentities = new Map<number, ProcessIdentity>();
+    const trackPid = (pid: number) => {
+      allTrackedPids.add(pid);
+      if (!trackedIdentities.has(pid)) trackedIdentities.set(pid, captureProcessIdentity(pid));
+    };
 
     const waitUntil = async (predicate: () => Promise<boolean> | boolean, timeoutMs: number, label: string) => {
       const deadline = Date.now() + timeoutMs;
@@ -343,7 +351,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 2 conversation-
         await publishSessionToJournal(spawnInput.receipt.conversationId, "hosted");
         const h = await host.health();
         if (h.pid) {
-          for (const pid of collectDescendantPids(h.pid)) allTrackedPids.add(pid);
+          for (const pid of collectDescendantPids(h.pid)) trackPid(pid);
         }
         return host;
       };
@@ -556,11 +564,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 2 conversation-
       if (remainingHost) {
         try { await remainingHost.release(); } catch { /* ignore */ }
       }
-      for (const pid of allTrackedPids) {
-        if (isPidAlive(pid)) {
-          try { process.kill(pid, "SIGKILL"); } catch { /* exited */ }
-        }
-      }
+      for (const identity of trackedIdentities.values()) signalFixtureIdentity(identity, "SIGKILL");
       journal?.close();
       store?.close();
       for (const key of envKeys) {
