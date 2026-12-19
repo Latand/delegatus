@@ -196,7 +196,7 @@ test.each([false, true])("an unchanged successor still verifies its linked PR (c
 
 
 test.each([
-  ["closed", "state"], ["merged", "state"], ["fork", "isCrossRepository"],
+  ["closed", "state"], ["fork", "isCrossRepository"],
   ["head", "headRefOid"], ["branch", "headRefName"], ["number", "number"],
 ] as const)("linked PR refuses a mismatched %s with its field", async (shape, field) => {
   const f = await fixture();
@@ -309,6 +309,100 @@ test("a terminal PR refusal stays parked after controller restart and accepts sk
     expect(skipped.runs[1]!.attempts[0]!.state).toBe("skipped");
   } finally { f.close(); }
 });
+
+
+/* A merger stage lands the PR its lane publishes, plainly or through a merge
+   batch that closes the original. The lane must complete, never park. */
+const BATCH = 90;
+async function mergerLane() {
+  const f = await fixture();
+  f.link();
+  fs.writeFileSync(path.join(f.worktree, "feature.txt"), "landed change\n");
+  await f.git(f.worktree, "add", "feature.txt");
+  await f.git(f.worktree, "commit", "-m", "feature");
+  expect((await f.finish()).cursor?.stageId).toBe("review");
+  await tickPipelines([], f.h.ports);
+  const head = loadPipelines().find(lane => lane.id === f.id)!.lastPassedCommit;
+  expect(await f.git(f.origin, "rev-parse", `refs/heads/${loadPipelines().find(lane => lane.id === f.id)!.branch}`)).toBe(head);
+  return { ...f, head };
+}
+
+/** The batch squashes the reviewed head onto main and closes the original
+ * with its landing receipt; `batch` is the batch PR the forge reports. */
+async function landThroughBatch(f: Awaited<ReturnType<typeof mergerLane>>, batch: Record<string, unknown> = {},
+  receipt = true) {
+  await f.git(f.repo, "merge", "--squash", f.head);
+  await f.git(f.repo, "commit", "-m", "Batch landing");
+  await f.git(f.repo, "push", "origin", "main");
+  const landing = await f.git(f.repo, "rev-parse", "HEAD");
+  const reads: string[] = [];
+  f.setForge(async args => {
+    const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+    if (args[0] === "api" && args[1]?.startsWith("repos/example/widgets/issues/17/comments")) {
+      reads.push("comments");
+      return ok(receipt ? `${JSON.stringify({ body: `Landed on main as ${landing} through #${BATCH}. https://github.com/example/widgets/pull/${BATCH}`,
+        author_association: "MEMBER" })}\n` : "");
+    }
+    if (args[0] === "pr" && args[1] === "view" && args[2] === String(BATCH)) {
+      reads.push("batch");
+      return ok(JSON.stringify({ state: "MERGED", baseRefName: "main", mergeCommit: { oid: landing },
+        mergedAt: "2026-12-16T10:19:00Z", ...batch }));
+    }
+    if (args[0] === "api" && args[1] === "repos/example/widgets/branches/main") { reads.push("base"); return ok(`${landing}\n`); }
+    return undefined;
+  });
+  f.setPrShape("closed");
+  return { landing, reads };
+}
+
+test("a terminal stage completes its lane after the PR merged at the accepted head", async () => {
+  const f = await mergerLane();
+  try {
+    f.setPrShape("merged");
+    const p = await f.finish("Merged the delivery pull request.", 2);
+    expect(p.stateDetail ?? null).toBeNull();
+    expect(p.state).toBe("completed");
+    expect(p.runs[1]!.attempts[0]!.state).toBe("passed");
+    expect(p.delivery?.target.pr).toBe(17);
+    expect(p.delivery?.pullRequestRefusal).toBeUndefined();
+    expect(f.calls.filter(args => args[1] === "create" || isBodyPatch(args))).toHaveLength(0);
+  } finally { f.close(); }
+}, 40_000);
+
+test("a terminal stage completes its lane after a merge batch landed and closed its PR", async () => {
+  const f = await mergerLane();
+  try {
+    const { reads } = await landThroughBatch(f);
+    const p = await f.finish("Landed through the merge batch.", 2);
+    expect(p.stateDetail ?? null).toBeNull();
+    expect(p.state).toBe("completed");
+    expect(p.runs[1]!.attempts[0]!.state).toBe("passed");
+    expect(reads).toEqual(["comments", "batch", "base", "base"]);
+    expect(f.calls.filter(args => args[1] === "create" || isBodyPatch(args))).toHaveLength(0);
+  } finally { f.close(); }
+}, 40_000);
+
+test.each([
+  ["a closed PR without a landing receipt", { receipt: false }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose batch never merged", { batch: { state: "OPEN", mergeCommit: null } }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose batch targets another base", { batch: { baseRefName: "release" } }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose landing cannot be read", { unreadable: true }, "received CLOSED); its merge-batch landing could not be verified"],
+  ["a PR merged at another head", { mergedAt: true }, "state (expected OPEN, received MERGED), headRefOid"],
+] as const)("%s still parks the terminal stage", async (_name, shape, detail) => {
+  const f = await mergerLane();
+  try {
+    if ("mergedAt" in shape) f.setRowPatch({ state: "MERGED", headRefOid: f.base });
+    else {
+      await landThroughBatch(f, "batch" in shape ? shape.batch : {}, !("receipt" in shape));
+      if ("unreadable" in shape) f.setForge(async () => undefined);
+    }
+    const p = await f.finish("Merged the delivery pull request.", 2);
+    expect(p.state).toBe("needs_decision");
+    expect(p.cursor).toMatchObject({ stageId: "review", state: "committing" });
+    expect(p.stateDetail).toContain(detail);
+    expect(p.delivery?.pullRequestRefusal?.reason).toContain(detail);
+  } finally { f.close(); }
+}, 40_000);
 
 
 test("C: a lost creation response recovers the PR from the delivery branch", async () => {
