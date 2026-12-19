@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Hand Delegatus a task. Coding agents build it, review it and report back. Lessons from earlier fixes reach the next agent before it starts, so you repeat fewer corrections.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Delegatus agents write and review code. On a new task, a Builder can use a lesson from an earlier fix to avoid the same bug.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Delegatus short film" src="media/film-en.mp4"></video>
@@ -70,22 +70,22 @@
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>Work you stop doing by hand</h2>
+      <h2>What you can leave to Delegatus</h2>
       <article>
-        <h3>A correction you give once reaches the next agent</h3>
-        <p>When you correct a result, or an agent fixes its own mistake, the lesson goes into shared memory. The next Builder starts with rules for its task, and the Curator merges duplicates and retires stale ones.</p>
+        <h3>Merge ready changes even when one conflicts</h3>
+        <p>Set up your project to merge compatible changes together. Auto-merge updates branches and stops on unexpected last-minute edits. A separate Reviewer checks conflict fixes.</p>
       </article>
       <article>
-        <h3>Finished work merges without you rebasing it</h3>
-        <p>Turn on auto-merge and Delegatus keeps branches current with main, holding the merge if someone pushes after checks pass. A separate Reviewer checks conflict fixes, and you decide any behaviour change.</p>
+        <h3>Choose a different model for an independent review</h3>
+        <p>Ask Codex to review code written by Claude. Each round, a fresh Reviewer gets the current changes without the Builder’s chat.</p>
       </article>
       <article>
-        <h3>A second model checks the code, fresh each round</h3>
-        <p>Have Codex review what Claude wrote. Each round a new Reviewer reads the whole change with no memory of the last one.</p>
+        <h3>Routine progress checks cost no model tokens</h3>
+        <p>The Tick checks saved progress and can wake the Orchestrator if work stalls. Delegatus can retry interrupted work after it restarts or a usage limit resets.</p>
       </article>
       <article>
-        <h3>Work keeps moving while nobody watches</h3>
-        <p>The Tick checks running work for free and wakes the Orchestrator when a task stalls. After a restart or a usage-limit pause, the task picks up again on its own and asks you only if it keeps failing.</p>
+        <h3>Keep your agents’ rules up to date</h3>
+        <p>The Curator reviews the lessons saved for each role, combines duplicates and archives rules that no longer apply.</p>
       </article>
       <details>
         <summary>Compare with Claude Code Review</summary>
@@ -98,8 +98,8 @@
     </section>
     <section class="interface" id="board">
       <div class="wrap">
-        <div class="section-head"><h2>See what’s holding up work</h2><p>Each card shows whether an agent is on it or it waits on someone, so you see at a glance which tasks need you.</p></div>
-        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with four tasks in progress and two tasks in Waiting depending on finance and merchants.">
+        <div class="section-head"><h2>See what’s holding up work</h2><p>The Board shows what agents are working on and why a task is waiting. You can check progress without asking for a report.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with four active tasks. Two others wait for finance to confirm a rounding rule and for merchants to switch versions.">
       </div>
     </section>
     <section class="install" id="install"><div class="wrap section-head"><div><h2>Start with one real bug</h2><p>Launch Delegatus locally in two commands. Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.</p></div>
