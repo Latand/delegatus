@@ -1957,3 +1957,38 @@ test("the chart's group is the kanban's own working count, then the operator's q
   expect(timelineGroup(card(0, "stopped", null, nowMs - span - 1), nowMs)).toBe("still-long");
   expect(timelineGroup(card(0, "waiting", null, 0), nowMs)).toBe("still-long");
 });
+
+/* 2026-12-15: a builder's turn held open while its check waited in the
+   machine's heavy check queue read as a working agent for forty minutes. The
+   controller's reading (`heavyQueue` on the running attempt) takes that stage
+   out of every «working» count and says where it waits and how many runs are
+   ahead of it. */
+test.each([1, 4])("a stage waiting in the heavy check queue with %i ahead reads as waiting there, never as working", ahead => {
+  const busy = file(820, { activity: "live", proc: "running", lastTurn: { startedAt: (NOW - 60) * 1000, endedAt: null }, lastAgentWorkAt: (NOW - 30) * 1000, mtime: NOW - 30 });
+  const lane = buildingLane("p-queued", "t-queued", { conversationId: busy.conversationId, agentPath: busy.path, startedAt: iso(NOW - 600) });
+  const attempt = lane.runs[0]!.attempts[0]!;
+  const queued = { ...lane, runs: [{ stageId: "build", attempts: [{ ...attempt, heavyQueue: { conversationId: busy.conversationId!, ahead, since: iso(NOW - 120) } }] }] } as Pipeline;
+  const board = model([task("t-queued", "assigned", [busy.path])], [busy], { pipelines: [queued] });
+  const card = board.columns.assigned.cards.find((entry) => entry.task?.id === "t-queued")!;
+  expect(board.totals.working).toBe(0);
+  expect(card.working).toBe(0);
+  expect(card.motion.key).toBe("waiting");
+  expect(card.members.find((member) => member.file.path === busy.path)).toMatchObject({ working: false, queued: true });
+  expect(card.pipelines[0]!.chips.find((chip) => chip.stage.id === "build")).toMatchObject({ state: "pending", motion: "still" });
+  expect(workingStageConversations([queued], [busy], NOW).size).toBe(0);
+  const uk = ((key: string, params?: Record<string, string | number>) => translate("uk", key as never, params)) as TFunction;
+  expect(pipelineProgress(uk, card.pipelines[0]!, (stage) => stage.id)).toBe(`У черзі важких перевірок, ${ahead} попереду`);
+
+  /* The same agent with no queued run, or a reading for another conversation
+     (a replacement host), is working as before. */
+  const elsewhere = { ...queued, runs: [{ stageId: "build", attempts: [{ ...attempt, heavyQueue: { conversationId: "conversation_replaced", ahead, since: iso(NOW - 120) } }] }] } as Pipeline;
+  for (const pipeline of [lane, elsewhere]) {
+    const working = model([task("t-queued", "assigned", [busy.path])], [busy], { pipelines: [pipeline] });
+    expect(working.totals.working).toBe(1);
+    expect(working.columns.assigned.cards.find((entry) => entry.task?.id === "t-queued")!.motion.key).toBe("working");
+  }
+  /* A paused lane is paused, whatever the last reading said. */
+  const paused = { ...queued, state: "paused", pausedState: "running" } as Pipeline;
+  const pausedCard = model([task("t-queued", "assigned", [busy.path])], [busy], { pipelines: [paused] }).columns.assigned.cards.find((entry) => entry.task?.id === "t-queued")!;
+  expect(pausedCard.members.find((member) => member.file.path === busy.path)?.queued).toBeUndefined();
+});

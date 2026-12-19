@@ -8,7 +8,7 @@ import { GATE_CHECK_ROOT_IDENTITY_ENV, resolveGateRun } from "./gateCheckRecord"
 
 export const gateCheckTool = {
   type: "function", name: "wait_for_check",
-  description: "After recording starts, pass its runId and check reason (or the exact absolute log path for an older run) and keep the stage alive until this single wait returns.",
+  description: "After recording starts, pass its runId and check reason (or the exact absolute log path for an older run) and keep the stage alive until this single wait returns. It covers time queued for admission, including a machine queue wrapper named with --record LOG --queue WRAPPER; never poll a queued check.",
   inputSchema: { type: "object", properties: { runId: { type: "string" }, log: { type: "string" }, reason: { type: "string" } }, required: ["reason"], additionalProperties: false },
 } as const;
 

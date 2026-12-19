@@ -15,6 +15,8 @@ export interface TaskMotionFacts {
   needsYou: boolean;
   working: number;
   inFlight: boolean;
+  /** A lane's running stage waits in the machine's heavy check queue. */
+  queued?: boolean;
   pipelines: readonly { state: string; pausedAt?: string | null }[];
   steps?: readonly { motion: "needs-you" | "working" | "waiting" | "stopped" | "done"; open: boolean; hold?: TaskHold; since?: string }[];
 }
@@ -31,6 +33,7 @@ export function taskMotion(facts: TaskMotionFacts, nowMs: number): TaskMotion {
   const stepOperatorHold = needsYouSteps.find(step => step.hold?.kind === "operator")?.hold;
   if (facts.needsYou || hold?.kind === "operator" || needsYouSteps.length) return result("needs-you", hold?.kind === "operator" ? hold : stepOperatorHold ?? null);
   if (facts.working > 0 || facts.inFlight || facts.pipelines.some(p => p.state === "provisioning") || facts.steps?.some(step => step.open && step.motion === "working")) return result("working");
+  if (facts.queued && facts.status !== "done") return result("waiting");
   if (facts.status === "done") return result("done");
   const openStep = facts.steps?.find(step => step.open && step.hold);
   if (openStep?.hold) {

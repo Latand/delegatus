@@ -75,6 +75,17 @@ export async function openGateRecording(requestedLog: string, command: string[],
 }
 
 export async function recordGate(log: string, command: string[], manifestFile?: string): Promise<number> {
+  // A machine queue wrapper (delegatus-heavy, for one) waits for its queue and
+  // then runs this checkout's gate itself. Recording starts before the wrapper
+  // so the stage's one native wait, or its background completion
+  // notification, already has a run while the command is still queued.
+  let queue: string | null = null;
+  if (command[0] === "--queue") {
+    queue = command[1] ?? "";
+    if (manifestFile || !queue || queue.startsWith("-") || command.length < 3)
+      throw new Error("--queue requires a wrapper and a command, and takes no manifest");
+    command = command.slice(2);
+  }
   const recording = await openGateRecording(log, command, manifestFile);
   const { dir, fd, root, rootDirectoryIdentity, runId, deadlineUptimeMs, descriptor } = recording;
   log = recording.log;
@@ -99,15 +110,17 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     if (dispatch.log !== log || dispatch.root !== root || physical(dispatch.root) !== rootDirectoryIdentity)
       throw new Error("gate temporary root identity changed before dispatch");
     const recorder = process.platform === "linux" ? cpuOwnerIdentity(process.pid) : null;
-    const child = spawn("bash", [path.join(import.meta.dir, "gate-slot.sh"), ...command], {
+    const child = spawn(queue ?? "bash", queue ? command : [path.join(import.meta.dir, "gate-slot.sh"), ...command], {
       stdio: ["ignore", fd, "pipe"],
       env: { ...process.env, LLV_GATE_WAIT_STARTED: path.join(dir, "running"),
         // Custody requires local supervisor receipts. Test fixtures also stay
         // local, but a lane can set NODE_ENV=test before recording a real run.
         LLV_GATE_RUNNER: descriptor || process.env.LLV_TEST_STARTUP_HOME ? "off" : process.env.LLV_GATE_RUNNER,
         LLV_GATE_TIMING_DIRECTORY: dir, LLV_GATE_TIMING_DIRECTORY_IDENTITY: physical(dir),
-        LLV_GATE_RECORD_WAIT_REQUEST: recorder ? waitOnly : undefined,
-        LLV_GATE_RECORD_WAIT_PARENT: recorder ? JSON.stringify(recorder) : undefined,
+        // The wait-only exemption names gate-slot as the recorder's own child;
+        // a queue wrapper sits between them and takes no exemption.
+        LLV_GATE_RECORD_WAIT_REQUEST: recorder && !queue ? waitOnly : undefined,
+        LLV_GATE_RECORD_WAIT_PARENT: recorder && !queue ? JSON.stringify(recorder) : undefined,
         LLV_GATE_RECORD_WAIT_ONLY: undefined,
         ...(queueTiming ? { LLV_RECORDED_CHECK_WAIT_ROOT: queueTiming } : {}), ...(descriptor ? {
         LLV_RECORDED_CHECK_DIRECTORY: dir, LLV_RECORDED_CHECK_ID: descriptor.runId,
@@ -115,7 +128,7 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
       } : {}) },
     });
     const wrapper = descriptor || recorder ? producerCommandIdentity(child.pid) : null;
-    if (recorder && wrapper) {
+    if (recorder && wrapper && !queue) {
       try {
         writeEnvelope(waitOnly, { version: 1, runId, log, command, directoryIdentity: physical(dir),
           recorder, wrapper, scope: fs.readFileSync("/proc/self/cgroup", "utf8") });
@@ -209,7 +222,7 @@ export function publishGateExit(dir: string, code: number) {
 if (import.meta.main) {
   try {
     const [mode, filename, ...args] = process.argv.slice(2);
-    if (!filename) throw new Error("usage: gate-slot.sh --record LOG command [args...] | --wait LOG [timeout-seconds]");
+    if (!filename) throw new Error("usage: gate-slot.sh --record LOG [--queue WRAPPER] command [args...] | --wait LOG [timeout-seconds]");
     const log = path.resolve(filename);
     if (mode === "--record" && args.length) {
       const manifestFile = args[0] === "--manifest" ? args[1] : undefined;
