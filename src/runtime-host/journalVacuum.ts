@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
 
 import { Database } from "bun:sqlite";
 
@@ -64,7 +63,7 @@ export function runtimeJournalVacuumDue(status: RuntimeJournalFreelist, now = Da
 }
 
 /** Run outside the runtime-host process. VACUUM uses a synchronous SQLite
-    interface, so the host launches this module under bun-container and keeps
+    interface, so the host launches a child under bun-container and keeps
     serving socket requests while the rebuild copies live pages. A passive WAL
     checkpoint precedes it; a successful rebuild enables incremental vacuum on
     legacy files and truncates the remaining WAL. */
@@ -90,14 +89,15 @@ export function vacuumRuntimeJournal(filename: string, completedAt?: number): Ru
   }
 }
 
-export async function spawnRuntimeJournalVacuum(filename: string): Promise<void> {
+export async function spawnRuntimeJournalVacuum(filename: string, hostEntry: string): Promise<void> {
   const runtime = fs.existsSync("/usr/local/bin/bun-container")
     ? "/usr/local/bin/bun-container"
     : process.execPath;
   const vacuumCommand = [
     runtime,
     "run",
-    path.join(import.meta.dir, "journalVacuum.ts"),
+    hostEntry,
+    "--journal-vacuum",
     filename,
   ];
   const command = fs.existsSync("/usr/bin/setpriv")
@@ -117,10 +117,4 @@ export async function spawnRuntimeJournalVacuum(filename: string): Promise<void>
     const detail = stderr.replace(/\s+/g, " ").trim().slice(0, 400);
     throw new Error(`runtime journal vacuum exited with status ${exitCode}${detail ? `: ${detail}` : ""}`);
   }
-}
-
-if (import.meta.main) {
-  const filename = process.argv[2];
-  if (!filename) throw new Error("runtime journal filename is required");
-  vacuumRuntimeJournal(filename);
 }
