@@ -91,6 +91,33 @@ export function findPrototypeRound(taskId: string | null, reviewId: string): Pro
   const resolved = resolvePrototypeReviewId(rounds, reviewId);
   return resolved ? rounds.find(round => round.id === resolved) : undefined;
 }
+/** Admit a new task round or replace the latest undecided round under the task writer. */
+export function appendPrototypeRound(task: BoardTask, round: PrototypeReviewRound, replace = -1): string[] {
+  const history = [...task.prototypeReviews ?? []];
+  if (replace >= 0) history.splice(replace, 1, round);
+  else history.push(round);
+  const dropped: PrototypeReviewRound[] = [];
+  const over = () => history.length > PROTOTYPE_LIMITS.taskRounds
+    || Buffer.byteLength(JSON.stringify(history)) > PROTOTYPE_LIMITS.taskMetadataBytes;
+  while (over()) {
+    const at = history.findIndex(r => r !== round && !r.decision);
+    if (at < 0) throw new PrototypeError(`this task already holds ${history.filter(r => r.decision).length} decided prototype rounds, the most its history keeps (${PROTOTYPE_LIMITS.taskRounds} rounds, ${PROTOTYPE_LIMITS.taskMetadataBytes} bytes of metadata). Nothing was published. Publish the next round on a follow-up task`,409);
+    dropped.push(history.splice(at,1)[0]!);
+  }
+  if (dropped.length) {
+    const retained = task.prototypeReviewEvictions ?? [];
+    const seen = new Set(retained.map(item => item.id));
+    const additions = dropped.filter(item => !seen.has(item.id)).map(item => ({
+      id: item.id, project: item.project, createdAt: item.createdAt,
+    }));
+    const room = Math.max(0, TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT - retained.length);
+    task.prototypeReviewEvictions = [...retained, ...additions.slice(0, room)];
+    if (additions.length > room) task.prototypeReviewHistoryTruncated = true;
+  }
+  task.prototypeReviews = history;
+  return dropped.map(item => item.id);
+}
+
 export const prototypePublicationId = (publicationKey: string) => `pr_${crypto.createHash("sha256").update(publicationKey).digest("hex").slice(0,32)}`;
 
 /** Metadata is a task extension in the existing revisioned, linked SQLite store.
@@ -179,32 +206,8 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
         const task = tasks.find(t => t.id === taskId);
         if (!task) throw new PrototypeError("task not found",404);
         round.project = task.project;
-        /* The task's history budget. The new round supersedes every undecided
-           one before it, so those leave first, oldest first, bytes and all. A
-           decision is never dropped: a task whose budget is all decisions
-           takes no further round. */
-        const history = [...task.prototypeReviews ?? []];
-        const dropped: PrototypeReviewRound[] = [];
-        const over = () => history.length + 1 > PROTOTYPE_LIMITS.taskRounds
-          || Buffer.byteLength(JSON.stringify([...history,round])) > PROTOTYPE_LIMITS.taskMetadataBytes;
-        while (over()) {
-          const at = history.findIndex(r => !r.decision);
-          if (at < 0) throw new PrototypeError(`this task already holds ${history.length} decided prototype rounds, the most its history keeps (${PROTOTYPE_LIMITS.taskRounds} rounds, ${PROTOTYPE_LIMITS.taskMetadataBytes} bytes of metadata). Nothing was published. Publish the next round on a follow-up task`,409);
-          dropped.push(history.splice(at,1)[0]!);
-        }
-        if (dropped.length) {
-          const retained = task.prototypeReviewEvictions ?? [];
-          const seen = new Set(retained.map(item => item.id));
-          const additions = dropped.filter(item => !seen.has(item.id)).map(item => ({
-            id: item.id, project: item.project, createdAt: item.createdAt,
-          }));
-          const room = Math.max(0, TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT - retained.length);
-          task.prototypeReviewEvictions = [...retained, ...additions.slice(0, room)];
-          if (additions.length > room) task.prototypeReviewHistoryTruncated = true;
-          task.prototypeReviews = history;
-          removed.push(...dropped.map(item => item.id));
-        }
-        const all = tasks.flatMap(t => (t.prototypeReviews ?? []).map(r => ({ task: t, round: r })));
+        removed.push(...appendPrototypeRound(task, round));
+        const all = tasks.flatMap(t => (t.prototypeReviews ?? []).filter(r => r.id !== id).map(r => ({ task: t, round: r })));
         const now = Date.now();
         for (const item of all) {
           if (!item.round.mediaRemovedAt && item.task.status === "done" && now - Date.parse(item.task.doneAt ?? item.task.updatedAt) > 30 * 86400_000) {
@@ -219,7 +222,6 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
           item.round.mediaRemovedAt = round.createdAt; removed.push(item.round.id);
           total -= roundMedia(item.round).reduce((n,m) => n + m.bytes,0); rounds--;
         }
-        task.prototypeReviews = [...task.prototypeReviews ?? [],round];
         task.updatedAt = round.createdAt;
         // Bytes arrive before the metadata commit. A failed commit removes this owned directory.
         return { tasks, result: undefined };

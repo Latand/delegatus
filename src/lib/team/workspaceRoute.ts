@@ -163,8 +163,40 @@ const ATTACHMENT_JSON_ROUTES = new Set([
 ]);
 
 /** Every supplied resource is checked, including copied parents and nested targets. */
+/* A live publication names its task, or its pipeline stage inherits one. Its
+   inline files carry `path` keys that name files inside the prototype, never
+   conversations, so the generic body walk below does not read it. */
+async function livePublicationProjects(request: Request): Promise<(string | null)[]> {
+  if (request.method !== "POST" || !(request.headers.get("content-type") ?? "").includes("application/json")) return [null];
+  const { MCP_MAX_REQUEST_BODY_BYTES } = await import("@/lib/mcp/inputLimits");
+  let body: unknown;
+  try { body = await readByteBoundedJson(request.clone(), MCP_MAX_REQUEST_BODY_BYTES); }
+  catch (error) {
+    if (error instanceof ViewValidationError && error.status === 413) throw error;
+    return [null];
+  }
+  const taskId = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).taskId : undefined;
+  if (typeof taskId === "string" && taskId.trim()) return [await taskProject(taskId)];
+  if (taskId !== undefined || agentCapabilityClaim(request) !== "valid") return [null];
+  const caller = callerConversationId(request);
+  const { prototypeStageForConversation } = await import("@/lib/prototypeReview/world");
+  const stage = caller ? prototypeStageForConversation(caller) : null;
+  return stage?.taskIds.length === 1 ? [await taskProject(stage.taskIds[0]!)] : [null];
+}
+
+/** A stored live prototype answers for its task's current project. */
+async function liveProject(id: string | undefined): Promise<string | null> {
+  const { LIVE_ID } = await import("@/lib/livePrototype/input");
+  if (typeof id !== "string" || !LIVE_ID.test(id)) return null;
+  const [{ join }, { liveRoot, readLiveMeta }] = await Promise.all([import("node:path"), import("@/lib/livePrototype/store")]);
+  const meta = await readLiveMeta(join(await liveRoot(), id));
+  return meta ? await taskProject(meta.taskId) : null;
+}
+
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
   const url = new URL(request.url);
+  if (route === "/api/live-prototypes") return livePublicationProjects(request);
+  if (route === "/api/live-prototypes/[id]" || route === "/api/live-prototypes/[id]/open") return [await liveProject((await ctx?.params)?.id)];
   if (route === "/api/files" && url.searchParams.get("view") === "storage-health") return [null];
   const projects: (string | null)[] = [];
   let input: Record<string, unknown> = {};
@@ -318,6 +350,13 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
       return projects;
     }
   }
+  if (route === "/api/prototype-reviews/scope" && input.mode === "publish-live"
+    && !supplied("taskId") && agentCapabilityClaim(request) === "valid") {
+    const caller = callerConversationId(request);
+    const { prototypeStageForConversation } = await import("@/lib/prototypeReview/world");
+    const stage = caller ? prototypeStageForConversation(caller) : null;
+    return stage?.taskIds.length === 1 ? [await taskProject(stage.taskIds[0]!)] : [null];
+  }
   // Taskless forms address the authenticated seat's project. The route has no
   // explicit task/project argument in this case; absence is not a global read.
   if (["/api/prototype-reviews", "/api/prototype-reviews/scope", "/api/prototype-reviews/read"].includes(route)
@@ -382,7 +421,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/live-prototypes/[id]/open", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"

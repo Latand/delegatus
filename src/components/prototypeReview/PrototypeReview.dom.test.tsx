@@ -1336,3 +1336,17 @@ test.each([false, true])("none fits clears choices, asks for corrections without
   expect(posts).toHaveLength(1);
   expect(posts[0]).toEqual({ reviewId: read.rounds[0]!.id, chosen: [], comment: "Simplify every frame.", reject: true });
 });
+
+test.each([false, true])("a live round exposes a scoped draft link for every variant (phone: %s)", async phone => {
+  phoneLayout = phone;
+  setLocale("en");
+  const read = reviewRead();
+  const held = read.rounds[0]!;
+  held.live = { prototypeId: `lp_${"d".repeat(32)}`, revision: 3 };
+  for (const variant of held.variants) variant.frames = [];
+  await mountReview(read);
+  const links = [...document.querySelectorAll<HTMLAnchorElement>("a[href^='/api/live-prototypes/']")];
+  expect(links.map(link => link.getAttribute("href"))).toEqual([1, 2].map(number =>
+    `/api/live-prototypes/${held.live!.prototypeId}/open?revision=3&variant=${number}&lang=en`));
+  expect(links.every(link => link.rel === "noopener noreferrer" && link.textContent?.includes("no visual critic"))).toBe(true);
+});
