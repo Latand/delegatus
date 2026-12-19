@@ -549,6 +549,41 @@ test("cached pipeline summaries follow clock demotion, changed work and lane edi
    boundary nor an agent-work stamp yet, so the card counted no agent work at
    all and fell below a card whose agents had been quiet for minutes. The
    field values are the board's; the ids and titles are invented. */
+/* A lane paused a day ago whose running Codex attempt lost its host at the
+   pause: the transcript still ends on an open turn. The card must not say
+   «Working · 1» for it; only a host proven running is work in a paused lane. */
+test("a paused lane's stage conversation counts as working only while its host is proven running", () => {
+  const openTurn = { activity: "live" as const, lastTurn: { startedAt: (NOW - 90_000) * 1000, endedAt: null }, engine: "codex" as const };
+  const cardOf = (state: string, extra: Partial<FileEntry>) => {
+    const stageFile = file(611, { ...openTurn, ...extra });
+    const lane = { ...buildingLane("p-paused", "t-paused", { conversationId: stageFile.conversationId, agentPath: stageFile.path, startedAt: iso(NOW - 90_000) }),
+      state, ...(state === "paused" ? { pausedAt: iso(NOW - 72_000) } : {}) } as unknown as Pipeline;
+    const board = model([task("t-paused", "assigned")], [stageFile], { pipelines: [lane] });
+    const card = board.columns.assigned.cards.find((entry) => entry.task?.id === "t-paused")!;
+    return { card, board, glyph: card.pipelines[0]!.chips.find((chip) => chip.stage.id === "build")!.motion };
+  };
+
+  /* Host gone (no process), and a host the pause killed: neither is work. */
+  for (const proc of [null, "killed"] as const) {
+    const { card, board, glyph } = cardOf("paused", { proc, pid: null });
+    expect(card.working).toBe(0);
+    expect(card.members.every((member) => !member.working)).toBe(true);
+    expect(card.motion).toMatchObject({ key: "waiting", reason: "paused" });
+    expect(board.columns.assigned.working).toBe(0);
+    expect(["still", "waiting"]).toContain(glyph);
+  }
+
+  /* A paused lane whose agent really still runs keeps saying so. */
+  const alive = cardOf("paused", { proc: "running", pid: 4_611 });
+  expect(alive.card.working).toBe(1);
+  expect(alive.card.motion.key).toBe("working");
+
+  /* The rule is the paused lane's: a running lane reads the transcript as before. */
+  const running = cardOf("running", { proc: null, pid: null });
+  expect(running.card.working).toBe(1);
+  expect(running.card.motion.key).toBe("working");
+});
+
 test("a card whose stage agent is working comes first even while its row carries no agent-work stamp", () => {
   const building = file(301, {
     activity: "live", activityReason: "turn_evidence_working", proc: "running", pid: 4_301, mtime: NOW - 114,

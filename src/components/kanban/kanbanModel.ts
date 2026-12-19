@@ -126,7 +126,7 @@ export interface KanbanCard {
   holdTarget?: { title: string; done: boolean };
   motion: TaskMotion;
   stepSummary: TaskStepsSummary | null;
-  /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`). */
+  /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`, less a paused lane's hostless stages). */
   working: number;
   /** Something on the card needs the operator: `reasons` is not empty. */
   needsYou: boolean;
@@ -331,12 +331,27 @@ function descriptionOf(text: string): string {
 
 const NO_QUEUED: ReadonlySet<string> = new Set();
 
+/** A paused lane has stopped its agents. A stage conversation of one counts
+    as working only while its host is proven running: a transcript a killed or
+    vanished host left on an open turn is no work, and reading it as work kept
+    «Working · 1» on lanes paused for a day with no agent behind them. */
+function hostlessInPausedLane(stage: { pipeline: Pipeline } | undefined, file: FileEntry): boolean {
+  return stage?.pipeline.state === "paused" && file.proc !== "running";
+}
+
+/** A conversation working now, by the rule every «working» count on the card
+    reads: the agent rule, less a stage of a paused lane with no live host. */
+function isWorkingMember(file: FileEntry, stage: { pipeline: Pipeline } | undefined, now: number): boolean {
+  return isWorkingAgent(file, now) && !hostlessInPausedLane(stage, file);
+}
+
 /** The stage conversations working right now, by the rule the card's
     «N working» reads. Only a stage's own transcripts are asked. */
-function workingStageConversationsOf(stagePaths: { has(path: string): boolean }, files: readonly FileEntry[], now: number): Map<string, GlyphTier> {
+function workingStageConversationsOf(stagePaths: ReadonlyMap<string, { pipeline: Pipeline }>, files: readonly FileEntry[], now: number): Map<string, GlyphTier> {
   const working = new Map<string, GlyphTier>();
   for (const file of files) {
-    if (!stagePaths.has(file.path) || !isWorkingAgent(file, now)) continue;
+    const stage = stagePaths.get(file.path);
+    if (!stage || !isWorkingMember(file, stage, now)) continue;
     const tier = glyphTier(file.engine, file.serviceTier);
     working.set(file.path, tier);
     if (file.conversationId) working.set(file.conversationId, tier);
@@ -349,12 +364,12 @@ function workingStageConversationsOf(stagePaths: { has(path: string): boolean },
     screens). `now` is epoch seconds, as the board model reads it. */
 export function workingStageConversations(pipelines: readonly Pipeline[], files: readonly FileEntry[], now: number): WorkingConversations {
   const pathByConversation = new Map(files.filter((file) => file.conversationId).map((file) => [file.conversationId!, file.path]));
-  const stagePaths = new Set<string>();
+  const stagePaths = new Map<string, { pipeline: Pipeline }>();
   for (const pipeline of pipelines) {
     for (const stage of pipeline.stages) {
       for (const attempt of stageAttempts(pipeline, stage.id)) {
         const attemptPath = attempt.agentPath ?? (attempt.conversationId ? pathByConversation.get(attempt.conversationId) : undefined);
-        if (attemptPath) stagePaths.add(attemptPath);
+        if (attemptPath) stagePaths.set(attemptPath, { pipeline });
       }
     }
   }
@@ -370,6 +385,7 @@ function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string,
   queued: ReadonlySet<string> = NO_QUEUED): KanbanMember {
   const row = mobileRowState(file, now);
   if (queuedFile(queued, file)) return { ...memberOf(key, file, stageByPath, now), working: false, queued: true };
+  const stage = stageByPath.get(file.path);
   return {
     key,
     file,
@@ -377,9 +393,9 @@ function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string,
     activity: row.activity,
     needsYou: NEEDS_STATES.has(row.key),
     need: conversationNeed(file, now)?.need ?? null,
-    working: isWorkingAgent(file, now),
+    working: isWorkingMember(file, stage, now),
     latest: nowFragment(file),
-    stage: stageByPath.get(file.path) ?? null,
+    stage: stage ?? null,
   };
 }
 

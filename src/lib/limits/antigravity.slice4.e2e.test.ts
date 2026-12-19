@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, test } from "bun:test";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 const RUN_REAL_AGY_E2E = process.env.AGY_E2E === "1";
 
@@ -152,6 +154,12 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
     process.env.TEMP = tempTmp;
 
     const trackedPids = new Set<number>();
+    // Each PID's start identity is captured when it is first seen; cleanup signals only those.
+    const trackedIdentities = new Map<number, ProcessIdentity>();
+    const trackPid = (pid: number) => {
+      trackedPids.add(pid);
+      if (!trackedIdentities.has(pid)) trackedIdentities.set(pid, captureProcessIdentity(pid));
+    };
     let host: import("@/lib/runtime/antigravityAcpHost").AntigravityAcpHost | null = null;
     let registry: import("@/lib/agent/registry").AgentRegistry | null = null;
 
@@ -205,7 +213,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
       });
       const health = await host.health();
       if (health.pid) {
-        for (const pid of collectDescendantPids(health.pid)) trackedPids.add(pid);
+        for (const pid of collectDescendantPids(health.pid)) trackPid(pid);
       }
 
       const sent = await host.send({
@@ -320,11 +328,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
       if (host) {
         try { await host.release(); } catch { /* ignore */ }
       }
-      for (const pid of trackedPids) {
-        if (isPidAlive(pid)) {
-          try { process.kill(pid, "SIGKILL"); } catch { /* exited */ }
-        }
-      }
+      for (const identity of trackedIdentities.values()) signalFixtureIdentity(identity, "SIGKILL");
       try {
         const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
         setAgentRegistryForTests(null);
