@@ -311,6 +311,47 @@ test("predecessor owners come from the seat record's committed revocations, read
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("predecessor discovery resumes past recorded owners after reopening and caches only complete scans", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounting-history-"));
+  try {
+    const filename = path.join(dir, "state.sqlite");
+    const accounting = new SeatTickAccounting(filename, "viewer");
+    accounting.initialize(emptySeatTickState(), null);
+    const history = Array.from({ length: 201 }, (_, index) => ({
+      project: "viewer", conversationId: [CONVERSATION, index].join("_"),
+      seatEpoch: index + 1, revokedAt: "2026-09-05T10:00:00.000Z",
+    }));
+    let revision = 1;
+    let reads = 0;
+    const keyOf = (index: number) => String(index + 1).padStart(8, "0");
+    const source = {
+      version: () => ({ identity: "seats", revision }),
+      matches: (project: string) => project === "viewer",
+      page: (after: string | undefined, limit: number) => {
+        reads++;
+        const start = after === undefined ? 0 : Number(after);
+        const rows = history.slice(start, start + limit).map((value, offset) => ({ key: keyOf(start + offset), value }));
+        return { rows, complete: start + limit >= history.length, after, revision, validatedThrough: revision };
+      },
+    };
+    const discover = (store: SeatTickAccounting) => store.discoverRevokedOwners(source, () => false);
+    expect(discover(accounting)).toBe(true);
+    expect(accounting.page("owner", 250)).toHaveLength(200);
+    const reopened = new SeatTickAccounting(filename, "viewer");
+    expect(discover(reopened)).toBe(false);
+    expect(reopened.page("owner", 250)).toHaveLength(history.length);
+    expect(reopened.page("owner-poll", 250)).toHaveLength(history.length);
+    expect(discover(reopened)).toBe(false);
+    expect(reads).toBe(2);
+    // A seat appended to a long, already recorded list is read from the cursor.
+    history.push({ ...history[0]!, seatEpoch: 202, conversationId: [CONVERSATION, "new"].join("_") });
+    revision++;
+    expect(discover(reopened)).toBe(false);
+    expect(reopened.page("owner-poll", 250)).toHaveLength(history.length);
+    expect(reads).toBe(3);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 /* The poll queue is FIFO by sequence, with a head lane in front of it (#1465):
    a child discovery classifies terminal, a ledger the budget cut, and a
    settled child promoted from the running window are read by the next visit

@@ -61,7 +61,9 @@ Cancelled or failed setup refuses with `stage environment: dependency
 preparation failed` before checks or agent launch. The previous dependency
 link remains intact until a replacement install succeeds. An older real
 dependency directory is preserved under `preserved-*` in the cache rather
-than deleted. Those preserved directories require an owner's cleanup choice.
+than deleted. A preserved directory older than a day that holds only that
+dependency directory is removed under the cache lock before the next link or
+cold-cache cleanup.
 Completed cache entries retain every registered worktree's current target and
 the four newest unused input graphs; older unused entries are removed under
 the same lock. Eviction invalidates its completion receipt before changing any

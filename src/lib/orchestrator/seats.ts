@@ -12,6 +12,7 @@ import { captureSeatAuthCredentialBaseline, seatAuthCredentialStamp, seatAuthCre
 import { withAccountMutationLock } from "@/lib/accounts/accountMutation";
 import { canonicalProject, projectAliasKeys, projectAliasResolver } from "@/lib/projects/aliases";
 import type { IdentityWavePathRekey } from "@/lib/agent/identityWaveMigration";
+import type { RotationRecord } from "./authority";
 import type { BoardTask } from "@/lib/tasks/types";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -1253,6 +1254,36 @@ export function revokedOrchestratorSeatConversationsOrUnknown(
   const file = readSeatParts(["slots", "revocations"]);
   if (file === null) return null;
   return revokedOrchestratorSeatConversationsIn(file, resolveAlias);
+}
+
+/* One cached read of slots and revocations, kept while the store signature
+   stands, so a check per tick costs a signature read and not every revocation. */
+let rotationRecordCache: { signature: string; file: OrchestratorSeatFile } | null = null;
+
+/**
+ * The rotation record the successor of a rotated-out seat is resolved from
+ * (`rotationSuccessorOf`, `rotationPredecessorsOf`): every revocation with
+ * the successor it names, each project's designated seat, and the revoked
+ * set. Null when the durable store could not be established, which grants
+ * nothing.
+ */
+export function rotationRecordOrUnknown(
+  resolveAlias: (conversationId: string) => string = (conversationId) => conversationId,
+): RotationRecord | null {
+  const signature = orchestratorSeatStoreSignature();
+  let file = signature !== null && rotationRecordCache?.signature === signature ? rotationRecordCache.file : null;
+  if (!file) {
+    file = readSeatParts(["slots", "revocations"]);
+    if (file === null) return null;
+    rotationRecordCache = signature === null ? null : { signature, file };
+  }
+  const read = file;
+  return {
+    revocations: read.revocations,
+    activeSeat: project => read.seats[project] ?? null,
+    revoked: revokedOrchestratorSeatConversationsIn(read, resolveAlias),
+    resolve: resolveAlias,
+  };
 }
 
 function revokedOrchestratorSeatConversationsIn(

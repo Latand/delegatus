@@ -431,6 +431,7 @@ export function forgeViewOf(data: ForgeCacheFile, aliases: ReadonlyMap<string, s
       completeSince: entries.map(entry => entry.completeSince).filter((at): at is string => !!at).sort().at(-1) ?? null,
       pr: (number) => prs.get(number),
       byHead: (head) => heads.get(head) ?? [],
+      pulls: () => [...prs.values()],
       isIssue: (number) => issues.has(number) && !prs.has(number),
       proposalIssues: proposals?.issues ?? [],
     };
