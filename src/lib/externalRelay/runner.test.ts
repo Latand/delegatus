@@ -5150,6 +5150,8 @@ test("inbound lease loss stops the runner without completion or agent launch", a
   request.features!.push("requester_context", "relay_media_in");
   request.input.conversation[0]!.media = [{ ref: "lost_media", kind: "document", availability: "ready", mime_type: "text/plain", byte_size: 5,
     filename: "input.txt", expires_at: "2099-01-01T00:00:00Z" }];
+  // A restricted run downloads a text original only when it also has its extraction.
+  request.input.documents = [{ title: "input.txt", text: "Extracted", message_id: "m1", media_ref: "lost_media", extraction: "complete" }];
   const completions: unknown[] = [];
   const server = await startTestRelay(req => {
     if (req.url?.endsWith("/media/lost_media")) return { status: 409, body: { error: { code: "lease_lost", message: "gone" } } };
@@ -5175,6 +5177,8 @@ test("lease loss during an active inbound stream stops consumption before agent 
   request.liveness.heartbeat_interval_s = 2;
   request.input.conversation[0]!.media = [{ ref: "stream_media", kind: "document", availability: "ready", mime_type: "text/plain", byte_size: 20 * 1024 * 1024,
     filename: "input.txt", expires_at: "2099-01-01T00:00:00Z" }];
+  // A restricted run downloads a text original only when it also has its extraction.
+  request.input.documents = [{ title: "input.txt", text: "Extracted", message_id: "m1", media_ref: "stream_media", extraction: "complete" }];
   let partialWritten!: () => void, lostLease!: () => void;
   const partial = new Promise<void>(resolve => { partialWritten = resolve; });
   const heartbeatLost = new Promise<void>(resolve => { lostLease = resolve; });
@@ -5258,7 +5262,9 @@ test.each([["codex", 1], ["claude", 1], ["codex", 10], ["claude", 10]] as const)
     expect(downloads).toBe(count); expect(fs.existsSync(fs.readFileSync(marker, "utf8"))).toBe(false);
   } finally { await server.close(); }
 });
-test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true]] as const)("any-document originals reach the %s agent and are removed at run end (agent failure=%s)", async (engine, failAgent) => {
+// A restricted agent has no file tools, so an opaque original it cannot open is
+// listed as no_file_access and never downloaded. Local owner runs download it.
+test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true]] as const)("any-document items reach a restricted %s agent as unreadable without a download (agent failure=%s)", async (engine, failAgent) => {
   const { richRequest } = await import("./rich.fixture");
   const { RELAY_MEDIA_ANY_DOCUMENT } = await import("./mediaInputValidation");
   const bytes = Buffer.from([80, 75, 0, 255]);
@@ -5284,6 +5290,7 @@ test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true
     const media=JSON.parse(prompt.split('<inbound_media>')[1].split('</inbound_media>')[0]);
     if(a.includes('--image')||(a.includes('--input-format')&&a[a.indexOf('--input-format')+1]==='stream-json'))process.exit(2);
     for(const file of media){
+      if(!file.local_path){if(file.readable!==false||file.reason!=='no_file_access')process.exit(5);continue;}
       if(basename(file.local_path)!==file.filename||file.byte_size!==4)process.exit(3);
       if(Buffer.from(await Bun.file(file.local_path).arrayBuffer()).toString('hex')!=='504b00ff')process.exit(4);
     }
@@ -5298,10 +5305,10 @@ test.each([["codex", false], ["claude", false], ["codex", true], ["claude", true
   try {
     const result = await runClaimedRequest(paired, request, undefined, { command: fake });
     expect(result).toMatchObject(failAgent ? { outcome: "failed" } : { outcome: "answered", answer: { text: "Documents received" } });
-    expect(downloads).toBe(2);
-    const media = JSON.parse(fs.readFileSync(marker, "utf8")) as { local_path: string; filename: string; mime_type: string }[];
+    expect(downloads).toBe(0);
+    const media = JSON.parse(fs.readFileSync(marker, "utf8")) as { local_path?: string; filename: string; mime_type: string; readable?: boolean; reason?: string }[];
     expect(media.map(item => ({ filename: item.filename, mime_type: item.mime_type }))).toEqual(items.map(({ filename, mime_type }) => ({ filename, mime_type })));
-    for (const item of media) { expect(fs.existsSync(item.local_path)).toBe(false); expect(fs.existsSync(path.dirname(item.local_path))).toBe(false); }
+    for (const item of media) { expect(item).toMatchObject({ readable: false, reason: "no_file_access" }); expect(item).not.toHaveProperty("local_path"); }
   } finally { await server.close(); }
 });
 test.each(["mention", "photo"])("v2 %s contract refusal remains decisive without a changed completion", async kind => {
@@ -5611,13 +5618,15 @@ test.each([...unreadableMediaCases])(`unreadable reply media preserves the text 
         observe: async () => ({ state: "ended", finalText: relayReply("Two short posts") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Two short posts" } });
     expect(completions).toHaveLength(1);
-    expect(downloads).toBe((mode.includes("gif") || mode.includes("animation") || ["oversize", "unavailable"].includes(mode)) ? 0 : 1);
+    // A restricted run cannot open a path, so an unextracted text document is not downloaded.
+    const noFileAccess = !owner && (mode === "executable" || mode === "archive");
+    expect(downloads).toBe((noFileAccess || mode.includes("gif") || mode.includes("animation") || ["oversize", "unavailable"].includes(mode)) ? 0 : 1);
     if (owner) expect(launches).toBe(1);
     const prompt = fs.readFileSync(marker, "utf8");
     expect(prompt).not.toContain("UNREADABLE_EXTRACTION_CANARY");
     const media = JSON.parse(prompt.split("<inbound_media>\n")[1]!.split("\n</inbound_media>")[0]!);
     expect(media).toHaveLength(1);
-    expect(media[0]).toMatchObject({ ref: "unreadable", readable: false, reason: mode === "oversize" ? "too_large" : "unsupported_media_type" });
+    expect(media[0]).toMatchObject({ ref: "unreadable", readable: false, reason: mode === "oversize" ? "too_large" : noFileAccess ? "no_file_access" : "unsupported_media_type" });
     expect(media[0]).not.toHaveProperty("local_path");
     expect(readAnswerRecord(paired.id, paired.targets[0]!.id, request.request_id)).toMatchObject({ outcome: "answered" });
   } finally { await server.close(); }
@@ -5646,8 +5655,10 @@ test.each(["declared", "mismatch", "oversize", "unavailable", "marker", "documen
     const result = await runClaimedRequest(paired, request, undefined, { command: fake, ownerPorts: {
       launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_media_only" } }; },
       observe: async () => ({ state: "ended", finalText: "Unexpected text answer" }), stop: async () => {}, pollMs: 1 } });
-    const reason = mode.includes("oversize") ? "media too large" : "unsupported media type";
-    const expected = mode.startsWith("short_") ? mode.includes("oversize") ? "Media too large." : "Unsupported media."
+    // A restricted run cannot open a ready text document, so it is never downloaded.
+    const noFileAccess = !owner && ["mismatch", "marker", "document_marker", "short_type"].includes(mode);
+    const reason = mode.includes("oversize") ? "media too large" : noFileAccess ? "document type not readable here" : "unsupported media type";
+    const expected = mode.startsWith("short_") ? mode.includes("oversize") ? "Media too large." : noFileAccess ? "Unreadable document." : "Unsupported media."
       : `Media could not be read: ${reason}. Send a JPEG/PNG image or a text request.`;
     expect(result).toMatchObject({ outcome: "answered", answer: { text: expected } });
     expect(expected.length).toBeLessThanOrEqual(request.answer.max_chars);

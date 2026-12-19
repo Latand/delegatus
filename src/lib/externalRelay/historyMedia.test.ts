@@ -16,6 +16,7 @@ import { readConversations, resetConversation } from "./conversations";
 import { setRelaySwitch } from "./switches";
 import { startTestRelay } from "./testRelay";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
+import { validPdf } from "./pdf.fixture";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-history-media-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
@@ -110,17 +111,24 @@ for (const role of ["owner", "group", "guest"] as const) {
   });
 }
 
-async function runnerCase(role: Role, engine: "claude" | "codex" | "codex-cloud", mode: "valid" | "overflow" | "unnegotiated" | "no_history_feature" | "lease_lost" | "bad_bytes" = "valid", chain = false) {
+/** A ref the fake service answers with its own bytes and Content-Type. */
+type ServedFile = { bytes: Buffer<ArrayBuffer>; type: string };
+const isPreviewImage = (mime?: string) => mime === "image/png" || mime === "image/jpeg";
+async function runnerCase(role: Role, engine: "claude" | "codex" | "codex-cloud", mode: "valid" | "overflow" | "unnegotiated" | "no_history_feature" | "lease_lost" | "bad_bytes" = "valid", chain = false,
+  served: Record<string, ServedFile> = {}) {
   const bytes = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer();
   const raw = request(role, bytes.length);
   const downloads: string[] = [], completions: unknown[] = [], prompts: string[] = [], contexts: (string | undefined)[] = [];
-  const paths: string[] = [];
+  const paths: string[] = [], frames: { media: { ref: string; mime_type?: string; local_path?: string }[]; images: string[]; blocks: number }[] = [];
+  const expected = (ref: string) => served[ref]?.bytes ?? bytes;
   const server = await startTestRelay((req, body) => {
     if (req.url?.includes("/media/")) {
       expect(req.method).toBe("GET"); expect(req.headers["delegatus-relay-lease"]).toBe(raw.lease_id);
       expect(req.headers.authorization).toBe(`Bearer ${"x".repeat(43)}`);
       downloads.push(req.url.split("/").at(-1)!);
       if (mode === "lease_lost") return { status: 409, body: { error: { code: "lease_lost", message: "gone" } } };
+      const file = served[req.url.split("/").at(-1)!];
+      if (file) return { raw: file.bytes, headers: { "content-type": file.type, "content-length": String(file.bytes.length) } };
       return { raw: mode === "bad_bytes" ? Buffer.alloc(bytes.length) : bytes, headers: { "content-type": "image/png", "content-length": String(bytes.length) } };
     }
     if (req.url?.endsWith("/complete")) completions.push(body);
@@ -137,7 +145,8 @@ const a=process.argv.slice(2), input=await Bun.stdin.text();
 const frame=a.includes('--input-format')?JSON.parse(input):null;
 const prompt=frame?frame.message.content.filter(x=>x.type==='text').map(x=>x.text).join(''):input;
 const media=prompt.includes('<inbound_media>')?JSON.parse(prompt.split('<inbound_media>')[1].split('</inbound_media>')[0]):[];
-for(const item of media)if(item.local_path&&Buffer.from(await Bun.file(item.local_path).arrayBuffer()).toString('hex')!==${JSON.stringify(bytes.toString('hex'))})process.exit(3);
+const expected=${JSON.stringify(Object.fromEntries(Object.entries(served).map(([ref, file]) => [ref, file.bytes.toString("hex")])))};
+for(const item of media)if(item.local_path&&Buffer.from(await Bun.file(item.local_path).arrayBuffer()).toString('hex')!==(expected[item.ref]??${JSON.stringify(bytes.toString('hex'))}))process.exit(3);
 const images=a.flatMap((v,i)=>v==='--image'?[a[i+1]]:[]);
 await Bun.write(${JSON.stringify(capture)},JSON.stringify({prompt,media,images,blocks:frame?.message.content.filter(x=>x.type==='image').length??0}));
 const answer={action:'reply',text:'Done.',reply_to:null};
@@ -150,7 +159,7 @@ else {const sid=a[a.indexOf(a.includes('--resume')?'--resume':'--session-id')+1]
     contexts.push(contextFile ? fs.readFileSync(JSON.parse(contextFile) as string, "utf8") : undefined);
     if (!prompt.includes("<inbound_media>")) return;
     const media = JSON.parse(prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!) as { ref: string; local_path?: string }[];
-    for (const item of media) if (item.local_path) { paths.push(item.local_path); if (live) expect(fs.readFileSync(item.local_path)).toEqual(bytes); }
+    for (const item of media) if (item.local_path) { paths.push(item.local_path); if (live) expect(fs.readFileSync(item.local_path)).toEqual(expected(item.ref)); }
   };
   let ownerLaunches = 0;
   const ports: OwnerRunPorts = {
@@ -168,12 +177,13 @@ else {const sid=a[a.indexOf(a.includes('--resume')?'--resume':'--session-id')+1]
       cloudTransport: async input => { cloudCalls++; inspect(input.prompt); return JSON.stringify({ action: "reply", text: "Done.", reply_to: null }); } });
     if (fs.existsSync(capture)) {
       const frame = JSON.parse(fs.readFileSync(capture, "utf8")); fs.rmSync(capture);
-      inspect(frame.prompt, false);
-      expect(engine === "claude" ? frame.blocks : frame.images.length).toBe(frame.media.filter((item: { local_path?: string }) => item.local_path).length);
+      inspect(frame.prompt, false); frames.push(frame);
+      // Only JPEG/PNG originals reach the model as images; other files are listed by path.
+      expect(engine === "claude" ? frame.blocks : frame.images.length).toBe(frame.media.filter((item: { local_path?: string; mime_type?: string }) => item.local_path && isPreviewImage(item.mime_type)).length);
     }
     return result;
   };
-  return { raw, downloads, completions, prompts, contexts, paths, run, cloudCalls: () => cloudCalls, ownerLaunches: () => ownerLaunches, close: server.close };
+  return { raw, downloads, completions, prompts, contexts, paths, frames, run, cloudCalls: () => cloudCalls, ownerLaunches: () => ownerLaunches, close: server.close };
 }
 
 for (const role of ["group", "owner"] as const) for (const invocation of ["mention", "reply"] as const)
@@ -384,3 +394,221 @@ for (const role of ["owner", "group", "guest"] as const) for (const mediaOnly of
       }
     } finally { await f.close(); }
   });
+
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const documentPositions = { trigger: "message_3", "replied-to": "message_0", history: "message_2" } as const;
+type DocumentListing = { ref: string; mime_type?: string; local_path?: string; readable?: false; reason?: string };
+const listing = (prompt: string) => JSON.parse(prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!) as DocumentListing[];
+/** A PNG sent as a file, a PDF with extraction, a text file, an oversize file, a GIF and an XLSX, on one message. */
+async function documentClaim(role: Role, engine: "claude" | "codex" | "codex-cloud", position: keyof typeof documentPositions, options: { png?: boolean; features?: "negotiated" | "unnegotiated" } = {}) {
+  const png = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
+  const served: Record<string, ServedFile> = {
+    doc_png: { bytes: png, type: "image/png" },
+    doc_pdf: { bytes: validPdf(), type: "application/pdf" },
+    doc_text: { bytes: Buffer.from("Plain notes\n"), type: "text/plain" },
+    // The service serves an opaque original as application/octet-stream.
+    doc_xlsx: { bytes: Buffer.from([80, 75, 3, 4, 20, 0]), type: "application/octet-stream" },
+  };
+  const f = await runnerCase(role, engine, "valid", false, served);
+  const ready = (ref: string, mime: string, filename: string) => ({ ref, kind: "document" as const, availability: "ready" as const,
+    filename, mime_type: mime, byte_size: served[ref]?.bytes.length ?? 64, expires_at: "2099-01-01T00:00:00Z" });
+  const messageId = documentPositions[position];
+  for (const message of f.raw.input.conversation) delete message.media;
+  f.raw.input.conversation.find(message => message.id === messageId)!.media = [
+    ...(options.png === false ? [] : [ready("doc_png", "image/png", "diagram.png")]),
+    ready("doc_pdf", "application/pdf", "paper.pdf"),
+    ready("doc_text", "text/plain", "notes.txt"),
+    { ref: "doc_large", kind: "document", availability: "too_large", filename: "scan.pdf", mime_type: "application/pdf", expires_at: "2099-01-01T00:00:00Z" },
+    ready("doc_gif", "image/gif", "animation.gif"),
+    ready("doc_xlsx", XLSX, "budget.xlsx"),
+  ];
+  f.raw.input.documents = [
+    { title: "paper.pdf", text: "Quarterly figures", message_id: messageId, media_ref: "doc_pdf", extraction: "complete" },
+    { title: "budget.xlsx", text: "", message_id: messageId, media_ref: "doc_xlsx", extraction: "unavailable" },
+  ];
+  f.raw.features!.push("relay_media_any_document", ...(options.features === "unnegotiated" ? [] : ["relay_history_documents"]));
+  return f;
+}
+
+for (const role of ["owner", "group", "guest"] as const) for (const position of ["trigger", "replied-to", "history"] as const)
+  for (const engine of ["claude", "codex"] as const)
+    test(`${role}/${engine}: documents on the ${position} message reach the relay model`, async () => {
+      const f = await documentClaim(role, engine, position);
+      const local = role === "owner";
+      try {
+        const result = await f.run(f.raw);
+        expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+        expect(f.completions).toEqual([result]);
+        // Only a local owner run opens a path; restricted runs get images and extracted text.
+        expect(f.downloads).toEqual(local ? ["doc_png", "doc_pdf", "doc_text", "doc_xlsx"] : ["doc_png", "doc_pdf"]);
+        const prompt = f.prompts.find(text => text.includes("<inbound_media>"))!;
+        const items = listing(prompt);
+        expect(items.map(item => item.ref)).toEqual(["doc_png", "doc_pdf", "doc_text", "doc_large", "doc_gif", "doc_xlsx"]);
+        const reasons = Object.fromEntries(items.map(item => [item.ref, item.local_path ? "local_path" : `${item.readable}:${item.reason}`]));
+        expect(reasons).toEqual({ doc_png: "local_path", doc_pdf: "local_path",
+          doc_text: local ? "local_path" : "false:no_file_access", doc_large: "false:too_large",
+          doc_gif: "false:unsupported_media_type", doc_xlsx: local ? "local_path" : "false:no_file_access" });
+        expect(items.find(item => item.ref === "doc_xlsx")!.mime_type).toBe(XLSX);
+        expect(items.find(item => item.ref === "doc_png")!.mime_type).toBe("image/png");
+        expect(prompt).toContain("Quarterly figures");
+        // The image sent as a file reaches a restricted model as one native image.
+        if (!local) expect(f.frames.map(frame => engine === "claude" ? frame.blocks : frame.images.length)).toEqual([1]);
+        expect(f.paths.length).toBeGreaterThan(0);
+        for (const file of f.paths) expect(fs.existsSync(file)).toBe(false);
+      } finally { await f.close(); }
+    }, 30_000);
+
+for (const role of ["owner", "group", "guest"] as const) for (const position of ["trigger", "replied-to", "history"] as const)
+  test(`${role}/codex-cloud: documents on the ${position} message are handed off or listed as unreadable`, async () => {
+    const withImage = await documentClaim(role, "codex-cloud", position);
+    try {
+      // Cloud cannot inspect an image, including one sent as a file.
+      expect(await withImage.run(withImage.raw)).toMatchObject({ outcome: "declined", reason: "handoff" });
+      expect(withImage.downloads).toEqual([]);
+      expect(withImage.cloudCalls()).toBe(0);
+    } finally { await withImage.close(); }
+    const f = await documentClaim(role, "codex-cloud", position, { png: false });
+    f.raw.request_id = `${f.raw.request_id}_without_image`;
+    try {
+      const result = await f.run(f.raw);
+      if (role === "guest") {
+        expect(result).toMatchObject({ outcome: "declined", reason: "handoff" });
+        expect(f.downloads).toEqual([]);
+        return;
+      }
+      expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+      expect(f.cloudCalls()).toBe(1);
+      expect(f.downloads).toEqual(["doc_pdf"]);
+      const items = listing(f.prompts[0]!);
+      expect(items.filter(item => item.reason === "no_file_access").map(item => item.ref)).toEqual(["doc_text", "doc_xlsx"]);
+      expect(f.prompts[0]).toContain("Quarterly figures");
+      for (const file of f.paths) expect(fs.existsSync(file)).toBe(false);
+    } finally { await f.close(); }
+  }, 30_000);
+
+for (const role of ["owner", "group", "guest"] as const) for (const mode of ["unnegotiated", "unnegotiated_extraction", "malformed"] as const)
+  test(`${role}: history documents ${mode} keep the claim's existing admission`, async () => {
+    const f = await documentClaim(role, "claude", "history", { features: mode === "malformed" ? "negotiated" : "unnegotiated" });
+    if (mode === "unnegotiated") f.raw.input.documents = [];
+    if (mode === "malformed") {
+      f.raw.input.conversation[2]!.media!.push({ ref: "doc_bad", kind: "document", availability: "ready", filename: "../escape.pdf",
+        mime_type: "application/pdf", byte_size: 64, expires_at: "2099-01-01T00:00:00Z" });
+      f.raw.input.documents.push({ title: "escape.pdf", text: "Escaped", message_id: "message_2", media_ref: "doc_bad", extraction: "complete" });
+    }
+    const log = spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const result = await f.run(f.raw);
+      const drops = log.mock.calls.filter(call => call[0] === "External relay history media dropped").map(call => JSON.parse(call[1] as string));
+      if (mode === "unnegotiated_extraction") {
+        // An older install read a history extraction the same way.
+        expect(result).toMatchObject({ outcome: "declined", reason: "invalid_request" });
+        expect(f.downloads).toEqual([]);
+        expect(f.prompts).toEqual([]);
+        return;
+      }
+      expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+      if (mode === "unnegotiated") {
+        expect(f.downloads).toEqual([]);
+        expect(drops.length).toBeGreaterThan(0);
+        expect(drops.every(drop => drop.entryIndex === 2 && drop.count === 1 && Object.keys(drop).length === 3)).toBe(true);
+        expect(f.prompts.join()).not.toContain("doc_pdf");
+      } else {
+        expect(f.downloads).toContain("doc_pdf");
+        expect(f.downloads).not.toContain("doc_bad");
+        expect(drops).toEqual(expect.arrayContaining([{ request: f.raw.request_id, entryIndex: 2, count: 1 }, { request: f.raw.request_id, documentIndex: 2, count: 1 }]));
+        expect(f.prompts.join()).not.toContain("doc_bad");
+        expect(f.prompts.join()).not.toContain("Escaped");
+      }
+    } finally { log.mockRestore(); await f.close(); }
+  }, 30_000);
+
+for (const role of ["owner", "group"] as const)
+  test(`${role}: history documents without relay_history_media stay out of a non-guest claim`, async () => {
+    // Guest delivery has history without relay_history_media (the cases above);
+    // a non-guest request needs it, so the document feature alone admits nothing.
+    const f = await documentClaim(role, "claude", "history");
+    f.raw.features = f.raw.features!.filter(feature => feature !== "relay_history_media");
+    expect(f.raw.features).toContain("relay_history_documents");
+    const refused = structuredClone(f.raw);
+    f.raw.request_id = `${f.raw.request_id}_without_extraction`;
+    f.raw.input.documents = [];
+    const log = spyOn(console, "info").mockImplementation(() => {});
+    try {
+      // A history extraction is refused as before the feature existed.
+      expect(await f.run(refused)).toMatchObject({ outcome: "declined", reason: "invalid_request" });
+      expect(f.downloads).toEqual([]);
+      expect(f.prompts).toEqual([]);
+      const result = await f.run(f.raw);
+      expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+      expect(f.downloads).toEqual([]);
+      expect(f.prompts.join()).not.toContain("doc_pdf");
+      expect(f.prompts.join()).not.toContain("<inbound_media>");
+    } finally { log.mockRestore(); await f.close(); }
+  }, 30_000);
+
+for (const role of ["owner", "group", "guest"] as const)
+  test(`${role}/claude: twelve history documents on three messages all reach the relay model`, async () => {
+    // Two PNGs sent as files and two PDFs with extraction on each of three history messages.
+    const png = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "green" } }).png().toBuffer();
+    const refs = (message: number) => [0, 1, 2, 3].map(item => `history_${message}_${item}`);
+    const served: Record<string, ServedFile> = Object.fromEntries([0, 1, 2].flatMap(refs).map(ref =>
+      [ref, Number(ref.at(-1)) < 2 ? { bytes: png, type: "image/png" } : { bytes: validPdf(), type: "application/pdf" }]));
+    const f = await runnerCase(role, "claude", "valid", false, served);
+    const document = (ref: string) => ({ ref, kind: "document" as const, availability: "ready" as const, filename: `${ref}.${served[ref]!.type === "image/png" ? "png" : "pdf"}`,
+      mime_type: served[ref]!.type, byte_size: served[ref]!.bytes.length, expires_at: "2099-01-01T00:00:00Z" });
+    for (const message of f.raw.input.conversation) delete message.media;
+    f.raw.input.conversation.unshift({ ...f.raw.input.conversation[1]!, id: "message_oldest", sent_at: "2026-10-06T11:59:00Z" });
+    const historyIds = ["message_oldest", "message_1", "message_2"];
+    historyIds.forEach((id, message) => { f.raw.input.conversation.find(entry => entry.id === id)!.media = refs(message).map(document); });
+    f.raw.input.documents = historyIds.flatMap((id, message) => refs(message).slice(2).map(ref =>
+      ({ title: `${ref}.pdf`, text: `Extracted ${ref}`, message_id: id, media_ref: ref, extraction: "complete" as const })));
+    f.raw.features!.push("relay_history_documents");
+    try {
+      const result = await f.run(f.raw);
+      expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+      // Newest history message first, every document downloaded once.
+      const ordered = [...refs(2), ...refs(1), ...refs(0)];
+      expect(f.downloads).toEqual(ordered);
+      const prompt = f.prompts.find(text => text.includes("<inbound_media>"))!;
+      const items = listing(prompt);
+      expect(items.map(item => item.ref)).toEqual(ordered);
+      expect(items.every(item => typeof item.local_path === "string" && item.readable === undefined)).toBe(true);
+      for (const ref of ordered.filter(ref => served[ref]!.type === "application/pdf")) expect(prompt).toContain(`Extracted ${ref}`);
+      // A restricted model sees the six images sent as files natively.
+      if (role !== "owner") expect(f.frames.map(frame => frame.blocks)).toEqual([6]);
+      for (const file of f.paths) expect(fs.existsSync(file)).toBe(false);
+    } finally { await f.close(); }
+  }, 60_000);
+
+for (const role of ["owner", "group", "guest"] as const)
+  test(`${role}/claude: a history document past the service's text budget arrives without extraction and is still admitted`, async () => {
+    // The service lists every document in media[] but sends text in documents[]
+    // only within its extraction budget: over_budget.pdf and over_budget.png have none.
+    const png = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "white" } }).png().toBuffer();
+    const served: Record<string, ServedFile> = { within_pdf: { bytes: validPdf(), type: "application/pdf" },
+      over_pdf: { bytes: validPdf(), type: "application/pdf" }, over_png: { bytes: png, type: "image/png" } };
+    const f = await runnerCase(role, "claude", "valid", false, served);
+    const document = (ref: string, filename: string) => ({ ref, kind: "document" as const, availability: "ready" as const, filename,
+      mime_type: served[ref]!.type, byte_size: served[ref]!.bytes.length, expires_at: "2099-01-01T00:00:00Z" });
+    for (const message of f.raw.input.conversation) delete message.media;
+    f.raw.input.conversation[2]!.media = [document("within_pdf", "within_budget.pdf"), document("over_pdf", "over_budget.pdf")];
+    f.raw.input.conversation[1]!.media = [document("over_png", "over_budget.png")];
+    f.raw.input.documents = [{ title: "within_budget.pdf", text: "Within the text budget", message_id: "message_2", media_ref: "within_pdf", extraction: "complete" }];
+    f.raw.features!.push("relay_history_documents");
+    const log = spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const result = await f.run(f.raw);
+      expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+      expect(log.mock.calls.filter(call => call[0] === "External relay history media dropped")).toEqual([]);
+      const local = role === "owner";
+      // A local owner run downloads the original under the lease and reads it by path.
+      expect(f.downloads).toEqual(local ? ["within_pdf", "over_pdf", "over_png"] : ["within_pdf", "over_png"]);
+      const prompt = f.prompts.find(text => text.includes("<inbound_media>"))!;
+      const items = Object.fromEntries(listing(prompt).map(item => [item.ref, item.local_path ? "local_path" : `${item.readable}:${item.reason}`]));
+      // A restricted run has no file tools: the PDF without text is listed as unreadable, never dropped.
+      expect(items).toEqual({ within_pdf: "local_path", over_pdf: local ? "local_path" : "false:no_file_access", over_png: "local_path" });
+      expect(prompt).toContain("Within the text budget");
+      if (!local) expect(f.frames.map(frame => frame.blocks)).toEqual([1]);
+      for (const file of f.paths) expect(fs.existsSync(file)).toBe(false);
+    } finally { log.mockRestore(); await f.close(); }
+  }, 30_000);
