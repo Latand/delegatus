@@ -2762,7 +2762,8 @@ function failure(
 }
 
 function telegramFileRequestIdRefusal(toolName: string, args: McpToolArgs): McpToolFailure | null {
-  if ((toolName !== "telegram_bot_send_document" && toolName !== "telegram_bot_send_media")
+  if ((toolName !== "telegram_bot_send_document" && toolName !== "telegram_bot_send_media"
+    && !(toolName === "telegram_bot_send" && args.format === "rich_markdown"))
     || typeof args.clientRequestId !== "string") return null;
   const canonical = clientRequestId(args);
   const hit = documentSecret(args.clientRequestId)
@@ -4700,6 +4701,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "The post is attributed in Delegatus to your conversation, resolved server-side. A chat outside the allowlist is refused before anything is sent (chat_not_allowed, bot_not_in_chat, chat_unknown, bot_not_connected). The chat's assigned bot is tried first, then the receiving bot and sending bots that may post. Private chats use the receiving bot alone. Explicit membership or rights refusals allow fallback; ambiguous failures never resend through another bot. Success carries sentBy and refusals; failures carry per-bot refusals with codes including not_enough_rights. Telegram's own refusals come back as forbidden (blocked, removed, or a user who never wrote to the bot), format_invalid, or rate_limited with retryAfterSeconds.",
     "A refusal answers ok:false with the bot's code as `code` and `retryable` saying whether a retry under a NEW clientRequestId may help (true only for rate_limited, network_failed, timed_out, telegram_failed); send_partial adds `details.sentMessageIds`.",
     "Reusing clientRequestId returns the posted message ids or send_uncertain (not retryable) for an unconfirmed send.",
+    "`format: \"rich_markdown\"` posts one Bot API rich message (sendRichMessage) instead of text: pass `markdown` (up to 32000 characters; `text` is not used) and optionally `media` [{id, path}], up to 13 JPEG or PNG photos. Each path is absolute on the Viewer host and resolves, symlinks followed, under the same document roots as telegram_bot_send_media (by default `handoff/` in the Viewer host's home); hidden paths and the Delegatus state directory are refused, and photos are limited to 10 MB. The photos are uploaded with the message through attach:// and the Markdown places them as ![](tg://photo?id=<id> \"caption\"). `<tg-collage>` and `<tg-slideshow>` blocks pass through unchanged. Every media id must be referenced in the Markdown and every referenced id needs a media entry, or the call is refused before anything is sent. The Markdown, ids, requested paths and resolved aliases are screened for credentials; document_secret gives the class and safe field location. Rich messages go through the same allowlist, bot fallback rules, attribution and clientRequestId replay as telegram_bot_send_media: success returns one message id, sentBy and refusals, and a replay returns the receipt or send_uncertain for an unconfirmed send. A clone-relay route carries at most 10 photos per rich message.",
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_media: [
@@ -5809,8 +5811,13 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   telegram_bot_send: z.object({
     clientRequestId: clientRequestIdSchema,
     chat: z.string().trim().min(1).describe("The chat's alias, id, @username or t.me chat/topic link."),
-    text: z.string().min(1).describe("The message. Plain text up to 16384 characters (split into up to 4 messages); html up to 4096 characters after entity parsing."),
-    format: z.enum(["plain", "html"]).optional().describe("plain (default) or html: Telegram's HTML subset."),
+    text: z.string().min(1).optional().describe("The message, required unless format is rich_markdown. Plain text up to 16384 characters (split into up to 4 messages); html up to 4096 characters after entity parsing."),
+    format: z.enum(["plain", "html", "rich_markdown"]).optional().describe("plain (default), html (Telegram's HTML subset) or rich_markdown (one Bot API rich message: `markdown` plus `media`)."),
+    markdown: z.string().min(1).optional().describe("format rich_markdown only: the post's Markdown, up to 32000 characters. Reference each photo as ![](tg://photo?id=<id> \"caption\"); <tg-collage> and <tg-slideshow> blocks pass through."),
+    media: z.array(z.object({
+      id: z.string().regex(/^[A-Za-z0-9_]{1,32}$/).describe("Letters, digits and underscores; the id the Markdown references as tg://photo?id=<id>."),
+      path: z.string().min(1).describe("Absolute JPEG or PNG path on the Viewer host, under a document root (by default handoff/ in the Viewer host's home)."),
+    })).max(13).optional().describe("format rich_markdown only: up to 13 photos uploaded with the message. Each id is referenced in the Markdown exactly as a photo."),
     replyToMessageId: z.number().int().positive().optional().describe("Reply to this message in the same chat. Sent anyway if it no longer exists."),
     topicId: z.number().int().positive().optional().describe("Forum topic (message_thread_id) to post into."),
     silent: z.boolean().optional().describe("Send without a notification sound."),
@@ -6048,7 +6055,8 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
          resolver reads the request's identity rather than this process's. */
       const httpCaller = mcpHttpCallerFromAuthInfo((extra as { authInfo?: unknown }).authInfo);
       const forwardedDeadline = ((extra as { _meta?: Record<string, unknown> })._meta)?.["delegatus/deadlineAt"];
-      const callBudgetMs = (toolName === "telegram_bot_send_document" || toolName === "telegram_bot_send_media")
+      const callBudgetMs = (toolName === "telegram_bot_send_document" || toolName === "telegram_bot_send_media"
+        || toolName === "telegram_bot_send" && (args as { format?: unknown } | undefined)?.format === "rich_markdown")
         ? cloneFileCallBudgetMs() ?? 30_000 : 30_000;
       const timeoutMs = typeof forwardedDeadline === "number" && Number.isFinite(forwardedDeadline)
         ? Math.max(0, Math.min(callBudgetMs, forwardedDeadline - Date.now())) : callBudgetMs;

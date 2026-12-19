@@ -477,6 +477,191 @@ test("a photo must come from under the document roots, like a document", async (
   expect((await send([{ path: outside, caption: "" }], "rooted-2")).messageIds).toEqual([71]);
 });
 
+/* ---- rich markdown with photos --------------------------------------------- */
+
+/* A synthetic post: a lead photo, a collage and a slideshow, each photo
+   referenced exactly once. Nothing here is real post content. */
+const richPost = (ids: readonly string[]) => [
+  "# Synthetic rich post", "", `![](tg://photo?id=${ids[0]})`, "", "<tg-collage>",
+  ...ids.slice(1, 3).map(id => `![](tg://photo?id=${id})`), "</tg-collage>", "", "<tg-slideshow>",
+  ...ids.slice(3).map(id => `![](tg://photo?id=${id} "Frame ${id}")`), "</tg-slideshow>", "",
+].join("\n");
+
+async function richMedia(count: number): Promise<Array<{ id: string; path: string }>> {
+  const media: Array<{ id: string; path: string }> = [];
+  for (let index = 0; index < count; index += 1) {
+    media.push({ id: `p${String(index + 1).padStart(2, "0")}`, path: await validImage(`rich-${index + 1}.${index % 2 ? "png" : "jpg"}`, index % 2 ? "png" : "jpeg") });
+  }
+  return media;
+}
+
+test("rich markdown builds one sendRichMessage with attach:// uploads and passes collage and slideshow through", async () => {
+  await allowedTeam();
+  const media = await richMedia(5);
+  const markdown = richPost(media.map(item => item.id));
+  transport.script("sendRichMessage", ok({ message_id: 120, date: T0 + 100 }));
+  const input = { conversationId: "conversation_writer", clientRequestId: "rich-1", chat: "team-reports", markdown, media, topicId: 3, replyToMessageId: 1, silent: true };
+  expect(await service.sendRichMarkdown(input)).toMatchObject({
+    chat: "team-reports", chatId: String(TEAM.id), messageIds: [120], parts: 1, attributedTo: { conversationId: "conversation_writer" }, alreadySent: false,
+  });
+  const calls = transport.callsOf("sendRichMessage");
+  expect(calls).toHaveLength(1);
+  const params = calls[0]!.params;
+  expect(params).toMatchObject({
+    chat_id: TEAM.id, message_thread_id: 3, disable_notification: true,
+    reply_parameters: { message_id: 1, allow_sending_without_reply: true },
+    rich_message: { markdown, media: media.map(item => ({ id: item.id, media: { type: "photo", media: `attach://${item.id}` } })) },
+  });
+  for (const item of media) expect(params[item.id]).toBeInstanceOf(Blob);
+  expect((params.rich_message as { markdown: string }).markdown).toContain("<tg-collage>");
+  expect((params.rich_message as { markdown: string }).markdown).toContain("<tg-slideshow>");
+  expect(service.readMessages({ chat: "team-reports" }).messages[0]).toMatchObject({ messageId: 120, direction: "out", sentBy: { conversationId: "conversation_writer" }, topicId: 3 });
+  expect(service.status().chats[0]!.lastPostBy).toEqual({ conversationId: "conversation_writer", title: "Weekly report writer" });
+});
+
+test("rich markdown without media sends plain Markdown and accepts exactly 13 photos", async () => {
+  await allowedTeam();
+  transport.script("sendRichMessage", ok({ message_id: 121, date: T0 + 100 }));
+  await service.sendRichMarkdown({ conversationId: "conversation_writer", clientRequestId: "rich-text", chat: "team-reports", markdown: "# Only text" });
+  expect(transport.callsOf("sendRichMessage")[0]!.params).toEqual({ chat_id: TEAM.id, rich_message: { markdown: "# Only text" } });
+
+  const media = await richMedia(13);
+  transport.script("sendRichMessage", ok({ message_id: 122, date: T0 + 101 }));
+  expect((await service.sendRichMarkdown({ conversationId: "conversation_writer", clientRequestId: "rich-13", chat: "team-reports",
+    markdown: richPost(media.map(item => item.id)), media })).messageIds).toEqual([122]);
+  expect((transport.callsOf("sendRichMessage")[1]!.params.rich_message as { media: unknown[] }).media).toHaveLength(13);
+});
+
+test("rich markdown refuses a fourteenth photo, bad ids and mismatched references before any Telegram call", async () => {
+  await allowedTeam();
+  const media = await richMedia(14);
+  const send = (clientRequestId: string, markdown: string, items: unknown) => refusal(() => service.sendRichMarkdown({
+    conversationId: "conversation_writer", clientRequestId, chat: "team-reports", markdown, media: items }));
+  const ids = media.map(item => item.id);
+  expect((await send("limit", richPost(ids), media)).code).toBe("photo_invalid");
+  const few = media.slice(0, 3);
+  const fewIds = few.map(item => item.id);
+  expect((await send("unknown-ref", `${richPost(fewIds)}\n![](tg://photo?id=ghost)`, few)).message).toContain("ghost");
+  expect((await send("unused", `![](tg://photo?id=${fewIds[0]})\n![](tg://photo?id=${fewIds[1]})`, few)).message).toContain(fewIds[2]!);
+  expect((await send("duplicate", richPost(fewIds), [few[0], few[0], few[2]])).code).toBe("photo_invalid");
+  expect((await send("bad-id", "![](tg://photo?id=a-b)", [{ id: "a-b", path: few[0]!.path }])).code).toBe("photo_invalid");
+  expect((await send("no-path", `![](tg://photo?id=${fewIds[0]})`, [{ id: fewIds[0] }])).code).toBe("photo_invalid");
+  expect((await send("not-array", "text", "nope")).code).toBe("photo_invalid");
+  expect((await send("empty", "  \n", [])).code).toBe("text_empty");
+  expect((await send("long", "x".repeat(32_001), [])).code).toBe("text_too_long");
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+});
+
+test("rich markdown photos follow the document roots and refuse unreadable or undecodable files", async () => {
+  await allowedTeam();
+  const send = (clientRequestId: string, filename: string) => refusal(() => service.sendRichMarkdown({
+    conversationId: "conversation_writer", clientRequestId, chat: "team-reports", markdown: "![](tg://photo?id=a)", media: [{ id: "a", path: filename }] }));
+  const outside = await validImage("shot.png", "png", 1, 1, path.join(SANDBOX, "elsewhere"));
+  expect((await send("outside", outside)).code).toBe("document_outside_roots");
+  expect((await send("hidden", await validImage("qr.png", "png", 1, 1, path.join(HANDOFF, ".cache")))).code).toBe("document_forbidden_path");
+  fs.symlinkSync(outside, path.join(HANDOFF, "linked.png"));
+  expect((await send("symlink", path.join(HANDOFF, "linked.png"))).code).toBe("document_outside_roots");
+  expect((await send("state", mediaFile("screen.png", PNG, process.env.LLV_STATE_DIR!))).code).toBe("document_forbidden_path");
+  expect((await send("relative", "relative.png")).code).toBe("photo_invalid");
+  expect((await send("garbage", mediaFile("garbage.jpg", Uint8Array.from([1, 2, 3])))).code).toBe("photo_invalid");
+  expect((await send("large", mediaFile("large.jpg", new Uint8Array(10 * 1024 * 1024 + 1)))).code).toBe("photo_invalid");
+  expect((await send("missing", path.join(HANDOFF, "missing.png"))).code).toBe("photo_invalid");
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+  /* The same file sends once its folder is a root, under a fresh key. */
+  service.setDocumentRoots([path.join(SANDBOX, "elsewhere")]);
+  transport.script("sendRichMessage", ok({ message_id: 123, date: T0 + 100 }));
+  expect((await service.sendRichMarkdown({ conversationId: "conversation_writer", clientRequestId: "rooted", chat: "team-reports",
+    markdown: "![](tg://photo?id=a)", media: [{ id: "a", path: outside }] })).messageIds).toEqual([123]);
+});
+
+test("rich markdown follows the allowlist and a refusal frees the key for a corrected retry", async () => {
+  await connectWithChats([joined(TEAM, 1), said(TEAM, 2, 1), joined(LOUNGE, 3)]);
+  const base = { conversationId: "conversation_writer", clientRequestId: "rich-allow", markdown: "# Post" };
+  expect((await refusal(() => service.sendRichMarkdown({ ...base, chat: "unknown" }))).code).toBe("chat_unknown");
+  expect((await refusal(() => service.sendRichMarkdown({ ...base, chat: String(TEAM.id) }))).code).toBe("chat_not_allowed");
+  service.setChat(String(TEAM.id), "team-reports", true);
+  const media = await richMedia(1);
+  const bad = { ...base, chat: "team-reports", markdown: "![](tg://photo?id=ghost)", media };
+  expect((await refusal(() => service.sendRichMarkdown(bad))).code).toBe("photo_invalid");
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+  transport.script("sendRichMessage", ok({ message_id: 124, date: T0 + 100 }));
+  expect((await service.sendRichMarkdown({ ...bad, markdown: `![](tg://photo?id=${media[0]!.id})` })).messageIds).toEqual([124]);
+});
+
+test("rich markdown replays its receipt, answers send_uncertain for an unconfirmed send and keeps its own namespace", async () => {
+  await allowedTeam();
+  const media = await richMedia(2);
+  const markdown = `![](tg://photo?id=${media[0]!.id})\n![](tg://photo?id=${media[1]!.id})`;
+  const input = { conversationId: "conversation_writer", clientRequestId: "rich-replay", chat: "team-reports", markdown, media };
+  transport.script("sendRichMessage", ok({ message_id: 130, date: T0 + 100 }));
+  expect(await service.sendRichMarkdown(input)).toMatchObject({ messageIds: [130], alreadySent: false });
+  expect(await service.sendRichMarkdown(input)).toMatchObject({ messageIds: [130], alreadySent: true });
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+
+  transport.script("sendRichMessage", unreachable("timed_out"));
+  const uncertain = { ...input, clientRequestId: "rich-uncertain" };
+  expect((await refusal(() => service.sendRichMarkdown(uncertain))).code).toBe("send_uncertain");
+  const retry = await refusal(() => service.sendRichMarkdown(uncertain));
+  expect(retry.code).toBe("send_uncertain");
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(2);
+
+  /* A text send and a media send under the same key are other receipts. */
+  transport.script("sendMessage", ok({ message_id: 131, date: T0 + 101 }));
+  expect((await service.send({ conversationId: "conversation_writer", clientRequestId: "rich-replay", chat: "team-reports", text: "same key" })).messageIds).toEqual([131]);
+});
+
+test("rich markdown receipts survive a service restart without sending again", async () => {
+  await allowedTeam();
+  const media = await richMedia(1);
+  const input = { conversationId: "conversation_writer", clientRequestId: "rich-restart", chat: "team-reports",
+    markdown: `![](tg://photo?id=${media[0]!.id})`, media };
+  transport.script("sendRichMessage", ok({ message_id: 140, date: T0 + 100 }));
+  await service.sendRichMarkdown(input);
+  await service.stopPoller();
+  Reflect.get(service, "storeCache")?.close();
+  service = newService();
+  expect(await service.sendRichMarkdown(input)).toMatchObject({ messageIds: [140], alreadySent: true });
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+});
+
+test("rich markdown screens the markdown, ids, paths and resolved aliases for credentials before upload", async () => {
+  await allowedTeam();
+  const media = await richMedia(1);
+  const reference = `![](tg://photo?id=${media[0]!.id})`;
+  const send = (clientRequestId: string, markdown: string, items: Array<{ id: string; path: string }> = media) => refusal(() => service.sendRichMarkdown({
+    conversationId: "conversation_writer", clientRequestId, chat: "team-reports", markdown, media: items }));
+  const inText = await send("secret-text", `${reference}\nline two\nkeep ${FORGE_TOKEN}`);
+  expect(inText).toMatchObject({ code: "document_secret", extra: { secretClass: "api_token", line: 3, location: "markdown" } });
+  expect(JSON.stringify([inText.message, inText.extra])).not.toContain(FORGE_TOKEN);
+  const linked = await send("secret-link", `[x](https://example.test/?k=${FORGE_TOKEN})\n${reference}`);
+  expect(linked.code).toBe("document_secret");
+  const secretPath = await validImage("photo.png", "png", 1, 1, path.join(HANDOFF, FORGE_TOKEN));
+  const inPath = await send("secret-path", reference, [{ id: media[0]!.id, path: secretPath }]);
+  expect(inPath).toMatchObject({ code: "document_secret", extra: { location: "media[0].path" } });
+  expect(inPath.message).not.toContain(FORGE_TOKEN);
+  const alias = path.join(HANDOFF, "alias.png");
+  fs.symlinkSync(secretPath, alias);
+  const inAlias = await send("secret-alias", reference, [{ id: media[0]!.id, path: alias }]);
+  expect(inAlias).toMatchObject({ code: "document_secret", extra: { location: "media[0].resolved path" } });
+  expect(inAlias.message).not.toContain(FORGE_TOKEN);
+  const inKey = await refusal(() => service.sendRichMarkdown({ conversationId: null, clientRequestId: FORGE_TOKEN, chat: "team-reports", markdown: "# Post" }));
+  expect(inKey).toMatchObject({ code: "document_secret", extra: { location: "clientRequestId" } });
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+});
+
+test("rich markdown frees the key after a definite Telegram refusal", async () => {
+  await allowedTeam();
+  const media = await richMedia(1);
+  const input = { conversationId: "conversation_writer", clientRequestId: "rich-refused", chat: "team-reports",
+    markdown: `![](tg://photo?id=${media[0]!.id})`, media };
+  transport.script("sendRichMessage", refused(400, "Bad Request: can't parse rich message"));
+  const refusedSend = await refusal(() => service.sendRichMarkdown(input));
+  expect(refusedSend.code).not.toBe("send_uncertain");
+  /* A definite refusal posted nothing, so the same key may send again. */
+  transport.script("sendRichMessage", ok({ message_id: 150, date: T0 + 100 }));
+  expect(await service.sendRichMarkdown(input)).toMatchObject({ messageIds: [150], alreadySent: false });
+});
+
 /* ---- documents ------------------------------------------------------------ */
 
 function documentFile(filename: string, content: string | Uint8Array): string {

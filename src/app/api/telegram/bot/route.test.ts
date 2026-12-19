@@ -163,6 +163,31 @@ test("agent media route uses the caller capability and topic link for an album",
   expect(transport.callsOf("sendMediaGroup")[0]!.params.message_thread_id).toBe(5);
 });
 
+test("agent rich markdown route attributes the caller, uploads by attach:// and refuses outside paths and a forged conversation", async () => {
+  await connected();
+  service.setChat(String(TEAM.id), "team-reports", true);
+  const image = path.join(HOME, "handoff", "rich-route.jpg");
+  fs.mkdirSync(path.dirname(image), { recursive: true });
+  fs.writeFileSync(image, await sharp({ create: { width: 1, height: 1, channels: 3, background: { r: 12, g: 34, b: 56 } } }).jpeg().toBuffer());
+  const post = (clientRequestId: string, media: unknown) => agentRoute.POST(request("/api/telegram/bot/agent", { method: "POST", headers: AGENT,
+    body: { op: "send_rich_markdown", clientRequestId, chat: "team-reports", topicId: 5, markdown: "# Post\n![](tg://photo?id=one)", media, conversationId: "forged" } }));
+  transport.script("sendRichMessage", ok({ message_id: 73, date: 7 }));
+  const response = await post("rich-route", [{ id: "one", path: image }]);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ messageIds: [73], attributedTo: { conversationId: "conversation_writer" }, alreadySent: false });
+  expect(transport.callsOf("sendRichMessage")[0]!.params).toMatchObject({ message_thread_id: 5,
+    rich_message: { markdown: "# Post\n![](tg://photo?id=one)", media: [{ id: "one", media: { type: "photo", media: "attach://one" } }] }, one: expect.any(Blob) });
+  const replay = await post("rich-route", [{ id: "one", path: image }]);
+  expect(await replay.json()).toMatchObject({ messageIds: [73], alreadySent: true });
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+  const outside = path.join(HOME, "outside.jpg");
+  fs.copyFileSync(image, outside);
+  const refusedOutside = await post("rich-outside", [{ id: "one", path: outside }]);
+  expect(refusedOutside.status).toBe(403);
+  expect(await refusedOutside.json()).toMatchObject({ code: "document_outside_roots", retryable: false });
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+});
+
 test.each(["send_media", "send_document"])("%s names the outside file and allowed roots relative to the host home", async (op) => {
   await connected();
   service.setChat(String(TEAM.id), "team-reports", true);
