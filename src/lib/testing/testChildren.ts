@@ -1,3 +1,4 @@
+import { awaitGuardian } from "./guardianReady";
 import { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,7 +25,7 @@ export { waitForOwnedScopeDrain };
  * A separate guardian retains the identities if the test runner is SIGKILLed.
  * The caller awaits the returned teardown before releasing this root.
  */
-export function beginTestChildOwnership(root: string): () => Promise<void> {
+export async function beginTestChildOwnership(root: string, launch?: { prefix: string[]; env: NodeJS.ProcessEnv }): Promise<() => Promise<void>> {
   if (process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP) admitPortableTestRunner();
   const owner = captureProcessIdentity(process.pid);
   const supervisor = captureProcessIdentity(process.ppid);
@@ -43,8 +44,10 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
   const rawBunSpawnSync = Bun.spawnSync;
   // An admitted cgroup owns the complete tree in the test's private service.
   // Otherwise a portable guardian retains the recorded child identities.
-  const guardian = cgroup ? null : rawBunSpawn([process.execPath, path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)], { env: process.env, stdin: "ignore", stdout: "ignore", stderr: "inherit" });
-  guardian?.unref();
+  const guardian = cgroup ? null : rawBunSpawn([...(launch?.prefix ?? [process.execPath]),
+    path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)],
+    { env: launch?.env ?? process.env, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  if (guardian) await awaitGuardian(guardian);
   const nodeChildren = new Map<ChildProcess, ProcessIdentity>();
   const bunChildren = new Map<ReturnType<typeof Bun.spawn>, ProcessIdentity>();
   const record = (pid: number) => {
