@@ -1620,6 +1620,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "composer.deliveryFailed": "Не доставлено",
   "composer.deliveryCheckingDetail": "Повторна перевірка статусу не надсилає повідомлення вдруге.",
   "composer.deliveryCheckEnded": "Доставку не підтверджено",
+  "composer.unconfirmed.actions": "Дії з повідомленням",
+  "composer.unconfirmed.counterAria": "Повідомлень без підтвердження доставки: {count}. Відкрити найстаріше",
   "composer.deliveryCheckEndedAt": "Не підтверджено · {time}",
   "composer.deliveryCheckEndedDetail": "«Повторити» не дублює доставлене повідомлення. «Відкинути» прибирає картку й зупиняє спроби.",
   "composer.relayLabel": "Передача від агента · {project}",

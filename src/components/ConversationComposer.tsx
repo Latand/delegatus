@@ -104,6 +104,8 @@ import {
 import { failureReasonKey, UNCONFIRMED_RECEIPT_PREFIX } from "./conversation/messageRow";
 import { publishMessageRowRecovery } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
+import { publishUnconfirmedDeliveries, useUnconfirmedDeliveriesPainted, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
+import { UnconfirmedCounter } from "./conversation/UnconfirmedCounter";
 import {
   ComposerAdmissionTimeoutError,
   COMPOSER_DISCARD_RETRY_DELAYS_MS,
@@ -484,6 +486,7 @@ export function RuntimeComposerReceipts({
   onOpenChange,
   onRegionChange,
   onFirstRowSpace,
+  feedConversation = null,
 }: {
   receipts: RuntimeReceipt[];
   actionsDisabled?: boolean;
@@ -540,6 +543,11 @@ export function RuntimeComposerReceipts({
       edge of its first row including that row's controls, so the composer can
       keep that much of its region for it; null when the list is closed. */
   onFirstRowSpace?: (px: number | null) => void;
+  /** The conversation whose feed paints its unconfirmed messages (variant 1,
+      2026-12-19): each message whose delivery nobody could confirm is drawn
+      in the feed with the bubble's indicator and its own menu, and leaves
+      this list. Absent, or while no feed paints them, they stay here. */
+  feedConversation?: string | null;
 }) {
   const { t } = useLocale();
   const isMobile = useIsMobile();
@@ -554,7 +562,16 @@ export function RuntimeComposerReceipts({
   // Repeated snapshots share one row; a different operation cannot resolve it.
   const currentReceipts = mergeRuntimeReceipts(receipts, []).filter((receipt) => !runtimeReceiptIsAutomaticRetirement(receipt)
     && !(acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt)));
-  const unknownReceipts = currentReceipts.filter(receiptHasUnknownFate);
+  const allUnknownReceipts = currentReceipts.filter(receiptHasUnknownFate);
+  /* The messages the feed paints (see `feedConversation`): every unknown-fate
+     message with words to show. They are published whether or not a feed is
+     painting, and leave this list only while one is. */
+  const feedCandidates = feedConversation
+    ? allUnknownReceipts.filter((receipt) => isMessageReceipt(receipt) && Boolean(receipt.text))
+    : [];
+  const feedPainted = useUnconfirmedDeliveriesPainted(feedConversation);
+  const onFeed = feedPainted ? feedCandidates : [];
+  const unknownReceipts = onFeed.length ? allUnknownReceipts.filter((receipt) => !onFeed.includes(receipt)) : allUnknownReceipts;
   const ordinaryReceipts = currentReceipts.filter((receipt) => !receiptHasUnknownFate(receipt));
   const attemptGroups = [
     ...deliveryAttemptGroups(ordinaryReceipts, dismissed),
@@ -636,14 +653,58 @@ export function RuntimeComposerReceipts({
      actually known, which is the whole truth available. A retained
      attachment copy with a known operation offers Re-check (#1647).
      Unconfirmed local admission replays its retained envelope explicitly. */
+  const uncertainControlsOffered = (receipt: RuntimeReceipt) =>
+    (!receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX) || localRecoveryKeys.has(receipt.idempotencyKey)) && isRetryableReceipt(receipt);
   const uncertainControls = (receipt: RuntimeReceipt) => (
-    (!receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX) || localRecoveryKeys.has(receipt.idempotencyKey)) && isRetryableReceipt(receipt) ? <>
+    uncertainControlsOffered(receipt) ? <>
       {alternateRetry(receipt)
         ? <button type="button" data-receipt-uncertain-retry disabled={actionsDisabled} className={`${uncertainButtonClass} hover:border-accent/45`} onClick={() => onRetry(receipt, "uncertain")}>{t("runtime.receipt.retry")}</button>
         : <button type="button" disabled={actionsDisabled} className={`${uncertainButtonClass} hover:border-accent/45`} onClick={() => onRecheck?.(receipt)}>{t("composer.payloadRecheck")}</button>}
       {onDiscard ? <button type="button" data-receipt-discard disabled={actionsDisabled || handoverActive(receipt)} title={handoverActive(receipt) ? t("composer.deliveryDiscardHandover") : undefined} className={`${uncertainButtonClass} hover:text-danger`} onClick={() => onDiscard(receipt)}>{t("runtime.receipt.discard")}</button> : null}
     </> : null
   );
+
+  /* The same controls under the same rules for the messages the feed paints:
+     Retry where the list offers Retry (its server check under the original
+     key comes first), Re-check where it offers Re-check, Discard held while
+     a hand-over runs. The feed calls forwarders that read the latest
+     handlers, so a published row never acts on a stale receipt. */
+  const feedHandlers = useRef(new Map<string, { retry: () => void; discard: () => void }>());
+  const feedItems: UnconfirmedDelivery[] = feedCandidates.map((receipt) => {
+    const id = receipt.operationId;
+    const offered = uncertainControlsOffered(receipt);
+    const handover = handoverActive(receipt);
+    const retry = alternateRetry(receipt);
+    return {
+      operationId: id,
+      key: receipt.idempotencyKey,
+      text: receipt.text!,
+      at: receipt.admittedAt ?? receipt.at,
+      status: unknownStatusText(receipt),
+      retry: offered ? {
+        label: t(retry ? "runtime.receipt.retry" : "composer.payloadRecheck"),
+        kind: retry ? "retry" as const : "check" as const,
+        disabled: actionsDisabled,
+        run: () => feedHandlers.current.get(id)?.retry(),
+      } : null,
+      discard: offered && onDiscard ? {
+        disabled: actionsDisabled || handover,
+        reason: handover ? t("composer.deliveryDiscardHandover") : null,
+        run: () => feedHandlers.current.get(id)?.discard(),
+      } : null,
+      failure: discardFailures.get(id) ?? null,
+    };
+  });
+  useLayoutEffect(() => {
+    feedHandlers.current = new Map(feedCandidates.map((receipt) => [receipt.operationId, {
+      retry: () => (alternateRetry(receipt) ? onRetry(receipt, "uncertain") : onRecheck?.(receipt)),
+      discard: () => onDiscard?.(receipt),
+    }]));
+  });
+  useEffect(() => {
+    if (feedConversation) publishUnconfirmedDeliveries(feedConversation, feedItems);
+  });
+  useEffect(() => () => { if (feedConversation) publishUnconfirmedDeliveries(feedConversation, []); }, [feedConversation]);
   /* A cause with its own wording is said once: an earlier attempt refused for
      it is in the row's counter, and its line would be the chip's line again. */
   const supersededStatusLabels = (attempts: RuntimeReceipt[]): string[] => {
@@ -6083,6 +6144,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       {...(agentControlsShown ? { "data-agent-control-strip": "", "data-strip-surface": caps.surface, "data-strip-layout": "composer" } : {})}
     >
       <span ref={setReceiptChipSlot} data-receipts-chip-slot="" className="contents" />
+      <UnconfirmedCounter cardId={cardId} />
       <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
       {agentControlsShown ? <AgentMoreMenu actions={agentActions} /> : null}
     </span>
@@ -6095,7 +6157,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       className="flex min-h-11 min-w-0 items-center gap-1"
     >
       <span ref={setReceiptChipSlot} data-receipts-chip-slot="" className="contents" />
-      <span className="ml-auto flex min-w-0 shrink-0">
+      <span className="ml-auto flex min-w-0 shrink-0 items-center">
+        <UnconfirmedCounter cardId={cardId} />
         <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
       </span>
     </div>
@@ -6346,6 +6409,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
               onDismiss={dismissReceipts}
               onDiscard={(receipt) => void discardRuntimeReceipt(receipt)}
               chipMount={receiptChipSlot}
+              feedConversation={cardId}
               onOpenChange={setReceiptsOpen}
               onRegionChange={setReceiptsDrawn}
               onFirstRowSpace={setReceiptsFirstRowSpace}

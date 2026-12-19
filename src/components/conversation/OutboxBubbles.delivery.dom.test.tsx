@@ -749,3 +749,42 @@ test("a revision change keeps the last reported state drawn until the new answer
     globalThis.fetch = original;
   }
 });
+
+test("a team member's failed message names that member, and its retry stays on the original key", async () => {
+  const { OperatorMessageRow } = await import("./OperatorMessageRow");
+  const { MessageProvenanceProvider, provenanceLookupFor } = await import("@/components/feed/messageProvenance");
+  const original = globalThis.fetch;
+  const conversationId = "conversation_peer", submissionId = "key-peer";
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    return Response.json({ operatorMessages: [{ conversationId, submissionId, operationId: url.searchParams.get("operationId") ?? undefined,
+      state: "lost", proof: "journal-fence" }] });
+  }) as typeof fetch;
+  const peer = { memberId: "m_peer", name: "Member B", color: "teal", initials: "MB" } as const;
+  const lookup = provenanceLookupFor({ senders: { [submissionId]: peer } }, []);
+  const retried: string[] = [];
+  const failed = entry({ id: submissionId, state: "failed", operationId: "peer-op", deliveryReceipt: {
+    operationId: "peer-op", idempotencyKey: submissionId, conversationId, kind: "send", status: "failed",
+    resend: "safe", at: new Date(SUBMITTED_AT).toISOString(), revision: 2,
+  } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<MessageProvenanceProvider value={lookup}>
+      <OperatorMessageRow conversationId={conversationId} submissionId={submissionId} entry={failed} canonical={null}
+        actions={{ onCancel() {}, onRetry() {}, onRetryOperation(e) { retried.push(`${e.id}:${messageRowOperationIdOf(e)}`); } }} />
+    </MessageProvenanceProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(host.querySelector("[data-operator-delivery=lost]")).not.toBeNull();
+    const sender = host.querySelector("[data-message-sender]");
+    expect(sender?.getAttribute("data-message-sender")).toBe("m_peer");
+    expect(sender?.textContent).toBe("Member B");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-operation-retry]")!.click());
+    expect(retried).toEqual(["key-peer:peer-op"]);
+  } finally { await act(async () => root.unmount()); host.remove(); globalThis.fetch = original; }
+});
+
+function messageRowOperationIdOf(value: { operationId?: string; deliveryReceipt?: { operationId: string } }) {
+  return value.operationId ?? value.deliveryReceipt?.operationId ?? null;
+}
