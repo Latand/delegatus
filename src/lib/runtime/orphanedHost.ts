@@ -50,8 +50,11 @@ export function protectsSeatRecipient(snapshot: RegistryFile): boolean {
 }
 
 /**
- * How long recovery leaves a non-seat orphan with work in flight (an open
- * turn, attention, or Claude background shells) before it stops it. Measured
+ * How long recovery leaves a non-seat orphan with work in flight before it
+ * stops it. An orphan whose turn is still open is never stopped on this clock:
+ * it is kept until the turn is proven closed or the engine exits. What the
+ * grace times is the rest, chiefly Claude background shells after the turn
+ * ended, or a recorded turn marker the transcript proves stale. Measured
  * from the later of the durable admission of the send that needs the host and
  * the first durable observation of this orphan with work in flight, so a send
  * admitted long before recovery first sees the orphan still gets the whole
