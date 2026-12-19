@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html" aria-current="page">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>Фабрика&nbsp;ПЗ, <span>що вчиться</span></h1><p>Агенти пишуть і перевіряють код. У новій задачі Розробник може застосувати урок із попередньої й уникнути тієї ж помилки.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>Фабрика&nbsp;ПЗ, <span>що вчиться</span></h1><p>Урок із минулої задачі допомагає Розробнику не повторити помилку в новій.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Короткий фільм про Delegatus" src="media/film-uk.mp4"></video>
@@ -52,11 +52,11 @@
         </div>
         <figcaption>
           <div class="controls">
+            <label class="pick" hidden>Вибрати відеофайл <input type="file" accept="video/mp4"></label>
             <button class="watch" type="button"><span aria-hidden="true">▶</span>Дивитися фільм</button>
-            <span>Українською<span> · 1:39</span></span>
+            <span>Українською<span> · 1:38</span></span>
             <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters">Розділи й субтитри</button>
           </div>
-          <label class="pick" hidden>Виберіть відеофайл українською <input type="file" accept="video/mp4"></label>
         </figcaption>
       </figure>
       <ol id="chapters" hidden>
@@ -70,29 +70,29 @@
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>Що ви перестаєте робити вручну</h2>
+      <h2>Що можна доручити Delegatus</h2>
       <article>
-        <h3>Готові зміни можна зливати групами</h3>
-        <p>У проєкті Delegatus ми тестуємо сумісні пул-реквести разом і з’ясовуємо, які зміни спричинили збій. Якщо гілка відстала від основної, агенти можуть оновити її автоматично. Окремий Рев’юер перевіряє, як вони розв’язали конфлікти.</p>
+        <h3>Оновлювати гілки перед злиттям</h3>
+        <p>У проєкті Delegatus сумісні зміни тестують разом і відсіюють проблемні. Автоматичне злиття оновлює гілки, а окремий Рев’юер перевіряє, як усунули конфлікти.</p>
       </article>
       <article>
-        <h3>Несподівані зміни зупиняють автоматичне злиття</h3>
-        <p>Codex може перевірити останні зміни Claude в новому сеансі. Перед злиттям Delegatus звіряє поточну версію гілки з тією, що стоїть у черзі.</p>
+        <h3>Перевіряти, яка версія потрапить в основну гілку</h3>
+        <p>Доручіть Codex перевірити зміни Claude у новому сеансі. Автоматичне злиття зупиниться, якщо версія гілки не збігається з тією, що в черзі.</p>
       </article>
       <article>
-        <h3>Тікер перевіряє стан задач без витрат токенів</h3>
-        <p>Якщо задача застрягла, Тікер може розбудити Оркестратора. Робота може відновитися автоматично після перезапуску Delegatus або поновлення ліміту.</p>
+        <h3>Стежити, чи просуваються задачі</h3>
+        <p>Тікер без витрат токенів виявляє затримки й може розбудити Оркестратора. Деякі задачі відновлюються після перезапуску Delegatus чи поновлення ліміту.</p>
       </article>
       <article>
-        <h3>Куратор дбає про актуальність правил</h3>
-        <p>Для кожної ролі Куратор об’єднує однакові правила й прибирає застарілі.</p>
+        <h3>Упорядковувати правила агентів</h3>
+        <p>Для кожної ролі Куратор об’єднує однакові правила й прибирає застарілі поради.</p>
       </article>
       <details>
         <summary>Порівняти з Claude Code Review</summary>
         <div class="sources">
-          <h3>Коли під час рев’ю знайшли помилку</h3>
-          <p><strong>Delegatus</strong> Рев’юер передає зауваження Розробнику на виправлення.</p>
-          <p><a lang="en" href="https://code.claude.com/docs/en/code-review#what-a-review-can-access">Claude Code Review</a> Claude залишає коментарі в пул-реквесті й не змінює код.</p>
+          <h3>Що перевіряють після виправлення?</h3>
+          <p><strong>Delegatus</strong> Новий Рев’юер перевіряє всі зміни.</p>
+          <p><a lang="en" href="https://code.claude.com/docs/en/code-review-pull-requests#what-a-later-review-covers">Claude Code Review</a> Автоматично перевіряють насамперед останні правки. Можна попросити й про повне рев’ю.</p>
         </div>
       </details>
     </section>

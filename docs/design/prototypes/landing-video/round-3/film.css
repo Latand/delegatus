@@ -2,6 +2,9 @@
 
 .film .hero { padding-block: 102px; row-gap: 12px }
 .screen { container-type: inline-size }
+/* Leave space above the picture for captions and below it for native controls. */
+.screen:has(video[controls]) { aspect-ratio: 16 / 11 }
+.film .hero:has(video[controls]) { padding-block: 54px }
 .poster.map { aspect-ratio: auto; position: absolute }
 .poster .node { font-size: 2.35cqw; white-space: nowrap }
 .poster .builder { left: 15%; top: 28% }
@@ -47,8 +50,16 @@
 #chapters button { align-self: start; text-align: left; font-weight: 600; display: flex; align-items: center; gap: 20px }
 #chapters time { color: var(--muted) }
 #chapters p { align-self: center; font-size: 17px; text-wrap: pretty }
-.pick { padding: 16px 0 }
-.pick input { min-height: 44px; font: inherit }
+.pick:not([hidden]) + .watch { display: none }
+.pick {
+  position: relative;
+  padding: 9px 0;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.pick input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+.pick:focus-within { outline: 3px solid var(--accent); outline-offset: 3px }
 video:focus-visible { outline-offset: -3px }
 video::cue { font: 16px "Geologica", sans-serif }
 
@@ -58,7 +69,7 @@ video::cue { font: 16px "Geologica", sans-serif }
   display: grid;
   grid-template-columns: 36% 1fr;
   gap: 4%;
-  padding: 32px 0;
+  padding: 40px 0;
   border-top: 1px solid var(--edge);
 }
 .merge h3 { font: 560 22px/1.32 var(--display); letter-spacing: -.035em; text-wrap: balance }

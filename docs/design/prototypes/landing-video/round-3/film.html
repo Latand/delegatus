@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Your agents write and review code. A Builder can use lessons from past fixes to catch the same bugs on a new task.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>A lesson from one fix helps the next Builder avoid the same bug on a new task.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Delegatus short film" src="media/film-en.mp4"></video>
@@ -52,11 +52,11 @@
         </div>
         <figcaption>
           <div class="controls">
+            <label class="pick" hidden>Choose film file <input type="file" accept="video/mp4"></label>
             <button class="watch" type="button"><span aria-hidden="true">▶</span>Watch film</button>
-            <span>English<span> · 1:39</span></span>
+            <span>English<span> · 1:38</span></span>
             <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters">Chapters and captions</button>
           </div>
-          <label class="pick" hidden>Select the English film file <input type="file" accept="video/mp4"></label>
         </figcaption>
       </figure>
       <ol id="chapters" hidden>
@@ -70,29 +70,29 @@
       </ol>
     </section>
     <section class="merge wrap" id="merge">
-      <h2>What you stop doing by hand</h2>
+      <h2>What you can hand off to Delegatus</h2>
       <article>
-        <h3>Ready changes can merge in batches</h3>
-        <p>In the Delegatus project, we test compatible pull requests together and isolate failures. Auto-merge can update branches that fall behind. A separate Reviewer checks how agents resolved conflicts.</p>
+        <h3>Keeping branches ready to merge</h3>
+        <p>In the Delegatus project, agents test compatible changes together and isolate failures. Auto-merge brings branches up to date. A separate Reviewer checks conflict resolutions.</p>
       </article>
       <article>
-        <h3>Unexpected changes stop auto-merge</h3>
-        <p>You can have Codex review Claude’s latest changes in a fresh session. Before merging, Delegatus checks that the branch matches the exact version in the queue.</p>
+        <h3>Checking exactly what gets merged</h3>
+        <p>Pick Codex to review Claude’s changes in a fresh session. Auto-merge stops if the branch no longer matches the exact version in the queue.</p>
       </article>
       <article>
-        <h3>The Tick checks progress without spending tokens</h3>
-        <p>If work stalls, the Tick can wake the Orchestrator. Interrupted work can resume automatically when Delegatus restarts or a usage limit resets.</p>
+        <h3>Watching for stalled tasks</h3>
+        <p>The Tick checks progress without spending tokens. A stall can wake the Orchestrator. Some tasks resume after Delegatus restarts or a usage limit resets.</p>
       </article>
       <article>
-        <h3>The Curator keeps your agents’ rules current</h3>
-        <p>For each role, the Curator combines duplicate rules and retires outdated advice.</p>
+        <h3>Cleaning up your agents’ rules</h3>
+        <p>The Curator combines duplicate rules and retires outdated advice for each role.</p>
       </article>
       <details>
         <summary>Compare with Claude Code Review</summary>
         <div class="sources">
-          <h3>After a review finds a problem</h3>
-          <p><strong>Delegatus</strong> The Reviewer sends the issue to the Builder for a fix.</p>
-          <p><a href="https://code.claude.com/docs/en/code-review#what-a-review-can-access">Claude Code Review</a> Claude posts comments on the pull request and leaves the code unchanged.</p>
+          <h3>What gets a second look after a fix?</h3>
+          <p><strong>Delegatus</strong> A fresh Reviewer checks the entire change.</p>
+          <p><a href="https://code.claude.com/docs/en/code-review-pull-requests#what-a-later-review-covers">Claude Code Review</a> An automatic follow-up focuses on the latest edits. You can request a full review.</p>
         </div>
       </details>
     </section>
