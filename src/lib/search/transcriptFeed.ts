@@ -121,8 +121,13 @@ async function productionRun(
     return;
   }
   clearMigrationRetryTimer(current);
+  const { purgeTranscriptAnalytics, scheduleTranscriptAnalytics } = await import("./transcriptAnalytics");
   const indexed = await withViewerOperation("transcript.index", () =>
-    performanceSpans.wait("transcript.index", () => indexTranscriptSources(sources, { complete })));
+    performanceSpans.wait("transcript.index", () => indexTranscriptSources(sources, { complete, alsoPurge: purgeTranscriptAnalytics })));
+  /* Tool-call analytics live in their own store and their own pass, started
+     only after the message rows committed and never awaited here: the message
+     index and its search never wait on them. */
+  void withViewerOperation("transcript.analytics", () => scheduleTranscriptAnalytics(sources));
   try {
     const { refreshMemoryIndex } = await import("@/lib/memory/service");
     await refreshMemoryIndex();

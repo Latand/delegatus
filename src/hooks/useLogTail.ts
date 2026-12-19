@@ -109,6 +109,9 @@ export interface LogTailState {
   loadOlder: () => Promise<number>;
   /** Increments on every prepend, for scroll anchoring. */
   prependGen: number;
+  /** Set when the original file is gone and the server answers from the
+      search index's archive (user and assistant messages only). */
+  archived?: LogChunk["archived"] | null;
 }
 
 /** What the hook renders for one transcript, tagged with that transcript's
@@ -122,6 +125,7 @@ interface TailView {
   error: string | null;
   tickTime: Date | null;
   hasMore: boolean;
+  archived: LogChunk["archived"] | null;
 }
 
 function viewFor(file: FileEntry | null, cap: number): TailView {
@@ -134,6 +138,7 @@ function viewFor(file: FileEntry | null, cap: number): TailView {
     error: null,
     tickTime: cached?.tickTime ?? null,
     hasMore: cached?.hasMore ?? false,
+    archived: null,
   };
 }
 
@@ -399,7 +404,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
         }
         offsetRef.current = chunk.offset;
         sizeRef.current = chunk.size;
-        const next: Partial<Omit<TailView, "path">> = { size: chunk.size, error: null, loading: false };
+        const next: Partial<Omit<TailView, "path">> = { size: chunk.size, error: null, loading: false, archived: chunk.archived ?? null };
         /* Idle polls must not re-render every pane every 1.2s: the tick time
            moves only when bytes actually arrived (status reads "last data"). */
         if (data) {
@@ -482,5 +487,6 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
     loadingOlder,
     loadOlder,
     prependGen,
+    archived: view.archived,
   };
 }

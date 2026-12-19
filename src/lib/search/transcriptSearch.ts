@@ -92,6 +92,11 @@ export type TranscriptMessageReader = (
 export interface TranscriptIndexOptions {
   complete?: boolean;
   readMessages?: TranscriptMessageReader;
+  /** Applies the same deliberate purge to a companion store (the tool-call
+      analytics store). Runs after the index committed its own deletes. */
+  alsoPurge?: TranscriptPurgeApplier;
+  /** Time the complete pass stamps on newly archived originals (tests). */
+  now?: () => number;
 }
 
 export interface TranscriptIndexResult {
@@ -99,6 +104,10 @@ export interface TranscriptIndexResult {
   filesSkipped: number;
   messagesIndexed: number;
   failures: Array<{ path: string; error: string }>;
+  /** Originals a complete pass found gone and kept as archived. */
+  archived?: number;
+  /** Transcripts deleted from the index by explicit purge requests. */
+  purged?: number;
 }
 
 export class InvalidTranscriptSearchCursorError extends Error {
@@ -408,6 +417,15 @@ function openWriterDatabase(): Database {
       engine TEXT NOT NULL,
       messages_count INTEGER NOT NULL,
       cursor TEXT NOT NULL
+    )`);
+    /* An original that left disk keeps its rows: the complete pass records
+       where it was and when it went, and the conversation view reads it back
+       from here (`readArchivedTranscript`). Only an explicit purge deletes. */
+    db.exec(`CREATE TABLE IF NOT EXISTS transcript_archive (
+      path TEXT PRIMARY KEY REFERENCES transcript_files(path) ON DELETE CASCADE,
+      original_size INTEGER NOT NULL,
+      original_mtime_ms REAL NOT NULL,
+      archived_at INTEGER NOT NULL
     )`);
     transcriptPathIndex.install(db, path.dirname(filename));
     if (db.query<{ found: number }, []>("SELECT 1 AS found FROM transcript_messages LIMIT 1").get() === null) {
@@ -951,6 +969,202 @@ function removeTranscript(db: Database, pathname: string): void {
   db.query("DELETE FROM transcript_files WHERE path = ?").run(pathname);
 }
 
+/** Where deliberate deletions wait for the next indexing pass. The request
+    is an append to a small file, so a delete route never waits on the index's
+    write lock; the pass that applies it owns that lock anyway. */
+export function transcriptPurgeRequestPath(): string {
+  return statePath("transcript-search-purge.jsonl");
+}
+
+/**
+ * Asks the next indexing pass to delete these transcripts from the search
+ * index and the tool-call analytics store. This is the deliberate path (the
+ * operator deleted the conversation); an original that merely left disk is
+ * archived and kept.
+ */
+export async function requestTranscriptIndexPurge(paths: readonly string[]): Promise<void> {
+  const lines = paths.filter((pathname) => typeof pathname === "string" && pathname.length > 0)
+    .map((pathname) => JSON.stringify({ path: pathname, requestedAt: Date.now() }) + "\n").join("");
+  if (!lines) return;
+  const filename = transcriptPurgeRequestPath();
+  await fs.promises.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+  await fs.promises.appendFile(filename, lines, { mode: 0o600 });
+}
+
+/** Claims the pending purge requests: an earlier claim that was not finished
+    first, else the current request file, renamed so later appends start a
+    new one. Returns the claimed file and the paths it names. */
+function claimPurgeRequests(): { claimed: string; paths: string[] } | null {
+  const filename = transcriptPurgeRequestPath();
+  const claimed = `${filename}.applying`;
+  if (!fs.existsSync(claimed)) {
+    try { fs.renameSync(filename, claimed); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+  const paths = new Set<string>();
+  for (const line of fs.readFileSync(claimed, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line) as { path?: unknown };
+      if (typeof parsed.path === "string" && parsed.path) paths.add(parsed.path);
+    } catch { /* a torn final line names nothing */ }
+  }
+  return { claimed, paths: [...paths] };
+}
+
+export type TranscriptPurgeApplier = (paths: readonly string[]) => void | Promise<void>;
+
+async function applyPurgeRequests(db: Database, alsoPurge?: TranscriptPurgeApplier): Promise<number> {
+  const request = claimPurgeRequests();
+  if (!request) return 0;
+  if (request.paths.length) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const pathname of request.paths) removeTranscript(db, pathname);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* transaction did not open */ }
+      throw error;
+    }
+    // The claim stays until every store applied it; both deletes are idempotent.
+    await alsoPurge?.(request.paths);
+  }
+  fs.rmSync(request.claimed, { force: true });
+  return request.paths.length;
+}
+
+export interface ArchivedTranscriptMessage {
+  speaker: TranscriptSpeaker;
+  body: string;
+  timestamp: number | null;
+  lineNumber: number;
+}
+
+export interface ArchivedTranscript {
+  path: string;
+  project: string;
+  engine: TranscriptIndexSource["engine"];
+  /** When the indexing pass found the original gone, in milliseconds; null
+      while no complete pass has recorded it yet. */
+  archivedAtMs: number | null;
+  originalSize: number;
+  originalMtimeMs: number;
+  /** The index's version of this conversation; changes when rows change. */
+  revision: string;
+  messages: ArchivedTranscriptMessage[];
+}
+
+/** Most message bytes one archived conversation is read back with. Older
+    messages beyond it are left out, newest kept, and the result says so. */
+export const ARCHIVED_TRANSCRIPT_MAX_BYTES = 32 * 1024 * 1024;
+
+export interface ArchivedTranscriptIdentity {
+  path: string;
+  project: string;
+  engine: TranscriptIndexSource["engine"];
+  archivedAtMs: number | null;
+  originalSize: number;
+  originalMtimeMs: number;
+  /** The first indexed user message, for a title. */
+  firstUserMessage: string | null;
+}
+
+/** Catalog identity of indexed transcripts, keyed by path: what a conversation
+    card needs before its messages are read. Read-only; unknown paths are absent. */
+export function readArchivedTranscriptIdentities(paths: readonly string[]): Map<string, ArchivedTranscriptIdentity> {
+  const found = new Map<string, ArchivedTranscriptIdentity>();
+  const filename = statePath("transcript-search.sqlite");
+  if (!paths.length || !fs.existsSync(filename)) return found;
+  const Database = sqliteDatabase();
+  const db = observeSqlite(new Database(filename, { readonly: true, strict: true }), "transcript-search");
+  try {
+    db.exec("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
+    const hasArchive = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_archive'").get());
+    const file = db.query<{ project: string; engine: TranscriptIndexSource["engine"]; size: number; mtime_ms: number }, [string]>(
+      "SELECT project, engine, size, mtime_ms FROM transcript_files WHERE path = ?",
+    );
+    const archive = hasArchive ? db.query<{ original_size: number; original_mtime_ms: number; archived_at: number }, [string]>(
+      "SELECT original_size, original_mtime_ms, archived_at FROM transcript_archive WHERE path = ?",
+    ) : null;
+    const first = db.query<{ body: string }, [string]>(
+      "SELECT body FROM transcript_messages WHERE transcript_path = ? AND speaker = 'user' ORDER BY message_index LIMIT 1",
+    );
+    for (const pathname of new Set(paths)) {
+      const row = file.get(pathname);
+      if (!row) continue;
+      const kept = archive?.get(pathname) ?? null;
+      found.set(pathname, {
+        path: pathname,
+        project: row.project,
+        engine: row.engine,
+        archivedAtMs: kept ? kept.archived_at * 1_000 : null,
+        originalSize: kept?.original_size ?? row.size,
+        originalMtimeMs: kept?.original_mtime_ms ?? row.mtime_ms,
+        firstUserMessage: first.get(pathname)?.body ?? null,
+      });
+    }
+    return found;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The indexed user and assistant messages of a transcript, in transcript
+ * order, for a conversation whose original is no longer on disk. Read-only:
+ * an absent index or an unknown path answers null and never creates either.
+ */
+export function readArchivedTranscript(pathname: string): (ArchivedTranscript & { truncated: boolean }) | null {
+  const filename = statePath("transcript-search.sqlite");
+  if (!fs.existsSync(filename)) return null;
+  const Database = sqliteDatabase();
+  const db = observeSqlite(new Database(filename, { readonly: true, strict: true }), "transcript-search");
+  try {
+    db.exec("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;");
+    db.exec("BEGIN");
+    try {
+      const file = db.query<{ project: string; engine: TranscriptIndexSource["engine"]; size: number; mtime_ms: number; messages_count: number; indexed_at: number }, [string]>(
+        "SELECT project, engine, size, mtime_ms, messages_count, indexed_at FROM transcript_files WHERE path = ?",
+      ).get(pathname);
+      if (!file) return null;
+      const hasArchive = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_archive'").get());
+      const archive = hasArchive ? db.query<{ original_size: number; original_mtime_ms: number; archived_at: number }, [string]>(
+        "SELECT original_size, original_mtime_ms, archived_at FROM transcript_archive WHERE path = ?",
+      ).get(pathname) : null;
+      const rows = db.query(
+        "SELECT speaker, body, timestamp, line_number FROM transcript_messages WHERE transcript_path = ? ORDER BY message_index DESC",
+      ).values(pathname) as Array<[TranscriptSpeaker, string, number | null, number]>;
+      const messages: ArchivedTranscriptMessage[] = [];
+      let bytes = 0;
+      let truncated = false;
+      for (const [speaker, body, timestamp, lineNumber] of rows) {
+        bytes += Buffer.byteLength(body);
+        if (bytes > ARCHIVED_TRANSCRIPT_MAX_BYTES && messages.length) { truncated = true; break; }
+        messages.push({ speaker, body, timestamp, lineNumber });
+      }
+      messages.reverse();
+      return {
+        path: pathname,
+        project: file.project,
+        engine: file.engine,
+        archivedAtMs: archive ? archive.archived_at * 1_000 : null,
+        originalSize: archive?.original_size ?? file.size,
+        originalMtimeMs: archive?.original_mtime_ms ?? file.mtime_ms,
+        revision: `${file.indexed_at}:${file.messages_count}:${file.size}`,
+        messages,
+        truncated,
+      };
+    } finally {
+      db.exec("COMMIT");
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export async function indexTranscriptSources(
   sources: readonly TranscriptIndexSource[],
   options: TranscriptIndexOptions = {},
@@ -959,8 +1173,15 @@ export async function indexTranscriptSources(
   let filesRead = 0;
   let filesSkipped = 0;
   let messagesIndexed = 0;
+  let archived = 0;
   const failures: TranscriptIndexResult["failures"] = [];
   try {
+    const purged = await applyPurgeRequests(db, options.alsoPurge);
+    /* Archived originals that come back (a restored file, a root that was
+       briefly unreadable) are live again once a pass reads them. */
+    const archivedPaths = performanceSpans.sync("transcript.index", () =>
+      new Set(db.query<{ path: string }, []>("SELECT path FROM transcript_archive").all().map((row) => row.path)));
+    const unarchive = db.query("DELETE FROM transcript_archive WHERE path = ?");
     const identity = performanceSpans.sync("transcript.index", () => db.query<FileIdentityRow, [string]>(
       "SELECT size, mtime_ms, project, engine, messages_count FROM transcript_files WHERE path = ?",
     ));
@@ -988,6 +1209,7 @@ export async function indexTranscriptSources(
           if (current.project !== source.project) {
             performanceSpans.sync("transcript.index", () => updateMetadata.run(source.project, source.engine, source.path));
           }
+          if (archivedPaths.delete(source.path)) performanceSpans.sync("transcript.index", () => unarchive.run(source.path));
           filesSkipped += 1;
           continue;
         }
@@ -1070,7 +1292,9 @@ export async function indexTranscriptSources(
           db.query("DELETE FROM transcript_messages WHERE transcript_path = ? AND message_index >= ?").run(source.path, messageIndex);
           db.query("UPDATE transcript_search_sequence SET last_id = ? WHERE singleton = 1").run(lastId);
           db.query("UPDATE transcript_files SET messages_count = ? WHERE path = ?").run(messageIndex, source.path);
+          if (archivedPaths.has(source.path)) unarchive.run(source.path);
           db.exec("COMMIT");
+          archivedPaths.delete(source.path);
           messagesIndexed += messageIndex - startMessageIndex;
         });
       } catch (error) {
@@ -1088,12 +1312,29 @@ export async function indexTranscriptSources(
         currentPaths: new Set(sources.map((source) => source.path)),
         indexed: db.query<{ path: string }, []>("SELECT path FROM transcript_files").all(),
       }));
+      /* A transcript the inventory no longer lists keeps its rows. It is
+         marked archived only once the original is really gone from disk; one
+         that still exists outside the scan (a backfilled Codex archive) stays
+         as it is. Stats run before the write lock is taken. */
+      const gone: string[] = [];
+      for (const row of indexed) {
+        if (currentPaths.has(row.path) || archivedPaths.has(row.path)) continue;
+        try {
+          await fs.promises.stat(row.path);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT" || code === "ENOTDIR") gone.push(row.path);
+        }
+      }
       performanceSpans.sync("transcript.index", () => db.exec("BEGIN IMMEDIATE"));
       try {
         performanceSpans.sync("transcript.index", () => {
-          for (const row of indexed) {
-            if (!currentPaths.has(row.path)) removeTranscript(db, row.path);
-          }
+          const archivedAt = Math.floor((options.now?.() ?? Date.now()) / 1_000);
+          const mark = db.query(`
+            INSERT OR IGNORE INTO transcript_archive(path, original_size, original_mtime_ms, archived_at)
+            SELECT path, size, mtime_ms, ? FROM transcript_files WHERE path = ?
+          `);
+          for (const pathname of gone) archived += mark.run(archivedAt, pathname).changes;
           db.exec("COMMIT");
         });
       } catch (error) {
@@ -1114,7 +1355,7 @@ export async function indexTranscriptSources(
         }
       }
     }
-    return { filesRead, filesSkipped, messagesIndexed, failures };
+    return { filesRead, filesSkipped, messagesIndexed, failures, archived, purged };
   } finally {
     performanceSpans.sync("transcript.index", () => db.close());
   }
@@ -1359,8 +1600,8 @@ export function readTranscriptActivity(fromSec: number, toSec: number): Transcri
  *
  * A cursor fences later indexed rows before collapse. Unchanged rows survive
  * append/reindex, so new occurrences cannot move an existing group across the
- * cursor. Deleted or edited messages leave the result set; this is not an
- * archive of removed transcript content.
+ * cursor. Edited messages leave the result set. A transcript whose original
+ * left disk keeps its rows (see `transcript_archive`) until a deliberate purge.
  */
 export interface TranscriptSearchOptions {
   query: string;
