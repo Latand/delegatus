@@ -4834,7 +4834,8 @@ test("an explicit retired Codex model is refused before reservation while accept
       ...(receipt.launchProfile.plugins.length ? { plugins: receipt.launchProfile.plugins } : {}),
       parent: null, ["prompt"]: "Continue", images: [],
     });
-    expect([identity("gpt-6.2-sol").current, identity("gpt-6.2-sol").withoutTitle]).toContain(receipt.requestDigest);
+    expect(receipt.requestDigest).not.toBeNull();
+    expect([identity("gpt-6.2-sol").current, identity("gpt-6.2-sol").withoutTitle]).toContain(receipt.requestDigest!);
     const legacyState = store.snapshot();
     // A genuine pre-retirement receipt: the request named the retired model and it ran.
     legacyState.receipts[receipt.launchId]!.launchProfile.model = "gpt-6.1-sol";
