@@ -2,6 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { GET as artifactFrameGET } from "@/app/api/artifact/frame/[...rest]/route";
+import { POST as livePublishRoute } from "@/app/api/live-prototypes/route";
+import { GET as liveReadRoute } from "@/app/api/live-prototypes/[id]/route";
+import { POST as liveOpenRoute } from "@/app/api/live-prototypes/[id]/open/route";
 import { OPERATOR_COOKIE, soloBrowserSession } from "@/lib/agent/operatorSession";
 import { lexicalAllowedRoots, admittedAs } from "@/lib/artifact/localFile";
 import { mintFrameScope, FRAME_SCOPE_TTL_MS } from "@/lib/artifact/frameScope";
@@ -217,6 +220,39 @@ test("member grants stop after member revocation or workspace removal", async ()
   placeProject(store, owner.member, PROJECT, null);
   expect(deleteWorkspace(store, workspaceId)).toBe(true);
   expect((await readFrame(url)).status).toBe(403);
+});
+
+test("the workspace gate resolves each live route to the prototype task's project", async () => {
+  const { prototypeId } = await (await publish()).json();
+  const store = teamStore();
+  const device = { surface: "desktop", browser: "chrome" } as const;
+  const owner = claimInstall(store, "Fixture owner", device);
+  const at = new Date().toISOString();
+  store.insertMember({ id: "m_live_gate", name: "Fixture member", role: "member", status: "active", color: "teal",
+    telegram: null, createdAt: at, createdBy: owner.member.id, revokedAt: null });
+  const cookie = { cookie: `${MEMBER_COOKIE}=${mintSession(store, "m_live_gate", "approval", device).value}` };
+  const context = (id = prototypeId) => ({ params: Promise.resolve({ id }) });
+  const read = () => liveReadRoute(draftRequest(`${endpoint}/${prototypeId}`, "GET", cookie), context());
+  const opened = () => liveOpenRoute(draftRequest(`${endpoint}/${prototypeId}/open`, "POST", cookie), context());
+  // Inline files name paths inside the prototype; the gate must not read them as conversations or cap them at 16 KiB.
+  const large = [...files, { path: "assets/data.js", text: `export const rows = ${JSON.stringify("x".repeat(100_000))};` }];
+  const published = () => livePublishRoute(draftRequest(endpoint, "POST", cookie,
+    { clientRequestId: "member", taskId: TASK_ID, title: "Layout draft", files: large }));
+  for (const response of [await read(), await opened(), await published()]) {
+    expect(response.status).toBe(403);
+    expect((await response.json()).check).toBe("route-target");
+  }
+  const workspaceId = `w_${"e".repeat(32)}`;
+  createWorkspace(store, owner.member, { id: workspaceId, name: "Draft project", projects: [PROJECT] });
+  store.putWorkspaceMember(workspaceId, "m_live_gate", "member", owner.member.id, at);
+  expect((await read()).status).toBe(200);
+  expect((await opened()).status).toBe(200);
+  // Past the gate, the handler still refuses a person: only an agent conversation publishes.
+  const person = await published();
+  expect(person.status).toBe(403);
+  expect(await person.json()).toEqual({ error: "publication requires an identified agent conversation" });
+  const unknown = await liveReadRoute(draftRequest(`${endpoint}/lp_${"0".repeat(32)}`, "GET", cookie), context(`lp_${"0".repeat(32)}`));
+  expect(unknown.status).toBe(403);
 });
 
 test("stored live round passes the strict replica reader with local fields absent", async () => {

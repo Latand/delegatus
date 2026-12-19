@@ -1339,17 +1339,13 @@ test.each([false, true])("none fits clears choices, asks for corrections without
 
 test.each([false, true])("a live round exposes a scoped draft link for every variant (phone: %s)", async phone => {
   phoneLayout = phone;
+  setLocale("en");
   const read = reviewRead();
   const held = read.rounds[0]!;
   held.live = { prototypeId: `lp_${"d".repeat(32)}`, revision: 3 };
   for (const variant of held.variants) variant.frames = [];
-  globalThis.fetch = (async () => Response.json(read)) as unknown as typeof fetch;
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-  await act(async () => { root!.render(<PrototypeReview taskId="task-1" reviewId={null} taskTitle="Layout" onClose={() => {}} />); });
-  await act(async () => { await Promise.resolve(); });
-  const links = [...host.querySelectorAll<HTMLAnchorElement>("a[href^='/api/live-prototypes/']")];
+  await mountReview(read);
+  const links = [...document.querySelectorAll<HTMLAnchorElement>("a[href^='/api/live-prototypes/']")];
   expect(links.map(link => link.getAttribute("href"))).toEqual([1, 2].map(number =>
     `/api/live-prototypes/${held.live!.prototypeId}/open?revision=3&variant=${number}&lang=en`));
   expect(links.every(link => link.rel === "noopener noreferrer" && link.textContent?.includes("no visual critic"))).toBe(true);
