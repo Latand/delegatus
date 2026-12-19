@@ -2832,7 +2832,10 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     await until((next) => next.check.state === "up-to-date");
     expect((await snapshot()).auto?.availability).toBe("hand-managed");
     expect((await postUpdate(post("/update", { key: "rebuild" }))).status).toBe(202);
-    await until((next) => next.update.state === "failed");
+    // The installed revision is still on the tracked branch, behind its tip,
+    // so the rebuild completes; it used to fail as "the remote moved".
+    const rebuilt = await until((next) => next.update.state === "done");
+    expect(rebuilt.update.target).toBe(firstSha);
   });
 
   /** The launcher's side, played by its own request watcher: each request
