@@ -27,7 +27,7 @@ export interface CurationAdmissionPorts {
 export type AdmissionHoldKind = "memoryOff" | "wakesOff" | "curatorOff" | "update" | "deployment";
 /** In the engines position only an import pass of the synced import is admitted (memory-source-switch.md §4.9). */
 export function admissionHold(project: string, ports: CurationAdmissionPorts, pass?: Pick<CuratorPass, "importBatch"> | null): { kind: AdmissionHoldKind; text: string } | null {
-  if (!roleMemoryEnabled() && !syncCurationOpen(pass?.importBatch?.importId)) return { kind: "memoryOff", text: "curation: paused, memory off" };
+  if (!roleMemoryEnabled(project) && !syncCurationOpen(pass?.importBatch?.importId, project)) return { kind: "memoryOff", text: "curation: paused, memory off" };
   const settings = effectiveSeatTickSettings(ports.sources.settings(project), ports.sources.now(), SEAT_TICK_WAKE_INTERVAL_MS);
   if (!settings.enabled) return { kind: "wakesOff", text: "curation: paused, wakes off" };
   if (settings.curation?.enabled === false) return { kind: "curatorOff", text: "curation: paused, curator off" };

@@ -9,8 +9,8 @@ import { memorySource } from "./source";
 import { preferences } from "@/lib/telemetry/store";
 
 /** Receiving public release text does not depend on install-ping consent. */
-export function swarmRulesEnabled(): boolean {
-  try { return roleMemoryEnabled() && preferences().swarmRules; }
+export function swarmRulesEnabled(project?: string | null): boolean {
+  try { return roleMemoryEnabled(project) && preferences().swarmRules; }
   catch { return false; }
 }
 
@@ -42,6 +42,6 @@ export function roleMemorySelectorEnabled(): boolean {
 
 /** Installation choice and the emergency override stop requests and delivery
     together. Existing stores and launch selectors are retained. */
-export function roleMemoryEnabled(): boolean {
-  return roleMemorySelectorEnabled() && memorySource().choice !== "engines";
+export function roleMemoryEnabled(project?: string | null): boolean {
+  return roleMemorySelectorEnabled() && memorySource(project).choice !== "engines";
 }

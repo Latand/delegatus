@@ -511,6 +511,7 @@ export interface ClaudeStreamBrokerHostOptions {
   operatorDecisionForms?: boolean;
   /** No automatic memory: no shared-memory hook and Claude's auto memory off. */
   cleanMemory?: boolean;
+  project?: string | null;
   appendSystemPrompt?: string;
   mcpServers?: string[];
   validateTelegramGrant?: () => void;
@@ -1543,6 +1544,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         settings = applyClaudeSpawnPolicy(options.claudeConfigDir, {
           allowSubagents: options.allowSubagents,
           cleanMemory: options.cleanMemory,
+          project: options.project,
           baseSettingsPath: options.spawnPolicyBaseSettingsPath,
           providerAccount: options.providerAccount,
           publicationEnv: options.env ?? process.env,
@@ -1558,10 +1560,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         "--settings", settings.settingsPath,
         "--strict-mcp-config", "--mcp-config", settings.mcpConfigPath,
       );
-    } else args.push("--settings", JSON.stringify({
-      ...(engineMemoryOff(options) ? { autoMemoryEnabled: false } : {}),
-      env: { ...agentPublicationIdentityEnv(options.env ?? process.env), ...(engineMemoryOff(options) ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
-    }), "--strict-mcp-config");
+    } else {
+      const memoryOff = engineMemoryOff(options);
+      args.push("--settings", JSON.stringify({
+        ...(memoryOff ? { autoMemoryEnabled: false } : {}),
+        env: { ...agentPublicationIdentityEnv(options.env ?? process.env), ...(memoryOff ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
+      }), "--strict-mcp-config");
+    }
     if (options.providerAccount) args.push("--setting-sources", "");
     if (resume) args.push("--resume", sessionId);
     else args.push("--session-id", sessionId);

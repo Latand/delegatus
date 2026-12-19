@@ -13,7 +13,7 @@ function answer(project: string, settings: EffectiveSeatTickSettings, readStatus
     const config = settings.curation ?? effectiveCurationSetting({ curation: settings.curationSetting });
     let live: Run | null = null, lastRun: Run | null = null, nextRunAt: string | null = null, runsError: string | null = null;
     let runsDeferred = deferred;
-    let waitingOn: "off" | "wakes-off" | "memory-off" | "live-run" | "no-rules" | null = !config.enabled ? "off" : !settings.enabled ? "wakes-off" : !roleMemoryEnabled() ? "memory-off" : null;
+    let waitingOn: "off" | "wakes-off" | "memory-off" | "live-run" | "no-rules" | null = !config.enabled ? "off" : !settings.enabled ? "wakes-off" : !roleMemoryEnabled(project) ? "memory-off" : null;
     try {
       const runs = readRuns();
       runsDeferred = !!runs.lastDeferred;

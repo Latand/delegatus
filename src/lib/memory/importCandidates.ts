@@ -1,17 +1,24 @@
 import { createHash } from "node:crypto";
 import type { ImportCandidate, ImportManifestFile, ImportOccurrence, ImportWriter } from "./importTypes";
 import { parseMemory } from "./parsers";
+import { projectAliasResolver } from "@/lib/projects/aliases";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const unknown: ImportWriter = { kind: "unknown", roleId: null };
 export function importOccurrenceId(file: Pick<ImportManifestFile, "engine" | "home" | "file" | "sha256" | "kind">, anchor?: string) {
   return `o_${hash(`${file.engine}\0${file.home}\0${file.file}\0${file.sha256}${file.kind === "codex_summary" ? `\0${anchor ?? ""}` : ""}`).slice(0, 16)}`;
 }
-export function importOccurrenceIds(file: ImportManifestFile, text: string) {
+export function importOccurrenceIds(file: ImportManifestFile, text: string, project?: string) {
   if (file.kind === "claude_topic") return [importOccurrenceId(file)];
-  if (file.kind === "codex_summary") return [...new Set(parseMemory({ engine: "codex", path: file.file, sourceKind: "codex_summary" }, text)
+  if (file.kind === "codex_summary") return [...new Set(summaryEntries(file, text, project)
     .map(bullet => importOccurrenceId(file, bullet.anchor)))];
   return [];
+}
+function summaryEntries(file: ImportManifestFile, text: string, project?: string) {
+  const entries = parseMemory({ engine: "codex", path: file.file, sourceKind: "codex_summary" }, text);
+  if (!project) return entries;
+  const canonical = projectAliasResolver();
+  return entries.filter(bullet => bullet.project && canonical(bullet.project) === project).map(bullet => ({ ...bullet, project }));
 }
 export function topicMetadata(text: string) {
   const front = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
@@ -41,7 +48,7 @@ function parts(text: string): { body: string; bytes: [number, number] }[] {
 
 export class ImportCandidates {
   private groups = new Map<string, ImportCandidate[]>();
-  constructor(private importId: string) {}
+  constructor(private importId: string, private project?: string) {}
 
   add(file: ImportManifestFile, text: string, writer = unknown) {
     const topic = topicMetadata(text);
@@ -50,7 +57,7 @@ export class ImportCandidates {
       type: file.engine === "codex" ? "summary" : topic.type, writtenAt: topic.modified && Number.isFinite(Date.parse(topic.modified)) ? topic.modified : file.modifiedAt, writer, project: file.project };
     if (file.kind === "claude_topic") this.group(file, occurrence, "topic", topic.title ?? file.file.split(/[\\/]/).at(-1)!, text, topic.normalized);
     if (file.kind === "codex_summary") {
-      for (const bullet of parseMemory({ engine: "codex", path: file.file, sourceKind: "codex_summary" }, text)) {
+      for (const bullet of summaryEntries(file, text, this.project)) {
         this.group({ ...file, project: bullet.project ?? null }, { ...occurrence, id: occurrenceId(bullet.anchor), project: bullet.project ?? null }, bullet.anchor, bullet.title, bullet.body, bullet.body.trim().replace(/\s+/gu, " "));
       }
     }
@@ -70,7 +77,7 @@ export class ImportCandidates {
     const split = parts(body);
     const id = (index: number) => `c_${hash(`${this.importId}\0${identity}\0${index}`).slice(0, 16)}`;
     const project = occurrence.project, writer = occurrence.writer;
-    const scope = occurrence.type === "user" || !project ? "machine"
+    const scope = (!this.project && occurrence.type === "user") || !project ? "machine"
       : writer.kind === "seat" ? `role:${project}:orchestrator` : writer.kind === "stage" && writer.roleId ? `role:${project}:${writer.roleId}` : `project:${project}`;
     this.groups.set(identity, split.map((part, index) => ({ kind: "candidate", id: id(index), importId: this.importId, engine: file.engine, store: file.engine === "claude" ? "claude_topic" : "codex_summary", group: id(0), part: { index, of: split.length, bytes: part.bytes }, contentSha256, linked: [], occurrences: [occurrence], anchor, loadedAtStart: file.loadedAtStart, suggestedScope: scope, title, body: part.body, dispositions: [] })));
   }

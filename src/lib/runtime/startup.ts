@@ -22,6 +22,7 @@ import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisi
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
+import { memoryLaunchProject } from "@/lib/memory/source";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import fs from "node:fs";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
@@ -3157,6 +3158,7 @@ export async function claudeStartupHostOptions(
   agentRole?: string | null,
   identity?: ReturnType<typeof memoryStartIdentity>,
   tempOwner?: Parameters<typeof materializeOwnedStructuredHostAccess>[3],
+  project = memoryLaunchProject(entry.launchProfile?.project ?? entry.launchProfile?.learnedRules?.project, entry.cwd),
 ) {
   const access = await materializeOwnedStructuredHostAccess(
     structuredHostAccessPolicy(entry.launchProfile),
@@ -3178,7 +3180,8 @@ export async function claudeStartupHostOptions(
     allowSubagents: entry.launchProfile?.allowSubagents ?? false,
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, entry.artifactPath),
     cleanMemory: entry.launchProfile?.cleanMemory === true,
-    appendSystemPrompt: await learnedRulesForLaunchProfile(entry.launchProfile, identity ? { engine: "claude", ...identity, cwd: entry.cwd, home: owner?.home, env: access.env, claudeSettingsPath: launchPaths?.spawnPolicyBaseSettingsPath, providerAccount: Boolean(owner?.claudeProvider) } : undefined, receipt => { memoryDelivery = receipt; }),
+    project,
+    appendSystemPrompt: await learnedRulesForLaunchProfile(entry.launchProfile, identity ? { engine: "claude", ...identity, cwd: entry.cwd, project, home: owner?.home, env: access.env, claudeSettingsPath: launchPaths?.spawnPolicyBaseSettingsPath, providerAccount: Boolean(owner?.claudeProvider) } : undefined, receipt => { memoryDelivery = receipt; }),
     memoryDelivery,
     mcpServers: entry.launchProfile?.mcpServers ?? ["viewer"],
     mcpStatePath: launchPaths?.mcpStatePath,
@@ -4239,7 +4242,8 @@ async function adoptStructuredHostsPass(
           capability,
           () => tempOwnerForConversation(registry, conversation.id, sessionKeyId(entry.key), stageEnvironment.LLV_STAGE_GIT_RECEIPT),
         );
-        const nativeMemoryEnabled = await codexNativeMemoryEnabled(owner?.home, launchProfile?.allowSubagents ?? false, launchProfile?.cleanMemory === true);
+        const project = memoryLaunchProject(memoryProject ?? launchProfile?.learnedRules?.project, entry.cwd);
+        const nativeMemoryEnabled = await codexNativeMemoryEnabled(owner?.home, launchProfile?.allowSubagents ?? false, launchProfile?.cleanMemory === true, project);
         let memoryDelivery: MemoryDeliveryReceipt | undefined;
         const options = {
           cwd: entry.cwd,
@@ -4254,8 +4258,9 @@ async function adoptStructuredHostsPass(
           cleanMemory: launchProfile?.cleanMemory === true,
           omitSkillsInstructions,
           nativeMemoryEnabled,
+          project,
           ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
-          developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
+          developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, project, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
           validateTelegramGrant: startupTelegramGrantCheck(registry, entry),
@@ -4325,6 +4330,7 @@ async function adoptStructuredHostsPass(
             registry.conversationForPath(entry.artifactPath)?.agentRole,
             memoryStartIdentity(registry, conversation.id),
             () => tempOwnerForConversation(registry, conversation.id, sessionKeyId(entry.key), guard.LLV_STAGE_GIT_RECEIPT),
+            memoryLaunchProject(memoryProject ?? launchProfile?.learnedRules?.project, entry.cwd),
           ),
           validateTelegramGrant: startupTelegramGrantCheck(registry, entry),
         };

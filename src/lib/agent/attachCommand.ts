@@ -74,6 +74,7 @@ export interface AttachLaunchProfile {
   permissionMode?: string | null;
   sandbox?: "full" | "restricted" | null;
   cwd?: string | null;
+  project?: string | null;
   model?: string | null;
   effort?: string | null;
   serviceTier?: string | null;
@@ -94,6 +95,7 @@ export interface AttachResolverDeps {
       raw entry produced `cd '$HOME'` — where `--resume <id>` cannot find the
       session — plus a `--model` the operator had already moved away from. */
   launchProfileForPath?: (path: string) => AttachLaunchProfile | null | undefined;
+  ownedProjectForPath?: (path: string) => string | null | undefined;
   allowSubagentsForPath?: (path: string) => boolean | undefined;
   mcpServersForPath?: (path: string) => readonly string[] | undefined;
 }
@@ -141,6 +143,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
     allowSubagents: profile?.allowSubagents ?? deps.allowSubagentsForPath?.(target.entry.path),
     mcpServers: profile?.mcpServers ?? deps.mcpServersForPath?.(target.entry.path),
     cwd: effectiveCwd,
+    project: deps.ownedProjectForPath?.(target.entry.path) ?? target.entry.projectOwnership?.project ?? profile?.project,
     /* Recorded ownership decides which account home the pasted command runs
        under: inside the shared transcript store the path names none (#935). */
     accountId,
@@ -165,6 +168,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
 export interface LaunchAttachReceipt {
   engine: AgentEngine;
   cwd: string;
+  project?: string | null;
   accountId: string | null;
   agentRole?: string | null;
   key: { engine: AgentEngine; sessionId: string } | null;
@@ -230,6 +234,7 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
     /* Re-apply the launch's recorded MCP allowlist (PR #610) so the resumed
        command enforces the same server scope the launch ran under. */
     mcpServers: receipt.launchProfile.mcpServers,
+    project: receipt.project,
     /* Destined for the operator's own shell, same as the path flow above. */
     hostTerminal: true,
   });

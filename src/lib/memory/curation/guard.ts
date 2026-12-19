@@ -40,9 +40,10 @@ export function curatorOwnerOf(conversationId: string | null, snapshot: Snapshot
 
 /** Admission can precede the launch HTTP response. Bind only its exact receipt. */
 export function curatorCallerOf(conversationId: string | null, snapshot: Snapshot) {
-  if (!conversationId || !roleMemoryEnabled() && !curatableImportId()) throw new RoleMemoryRefusal("CURATE_CALLER", "only the live curator conversation may curate rules");
+  if (!conversationId) throw new RoleMemoryRefusal("CURATE_CALLER", "only the live curator conversation may curate rules");
   const pass = curatorOwnerOf(conversationId, snapshot);
   // The engines position keeps an import pass of the synced import alone (memory-source-switch.md §4.9).
-  if (!roleMemoryEnabled() && !syncCurationOpen(pass.importBatch?.importId)) throw new RoleMemoryRefusal("CURATE_CALLER", "only the live curator conversation may curate rules");
+  if ((pass.importBatch && curatableImportId(pass.project) !== pass.importBatch.importId)
+    || (!roleMemoryEnabled(pass.project) && !syncCurationOpen(pass.importBatch?.importId, pass.project))) throw new RoleMemoryRefusal("CURATE_CALLER", "only the live curator conversation may curate rules");
   return pass;
 }

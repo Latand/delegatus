@@ -13,7 +13,7 @@ import { leftRuleCount, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageC
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
-import { recordDecisionEvidenceRead, type CuratorPass } from "./store";
+import { projectOnlyCuration, recordDecisionEvidenceRead, type CuratorPass } from "./store";
 import { readabilityHint } from "./readability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
@@ -23,7 +23,7 @@ function isPendingCorrection(rule: RuleView): boolean {
 }
 
 function decisionPage(pass: CuratorPass, cursor?: string) {
-  const refs = roleMemoryEnabled() ? pass.decisionEvidence ?? [] : [];
+  const refs = roleMemoryEnabled(pass.project) && !projectOnlyCuration(pass) ? pass.decisionEvidence ?? [] : [];
   let offset = 0;
   if (cursor) {
     const match = /^(curate_[a-f0-9]{24}):(\d{1,2})$/.exec(cursor);
@@ -64,15 +64,17 @@ async function readRuleCuration(pass: CuratorPass, scope?: string, cursor?: stri
   const project = canonicalProject(scope && scopeProject(canonicalScope(scope)) || pass.project);
   if (scope) pipelineSelectionSource();
   const attempts = scope ? await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines","pipelines_archive"] }) : {};
-  const scopes = [...new Set(pass.scopes.map(canonicalScope))];
-  const view = await projectViewAsync(project, now);
+  const projectOnly = projectOnlyCuration(pass);
+  const scopes = [...new Set(pass.scopes.map(canonicalScope))].filter(key => !projectOnly || scopeProject(key) === canonicalProject(pass.project));
+  if (scope && !scopes.includes(canonicalScope(scope))) throw new RoleMemoryRefusal("CURATE_SCOPE", "scope does not belong to this pass");
+  const view = await projectViewAsync(project, now, projectOnly);
   const correctionCounts = new Map(view.scopes.map(s => [s.scope, s.active.filter(isPendingCorrection).length + s.left.filter(isPendingCorrection).length]));
   const corrections = (key: string) => correctionCounts.get(key) ?? 0;
   if (!scope) return { pass: pass.id,
-    ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
+    ...(!projectOnly && pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
       decisionRecoveryPairs: legacyDecisionPairs.filter(pair => pass.decisionRecoveryCopies!.includes(pair.copy)) } : {}),
-    ...(pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
-    ...(roleMemoryEnabled() && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
+    ...(!projectOnly && pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
+    ...(!projectOnly && roleMemoryEnabled(pass.project) && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
     ...(pass.importBatch ? { import: { candidates: pass.importBatch.candidates.length, scope: "imports" } } : {}), scopes: scopes.slice().sort((a, b) => Number(corrections(b) > 0) - Number(corrections(a) > 0)).map(key => {
     const held = view.scopes.find(s => s.scope === key);
     const row = !held ? roleMemoryCollection()?.get(`s:${key}`) : null;
@@ -114,7 +116,7 @@ async function readRuleCuration(pass: CuratorPass, scope?: string, cursor?: stri
     if (hint) entry.readabilityHint = hint;
   }
   const meta = { pass: pass.id, scope: resolvedScope, revision, chars: rules?.chars ?? scopeChars([]), bound: ROLE_MEMORY_BOUND, attempts, scaffold,
-    ...(swarmRulesEnabled() ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
+    ...(swarmRulesEnabled(pass.project) ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
   const page: Record<string, unknown>[] = [];
   let bytes = Buffer.byteLength(JSON.stringify(meta)) + 512;
   while (offset + page.length < entries.length) {

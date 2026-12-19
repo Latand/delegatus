@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { derivedWindows, parseArgs } from "./memory-weekly-metrics";
+import { projectMemoryTrialPath } from "../src/lib/memory/source";
 
 /* The script end to end, as its own process, on a fixture state directory:
    it reads VACUUM INTO copies, leaves the sources byte for byte unchanged and
@@ -42,7 +43,12 @@ function fixture(name: string, options: { engineMemoryInFirstWeek: boolean; ledg
     else {
       ledger.exec("CREATE TABLE deliveries (sequence INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)");
       // The oldest kept start precedes every window, so the ledger answers for all of them.
-      ledger.query("INSERT INTO deliveries(body) VALUES (?)").run(JSON.stringify({ at: "2026-09-30T00:00:00.000Z", engineMemory: [] }));
+      const putDelivery = ledger.query("INSERT INTO deliveries(body) VALUES (?)");
+      putDelivery.run(JSON.stringify({ at: "2026-09-30T00:00:00.000Z", project: "B", engineMemory: [] }));
+      for (const pipeline of pipelines) for (const run of pipeline.runs) for (const attempt of run.attempts) {
+        putDelivery.run(JSON.stringify({ at: attempt.startedAt, confirmed: true, project: pipeline.project,
+          attempt: { pipelineId: pipeline.id, stageId: run.stageId, attempt: attempt.n }, engineMemory: [] }));
+      }
       ledger.query("INSERT INTO deliveries(body) VALUES (?)").run(JSON.stringify({ at: at(DRAINED, 3), engineMemory: options.engineMemoryInFirstWeek ? [{ kind: "codex-summary", hash: "h", bytes: 1, loadedBytes: 1 }] : [] }));
     }
     ledger.close();
@@ -88,6 +94,43 @@ test("explicit windows on a fixture with no engine memory count the first week",
   expect(report.windows[0].valid).toBe(true);
   // A clear rise with no corroborating metric asks for one more valid week.
   expect(report.decision).toMatchObject({ outcome: "extend", usedWindows: [0] });
+});
+
+test("the project command reads its own trial record and excludes the other project's work", async () => {
+  const dir = fixture("project-trial", { engineMemoryInFirstWeek: false });
+  const file = projectMemoryTrialPath(dir, "A");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const installation = fs.readFileSync(path.join(dir, "memory-source.json"), "utf8");
+  fs.writeFileSync(file, JSON.stringify({ project: "A", source: JSON.parse(installation), previous: null, startedBy: "operator" }));
+  const db = new Database(path.join(dir, "state.sqlite"));
+  try {
+    const foreign = { ...lane("foreign", at(DRAINED, 1), "fail"), project: "B" };
+    db.run("INSERT INTO state_rows(collection,row_key,value_json) VALUES (?,?,?)", ["pipelines", foreign.id, JSON.stringify(foreign)]);
+  } finally { db.close(); }
+  const flags = ["--state-dir", dir, "--now", at(DRAINED, 360)];
+  const unscoped = await runScript(flags);
+  expect(unscoped.code).toBe(0);
+  expect(JSON.parse(unscoped.stdout).windows[0].load.byProject).toEqual({ A: 20, B: 2 });
+  const scoped = await runScript([...flags, "--project", "A"]);
+  expect(scoped.stderr).toBe("");
+  expect(scoped.code).toBe(0);
+  const report = JSON.parse(scoped.stdout);
+  expect(report.project).toBe("A");
+  expect(report.windows).toHaveLength(1);
+  expect(report.windows[0]).toMatchObject({ valid: true, failedReview: { reviewed: 10 }, load: { byProject: { A: 20 } } });
+  const ledger = new Database(path.join(dir, "role-memory", "delivery.sqlite"));
+  try {
+    ledger.run("DELETE FROM deliveries WHERE json_extract(body, '$.attempt.pipelineId') = ?", ["week1-0"]);
+  } finally { ledger.close(); }
+  const uncovered = await runScript([...flags, "--project", "A"]);
+  expect(uncovered.code).toBe(0);
+  expect(JSON.parse(uncovered.stdout)).toMatchObject({
+    windows: [{ valid: false, unverified: ["delivery-ledger-incomplete"] }],
+    decision: { outcome: "pending", usedWindows: [] },
+  });
+  const foreign = await runScript([...flags, "--project", "B"]);
+  expect(foreign.code).toBe(2);
+  expect(foreign.stderr).toContain("project has no recorded trial");
 });
 
 test("bad arguments exit 2 with a reason and leave no copy behind", async () => {

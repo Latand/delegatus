@@ -9,12 +9,11 @@ import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { effectiveCurationSetting } from "@/lib/monitor/seatTickSettings";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { roleMemoryEnabled } from "../settings";
-import { curatableImportId } from "../importSync";
 import { selectImportBatch } from "../importCuration";
 import { withSystemRunTask } from "@/lib/tasks/systemRun";
 import { curatorBrief } from "./brief";
 import { admissionHeld, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
-import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, projectOnlyCuration, type CuratorPass } from "./store";
 import { outsideSeatTickWork } from "@/lib/monitor/seatTickWork";
 
 const LAUNCH_GRACE_MS = 15 * 60_000;
@@ -102,7 +101,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
       ? { engine, model: defaultModelFor(engine), effort: "high" } : {};
     // Freeze the fallback with the attempt so recovery keeps its launch identity.
     pass = patchPass(pass.id, { state: "launching", admittedHost: host.custody, launchBody: {
-      role: "curator", roleParams: {}, ...runtime, prompt: curatorBrief(pass.project),
+      role: "curator", roleParams: {}, ...runtime, prompt: curatorBrief(pass.project, projectOnlyCuration(pass)),
       project: pass.project, cwd: pass.repoDir, title: "Role memory curation", clientAttemptId: pass.id,
       mcpServers: ["viewer"], notifyLauncher: false,
     } })!;
@@ -160,9 +159,6 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
 export async function launchCurationIfDue(input: SeatTickCheckInput, ports: CurationPorts): Promise<string | null> {
   const sweepIsCurrent = input.sweepIsCurrent ?? (() => true);
   if (!sweepIsCurrent()) return null;
-  // The engines position admits import passes of the synced import only (§4.9).
-  const importOnly = !roleMemoryEnabled();
-  if (importOnly && !curatableImportId()) return "curation: paused, memory off";
   if (!input.settings.enabled) return "curation: paused, wakes off";
   const eligible: { project: string; wakeAt: number; batch: ReturnType<typeof selectImportBatch> }[] = [];
   let reason = "no designated seat", quietEligible = false, nothingToImport = false;
@@ -177,8 +173,8 @@ export async function launchCurationIfDue(input: SeatTickCheckInput, ports: Cura
     if (!status.active) continue;
     // The engines position hosts only a project with a pending import batch, so a
     // project due for ordinary curation never stands in front of one (§4.9).
-    const batch = importOnly ? selectImportBatch(project) : null;
-    if (importOnly && !batch) { nothingToImport = true; continue; }
+    const batch = selectImportBatch(project);
+    if (!roleMemoryEnabled(project) && !batch) { nothingToImport = true; continue; }
     if (!status.due) { quietEligible = true; continue; }
     eligible.push({ project, wakeAt: host.wakeAt, batch });
   }
@@ -190,7 +186,7 @@ export async function launchCurationIfDue(input: SeatTickCheckInput, ports: Cura
   const seat = ports.sources.seatFor(project).active;
   const conversation = seat?.conversationId ? ports.sources.registry().conversation(seat.conversationId as `conversation_${string}`) : null;
   const repoDir = repoDirForProject(project, ports.sources) ?? conversation?.generations.at(-1)?.launchProfile.cwd ?? null;
-  const pass = claimPass({ project, repoDir, now: ports.sources.now(), setting: effectiveCurationSetting(ports.sources.settings(project)), importOnly });
+  const pass = claimPass({ project, repoDir, now: ports.sources.now(), setting: effectiveCurationSetting(ports.sources.settings(project)), importOnly: !roleMemoryEnabled(project) });
   return pass ? launch(pass, ports, sweepIsCurrent) : null;
 }
 export function productionCurationController(sources: SeatTickSources, overrides: Omit<CurationPorts, "sources"> = {}): CurationController {

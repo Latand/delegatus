@@ -10,6 +10,7 @@ import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
 import { roleMemoryEnabled } from "./settings";
+import { memoryLaunchProject } from "./source";
 import { applyOperatorMemorySelector, operatorMemoryEnabled } from "./operatorMemory";
 import { memorySelection, prepareRoleSelection, selectionCandidate, frozenSelection, selectedSnapshot, legacySelectionBypass } from "./roleSelection";
 import { MEMORY_SELECTION_DEADLINE_MS, selectRoleMemory } from "./roleSelect";
@@ -58,18 +59,19 @@ export function memoryStartIdentity(registry: AgentRegistry, conversationId: str
  * A ledger refusal stops a start: a successfully started attempt must have evidence. */
 export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
   const block = await launchMemory(profile, start, onPrepared);
-  if (profile?.learnedRules?.roleId !== "legatus" || profile.cleanMemory || !roleMemoryEnabled()) return block;
+  if (profile?.learnedRules?.roleId !== "legatus" || profile.cleanMemory || !roleMemoryEnabled(profile.learnedRules.project)) return block;
   const guidance = "For each form, search_memory with the form's project and subject. Decide each form using your judgment. If a remembered rule guided the choice, cite at most one active rule you received or opened and keep the reason to one line.";
   return [block, guidance].filter(Boolean).join("\n\n");
 }
 
 async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
   const marker = profile?.learnedRules;
+  if (start) start = { ...start, project: memoryLaunchProject(start.project ?? marker?.project, start.cwd) };
   const clean = profile?.cleanMemory === true;
   const select = () => {
-    if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return undefined;
+    if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled(marker.project)) return undefined;
     // An operator selector reads rules only while the engines' memory is off.
-    if (marker.reader === "operator" && !operatorMemoryEnabled()) return undefined;
+    if (marker.reader === "operator" && !operatorMemoryEnabled(marker.project)) return undefined;
     try { return learnedRulesSnapshot(marker.project, marker.roleId, LEARNED_RULES_MAX_BYTES, marker.reader === "operator" ? "operator" : undefined); }
     catch (error) {
       if (stateLockDeferral(error)) throw error;
@@ -83,21 +85,21 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     onPrepared?.(receipt);
     return block;
   };
-  if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(select) : select()?.block;
+  if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled(marker.project)) return start ? record(select) : select()?.block;
   if (!start?.attempt) {
     const snapshot = await waitForStateLock("memory.selection-snapshot", select);
     if (!snapshot) return start ? record(select) : undefined;
-    const selection = await selectRoleMemory(snapshot.candidates, [marker.roleId, profile?.title, profile?.goal?.objective].filter(Boolean).join("\n"));
-    const projected = selectedSnapshot(snapshot, selection, marker.reader);
+    const selection = await selectRoleMemory(snapshot.candidates, [marker.roleId, profile?.title, profile?.goal?.objective].filter(Boolean).join("\n"), { project: marker.project });
+    const projected = selectedSnapshot(snapshot, selection, marker.reader, marker.project);
     const delivery = () => {
-      if (!roleMemoryEnabled() || (marker.reader === "operator" && !operatorMemoryEnabled())) return undefined;
+      if (!roleMemoryEnabled(marker.project) || (marker.reader === "operator" && !operatorMemoryEnabled(marker.project))) return undefined;
       // Decisions can take long enough for the operator to withdraw a rule.
       // Re-read the current scoped view under delivery admission, then retain
       // only the exact selected text that is still eligible for this launch.
       const current = learnedRulesSnapshot(marker.project, marker.roleId, LEARNED_RULES_MAX_BYTES, marker.reader === "operator" ? "operator" : undefined);
       const eligible = new Set(current.candidates.flatMap(scope => scope.rules.map(rule => `${rule.id}:${hashRule(rule.rule)}`)));
       const survivingIds = new Set([...projected.rules].filter(rule => eligible.has(`${rule.id}:${rule.hash}`)).map(rule => rule.id));
-      const validated = selectedSnapshot(current, { ...selection, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)) }, marker.reader);
+      const validated = selectedSnapshot(current, { ...selection, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)) }, marker.reader, marker.project);
       return { ...validated, reason: selection.reason, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)), evidence: selection.evidence };
     };
     return start ? record(delivery) : delivery()?.block;
@@ -117,26 +119,26 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
       const stage = pipeline?.stages.find(stage => stage.id === start.attempt!.stageId);
       const brief = [pipeline?.task?.slice(0, 2000), pipeline?.spec?.slice(0, 8000), stage?.prompt?.slice(0, 3000)].filter(Boolean).join("\n");
       const preparationMs = Math.max(0, performance.now() - started);
-      const selection = await selectRoleMemory(snapshot.candidates, brief, { timeoutMs: Math.max(0, deadline - performance.now()) });
+      const selection = await selectRoleMemory(snapshot.candidates, brief, { project: marker.project, timeoutMs: Math.max(0, deadline - performance.now()) });
       if (selection.evidence) {
         selection.evidence.timings.unshift(["brief", preparationMs]);
         selection.evidence.latencyMs += preparationMs;
       }
-      const projected = selectedSnapshot(snapshot, selection, marker.reader);
+      const projected = selectedSnapshot(snapshot, selection, marker.reader, marker.project);
       Object.assign(candidate, selection, { block: projected.block, entries: projected.entries, scores: projected.scores, mode: selection.selector, shadow: false });
     } catch {
       const elapsed = Math.max(0, performance.now() - started);
       const evidence = emptySelectionEvidence("brief", elapsed);
       evidence.timings.push(["brief", elapsed]);
-      const fallback = await selectRoleMemory(snapshot.candidates, marker.roleId ?? "agent", { apiKey: null, timeoutMs: Math.max(0, MEMORY_SELECTION_DEADLINE_MS - elapsed) });
-      const projected = selectedSnapshot(snapshot, fallback, marker.reader);
+      const fallback = await selectRoleMemory(snapshot.candidates, marker.roleId ?? "agent", { project: marker.project, apiKey: null, timeoutMs: Math.max(0, MEMORY_SELECTION_DEADLINE_MS - elapsed) });
+      const projected = selectedSnapshot(snapshot, fallback, marker.reader, marker.project);
       Object.assign(candidate, fallback, { block: projected.block, entries: projected.entries, scores: projected.scores, mode: fallback.selector, shadow: false,
         reason: `${elapsed >= MEMORY_SELECTION_DEADLINE_MS ? "brief-timeout" : "brief-error"},${fallback.reason}`, evidence });
     }
   }
   return record(() => {
-    if (!roleMemoryEnabled()) return undefined;
-    return frozenSelection(candidate, snapshot);
+    if (!roleMemoryEnabled(marker.project)) return undefined;
+    return frozenSelection(candidate, snapshot, marker.project);
   });
 }
 

@@ -170,7 +170,9 @@ function SectionBody({ section, sub, go, back, phone, project, keysFocus }: {
     case "memory": return (
       <div data-header-menu-page="memory" className="pt-2 settings-sheet:pt-0">
         {project ? <MemoryPanel size={size} /> : null}
-        <div data-settings-unit=""><MemorySourceRow phone={phone} /></div>
+        <div data-settings-unit="">
+          {project ? <MemorySourceRow project={project} phone={phone} /> : <p className="px-5 py-2 text-ui text-muted">{t("memorySource.chooseProject")}</p>}
+        </div>
       </div>
     );
     case "keys":

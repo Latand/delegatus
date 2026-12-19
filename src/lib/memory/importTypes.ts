@@ -8,6 +8,7 @@ export function validateImportId(id: string): void {
 export interface ImportRoots { claudeHomes: readonly string[]; codexHomes: readonly string[] }
 export interface ImportRequest {
   importId: string;
+  project?: string;
   previous: MemorySourceFile | null;
   /** Explicit roots are for fixture homes and operator tools; the job discovers managed homes otherwise. */
   roots?: ImportRoots;
@@ -55,6 +56,7 @@ export interface ImportCandidate {
 export interface ImportRecord {
   kind: "import";
   id: string;
+  project?: string;
   state: "copying" | "ready" | "failed";
   at: string;
   previous: MemorySourceFile | null;
@@ -104,6 +106,7 @@ export interface ImportManifestFile {
 export interface ImportManifest {
   schemaVersion: 1;
   importId: string;
+  project?: string;
   createdAt: string;
   files: ImportManifestFile[];
 }

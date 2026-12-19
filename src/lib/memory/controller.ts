@@ -156,7 +156,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     if (!Number.isFinite(remaining) || remaining <= 0) { reason = "timeout"; return ""; }
     if (request.signal.aborted) { reason = "cancelled"; return ""; }
     if (!viewerReleaseOwnsTraffic()) { reason = "notOwner"; return ""; }
-    if (engineMemoryOff()) { reason = "memorySource"; return ""; }
+    if (engineMemoryOff({ project })) { reason = "memorySource"; return ""; }
     if (!sharedMemoryEnabled(project)) { reason = "projectOff"; return ""; }
     const resolution = resolveService("memory");
     const key = resolution.apiKey;
@@ -174,8 +174,8 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     return await injectMemory({ prompt, origin, engine: engine, project, conversation: conversationId, requestId, context }, {
       deadline, signal: request.signal, provider: resolution.effective,
       activity: event => { try { index.recordInjectionActivity(event); if (event === "noMatches") index.recordUnmatchedTurn(conversationId, requestId); } catch { /* optional ledger */ } },
-      enabled: () => !engineMemoryOff() && sharedMemoryEnabled(project), ownsTraffic: () => viewerReleaseOwnsTraffic(),
-      reason: value => { reason = value === "projectOff" && engineMemoryOff() ? "memorySource" : value === "noCandidates" && candidateReason ? candidateReason : value; },
+      enabled: () => !engineMemoryOff({ project }) && sharedMemoryEnabled(project), ownsTraffic: () => viewerReleaseOwnsTraffic(),
+      reason: value => { reason = value === "projectOff" && engineMemoryOff({ project }) ? "memorySource" : value === "noCandidates" && candidateReason ? candidateReason : value; },
       candidates: deadline => index.injectionCandidates(recallQuery, project, engine, conversationId, deadline, { cwd, reason: value => { candidateReason = value; } }),
       reserve: ceiling => {
         mutateOperatorAsks(file => {

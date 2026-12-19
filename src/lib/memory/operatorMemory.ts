@@ -26,15 +26,15 @@ export function operatorRootConversation(input: OperatorRootEvidence): boolean {
 }
 
 /** The selector is set and re-derived only while the engines' own memory is off. */
-export function operatorMemoryEnabled(): boolean {
-  return engineMemoryOff();
+export function operatorMemoryEnabled(project?: string | null): boolean {
+  return engineMemoryOff({ project });
 }
 
 /** Add or retire the operator's text-free selector on a profile, in place.
     Only a selector this function owns (reader "operator") is ever retired. */
 export function applyOperatorMemorySelector(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules">, project: string | null | undefined, operatorRoot: boolean): void {
   const owned = profile.learnedRules?.reader === "operator";
-  const wanted = operatorRoot && !profile.cleanMemory && !!project && project !== "*" && operatorMemoryEnabled();
+  const wanted = operatorRoot && !profile.cleanMemory && !!project && project !== "*" && operatorMemoryEnabled(project);
   if (wanted && (!profile.learnedRules || owned)) profile.learnedRules = { project: project!, roleId: null, reader: "operator" };
   else if (!wanted && owned) delete profile.learnedRules;
 }
