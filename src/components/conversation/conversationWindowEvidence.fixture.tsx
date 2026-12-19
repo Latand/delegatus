@@ -1942,8 +1942,21 @@ function UnconfirmedDeliveryFixture() {
   const [delivered, setDelivered] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
   const scroller = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  /* The conversation opens at its newest row and follows it while the
+     reader stays there, as the feed does: the unconfirmed rows arrive a
+     render after the history. */
   useLayoutEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+    const box = scroller.current, inner = content.current;
+    if (!box || !inner) return;
+    let atTail = true;
+    const onScroll = () => { atTail = box.scrollHeight - box.scrollTop - box.clientHeight < 4; };
+    const follow = () => { if (atTail) box.scrollTop = box.scrollHeight; };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(inner);
+    box.addEventListener("scroll", onScroll, { passive: true });
+    return () => { observer.disconnect(); box.removeEventListener("scroll", onScroll); };
   }, []);
   const settle = (receipt: RuntimeReceipt, next: Partial<RuntimeReceipt>) =>
     setReceipts((current) => current.map((candidate) => candidate.operationId === receipt.operationId
@@ -1954,7 +1967,7 @@ function UnconfirmedDeliveryFixture() {
   return (
     <div data-evidence-case="unconfirmed-delivery" data-owed={owed} className="flex h-dvh min-h-0 flex-col bg-canvas text-primary">
       <div ref={scroller} data-log-feed-scroller="" className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className={`mx-auto w-full ${isMobile ? "px-3 py-2" : "max-w-[60rem] px-6 py-4"}`}>
+        <div ref={content} className={`mx-auto w-full ${isMobile ? "px-3 py-2" : "max-w-[60rem] px-6 py-4"}`}>
           {history.map((row, index) => (
             <div key={index} data-feed-key={`history-${index}`} data-feed-kind={row.kind} data-own-message={row.kind === "user" ? "" : undefined}>
               <FeedItem item={row.kind === "prose"

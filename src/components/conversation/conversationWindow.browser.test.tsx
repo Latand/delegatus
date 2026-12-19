@@ -8199,10 +8199,15 @@ describe("operator delivery evidence", () => {
           measurements.push({ width, theme, lang, reading });
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
           expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
-          expect(await page.locator("[data-outbox-operation-retry]").count()).toBe(1);
           for (const index of [0, 2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
           const triggers = page.locator("[data-user-bubble] [data-operator-delivery] > button");
           expect(await triggers.count()).toBe(4);
+          expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
+          /* The proven failure offers its one retry in its menu (the sheet on a phone). */
+          await triggers.nth(3).click();
+          expect(await page.locator("[data-message-menu]:visible [data-outbox-operation-retry]").count()).toBe(1);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-message-menu]:visible").waitFor({ state: "hidden", timeout: 3000 });
           expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
           await triggers.nth(1).click();
           const openPanel = page.locator("[data-message-menu]:visible");
