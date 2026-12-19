@@ -481,7 +481,7 @@ test("protected, live and newly protected roots survive a multi-tick pass; vanis
     authority: async owner => { const state = live().includes(owner.directory) ? "live" : "closed";
       return { state, revision: "fixture", isCurrent: () => (live().includes(owner.directory) ? "live" : "closed") === state }; },
     references: async (original, current) => attemptReferencesClear(original, current, { ownNamespace: null, processes: [
-      { pid: process.pid, paths: [directories.get("process")!], namespace: null, stamped: false,
+      { pid: process.pid, cwd: directories.get("process")!, paths: [directories.get("process")!], namespace: null, stamped: false,
         references: [`--input=${path.join(directories.get("command-input")!, "data")}`] },
     ] }, async () => true) };
   f.store.close();

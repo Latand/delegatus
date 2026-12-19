@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { spawnSignalSandbox, spawnHeadlessSignalSandbox, spawnManagedEngine, signalDomain, signalAgentDomain, signalBoundaryOff, resolveSignalTooling, normalizeAgentSignalDomain,
   SIGNAL_ACK_MS, SIGNAL_READINESS_MS } from "./agentSignalSandbox";
 import { CopilotAcpHost } from "./copilotAcpHost";
@@ -542,7 +543,7 @@ sys.stdin.readline()
     const ended = once(child, "close");
     if (mode === "native-exit") child.stdin!.end("exit\n");
     else if (mode === "launcher-death") child.kill("SIGKILL");
-    else if (mode === "monitor-death") process.kill(domain.monitor.pid, "SIGKILL");
+    else if (mode === "monitor-death") expect(signalFixtureIdentity(domain.monitor, "SIGKILL")).toBe(true);
     else signalAgentDomain(child, "SIGKILL");
     await Promise.race([ended, Bun.sleep(5_000).then(() => { throw new Error("namespace lifetime did not settle"); })]);
     const deadline = Date.now() + 3_000;
