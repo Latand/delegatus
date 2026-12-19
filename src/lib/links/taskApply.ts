@@ -138,7 +138,7 @@ export function applyTaskRows(rows: readonly WireRow[], link: ApplyLink, options
       if (!link.projects.has(row.project) || !write.linked.has(row.project)) continue;
       const position = byId.get(row.id);
       const local = position === undefined ? null : tasks[position]!;
-      if (local && local.project !== row.project) throw new MalformedRow("id");
+      if (local && local.project !== row.project) throw new MalformedRow("id-in-another-project");
       const tomb = write.read(tombstoneKey(row.id));
       if (isWireGone(row)) {
         if (isTombstone(tomb)) continue;

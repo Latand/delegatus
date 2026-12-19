@@ -9,6 +9,7 @@ import type { LucideIcon } from "lucide-react";
 import { useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
+import { composeLiveField } from "@/lib/composerLiveOverlay";
 import { useLocale } from "@/lib/i18n";
 import { watchTypingLatency } from "@/lib/typingLatencyBeacon";
 import type { UseComposerReturn } from "@/hooks/useComposer";
@@ -30,13 +31,15 @@ import { Z } from "@/components/layers";
  * the field remounts — which it does whenever the bar moves between the card and
  * the floating PiP document. Realtime dictation overlays its in-flight
  * transcript on the draft here, and the grow-and-pin measurement runs beside
- * the text it measures.
+ * the text it measures. The draft before that transcript stays editable
+ * (`setFieldText` maps the edited value back to the draft).
  */
 function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "defaultValue" | "ref"> & { composer: UseComposerReturn }) {
   const { subscribeText, getText, attachInput, autosize, dictation } = composer;
   const draft = useSyncExternalStore(subscribeText, getText, getText);
-  const value = dictation.liveText ? (draft ? draft.trimEnd() + " " : "") + dictation.liveText : draft;
+  const value = composeLiveField(draft, dictation.liveText);
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
+  const liveShown = useRef(false);
   const focusWatch = useRef<{ document: Document; stop: () => void } | null>(null);
   const attach = useCallback((el: HTMLTextAreaElement | null) => {
     fieldRef.current = el;
@@ -53,8 +56,17 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
   // History, restored drafts and dictation still synchronize before paint.
   useLayoutEffect(() => {
     const el = fieldRef.current;
-    if (el && el.value !== value) el.value = value;
-  }, [value, autosize.field]);
+    const live = Boolean(dictation.liveText) || liveShown.current;
+    liveShown.current = Boolean(dictation.liveText);
+    if (!el || el.value === value) return;
+    // Unfinished dictated words change while the operator may be editing the
+    // draft in front of them: a caret inside the text both values share stays put.
+    const keep = live && el.ownerDocument.activeElement === el
+      && Math.max(el.selectionStart, el.selectionEnd) <= sharedPrefix(el.value, value)
+      ? [el.selectionStart, el.selectionEnd] as const : null;
+    el.value = value;
+    if (keep) el.setSelectionRange(keep[0], keep[1]);
+  }, [value, dictation.liveText, autosize.field]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
     const view = el?.ownerDocument.defaultView;
@@ -67,6 +79,11 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
   }, [autosize.field]);
   useAutosizePinned(fieldRef, value, autosize);
   return <textarea ref={attach} data-composer-field="" {...props} />;
+}
+function sharedPrefix(a: string, b: string): number {
+  let at = 0;
+  while (at < a.length && at < b.length && a[at] === b[at]) at++;
+  return at;
 }
 
 export interface SendMenuAction {
@@ -93,16 +110,19 @@ export interface SendMenuAction {
  *              useful action is stopping it — the first keystroke flips the
  *              slot back to `send` and the message queues behind the turn;
  *  - `queue`   the runtime is offline: the text is taken and delivered on
- *              reconnect, and the slot says so instead of pretending it sent;
- *  - `respawn` the agent was killed, so nothing can be sent until one is back.
+ *              reconnect, and the slot says so instead of pretending it sent.
+ *
+ * A conversation whose host has gone gets the ordinary `send`: the message is
+ * what brings the agent back, so the slot offers no separate restart
+ * (operator, 2026-12-01).
  */
-export type ComposerSlotKind = "send" | "stop" | "queue" | "respawn";
+export type ComposerSlotKind = "send" | "stop" | "queue";
 
 export interface ComposerSendSlot {
   kind: ComposerSlotKind;
   /** Accessible name of the slot in its current kind. */
   label: string;
-  /** Visible on the wide kinds (`queue`, `respawn`); the icon kinds stay square. */
+  /** Visible on the wide kind (`queue`); the icon kinds stay square. */
   text?: string;
   /** Runs the non-send kinds. `send` and `queue` submit the form instead. */
   onAct?: () => void;
@@ -112,28 +132,17 @@ export interface ComposerSendSlot {
 /**
  * Which kind the slot takes.
  *
- * A stopped conversation with NOTHING typed offers the respawn: there is no
- * message to carry, and asking for an agent back is the only useful action.
- * With a draft in the field it is an ordinary send, because that send is what
- * raises the host — it admits the whole message durably and the server starts
- * the agent again on its way to delivering it. Offering Respawn there put a
- * button between the operator and a message already written, and made pressing
- * it a precondition for sending; it never was one.
- *
- * A runtime bus that is down is different in kind: nothing can be admitted at
- * all, so the queue stays the honest word for what happens to the draft.
- * Below those, a running turn with an empty draft is the Stop case, and
- * everything else is an ordinary send.
+ * A runtime bus that is down cannot admit anything, so the queue is the honest
+ * word for what happens to the draft. Below that, a running turn with an empty
+ * draft is the Stop case, and everything else is an ordinary send — a host
+ * that has gone included, because the send itself raises it again.
  */
-export function composerSlotKind({ killed, offline, working, hasDraft }: {
-  killed: boolean;
+export function composerSlotKind({ offline, working, hasDraft }: {
   offline: boolean;
   working: boolean;
   hasDraft: boolean;
 }): ComposerSlotKind {
-  if (killed && !hasDraft) return "respawn";
   if (offline) return "queue";
-  if (killed) return "send";
   if (working && !hasDraft) return "stop";
   return "send";
 }
@@ -433,6 +442,7 @@ export function ComposerBar({
     inputRef,
     dictation,
     setText,
+    setFieldText,
     attachments,
     voiceSending,
     insertSpoken,
@@ -495,14 +505,12 @@ export function ComposerBar({
      forcing a square on those would crush the meter. */
   const micHit = "inline-flex shrink-0 [&>span>button]:h-11 [&>span>button]:w-11";
 
-  /* The phone's send slot (§2 rule 8). `stop` and `respawn` act instead of
-     submitting, so they stay live exactly where an ordinary send is not: Stop
-     with an empty field, Respawn with an empty one on a stopped host. With a
-     draft in the field the slot is an ordinary Send, because that send raises
-     the host itself — Respawn never stands between the operator and it. */
+  /* The phone's send slot (§2 rule 8). `stop` acts instead of submitting, so
+     it stays live exactly where an ordinary send is not: a running turn with
+     an empty field. */
   const slotKind: ComposerSlotKind = isMobile && sendSlot && !dictationRecording ? sendSlot.kind : "send";
-  const slotActs = slotKind === "stop" || slotKind === "respawn";
-  const slotWide = slotKind === "queue" || slotKind === "respawn";
+  const slotActs = slotKind === "stop";
+  const slotWide = slotKind === "queue";
   const slotBusy = Boolean(sendSlot?.busy);
   const slotLabel = slotKind === "send"
     ? (sendBlocked ? sendDisabledReason! : dictationRecording ? sendLabelRecording : sendLabelIdle)
@@ -587,7 +595,7 @@ export function ComposerBar({
         >
           {isMobile ? (
             <span
-              data-composer-send-visual={dictationRecording ? "recording" : slotKind === "stop" || slotKind === "respawn" ? slotKind : slotSubmits && !effectiveCanSend && !hasSendMenu ? "idle" : "ready"}
+              data-composer-send-visual={dictationRecording ? "recording" : slotKind === "stop" ? slotKind : slotSubmits && !effectiveCanSend && !hasSendMenu ? "idle" : "ready"}
               style={slotSubmits && !dictationRecording && effectiveCanSend ? sendIdleStyle : undefined}
               className={`inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-control border text-ui font-semibold transition-[scale] duration-[120ms] ease-out motion-safe:group-enabled/send:group-active/send:scale-[0.96] ${slotWide ? "px-2.5" : ""} ${
                 dictationRecording ? "border-danger bg-danger text-white" : slotFill
@@ -850,14 +858,16 @@ export function ComposerBar({
           ref={accessoriesRef}
           data-testid="composer-accessories"
           hidden={!regionShown}
-          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 ${
-            /* While the list holds its first card's room, the other surfaces
-               yield to a floor of their own and no further: the queue panel to
-               its header line, the staged strip to its row of tiles. What
-               then exceeds the region scrolls in the region, and nothing is
-               painted over a neighbour. */
+          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 [&>[data-testid=attachment-tray]]:min-h-16 ${
+            /* The staged strip never yields below its row of tiles: a tile
+               squeezed to a sliver is an attachment the operator cannot see or
+               remove, so what the region cannot hold beside it is scrolled to.
+               While the list holds its first card's room, the queue panel also
+               yields to a floor of its own, its header line, and no further.
+               What then exceeds the region scrolls in the region, and nothing
+               is painted over a neighbour. */
             yieldingFloors
-              ? "[&>[data-testid=native-queue-panel]]:min-h-[1.625rem] [&>[data-testid=attachment-tray]]:min-h-14"
+              ? "[&>[data-testid=native-queue-panel]]:min-h-[1.625rem]"
               : controlsFloorWanted ? queueControlsWhole ? "[&>[data-testid=native-queue-panel]]:min-h-14" : "[&>[data-testid=native-queue-panel]]:h-[1.625rem] [&>[data-testid=native-queue-panel]]:max-h-[1.625rem] [&>[data-testid=native-queue-panel]]:min-h-[1.625rem]" : ""
           }`}
         >
@@ -917,10 +927,19 @@ export function ComposerBar({
             /* Native spelling can block Chromium's renderer on pasted transcripts. */
             spellCheck={false}
             rows={1}
-            readOnly={Boolean(dictation.liveText)}
             onChange={(event) => {
+              const field = event.target;
+              /* While dictation overlays its unfinished words, an edit of the
+                 draft in front of them is kept and an edit of the words
+                 themselves is undone, with the caret back at the draft's end. */
+              if (!setFieldText(field.value)) {
+                const shown = composeLiveField(composer.textRef.current, dictation.liveText);
+                const end = shown.length - dictation.liveText.length;
+                field.value = shown;
+                field.setSelectionRange(end, end);
+                return;
+              }
               setHistoryIndex(-1);
-              setText(event.target.value);
             }}
             /* Focusing the composer often precedes a dictation; minting the live
                token here hides its round-trip from the eventual mic press. */
@@ -1017,8 +1036,12 @@ export function ComposerBar({
             data-mobile2-field={isMobile ? true : undefined}
             className={
               isMobile
-                /* 16 px so iOS never zooms the page to reach the field (§5). */
-                ? "block w-full min-w-0 resize-none overflow-y-auto bg-transparent px-1 py-1 text-[16px] leading-[22px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60"
+                /* 16 px so iOS never zooms the page to reach the field (§5).
+                   A scrolled draft draws the line above its window into the
+                   4 px top padding, a sliver of cut glyphs over the first whole
+                   line; the clip keeps the padding blank, so the field, whose
+                   height stops at whole lines, shows only whole lines at rest. */
+                ? "block w-full min-w-0 resize-none overflow-y-auto bg-transparent px-1 py-1 [clip-path:inset(4px_0)] text-[16px] leading-[22px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60"
                 : `min-w-0 resize-none overflow-y-auto bg-transparent py-1 text-ui leading-[18px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60 ${
                     dictationRecording ? "w-full" : "flex-1 self-center"
                   }`

@@ -25,7 +25,7 @@ export function recordReplacedRows(from: readonly FileEntry[], next: readonly Fi
 }
 
 /** The facts membership and identity readings use. */
-function sameIdentity(a: FileEntry, b: FileEntry): boolean {
+export function sameCatalogIdentity(a: FileEntry, b: FileEntry): boolean {
   return a.path === b.path && a.conversationId === b.conversationId && a.project === b.project
     && a.migratedTo === b.migratedTo && a.generation === b.generation;
 }
@@ -44,7 +44,7 @@ export function replacedRows(previous: readonly FileEntry[], next: readonly File
     node = record.from;
   }
   if (previous.length !== next.length) return null;
-  for (const position of positions) if (!sameIdentity(previous[position]!, next[position]!)) return null;
+  for (const position of positions) if (!sameCatalogIdentity(previous[position]!, next[position]!)) return null;
   return [...positions];
 }
 

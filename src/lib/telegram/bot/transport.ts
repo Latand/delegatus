@@ -41,9 +41,15 @@ export type BotCallResult<T = unknown> =
     description: string | null;
     retryAfterSeconds: number | null;
     migrateToChatId: string | null;
-    /** A trusted transport's fixed classification; never read from the wire. */
-    classified?: { code: import("./contracts").TelegramBotErrorCode; fallback: boolean };
+    /** A trusted transport's fixed classification; never read from the wire.
+        `reason` selects a fixed explanation of a clone relay outcome. */
+    classified?: { code: import("./contracts").TelegramBotErrorCode; fallback: boolean; reason?: CloneOutcomeReason };
+    /** Items acknowledged before a later part made the overall request uncertain. */
+    confirmedMessages?: unknown[];
   };
+
+/** Why a clone relay send ended without a receipt, as a fixed vocabulary. */
+export type CloneOutcomeReason = "key_pending" | "key_uncertain" | "key_taken" | "front_end_too_large";
 
 export interface BotTransport {
   call<T = unknown>(method: string, params: Record<string, unknown>, options?: { signal?: AbortSignal; timeoutMs?: number; partIndex?: number }): Promise<BotCallResult<T>>;

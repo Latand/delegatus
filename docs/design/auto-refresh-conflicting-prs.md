@@ -231,7 +231,7 @@ engine or model, so each resolves through the role registry like any lane:
 `REFRESH_PROMPT`, with the PR facts filled in:
 
 > Merge current origin/{base} into this PR's delivery branch {branch} as a merge
-> commit on top of the reviewed head {head}, and resolve every conflict so both
+> commit on top of the admitted PR head {head}, and resolve every conflict so both
 > sides keep their behaviour: the PR keeps what {head} does, and main keeps
 > everything it merged. Never rebase, never force-push, never call GitHub's
 > update-branch. The launch environment sets the Delegatus machine identity;
@@ -250,8 +250,7 @@ engine or model, so each resolves through the role registry like any lane:
 > merge commit on top of {head}, plus main's changes to the files the PR
 > touches (`git diff {head}...<merge>^2 -- <those files>`). Confirm that no hunk
 > of either side was lost or changed in behaviour, and that the focused tests
-> pass on the merged head. The PR's own changes passed review at {head}; do not
-> review them again.
+> pass on the merged head.
 
 `FIX_PROMPT`:
 
@@ -261,7 +260,7 @@ engine or model, so each resolves through the role registry like any lane:
 
 `refreshSpec` pins the operator's sentence of §0, the review rule of 2026-10-09
 ("a content-preserving refresh from main gets one review of the resolution
-only"), the facts (PR, finished lane, base and its tip, the reviewed head) and
+only"), the facts (PR, finished lane, base and its tip, the admitted PR head) and
 the acceptance lines of §0 that bind the lane: both sides survive; identity
 from the launch environment plus the noreply trailer; never update-branch,
 rebase or force-push; a semantic conflict parks with the hunk named; the

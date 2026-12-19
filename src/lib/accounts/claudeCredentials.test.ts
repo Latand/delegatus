@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { claudeKeychainService, claudeKeychainCredentialChangedAt, readClaudeCredentials, replaceClaudeCredentials, type ClaudeCredentialPorts } from "./claudeCredentials";
+import { claudeKeychainService, claudeKeychainCredentialChangedAt, readClaudeCredentials, readClaudeCredentialsAsync, replaceClaudeCredentials, type ClaudeCredentialPorts } from "./claudeCredentials";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-credential-store-"));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -33,6 +33,17 @@ test("Keychain repair time reads only bounded item metadata and refuses unverifi
   }
   expect(claudeKeychainCredentialChangedAt(dir, { ...ports, security: () => ({ status: 51, stdout: output }) })).toBeNull();
   expect(claudeKeychainCredentialChangedAt(dir, { ...ports, platform: "linux", security: () => { throw new Error("unexpected metadata read"); } })).toBeNull();
+});
+
+test("async Keychain discovery leaves the event loop responsive", async () => {
+  const dir = home();
+  let release!: () => void;
+  const slow = new Promise<{ status: number | null; stdout: string }>(resolve => { release = () => resolve({ status: 44, stdout: "" }); });
+  let timerRan = false;
+  const result = readClaudeCredentialsAsync(dir, { platform: "darwin", security: () => slow });
+  setTimeout(() => { timerRan = true; release(); }, 0);
+  expect(await result).toEqual({ state: "absent" });
+  expect(timerRan).toBe(true);
 });
 
 test("explicit account directories use the provider NFC hash, including the default directory", () => {

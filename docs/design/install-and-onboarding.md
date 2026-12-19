@@ -387,7 +387,7 @@ install has no orchestrator.
 | 3 | Chosen account signed out | Existing warning and "Sign in to {engine} first" | Goes to Engines |
 | 4 | Orchestrator launch fails | The guide has closed; the project's seat draft shows the failure and "Try again" (`OrchestratorPanel.tsx:1289`). The held memory choice is sent only after a successful Confirm | Try again there, or reopen the guide: the step offers "Open it" when a seat exists |
 | 5 | First message never sent | The walk's last button "Give it the first task" focuses the composer | The composer stays; nothing times out |
-| 5 | First pipeline refused because a stage's engine is not connected (one-engine install whose roles were not moved) | The existing refusal names the engine (`docs/guide/getting-started.md:296-305`) | Settings → Roles: engine and model offers the same move; the orchestrator can also set each stage's engine |
+| 5 | First pipeline refused because a stage's engine is not connected (one-engine install whose roles were not moved) | The existing refusal names the engine (`docs/guide/getting-started.md:296-305`) | Settings → Roles and workers → Agent mapping offers the same move; the orchestrator can also set each stage's engine |
 
 ### 5.4 Desktop and a 390 px phone
 

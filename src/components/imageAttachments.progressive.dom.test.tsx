@@ -332,7 +332,11 @@ test("the mobile tray is a bounded horizontal scroller that never widens the doc
   expect(className).toContain("overscroll-x-contain");
   expect(className).toContain("min-w-0");
   expect(className).toContain("max-w-full");
-  /* Each remove control carries a persistent (non-hover) 44px inset hit area. */
+  /* Each remove control is a 20 px badge on its tile's corner with a
+     persistent (non-hover) hit area of 18 + 20 + 6 = 44 px each way, its
+     insets counted from inside the 1 px border; the browser driver probes its
+     four corners. */
   const remove = dom.document.querySelector('button[aria-label="Remove image 1"]') as unknown as HTMLElement;
-  expect(remove.getAttribute("class") ?? "").toContain("before:-inset-2.5");
+  const removeClass = remove.getAttribute("class") ?? "";
+  for (const token of ["h-5", "w-5", "-right-1.5", "-top-1.5", "before:-top-[7px]", "before:-right-[7px]", "before:-bottom-[19px]", "before:-left-[19px]"]) expect(removeClass.split(" ")).toContain(token);
 });

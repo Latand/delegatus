@@ -7,6 +7,9 @@ export async function completedScanForMcp(options?: Parameters<typeof completedF
   try {
     // Targeted reads already bound their catalog wait with a signal and use
     // their descriptor-pinned fallback when that budget expires.
+    // Reads keep the last completed catalog after a scanner cap and report it
+    // as stale. A mutation that proves an absent target passes
+    // `allowStaleOnCap: false` and waits for membership instead.
     return await completedFileScan({ ...options, wait: options?.signal != null });
   } catch (error) {
     if (!isFileScanIncompleteError(error)) throw error;

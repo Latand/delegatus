@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
-import { bunArchives, digest, validatePackage, verifiedBun } from "./manifest";
+import { bunArchives, digest, releasePackage, validatePackage, verifiedBun } from "./manifest";
 import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, intelIsTranslated, processCensus, reapEvidenceFilters, runCommand, smokeEnvironment, smokeStdio, plainFailureMessage } from "./smoke-platform.mjs";
 
 describe("launcher platform archives", () => {
@@ -50,6 +50,114 @@ describe("Mac runtime manifest", () => {
   });
   test("refuses integrity different from the publisher", () => {
     expect(() => validatePackage(valid, "2.0.0", revision, "sha512-different")).toThrow();
+  });
+});
+
+describe("release tarball download", () => {
+  const version = "2.0.0";
+  const revision = "a".repeat(40);
+  const contents = "npm tarball fixture";
+  const integrity = `sha512-${digest(new TextEncoder().encode(contents), "sha512")}`;
+  const metadata = `https://registry.npmjs.org/delegatus-cli/${version}`;
+  const tarball = `https://registry.npmjs.org/delegatus-cli/-/delegatus-cli-${version}.tgz`;
+
+  async function withRegistry(
+    statuses: number[],
+    check: (requests: string[], delays: number[]) => Promise<void>,
+    body = contents,
+  ) {
+    const requests: string[] = [];
+    const delays: number[] = [];
+    let now = 0;
+    let attempt = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const sleep = spyOn(Bun, "sleep").mockImplementation(async (delay) => {
+      if (typeof delay !== "number") throw new Error("Expected a delay in milliseconds");
+      delays.push(delay);
+      now += delay;
+    });
+    const respond = async (...[url, init]: Parameters<typeof fetch>) => {
+      requests.push(String(url));
+      init?.signal?.throwIfAborted();
+      if (url === metadata) {
+        return Response.json({ name: "delegatus-cli", version, gitHead: revision, dist: { tarball, integrity } });
+      }
+      if (url !== tarball) throw new Error("Unexpected registry URL");
+      const status = statuses[Math.min(attempt++, statuses.length - 1)];
+      return new Response(status === 200 ? body : null, { status });
+    };
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(respond, {
+      preconnect: () => { throw new Error("Unexpected registry preconnect"); },
+    }));
+    try {
+      await check(requests, delays);
+    } finally {
+      fetch.mockRestore();
+      sleep.mockRestore();
+      clock.mockRestore();
+    }
+  }
+
+  test("downloads and verifies the tarball after a 404 then 200", async () => {
+    await withRegistry([404, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).resolves.toEqual({
+        version, gitHead: revision, tarball, integrity, bytes: contents.length,
+      });
+      expect(requests).toEqual([metadata, tarball, tarball]);
+      expect(delays).toEqual([5_000]);
+    });
+  });
+
+  test("backs off after successive 5xx statuses", async () => {
+    await withRegistry([500, 503, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).resolves.toHaveProperty("bytes", contents.length);
+      expect(requests).toEqual([metadata, tarball, tarball, tarball]);
+      expect(delays).toEqual([5_000, 10_000]);
+    });
+  });
+
+  test("reports the exhausted window and last HTTP status", async () => {
+    await withRegistry([404, 503], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).rejects.toThrow(
+        "Tarball download retry window (15 minutes) exhausted. Last status was HTTP 503.",
+      );
+      expect(requests).toEqual([metadata, ...delays.map(() => tarball)]);
+      expect(delays.slice(0, 5)).toEqual([5_000, 10_000, 20_000, 40_000, 60_000]);
+      expect(Math.max(...delays)).toBe(60_000);
+      expect(delays.reduce((elapsed, delay) => elapsed + delay, 0)).toBe(15 * 60_000);
+    });
+  });
+
+  test("bounds the final request by the remaining window", async () => {
+    const realTimeout = AbortSignal.timeout;
+    const timeout = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+      ms < 60_000 ? AbortSignal.abort(new DOMException("Timed out", "TimeoutError")) : realTimeout(ms));
+    try {
+      await withRegistry([404], async () => {
+        await expect(releasePackage(version, revision, integrity)).rejects.toThrow(
+          "Tarball download retry window (15 minutes) exhausted. Last status was HTTP 404.",
+        );
+        expect(timeout.mock.calls.at(-1)).toEqual([45_000]);
+      });
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  test.each([403, 429])("fails immediately on HTTP %i", async status => {
+    await withRegistry([status, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).rejects.toThrow(`Download failed: HTTP ${status}`);
+      expect(requests).toEqual([metadata, tarball]);
+      expect(delays).toEqual([]);
+    });
+  });
+
+  test("rejects a checksum mismatch after recovering from a 404", async () => {
+    await withRegistry([404, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).rejects.toThrow("Registry tarball checksum mismatch");
+      expect(requests).toEqual([metadata, tarball, tarball]);
+      expect(delays).toEqual([5_000]);
+    }, "different contents");
   });
 });
 

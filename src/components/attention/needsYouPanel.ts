@@ -1,10 +1,11 @@
 import { stagePosition } from "@/components/mobile/mobileChatState";
-import type { DismissalSubjectRequest, DismissalTarget } from "@/lib/attention/dismissalTypes";
+import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
 import type { TFunction } from "@/lib/i18n";
 import { drawnLaneMovement, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
-import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatRole, type FrameRole } from "@/lib/roleFrames";
+import { seatTranslator } from "@/lib/seatWords";
 
 import { attentionEntryProject, type MobileAttentionEntry } from "./attentionQueue";
 import { cleanTitle } from "../utils";
@@ -92,11 +93,11 @@ export function needsYouCounts(queue: readonly MobileAttentionEntry[]): Map<stri
 /**
  * Which kind of agent waits behind a row, from the authorities the role
  * frames already read (`conversationFrameRole`): an orchestrator's question is
- * the seat's, a conversation wears its pipeline stage's role or its spawn
+ * the seat's (Legatus's on its own project), a conversation wears its pipeline stage's role or its spawn
  * role, and a parked lane wears the role of the stage it stopped on.
  */
 export function needsYouEntryRole(entry: MobileAttentionEntry, pipelines: readonly Pipeline[]): FrameRole {
-  if (entry.kind === "update") return "orchestrator";
+  if (entry.kind === "update") return seatRole(entry.decision.project);
   /* A review waits on its task; no agent stands behind the row. */
   if (entry.kind === "prototype" || entry.kind === "secret-request") return "neutral";
   if (entry.kind === "pipeline") {
@@ -106,7 +107,7 @@ export function needsYouEntryRole(entry: MobileAttentionEntry, pipelines: readon
     return conversationFrameRole({ stage: stageRole(stage) });
   }
   const { file, reason } = entry.item;
-  if (reason.kind === "decision") return "orchestrator";
+  if (reason.kind === "decision") return seatRole(entry.item.project);
   return conversationFrameRole({ stage: stageRole(stagePosition(pipelines, file.path)?.stage ?? null), file });
 }
 
@@ -141,26 +142,6 @@ export function needsYouSubject(entry: MobileAttentionEntry): DismissalSubjectRe
   };
 }
 
-/** System update choices stay actionable until the operator answers them, and
-    a prototype review until its choice is saved. */
-const dismissible = (entry: MobileAttentionEntry) => entry.kind === "pipeline" || entry.kind === "conversation";
-export function needsYouDismissibleCount(entries: readonly MobileAttentionEntry[]): number {
-  return entries.filter(dismissible).length;
-}
-
-/** One request for several rows (a section's or the panel's «Dismiss all»). */
-export function needsYouDismissal(entries: readonly MobileAttentionEntry[]): { target: DismissalTarget; subjects: DismissalSubjectRequest[] } {
-  const subjects = entries.filter(dismissible).map(needsYouSubject);
-  return { target: { kind: "subjects", subjects }, subjects };
-}
-
-/** The row the operator is looking at: the open conversation, or the focused lane card. */
-export function isFocusedNeedsYouEntry(entry: MobileAttentionEntry, focus: { path: string | null; laneId: string | null }): boolean {
-  if (!dismissible(entry)) return false;
-  if (entry.kind === "pipeline") return focus.laneId !== null && entry.row.pipeline.id === focus.laneId;
-  return focus.path !== null && entry.item.file.path === focus.path;
-}
-
 /** A review round that waits for answers (a worker's question the seat
     escalated through a form) states what is being decided: the waiting
     round's title is the question, since the form's own questions are
@@ -174,14 +155,6 @@ export function prototypeNoticeAsk(t: TFunction, notice: PrototypeReviewNotice):
   return { question: round && round !== notice.title.trim() ? round : null, options: [], recommended: null, sentence: t(questions ? "needs.ask.prototypeQuestions" : "needs.ask.prototype") };
 }
 
-/** What a waiting form's row draws under its title, so the list stays
-    minimal: its kind's word above the title already says what to do, so the
-    row repeats no instruction; a decision whose message keeps failing keeps
-    its one action. */
-export function formRowAsk(ask: OperatorAsk, notice: Pick<PrototypeReviewNotice, "undelivered">): OperatorAsk {
-  return notice.undelivered ? ask : { ...ask, sentence: "" };
-}
-
 /** What a row asks of the operator (docs/design/attention-auto-resolve.md):
     the question in its author's words, the choices, and one plain sentence
     saying what to choose or do and what happens next. */
@@ -190,7 +163,7 @@ export function needsYouEntryAsk(t: TFunction, entry: MobileAttentionEntry): Ope
   if (entry.kind === "secret-request") return { question: null, options: [], recommended: null, sentence: t("secretRequest.attention") };
   if (entry.kind === "update") return { question: null, options: [], recommended: null, sentence: t("selfUpdate.auto.decision.body") };
   return entry.kind === "conversation"
-    ? conversationOperatorAsk(t, entry.item.reason, entry.item.file)
+    ? conversationOperatorAsk(seatTranslator(t, entry.item.project), entry.item.reason, entry.item.file)
     : laneOperatorAsk(t, entry.row.pipeline);
 }
 
@@ -210,6 +183,6 @@ export function needsYouRowText(t: TFunction, entry: MobileAttentionEntry): Need
   if (entry.kind === "secret-request") return { title: entry.notice.target, line: sentence, label: t("secretRequest.kind"), ...ask };
   if (entry.kind === "update") return { title: t("selfUpdate.auto.decision.title"), line: sentence, label: t("selfUpdate.auto.decision.title"), ...ask };
   return entry.kind === "conversation"
-    ? { title: entry.item.reason.report?.body || cleanTitle(entry.item.file.title, 90), line: sentence, label: reasonLine(t, entry.item.reason), ...ask }
+    ? { title: entry.item.reason.report?.body || cleanTitle(entry.item.file.title, 90), line: sentence, label: reasonLine(seatTranslator(t, entry.item.project), entry.item.reason), ...ask }
     : { title: entry.row.task, line: sentence, label: needsYouLaneLine(t, entry.row.pipeline), ...ask };
 }

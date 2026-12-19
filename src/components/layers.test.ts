@@ -20,8 +20,6 @@ const LEGACY_RAW_Z: Record<string, readonly string[]> = {
   "mobile/MobileFocusView.tsx": ["z-[55]"],
   /* Body-mounted drag ghost stays above the phone's dock and sheets (#2421). */
   "mobile/phoneCardLift.ts": ['zIndex: "80'],
-  /* Existing header-anchored attention dropdown (#2256). */
-  "attention/AttentionPanel.tsx": ["z-50"],
   /* Jump strip stays above the transcript and its live-tail pill (#2756). */
   "LogFeed.tsx": ["z-20"],
   /* Browser-only pixel probe covers the fixture; never shipped as a surface. */

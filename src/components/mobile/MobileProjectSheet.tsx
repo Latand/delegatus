@@ -1,10 +1,12 @@
 "use client";
 
-import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MoreHorizontal, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
+import { projectNamesakePlaces } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -20,7 +22,11 @@ import { buildProjectSummaries, OVERVIEW, partitionCrownedSummaries, projectKey,
 import { MobileWorkspaceSwitch, WorkspaceDot, workspaceErrorText, type WorkspaceCounts, type WorkspaceRailState } from "../team/WorkspaceSwitch";
 import { groupAll, workspaceScope } from "../team/workspaceFilter";
 import { workingAgentCounts } from "../workingAgents";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { ResourcesFooter } from "../ResourcesFooter";
+import type { RailSystemRows } from "../legatus/railSystem";
+import { SeatTickDot } from "../orchestrator/SeatTickBody";
+import { NeedsMark } from "../ProjectRail";
 import { BoardRowsSkeleton } from "../skeletons";
 import { fmtAge } from "../utils";
 import { MobileSheet, MobileSheetDivider, MobileSheetRow, MobileSheetSection } from "./MobileSheet";
@@ -70,6 +76,8 @@ export interface MobileProjectSheetProps {
   onToggleCrown?: (project: string, crowned: boolean) => void;
   /** Each project's folder, beside the catalog's own, for Rename. */
   projectCwds?: Readonly<Record<string, string>>;
+  /** The system group after Overview: Legatus and New agent. */
+  system?: RailSystemRows;
 }
 
 /** A press held for half a second (or the browser's own long press, which arrives as contextmenu) opens a row's menu; the click it ends in does nothing else. */
@@ -121,10 +129,14 @@ export function MobileProjectSheet({
   actions,
   onToggleCrown,
   projectCwds,
+  system,
 }: MobileProjectSheetProps) {
   const { t } = useLocale();
+  /* The Legatus screen stands where the Overview is drawn; while it is up, Overview is not the page. */
+  const overviewShown = selected === OVERVIEW && !system?.legatusSelected;
   const summaries = useMemo(
-    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now)),
+    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now))
+      .filter(({ project }) => !isLegatusProject(project)),
     [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts],
   );
   /* A chosen workspace narrows the list before the crowned, rest and archive
@@ -183,6 +195,7 @@ export function MobileProjectSheet({
     for (const [project, cwd] of Object.entries(projectCwds ?? {})) if (!known.has(project)) known.set(project, cwd);
     return known;
   }, [projectCatalog, projectCwds]);
+  const places = useMemo(() => projectNamesakePlaces(summaries, roots), [summaries, roots]);
   const menuSummary = menuFor ? summaries.find((summary) => summary.project === menuFor) ?? null : null;
   /* The long-press hint, once per browser: read when the list first opens, remembered at once. */
   const [hint, setHint] = useState(false);
@@ -204,6 +217,8 @@ export function MobileProjectSheet({
 
   const row = (summary: ProjectSummary, quiet = false) => {
     const current = summary.project === selected;
+    const place = places.get(summary.project);
+    const spokenName = place ? `${summary.displayName}, ${place}` : summary.displayName;
     const isCrowned = crownedProjects.has(summary.project);
     /* The open project's ⋯ stands on its row, in its check's place: a phone has no hover to show it later. */
     const door = canMenu && current;
@@ -211,9 +226,15 @@ export function MobileProjectSheet({
       <MobileSheetRow
         key={summary.project}
         icon={isCrowned ? <Crown className="h-[18px] w-[18px] fill-crown text-crown" aria-hidden /> : <Folder className="h-[18px] w-[18px]" aria-hidden />}
-        label={summary.displayName}
+        label={place ? (
+          /* Another project has this name (#37): the second line is the part of the path that tells them apart, whole. */
+          <span className="flex min-w-0 flex-col py-1.5">
+            <span className="truncate">{summary.displayName}</span>
+            <span data-mobile2-project-place="" className="whitespace-normal break-words text-label font-medium text-muted">{place}</span>
+          </span>
+        ) : summary.displayName}
         selected={current}
-        ariaLabel={t("mobile2.projects.select", { name: summary.displayName })}
+        ariaLabel={t("mobile2.projects.select", { name: spokenName })}
         attrs={{ "data-mobile2-project": summary.project, "data-mobile2-quiet": quiet ? "1" : undefined }}
         trailing={
           <>
@@ -240,7 +261,7 @@ export function MobileProjectSheet({
         onSelect={() => onSelect(summary.project)}
       />
     );
-    const label = t("rail.row.actions", { name: summary.displayName });
+    const label = t("rail.row.actions", { name: spokenName });
     return (
       <div key={summary.project} data-mobile2-project-row={summary.project}>
         <div className="relative">
@@ -316,16 +337,40 @@ export function MobileProjectSheet({
       <MobileSheetRow
         icon={<Layers className="h-[18px] w-[18px]" aria-hidden />}
         label={t("mobile2.projects.overview")}
-        selected={selected === OVERVIEW}
+        selected={overviewShown}
         attrs={{ "data-mobile2-project": OVERVIEW }}
         trailing={
           <>
             <span>{t("mobile2.projects.count", { count: active.length })}</span>
-            {selected === OVERVIEW ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+            {overviewShown ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
           </>
         }
         onSelect={() => onSelect(OVERVIEW)}
       />
+      {system ? (
+        <>
+          <MobileSheetRow
+            icon={<span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>}
+            label={t("legatus.rail.row")}
+            selected={system.legatusSelected}
+            attrs={{ "data-mobile2-legatus": "" }}
+            trailing={
+              <>
+                {system.tickTone ? <SeatTickDot tone={system.tickTone} className="h-2 w-2" /> : null}
+                <NeedsMark count={system.needs} label={t("legatus.grid.needsAria", { count: system.needs })} />
+                {system.legatusSelected ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+              </>
+            }
+            onSelect={() => { system.onOpenLegatus(); onClose(); }}
+          />
+          <MobileSheetRow
+            icon={<MessageSquarePlus className="h-[18px] w-[18px] text-accent" aria-hidden />}
+            label={<span className="text-secondary">{t("legatus.rail.newAgent")}</span>}
+            attrs={{ "data-mobile2-new-agent": "" }}
+            onSelect={() => { system.onNewAgent(); onClose(); }}
+          />
+        </>
+      ) : null}
       <MobileSheetDivider />
       {hint ? (
         <div data-mobile2-project-hint="" className="flex items-center gap-3 pl-4">

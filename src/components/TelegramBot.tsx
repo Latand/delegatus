@@ -36,6 +36,8 @@ export const ERROR_KEYS: Record<string, Key> = {
   not_enough_rights: "telegram.bot.err.not_enough_rights",
   rate_limited: "telegram.bot.err.rate_limited",
   document_roots_invalid: "telegram.bot.err.document_roots_invalid",
+  intake_not_owner_group: "telegram.bot.err.intake_not_owner_group",
+  intake_unavailable: "telegram.bot.err.intake_unavailable",
   transport: "telegram.actionUnreachable",
 };
 
@@ -95,6 +97,7 @@ export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: strin
 
 /** Why a bot could not post: the chat row's words for a stored refusal. */
 export function telegramRefusalLabel(t: TFunction, chat: TelegramBotChatView, refusal: TelegramBotRefusal): string {
+  if (refusal.clone) return refusal.reason;
   const bot = chat.bots?.find(bot => bot.username === refusal.bot.username);
   return bot?.status === "kicked" ? t("telegram.bot.removedFromChat")
     : refusal.code === "bot_not_in_chat" ? t("telegram.bot.notInChat")
@@ -197,6 +200,11 @@ export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign
           {t("telegram.bot.deliveryRefused", { time: formatTime(chat.lastDelivery.at) ?? "" })} {chat.lastDelivery.refusals.map(r => `${r.bot.name}: ${refusalLabel(r)}`).join("; ")}
         </p>
       ) : null}
+      {chat.lastDelivery && ["sent", "uncertain"].includes(chat.lastDelivery.state) ? chat.lastDelivery.refusals.find(r => r.clone) ? (
+        <p data-telegram-delivery="clone-refused-fallback" className="pr-1.5 text-[10px] font-semibold leading-snug text-warning">
+          {t(chat.lastDelivery.state === "uncertain" ? "telegram.bot.cloneFallbackUncertain" : "telegram.bot.cloneRefusedFallback")} {chat.lastDelivery.refusals.filter(r => r.clone).map(r => `${r.bot.name}: ${refusalLabel(r)}`).join("; ")}
+        </p>
+      ) : null : null}
       {visibility ? <p className="pr-1.5 text-[10px] leading-snug text-muted">{visibility}</p> : null}
       {chat.reports?.some((entry) => !entry.refused) ? (
         <p data-telegram-chat-reports="chosen" className="pr-1.5 text-[10px] font-semibold leading-snug text-accent">

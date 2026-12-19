@@ -20,3 +20,13 @@ export const READING_MEASURE = "max-w-[clamp(68ch,85%,100ch)]";
 
 /** The operator's own bubble: three quarters of the reader, up to 68ch. */
 export const BUBBLE_MEASURE = "max-w-[min(75%,68ch)]";
+
+/** A picture the operator sent sits on their side, as wide as their bubble may
+    be, and tall enough to make out: half the phone's screen up to 420 px, and
+    360 px in a desktop reader. A tap or a click opens it full size. The agent's
+    own pictures keep their compact card. */
+export function ownPictureMeasure(mobile: boolean): { box: string; image: string } {
+  return mobile
+    ? { box: "max-w-[86%]", image: "max-h-[min(50dvh,420px)]" }
+    : { box: BUBBLE_MEASURE, image: "max-h-[360px]" };
+}

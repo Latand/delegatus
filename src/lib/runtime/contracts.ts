@@ -1,7 +1,10 @@
+import { runtimeControlFacts } from "@/lib/agentState/control";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { Flow } from "@/lib/flows/types";
 import type { CandidatePerformanceEvidence } from "@/runtime-host/candidatePerformance";
+import type { CandidateTimingChange } from "@/runtime-host/candidatePerformanceMetrics";
+import type { CandidateLocalCheck, CandidateRehearsalOutcome } from "@/runtime-host/candidateStateRehearsal";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { Workflow } from "@/lib/workflows/types";
 import type { RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
@@ -10,6 +13,7 @@ import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
 import type { MessageOrigin } from "./messageOrigin";
 import type { RuntimeImageCapability, StructuredImageRef } from "./structuredContent";
+export { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "./injectionReasons";
 
 export const RUNTIME_SCHEMA_VERSION = 1;
 export const RUNTIME_SCOPE_KINDS = ["session", "flow", "workflow", "task", "operation", "deployment", "edge", "account", "system"] as const;
@@ -92,6 +96,7 @@ export const RUNTIME_RECEIPT_STATUSES = [
 export type RuntimeReceiptStatus = (typeof RUNTIME_RECEIPT_STATUSES)[number];
 /** Absorbing terminal reason written when the operator discards a send. */
 export const RUNTIME_DELIVERY_DISCARDED_REASON = "delivery-discarded";
+export const MODEL_CHANGE_AWAITS_CONTEXT = "model change is waiting for current-turn context delivery";
 /**
  * The longest idempotency key the runtime journal will admit (#1771).
  *
@@ -360,6 +365,9 @@ export interface RuntimeTransitionOptions {
   /** A dead-host failure is safe only while the original admission is still
       untouched. Checked atomically against the journal receipt revision. */
   requirePristineAdmission?: boolean;
+  /** A pristine recipient-expiry fence is refused when its admitted inject
+      writer has been replaced. Checked with the receipt CAS in the journal. */
+  preserveOnWriterReplacement?: boolean;
   /** Marks a terminal transition as owed a durable projection, inside the same
       write transaction that commits it (#1612). The caller is saying: the
       answer to this call is what carries the outcome into the delivery record,
@@ -431,8 +439,8 @@ export interface RuntimeSendCommand extends RuntimeCommandBase {
   contentDigest?: string;
   /** Privacy revision that must still be current when a pipeline first prompt dispatches. */
   roleMemoryRevision?: string;
-  /** context-or-queue chooses native context for a supported active host at dispatch,
-   * otherwise waits for an idle wake. A possibly written insertion is never retried. */
+  /** context-or-queue chooses native context only when the active host can
+   * bind that write to its live turn; otherwise it waits for idle. */
   policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "interrupt-active";
   turnId?: string | null;
   /** Automatic continuation requires this same idle revision and writer at admission and execution. */
@@ -489,6 +497,11 @@ export interface RuntimeProviderRecoveryRef {
   attempt: number;
   turnTs: number;
   controlGeneration: string | null;
+  /** Required for a parked refusal's original structured launch. */
+  launchId?: string;
+  /** Session and transcript are pinned so admission cannot retarget a newer generation. */
+  sessionId?: string;
+  transcriptPath?: string;
 }
 
 export function runtimeIdleKillMatches(
@@ -496,13 +509,14 @@ export function runtimeIdleKillMatches(
   key: RuntimeKillCommand["sessionKey"],
   fence: RuntimeIdleKillFence,
 ): boolean {
-  if (!session || session.activeTurnId !== null || session.attentionIds.length !== 0
-    || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
+  if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
     || session.revision !== fence.revision || session.retirementBlocked === true) return false;
+  const control = runtimeControlFacts(session);
+  if (control.attentionPending) return false;
   return fence.releasedSession === true
     ? fence.writerClaim === "released-session" && session.writerClaim === null
-      && (session.host === "dead" || session.host === "unhosted") && session.turn === "unknown"
-    : session.host === "hosted" && session.turn === "idle" && session.writerClaim === fence.writerClaim;
+      && (session.host === "dead" || session.host === "unhosted") && control.turn === "unknown" && control.turnId === null
+    : session.host === "hosted" && control.idle && session.writerClaim === fence.writerClaim;
 }
 
 export interface RuntimeKillCommand extends RuntimeCommandBase {
@@ -826,6 +840,8 @@ export interface ViewerReleaseIdentity {
   revision: string;
   hotStateBackend?: "sqlite-v1";
   mcpRuntime?: ViewerMcpRuntimeIdentity;
+  /** The candidate was built under the per-artifact evidence protocol. */
+  artifactEvidence?: boolean;
 }
 
 /** What one refused probe read actually answered. `calls` says which read
@@ -1010,8 +1026,31 @@ export interface ViewerHealthEvidence {
   /** The candidate's registry and projection performance against retained
       history, measured before promotion (#2761). */
   performance?: CandidatePerformanceEvidence;
+  artifactPerformance?: { expected: false } | {
+    expected: true; revision: string; tree: string; measuredImage: string; candidateImage: string;
+    scenarioVersion: number; producerRunId: number; notes?: CandidateTimingChange[];
+  };
+  localChecks?: {
+    readiness?: CandidateLocalCheck;
+    storage?: CandidateLocalCheck;
+    board?: CandidateLocalCheck | null;
+    timing?: CandidateRehearsalOutcome["timing"];
+    rollback?: CandidateLocalCheck;
+    handoff?: CandidateLocalCheck & { completed: number | null; total: number | null };
+    rehearsal?: { attempts: CandidateRehearsalOutcome["attempts"]; copyCpuSeconds: number };
+  };
+  retry?: ViewerDeploymentRetry;
   ok: boolean;
   detail?: string;
+}
+
+export interface ViewerDeploymentRetry {
+  reason: "artifact-evidence" | "candidate-rehearsal";
+  after: string;
+}
+
+export class CandidateBuildRefusal extends Error {
+  constructor(message: string, readonly retry?: ViewerDeploymentRetry) { super(message); }
 }
 
 export interface ViewerDeploymentOwner {
@@ -1019,7 +1058,34 @@ export interface ViewerDeploymentOwner {
   startIdentity: string | null;
 }
 
+/** Native checkout recovery is observed independently of release health. */
+export interface DeploymentWorkItem {
+  conversationId: string | null;
+  hostKey: string | null;
+  stage: { pipelineId: string; stageId: string | null; attempt: number | null } | null;
+  owner: "structured startup" | "pipeline controller" | "review flow" | "operator";
+  state: "recovered" | "owed" | "given_up";
+  reason: string;
+}
+
+export interface DeploymentWorkVerdict {
+  noRestart?: true;
+  state: "observing" | "recovered" | "needs_decision";
+  cutAt: string;
+  deadlineAt: string;
+  settledAt: string | null;
+  recovered: number;
+  owed: number;
+  givenUp: number;
+  inventoryError?: string;
+  /** A bounded sample, with unresolved identities first. */
+  items: DeploymentWorkItem[];
+  /** Relative to the installation state directory. */
+  inventory: string;
+}
+
 export interface ViewerDeploymentStatus {
+  protectedWork?: DeploymentWorkVerdict;
   /** Live adapter observation; does not authorize readiness or terminal state. */
   servingProgress?: string;
   /** Request keys that joined this deployment while it was already active. */
@@ -1041,6 +1107,8 @@ export interface ViewerDeploymentStatus {
   candidateLogError?: string;
   runtimeHostHandoff?: ViewerRuntimeHostHandoffEvidence;
   error: string | null;
+  retryReason?: ViewerDeploymentRetry["reason"];
+  retryAfter?: string;
   owner: ViewerDeploymentOwner;
   createdAt: string;
   updatedAt: string;
@@ -1056,6 +1124,10 @@ export class DeploymentAdmissionClosedError extends Error {
 export interface ViewerDeploymentRequest {
   /** Settle the original key without ever starting a deployment. */
   reconcileOnly?: boolean;
+  /** Resolve this SHA on the tracked branch, including full-length requests. */
+  trackedRevision?: string;
+  /** A deployer launch can admit only its granted immutable commit. */
+  approvedRevision?: string;
   revision?: string;
   /** A branch of the canonical repository (`refs/heads/<branch>`), resolved to
       its exact commit by the host adapter (#1033). Takes precedence over
@@ -1071,6 +1143,7 @@ export interface ViewerDeploymentListOptions {
 }
 
 export interface ViewerDeploymentSummary {
+  protectedWork?: DeploymentWorkVerdict;
   deploymentId: string;
   phase: ViewerDeploymentPhase;
   sha: string;
@@ -1141,6 +1214,7 @@ export function viewerDeploymentSummary(row: ViewerDeploymentStatus): ViewerDepl
   return { deploymentId: row.deploymentId, phase: row.phase, sha: row.revision, terminal: row.terminal,
     startedAt: row.createdAt ?? null, finishedAt: row.terminal ? row.updatedAt ?? null : null,
     error: compactViewerDeploymentError(row.error),
+    ...(row.protectedWork ? { protectedWork: row.protectedWork } : {}),
     ...(row.servingProgress ? { servingProgress: compactViewerDeploymentError(row.servingProgress)! } : {}) };
 }
 
@@ -1158,7 +1232,7 @@ export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */
   keepAlive?: boolean;
   id: string;
-  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
+  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-transition-pristine-recipient" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
   params?: Record<string, unknown>;
 }
 

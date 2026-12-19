@@ -1,5 +1,7 @@
 import { agentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { statePath } from "@/lib/configDir";
+import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import fs from "node:fs";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { seatProjectNow } from "./seatProjectIdentity";
@@ -30,7 +32,24 @@ function workerSeats(parentIds: ReadonlySet<string>) {
     ...historical.map(seat => ({ project: canonicalOrchestratorProject(seat.project), conversationId: contexts.get(seat.conversationId)?.conversationId ?? seat.conversationId })),
   ];
 }
-export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}) {
+/** The governor reads the seat rows of live parents and children by conversation
+ * identity. Child seat rows exclude a designated seat from the worker count. */
+function liveWorkerSeats(parents: ReadonlySet<string>, children: readonly string[]) {
+  const aliases = agentRegistry().workerConversationAliases([...new Set([...parents, ...children])]);
+  const db = sharedStateReadonlyDatabase(statePath("state.sqlite"));
+  const rows = db.query<{ id: string; project: string; row_key: string }, [string]>(`SELECT
+    json_extract(value_json,'$.value.conversationId') AS id, json_extract(value_json,'$.value.project') AS project, row_key
+    FROM state_rows INDEXED BY capacity_worker_seat WHERE collection='orchestrator_seats'
+    AND (row_key GLOB 'seat:*' OR row_key GLOB 'revocation:*')
+    AND json_extract(value_json,'$.value.conversationId') IN (SELECT value FROM json_each(?))
+    ORDER BY row_key`).all(JSON.stringify([...aliases.keys()]));
+  return rows.flatMap(row => {
+    const conversationId = aliases.get(row.id);
+    return conversationId && (parents.has(conversationId) || row.row_key.startsWith("seat:"))
+      ? [{ project: row.project, conversationId }] : [];
+  });
+}
+export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}, { resolveSeatDirectories = true } = {}) {
   const byProject = new Map<string, number>();
   const add = (project: string) => {
     const key = canonicalOrchestratorProject(project);
@@ -39,16 +58,20 @@ export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}) {
   for (const lane of (sources.pipelines ?? loadPipelinesForList)()) {
     if (!lane.closedAt && !lane.hiddenAt && !lane.dismissedAt && (lane.state === "running" || lane.state === "provisioning")) add(lane.project);
   }
-  const children = (sources.children ?? (() => agentRegistry().liveWorkerChildren()))();
+  const children = (sources.children ?? (() => agentRegistry().liveWorkerChildren()))().filter(child => !child.pipeline && !child.deputy);
+  const total = () => ({ byProject, machine: [...byProject.values()].reduce((sum, count) => sum + count, 0) });
+  if (!children.length) return total();
   const parentIds = new Set(children.map(child => child.parentConversationId));
-  const seats = new Map((sources.seats ?? (() => workerSeats(parentIds)))().flatMap(seat => seat.conversationId ? [[seat.conversationId, seat.project] as const] : []));
+  const rows = sources.seats ? sources.seats() : resolveSeatDirectories
+    ? workerSeats(parentIds) : liveWorkerSeats(parentIds, children.map(child => child.conversationId));
+  const seats = new Map(rows.flatMap(seat => seat.conversationId ? [[seat.conversationId, seat.project] as const] : []));
   const counted = new Set<string>();
   const deputies = new Set(sources.deputies ? sources.deputies() : deputyConversationRefs()?.conversationIds ?? []);
   for (const child of children) {
     const project = seats.get(child.parentConversationId);
-    if (!project || child.pipeline || child.deputy || deputies.has(child.conversationId) || seats.has(child.conversationId) || counted.has(child.conversationId)) continue;
+    if (!project || deputies.has(child.conversationId) || seats.has(child.conversationId) || counted.has(child.conversationId)) continue;
     counted.add(child.conversationId);
     add(project);
   }
-  return { byProject, machine: [...byProject.values()].reduce((sum, count) => sum + count, 0) };
+  return total();
 }

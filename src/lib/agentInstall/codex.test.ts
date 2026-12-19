@@ -22,7 +22,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-function work(version = "0.172.0") {
+function work(version = "0.173.0") {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-first-home-")));
   roots.push(home);
   const calls: string[] = [], steps: string[] = [], lines: string[] = [];
@@ -58,12 +58,12 @@ test("the pinned version is the newest reviewed protocol snapshot", () => {
 test("the first install fetches the pinned package, probes it and links the command where the search and the updater find it", async () => {
   const { home, binary, calls, steps, lines, context, seams } = work();
   await installCodexPackage(SOURCE, context, seams);
-  expect(calls).toEqual(["registry https://registry.npmjs.org @openai/codex 0.172.0", "prune 0", "install 0.172.0", "probe 0.172.0"]);
+  expect(calls).toEqual(["registry https://registry.npmjs.org @openai/codex 0.173.0", "prune 0", "install 0.173.0", "probe 0.173.0"]);
   expect(steps).toEqual(["install"]);
   expect(fs.lstatSync(binary).isSymbolicLink()).toBeTrue();
   const target = installedTarget(binary);
-  expect(target).toBe(path.join(home, ".local/bin/.delegatus-codex/versions/0.172.0-fixture/node_modules/@openai/codex/bin/codex.js"));
-  expect(lines[0]).toBe("installing @openai/codex@0.172.0 into ~/.local/bin/.delegatus-codex");
+  expect(target).toBe(path.join(home, ".local/bin/.delegatus-codex/versions/0.173.0-fixture/node_modules/@openai/codex/bin/codex.js"));
+  expect(lines[0]).toBe("installing @openai/codex@0.173.0 into ~/.local/bin/.delegatus-codex");
   /* No shell profile was written. */
   expect(fs.readdirSync(home).sort()).toEqual([".local"]);
 });
@@ -96,7 +96,7 @@ test("a command that already stands at the install location is left alone", asyn
   fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n", { mode: 0o600 });
   await expect(installCodexPackage(SOURCE, context, seams)).rejects.toMatchObject({ code: "installer_failed", detail: { started: false } });
   expect(fs.readFileSync(binary, "utf8")).toBe("#!/bin/sh\nexit 1\n");
-  expect(calls).toEqual(["registry https://registry.npmjs.org @openai/codex 0.172.0"]);
+  expect(calls).toEqual(["registry https://registry.npmjs.org @openai/codex 0.173.0"]);
 });
 
 test("a cancel during the package install is a cancel, and a time limit keeps its own code", async () => {
@@ -120,9 +120,9 @@ test("the registry check reads the pinned version within a bound", async () => {
   } });
   stops.push(() => server.stop(true));
   const registry = `http://127.0.0.1:${server.port}`, signal = new AbortController().signal;
-  answers["/@openai%2fcodex/0.172.0"] = Response.json({ name: "@openai/codex", version: "0.172.0" });
-  await registryHasVersion(registry, "@openai/codex", "0.172.0", signal);
-  expect(asked).toEqual(["/@openai%2fcodex/0.172.0"]);
+  answers["/@openai%2fcodex/0.173.0"] = Response.json({ name: "@openai/codex", version: "0.173.0" });
+  await registryHasVersion(registry, "@openai/codex", "0.173.0", signal);
+  expect(asked).toEqual(["/@openai%2fcodex/0.173.0"]);
   await expect(registryHasVersion(registry, "@openai/codex", "9.9.9", signal)).rejects.toMatchObject({ code: "download_failed" });
   answers["/@openai%2fcodex/0.171.0"] = Response.json({ name: "another-package", version: "0.171.0" });
   await expect(registryHasVersion(registry, "@openai/codex", "0.171.0", signal)).rejects.toMatchObject({ code: "download_failed" });
@@ -130,5 +130,5 @@ test("the registry check reads the pinned version within a bound", async () => {
   await expect(registryHasVersion(registry, "@openai/codex", "0.170.0", signal)).rejects.toMatchObject({ code: "download_failed" });
   const canceled = new AbortController();
   canceled.abort();
-  await expect(registryHasVersion(registry, "@openai/codex", "0.172.0", canceled.signal)).rejects.toBeInstanceOf(InstallCanceled);
+  await expect(registryHasVersion(registry, "@openai/codex", "0.173.0", canceled.signal)).rejects.toBeInstanceOf(InstallCanceled);
 });

@@ -1,8 +1,8 @@
-import { execFileSync, expect, fixture, mkdirSync, path, readFileSync, root, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { execFileSync, expect, fixture, mkdirSync, path, readFileSync, root, spawnSync, processTest, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 
 // Cold and warm dependency comparisons keep their real child processes and
 // cleanup within the comparator file budget while allowing publication load.
-test("a changed dependency patch cannot contaminate or reuse the baseline", async () => {
+processTest("a changed dependency patch cannot contaminate or reuse the baseline", async () => {
   const f = fixture('import { test, expect } from "bun:test"; import value from "fixture-dependency"; test("dependency returns true", () => expect(value).toBe(true));');
   const pack = path.join(f.dir, "pack", "package"); mkdirSync(pack, { recursive: true });
   writeFileSync(path.join(pack, "package.json"), JSON.stringify({ name: "fixture-dependency", version: "1.0.0", main: "index.js" }));
@@ -28,7 +28,7 @@ test("a changed dependency patch cannot contaminate or reuse the baseline", asyn
 }, 120_000);
 
 
-test.each(["relative directory", "local override"])("%s dependencies keep a green baseline and block cold and warm CLI runs", async kind => {
+processTest.each(["relative directory", "local override"])("%s dependencies keep a green baseline and block cold and warm CLI runs", async kind => {
   const check = 'import { test, expect } from "bun:test"; import value from "fixture-dependency"; test("dependency returns true", () => expect(value).toBe(true));';
   const f = fixture(check);
   const dependency = path.join(f.dir, "dependency"); mkdirSync(dependency);

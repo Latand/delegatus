@@ -1,5 +1,8 @@
 # Relay: send and read through a paired Celestia clone (Delegatus side)
 
+This document records the original group-text design. The later private-chat
+and rich-review behavior is described in the Telegram guide.
+
 ## Originating requirement
 
 Original requirement: the operator's voice comment on a decision form,

@@ -24,7 +24,7 @@ export interface SupersededBannerViewProps {
  * replaces the dead-host recovery affordances: the primary action navigates to
  * the live successor, and "resume here" is an explicit operator fork that
  * clears the durable edge (invariant 5). Pure so both actions are DOM-tested;
- * sits in the `MigrationRibbon`/`DeadHostBanner` slot family between the
+ * sits in the `MigrationRibbon` slot family between the
  * header and the feed, on desktop and inside `MobileFocusView` alike.
  */
 export function SupersededBannerView({

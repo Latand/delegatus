@@ -4,9 +4,11 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import path from "node:path";
 import { isolatedEnvironment } from "./local-gate";
 import { createHookFixture } from "./local-gate.fixture";
+import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, effectiveTestRunnerCap } from "./gate-test-slots";
 
 const roots: string[] = [];
 let activeHook: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+let releaseReservation: (() => void) | undefined;
 afterEach(async () => {
   const hook = activeHook;
   activeHook = undefined;
@@ -16,8 +18,10 @@ afterEach(async () => {
     await hook.exited;
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  releaseReservation?.();
+  releaseReservation = undefined;
 }, 20_000);
-const serviceTest = test.skipIf(process.platform !== "linux"
+const serviceTest = test.skipIf(effectiveTestRunnerCap(process.env) < 2 || process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
 
 serviceTest("native pre-push resumes only equivalent green files after its deadline", async () => {
@@ -36,6 +40,10 @@ serviceTest("native pre-push resumes only equivalent green files after its deadl
   const trigger = path.join(scratch, "change-during-file");
   const changedManager = path.join(scratch, "changed-manager");
   const env = isolatedEnvironment(path.join(scratch, "caller"), f.env);
+  // Hold the enclosing file's allowance across sequential hook invocations.
+  // A stopped comparator can leave its claim in place. The fixture verifies
+  // that the stopped invocation drained before giving the next its own root.
+  releaseReservation = claimDescendantTestSlots(env);
   const bin = path.join(scratch, "bin"); mkdirSync(bin);
   const runner = Bun.which("systemd-run")!, busctl = Bun.which("busctl")!;
   const runnerShim = path.join(bin, "systemd-run"), busShim = path.join(bin, "busctl");
@@ -109,6 +117,7 @@ test("fixture contract", async () => {
     const child = activeHook = Bun.spawn(["bash", "scripts/gate-slot.sh", "bash", ".githooks/pre-push"], {
       cwd: f.dir, stdin: "ignore", stdout: "pipe", stderr: "pipe",
       env: { ...env, CHECKPOINT_STEP_INPUT: input, LLV_GATE_LOCK_DIR: pool,
+        ...(env[DESCENDANT_TEST_ROOT_ENV] ? { [DESCENDANT_TEST_ROOT_ENV]: pool } : {}),
         ...(deadline ? { LLV_GATE_PUSH_DEADLINE: String(Date.now() + 120_000) } : {}),
         LLV_OWNED_RUN_TIMEOUT_MS: "60000",
         LLV_CHECK_ADMISSION_FILE: admissionFile, LLV_GATE_CHECK_ADMISSION_FILE: admissionFile },

@@ -16,6 +16,9 @@ export const MAX_INBOX_FILES_TOTAL_BYTES = 200 * 1024 * 1024;
 export const STREAM_INBOX_FILE_BYTES = 1024 * 1024;
 export const MAX_INLINE_INBOX_FILE_BYTES = 20 * 1024 * 1024;
 export const MAX_INLINE_INBOX_FILES_TOTAL_BYTES = 40 * 1024 * 1024;
+/** Room for 24 MiB of encoded images, 40 MiB of files before base64, and the
+ * message envelope. The attachment validators enforce their own tighter limits. */
+export const MAX_ATTACHMENT_JSON_BYTES = 80 * 1024 * 1024;
 
 export interface ComposerUploadRef {
   id: string;

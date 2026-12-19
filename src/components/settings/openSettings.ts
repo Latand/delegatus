@@ -15,6 +15,10 @@ export interface SettingsSub {
   /** Which chat, bot or tool the page is about. */
   arg?: string;
   title: string;
+  /** The page this one was opened from, which its back row returns to; absent, back returns to the section. */
+  parent?: SettingsSub;
+  /** Selectors of the control on `parent` that opened this page, tried in turn: back puts the keyboard there. */
+  returnFocus?: string[];
 }
 
 export interface OpenSettingsRequest { section: SettingsSection | null; sub?: SettingsSub }
