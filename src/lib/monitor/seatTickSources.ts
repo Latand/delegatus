@@ -1779,6 +1779,22 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
       found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
     }
+    /* Agent scopes still holding processes after their agent ended, or holding
+       a runaway number of tasks. A scope no row records has no conversation,
+       so it goes to the seat of the Viewer's own project, as machine signals do. */
+    const machineSeat = viewerOwnProjectKeys().includes(project);
+    const scopes = (Array.isArray(report.leftoverScopes) ? report.leftoverScopes : []).flatMap(leftover => {
+      const conversation = subject(leftover.conversationId);
+      if (!conversation && !(leftover.conversationId === null && machineSeat)) return [];
+      const title = conversation ? `${redactBounded(conversation.generations.at(-1)?.launchProfile.title ?? "agent", 60)} (${conversation.id})` : "no recorded agent";
+      const why = leftover.reason === "task-count" ? "runaway task count" : leftover.reason === "agent-ended" ? "agent exited" : "agent gone";
+      return [`${leftover.unit} ${leftover.tasks} tasks, ${why}: ${title}`];
+    });
+    if (scopes.length > 0) {
+      const more = scopes.length > 3 ? `; and ${scopes.length - 3} more` : "";
+      found.push({ id: "agent-scope-leftovers", actionable: true,
+        label: redactBounded(`agent scopes left running or runaway: ${scopes.slice(0, 3).join("; ")}${more}`, 800) });
+    }
   }
   const stalled = sources.retirementJournal
     ? stalledRetirementClause(sources.retirementJournal(sources.now() - RETIREMENT_STALL_WINDOW_MS))
