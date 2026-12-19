@@ -2168,6 +2168,9 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
           db.exec("PRAGMA synchronous = FULL");
           return db;
         }
+        // Effective only before the first write, which the WAL switch below
+        // is; on an existing file it changes nothing (see compactOnce).
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         const walEnabled = () => db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal";
         if (!walEnabled()) {
           try { db.exec("PRAGMA journal_mode = WAL"); }
@@ -2179,7 +2182,6 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
         }
         db.exec("PRAGMA synchronous = FULL");
         db.exec("PRAGMA journal_size_limit = 67108864");
-        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         return db;
       } catch (error) {
         db.close();
