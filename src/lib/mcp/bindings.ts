@@ -6617,6 +6617,7 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
     clientRequestId: requestId(args),
     chat: required(args, "chat"),
     document: args.document,
+    ...(args.operatorOrder !== undefined ? { operatorOrder: args.operatorOrder } : {}),
     ...(args.format === "html" || args.format === "plain" ? { format: args.format } : {}),
     ...(typeof args.replyToMessageId === "number" ? { replyToMessageId: args.replyToMessageId } : {}),
     ...(typeof args.topicId === "number" ? { topicId: args.topicId } : {}),

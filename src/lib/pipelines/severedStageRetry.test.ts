@@ -324,7 +324,7 @@ test("a CPU-flat stage autonomously retires its exact child before one replaceme
     await tickPipelines([], ports);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running" });
 
-    await bindStructuredDeliveryQueue([], { registry: stage.registry, client, liveness });
+    await bindStructuredDeliveryQueue([], { registry: stage.registry, client });
     ports.advanceWallClock(6 * 60_000);
 
     /* The first production liveness read records the baseline. Even with the
@@ -423,17 +423,7 @@ test.each(["agent", "operator", "unknown"] as const)("a severed stage retries on
       ...(origin === "agent" ? { origin: { kind: "agent" as const, conversationId: stage.conversationId } }
         : origin === "operator" ? { origin: { kind: "operator" as const } } : {}),
     });
-    await bindStructuredDeliveryQueue([], {
-      registry: stage.registry,
-      client,
-      /* Real process, real transcript, real registry; only the clock is moved,
-         so the host reaches the age the incident's host had. */
-      liveness: {
-        now: () => Date.now() + LATER_MS,
-        uptimeSeconds: () => os.uptime() + LATER_MS / 1_000,
-        processCpuMs: () => 4_700,
-      },
-    });
+    await bindStructuredDeliveryQueue([], { registry: stage.registry, client });
 
     await settles(
       () => journal.operationResult("kill-severed-stage")?.receipt.status === "delivered",

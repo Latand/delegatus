@@ -65,12 +65,12 @@ jobs:
           bun scripts/supply-chain-check.ts --base "$BASE_SHA" --lockfile-only
 
       - name: Install production and development dependencies
-        run: bun install --frozen-lockfile
+        run: node scripts/ci-install.mjs
 
       - name: Verify installed braces mitigation
         run: bun test scripts/braces-patch.test.ts
 
-      - name: Verify audit retry behavior
+      - name: Verify install and audit retry behavior
         env:
           HOME: ${{ runner.temp }}/audit-tests/home
           XDG_CONFIG_HOME: ${{ runner.temp }}/audit-tests/config
@@ -80,7 +80,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}/audit-tests/tmp
         run: |
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$LLV_CLAUDE_HOME" "$LLV_CODEX_HOME" "$TMPDIR"
-          bun test scripts/audit-with-retry.test.ts
+          bun test scripts/audit-with-retry.test.ts scripts/ci-install.test.ts
 
       - name: Audit production and development dependencies
         shell: bash
