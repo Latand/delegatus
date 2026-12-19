@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { isCleanerAuditBinding, type CleanerAuditBinding } from "@/lib/cleaner/diskJournal";
+import { protectedPathHold, skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 
 /** A durable quarantine intent. The tree moves to `trash`, inside `gate`; the
  * pass closes the gate (mode 000) before its final holder scan and owner read,
@@ -62,6 +63,8 @@ export const isGatedTrashRow = (row: unknown): row is GatedTrashRow => {
 
 /** Journal, then rename the tree out of its path. Null when it is not a plain directory. */
 export function quarantineTree(directory: string, journal: string, context?: GatedTrashRow["context"], cleaner?: GatedTrashRow["cleaner"]): GatedTrashRow | null {
+  // Shared last fence: no pass quarantines what the protected-path list holds.
+  if (protectedPathHold(directory)) return null;
   const original = fs.lstatSync(directory);
   if (!original.isDirectory() || original.isSymbolicLink()) return null;
   const gate = path.join(path.dirname(directory), `${trashName(directory)}${randomUUID()}`);
@@ -241,6 +244,10 @@ export async function settleGatedTrash(journal: string, row: GatedTrashRow, opti
     if (!row.deleting) restore(row, journal, options.retainJournal);
     return { removed: false, reason };
   };
+  if (!row.deleting) {
+    const hold = protectedPathHold(row.directory);
+    if (hold) return keep(skippedProtectedReason(hold));
+  }
   if (!row.deleting && options.beforeGate) {
     const reason = await options.beforeGate(row.trash);
     if (reason) return keep(reason);

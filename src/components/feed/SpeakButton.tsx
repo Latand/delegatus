@@ -5,8 +5,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncE
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { translate, useLocale } from "@/lib/i18n";
-import { fishAudioFreeDate, fishAudioFreeEnded, ttsProviderName, type FishAudioModel } from "@/lib/fishAudio";
-import { MAX_TTS_MESSAGE_LENGTH, isPcmTtsBackend } from "@/lib/tts";
+import { MAX_TTS_MESSAGE_LENGTH, isPcmTtsBackend, ttsProviderName } from "@/lib/tts";
 import { wordSpanAt } from "@/lib/ttsAlignment";
 import { chunkSpeech } from "@/lib/ttsChunks";
 
@@ -197,11 +196,6 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
   const option = info.options.find((candidate) => candidate.id === info.backend);
   if (!option) return null;
   const fast = isPcmTtsBackend(option.id);
-  const freeModel = option.id === "fishaudio" && option.model === "s2.1-pro-free";
-  const freeEnded = freeModel && (option.freeEnded || fishAudioFreeEnded());
-  const freeDate = fishAudioFreeDate(locale);
-  /* A phone has no right button: the menu there opens on a long press. */
-  const choosePaid = t(isMobile ? "tts.fishChoosePaidTouch" : "tts.fishChoosePaidMouse");
   const requestedVoice = fast ? pcmVoice(option) : option;
   const key = voiceKey(requestedVoice, text);
   /* "Replay aloud (free)" has to be TRUE when it is shown, so it takes both: a
@@ -310,8 +304,6 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
         if (cause instanceof TtsRequestError && cause.status === 409) void loadBackendInfo(true).catch(() => undefined);
         const message = cause instanceof TtsRequestError
           ? cause.code === "voice-not-found" ? t("tts.voiceNotFoundAlert", { provider: ttsProviderName(option.id), voice: cause.voice ?? option.voice, action: t(isMobile ? "tts.voiceChooseTouch" : "tts.voiceChooseMouse") })
-            : cause.code === "fishaudio-free-ended" ? t("tts.fishFreeEnded", { date: freeDate, action: choosePaid })
-            : cause.code === "fishaudio-free-refused" ? t("tts.fishFreeRefused", { action: choosePaid })
             : cause.connectionFailed ? t("tts.connectionFailed")
             : cause.provider ?? t("tts.requestError", { status: cause.status })
           : cause instanceof TtsPlaybackError
@@ -385,10 +377,6 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
       refuse(t("tts.missingKey", { provider: ttsProviderName(option.id), path: option.keyPath }));
       return;
     }
-    if (freeEnded && !freeReplay()) {
-      refuse(t("tts.fishFreeEnded", { date: freeDate, action: choosePaid }));
-      return;
-    }
     /* The tooltip promising a free replay is only as fresh as the last render,
        and another card's long answer can evict these chunks in between. Asked
        once more here: the audio still starts on this click, but a replay that
@@ -425,17 +413,17 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
       .catch(() => { if (mounted.current) setError(t("tts.configError")); });
   };
 
-  const pickBackend = async (backend: BackendId, model?: FishAudioModel, voice?: string): Promise<boolean> => {
-    if (info.lockedByEnv && ((model === undefined && voice === undefined) || backend !== info.backend)) return false;
+  const pickBackend = async (backend: BackendId, voice?: string): Promise<boolean> => {
+    if (info.lockedByEnv && (voice === undefined || backend !== info.backend)) return false;
     /* The menu shows the choice at once (audit B23) from a predicted copy kept
        beside the stored one, so the open menu is not remounted and keeps its
        saving guard and its error line; a refusal drops the copy. */
-    setPicked({ ...info, backend, options: info.options.map((candidate) => candidate.id === backend ? { ...candidate, ...(model ? { model } : {}), ...(voice ? { voice } : {}) } : candidate) });
+    setPicked({ ...info, backend, options: info.options.map((candidate) => candidate.id === backend ? { ...candidate, ...(voice ? { voice } : {}) } : candidate) });
     try {
       const response = await fetch("/api/tts/backend", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ backend, ...(model ? { model } : {}), ...(voice ? { voice } : {}) }),
+        body: JSON.stringify({ backend, ...(voice ? { voice } : {}) }),
       });
       if (!response.ok) return false;
       const value = (await response.json()) as BackendInfo;
@@ -463,7 +451,7 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
       ? t("tts.tooLong", { count: MAX_TTS_MESSAGE_LENGTH.toLocaleString() })
       : !option.available
         ? t("tts.missingKey", { provider: ttsProviderName(option.id), path: option.keyPath })
-        : freeEnded && !replayable ? t("tts.fishFreeEnded", { date: freeDate, action: choosePaid }) : t("tts.triggerTitle", { action: replayable ? t("tts.replayFree") : freeModel ? t("tts.readFreeModel") : t("tts.readPaid") });
+        : t("tts.triggerTitle", { action: replayable ? t("tts.replayFree") : t("tts.readPaid") });
   const title = header ? `${actionTitle} · ${t("tts.loadedSnapshot")}${text || snapshot?.activeText ? ` · ${(active ? snapshot?.activeText ?? text : text).slice(0, 100)}` : ""}` : actionTitle;
   return (
     <span className="relative inline-flex shrink-0">
@@ -488,8 +476,8 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
           freeReplay={freeReplay}
           active={active}
           tooLong={tooLong}
-          onPick={pickBackend}
-          onPickVoice={(backend, voice) => pickBackend(backend, undefined, voice)}
+          onPick={(backend) => pickBackend(backend)}
+          onPickVoice={pickBackend}
           onClose={closeMenu}
         />
       ) : null}

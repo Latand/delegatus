@@ -2310,6 +2310,8 @@ test.each(["same", "successor", "unverified"] as const)("resume cleanup keeps th
     expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBeUndefined();
     expect(registry.claimStructuredHost(key, owner)).toBeNull();
     expect(registryHostEvidence(registry.hostEntry(key), livenessProbe()).state).toBe("gone");
+    // A root that may still run can still be stopped and proven gone.
+    expect(registry.resumeFencedUntilReboot(key)).toBeNull();
     if (scenario === "successor") {
       expect(registry.releaseStructuredHostClaim(key, claim.claimOwner!, claim.claimEpoch)).toBeTrue();
       expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
@@ -2319,6 +2321,10 @@ test.each(["same", "successor", "unverified"] as const)("resume cleanup keeps th
     expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBe(scenario === "unverified" ? undefined : true);
     expect(registry.hostEntry(key)?.claimOwner).toBe(scenario === "same" ? null : claim.claimOwner);
     expect(!!registry.claimStructuredHost(key, owner)).toBe(scenario === "same");
+    // Only the unprovable tree holds the claim for the rest of this boot.
+    // The successor's claim is its own and the same writer's was released.
+    expect(registry.resumeFencedUntilReboot(key)).toBe(scenario === "unverified"
+      ? "an earlier resume of this session failed and its processes cannot be proven gone until the machine restarts" : null);
   } finally {
     if (waiter.exitCode === null && waiter.signalCode === null) await stopFixtureTree(waiter);
     registry.close();
