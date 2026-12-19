@@ -94,6 +94,28 @@ position comes back. PNGs go to `/tmp/landing-fullscreen-renders/`.
 | `audioAssets.ts` | the cue files the demo's Viewer requests at the site root, copied from `public/audio/cues/` into `dist/audio/cues/`; the build fails when one is missing. The 5 MB music bed is left out: the demo bundle loads a loop-asset module with no asset, so the sound menu omits the loop controls |
 | `capture.ts` | the render driver |
 
+## The app downloads
+
+The footer band, the page's install section, offers the Mac disk image and the
+Debian/Ubuntu package beside the prompt. Each button links straight to the
+asset on one GitHub release (`index.html`, `data-download`); the site keeps no
+copy of an installer. The release is pinned, because a link is published only
+for an asset whose bytes were checked: to move it to a newer release, download
+both assets and their `.sha256` files from that release, run `sha256sum -c` on
+each, and only then change the tag and both file names together.
+`copy.test.ts` holds the two links to one release and to the names
+`publish.yml` attaches.
+
+```
+CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-downloads
+```
+
+renders the band at 1440, 900 and 390 wide in both languages and colour
+schemes, and fails unless every button and line reads whole in the page's
+language, links to a release asset, is at least 44 px tall and reaches 4.5:1,
+and the first-open link matches the band's «I still use a terminal» link in
+size, colour, underline and height.
+
 ## Worker configuration and publication
 
 `landing/wrangler.jsonc` is the source of the `delegatus-landing` Worker

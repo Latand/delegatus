@@ -110,6 +110,15 @@ test.each([1000, 600_000])("a Claude spent window is eligible after its reset, o
     bindings: [], now: NOW })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
+test("a fresh Claude 100% reading taken after its reset remains exhausted", () => {
+  const reset = Math.floor(NOW / 1000) - 60;
+  const sample = observation(RESERVED, 100, reset);
+  sample.observedAt = sample.authCheckedAt = new Date(NOW).toISOString();
+  sample.limits!.capturedAt = Math.floor(NOW / 1000);
+  expect(selectProjectAccount({ project: ATLAS, engine: "claude", accounts: [ACCOUNTS[0]!], observations: [sample], bindings: [], now: NOW }))
+    .toMatchObject({ kind: "exhausted", resetsAt: null });
+});
+
 test.each(["cache", "transcript"] as const)("a carried Claude spent window remains bounded by its reset, source %s", source => {
   const reset = Math.floor(NOW / 1000) + 3600;
   const sample = observation(RESERVED, 100, reset);
@@ -372,6 +381,73 @@ test("fallback binding waits for all primaries and yields when capacity returns"
     expect(selectProjectAccount({ ...input, observations: [observation(RESERVED, 0)], requestedId: SPARE, requestedChoice }))
       .toEqual({ kind: "available", accountId: SPARE });
   }
+});
+
+test.each([
+  ["claude", "weekly", 100], ["claude", "session", 101],
+  ["codex", "weekly", 101], ["codex", "session", 100],
+] as const)("%s automatic selection skips a primary at %s exhaustion (%i%%)", (engine, window, usedPercent) => {
+  const reset = NOW / 1000 + 3600;
+  const primary = { ...observation(RESERVED, 30, reset), engine };
+  primary.limits!.weekly = { usedPercent: 30, resetsAt: reset };
+  primary.limits![window] = { usedPercent, resetsAt: reset, observedAt: NOW / 1000 - 1 };
+  const companion = window === "session" ? "weekly" : "session";
+  primary.limits![companion]!.observedAt = NOW / 1000 - 600;
+  const fallback = { ...observation(SPARE, 60), engine };
+  fallback.limits!.weekly = { usedPercent: 65, resetsAt: reset };
+  const spareReset = reset - 1200;
+  const exhaustedFallback = { ...fallback, limits: { ...fallback.limits!, weekly: { usedPercent: 100, resetsAt: spareReset } } };
+  const input = { project: ATLAS, engine, accounts: [...ACCOUNTS, { id: "account-outside", authPresent: true }],
+    bindings: [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }], now: NOW };
+  for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
+    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+    expect(selectProjectAccount({ ...input, ranking, observations: [primary, exhaustedFallback] }))
+      .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED, SPARE], resetsAt: spareReset });
+    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback], requestedId: RESERVED, requireCapacity: true }))
+      .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED], resetsAt: reset });
+  }
+});
+
+test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallback headroom", engine => {
+  const reset = NOW / 1000 + 3600;
+  const primary = { ...observation(RESERVED, 100, reset), engine };
+  primary.limits!.weekly = { usedPercent: 10, resetsAt: reset };
+  primary.limits!.session!.observedAt = NOW / 1000 - 600;
+  const fallback = { ...observation(SPARE, 60), engine };
+  fallback.limits!.weekly = { usedPercent: 50, resetsAt: reset };
+  const input = { project: ATLAS, engine, accounts: ACCOUNTS,
+    bindings: [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }], now: NOW };
+  for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
+    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+    const singleton = selectProjectAccount({ ...input, ranking, unavailableIds: [SPARE], observations: [primary] });
+    expect(singleton.kind).toBe(engine === "claude" ? "exhausted" : ranking === "seat" ? "unavailable" : "available");
+  }
+});
+
+test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% fallback over an exhausted or stale primary", engine => {
+  const reset = NOW / 1000 + 3600;
+  const primary = { ...observation(RESERVED, 100, reset), engine };
+  primary.limits!.weekly = { usedPercent: 100, resetsAt: reset };
+  const fallback = { ...observation(SPARE, 97, reset), engine };
+  fallback.limits!.weekly = { usedPercent: 97, resetsAt: reset };
+  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
+  const input = { project: ATLAS, engine, accounts: ACCOUNTS, bindings, now: NOW, ranking: "seat-recovery" as const };
+  expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount({ ...input, ranking: "seat", observations: [primary, fallback] }))
+    .toMatchObject({ kind: "unavailable", allowedAccountIds: [RESERVED, SPARE] });
+
+  const stalePrimary = { ...primary, observedAt: new Date(NOW - 10 * 60_000).toISOString(), authCheckedAt: new Date(NOW - 10 * 60_000).toISOString() };
+  expect(selectProjectAccount({ ...input, observations: [stalePrimary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+});
+
+test("seat replacement requires subscription capacity even with approval to spend credits", () => {
+  const reset = NOW / 1000 + 3600;
+  const spent = { ...observation(RESERVED, 100, reset), engine: "codex" as const };
+  const paid = (id: string) => id === RESERVED;
+  expect(selectHeadlessAccount([ACCOUNTS[0]!], [spent], RESERVED, [], NOW, null, paid))
+    .toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectHeadlessAccount([ACCOUNTS[0]!], [spent], RESERVED, [], NOW, null, paid, "seat-recovery"))
+    .toEqual({ kind: "exhausted", resetsAt: reset });
 });
 
 test("fallback priority covers every primary and remains scoped to engine and project", () => {

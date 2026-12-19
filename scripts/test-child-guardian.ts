@@ -3,6 +3,7 @@ import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, t
 import { procBackend } from "../src/lib/proc";
 import { recordedSupervisorObligation, recordedSupervisorRefusal, supervisorCancellation, writeEnvelope } from "../src/lib/recordedChecks/wire";
 import { cpuBudgetTimer, cpuInheritedWaitMs } from "../src/lib/runtime/cpuAdmissionBudget";
+import { waitForOwnedScopeDrain } from "../src/lib/testing/ownedDrain";
 
 const [ledger, ownerJson, supervisedBudget] = process.argv.slice(2);
 const owner = JSON.parse(ownerJson!) as ProcessIdentity;
@@ -66,7 +67,17 @@ try {
     read(); await Bun.sleep(100);
   }
   read();
-  const survivors = [...owned.values()].filter(identity => processIdentityMayRun(identity));
+  // A recorded process may still be leaving when its owner finishes: acting
+  // on a teardown signal, or ending because it saw its owner go. Judge it
+  // after the same bounded drain the cgroup check uses; a stop or deadline
+  // cleans up at once. Keep walking new descendants while it drains.
+  const running = () => [...owned.values()].filter(identity => processIdentityMayRun(identity));
+  const survivors = interrupted || expired || recordedSupervisorRefusal(recorded) ? running() : await waitForOwnedScopeDrain({
+    members: () => { read(); return running(); },
+    wait: milliseconds => Bun.sleep(milliseconds),
+    // A stop that arrives while draining ends the wait at once.
+    now: () => interrupted ? Infinity : performance.now(),
+  });
   const cause = survivors.length ? recordedSupervisorRefusal(recorded) : null;
   const cancellation = cause ? supervisorCancellation(cause) : null;
   if (survivors.length) console.error(`owned test child guardian: surviving owned processes: ${survivors.map(identity => identity.pid).join(", ")}`);

@@ -593,8 +593,15 @@ export function durableHandoffLineageFromSnapshot(snapshot: RegistryFile): Durab
   };
 }
 
-function currentDurableHandoffLineage(): DurableHandoffLineage {
+function currentDurableHandoffLineage(entries: readonly FileEntry[]): DurableHandoffLineage {
   try {
+    if (process.env.LLV_FILE_SCANNER_WORKER === "1") {
+      const origins = agentRegistry().readForFileScan(file => {
+        const lookup = durableHandoffLineageFromSnapshot(file);
+        return new Map(entries.map(entry => [entry.path, lookup.provenanceForChild(entry.path)]));
+      });
+      return { provenanceForChild: pathname => origins.get(pathname) ?? null };
+    }
     return durableHandoffLineageFromSnapshot(agentRegistry().readOnlySnapshot());
   } catch (error) {
     if (error instanceof RegistryReadError) return { provenanceForChild: () => null };
@@ -757,7 +764,7 @@ export async function linkEntries(
   options: { persist?: boolean; durableHandoffLineage?: DurableHandoffLineage } = {},
 ): Promise<void> {
   const persist = options.persist !== false;
-  const durableHandoffLineage = options.durableHandoffLineage ?? currentDurableHandoffLineage();
+  const durableHandoffLineage = options.durableHandoffLineage ?? currentDurableHandoffLineage(entries);
   loadBackgroundCommands();
   loadCompactChains();
   const limit = createLimiter(48);

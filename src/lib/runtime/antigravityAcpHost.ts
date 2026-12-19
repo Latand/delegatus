@@ -68,7 +68,7 @@ import {
   type RuntimeEventCursorRecoveryReporter,
   type RuntimeEventStore,
 } from "./eventStore";
-import { attachRuntimeEvents, boundMap, HostEventWindow, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, boundMap, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
@@ -1634,7 +1634,7 @@ export class AntigravityAcpHost implements EngineHost {
   async send(entry: QueueEntry, _firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void): Promise<DeliveryReceipt> {
     const mutationAtEntry = this.deliveryMutationSeq;
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
-    if (refill) await refill;
+    if (refill) await refillBeforeSend(refill, "antigravity");
     if (this.unavailable()) return { outcome: "rejected", reason: "dead-host" };
     const normalized = normalizeQueueEntry(entry);
 
