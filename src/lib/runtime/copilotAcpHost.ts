@@ -42,7 +42,7 @@ import type {
   SessionMaterializationEvidence,
 } from "./engineHost";
 import { normalizeQueueEntry, StructuredHostAdoptionCleanupError } from "./engineHost";
-import { attachRuntimeEvents, boundMap, HostEventWindow, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, boundMap, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
   nextRuntimeEventSequence,
@@ -592,7 +592,7 @@ export class CopilotAcpHost implements EngineHost {
    */
   async send(entry: QueueEntry, _firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void): Promise<DeliveryReceipt> {
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
-    if (refill) await refill;
+    if (refill) await refillBeforeSend(refill, "copilot");
     if (this.unavailable()) return { outcome: "rejected", reason: "dead-host" };
     const normalized = normalizeQueueEntry(entry);
     const already = this.sentEntries.get(normalized.id);

@@ -4,11 +4,26 @@ import os from "node:os";
 import path from "node:path";
 import { productionUpdatePorts, runUpdateCommand, UpdateCommandFailure } from "./production";
 import { procBackend } from "@/lib/proc";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { generateCodexSchemas } from "@/lib/accounts/codexPinnedProtocol";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 function directory() { const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-prefix-")); roots.push(root); return root; }
+
+/** Record the descendant a stub reports while it still runs. Cleanup signals
+ * only that identity, never a pid read back after the process may be gone. */
+function recordReportedDescendant(pidFile: string) {
+  let identity: ProcessIdentity | null = null;
+  const recording = setInterval(() => {
+    if (identity === null && fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      if (pid > 0) identity = captureProcessIdentity(pid);
+    }
+  }, 5);
+  return { stop: () => { clearInterval(recording); if (identity !== null) signalFixtureIdentity(identity, "SIGKILL"); } };
+}
 
 test("isolated install records exact ownership, suppresses scripts and passes no account environment", async () => {
   const root = directory(), stub = path.join(root, "bun"), versions = path.join(root, "versions");
@@ -60,12 +75,13 @@ test("schema generation waits for failed descendants to stop before rejecting", 
   fs.writeFileSync(stub, `#!${process.execPath}
 const {spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));process.exit(23);
 `, { mode: 0o700 });
+  const descendant = recordReportedDescendant(pidFile);
   try {
     await expect(generateCodexSchemas(stub, { NODE_ENV: "test" }, { timeoutMs: 5_000 })).rejects.toThrow("failed (exit 23)");
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
     expect(procBackend.pidAlive(pid) && !procBackend.processExited(pid)).toBeFalse();
   } finally {
-    if (fs.existsSync(pidFile)) { const pid = Number(fs.readFileSync(pidFile, "utf8")); try { process.kill(pid, "SIGKILL"); } catch { /* already stopped */ } }
+    descendant.stop();
   }
 });
 
@@ -74,12 +90,13 @@ test("schema generation deadline waits for descendant cleanup before rejecting",
   fs.writeFileSync(stub, `#!${process.execPath}
 const {spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);
 `, { mode: 0o700 });
+  const descendant = recordReportedDescendant(pidFile);
   try {
     await expect(generateCodexSchemas(stub, { NODE_ENV: "test" }, { timeoutMs: 200 })).rejects.toThrow("failed (timed out)");
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
     expect(procBackend.pidAlive(pid) && !procBackend.processExited(pid)).toBeFalse();
   } finally {
-    if (fs.existsSync(pidFile)) { const pid = Number(fs.readFileSync(pidFile, "utf8")); try { process.kill(pid, "SIGKILL"); } catch { /* already stopped */ } }
+    descendant.stop();
   }
 });
 

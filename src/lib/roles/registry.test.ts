@@ -8,22 +8,23 @@ import { ORCHESTRATOR_TASK_OWNERSHIP_HEADING } from "@/lib/orchestrator/prompt";
 
 import { APPLY_FIXES_GUIDANCE, FRONTEND_GUIDANCE, listRoles, resolveRole, resolveSpawnRole, roleFenceBlock, roleScaffoldBody, roleSpawnPrompt, SPAWN_COMPLETION } from "./registry";
 
-test("merger resolves a required reviewed-PR list with a read-write, non-nesting profile", () => {
-  expect(resolveRole("merger", {})).toMatchObject({ ok: false, error: "missing required role parameter: prs" });
+test("merger discovers by default and preserves explicit scope with a read-write, non-nesting profile", () => {
+  expect(resolveSpawnRole({ role: "merger" })).toMatchObject({ ok: true, value: { params: { prs: "" } } });
   const resolved = resolveSpawnRole({ role: "merger", roleParams: { prs: "12@abcdef1,13@1234567" } });
   expect(resolved).toMatchObject({ ok: true });
   const role = resolveRole("merger", { prs: "12@abcdef1,13@1234567" });
   if (!role.ok) throw new Error(role.error);
   expect(role.value.config).toEqual({ engine: "codex", model: "gpt-6.2-sol", effort: "high" });
   expect(role.value.definition.capabilities).toEqual([]);
-  expect(role.value.prompt).toContain("12@abcdef1,13@1234567");
+  expect(role.value.params.prs).toBe("12@abcdef1,13@1234567");
 });
 
-test("role registry exposes the thirteen role ids and campaign-ready orchestrator config", () => {
+test("role registry exposes the fourteen role ids and campaign-ready orchestrator config", () => {
   const roles = listRoles();
 
   expect(roles.map((role) => role.id)).toEqual([
     "orchestrator",
+    "legatus",
     "reviewer",
     "verifier",
     "builder",
@@ -39,6 +40,7 @@ test("role registry exposes the thirteen role ids and campaign-ready orchestrato
   ]);
   expect(Object.fromEntries(roles.map((role) => [role.id, role.config]))).toEqual({
     orchestrator: { engine: "claude", model: "opus", effort: "high" },
+    legatus: { engine: "codex", model: "gpt-6.2-sol", effort: "high" },
     reviewer: { engine: "codex", model: "gpt-6.2-sol", effort: "xhigh" },
     verifier: { engine: "codex", model: "gpt-6.2-sol", effort: "high" },
     builder: { engine: "codex", model: "gpt-6.2-sol", effort: "high" },
@@ -112,7 +114,7 @@ test("role registry rejects unknown and missing required parameters with bounded
   });
   expect(resolveRole("no-such-role", {})).toEqual({
     ok: false,
-    error: "unknown role: no-such-role (allowed: orchestrator, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer, merger, maintainer, curator, issue-reporter, visual-critic)",
+    error: "unknown role: no-such-role (allowed: orchestrator, legatus, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer, merger, maintainer, curator, issue-reporter, visual-critic)",
   });
 });
 
@@ -257,8 +259,10 @@ test("an empty optional parameter drops its labelled line", () => {
   expect(deployer.value.prompt).not.toContain("Pull request:");
 });
 
-test("every role scaffold carries the working rules once and names no stack, project file or retired marker", () => {
+test("worker and project seat scaffolds carry the shared rules once", () => {
   for (const definition of listRoles()) {
+    // The installation coordinator uses its own launch path, covered below.
+    if (definition.id === "legatus") continue;
     for (const params of [{ mode: definition.id === "builder" ? "apply-fixes" : "", domain: "frontend" }, { mode: definition.id === "builder" ? "prototype" : "" }] as RoleParamValues[]) {
       const scaffold = roleScaffoldBody(definition, params) + roleFenceBlock(definition);
       const body = definition.id === "orchestrator" ? roleSpawnPrompt({ role: "orchestrator", scaffold }, "Coordinate the lanes.") : scaffold;

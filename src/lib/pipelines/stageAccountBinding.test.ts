@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 
 /* Everything here runs against a throwaway state directory: pipelines, the
    binding record and the role registry all resolve inside this sandbox, and
@@ -710,6 +710,57 @@ test("every allowed account out of capacity is reported as capacity, not solved 
       .rejects.toThrow(`no allowed claude account has capacity for project ${ATLAS} (allowed claude accounts: ${RESERVED}); resetsAt=2026-08-30T11:00:00.000Z`);
   } finally {
     resolve.mockRestore();
+  }
+});
+
+test.each(["claude", "codex"] as const)("an unpinned %s stage reserves its fallback when the primary has no verified headroom", async engine => {
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const registry = agentRegistry();
+  const now = Date.parse("2026-10-10T10:00:00Z");
+  const at = new Date(now).toISOString();
+  const reset = now / 1000 + 3600;
+  const create = (label: string) => {
+    const account = engine === "claude" ? createManagedClaudeAccount(label) : createManagedCodexAccount(label);
+    // A Claude launch needs a current OAuth expiry before its health probe runs.
+    fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), engine === "claude"
+      ? JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: `token-${label}`, expiresAt: now + 3_600_000 } }) : "{}", { mode: 0o600 });
+    return account.id;
+  };
+  const primary = create("Account A");
+  const fallback = create("Account B");
+  const sample = (accountId: string, usedPercent: number, weeklyAt: number) => ({ engine, accountId,
+    authenticated: true, authCheckedAt: at, observedAt: at, bootId: "stage-capacity-fixture",
+    provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: { usedPercent: 20, resetsAt: reset }, weekly: { usedPercent, resetsAt: reset, observedAt: weeklyAt },
+      plan: null, capturedAt: now / 1000 },
+  });
+  seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [
+    { engine, accountId: primary, project: ATLAS, createdAt: at },
+    { engine, accountId: fallback, project: ATLAS, createdAt: at, fallback: true },
+  ] });
+  setSystemTime(now);
+  // The Claude health probe reads live usage; answer it here instead of the network.
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({
+    five_hour: { utilization: 20, resets_at: new Date(reset * 1000).toISOString() },
+    seven_day: { utilization: 60, resets_at: new Date(reset * 1000).toISOString() },
+  })) as unknown as typeof globalThis.fetch;
+  try {
+    const base = spawnInput(null);
+    const role = { ...base.role, engine, model: engine === "claude" ? "opus" : "gpt-5.6-sol" };
+    for (const [used, age] of [[100, 1], [25, 600]] as const) {
+      registry.recordQuotaObservations([sample(primary, used, now / 1000 - age), sample(fallback, 60, now / 1000 - 1)]);
+      const reserved: (string | null | undefined)[] = [];
+      await expect(defaultPipelinePorts().spawnAgent({ ...base, role, clientAttemptId: `stage-capacity-${engine}-${used}` },
+        reservation => { reserved.push(reservation.accountId); })).rejects.toThrow("runtime host");
+      expect(reserved).toEqual([fallback]);
+    }
+  } finally {
+    globalThis.fetch = fetchBefore;
+    setSystemTime();
+    clearAccountFixture(BINDINGS_SOURCE);
   }
 });
 

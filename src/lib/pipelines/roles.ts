@@ -63,12 +63,21 @@ export const pipelineRoleLookup: PipelineRoleLookup = (roleId, params, project =
      body can be trimmed to the store cap without ever cutting a fence. */
   /* A pipeline stage never carries the seat mandate, so an orchestrator stage
      reads the working rules and the worker rule after its scaffold. */
-  const render = (values: typeof parameters) => definition.id === "orchestrator"
+  const render = (values: typeof parameters, visualSelfCheck = true) => definition.id === "orchestrator"
     ? `${roleScaffoldBody(definition, values, project, true)}\n\n${ORCHESTRATOR_WITHOUT_MANDATE_RULES}`
-    : roleScaffoldBody(definition, values, project);
-  const body = render(parameters);
+    : roleScaffoldBody(definition, values, project, false, visualSelfCheck);
   const fences = roleFenceBlock(definition);
   const budget = MAX_SCAFFOLD_LENGTH - fences.length;
+  const supplied = definition.parameters.filter((parameter) => parameter.kind === "text" && parameters[parameter.key] !== defaultRoleParameterValue(parameter));
+  const withDefaults = supplied.length
+    ? { ...parameters, ...Object.fromEntries(supplied.map((parameter) => [parameter.key, defaultRoleParameterValue(parameter)])) }
+    : parameters;
+  /* The builder's visual self-check repeats what the visual critic judges.
+     It yields to a stored override that fills the cap without it, so an
+     override that fit before the check existed still stores whole; supplied
+     text never displaces it, because that overflow is refused below. */
+  const visualSelfCheck = definition.id !== "builder" || render(withDefaults).length <= budget;
+  const body = render(parameters, visualSelfCheck);
   /* The trim stays for an operator override stored near the cap. A cut that
      only the supplied text values cause is reported instead, so the stage is
      refused before its scaffold is stored without the end of its rules. */
@@ -76,9 +85,8 @@ export const pipelineRoleLookup: PipelineRoleLookup = (roleId, params, project =
   // Stored overrides can fill the cap before the shared working rules begin.
   const storedBody = trimmedBody.includes(OPERATOR_CORRECTION_RULE)
     ? trimmedBody : `${OPERATOR_CORRECTION_RULE}\n\n${body}`.slice(0, budget);
-  const supplied = definition.parameters.filter((parameter) => parameter.kind === "text" && parameters[parameter.key] !== defaultRoleParameterValue(parameter));
   const parameterOverflow = body.length > budget && supplied.length > 0
-    && render({ ...parameters, ...Object.fromEntries(supplied.map((parameter) => [parameter.key, defaultRoleParameterValue(parameter)])) }).length <= budget
+    && render(withDefaults, visualSelfCheck).length <= budget
     ? { keys: supplied.map((parameter) => parameter.key), characters: body.length - budget }
     : undefined;
   return {

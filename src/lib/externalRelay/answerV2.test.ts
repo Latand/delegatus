@@ -1,11 +1,18 @@
 import { expect, test } from "bun:test";
 import { answerCapabilities, checkedAnswerV2, richTextRefusal, checkedButtons, checkedCaption, withAnswerParts } from "./answerV2";
-import { answerSchema, checkedAnswer, requestSchema } from "./protocol";
+import { answerSchema, checkedAnswer, requestSchema, RELAY_SERVICE_STATUS } from "./protocol";
 import { sampleRequest } from "./request.fixture";
 import { richRequest } from "./rich.fixture";
 const request = richRequest(true);
 const caps = answerCapabilities(request, "codex");
 const reply = (text: string, format = "rich_markdown", extra = {}) => ({ action: "reply", text, reply_to: "unknown", format, ...extra });
+test("negotiated rich model replies cannot set service status", () => {
+  const request = richRequest();
+  request.features!.push(RELAY_SERVICE_STATUS);
+  const raw = reply("Which project?", "rich_markdown", { service: { code: "no_answer", language: null } });
+  expect(checkedAnswerV2(raw, request, answerCapabilities(request, "codex")))
+    .toEqual({ action: "reply", text: "Which project?", reply_to: null, format: "rich_markdown", buttons: [] });
+});
 test("negotiation requires per-request features, guide and attachment limits", () => {
   expect(caps).toMatchObject({ rich: true, media: true, generate: true, plainMax: 4000, richMax: 32000 });
   expect(answerCapabilities(request, "claude").generate).toBe(false);

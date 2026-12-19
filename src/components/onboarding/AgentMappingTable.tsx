@@ -16,6 +16,7 @@ import { lockedEngine } from "@/lib/roles/locks";
 import { mappingRowRefusal } from "@/lib/roles/sizing";
 import type { RoleConfig, RoleEngine, RoleId, RoleMappingReset, RoleVariantId } from "@/lib/roles/types";
 
+import { AntigravityConfirm, roleWriteRefusal } from "./AntigravityConfirm";
 import { useNow } from "./programPresence";
 
 /**
@@ -42,6 +43,8 @@ export type EngineStatus = {
   unknown?: "loading" | "failed" | "unrecorded";
   /** The engine's command does not resolve here, whatever its sign-in says. */
   missing?: boolean;
+  /** The quota reading behind this status is stale (`limits.freshness`): the banner claims nothing from it and offers no move. */
+  stale?: boolean;
   /** The engine's active account, for the headroom line. */
   account: AccountOption | null;
 };
@@ -178,8 +181,12 @@ export function patchBody(changes: readonly { row: RowKey; config: RoleConfig | 
 
 export type RoleMove = { row: RowKey; config: RoleConfig | null };
 
-/** The engines a move may land on, in the order the rule tries them. */
+/** The engines a move names, in the order the rule lists them. */
 const MOVE_ORDER: readonly RoleEngine[] = ["claude", "codex", "antigravity"];
+
+/** The engines the rule may land a row on by itself. Antigravity is never one of them: a role moves there only when the
+    person confirms that move for that row (`antigravityMoves`), never from an account state, a banner or a stale reading. */
+const LANDING_ORDER: readonly RoleEngine[] = ["claude", "codex"];
 
 /** Whether the rule may put `row` on `engine`: a locked role runs on its one engine, and the orchestrator on Claude or Codex. */
 function mayMoveTo(row: RowKey, engine: RoleEngine): boolean {
@@ -195,8 +202,9 @@ export type ConnectedEngines = { claude: KnownEngine; codex: KnownEngine; antigr
  * Where the accounts put one row (docs/design/onboarding-v2.md §5). A row
  * whose engine has a signed-in account stays. Otherwise it goes back to its
  * shipped runtime (keeping its memory cap) when that engine is signed in, and else to the first
- * signed-in engine it may run on, in the order Claude, Codex, Antigravity,
- * with the model and effort `equivalentConfig` defines for the pair. A row
+ * signed-in engine it may run on, in the order Claude, Codex (never Antigravity:
+ * that move needs the person's confirmation), with the model and effort
+ * `equivalentConfig` defines for the pair. A row
  * nothing signed in may run stays where it is; `waiting` says so. A row whose
  * own engine is not known yet stays, and so does a row whose landing is not
  * known yet: an engine the rule would try before the chosen one (the shipped
@@ -208,7 +216,7 @@ export function ruledRuntime(row: RowKey, config: RoleConfig, shipped: RoleConfi
   const unknown = (engine: RoleEngine) => statuses[engine]?.unknown !== undefined;
   if (connected(config.engine) || unknown(config.engine)) return { config, waiting: false };
   /* The engines the row could land on, in the order the rule tries them. The first one not confirmed absent decides: signed in, it takes the row; not known yet, it holds the row where it is. */
-  const target = [...(shipped ? [shipped.engine] : []), ...MOVE_ORDER.filter((engine) => mayMoveTo(row, engine))].find((engine) => connected(engine) || unknown(engine));
+  const target = [...(shipped && shipped.engine !== "antigravity" ? [shipped.engine] : []), ...LANDING_ORDER.filter((engine) => mayMoveTo(row, engine))].find((engine) => connected(engine) || unknown(engine));
   if (!target) return { config, waiting: true };
   if (unknown(target)) return { config, waiting: false };
   /* The memory cap does not depend on the engine: a row sent back to its shipped runtime keeps the cap the install gave it, as `equivalentConfig` carries it on any other move. */
@@ -222,6 +230,15 @@ export function moveOf(row: RowKey, from: RoleConfig, to: RoleConfig, shipped: R
     change: { row, config: sameRuntime(to, shipped) ? null : to },
     undo: { row, config: sameRuntime(from, shipped) ? null : from },
   };
+}
+
+/** The rows a set of changes would put on Antigravity that are not on it now: the moves that need the person's confirmation.
+    A row already on Antigravity that changes its model or effort is not one. */
+export function antigravityMoves(roles: readonly MappingCatalogItem[], changes: readonly RoleMove[]): RowKey[] {
+  return changes.flatMap(({ row, config }) => {
+    const target = config ?? shippedOf(roles, row);
+    return target?.engine === "antigravity" && configOf(roles, row)?.engine !== "antigravity" ? [row] : [];
+  });
 }
 
 /**
@@ -248,7 +265,7 @@ export function accountsMove(roles: readonly MappingCatalogItem[], statuses: Con
 } {
   const moved: { row: RowKey; from: RoleConfig; to: RoleConfig; shipped: RoleConfig | null }[] = [];
   const waiting: { row: RowKey; engine: RoleEngine }[] = [];
-  const any = MOVE_ORDER.some((engine) => statuses[engine]?.connected === true);
+  const any = LANDING_ORDER.some((engine) => statuses[engine]?.connected === true);
   if (any) for (const row of ALL_ROWS) {
     const config = configOf(roles, row);
     if (!config) continue;
@@ -722,8 +739,8 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
         headers: { "content-type": "application/json" },
         body: JSON.stringify(request),
       });
-      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; resets?: RoleMappingReset[]; error?: string } | null;
-      if (!response.ok || !body?.roles) throw new Error(body?.error || `HTTP ${response.status}`);
+      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; resets?: RoleMappingReset[]; error?: string; code?: string } | null;
+      if (!response.ok || !body?.roles) throw new Error(roleWriteRefusal(body, response.status, t));
       setRoles(body.roles);
       setResets(body.resets ?? []);
       replaceRoleCatalog(body.roles);
@@ -736,6 +753,21 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   }, [roles]);
   const save = useCallback((changes: { row: RowKey; config: RoleConfig | null }[]): Promise<boolean> =>
     roles ? put(patchBody(changes), applyLocally(roles, changes)) : Promise.resolve(false), [roles, put]);
+  /* A move onto Antigravity waits for the person's confirmation, which names its rows. Everything else saves at once. */
+  const [confirmation, setConfirmation] = useState<{ changes: RoleMove[]; rows: RowKey[] } | null>(null);
+  const saveChecked = useCallback((changes: RoleMove[]): Promise<boolean> => {
+    if (!roles) return Promise.resolve(false);
+    const rows = antigravityMoves(roles, changes);
+    if (!rows.length) return save(changes);
+    setConfirmation({ changes, rows });
+    return Promise.resolve(false);
+  }, [roles, save]);
+  const confirmAntigravity = () => {
+    if (!confirmation || !roles) return;
+    const { changes, rows } = confirmation;
+    setConfirmation(null);
+    void put({ ...patchBody(changes), confirmAntigravity: rows.map(rowId) }, applyLocally(roles, changes));
+  };
   const resetPrompt = useCallback((roleId: RoleId): Promise<boolean> =>
     roles
       ? put({ overrides: { [roleId]: { promptScaffold: null } } }, roles.map((role) => role.id === roleId && role.shipped?.promptScaffold
@@ -767,7 +799,9 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   /* The rule of the guide's Roles step, offered here as one press: the rows whose engine is confirmed absent, moved to one
      that is signed in. An engine not known yet moves nothing, so its rows are never offered. */
   const move = accountsMove(roles, statuses);
-  const offered = move.count > 0 && !bannerLeft;
+  /* A reading the server marked stale is no ground for a move: neither the engine a row leaves nor the one it lands on may rest on one. */
+  const staleReading = [...move.from, ...move.to].some((engine) => statuses[engine].stale === true);
+  const offered = move.count > 0 && !bannerLeft && !staleReading;
   const line = failed ? "failed" : loading ? "loading" : null;
   if (line && !lineShown) setLineShown(true);
   /* A warning that arrived takes the line's place; it moves the rows anyway. */
@@ -780,6 +814,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
     if (!now.roles) return;
     const fresh = accountsMove(now.roles, now.statuses);
     if (!fresh.count || !fresh.from.every((engine) => engineAbsent(now.statuses[engine]))) return;
+    if ([...fresh.from, ...fresh.to].some((engine) => now.statuses[engine]?.stale === true)) return;
     void save(fresh.changes).then((ok) => { if (ok) setReceipt({ count: fresh.count, engines: fresh.to, undo: fresh.undo, rows: fresh.receiptRows }); });
   };
 
@@ -827,10 +862,13 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
           </div>
         </div>
       ) : null}
+      {confirmation ? (
+        <AntigravityConfirm labels={confirmation.rows.map((row) => rowLabel(row, t))} onConfirm={confirmAntigravity} onCancel={() => setConfirmation(null)} />
+      ) : null}
       {receipt ? (
         <p role="status" data-mapping-receipt="" data-settings-unit="" className="flex flex-wrap items-center gap-x-2 text-ui text-secondary">
           {t("onboarding.agents.moved", { count: receipt.count, connected: engineNames(receipt.engines, t) })}
-          <button type="button" data-mapping-undo="" onClick={() => { const undo = receipt.undo; setReceipt(null); void save(undo); }} className="rounded-[6px] font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:min-w-11 max-sm:items-center max-sm:justify-center">
+          <button type="button" data-mapping-undo="" onClick={() => { const undo = receipt.undo; setReceipt(null); void saveChecked(undo); }} className="rounded-[6px] font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:min-w-11 max-sm:items-center max-sm:justify-center">
             {t("onboarding.agents.undo")}
           </button>
         </p>
@@ -880,7 +918,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                       now={now}
                       layout={layout}
                       framed={framed}
-                      onChange={(next) => { setReceipt(null); void save([{ row, config: next }]); }}
+                      onChange={(next) => { setReceipt(null); void saveChecked([{ row, config: next }]); }}
                       onResetPrompt={() => { setReceipt(null); void resetPrompt(row.roleId); }}
                       onConnect={(engine) => onConnect(engine, rowId(row))}
                     />

@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 
+import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
+import { deepFreeze } from "@/lib/deepFreeze";
+import type { Pipeline } from "@/lib/pipelines/types";
 import type { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import type { AttentionDismissalV1 } from "./dismissals";
-import { questionRouteReader, storedWaitingRoundIds, type RoutingSources } from "./routeOverlay";
+import { questionRouteReader, storedWaitingRoundIds, withLaneRoutes, type RoutingSources } from "./routeOverlay";
 import type { AttentionEscalationMark } from "./routeTypes";
 
 /*
@@ -76,4 +79,29 @@ test("a question nobody escalated reaches the operator with no seat, and the sea
   expect(questionRouteReader(sources({ seats: activeSeat }), now, waiting)(worker)).toBe(true);
   /* An unreadable task store keeps nothing on a form. */
   expect(questionRouteReader(sources({ escalations: [escalation] }), now, () => { throw new Error("busy"); })(worker)).toBe(false);
+});
+
+/* A lane refused while its checkout was being prepared: parked, with no stage attempt. */
+const unprepared = (id: string, project = "project-a", over: Partial<Pipeline> = {}): Pipeline => ({
+  id, task: id, taskIds: [], project, state: "needs_decision", createdAt: at, closedAt: null, stateDetail: "state patch row budget exceeded",
+  stages: [{ id: "build", kind: "run" }], runs: [], cursor: { stageId: "build", state: "pending" }, srcConversationId: "conversation_seat", ...over,
+}) as unknown as Pipeline;
+const listed = (pipelines: Pipeline[]) => buildNeedsYouQueue([], pipelines, now, []).map((entry) => entry.id);
+
+test("a lane pushed beside the scan waits on its project's seat, before its first stage too; one with no seat to wake stays the operator's", () => {
+  const rows = deepFreeze([unprepared("lane-seat"), unprepared("lane-seatless", "project-b"), unprepared("lane-running", "project-a", { state: "running" })]);
+  /* What the store holds asks the operator about every one of them. */
+  expect(listed([...rows])).toEqual(["lane-seat", "lane-seatless"]);
+  const routed = withLaneRoutes(rows, now, sources({ seats: activeSeat }), () => new Set());
+  expect(routed[0]!.attentionRoute).toMatchObject({ owner: "seat", seat: "conversation_seat" });
+  expect(listed(routed)).toEqual(["lane-seatless"]);
+  expect(listed(withLaneRoutes(rows, now, sources({ seats: activeSeat, tick: false }), () => new Set()))).toEqual(["lane-seat", "lane-seatless"]);
+  expect(listed(withLaneRoutes(rows, now, sources(), () => new Set()))).toEqual(["lane-seat", "lane-seatless"]);
+});
+
+test("pushed lanes that wait on nobody read no store, and an unreadable store leaves a wait with the operator", () => {
+  const unread = { ...sources(), seats: () => { throw new Error("seats were read"); } };
+  const running = [unprepared("lane-running", "project-a", { state: "running" })];
+  expect(withLaneRoutes(running, now, unread, () => { throw new Error("tasks were read"); })).toEqual(running);
+  expect(listed(withLaneRoutes([unprepared("lane-seat")], now, unread))).toEqual(["lane-seat"]);
 });

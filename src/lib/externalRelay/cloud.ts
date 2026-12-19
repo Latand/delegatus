@@ -129,7 +129,8 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
           if (!cwd.startsWith("/") || cwd.includes("\0")) throw new CloudFailure(true);
           const response = await rpc("thread/start", {
             ...(request.privateContext ? { ephemeral: true } : {}),
-            model, allowProviderModelFallback: false, approvalPolicy: "never", serviceTier: "ultrafast",
+            // No serviceTier: the account's default tier applies; the relay never picks one itself.
+            model, allowProviderModelFallback: false, approvalPolicy: "never",
             environments: [{ environmentConfigId: request.environmentId, cwd }], deferredEnvironment: true,
             sandbox: request.fullAccess ? "danger-full-access" : "read-only",
             config: { ...(request.effort ? { model_reasoning_effort: request.effort } : {}), ...(request.fullAccess ? {} : {

@@ -501,6 +501,7 @@ function feedEngine(engine: string): FeedEngine {
   if (engine === "openclaw") return "openclaw";
   if (engine === "copilot") return "copilot";
   if (engine === "antigravity") return "antigravity";
+  if (engine === "opencode") return "opencode";
   return "claude";
 }
 
@@ -1865,7 +1866,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const normalize = <T,>(kind: string, input: unknown, compute: () => T): T => history ? history.normalize(kind, input, compute) : compute();
   const readCodexOutput = (input: unknown) => normalize("output", input, () => toolOutput(input));
   const readCodexUser = (input: unknown) => normalize("user", input, () => normalizeCodexUserContent(input));
-  const jsonl = cfg.fmt === "claude" || cfg.fmt === "codex" || cfg.fmt === "openclaw" || cfg.fmt === "copilot" || cfg.fmt === "antigravity";
+  const jsonl = cfg.fmt === "claude" || cfg.fmt === "codex" || cfg.fmt === "openclaw" || cfg.fmt === "copilot" || cfg.fmt === "antigravity" || cfg.fmt === "opencode";
 
   const entries: StoredEntry[] = [];
   const initialFrontier: {
@@ -4129,6 +4130,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           else if (cfg.fmt === "openclaw") renderOpenclaw(record);
           else if (cfg.fmt === "copilot") renderCopilot(record);
           else if (cfg.fmt === "antigravity") renderAntigravity(record);
+          else if (cfg.fmt === "opencode") {
+            const text = textPart(record.text);
+            if (record.role === "user" && text.trim()) push({ kind: "user", ts: record.timestamp, text });
+            else if (record.role === "assistant") addProse(record.timestamp, text, textPart(record.id) || undefined);
+          }
           else renderCodex(record);
           if (facts?.fails) finishTurn(true);
           else if (facts?.closes) finishTurn(false);

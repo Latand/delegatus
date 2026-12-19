@@ -409,6 +409,129 @@ test("a height dragged before the taller default is dropped; one dragged since i
   expect(section(kept).style.getPropertyValue("--seat-h")).toBe("420px");
 });
 
+test("the height grip announces its floor, the window's stop and the height it sets, and its arrows reach past the window", async () => {
+  /* Never dragged: the default, three quarters of the 900 px window; the stop is one and a half windows. */
+  const fresh = mountSeat();
+  await settle();
+  const grip = fresh.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(grip.getAttribute("aria-valuemin")).toBe("160");
+  expect(grip.getAttribute("aria-valuemax")).toBe("1350");
+  expect(grip.getAttribute("aria-valuenow")).toBe("675");
+  expect(section(fresh).style.getPropertyValue("--seat-h")).toBe("");
+
+  /* A height near the stop steps over the old 75% stop and ends at the new one. */
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1320, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const tall = mountSeat();
+  await settle();
+  const tallGrip = tall.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(tallGrip.getAttribute("aria-valuenow")).toBe("1320");
+  keyOn(tallGrip, "ArrowDown");
+  await settle();
+  expect(stored().height).toBe(1350);
+  expect(section(tall).style.getPropertyValue("--seat-h")).toBe("1350px");
+  expect(tallGrip.getAttribute("aria-valuenow")).toBe("1350");
+  keyOn(tallGrip, "ArrowDown");
+  await settle();
+  expect(stored().height).toBe(1350);
+  keyOn(tallGrip, "ArrowUp");
+  await settle();
+  expect(stored().height).toBe(1310);
+});
+
+test("a tall height kept from a larger window announces this window's stop and stays stored for when the window grows", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const host = mountSeat();
+  await settle();
+  const grip = () => host.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(grip().getAttribute("aria-valuenow")).toBe("1300");
+  try {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 820 }));
+    await settle();
+    expect(grip().getAttribute("aria-valuemax")).toBe("1230");
+    expect(grip().getAttribute("aria-valuenow")).toBe("1230");
+    /* The stored height is untouched; the stylesheet draws it at this window's stop. */
+    expect(stored().height).toBe(1300);
+    expect(section(host).style.getPropertyValue("--seat-h")).toBe("1300px");
+  } finally {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 900 }));
+  }
+  await settle();
+  expect(grip().getAttribute("aria-valuemax")).toBe("1350");
+  expect(grip().getAttribute("aria-valuenow")).toBe("1300");
+});
+
+test("a height kept from a taller window steps from this window's stop: the first ArrowUp moves the seat", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 820 }));
+  try {
+    const host = mountSeat();
+    await settle();
+    const grip = host.querySelector('[data-seat-grip=""]') as HTMLElement;
+    expect(grip.getAttribute("aria-valuenow")).toBe("1230");
+    keyOn(grip, "ArrowUp");
+    await settle();
+    expect(stored().height).toBe(1190);
+    expect(grip.getAttribute("aria-valuenow")).toBe("1190");
+  } finally {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 900 }));
+  }
+});
+
+test("a dragged seat's composer may grow it up to the grip's stop; one nobody dragged keeps the default's cap", async () => {
+  /* The stylesheet reads --seat-grow-to as the seat's max-height, the room
+     `seatGrowth` and `seatComposerBudget` measure (kanbanBoard.css). */
+  const fresh = mountSeat();
+  await settle();
+  expect(section(fresh).style.getPropertyValue("--seat-grow-to")).toBe("");
+  flushSync(() => fresh.remove());
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const dragged = mountSeat();
+  await settle();
+  expect(section(dragged).style.getPropertyValue("--seat-h")).toBe("300px");
+  expect(section(dragged).style.getPropertyValue("--seat-grow-to")).toBe("var(--seat-stop-h)");
+});
+
+test("arrow keys on the grip wait for the seat's own height transition only, once, and stop waiting when the grip loses focus", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1350, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const host = mountSeat();
+  await settle();
+  const seatSection = section(host);
+  const grip = host.querySelector('[data-seat-grip=""]') as HTMLElement;
+  let scrolled = 0;
+  grip.scrollIntoView = () => { scrolled += 1; };
+  grip.focus();
+  /* At the stop, as under reduced motion, the seat's height never transitions. */
+  for (let press = 0; press < 5; press += 1) keyOn(grip, "ArrowDown");
+  await settle();
+  await settle();
+  expect(stored().height).toBe(1350);
+  scrolled = 0;
+  const transitionEnd = (target: HTMLElement, propertyName: string) => {
+    const event = new dom.Event("transitionend", { bubbles: true });
+    Object.defineProperty(event, "propertyName", { value: propertyName });
+    flushSync(() => target.dispatchEvent(event as unknown as Event));
+  };
+  /* A transition inside the card, a button's hover, bubbles up and moves nothing. */
+  const child = seatSection.querySelector("button") as HTMLElement;
+  transitionEnd(child, "background-color");
+  transitionEnd(seatSection, "width");
+  expect(scrolled).toBe(0);
+  /* The seat's own height arriving keeps the grip in view once, not once per press. */
+  transitionEnd(seatSection, "height");
+  transitionEnd(seatSection, "height");
+  expect(scrolled).toBe(1);
+
+  keyOn(grip, "ArrowUp");
+  await settle();
+  await settle();
+  scrolled = 0;
+  /* Focus that left and came back without a key: the wait ended with the blur. */
+  grip.blur();
+  grip.focus();
+  transitionEnd(seatSection, "height");
+  expect(scrolled).toBe(0);
+});
+
 /* `currentTask` is the answer's own account of the live seat's notes task: its
    id, its title and whether it holds notes. Null stands for a seat whose launch
    minted no task at all. */

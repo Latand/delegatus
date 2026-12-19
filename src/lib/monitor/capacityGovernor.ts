@@ -3,10 +3,7 @@ import type { FileHandle } from "node:fs/promises";
 import { z } from "zod";
 import { statePath } from "@/lib/configDir";
 import { readOperatorSettings, withLegatusDecisionSettingAsync } from "@/lib/operator/settings";
-import { governWorkerLimits } from "@/lib/operator/workerLimit";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
-import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
-import { projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { oldestCapacityWorkSql } from "@/lib/state/capacityQueue";
 import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
 import { queueCapacityIncident } from "./seatAgenda";
@@ -53,30 +50,16 @@ function oldestQueuedWork(): QueuedWork | null {
   return db.query<QueuedWork, []>(oldestCapacityWorkSql).get();
 }
 
-function runningWorkers() {
-  const db = sharedStateReadonlyDatabase(statePath("state.sqlite"));
-  // Only live lane identities. The ordinary worker counter also includes live
-  // seat children and applies its canonical-parent and deputy exclusions.
-  return projectWorkerCounts({
-    pipelines: () => db.query<{ project: string; state: string }, []>(`SELECT
-      json_extract(r.value_json,'$.project') AS project, w.kind AS state
-      FROM pipeline_controller_work w JOIN state_rows r ON r.collection='pipelines' AND r.row_key=w.row_key
-      WHERE w.kind IN ('running','provisioning') AND json_extract(r.value_json,'$.closedAt') IS NULL
-      AND json_extract(r.value_json,'$.hiddenAt') IS NULL AND json_extract(r.value_json,'$.dismissedAt') IS NULL`).all(),
-  }, { resolveSeatDirectories: false });
-}
-
 interface GovernorPorts {
   now(): number;
   sample(): Promise<CapacitySample>;
   queue(): QueuedWork | null;
   diskFreeBytes(directory: string): Promise<number>;
   flushCheckpoint?: (file: FileHandle) => Promise<void>;
-  counts(): ReturnType<typeof projectWorkerCounts>;
   current(project: string, conversationId: string, epoch: number): boolean;
 }
 const production: GovernorPorts = {
-  now: Date.now, sample: sampleCapacity, queue: oldestQueuedWork, counts: runningWorkers,
+  now: Date.now, sample: sampleCapacity, queue: oldestQueuedWork,
   async diskFreeBytes(directory) {
     const disk = await fs.promises.statfs(directory);
     return disk.bavail * disk.bsize;
@@ -175,28 +158,10 @@ export async function checkCapacity(project: string, conversationId: string, epo
       next.gauge.decision = "hold";
       next.gauge.reason = "Queued work changed during sampling";
     } else if (next.gauge.decision === "raise") next.lowSince = at;
-    const kind = next.gauge.decision;
+    // Capacity decisions describe measured conditions. Worker limits are set through explicit controls.
     const valid = () => current() && queueCurrent();
-    let savedObservation = false;
-    const save = async (holdReason?: string) => {
-      next.gauge.limitHold = holdReason ?? null;
-      savedObservation = await writeJsonDurablyIfCurrent(filename(), next, valid, ports.flushCheckpoint);
-      return savedObservation;
-    };
-    if (kind === "hold") { await save(); return; }
-    try {
-      let action: Parameters<typeof governWorkerLimits>[0];
-      if (kind === "critical") {
-        try {
-          const counts = withProjectAliasSnapshot(projectAliasSnapshot({ strict: true }), ports.counts);
-          action = { kind, byProject: counts.byProject };
-        } catch { await save("Running worker count unavailable"); return; }
-      } else if (target) action = { kind: "raise", project: target.project };
-      else action = { kind: "lower" };
-      await governWorkerLimits(action, { kind: "legatus", conversationId, project, via: "capacity-governor" },
-        next.gauge.reason, new Date(at).toISOString(), save, valid, signal);
-    } finally {
-      if (savedObservation && current()) await report(next.gauge);
+    if (await writeJsonDurablyIfCurrent(filename(), next, valid, ports.flushCheckpoint) && current()) {
+      await report(next.gauge);
     }
   }, signal);
 }

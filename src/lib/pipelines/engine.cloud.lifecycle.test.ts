@@ -16,7 +16,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 import type { PipelineStageInput, PatchPipelineRequest } from "./types";
 import type { BoardTask } from "@/lib/tasks/types";
-import { create, taskId, taskUrl, stage, pass, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
+import { create, taskId, taskUrl, stage, pass, lane, attempt, fixture, provisionBeforeDispatch, step, submitted } from "./engine.cloud.fixture";
 
 test.each(["reject", "edit"] as const)("proactive authority is rechecked before cloud dispatch after %s", async change => {
   const { admitProactiveTask, decideProactiveTask, proactiveDecisionToken } = await import("@/lib/tasks/proactive");
@@ -556,18 +556,20 @@ for (const [id, refuseHook, exhaustedWriter, diffOutage, lateWriter] of [["build
   } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
 }, 30_000);
 
+async function provisionHostedProject(h: ReturnType<typeof harness>) {
+  const record = await provisionBeforeDispatch(h);
+  record.delivery!.target.remote = "https://github.com/sample/project.git";
+  record.baseBranch = "main";
+  savePipelines([record]);
+  return record;
+}
+
 for (const createEnvironment of [false, true]) test(`an unconfigured project discovers or creates its account environment through real hosted HTTP/WebSocket transport (create: ${createEnvironment})`, async () => {
   const accountId = createEnvironment ? "cloud-create" : "cloud-discover";
   const { h, submits } = await fixture({ enabled: false, accountId });
   const backend = stubCloudBackend({ create: createEnvironment, repository: "sample/project", ref: "main" });
   try {
-    // The normal create() helper above uses the production stage normalizer.
-    // Give its publication target the GitHub repository represented by the stub.
-    await step(h);
-    const record = lane();
-    record.delivery!.target.remote = "https://github.com/sample/project.git";
-    record.baseBranch = "main";
-    savePipelines([record]);
+    const record = await provisionHostedProject(h);
     backend.setHead(record.lastPassedCommit);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     await submitted(h, ["00000000", "0000", "0000", "0000", "000000000000"].join("-"));
@@ -587,8 +589,7 @@ test("a missing workspace GitHub connection stops a required Cloud stage durably
   const { h } = await fixture({ enabled: false, accountId: "cloud-missing" });
   const backend = stubCloudBackend({ create: true, missingConnector: true, repository: "sample/project", ref: "main" });
   try {
-    await step(h); const record = lane();
-    record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     for (let i = 0; i < 8 && !h.spawnInputs.length; i++) await step(h);
     expect(attempt().error).toContain("github_connector_not_configured");
@@ -613,8 +614,7 @@ test.each([
   const { h } = await fixture({ enabled: false, accountId: "cloud-refused" });
   const backend = stubCloudBackend({ repository: "sample/project", ref: "main", replies });
   try {
-    await step(h); const record = lane();
-    record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     for (let i = 0; i < 8 && !h.spawnInputs.length && !lane().runs[0]?.attempts.at(-1)?.cloud?.error; i++) await step(h);
     await step(h); await step(h);
@@ -642,8 +642,7 @@ test.each(privateRefusalBodies.flatMap(body => (["rpc", "preparation"] as const)
     : { result: { exitCode: 128, stdout: "", stderr: message } } };
   const backend = stubCloudBackend({ repository: "sample/project", ref: "main", replies });
   try {
-    await step(h); const record = lane();
-    record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     for (let i = 0; i < 8 && !h.spawnInputs.length; i++) await step(h);
     const expected = kind === "rpc"
@@ -668,8 +667,7 @@ test("an environment changed after pipeline preparation stops before Cloud work"
   const { h } = await fixture({ enabled: false, accountId: "cloud-changed" });
   const backend = stubCloudBackend({ repository: "sample/project", ref: "main" });
   try {
-    await step(h); const record = lane();
-    record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    const record = await provisionHostedProject(h);
     backend.setHead(record.lastPassedCommit);
     const client = createHostedCloudStageClient(backend.dependencies);
     const prepare = client.prepareEnvironment!;
@@ -828,9 +826,7 @@ test.each([true, false])("a refused connect removes binding readiness and never 
     "command/exec": { error: { code: -32602, message: offline ? "environment registry connect returned 409 Conflict: environment_offline: Environment is not connected." : "environment registry connect returned 409 Conflict" } },
   } });
   try {
-    await step(h);
-    const record = lane();
-    record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    const record = await provisionHostedProject(h);
     let waits = 0;
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => { waits++; } });
     for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
@@ -853,8 +849,7 @@ test("a stage with a ready binding survives deferred registry connect and passes
   };
   const backend = stubCloudBackend({ repository: "sample/project", replies });
   try {
-    await step(h);
-    const record = lane(); record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    const record = await provisionHostedProject(h);
     backend.setHead(record.lastPassedCommit);
     let waits = 0;
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => {
@@ -881,8 +876,7 @@ test("a fresh controller cannot restart the connect budget after a persisted sub
   } });
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   try {
-    await step(h);
-    const record = lane(); record.delivery!.target.remote = "https://github.com/sample/project.git"; record.baseBranch = "main"; savePipelines([record]);
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => { entered.resolve(); await release.promise; } });
     for (let i = 0; i < 4 && !pipelineControllerJobLanes().includes(lane().id); i++) await tickPipelines([], h.ports);
     expect({ jobs: pipelineControllerJobLanes(), error: attempt()?.cloud?.error }).toMatchObject({ jobs: expect.arrayContaining([lane().id]) });

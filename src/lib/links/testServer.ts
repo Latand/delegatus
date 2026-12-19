@@ -52,6 +52,7 @@ import { seatMessageReceipt, recoverSeatMessage, seatMessageRetryFence } from ".
 import { setForgeLookupForTests, forgeRenamesSettledForTests } from "@/lib/projects/forgeRename";
 import { setLinkedSeatEnqueueForTests } from "./seatMessageDelivery";
 import { setLinkStoreWaitForTests } from "./syncFailure";
+import { pendingSeatAgenda } from "@/lib/monitor/seatAgenda";
 import { shutdownTaskPageWorker } from "./taskPageWorker";
 import { drainFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
@@ -108,6 +109,7 @@ let maxSyncBody = 0;
 let failSync: number | null = null;
 let legacyTaskWire = false;
 let injectSeatOrigin = false;
+let overrideSeatAuthorInstall: string | null = null;
 // Rehearse the historical sender exactly: unchosen text became a placeholder
 // under its unchanged real stamp. Applies to both pushes and pull answers.
 const originalEnd = http.ClientRequest.prototype.end;
@@ -122,6 +124,11 @@ http.ClientRequest.prototype.end = function (this: http.ClientRequest, chunk: un
   if (injectSeatOrigin && this.path === "/api/peer/v1/boards/sync" && Buffer.isBuffer(chunk)) {
     const body = JSON.parse(chunk.toString("utf8")) as { sm?: { out?: Record<string, unknown>[] } };
     for (const row of body.sm?.out ?? []) row.origin = { kind: "operator" };
+    chunk = Buffer.from(JSON.stringify(body)); this.setHeader("content-length", String((chunk as Buffer).length));
+  }
+  if (overrideSeatAuthorInstall && this.path === "/api/peer/v1/boards/sync" && Buffer.isBuffer(chunk)) {
+    const body = JSON.parse(chunk.toString("utf8")) as { smAuthors?: Record<string, { installationId: string }> };
+    for (const author of Object.values(body.smAuthors ?? {})) author.installationId = overrideSeatAuthorInstall;
     chunk = Buffer.from(JSON.stringify(body)); this.setHeader("content-length", String((chunk as Buffer).length));
   }
   return Reflect.apply(originalEnd, this, [chunk, ...args]);
@@ -218,6 +225,7 @@ const server = http.createServer(async (request, response) => {
       json(response, { held: seatDeliveryHeld, commands: seatRuntimeCommands }); return;
     }
     if (path === "/test/seat-receipt") { json(response, seatMessageReceipt(query.get("operationId")!)); return; }
+    if (path === "/test/seat-agenda") { json(response, pendingSeatAgenda(query.get("project")!, 10)); return; }
     if (path === "/test/seat-crash") { seatCrash = query.get("point") as "before" | "after"; json(response, { ok: true }); return; }
     if (path === "/test/drop-seat-answer") { dropSeatAnswer = true; json(response, { ok: true }); return; }
     if (path === "/test/forge") {
@@ -227,6 +235,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (path === "/test/forge-settled") { await forgeRenamesSettledForTests(); json(response, { ok: true }); return; }
     if (path === "/test/inject-seat-origin") { injectSeatOrigin = true; json(response, { ok: true }); return; }
+    if (path === "/test/seat-author-install") { overrideSeatAuthorInstall = query.get("id"); json(response, { ok: true }); return; }
     if (path === "/test/seat" || path === "/test/worker") {
       const project = String(body().project);
       const registry = agentRegistry();
@@ -243,7 +252,7 @@ const server = http.createServer(async (request, response) => {
       beginOrchestratorSeatIntent({ project, mandate: "Fixture mandate", clientRequestId, mode: "spawn" });
       completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: receipt.conversationId, path: null });
       }
-      json(response, { designated: path === "/test/seat" }); return;
+      json(response, { designated: path === "/test/seat", seatEpoch: orchestratorSeatFor(project).active?.seatEpoch }); return;
     }
     if (path === "/test/seat-recover") {
       const input = body();
@@ -258,9 +267,10 @@ const server = http.createServer(async (request, response) => {
     if (path === "/test/seat-send") {
       const input = body();
       const project = String(input.project);
-      let capability = input.caller === "operator" ? undefined : seatCapabilities.get(project);
+      const senderProject = typeof input.senderProject === "string" ? input.senderProject : project;
+      let capability = input.caller === "operator" ? undefined : seatCapabilities.get(senderProject);
       if (!capability && input.caller !== "operator") {
-        const active = orchestratorSeatFor(project).active;
+        const active = orchestratorSeatFor(senderProject).active;
         if (active?.conversationId) capability = agentRegistry().rotateSpawnCapabilityForConversation(active.conversationId)?.capability;
       }
       const req = new NextRequest(`http://127.0.0.1/api/orchestrator/message`, { method: "POST",

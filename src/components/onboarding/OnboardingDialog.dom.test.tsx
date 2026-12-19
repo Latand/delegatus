@@ -1498,7 +1498,7 @@ test("the mapping keeps a role saved on a retired model, under its label, beside
     expect([...model!.options].map((option) => option.value)).toEqual(listedModels("codex", "gpt-5.6-terra").map((option) => option.id));
     expect(effort!.value).toBe("ultra");
     // A row on a current model offers the fresh choices alone.
-    expect([...selects("architect")[0]!.options].map((option) => option.value)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna"]);
+    expect([...selects("architect")[0]!.options].map((option) => option.value)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna"]);
     expect(requests.filter((request) => request.method === "PUT")).toEqual([]);
   } finally {
     flushSync(() => root.unmount());
@@ -2587,11 +2587,41 @@ test("host: on a Windows host the Accounts rows read the system from the marker 
     await until(() => host.querySelector("[data-onboarding-engine=codex]")?.getAttribute("data-engine-state") === "unsupported");
     expect(host.querySelector("[data-onboarding-engine=codex] [data-onboarding-engine-header]")?.textContent).toBe("Needs WSL 2 on Windows");
     expect(host.querySelector("[data-onboarding-engine=claude] code")?.textContent).toBe("irm https://claude.ai/install.ps1 | iex");
+    expect(host.textContent).not.toContain("Delegatus in WSL can only see");
   } finally {
     flushSync(() => root.unmount());
     host.remove();
     onboardingRead = () => json({ marker: null });
     nobodySignedIn();
+  }
+});
+
+test("host: the WSL welcome and Accounts explain where to install and sign in in both languages", async () => {
+  answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] }, copilot: { active: "", accounts: [] } });
+  onboardingRead = () => json({ marker: null, hostPlatform: "linux", hostWsl: true });
+  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { setLocale } = await import("@/lib/i18n");
+  const { openOnboarding } = await import("./useOnboarding");
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    flushSync(() => root.render(<OnboardingHost projects={[]} />));
+    await until(() => host.querySelector("[data-onboarding-welcome]")?.textContent?.includes("Delegatus in WSL can only see") === true);
+    flushSync(() => setLocale("uk"));
+    expect(host.querySelector("[data-onboarding-welcome]")?.textContent).toContain("Встановіть агента й увійдіть до акаунта у WSL");
+    flushSync(() => openOnboarding("guide", "engines"));
+    await until(() => host.querySelector("[data-onboarding-accounts-step]")?.textContent?.includes("Встановіть агента й увійдіть до акаунта у WSL") === true);
+    flushSync(() => setLocale("en"));
+    expect(host.querySelector("[data-onboarding-accounts-step]")?.textContent).toContain("Install and sign in to your agent here");
+    await until(() => host.querySelector("[data-onboarding-engine=codex]")?.getAttribute("data-engine-state") === "missing");
+    expect(host.querySelector("[data-onboarding-engine=codex]")?.getAttribute("data-engine-state")).toBe("missing");
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+    onboardingRead = () => json({ marker: null });
+    nobodySignedIn();
+    setLocale("en");
   }
 });
 

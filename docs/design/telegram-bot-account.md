@@ -480,6 +480,28 @@ the requirement says agents read "the messages the bot sees", and the
 allowlist governs posting. `text` passes through the MCP layer's existing
 `redactPayload` like every other answer.
 
+### Agent file sends
+
+`telegram_bot_send_document` and `telegram_bot_send_media` send directly to an
+allowlisted chat without owner confirmation. Use an absolute path that resolves
+inside a configured document folder. The default is `handoff/` in the Viewer
+host's home. Hidden paths and the Delegatus state directory are refused.
+
+Documents can be up to 20 MB. Media supports JPEG or PNG photos up to 10 MB
+each, as single photos or albums of 2–10. Excel formulas, calculated text,
+conditional formatting, defined names, number formats and recalculation
+settings go through the ordinary Office inspection. It checks expanded ZIP
+members, decoded XML and nested packages up to two levels deep, with a
+combined 20 MB expanded limit and 4096 member limit. Uninspectable Office
+packages answer `document_invalid`.
+
+A credential detected in a text or Office document, caption, path, or send
+metadata answers `document_secret` with its detector class, line and safe field
+or Office package-member location. Remove the credential before sending.
+Reusing the request ID after a successful send returns its receipt. A legacy
+receipt containing the retired confirmation prompt returns an uncertain outcome
+and directs the caller to inspect the destination before starting a new send.
+
 ## Decision 7 — Viewer routes
 
 - **`/api/telegram/bot`**, the operator surface for the panel. `GET` returns a
@@ -503,6 +525,42 @@ allowlist governs posting. `text` passes through the MCP layer's existing
   `GET ?op=chats`, `GET ?op=messages&chat=…`, and `POST {op:"send", …}` for the
   send, attributed with `callerConversationId(request)`. It returns the answer
   bodies above.
+
+### Host alerts
+
+`POST /api/telegram/bot/notify` lets a server's health script post to one
+chat without the Viewer's access key, which would open every operator action,
+and on a team install without a member session, which no script has
+(`src/app/api/telegram/bot/notify/route.ts`, `src/lib/telegram/bot/alertRoute.ts`).
+
+- **Settings.** `LLV_ALERT_CHAT` names the one chat; it must also be
+  allowlisted for posting. `LLV_ALERT_KEY_SHA256` lists the hex SHA-256
+  digests of the alert keys, one per sending host. Each also reads under its
+  `DELEGATUS_` name. Without both the route answers 404 and the proxy treats
+  the path like any other.
+- **Proxy.** Only a `POST` to exactly that path, on an install with both
+  settings and without a `Next-Action` header, passes the access key and the
+  identity gate, as the peer routes do. The Host pin, the write-origin rule
+  and the restart handoff still apply. An alert key presented anywhere else is
+  an unknown bearer.
+- **Guard.** The handler pins Host, refuses any request with `Origin` or
+  `Sec-Fetch-Site`, then hashes the bearer key and compares the digest with
+  every configured one in constant time; a miss answers 401 `forbidden` before
+  the body is read. The body is at most 16 KiB: `text` (1 to 3500 characters of
+  plain text, else 400 `text_too_long`), `clientRequestId` (1 to 128 printable characters) and an
+  optional `chat` that must equal the alert chat (else 403
+  `chat_not_allowed`). Other fields, such as `op`, are ignored.
+- **Send.** `sendAlert` posts under the caller key `alert:<first 8 hex of the
+  digest>`, so the existing `sends` claim deduplicates per key and request id
+  and never meets an agent's keys. Before claiming a new row it counts the
+  key's rows opened in the last hour (`sendsSince`); at 20 it answers 429
+  `rate_limited` with `Retry-After`. The count lives in `bot.sqlite`, so a
+  restart does not reset it, and the count and the claim run with no await
+  between them. A replay of a settled request id answers its receipt and is
+  not counted. Posts are stored as unidentified, like any key-only post; the
+  sending key is on the `sends` row. The answer is the send receipt, with
+  `attributedTo: { alert: <key id> }` in place of the unidentified
+  attribution.
 
 ## Decision 8 — the panel
 

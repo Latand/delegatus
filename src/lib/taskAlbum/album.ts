@@ -128,7 +128,9 @@ function drawable(taskId: string, collected: Collected[]): Array<Collected & { s
        project a workspace member is checked against. */
     const place = file ? readablePlace(file, lexical ??= lexicalAllowedRoots()) : null;
     if (file && place && drawableFile(place, lexical ??= lexicalAllowedRoots(), real)) {
-      out.push({ ...entry, file, src: `/api/artifact?${new URLSearchParams({ path: file }).toString()}` });
+      /* The task rides along: a workspace member reads the picture because
+         this task names it, whatever project its folder resolves to. */
+      out.push({ ...entry, file, src: `/api/artifact?${new URLSearchParams({ path: file, taskId }).toString()}` });
     } else if (entry.image.inline) {
       out.push({ ...entry, file: null, src: `/api/tasks/${encodeURIComponent(taskId)}/album/image?id=${albumImageId(entry.image.key)}` });
     }
@@ -227,4 +229,12 @@ export async function readTaskAlbumImage(taskId: string, imageId: string, deps: 
   const entry = collected.find(({ image }) => albumImageId(image.key) === imageId);
   if (!entry?.image.inline) return null;
   return readInlineImage(entry.transcriptPath, entry.image.inline.offset, entry.image.inline.ordinal);
+}
+
+/** Whether a task's album names a local file, by the path the picture had.
+    Like readTaskAlbumImage it reads no transcript bytes: the album read that
+    drew the tile indexed it. */
+export async function taskAlbumNamesFile(taskId: string, file: string, deps: TaskAlbumDeps): Promise<boolean> {
+  const { collected } = await collect(taskId, deps, 0);
+  return collected.some(({ image }) => image.path !== undefined && resolveLocal(image.path) === file);
 }

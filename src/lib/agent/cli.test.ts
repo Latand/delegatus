@@ -1005,7 +1005,7 @@ test("fresh and resumed Codex CLI commands replace a saved retired model", () =>
   }
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`${model} preserves all supported efforts in fresh and resumed Codex commands`, () => {
     for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
       const fresh = freshSpecFor("codex", SANDBOX, { model, effort, codexHome: SANDBOX });

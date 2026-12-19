@@ -22,6 +22,9 @@ for (const mode of ["release", "cancel", "deadline"] as const) {
       // This process is the proven lock holder. Each attempt starts a new real
       // worker with a cold connection, just as a new scan generation does.
       for (let attempt = 0; attempt < (mode === "release" ? 3 : 1); attempt++) {
+        // An up-to-date registry opens read-only under a writer. Reproduce
+        // the bootstrap case by making this private fixture need a schema write.
+        db.exec("DROP INDEX registry_state_page");
         db.exec("BEGIN IMMEDIATE");
         const waiting = Promise.withResolvers<void>();
         const lines: string[] = [];

@@ -46,6 +46,12 @@ export function takePendingSeatTickPanel(project: string): boolean {
   return fresh;
 }
 
+/** Whether a fresh request for `project` is held, left for its chip to claim:
+    a surface that draws the chip behind a control opens on it. */
+export function hasPendingSeatTickPanel(project: string): boolean {
+  return pending !== null && pending.project === project && Date.now() - pending.at <= PENDING_TTL_MS;
+}
+
 /** Forget a held request, for a test that must start from nothing. */
 export function resetPendingSeatTickPanel(): void {
   pending = null;

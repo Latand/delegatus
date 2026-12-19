@@ -12,7 +12,7 @@ import { reasoningTierLabel } from "@/components/RuntimePill";
 import { useRuntimeSession } from "@/hooks/useRuntime";
 import { modelDisplayName, modelForLaunch } from "@/lib/agent/models";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import { useLocale } from "@/lib/i18n";
+import { useLocale, type TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { FileEntry } from "@/lib/types";
 
@@ -59,7 +59,6 @@ export function IncumbentHeader({
   onRotate,
   hostControls = null,
   inline = false,
-  workersFact,
 }: {
   /** The canonical project this seat holds. The tick is per project, and the
       chip must never silently target another one. */
@@ -90,27 +89,11 @@ export function IncumbentHeader({
       #1695): no band of its own, and the predecessor link rides the row as its
       glyph rather than as a line under it. */
   inline?: boolean;
-  /** The workers fact in the place of the project's own limit chip: the
-      Legatus seat counts the machine's workers, as its phone card does. */
-  workersFact?: ReactNode;
 }) {
   const { t } = useSeatLocale(project);
-  const designated = incumbent?.designated ? incumbent : null;
-  const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" || file?.engine === "antigravity" ? file.engine : null);
-  const pending = useRuntimeSession(designated?.conversationId ?? file?.conversationId ?? null)?.session.pendingReconfigure;
-  const model = pending?.model ? modelForLaunch(engine ?? "", pending.model) : designated?.model ?? file?.model ?? null;
-  const effort = designated?.effort ?? null;
-  const accountId = designated?.accountId ?? null;
-  const account = accountId && (engine === "claude" || engine === "codex" || engine === null)
-    ? catalog?.[engine ?? "claude"]?.accounts.find((candidate) => candidate.id === accountId)?.label ?? accountId
-    : accountId;
+  const pendingModel = useRuntimeSession((incumbent?.designated ? incumbent.conversationId : null) ?? file?.conversationId ?? null)?.session.pendingReconfigure?.model ?? null;
+  const { engine, model, modelName, effortName, account, context } = incumbentIdentity(t, incumbent, file, catalog, pendingModel);
   const working = Boolean(file && file.activity === "live" && file.proc === "running");
-  const context: IncumbentContext | null = designated?.context ?? boardContext(file);
-  /* The composer's pill names the model by its catalogue label and the tier by
-     the locale's word; the header reads the same two, so one seat is not
-     «opus · high» above «Opus 5.5 · High». */
-  const modelName = model ? modelDisplayName(engine ?? "claude", model) : null;
-  const effortName = effort ? reasoningTierLabel(t, effort) : null;
 
   return (
     <div
@@ -153,7 +136,7 @@ export function IncumbentHeader({
           </Badge>
         ) : null}
         <ContextMeter context={context} />
-        {workersFact ?? <WorkerLimitChip project={project} workers={incumbent?.workers} />}
+        <WorkerLimitChip project={project} workers={incumbent?.workers} />
         {orchestratorMandateStale(promptVersion) ? (
           <span
             data-orchestrator-mandate-version={String(promptVersion)}
@@ -176,19 +159,7 @@ export function IncumbentHeader({
           {file ? <SpeakButton scope={file.path} header /> : null}
           <SeatReportsChip project={project} projectName={projectName} />
           <SeatTickChip project={project} projectName={projectName} />
-          <button
-            type="button"
-            data-orchestrator-rotate
-            onClick={onRotate}
-            disabled={rotating || opening}
-            title={t("orchPanel.rotateTitle")}
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-secondary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
-          >
-            {opening
-              ? <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden />
-              : <RefreshCw className="h-3 w-3" aria-hidden />}
-            {t("orchPanel.rotate")}
-          </button>
+          <RotateSeatButton project={project} opening={opening} disabled={rotating || opening} onRotate={onRotate} />
           {hostControls}
         </span>
       </div>
@@ -230,6 +201,50 @@ export function IncumbentHeader({
   );
 }
 
+/** Who holds the seat, as every desktop surface names it: the status read's
+    answer, else what the board's own card carries. A runtime change the host
+    has accepted but not yet applied names the model the next turn will run. */
+export function incumbentIdentity(t: TFunction, incumbent: OrchestratorIncumbent | null, file: FileEntry | null, catalog: LaunchAccountCatalog | null,
+  pendingModel: string | null = null) {
+  const designated = incumbent?.designated ? incumbent : null;
+  const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" || file?.engine === "antigravity" ? file.engine : null);
+  const model = pendingModel ? modelForLaunch(engine ?? "", pendingModel) : designated?.model ?? file?.model ?? null;
+  const effort = designated?.effort ?? null;
+  const accountId = designated?.accountId ?? null;
+  const account = accountId && (engine === "claude" || engine === "codex" || engine === null)
+    ? catalog?.[engine ?? "claude"]?.accounts.find((candidate) => candidate.id === accountId)?.label ?? accountId
+    : accountId;
+  const context: IncumbentContext | null = designated?.context ?? boardContext(file);
+  /* The composer's pill names the model by its catalogue label and the tier by
+     the locale's word; the header reads the same two, so one seat is not
+     «opus · high» above «Opus 5.5 · High». */
+  return {
+    engine, model, account, context,
+    modelName: model ? modelDisplayName(engine ?? "claude", model) : null,
+    effortName: effort ? reasoningTierLabel(t, effort) : null,
+  };
+}
+
+/** Rotate, in the seat's header row and in its settings. */
+export function RotateSeatButton({ project, opening, disabled, onRotate }: { project: string; opening: boolean; disabled: boolean; onRotate: () => void }) {
+  const { t } = useSeatLocale(project);
+  return (
+    <button
+      type="button"
+      data-orchestrator-rotate
+      onClick={onRotate}
+      disabled={disabled}
+      title={t("orchPanel.rotateTitle")}
+      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-secondary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
+    >
+      {opening
+        ? <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden />
+        : <RefreshCw className="h-3 w-3" aria-hidden />}
+      {t("orchPanel.rotate")}
+    </button>
+  );
+}
+
 /** The board's own context read, in the status route's shape — what the header
     shows until the slower status poll answers with the server's reading.
     Exported for the phone's seat identity (issue #1347), which reads the same
@@ -260,7 +275,7 @@ export function boardContext(file: FileEntry | null): IncumbentContext | null {
  * REMAINS (mobile v2 §5), so the seat sheet there renders `MobileMeter`
  * instead — one semantic per surface, stated rather than shared by accident.
  */
-function ContextMeter({ context }: { context: IncumbentContext | null }) {
+export function ContextMeter({ context }: { context: IncumbentContext | null }) {
   const { t } = useLocale();
   if (!context) return null;
   if (context.estimated || context.tokens === null) {
