@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { resetJournalCollectionsForTests } from "@/lib/state/journalCollection";
 import * as sqliteState from "@/lib/state/sqliteStateStore";
@@ -211,6 +212,29 @@ test("an import that stopped after its commit finishes on the next pass and reti
   expect(answers(file)).toEqual(before);
   // An older writer meets the tombstone before any line counts as journaled.
   expect(() => fs.appendFileSync(file, "{}\n")).toThrow(/EISDIR/);
+});
+
+test("the first concurrent checks survive asynchronous journal worker startup", async () => {
+  const { configureSeatTickJournalWorkerForTests, stopSeatTickJournalWorkerForTests } = await import("./seatTickJournalWorker");
+  const { appendSeatTickRecordAsync } = await import("./journalStore");
+  const entry = path.join(sandbox, "delayed-worker.mjs");
+  const worker = pathToFileURL(path.join(import.meta.dir, "seatTickJournal.worker.ts")).href;
+  // The port can already be flowing while the bundle loads the journal.
+  fs.writeFileSync(entry, `
+    import { parentPort } from "node:worker_threads";
+    parentPort.on("message", () => {});
+    setTimeout(() => import(${JSON.stringify(worker)}), 50);
+  `);
+  await stopSeatTickJournalWorkerForTests();
+  const restore = configureSeatTickJournalWorkerForTests({ entry, timeoutMs: 2_000 });
+  try {
+    const file = seatTickJournalPath();
+    await Promise.all(["first", "second"].map(detail => appendSeatTickRecordAsync(check("repo-a", detail), file)));
+    expect(readSeatTickRecords(10, file).map(row => row.detail).sort()).toEqual(["first", "second"]);
+  } finally {
+    restore();
+    await stopSeatTickJournalWorkerForTests();
+  }
 });
 
 test("in the Viewer an async append runs on the journal worker thread, and the Viewer thread reads what it wrote", async () => {

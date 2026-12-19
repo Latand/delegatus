@@ -72,7 +72,7 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     relays: () => [{ ...paired, origin: server.origin }], now: Date.now, origin: server.origin });
   const service = new TelegramBotService({ ...productionTelegramBotDependencies(), openStore: () => store, removeStoreFiles: () => {},
     clones: { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat), valid: (route, chat) => clones.valid(route, chat),
-      confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
     transportFor: () => transport, saveToken: t => { token = t; }, removeToken: () => { token = null; },
     withStoredToken: consume => token ? consume(token, "123") : null,
@@ -86,7 +86,7 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     await service.connect(fakeBotToken()); await service.stopPoller();
     transport.handlers.getChat = () => ok({ id: 41, type: "private", first_name: "Owner" });
     transport.script("sendRichMessage", ok({ message_id: 17, date: 1791724800, chat: { id: 41 } }));
-    const origin = spyOn(self, "readSelf").mockReturnValue({ v: 1, installId: "fixture", label: "Fixture", publicUrl: "https://board.example.invalid", check: null });
+    const origin = spyOn(self, "backgroundPublicOrigin").mockReturnValue("https://board.example.invalid");
     let rich: ReturnType<typeof renderPrototypeTelegram>;
     try { rich = renderPrototypeTelegram(round, [], "Review layout"); }
     finally { origin.mockRestore(); }

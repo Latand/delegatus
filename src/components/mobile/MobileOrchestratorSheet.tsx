@@ -1,5 +1,7 @@
 "use client";
 
+import { SeatBlockedNotice } from "@/components/orchestrator/SeatBlockedNotice";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
 import { EngineMark } from "@/components/EngineMark";
 import { Bot, ChevronRight, CornerDownRight, LoaderCircle, LogIn, Pencil, RefreshCw, RotateCcw, TriangleAlert } from "lucide-react";
@@ -49,6 +51,7 @@ import {
   type SeatSubmitFailure,
   type SeatTransition,
   seatFailureCopy,
+  seatRecoveryLost,
 } from "../orchestrator/seatState";
 import type { SeatConfirmLaunch } from "../orchestrator/useSeatConfirm";
 import { humanizeDuration } from "../turnDuration";
@@ -117,7 +120,11 @@ export function seatBadgeReading(
   now: number,
   /** A decision form of the seat's project is open: its finished turn reads «waiting». */
   decisionWaiting = false,
+  /** The seat's recovery alarm says it has not responded since a time it names. */
+  lost = false,
 ): { tone: SeatBadgeTone; text: string } {
+  /* No word from the transcript may contradict a standing loss of response. */
+  if (lost) return { tone: "danger", text: t("orchPanel.badgeUnresponsive") };
   if (view.badge === "conversation" && file) {
     const conversation = mobileRowState(file, now, { decisionWaiting, seatWaiting: view.state === "waiting" });
     /* A waiting row's dot is its tone: a decision asks (warning), an idle seat only waits (neutral). */
@@ -583,7 +590,9 @@ function SeatDraftSheet({
             </span>
             <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
           </span>
-          <SeatBadge tone={SEAT_STATE_TONE[view.state]}>{t(ROW_STATE_LABEL[view.state])}</SeatBadge>
+          {state.kind === "live" && seatRecoveryLost(state.recoveryAlarm)
+            ? <SeatBadge tone="danger">{t("orchPanel.badgeUnresponsive")}</SeatBadge>
+            : <SeatBadge tone={SEAT_STATE_TONE[view.state]}>{t(ROW_STATE_LABEL[view.state])}</SeatBadge>}
           <button
             type="button"
             onClick={onClose}
@@ -622,7 +631,7 @@ function SeatDraftSheet({
           <>
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
               {state.kind === "intent-error" ? (
-                <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate={false} />
+                <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate={false} blockedBy={state.blockedBy} />
               ) : state.kind === "draft" && state.vacated ? (
                 <p className="shrink-0 text-ui leading-4 text-muted">
                   {t("orchPanel.draftHintVacated", { project: projectName })}
@@ -811,7 +820,7 @@ function RotateDraft({
             the vacancy stated above it — until it says where it landed. */}
         {vacated ? <Note tone="quiet">{t("orchPanel.rotateVacated")}</Note> : null}
         {errored ? (
-          <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate />
+          <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate blockedBy={state.blockedBy} />
         ) : (
           /* The heading is the sheet's own header (the prototype titles the
              sheet by its mode); what the body owes is the sentence that says
@@ -1285,7 +1294,7 @@ function SeatIdentity({
   /* The card's own reading, so the seat says one thing on the board and the
      same thing in the sheet the board's tap opens. */
   const decisionWaiting = useOpenDecisionCount(state.seat.project) > 0;
-  const badge = seatBadgeReading(t, seatCardView(state, { conversationReady: Boolean(file) }), file, now, decisionWaiting);
+  const badge = seatBadgeReading(t, seatCardView(state, { conversationReady: Boolean(file) }), file, now, decisionWaiting, seatRecoveryLost(state.recoveryAlarm));
 
   return (
     <div
@@ -1426,9 +1435,10 @@ function MandateView({ seat }: { seat: OrchestratorSeat }) {
 /** A failed designation — or a failed ROTATION, which says something different:
     the incumbent is still running, and «nothing is running» would be a lie
     exactly when the operator is deciding whether to try again. */
-function IntentError({ project, error, retry, rotate, failedAt }: { project: string; error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string }) {
+function IntentError({ project, error, retry, rotate, failedAt, blockedBy }: { project: string; error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string; blockedBy?: SeatTransitionBlocker }) {
   const { t } = useSeatLocale(project);
   const failureCopy = seatFailureCopy(error, retry);
+  if (blockedBy) return <SeatBlockedNotice blocker={blockedBy} t={t} project={project} />;
   return (
     <div className="shrink-0 rounded-surface border border-danger/40 bg-danger-soft px-3 py-2.5" role="alert" data-orchestrator-intent-error>
       <p className="flex items-center gap-1.5 text-ui font-semibold text-danger">

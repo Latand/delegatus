@@ -481,10 +481,14 @@ plugins = false
     }
     const removed = { ...history, turns: history.turns.map(t => ({ ...t, items: t.items.filter(i => i.clientId !== targets[1].clientId) })) };
     expect(findCodexHistoryDelivery(removed, targets[1]).state).toBe("unknown");
+    // Codex 0.177.1 attaches a view-dependent turn `metadata` page (null under
+    // notLoaded, an empty page under summary/full). Production reads only the
+    // default view, so cross-view equality covers everything except that field.
+    const withoutMetadata = (turns: typeof history.turns) => turns.map(({ metadata: _metadata, ...turn }) => turn);
     for (const view of ["summary", "full"] as const) {
       const alternate = await read(view);
       expect(alternate.state).toBe("complete");
-      if (alternate.state === "complete") expect(alternate.turns).toEqual(history.turns);
+      if (alternate.state === "complete") expect(withoutMetadata(alternate.turns)).toEqual(withoutMetadata(history.turns));
     }
     // A fork exercises the native shared-history cutoff. This is synthetic
     // protocol data; it never launches a helper or contacts a model service.

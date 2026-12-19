@@ -41,5 +41,19 @@ codesign --force --sign "${SIGNING_IDENTITY:--}" "$app"
 codesign --verify --strict --verbose=2 "$app"
 ln -s /Applications "$stage/image/Applications"
 name="Delegatus-$version-mac.dmg"
-hdiutil create -volname Delegatus -srcfolder "$stage/image" -ov -format UDZO "$output/$name"
+# Allow for the apparent size of the staged files plus filesystem overhead.
+payload_kib=$(du -Ask "$stage/image" | cut -f 1)
+image_kib=$((payload_kib + (payload_kib + 9) / 10 + 64 * 1024))
+for attempt in 1 2; do
+  printf 'Creating %s with %s KiB for %s KiB staged (attempt %s of 2)\n' "$name" "$image_kib" "$payload_kib" "$attempt"
+  if hdiutil create -volname Delegatus -srcfolder "$stage/image" -size "${image_kib}k" -ov -format UDZO "$stage/$name"; then
+    break
+  fi
+  if [ "$attempt" -eq 2 ]; then
+    printf 'Failed to create %s after two attempts (last size %s KiB, staged payload %s KiB)\n' "$name" "$image_kib" "$payload_kib" >&2
+    exit 1
+  fi
+  image_kib=$((image_kib + 64 * 1024))
+done
+mv -f "$stage/$name" "$output/$name"
 (cd "$output" && shasum -a 256 "$name" > "$name.sha256")

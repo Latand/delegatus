@@ -1,3 +1,5 @@
+import type { Database } from "bun:sqlite";
+import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -133,6 +135,8 @@ export type RunRecord = {
     /** A guest handoff records admission before dispatch. Older turns have no negative proof. */
     guestHandoffAttempted?: boolean;
     handoffOutcome?: { status: "accepted" | "refused" | "uncertain"; project: string | null; code: string | null };
+    /** Prior ordinary attempt's uncertainty, retained for reply generation. */
+    priorHandoffUncertain?: true;
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
@@ -143,7 +147,7 @@ export type RunRecord = {
       parts?: { payload: import("./cloneSend").CloneSendInput; firstAttemptAt?: number;
         receipt?: Extract<import("./cloneSend").CloneSendResult, { kind: "sent" }> }[];
       status?: "retry" | "pending-delivery-context" | "uncertain" | "retry-expired" | "refused" };
-    diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"] }; clientAttemptId: string; prototype?: true;
+    diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"]; quota?: import("./ownerQuota").OwnerQuotaRetry }; clientAttemptId: string; prototype?: true;
     /** A carried switch still has to be present when a prototype decision is written. */
     prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
     request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
@@ -156,7 +160,7 @@ export type RunRecord = {
     released?: OwnerStopRelease;
     /** The scrubbed failure reply and the request deadline it may be sent before,
      * so recovery after a restart can still answer the requester. */
-    failureReply?: { answer: ExternalRelayAnswer; until: string } };
+    failureReply?: { answer: ExternalRelayAnswer; until: string; handoffUncertain?: true } };
   requestId: string;
   leaseId: string;
   relayId: string;
@@ -190,7 +194,21 @@ export function runHoldsCapacity(run: RunRecord): boolean {
 }
 type RelayRequestClaim = { requestId: string; leaseId: string; ownerPid: number; ownerIdentity: string; claimedAt: number; terminalAt?: number; completion?: ExternalRelayCompletion };
 export type RelayActionVerification = { deadlineAt: number; reads: number; sent?: true };
-type RelayRequestLedger = { v: 1; claims: RelayRequestClaim[]; actionVerifications?: Record<string, Record<string, RelayActionVerification>> };
+export type LegatusHandoffBinding = {
+  relayId: string;
+  pairedAt: string;
+  ownerId: string;
+  targetId: string;
+  requestId: string;
+  grantId: string;
+  grantProject: string | null;
+  seatProject: string;
+  conversationId: string;
+  seatEpoch: number;
+  deadlineAt: number;
+};
+type RelayRequestLedger = { v: 1; claims: RelayRequestClaim[]; actionVerifications?: Record<string, Record<string, RelayActionVerification>>;
+  legatusHandoffs?: Record<string, LegatusHandoffBinding> };
 const RELAY_REQUEST_CLAIM_RETENTION_MS = 24 * 60 * 60_000;
 export const externalRelayFile = (name: "relays" | "runs" | "requests") =>
   statePath(`external-relay/${name}.json`);
@@ -202,7 +220,103 @@ function read<T>(file: string, fallback: () => T): T {
     throw error;
   }
 }
-export function writeRelayFile(file: string, data: unknown): void {
+type CustodyEntry = Pick<RunRecord, "relayId" | "targetId"> & {
+  ownerTurn: Pick<NonNullable<RunRecord["ownerTurn"]>, "entry" | "handoffOutcome">;
+};
+
+function custodyEntry(run: RunRecord): CustodyEntry | null {
+  const turn = run.ownerTurn;
+  if (!turn || turn.prototype || !run.conversationId || !(runHoldsConversation(run) || turn.quarantinedAt)) return null;
+  return { relayId: run.relayId, targetId: run.targetId, ownerTurn: { entry: turn.entry, handoffOutcome: turn.handoffOutcome } };
+}
+
+function ledgerIdentity(filename: string): string {
+  const stat = fs.statSync(filename, { bigint: true });
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(":");
+}
+
+function custodyDatabase(file: string, readonly = false): Database {
+  const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
+  if (!sqlite) throw new Error("Relay custody requires Bun SQLite");
+  return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create: true });
+}
+
+const custodySchema = `CREATE TABLE source(identity TEXT NOT NULL);
+  CREATE TABLE custody(request TEXT PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL);
+  CREATE INDEX by_conversation ON custody(conversation)`;
+
+type CustodyChange = { requestId: string; run?: RunRecord };
+
+function writeCustody(db: Database, { requestId, run }: CustodyChange) {
+  const entry = run && custodyEntry(run);
+  if (!entry) {
+    db.query("DELETE FROM custody WHERE request = ?").run(requestId);
+    return;
+  }
+  db.query(`INSERT INTO custody VALUES (?, ?, ?) ON CONFLICT(request) DO UPDATE SET
+    conversation = excluded.conversation, entry = excluded.entry
+    WHERE custody.conversation <> excluded.conversation OR custody.entry <> excluded.entry`)
+    .run(requestId, run!.conversationId!, JSON.stringify(entry));
+}
+
+/** Writers publish the small custody projection before replacing the ledger.
+ * Readers crossing the two renames use the authoritative ledger. */
+function publishCustodyIndex(temp: string, file: string, ledger: RunLedger) {
+  const index = temp + ".sqlite";
+  try {
+    fs.closeSync(fs.openSync(index, "wx", 0o600));
+    const db = custodyDatabase(index);
+    try {
+      db.exec(custodySchema);
+      db.transaction(() => {
+        db.query("INSERT INTO source VALUES (?)").run(ledgerIdentity(temp));
+        for (const run of ledger.runs) writeCustody(db, { requestId: run.requestId, run });
+      })();
+    } finally { db.close(); }
+    fs.renameSync(index, file + ".custody.sqlite");
+  } finally { fs.rmSync(index, { force: true }); }
+}
+
+// One legacy caller projection until that ledger is replaced by an indexed write.
+let legacyCustody: { identity: string; conversation: string; entries: CustodyEntry[] } | undefined;
+export function custodyForConversation(conversation: string): CustodyEntry[] {
+  const file = externalRelayFile("runs");
+  if (!fs.existsSync(file)) return [];
+  const identity = ledgerIdentity(file);
+  if (fs.existsSync(file + ".custody.sqlite")) {
+    const db = custodyDatabase(file + ".custody.sqlite", true);
+    try {
+      if (db.query("SELECT 1 FROM source WHERE identity = ?").get(identity)) {
+        return db.query<{ entry: string }, [string]>("SELECT entry FROM custody WHERE conversation = ?")
+          .all(conversation).map(row => JSON.parse(row.entry) as CustodyEntry);
+      }
+    } finally { db.close(); }
+  }
+  if (legacyCustody?.identity === identity && legacyCustody.conversation === conversation) return legacyCustody.entries;
+  const entries = readRunLedger().runs.flatMap(run => {
+    const entry = run.conversationId === conversation && custodyEntry(run);
+    return entry ? [entry] : [];
+  });
+  legacyCustody = { identity, conversation, entries };
+  return entries;
+}
+
+function advanceCustodyIndex(file: string, before: string | null, next: string, change: CustodyChange): boolean {
+  const index = file + ".custody.sqlite";
+  if (!before || !fs.existsSync(index)) return false;
+  const db = custodyDatabase(index);
+  try {
+    if (!db.query("SELECT 1 FROM pragma_table_info('custody') WHERE name = 'request'").get()
+      || !db.query("SELECT 1 FROM source WHERE identity = ?").get(before)) return false;
+    db.transaction(() => {
+      writeCustody(db, change);
+      db.query("UPDATE source SET identity = ?").run(next);
+    })();
+    return true;
+  } finally { db.close(); }
+}
+
+export function writeRelayFile(file: string, data: unknown, changed?: CustodyChange): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
@@ -210,6 +324,10 @@ export function writeRelayFile(file: string, data: unknown): void {
       flag: "wx",
       mode: 0o600,
     });
+    if (file === externalRelayFile("runs") && Array.isArray((data as RunLedger)?.runs)) {
+      if (changed) advanceCustodyIndex(file, fs.existsSync(file) ? ledgerIdentity(file) : null, ledgerIdentity(temp), changed);
+      else publishCustodyIndex(temp, file, data as RunLedger);
+    }
     fs.renameSync(temp, file);
   } finally {
     fs.rmSync(temp, { force: true });
@@ -327,11 +445,13 @@ export function readRunLedger(): RunLedger {
 export function updateRunLedger(
   change: (ledger: RunLedger) => RunLedger,
   waitMs?: number,
+  custodyChange?: CustodyChange,
 ): RunLedger {
   const file = externalRelayFile("runs");
   return withFileLock(file, () => {
-    const next = change(readRunLedger());
-    writeRelayFile(file, next);
+    const current = readRunLedger();
+    const next = change(current);
+    if (next !== current) writeRelayFile(file, next, custodyChange);
     return next;
   }, waitMs);
 }
@@ -438,11 +558,14 @@ export async function withFileLockAsync<T>(file: string, action: () => T | Promi
     fs.rmSync(lock, { force: true });
   }
 }
-export async function updateRunLedgerAsync(change: (ledger: RunLedger) => RunLedger, until: number): Promise<RunLedger> {
+async function updateRunLedgerAsync(change: (ledger: RunLedger) => RunLedger, until: number, custodyChange: CustodyChange): Promise<RunLedger> {
   const file = externalRelayFile("runs");
-  return withFileLockAsync(file, () => {
-    const next = change(readRunLedger());
-    writeRelayFile(file, next);
+  return withFileLockAsync(file, async () => {
+    const before = fs.existsSync(file) ? ledgerIdentity(file) : null;
+    const ledger: RunLedger = before ? JSON.parse(await fs.promises.readFile(file, "utf8")) : { v: 1, runs: [] };
+    if (ledger.v !== 1 || !Array.isArray(ledger.runs)) throw new Error("invalid run ledger");
+    const next = change(ledger);
+    if (next !== ledger) await publishChangedRun(file, next, custodyChange, before, until);
     return next;
   }, until);
 }
@@ -466,7 +589,7 @@ export function reserveRun(
       return ledger;
     outcome = "added";
     return { ...ledger, runs: [...ledger.runs, record] };
-  });
+  }, undefined, { requestId: record.requestId, run: record });
   return outcome;
 }
 export function changeRun(
@@ -474,18 +597,27 @@ export function changeRun(
   change: (record: RunRecord) => RunRecord,
   waitMs?: number,
 ): void {
-  updateRunLedger((ledger) => ({
-    ...ledger,
-    runs: ledger.runs.map((run) =>
-      run.requestId === requestId ? change(run) : run,
-    ),
-  }), waitMs);
+  const custodyChange: CustodyChange = { requestId };
+  updateRunLedger(ledger => replaceRun(ledger, custodyChange, change), waitMs, custodyChange);
 }
 export function dropRun(requestId: string): void {
-  updateRunLedger((ledger) => ({
-    ...ledger,
-    runs: ledger.runs.filter((run) => run.requestId !== requestId),
-  }));
+  updateRunLedger(ledger => dropRunFromLedger(ledger, requestId), undefined, { requestId });
+}
+
+function replaceRun(ledger: RunLedger, custodyChange: CustodyChange, change: (record: RunRecord) => RunRecord): RunLedger {
+  const index = ledger.runs.findIndex(run => run.requestId === custodyChange.requestId);
+  if (index < 0) return ledger;
+  const updated = change(ledger.runs[index]!);
+  if (updated.requestId !== custodyChange.requestId) throw new Error("relay run identity changed");
+  custodyChange.run = updated;
+  const runs = ledger.runs.slice();
+  runs[index] = updated;
+  return { ...ledger, runs };
+}
+
+function dropRunFromLedger(ledger: RunLedger, requestId: string): RunLedger {
+  const runs = ledger.runs.filter(run => run.requestId !== requestId);
+  return runs.length === ledger.runs.length ? ledger : { ...ledger, runs };
 }
 export async function reserveRunAsync(
   record: RunRecord,
@@ -511,31 +643,80 @@ export async function reserveRunAsync(
       return ledger;
     outcome = "added";
     return { ...ledger, runs: [...ledger.runs.filter(run => run.requestId !== record.requestId), record] };
-  }, until);
+  }, until, { requestId: record.requestId, run: record });
   return outcome;
 }
+/** The run-ledger lock serializes both publishers. A crash before the
+ * ledger rename leaves mismatched fingerprints and readers use the ledger. */
+async function publishChangedRun(file: string, ledger: RunLedger, change: CustodyChange, before: string | null, until: number) {
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  const index = file + ".custody.sqlite";
+  try {
+    await fs.promises.writeFile(temp, JSON.stringify(ledger) + "\n", { flag: "wx", mode: 0o600 });
+    const identity = ledgerIdentity(temp);
+    if (Date.now() >= until) throw new RelayStoreBusy();
+    if (advanceCustodyIndex(file, before, identity, change)) {
+      fs.renameSync(temp, file);
+      return;
+    }
+    const rebuild = temp + ".sqlite";
+    try {
+      await fs.promises.writeFile(rebuild, "", { flag: "wx", mode: 0o600 });
+      const db = custodyDatabase(rebuild);
+      try {
+        db.exec(custodySchema);
+        for (let start = 0; start < ledger.runs.length; start += 128) {
+          if (Date.now() >= until) throw new RelayStoreBusy();
+          db.transaction(() => {
+            for (const run of ledger.runs.slice(start, start + 128)) writeCustody(db, { requestId: run.requestId, run });
+          })();
+          await yieldToRuntime();
+        }
+        if (Date.now() >= until) throw new RelayStoreBusy();
+        db.query("INSERT INTO source VALUES (?)").run(identity);
+      } finally { db.close(); }
+      fs.renameSync(rebuild, index);
+      fs.renameSync(temp, file);
+    } finally { await fs.promises.rm(rebuild, { force: true }); }
+  } finally { await fs.promises.rm(temp, { force: true }); }
+}
+
 export async function changeRunAsync(
   requestId: string,
   change: (record: RunRecord) => RunRecord,
   until: number,
 ): Promise<void> {
-  await updateRunLedgerAsync((ledger) => ({
-    ...ledger,
-    runs: ledger.runs.map((run) =>
-      run.requestId === requestId ? change(run) : run,
-    ),
-  }), until);
+  const custodyChange: CustodyChange = { requestId };
+  await updateRunLedgerAsync(ledger => replaceRun(ledger, custodyChange, change), until, custodyChange);
 }
 export async function dropRunAsync(requestId: string, until: number): Promise<void> {
-  await updateRunLedgerAsync((ledger) => ({
-    ...ledger,
-    runs: ledger.runs.filter((run) => run.requestId !== requestId),
-  }), until);
+  await updateRunLedgerAsync(ledger => dropRunFromLedger(ledger, requestId), until, { requestId });
 }
 function readRelayRequestLedger(): RelayRequestLedger {
   const ledger = read(externalRelayFile("requests"), () => ({ v: 1 as const, claims: [] }));
   if (ledger.v !== 1 || !Array.isArray(ledger.claims)) throw new Error("invalid relay request claim ledger");
   return ledger;
+}
+
+export function readLegatusHandoff(operationId: string): LegatusHandoffBinding | undefined {
+  return readRelayRequestLedger().legatusHandoffs?.[operationId];
+}
+
+/** Recovery keeps the first claim's recipient, grant and dispatch deadline. */
+export async function bindLegatusHandoff(operationId: string, leaseId: string, binding: LegatusHandoffBinding): Promise<boolean> {
+  const file = externalRelayFile("requests");
+  let bound = false;
+  await withFileLockAsync(file, () => {
+    const ledger = readRelayRequestLedger();
+    const claim = ledger.claims.find(claim => claim.requestId === binding.requestId && claim.leaseId === leaseId);
+    const now = Date.now();
+    if (!claim || claim.ownerPid !== process.pid || claim.terminalAt !== undefined || now >= binding.deadlineAt) return;
+    const retained = Object.fromEntries(Object.entries(ledger.legatusHandoffs ?? {})
+      .filter(([, handoff]) => now - handoff.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
+    if (!retained[operationId]) writeRelayFile(file, { ...ledger, legatusHandoffs: { ...retained, [operationId]: binding } });
+    bound = true;
+  }, binding.deadlineAt);
+  return bound;
 }
 /** Atomically claim request identity independently of the execution-slot ledger. */
 export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<

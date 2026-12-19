@@ -71,7 +71,8 @@ const empty: ProcessScan = { ownNamespace: null, processes: [] };
 const unreadableHolder: ProcessScan = { ownNamespace: null, processes: [
   { pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "ssh-agent" },
 ] };
-const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false, paths, references });
+const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false,
+  ...(paths[0] ? { cwd: paths[0] } : {}), paths, references });
 /** Real reference observer and admission; fixed container, lane and custody observations. */
 const ports = (over: Partial<UnregisteredScratchPorts> = {}): UnregisteredScratchPorts => ({
   mode: "on", now: () => NOW, scan: () => empty, containers: async () => true, availableBytes: () => 400e9,
@@ -233,7 +234,7 @@ test("a container that mounts an ancestor at another path holds the roots: a pro
   const aliased = [bind(w.root, "/workspace")];
   const used = make(w, "llv-stage-ALIASD"), idle = make(w, "llv-stage-ALIAS2");
   // The process reports its cwd in its own mount namespace, /workspace for this home.
-  const inside: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, paths: ["/workspace/state/scratch/llv-stage-ALIASD"], references: [] }] };
+  const inside: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, cwd: "/workspace/state/scratch/llv-stage-ALIASD", paths: ["/workspace/state/scratch/llv-stage-ALIASD"], references: [] }] };
   const report = (await runUnregisteredScratchPass(w.store, { ...real, containerMounts: async () => aliased, scan: () => inside }))!;
   expect(report).toMatchObject({ removed: 0, examined: 2 });
   expect(report.kept.reference_container_reference_observer_hold).toBe(2);
@@ -244,7 +245,7 @@ test("a container that mounts an ancestor at another path holds the roots: a pro
   expect(fs.existsSync(used) && fs.existsSync(idle)).toBeTrue();
   // The same mount at the same path holds nothing, and the idle root goes while the used one stays through the scan.
   const samePath = { ...real, containerMounts: async () => [bind(w.root)] };
-  const live: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, paths: [used], references: [] }] };
+  const live: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, cwd: used, paths: [used], references: [] }] };
   const same = (await runUnregisteredScratchPass(w.store, { ...samePath, scan: () => live, now: () => NOW + 24 * MINUTE }))!;
   expect(same).toMatchObject({ removed: 1, examined: 2 });
   expect(names(w)).toEqual(["llv-stage-ALIASD"]);
@@ -764,6 +765,109 @@ test("an unknown holder during a permission retry keeps the claimed tree until a
   expect(clear).toMatchObject({ finishedInterrupted: 1, errors: 0 });
   expect(names(w)).toEqual([]);
 });
+
+async function interruptUnregisteredRemoval(w: World, original: string) {
+  const stat = fs.lstatSync(original), identity = `${stat.dev}:${stat.ino}`;
+  const suffix = [8, 4, 4, 4, 12].map(length => "0".repeat(length)).join("-");
+  const claim = path.join(w.scratch, `${UNREGISTERED_CLAIM_PREFIX}-${stat.dev}-${stat.ino}-${suffix}`);
+  const report = await runUnregisteredScratchPass(w.store, ports({ remove: async target => {
+    if (target === original) fs.renameSync(original, claim);
+    throw Object.assign(new Error("permission denied"), { code: "EACCES", claimedDirectory: claim });
+  } }));
+  expect(report).toMatchObject({ removed: 0, errors: 1, kept: { unremovable_permissions: 1 } });
+  expect(names(w)).toEqual([path.basename(claim)]);
+  w.restart();
+  expect(remembered(w, ledger => ledger.removals())).toEqual([{ identity, name: path.basename(original) }]);
+  return claim;
+}
+
+test.skipIf(process.platform !== "linux").each([
+  ["fresh", "open descriptor", "live_reference"],
+  ["fresh", "redirected parent", "changed_before_removal"],
+  ["replay", "open descriptor", "live_reference"],
+  ["replay", "redirected parent", "changed_before_removal"],
+] as const)("%s scratch retains its payload when a checkout read races with a %s", async (phase, change, reason) => {
+  const w = world(), original = make(w, "llv-stage-RACE01");
+  const target = phase === "replay" ? await interruptUnregisteredRemoval(w, original) : original;
+  const relative = path.join("cache", "data"), payload = path.join(target, relative), before = fs.readFileSync(payload);
+  const checkout = path.join(w.root, "checkout"), backups = statePath("backups");
+  fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  fs.mkdirSync(backups);
+  const movedScratch = path.join(backups, "scratch");
+  let fd: number | undefined, injected = false, claims = 0;
+  const readdirApi = fs.promises as unknown as { readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]> };
+  const readdir = readdirApi.readdir.bind(readdirApi);
+  const observed = spyOn(readdirApi, "readdir").mockImplementation(async (directory, options) => {
+    const listing = await readdir(directory, options);
+    if (!injected && directory === checkout) {
+      injected = true;
+      if (change === "open descriptor") fd = fs.openSync(payload, "r");
+      else {
+        fs.renameSync(w.scratch, movedScratch);
+        fs.symlinkSync(movedScratch, w.scratch, "dir");
+      }
+    }
+    return listing;
+  });
+  try {
+    const report = await runUnregisteredScratchPass(w.store, ports({
+      now: () => NOW + (phase === "replay" ? 7 * HOUR : 0),
+      scan: () => ({ ...empty, processes: [holder([checkout, ...(fd === undefined ? [] : [fs.readlinkSync(`/proc/self/fd/${fd}`)])])] }),
+      references: async () => true,
+      remove: async (...args) => { claims++; await removeTreeWithinAttemptBudget(...args); },
+    }));
+    expect(injected).toBeTrue();
+    expect(report).toMatchObject({ removed: 0, finishedInterrupted: 0, errors: 0, kept: { [reason]: 1 } });
+    expect(claims).toBe(0);
+    const physicalRoot = change === "redirected parent" ? path.join(movedScratch, path.basename(target)) : target;
+    expect(fs.readFileSync(path.join(physicalRoot, relative))).toEqual(before);
+  } finally {
+    observed.mockRestore();
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+});
+
+test.each(["original", "tombstone"] as const)("quarantine replay keeps a report image indexed by its %s name", async indexed => {
+  const w = world(), original = make(w, "llv-stage-MEDIA1");
+  const relative = path.join("cache", "shot.png");
+  fs.writeFileSync(path.join(original, relative), "report image");
+  setTimes(original, NOW - 30 * HOUR);
+  const claim = await interruptUnregisteredRemoval(w, original);
+  nameInReport(path.join(indexed === "original" ? original : claim, relative));
+  cleanups.push(() => fs.rmSync(reportMediaRoot(), { recursive: true, force: true }));
+
+  const kept = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 7 * HOUR }));
+  expect(kept).toMatchObject({ finishedInterrupted: 0, removedBytes: 0, errors: 0, kept: { linked_evidence: 1 } });
+  expect(fs.readFileSync(path.join(claim, relative), "utf8")).toBe("report image");
+  fs.rmSync(path.join(reportMediaRoot(), "index.json"));
+  const released = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 9 * HOUR }));
+  expect(released).toMatchObject({ finishedInterrupted: 1, errors: 0 });
+  expect(fs.existsSync(claim)).toBeFalse();
+});
+
+test.each([["checkout link", "checkout_changed"], ["open lane", "open_lane"], ["custody", "attributable_owner"]] as const)(
+  "a %s gained during the final awaited observer prevents a scratch claim", async (change, reason) => {
+    const w = world(), original = make(w, "llv-stage-OBSERV"), checkout = path.join(w.root, "checkout");
+    const payload = path.join(original, "cache", "data"), before = fs.readFileSync(payload);
+    fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+    let observations = 0, changed = false;
+    const report = await runUnregisteredScratchPass(w.store, ports({
+      scan: () => ({ ...empty, processes: [holder([checkout])] }),
+      references: async () => {
+        if (++observations === 2) {
+          if (change === "checkout link") fs.symlinkSync(original, path.join(checkout, "late-link"), "dir");
+          changed = true;
+        }
+        return true;
+      },
+      lanes: () => directory => changed && change === "open lane" && directory === original,
+      attributable: directory => changed && change === "custody" && directory === original,
+    }));
+    expect(changed).toBeTrue();
+    expect(report).toMatchObject({ removed: 0, errors: 0, kept: { [reason]: 1 } });
+    expect(fs.readFileSync(payload)).toEqual(before);
+  },
+);
 
 test.skipIf(process.platform !== "linux")("the same original-path argument holds a permission retry across a helper restart", async () => {
   const w = world(), directory = make(w, "llv-stage-ORIGIN");
