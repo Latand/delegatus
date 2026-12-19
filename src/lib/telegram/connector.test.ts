@@ -1,5 +1,5 @@
 import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
-import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
+import { signalFixtureIdentity, stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -897,6 +897,8 @@ test("a connector ends when the Viewer that started it dies, and an agent that V
     env: { ...process.env, LLV_TELEGRAM_PYTHON: python!, LLV_TELEGRAM_SERVER_BRIDGE: path.resolve(import.meta.dir, "../../../bin/telegram-mcp-server.py") },
   });
   let launched: { ok: boolean; runner: number; agent: number } | null = null;
+  // Captured as soon as the fixture reports them; cleanup signals only these identities.
+  const launchedIdentities: ProcessIdentity[] = [];
   try {
     launched = await Promise.race([
       new Promise<{ ok: boolean; runner: number; agent: number }>((resolve) => {
@@ -909,6 +911,7 @@ test("a connector ends when the Viewer that started it dies, and an agent that V
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
     ]);
     expect(launched?.ok).toBe(true);
+    launchedIdentities.push(captureProcessIdentity(launched!.runner), captureProcessIdentity(launched!.agent));
     /* The runner got past its imports and is serving before the Viewer dies. */
     const ready = path.join(vendor, "runner-ready");
     const readyBy = Date.now() + 5_000;
@@ -926,9 +929,7 @@ test("a connector ends when the Viewer that started it dies, and an agent that V
     expect(() => process.kill(launched!.agent, 0)).not.toThrow();
   } finally {
     try { started.kill("SIGKILL"); } catch { /* already gone */ }
-    for (const pid of [launched?.runner, launched?.agent]) {
-      if (pid && pid > 1) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
-    }
+    for (const identity of launchedIdentities) signalFixtureIdentity(identity, "SIGKILL");
   }
 }, 20_000);
 
