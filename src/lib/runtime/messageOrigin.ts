@@ -29,14 +29,28 @@ export interface MessageOrigin {
   /** Captured from the sending conversation at admission, never from message text. */
   project?: string;
   conversationId?: string;
+  linkedSeat?: LinkedSeatOrigin;
   /** Server-stamped surface of the operator's confirmed instruction. */
   channel?: MessageChannel;
 }
 
 /** Compare durable authorship without depending on object property order. */
 export function sameMessageOrigin(left: MessageOrigin | undefined, right: MessageOrigin | undefined): boolean {
+  const a = left?.linkedSeat, b = right?.linkedSeat;
   return left?.kind === right?.kind && left?.role === right?.role
-    && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel;
+    && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel
+    && a?.project === b?.project && a?.installationLabel === b?.installationLabel && a?.decisionScope === b?.decisionScope
+    && a?.source?.installationId === b?.source?.installationId && a?.source?.seatEpoch === b?.source?.seatEpoch
+    && a?.source?.seatId === b?.source?.seatId;
+}
+
+/** Source attested by the linked peer, with no authority on this installation.
+ * The remote seat's opaque id is never a local conversation id. */
+export interface LinkedSeatOrigin {
+  project: string;
+  installationLabel?: string;
+  decisionScope: "foreign-only";
+  source?: { installationId: string; seatEpoch: number; seatId: string };
 }
 
 /**
@@ -61,6 +75,7 @@ export interface DeliveredMessageProvenance {
   senderRole?: string;
   senderProject?: string;
   senderConversationId?: string;
+  linkedSeat?: LinkedSeatOrigin;
   /** Carried through for operator rows so the bubble renders the same
       selected-card badge the composer showed at submission (#844). */
   selectedContext?: SelectedContextRef;
@@ -157,6 +172,20 @@ export function messageOriginConversationId(value: unknown): string | undefined 
   return typeof value === "string" && CONVERSATION_ID.test(value) ? value : undefined;
 }
 
+function parseLinkedSeatOrigin(value: unknown): LinkedSeatOrigin | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const body = value as Partial<LinkedSeatOrigin>;
+  if (typeof body.project !== "string" || !/^repo-[0-9a-f]{32}$/.test(body.project) || body.decisionScope !== "foreign-only") return;
+  const installationLabel = messageOriginProject(body.installationLabel);
+  const source = body.source;
+  return { project: body.project, decisionScope: "foreign-only", ...(installationLabel ? { installationLabel } : {}),
+    ...(installationLabel && source && typeof source.installationId === "string"
+      && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(source.installationId)
+      && Number.isSafeInteger(source.seatEpoch) && source.seatEpoch > 0
+      && typeof source.seatId === "string" && /^[0-9a-f]{16}$/.test(source.seatId)
+      ? { source: { installationId: source.installationId, seatEpoch: source.seatEpoch, seatId: source.seatId } } : {}) };
+}
+
 /**
  * Validate an untrusted origin — a request body, a journal payload, a replayed
  * record. Returns null when the value is not an origin at all; a corrupt role
@@ -170,5 +199,7 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const project = body.kind === "agent" ? messageOriginProject(body.project) : undefined;
   const conversationId = body.kind === "agent" ? messageOriginConversationId(body.conversationId) : undefined;
   const channel = body.kind === "operator" ? messageChannel(body.channel) : undefined;
-  return { kind: body.kind, ...(role ? { role } : {}), ...(project ? { project } : {}), ...(conversationId ? { conversationId } : {}), ...(channel ? { channel } : {}) };
+  const linkedSeat = role === "orchestrator" ? parseLinkedSeatOrigin(body.linkedSeat) : undefined;
+  return { kind: body.kind, ...(role ? { role } : {}), ...(project ? { project } : {}),
+    ...(conversationId && !linkedSeat ? { conversationId } : {}), ...(channel ? { channel } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
 }

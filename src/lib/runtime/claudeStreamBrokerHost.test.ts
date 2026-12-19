@@ -5900,13 +5900,15 @@ describe("ClaudeStreamBrokerHost", () => {
     expect(confirmed).toEqual({ outcome: "turn-started", turnId: "utf8-replay" });
   });
 
+  /* A `steer-or-queue` follow-up to a running turn joins it at the next tool
+     boundary (structuredDeliveryQueue.longToolTurn.test.ts), so it stays
+     deferred here only behind a permission wait. */
   test.each([
     { policy: "queue", pathway: "completed", predecessorOrigin: "agent" },
-    { policy: "steer-or-queue", pathway: "completed", predecessorOrigin: "agent" },
     { policy: "queue", pathway: "permission-answered", predecessorOrigin: "agent" },
     { policy: "steer-or-queue", pathway: "permission-expired", predecessorOrigin: "agent" },
     ...(["agent", "operator", "absent"] as const).flatMap(predecessorOrigin =>
-      (["queue", "steer-or-queue"] as const).flatMap(policy =>
+      (["queue"] as const).flatMap(policy =>
         (["operator-during-turn", "operator-during-permission"] as const).map(pathway => ({ policy, pathway, predecessorOrigin })))),
   ] as const)("review: an operator send reaches past deferred follow-ups without interrupting: $policy / $pathway / $predecessorOrigin", async ({ policy, pathway, predecessorOrigin }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-contained-"));
@@ -6009,6 +6011,32 @@ describe("ClaudeStreamBrokerHost", () => {
           expect(journal.operationResult(`answer-${batch}`)?.receipt.status).toBe("answered");
         }
         result(); await idle();
+        if (policy === "steer-or-queue") {
+          /* Released, the first follow-up starts a turn and the rest join it
+             one at a time, in order, without interrupting it. */
+          const echoed = new Set<string>();
+          const status = (command: (typeof commands)[number]) => journal.operationResult(command.operationId)?.receipt.status;
+          for (let round = 0; round < 20 && queued.some(command => status(command) !== "delivered"); round++) {
+            let drained = false;
+            const draining = queue.drain().finally(() => { drained = true; });
+            for (let attempt = 0; attempt < 400 && !drained; attempt++) {
+              for (const command of queued) {
+                if (!echoed.has(command.operationId) && users().some(frame => JSON.stringify(frame.message).includes(command.text))) {
+                  echoed.add(command.operationId); echo(command);
+                }
+              }
+              await Bun.sleep(5);
+            }
+            await draining;
+          }
+          expect(queued.map(command => journal.operationResult(command.operationId)?.receipt))
+            .toEqual(queued.map(() => expect.objectContaining({ status: "delivered", turnId: queued[0]!.operationId })));
+          expect(users().slice(written).map(frame => queued.findIndex(command => JSON.stringify(frame.message).includes(command.text))))
+            .toEqual([0, 1, 2]);
+          expect(child.inputs.filter(frame => frame.type === "control_request")).toHaveLength(0);
+          result(); await idle();
+          continue;
+        }
         for (const command of queued) {
           await deliver(command);
           const count = users().length;
@@ -9520,6 +9548,58 @@ test.each(["memory", "file"])("a settled host releases idle events, replays to s
     await sent;
     expect(host.heapAttribution().events).toBeGreaterThan(0);
   } finally { idle.cleanup(); await host.release(); }
+});
+
+/** A journal whose streaming refill misses its read deadline on demand, the
+    error a long seat journal produced on a loaded machine on 16.12. */
+class DeadlineScanEventStore extends MemoryEventStore {
+  failScans = 0;
+  scans = 0;
+  async scan(threadId: string, visit: (event: RuntimeEvent) => void): Promise<number> {
+    this.scans += 1;
+    if (this.failScans > 0) {
+      this.failScans -= 1;
+      throw new Error("runtime event window refill exceeded its read deadline");
+    }
+    const events = this.load(threadId);
+    for (const event of events) visit(event);
+    return events.at(-1)?.seq ?? 0;
+  }
+}
+
+test("a send is written and delivered when the released window's refill misses its read deadline", async () => {
+  const eventStore = new DeadlineScanEventStore();
+  const ledger = new RecordingDeliveryLedger();
+  const child = new FakeClaude(ledger);
+  const host = await ClaudeStreamBrokerHost.start({ cwd: "/repo", sessionId: "refill-deadline-session", env: { NODE_ENV: "test" },
+    eventStore, deliveryLedger: ledger, readTranscript: () => [],
+    readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+    spawnProcess: fakeSpawn(child, {}) });
+  const idle = idleWindowFixture(host);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const history = host.heapAttribution().events;
+    expect(history).toBeGreaterThan(0);
+    expect(await host.releaseIdleEventWindow(() => true)).toBeTrue();
+    eventStore.failScans = 1;
+    const sent = host.send({ id: "after-refill-deadline", text: "continue" });
+    const frame = await child.userFrameWritten;
+    expect(eventStore.scans).toBe(1);
+    expect(ledger.order).toContain("ledger:after-refill-deadline");
+    child.emitJson({ type: "user", session_id: host.identity.sessionId, uuid: "after-refill-deadline-echo", message: frame.message });
+    expect(await sent).toMatchObject({ outcome: "turn-started", turnId: "after-refill-deadline" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    // The window stayed released; the next reader retries the merge and
+    // replays the history ahead of the events the send produced.
+    const stream = host.attach(0)[Symbol.asyncIterator]();
+    try {
+      const first = await stream.next();
+      expect(first.done).toBeFalse();
+      expect((first.value as RuntimeEvent).seq).toBe(1);
+      expect(eventStore.scans).toBe(2);
+    } finally { await stream.return?.(); }
+    expect(host.heapAttribution().events).toBeGreaterThan(history);
+  } finally { warn.mockRestore(); idle.cleanup(); await host.release(); }
 });
 
 test("large Write inputs retain previews while the durable event keeps complete file content", async () => {

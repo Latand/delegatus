@@ -12,7 +12,7 @@ import { frameUrl, mintFrameScope } from "@/lib/artifact/frameScope";
 import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import { artifactEtag, artifactLimits, artifactResponseHeaders, parseByteRange, SNIFF_BYTES, sniffAgrees } from "@/lib/artifact/serve";
-import { admittedAs, evidenceFrameAdmission, lexicalAllowedRoots, keptPictureProject, openAdmitted, readablePlace, realAllowedRoots, realpathAdmitted, resolveLocal, streamWindow, underRoot } from "@/lib/artifact/localFile";
+import { admittedAs, evidenceFrameAdmission, evidenceTypeRefused, lexicalAllowedRoots, keptPictureProject, openAdmitted, readablePlace, realAllowedRoots, realpathAdmitted, resolveLocal, streamWindow, underRoot } from "@/lib/artifact/localFile";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -29,7 +29,8 @@ export const dynamic = "force-dynamic";
  * (see `page.tsx`), and the allowed-root policy confines reads to the
  * recorded project folders, their checkouts, manual projects and stage scratch.
  * Managed or explicitly enabled evidence roots admit HTML metadata for the sandboxed frame. Direct
- * reads from evidence roots and the report picture store admit raster images.
+ * reads from evidence roots and the report picture store admit raster images; any other type there
+ * answers 415 `unsupported`, so a document is told apart from a path outside the roots (403).
  * The home directory itself is never an allowed root.
  *
  * Containment is enforced twice (lexical resolve, then realpath) so neither
@@ -84,7 +85,11 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   const roots = lexicalAllowedRoots();
   const abs = readablePlace(requested, roots);
   const admission = admittedAs(abs, roots) ?? (metadata && abs === requested && isHtmlReport(abs) ? evidenceFrameAdmission(abs, roots) : null);
-  if (!admission) return fail("access-denied", "path is outside the allowed roots");
+  if (!admission) {
+    /* A document under an evidence root is a type problem, not a root problem. */
+    if (evidenceTypeRefused(abs, roots)) return fail("unsupported", "evidence folders serve images only; keep a document to open from chat in the project checkout or the stage scratch");
+    return fail("access-denied", "path is outside the allowed roots");
+  }
   const evidenceHtml = admission === "evidence-html";
   const evidenceRoot = evidenceHtml
     ? roots.evidenceReports.filter(root => underRoot(abs, root)).sort((a, b) => b.length - a.length)[0]

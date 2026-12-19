@@ -552,7 +552,8 @@ Outer gates have six slots by default,
 publisher passes both defaults to hooks on older branches; explicit caller
 settings take precedence. The slot locks live in
 `/var/tmp`, the files the installed `/var/tmp/llv-gate` uses, so both gates
-share one set of slots; `LLV_GATE_LOCK_DIR` overrides the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
+share one set of slots. Use an absolute path for `LLV_GATE_LOCK_DIR` to override
+the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
 the head can start under sustained pressure, with two seconds between admissions.
 A prepared push gives its pre-push hook 180 seconds because the remote closes
 an idle SSH push after about 360 seconds.
