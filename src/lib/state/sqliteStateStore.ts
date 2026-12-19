@@ -651,6 +651,13 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   ON state_rows(collection, ${interruptionRecipientExpression}, row_key)
   WHERE collection GLOB 'interruption_obligations:*'`;
 
+const taskHoldSinceMs = "CAST(round((julianday(json_extract(value_json,'$.hold.since')) - 2440587.5) * 86400000) AS INTEGER)";
+const timedTaskHold = `collection='tasks' AND json_valid(value_json) AND task_hold_ms IS NOT NULL
+  AND json_extract(value_json,'$.status') <> 'done'
+  AND json_extract(value_json,'$.hold.kind') IN ('limit','postponed')
+  AND json_extract(value_json,'$.hold.by') IN ('operator','agent','migration')
+  AND ${taskHoldSinceMs} IS NOT NULL`;
+
 const stateSchema = [
   // The source and its recipient index share the same SQLite transaction.
   `CREATE TABLE IF NOT EXISTS state_collections (
@@ -786,6 +793,9 @@ const stateSchema = [
     WHERE collection='tasks' AND json_valid(value_json)
       AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
       AND json_extract(value_json,'$.status') <> 'done'`,
+  `CREATE INDEX IF NOT EXISTS state_rows_task_timed_hold ON state_rows(
+    json_extract(value_json,'$.project'), ${taskHoldSinceMs}, row_key)
+    WHERE ${timedTaskHold}`,
   ...["text", "status", "look", "place", "links", "machine", "handover"].map(field => `CREATE INDEX IF NOT EXISTS state_rows_task_stamp_${field}
       ON state_rows(json_extract(value_json,'$.project'), json_extract(value_json,'$.sync.s.${field}') DESC)
       WHERE collection='tasks' AND json_valid(value_json) AND json_type(value_json,'$.sync.s.${field}')='text'`),
@@ -2846,25 +2856,35 @@ export class SqliteStateCollection<T> {
     `).all(project).map(row => row.row_key));
   }
 
-  /** Only decode service tasks whose deadline or timed hold needs the seat. */
-  dueProjectTaskKeys(project: string, now: number): string[] {
-    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number]>(`
-      SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
-      WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?
-        AND json_extract(value_json,'$.status') <> 'done'
-        AND (task_due_ms <= ?2 OR task_hold_ms <= ?2) AND coalesce(task_hold_ms, 0) <= ?2
-      ORDER BY row_order,row_key
-    `).all(project, now).map(row => row.row_key));
+  /** Seek after the last delivered hold, then wrap to cover newly eligible rows. */
+  elapsedProjectHoldKeys(project: string, now: number, machine: string, shown: readonly string[], cursor: readonly [number, string] | null): string[] {
+    return this.withTaskTimes(() => {
+      const read = (after: boolean, limit: number) => this.readDb.query<{ row_key: string }, [string, number, string, string, number, string, number]>(`
+        SELECT row_key FROM state_rows INDEXED BY state_rows_task_timed_hold
+        WHERE ${timedTaskHold} AND json_extract(value_json,'$.project')=?1
+          AND task_hold_ms <= ?2 AND (task_due_ms IS NULL OR task_due_ms > ?2)
+          AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?3)
+          AND row_key NOT IN (SELECT value FROM json_each(?4))
+          AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
+            WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
+          AND (${taskHoldSinceMs}, row_key) ${after ? ">" : "<="} (?5, ?6)
+        ORDER BY ${taskHoldSinceMs}, row_key LIMIT ?7
+      `).all(project, now, machine, JSON.stringify(shown), cursor?.[0] ?? Number.MIN_SAFE_INTEGER, cursor?.[1] ?? "", limit);
+      const rows = read(true, 51);
+      if (cursor && rows.length < 51) rows.push(...read(false, 51 - rows.length));
+      return rows.map(row => row.row_key);
+    });
   }
 
   /** Read one page of unstarted service work ready for its ordinary reminder. */
-  unstartedProjectTaskKeys(project: string, now: number, waitingBefore: string, shown: readonly string[]): string[] {
-    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number, string, string]>(`
+  unstartedProjectTaskKeys(project: string, now: number, waitingBefore: string, shown: readonly string[], machine: string): string[] {
+    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number, string, string, string]>(`
       SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
       WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?1
         AND json_extract(value_json,'$.status') IN ('inbox','assigned')
         AND json_type(value_json,'$.chosen')='true'
         AND json_extract(value_json,'$.hold') IS NULL
+        AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?5)
         AND (task_due_ms IS NULL OR task_due_ms > ?2)
         AND julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))) <= julianday(?3)
         AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
@@ -2872,7 +2892,7 @@ export class SqliteStateCollection<T> {
         AND row_key NOT IN (SELECT value FROM json_each(?4))
       ORDER BY julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))), row_key
       LIMIT 51
-    `).all(project, now, waitingBefore, JSON.stringify(shown)).map(row => row.row_key));
+    `).all(project, now, waitingBefore, JSON.stringify(shown), machine).map(row => row.row_key));
   }
 
   private prepareTaskTimeRead(): void {

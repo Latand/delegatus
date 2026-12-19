@@ -31,13 +31,13 @@ export function recentReminderVersion(version: string, now: number): boolean {
   return Number.isFinite(stamp) && now - stamp < SEAT_REMINDER_REPEAT_MS;
 }
 
-/** Recover delivered service task keys so an unstarted backlog can advance. */
-export function shownLegatusUnstartedTasks(versions: readonly string[], now: number): string[] {
+/** Recover delivered service task keys before selecting the next page. */
+export function shownLegatusWaitingTasks(versions: readonly string[], now: number, kind: "task" | "waiting"): string[] {
   return versions.flatMap(version => {
-    if (!version.startsWith(`${PREFIX}task:`) || !recentReminderVersion(version, now)) return [];
+    if (!version.startsWith(`${PREFIX}${kind}:`) || !recentReminderVersion(version, now)) return [];
     const [key, , encoded] = version.split("@");
     const id = encoded && Buffer.from(encoded, "base64url").toString();
-    return id && key === taskKey(id, "task") ? [`t:${id}`] : [];
+    return id && key === taskKey(id, kind) ? [`t:${id}`] : [];
   });
 }
 
@@ -156,6 +156,10 @@ function waitingSweep(versions: readonly string[]): { cursor: WaitingCursor; ver
 }
 /** One bounded position survives ordinary history eviction and daily expiry. */
 export const retainedWaitingSweepVersion = (versions: readonly string[]): string | undefined => waitingSweep(versions)?.version;
+export function elapsedHoldCursor(versions: readonly string[]): readonly [number, string] | null {
+  const cursor = waitingSweep(versions)?.cursor;
+  return cursor?.[0] === 0 ? [cursor[1], `t:${cursor[2]}`] : null;
+}
 const compareWaiting = (a: WaitingCursor, b: WaitingCursor) => a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]);
 
 /** One lookup per check over the already bounded delivered agenda. */
@@ -248,7 +252,11 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
   waiting.sort((a, b) => compareWaiting(position(a), position(b)));
   const cursor = waitingSweep(input.state.itemsShown ?? [])?.cursor;
   const ordered = cursor ? [...waiting.filter(task => compareWaiting(position(task), cursor) > 0), ...waiting.filter(task => compareWaiting(position(task), cursor) <= 0)] : waiting;
-  for (const task of ordered) all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title, itemVersion: `${taskKey(task.id, "waiting")}@${input.now}` });
+  for (const task of ordered) {
+    const key = `${taskKey(task.id, "waiting")}@${input.now}`;
+    const itemVersion = isLegatusProject(input.project) ? `${key}@${Buffer.from(task.id).toString("base64url")}` : key;
+    all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title, itemVersion });
+  }
   const knownOverdue = [...tasks.values()].filter(task => taskIsOverdue(task, input.now));
   if (!all.length && !knownOverdue.length) return undefined;
   const shown = new Set((input.state.itemsShown ?? []).filter(version => recentReminderVersion(version, input.now)).map(version => version.split("@")[0]));

@@ -1,7 +1,7 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
-import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
+import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, pipelineRecord, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
@@ -16,8 +16,10 @@ import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/lib/prototypeReview/store";
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
-import { loadLegatusTasks, loadTasks, saveTasks } from "@/lib/tasks/store";
-import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
+import { loadLegatusTasks, loadTasks, mutateTasks, saveTasks } from "@/lib/tasks/store";
+import { initializeStateCollectionsAsync, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { parseMessageOrigin } from "@/lib/runtime/messageOrigin";
+import type { Pipeline } from "@/lib/pipelines/types";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
@@ -431,39 +433,283 @@ test.each([true, false])("the installation switch fences task reads, receipts an
   }
 }));
 
-test("a successor receives overdue work, released holds and unstarted work before its deadline", () => isolated(async project => {
-  designate(project, LEGATUS);
-  const task = { project, status: "inbox" as const, placement: "unplaced" as const, assignments: [],
-    text: "Follow up", createdAt: AT, updatedAt: AT, dueAt: AT, dueTz: "UTC" };
-  const hold = { by: "agent" as const, kind: "postponed" as const, since: AT, note: "Wait for the run", until: new Date(NOW + 2 * MINUTE).toISOString() };
-  saveTasks([{ ...task, id: "due-work" }, { ...task, id: "held-work", hold, dueAt: new Date(NOW + 600 * MINUTE).toISOString() },
-    { ...task, id: "unstarted-work", chosen: true, dueAt: new Date(NOW + 600 * MINUTE).toISOString() },
-    { ...task, id: "other-seat-work", project: DESTINATION }]);
-  const successor = designate(project, "conversation_task_successor");
-  const options = { seat: successor, stateFile: path.join(process.env.LLV_STATE_DIR!, "task-wake-state.json"),
-    now: NOW + MINUTE, settings: defaultSeatTickSettings(project) };
-  writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: successor.seatEpoch, lastWakeAt: AT }, options.stateFile);
+test.each([true, false])("link_task_to_pipeline protects service tasks and their receipts (member-bound: %s)", bound => isolated(async project => {
+  if (bound) memberSeat(project);
+  else designate(project, LEGATUS);
+  let caller = "conversation_assignment_worker";
+  const pipeline = pipelineRecord({ id: "fixture-assignment-pipeline", state: "running",
+    createdAt: AT, movedAt: null, project: DESTINATION, src: destinationWorker }) as unknown as Pipeline;
+  const domain = { ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: caller === LEGATUS ? "legatus" as const : "builder" as const }),
+    callerAttribution: () => ({ kind: "agent" as const, conversationId: caller, role: caller === LEGATUS ? "legatus" as const : "builder" as const }),
+    workspaceProject: () => DESTINATION,
+    pipelineSelectionSource: undefined,
+    readPipelineRecord: (id: string) => id === pipeline.id ? pipeline : null,
+  };
+  const changedBy = { kind: "operator" as const };
+  const switchTo = (enabled: boolean) => updateOperatorSettings({ legatus: { enabled, changedBy } }, AT);
+  let changeBeforeWrite = false;
+  const receipts = new MemoryMcpReceiptStore();
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings({
+    getPipelines: () => {
+      if (changeBeforeWrite) { switchTo(false); switchTo(true); }
+      return { pipelines: [pipeline] };
+    },
+    mutateTasks,
+    isoNow: () => AT,
+  }, undefined, domain), receipts), domain);
+  const privateTask = { id: "service-assignment-fixture", project, status: "inbox" as const, placement: "unplaced" as const,
+    assignments: [], text: "Service assignment fixture", createdAt: AT, updatedAt: AT };
+  const ordinaryTask = { ...privateTask, id: "ordinary-assignment-fixture", project: DESTINATION, text: "Ordinary assignment fixture" };
+  const args = { taskId: privateTask.id, pipelineId: pipeline.id, clientRequestId: "service-assignment-receipt", full: true };
+  const link = (request = args) => service.callTool("link_task_to_pipeline", request);
+  const refuse = async (result: ReturnType<typeof link>) => {
+    const reply = await result;
+    expect(reply).toMatchObject({ ok: false });
+    expect(reply).not.toHaveProperty("task");
+    expect(reply).not.toHaveProperty("revision");
+    expect(reply).not.toHaveProperty("conversationId");
+    expect(reply).not.toHaveProperty("transcriptPath");
+    expect(JSON.stringify(reply)).not.toContain(privateTask.text);
+  };
+  setSystemTime(NOW);
+  try {
+    switchTo(true);
+    saveTasks([privateTask, ordinaryTask]);
+    const before = loadLegatusTasks(project);
+    await refuse(service.callTool("get_task", { taskId: privateTask.id, full: true }));
+    await refuse(link());
+    expect(loadLegatusTasks(project)).toEqual(before);
+    expect(await link({ ...args, taskId: ordinaryTask.id, clientRequestId: "ordinary-assignment-receipt" }))
+      .toMatchObject({ ok: true, task: { status: "assigned" } });
+
+    caller = LEGATUS;
+    changeBeforeWrite = true;
+    await refuse(link());
+    changeBeforeWrite = false;
+    expect(loadLegatusTasks(project)).toEqual(before);
+    expect(await link()).toMatchObject({ ok: true, task: { status: "assigned", assignments: [{ state: "handoff", conversationId: destinationWorker }] } });
+    expect(await link()).toMatchObject({ ok: true, replayed: true });
+    const linked = loadLegatusTasks(project);
+    caller = "conversation_assignment_worker";
+    await refuse(link());
+    caller = LEGATUS;
+    switchTo(false);
+    await refuse(link());
+    await refuse(link({ ...args, clientRequestId: "service-assignment-switch-off" }));
+    switchTo(true);
+    const claim = receipts.claim.bind(receipts);
+    const duringReplay = spyOn(receipts, "claim").mockImplementationOnce((...claimArgs) => {
+      const answer = claim(...claimArgs);
+      switchTo(false);
+      switchTo(true);
+      return answer;
+    });
+    try { await refuse(link()); }
+    finally { duringReplay.mockRestore(); }
+    expect(loadLegatusTasks(project)).toEqual(linked);
+    expect(await link()).toMatchObject({ ok: true, replayed: true });
+
+    const complete = receipts.complete.bind(receipts);
+    const duringCompletion = spyOn(receipts, "complete").mockImplementationOnce((...completeArgs) => {
+      const answer = complete(...completeArgs);
+      switchTo(false);
+      return answer;
+    });
+    const completionRequest = { ...args, clientRequestId: "service-assignment-completion" };
+    try { await refuse(link(completionRequest)); }
+    finally { duringCompletion.mockRestore(); }
+    switchTo(true);
+    expect(await link(completionRequest)).toMatchObject({ ok: true, replayed: true });
+  } finally {
+    switchTo(false);
+    setSystemTime();
+  }
+}));
+
+test("service task reminders wait for the installation switch and withdraw stale queued wakes", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const changedBy = { kind: "operator" as const };
+  const switchTo = (enabled: boolean) => updateOperatorSettings({ legatus: { enabled, changedBy } }, AT);
+  const title = "Service reminder fixture";
+  saveTasks([{ id: "service-reminder-fixture", project, status: "inbox", placement: "unplaced",
+    assignments: [], text: title, createdAt: AT, updatedAt: AT, dueAt: new Date(NOW + MINUTE).toISOString(), dueTz: "UTC" }]);
+  let submissions = 0;
+  const options: Parameters<typeof harness>[0] & { stateFile: string; now: number } = {
+    seat, stateFile: path.join(process.env.LLV_STATE_DIR!, "task-switch-wake.json"),
+    now: NOW + 2 * MINUTE, settings: defaultSeatTickSettings(project),
+    deliverWith: async () => ({ ok: true, target: "structured", outcome: "queued", structured: true,
+      operationId: `service-reminder-operation-${++submissions}` }),
+  };
+  writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch, lastWakeAt: AT }, options.stateFile);
   const rig = harness(options);
   rig.deps.sources!.legatusTasks = defaultSeatTickSources().legatusTasks;
-  await runSeatTickCheck(project, rig.deps);
-  expect(rig.sent).toHaveLength(1);
-  expect(rig.sent[0]!.text).toContain("due-work");
-  expect(rig.sent[0]!.text).not.toContain("held-work");
-  expect(rig.sent[0]!.text).not.toContain("unstarted-work");
-  expect(rig.sent[0]!.text).not.toContain("other-seat-work");
-  options.now = NOW + 2 * MINUTE;
-  await runSeatTickCheck(project, rig.deps);
-  expect(rig.sent).toHaveLength(2);
-  expect(rig.sent[1]!.text).toContain("held-work");
-  expect(rig.sent[1]!.text).not.toContain("due-work");
-  options.now = NOW + 120 * MINUTE;
-  await runSeatTickCheck(project, rig.deps);
-  expect(rig.sent).toHaveLength(3);
-  expect(rig.sent[2]!.text).toContain("unstarted-work | unstarted 2h");
-  expect(rig.sent[2]!.text).not.toContain("due-work");
-  expect(rig.sent[2]!.text).not.toContain("held-work");
-  const shown = readSeatTickState(project, options.stateFile).itemsShown ?? [];
-  expect(rig.deps.sources!.legatusTasks!(project, options.now, successor.conversationId, shown).map(row => row.id)).not.toContain("unstarted-work");
+  const wake = () => readSeatTickState(project, options.stateFile).outstandingWake;
+  setSystemTime(NOW);
+  try {
+    switchTo(false);
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toEqual([]);
+    expect(wake()).toBeNull();
+    switchTo(true);
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toHaveLength(1);
+    expect(rig.sent[0]!.text).toContain(title);
+    const queued = wake()!;
+    const grant = queued.commit.legatusTaskAuthority;
+    expect(typeof grant).toBe("string");
+    const origin = parseMessageOrigin(rig.sent[0]!.origin);
+    expect(origin?.legatusTaskAuthority).toBe(grant);
+    expect(seatAgendaAuthorized(project, LEGATUS, queued.commit.itemsShown!, grant)).toBe(true);
+
+    switchTo(false);
+    expect(seatAgendaAuthorized(project, LEGATUS, queued.commit.itemsShown!, grant)).toBe(false);
+    switchTo(true);
+    expect(seatAgendaAuthorized(project, LEGATUS, queued.commit.itemsShown!, grant)).toBe(false);
+    options.now += MINUTE;
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.withdrawn.map(row => row.wake.clientMessageId)).toEqual([queued.clientMessageId]);
+    expect(readSeatTickState(project, options.stateFile).itemsShown ?? []).toEqual([]);
+    if (rig.sent.length === 1) {
+      options.now += MINUTE;
+      await runSeatTickCheck(project, rig.deps);
+    }
+    expect(rig.sent).toHaveLength(2);
+    expect(rig.sent[1]!.text).toContain(title);
+    expect(wake()?.clientMessageId).not.toBe(queued.clientMessageId);
+    expect(wake()?.commit.legatusTaskAuthority).not.toBe(grant);
+  } finally {
+    switchTo(false);
+    setSystemTime();
+  }
+}));
+
+test.each(["admissionGuard", "recoveryAuthorityGuard"] as const)("a switch cycle fences a prepared service wake at %s", boundary => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const changedBy = { kind: "operator" as const };
+  const switchTo = (enabled: boolean) => updateOperatorSettings({ legatus: { enabled, changedBy } }, AT);
+  const title = "Service wake dispatch fixture";
+  saveTasks([{ id: "service-dispatch-fixture", project, status: "inbox", placement: "unplaced",
+    assignments: [], text: title, createdAt: AT, updatedAt: AT, dueAt: AT, dueTz: "UTC" }]);
+  const options: Parameters<typeof harness>[0] = { seat,
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "task-dispatch-switch.json"),
+    now: NOW + MINUTE, settings: defaultSeatTickSettings(project), wakeState: "absent" };
+  writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch, lastWakeAt: AT }, options.stateFile!);
+  let dispatches = 0;
+  const rig = harness({ ...options, deliverWith: async message => {
+    await Promise.resolve();
+    switchTo(false);
+    switchTo(true);
+    message[boundary]!();
+    dispatches++;
+    return { ok: true, target: "structured", outcome: "delivered", structured: true };
+  } });
+  rig.deps.sources!.legatusTasks = defaultSeatTickSources().legatusTasks;
+  setSystemTime(NOW);
+  try {
+    switchTo(true);
+    const refused = await runSeatTickCheck(project, rig.deps);
+    expect(refused?.delivery?.outcome).toBe("legatus-project-scope-changed");
+    expect(rig.sent).toHaveLength(1);
+    expect(dispatches).toBe(0);
+    expect(readSeatTickState(project, options.stateFile).itemsShown ?? []).toEqual([]);
+  } finally {
+    switchTo(false);
+    setSystemTime();
+  }
+}));
+
+test("Legatus decodes bounded reminder candidates and advances both queues on delivery", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const changedBy = { kind: "operator" as const };
+  updateOperatorSettings({ legatus: { enabled: true, changedBy } }, AT);
+  const size = 68;
+  const numbered = (n: number) => String(n).padStart(3, "0");
+  const common = { project, status: "inbox" as const, placement: "unplaced" as const, assignments: [],
+    text: "Reminder backlog fixture", createdAt: AT, updatedAt: AT, dueTz: "UTC" };
+  const overdue = Array.from({ length: size }, (_, n) => ({
+    ...common, id: `overdue-${numbered(n)}`, priority: n === size - 1 ? "high" as const : "normal" as const,
+    dueAt: new Date(NOW - (size - n) * MINUTE).toISOString(),
+  }));
+  const holds = Array.from({ length: size }, (_, n) => ({
+    ...common, id: `hold-${numbered(n)}`, dueAt: new Date(NOW + 60 * MINUTE).toISOString(),
+    hold: { kind: "postponed" as const, by: "agent" as const, note: "Wait for the fixture",
+      until: AT, since: new Date(NOW - (size - n) * MINUTE).toISOString() },
+  }));
+  saveTasks([...overdue, ...holds].reverse());
+  const options = { seat, stateFile: path.join(process.env.LLV_STATE_DIR!, "bounded-task-wakes.json"),
+    now: NOW + MINUTE, settings: defaultSeatTickSettings(project) };
+  writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch, lastWakeAt: AT }, options.stateFile);
+  const rig = harness(options);
+  const select = defaultSeatTickSources().legatusTasks!;
+  const reads = spyOn(SqliteStateCollection.prototype, "get");
+  rig.deps.sources!.legatusTasks = (...args) => {
+    reads.mockClear();
+    const rows = select(...args);
+    expect(rows.filter(row => row.id.startsWith("overdue-")).length).toBeLessThanOrEqual(51);
+    expect(rows.filter(row => row.id.startsWith("hold-")).length).toBeLessThanOrEqual(51);
+    expect(reads.mock.calls.filter(([key]) => key.startsWith("t:")).length).toBeLessThanOrEqual(102);
+    return rows;
+  };
+  const dueOrder: string[] = [];
+  const holdOrder: string[] = [];
+  try {
+    for (let page = 0; page < size && (dueOrder.length < size || holdOrder.length < size); page++) {
+      const before = rig.sent.length;
+      await runSeatTickCheck(project, rig.deps);
+      expect(rig.sent).toHaveLength(before + 1);
+      const text = rig.sent.at(-1)!.text;
+      dueOrder.push(...Array.from(text.matchAll(/^- (overdue-\d{3}) \|/gm), match => match[1]!));
+      holdOrder.push(...Array.from(text.matchAll(/^- (hold-\d{3}) \|/gm), match => match[1]!));
+      options.now += 1_000;
+    }
+    expect(dueOrder).toEqual([overdue.at(-1)!.id, ...overdue.slice(0, -1).map(row => row.id)]);
+    expect(holdOrder).toEqual(holds.map(row => row.id));
+  } finally {
+    reads.mockRestore();
+    updateOperatorSettings({ legatus: { enabled: false, changedBy } }, AT);
+  }
+}));
+
+test("a successor receives overdue work, released holds and unstarted work before its deadline", () => isolated(async project => {
+  const changedBy = { kind: "operator" as const };
+  updateOperatorSettings({ legatus: { enabled: true, changedBy } }, AT);
+  try {
+    designate(project, LEGATUS);
+    const task = { project, status: "inbox" as const, placement: "unplaced" as const, assignments: [],
+      text: "Follow up", createdAt: AT, updatedAt: AT, dueAt: AT, dueTz: "UTC" };
+    const hold = { by: "agent" as const, kind: "postponed" as const, since: AT, note: "Wait for the run", until: new Date(NOW + 2 * MINUTE).toISOString() };
+    saveTasks([{ ...task, id: "due-work" }, { ...task, id: "held-work", hold, dueAt: new Date(NOW + 600 * MINUTE).toISOString() },
+      { ...task, id: "unstarted-work", chosen: true, dueAt: new Date(NOW + 600 * MINUTE).toISOString() },
+      { ...task, id: "other-seat-work", project: DESTINATION }]);
+    const successor = designate(project, "conversation_task_successor");
+    const options = { seat: successor, stateFile: path.join(process.env.LLV_STATE_DIR!, "task-wake-state.json"),
+      now: NOW + MINUTE, settings: defaultSeatTickSettings(project) };
+    writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: successor.seatEpoch, lastWakeAt: AT }, options.stateFile);
+    const rig = harness(options);
+    rig.deps.sources!.legatusTasks = defaultSeatTickSources().legatusTasks;
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toHaveLength(1);
+    expect(rig.sent[0]!.text).toContain("due-work");
+    expect(rig.sent[0]!.text).not.toContain("held-work");
+    expect(rig.sent[0]!.text).not.toContain("unstarted-work");
+    expect(rig.sent[0]!.text).not.toContain("other-seat-work");
+    options.now = NOW + 2 * MINUTE;
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toHaveLength(2);
+    expect(rig.sent[1]!.text).toContain("held-work");
+    expect(rig.sent[1]!.text).not.toContain("due-work");
+    options.now = NOW + 120 * MINUTE;
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toHaveLength(3);
+    expect(rig.sent[2]!.text).toContain("unstarted-work | unstarted 2h");
+    expect(rig.sent[2]!.text).not.toContain("due-work");
+    expect(rig.sent[2]!.text).not.toContain("held-work");
+    const shown = readSeatTickState(project, options.stateFile).itemsShown ?? [];
+    expect(rig.deps.sources!.legatusTasks!(project, options.now, successor.conversationId, shown).map(row => row.id)).not.toContain("unstarted-work");
+  } finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy } }, AT);
+  }
 }));
 
 test("a member-scoped Legatus sees and relays only projects in that member's reach", () => isolated(async project => {

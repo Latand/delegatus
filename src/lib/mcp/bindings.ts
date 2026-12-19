@@ -3322,7 +3322,11 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   }
 }
 
-async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPipelineDependencies): Promise<McpToolPayload> {
+const refuseTaskLinkAuthority = (): never => {
+  throw new McpUnadmittedRefusal("task is outside this caller's project access", { code: "TASK_PROJECT_REFUSED", status: 403, retryable: false });
+};
+
+async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPipelineDependencies, domain: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const taskId = required(args, "taskId");
   const pipelineId = required(args, "pipelineId");
   const pipeline = dependencies.getPipelines().pipelines.find((candidate) => candidate.id === pipelineId);
@@ -3333,25 +3337,44 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
   if (!transcriptPath && !conversationId) throw new Error("pipeline has no conversation to link");
   const at = dependencies.isoNow();
   let changedFields: string[] = [];
+  let assertServiceTask: (() => void) | undefined;
+  let written = false;
   /* The task lock is taken before the callback runs, so a busy refusal here
      proves the assignment was never written (#1766). */
-  const result = await refuseBusyBeforeAdmission((admitted) => dependencies.mutateTasks((tasks) => {
-    assertWorkspaceMcpCall(readMutationTask(tasks, taskId)?.project);
-    assertWorkspaceMcpCall(pipeline.project);
-    admitted();
-    const before = fieldValues(readMutationTask(tasks, taskId));
-    const outcome = applyAssignmentPatches(tasks, taskId, [{
-      path: transcriptPath,
-      conversationId,
-      panePid: null,
-      state: "handoff",
-      error: null,
-      at,
-    }], at);
-    if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
-    return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
-  }));
+  const result = await refuseBusyBeforeAdmission((admitted) => {
+    const write = () => dependencies.mutateTasks((tasks) => {
+      const task = readMutationTask(tasks, taskId);
+      if (task && isLegatusProject(task.project)) {
+        const seat = taskSeat(domain);
+        if (!seat || seat.project !== task.project) return refuseTaskLinkAuthority();
+        assertServiceTask = captureLegatusTaskAuthority(seat, () => runWithMcpCallerResolution(() => taskSeat(domain)), () => {
+          if (!written) return refuseTaskLinkAuthority();
+          throw new McpToolRefusal("Legatus task authority changed before disclosure", { code: "TASK_PROJECT_REFUSED", status: 403, retryable: false });
+        });
+      }
+      assertWorkspaceMcpCall(task?.project);
+      assertWorkspaceMcpCall(pipeline.project);
+      context?.assertCaller?.();
+      admitted();
+      const before = fieldValues(task);
+      const outcome = applyAssignmentPatches(tasks, taskId, [{
+        path: transcriptPath,
+        conversationId,
+        panePid: null,
+        state: "handoff",
+        error: null,
+        at,
+      }], at);
+      if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
+      return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
+    });
+    return taskSeat(domain) ? withLegatusDecisionSetting(write) : write();
+  });
   if (!result.ok) throw new Error(result.error);
+  written = true;
+  // The tool service settles its receipt before the retained disclosure guard.
+  // Direct binding callers still need the same check before seeing the row.
+  if (!context?.responseAuthority) assertServiceTask?.();
   return { ...taskAcknowledgement(result.task, args, changedFields), pipelineId, conversationId, transcriptPath };
 }
 
@@ -10110,7 +10133,30 @@ export function viewerMcpBindings(
         throw error;
       }
     } }),
-    link_task_to_pipeline: (args) => unadmittedBeforeMutation(() => linkTaskToPipeline(args, linkTaskDependencies)),
+    link_task_to_pipeline: Object.assign(
+      (args: McpToolArgs, context?: McpToolCallContext) => unadmittedBeforeMutation(() => linkTaskToPipeline(args, linkTaskDependencies, domainDependencies, context)),
+      {
+        authorizeReceipt: (args: McpToolArgs, context?: McpToolCallContext) => {
+          const taskId = required(args, "taskId");
+          const taskProject = () => {
+            const source = domainDependencies.taskSelectionSource?.();
+            return (source ? source.read(taskId) : domainDependencies.loadTasks().find(task => task.id === taskId))?.project;
+          };
+          const project = taskProject();
+          if (project === undefined) throw new McpUnadmittedRefusal("task not found", { code: "TASK_NOT_FOUND", status: 404, retryable: false });
+          const serviceProject = project && isLegatusProject(project) ? project : null;
+          const seat = serviceProject ? taskSeat(domainDependencies) : null;
+          if (serviceProject && seat?.project !== serviceProject) return refuseTaskLinkAuthority();
+          const assertSeat = seat && captureLegatusTaskAuthority(seat, () => runWithMcpCallerResolution(() => taskSeat(domainDependencies)), refuseTaskLinkAuthority);
+          return () => {
+            context?.assertCaller?.();
+            const current = taskProject();
+            if (current === undefined || (serviceProject ? current !== serviceProject : isLegatusProject(current))) refuseTaskLinkAuthority();
+            assertSeat?.();
+          };
+        },
+      },
+    ),
     list_conversations: (args, context) => budgeted("list_conversations", args, 12_000, cursor => listConversations({ ...args, cursor }, viewerControlForCall(controlDependencies, context))),
     search_transcripts: reads.search_transcripts,
     backfill_worktree_projects: (args, context) => viewerControlForCall(controlDependencies, context).post("/api/board/maintenance/worktrees", {

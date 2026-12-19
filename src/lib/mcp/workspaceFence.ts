@@ -133,7 +133,9 @@ export function withWorkspaceMcpFence(
           });
         })
         : null;
-      const ownTasks = taskAuthority && legatus ? legatus.project : null;
+      // Linking checks the task-specific grant in its receipt and writer
+      // paths. Permit the service key here so those paths can judge it.
+      const ownTasks = legatus && (taskAuthority || tool === "link_task_to_pipeline") ? legatus.project : null;
       const assertLegatusCaller = () => {
         if (!legatus) return;
         taskAuthority?.();

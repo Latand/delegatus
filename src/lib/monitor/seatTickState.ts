@@ -92,6 +92,8 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
         && typeof entry.version === "string" && typeof entry.line === "string",
     ) } : {}),
     ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
+    ...(typeof raw.legatusTaskAuthority === "string" && /^[A-Za-z0-9_-]{43}$/.test(raw.legatusTaskAuthority)
+      ? { legatusTaskAuthority: raw.legatusTaskAuthority } : {}),
     /* A plan written before the harvest existed names no child, and a landing
        credited from it harvests nothing — the safe direction. */
     children: conversationIds(raw.children),

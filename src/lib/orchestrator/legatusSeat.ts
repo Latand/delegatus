@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ensureSelf, readSelf } from "@/lib/links/self";
 import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { orchestratorSeatFor } from "./seats";
@@ -67,34 +68,32 @@ export function legatusOwnsTasks(seat: ReturnType<typeof currentLegatusSeat>, pr
   return !!seat && seat.project === project && legatusReachableProjects(seat)?.length !== 0;
 }
 
+/** A queued reminder and an in-flight task call use the same live grant. */
+export function legatusTaskAuthority(seat: ReturnType<typeof currentLegatusSeat>, project: string): string | null {
+  const setting = readOperatorSettings().legatus;
+  const conversationId = seat?.conversationId;
+  if (!setting?.enabled || !seat || !conversationId || seat.state !== "active" || !legatusOwnsTasks(seat, project)) return null;
+  const registry = agentRegistry();
+  const record = conversationId.startsWith("conversation_")
+    ? registry.conversation(conversationId as `conversation_${string}`)
+    : registry.conversationForPath(conversationId);
+  const latest = record?.generations.at(-1);
+  if (record?.supersededBy || latest?.archivedAt) return null;
+  return createHash("sha256").update(JSON.stringify([
+    project, conversationId, seat.seatEpoch, seat.workspace, latest?.id, setting.changedAt,
+  ])).digest("base64url");
+}
+
 /** Pin the switch revision alongside the designation before a task call can yield. */
 export function captureLegatusTaskAuthority(
   seat: NonNullable<ReturnType<typeof currentLegatusSeat>>,
   currentSeat: () => ReturnType<typeof currentLegatusSeat>,
   refuse: () => never,
 ): () => void {
-  const conversationId = seat.conversationId;
-  if (!conversationId) return refuse();
-  const revision = readOperatorSettings().legatus?.changedAt;
-  const workspace = JSON.stringify(seat.workspace);
-  const generation = () => {
-    const registry = agentRegistry();
-    const record = conversationId.startsWith("conversation_")
-      ? registry.conversation(conversationId as `conversation_${string}`)
-      : registry.conversationForPath(conversationId);
-    const latest = record?.generations.at(-1);
-    if (record?.supersededBy || latest?.archivedAt) refuse();
-    return latest?.id ?? null;
-  };
-  const pinnedGeneration = generation();
+  const grant = legatusTaskAuthority(seat, seat.project);
+  if (!grant) return refuse();
   const assert = () => {
-    const current = currentSeat();
-    const setting = readOperatorSettings().legatus;
-    if (!setting?.enabled || setting.changedAt !== revision
-      || current?.state !== "active" || current.seatEpoch !== seat.seatEpoch
-      || current.conversationId !== conversationId || current.project !== seat.project
-      || JSON.stringify(current.workspace) !== workspace
-      || generation() !== pinnedGeneration || !legatusOwnsTasks(current, seat.project)) refuse();
+    if (legatusTaskAuthority(currentSeat(), seat.project) !== grant) refuse();
   };
   assert();
   return assert;

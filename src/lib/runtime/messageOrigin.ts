@@ -31,12 +31,15 @@ export interface MessageOrigin {
   conversationId?: string;
   /** Server-stamped surface of the operator's confirmed instruction. */
   channel?: MessageChannel;
+  /** The service-task grant carried by a seat-tick reminder through the delivery queue. */
+  legatusTaskAuthority?: string;
 }
 
 /** Compare durable authorship without depending on object property order. */
 export function sameMessageOrigin(left: MessageOrigin | undefined, right: MessageOrigin | undefined): boolean {
   return left?.kind === right?.kind && left?.role === right?.role
-    && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel;
+    && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel
+    && left?.legatusTaskAuthority === right?.legatusTaskAuthority;
 }
 
 /**
@@ -170,5 +173,10 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const project = body.kind === "agent" ? messageOriginProject(body.project) : undefined;
   const conversationId = body.kind === "agent" ? messageOriginConversationId(body.conversationId) : undefined;
   const channel = body.kind === "operator" ? messageChannel(body.channel) : undefined;
-  return { kind: body.kind, ...(role ? { role } : {}), ...(project ? { project } : {}), ...(conversationId ? { conversationId } : {}), ...(channel ? { channel } : {}) };
+  // Keep the marker on malformed journal input so dispatch can refuse it.
+  const taskAuthority = role === "seat-tick" && Object.hasOwn(body, "legatusTaskAuthority")
+    ? typeof body.legatusTaskAuthority === "string" && /^[A-Za-z0-9_-]{43}$/.test(body.legatusTaskAuthority) ? body.legatusTaskAuthority : ""
+    : undefined;
+  return { kind: body.kind, ...(role ? { role } : {}), ...(project ? { project } : {}), ...(conversationId ? { conversationId } : {}), ...(channel ? { channel } : {}),
+    ...(taskAuthority !== undefined ? { legatusTaskAuthority: taskAuthority } : {}) };
 }

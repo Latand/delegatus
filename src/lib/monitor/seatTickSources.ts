@@ -1,4 +1,4 @@
-import { currentLegatusSeat, legatusOwnsTasks } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusTaskAuthority } from "@/lib/orchestrator/legatusSeat";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { taskMonitorRef } from "./cards";
 import { postMergeSeatSignals } from "@/lib/forge/postMerge";
 import type { OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
-import { taskIsOverdue, overdueSweepCursor, SEAT_REMINDER_AFTER_MS, shownLegatusUnstartedTasks, shownOverdueDates } from "./seatTickReminders";
+import { taskIsOverdue, elapsedHoldCursor, overdueSweepCursor, SEAT_REMINDER_AFTER_MS, shownLegatusWaitingTasks, shownOverdueDates } from "./seatTickReminders";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { forEachCooperatively as forEachSharedRow } from "@/lib/cooperative";
 import { forEachSeatTickRow as forEachCooperatively, seatTickYield as yieldToRuntime, assertSeatTickWork, guardedSeatTickPort, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkSignal } from "./seatTickWork";
@@ -109,7 +109,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { scanRootEntries } from "@/lib/scanner/roots";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
-import { loadLegatusTasks, loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
+import { legatusWaitingTasks, loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -587,7 +587,7 @@ export interface SeatTickSources {
   archivedPipelines: () => readonly Pipeline[];
   archivedPipelinesAsync?: () => Promise<readonly Pipeline[]>;
   tasks: () => readonly BoardTask[];
-  legatusTasks?: (project: string, now: number, recipient: string, shown: readonly string[]) => BoardTask[];
+  legatusTasks?: (project: string, now: number, recipient: string, shown: readonly string[]) => OverdueBoardTask[];
   overdueTasks?: (project: string, now: number, shown: readonly string[], cursor: OverdueTaskCursor | null, known: readonly string[]) => readonly OverdueBoardTask[];
   registry: () => ReturnType<typeof agentRegistry>;
   /** The registry's own activity verdict — `agent_activity`'s answer, which is
@@ -884,12 +884,12 @@ export function defaultSeatTickSources(): SeatTickSources {
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
     tasks: () => loadTasksForList(),
-    legatusTasks: (project, now, recipient, shown) => legatusOwnsTasks(currentLegatusSeat(recipient), project)
-      ? loadLegatusTasks(project, undefined, now, {
-        waitingBefore: new Date(now - SEAT_REMINDER_AFTER_MS).toISOString(),
-        shown: shownLegatusUnstartedTasks(shown, now),
-      })
-      : [],
+    legatusTasks: (project, now, recipient, shown) => {
+      if (!legatusTaskAuthority(currentLegatusSeat(recipient), project)) return [];
+      return [...overdueTasks(project, now, undefined, shownOverdueDates(shown, now), overdueSweepCursor(shown, now), shownOverdueDates(shown, now, true)),
+        ...legatusWaitingTasks(project, now, new Date(now - SEAT_REMINDER_AFTER_MS).toISOString(),
+          shownLegatusWaitingTasks(shown, now, "task"), shownLegatusWaitingTasks(shown, now, "waiting"), elapsedHoldCursor(shown))];
+    },
     overdueTasks: (project, now, shown, cursor, known) => overdueTasks(project, now, undefined, shown, cursor, known),
     lifecycleJournal: readLifecycleJournal,
     seatDeployments: (conversationId) => seatDeploymentsFor(conversationId),
@@ -3538,14 +3538,18 @@ export async function gatherSeatTickInput(
 async function gatherLegatusInput(project: string, state: SeatTickProjectState, policy: SeatTickPolicy, sources: SeatTickSources): Promise<SeatTickCheckInput> {
   const seat = await seatInput(project, policy, sources);
   const now = sources.now();
-  const rows = seat ? sources.legatusTasks?.(project, now, seat.conversationId, state.itemsShown ?? []) ?? [] : [];
-  const tasks: SeatTickTaskInput[] = rows.filter(task => task.project === project && task.status !== "done").map(task => ({
+  const designation = currentLegatusSeat(seat?.conversationId ?? null);
+  const authority = designation && designation.seatEpoch === seat?.seatEpoch ? legatusTaskAuthority(designation, project) : null;
+  const rows = authority && seat ? sources.legatusTasks?.(project, now, seat.conversationId, state.itemsShown ?? []) ?? [] : [];
+  const current = authority && seat && legatusTaskAuthority(currentLegatusSeat(seat.conversationId), project) === authority ? authority : null;
+  const tasks: SeatTickTaskInput[] = (current ? rows : []).filter(task => task.project === project && task.status !== "done").map(task => ({
     id: task.id, title: task.text.split(/\r?\n/, 1)[0]!, status: task.status,
     owned: taskEvidenceFor(task).owner !== null, accepted: task.chosen === true,
     updatedAt: task.updatedAt, createdAt: task.createdAt, dueAt: task.dueAt,
-    priority: task.priority, dueHistory: task.dueHistory, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt,
+    priority: task.priority, dueHistory: task.dueHistory, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt, overdueSweep: task.overdueSweep,
   }));
   return { project, state, policy, seat, now, settings: effectiveSeatTickSettings(sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS),
+    ...(current ? { legatusTaskAuthority: current } : {}),
     pipelines: [], tasks, overdueTasks: tasks.filter(task => taskIsOverdue(task, now)), events: [], ownLanes: [], pullRequests: [], pullRequestsUnavailable: null,
     children: [], childrenUnavailable: null, signals: [], changeFingerprint: seatTickFingerprint([], tasks, [], [], null, [], [], []) };
 }

@@ -955,6 +955,8 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
+  /** Grant that covered the service-task rows when the wake selected them. */
+  legatusTaskAuthority?: string;
   urgentLegatus?: { project: string; conversationId: string };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
@@ -1463,6 +1465,7 @@ export interface SeatTickWorkerAskInput {
 }
 
 export interface SeatTickCheckInput {
+  legatusTaskAuthority?: string;
   seatAgenda?: readonly import("./seatAgenda").SeatAgendaEntry[];
   /** Process-local fence attached by the owning seat sweep. */
   sweepIsCurrent?: () => boolean;

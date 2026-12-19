@@ -38,6 +38,7 @@ import {
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
 import { readStateImport, SqliteStateCollection, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -660,8 +661,9 @@ export type OverdueBoardTask = BoardTask & { overdueSweep?: string };
 export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FILE, shown: readonly string[] = [], cursor: OverdueTaskCursor | null = null, known: readonly string[] = shown): OverdueBoardTask[] {
   const collection = taskCollection(filePath, "read");
   if (!collection) throw new Error("overdue task selection requires the SQLite task store");
-  const canonical = canonicalProject(project);
-  const projects = [canonical, ...Object.keys(projectAliasSnapshot().aliases).filter(alias => canonicalProject(alias) === canonical)];
+  const service = isLegatusProject(project);
+  const canonical = service ? project : canonicalProject(project);
+  const projects = service ? [project] : [canonical, ...Object.keys(projectAliasSnapshot().aliases).filter(alias => canonicalProject(alias) === canonical)];
   const context = linkedContext();
   return collection.overdueTaskRows(projects, nowMs, 51, context.self?.id ?? null, shown, cursor, known)
     .flatMap(selection => {
@@ -674,12 +676,25 @@ export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FI
 }
 
 /** Service tasks are selected by their exact installation key, including after seat succession. */
-export function loadLegatusTasks(project: string, filePath = TASKS_FILE, now?: number, unstarted?: { waitingBefore: string; shown: readonly string[] }): BoardTask[] {
+export function loadLegatusTasks(project: string, filePath = TASKS_FILE): BoardTask[] {
   const collection = taskCollection(filePath, "read");
   if (!collection) throw new Error("service tasks are waiting for the task store");
-  const keys = now === undefined ? collection.taskProjectKeys([project]) : collection.dueProjectTaskKeys(project, now);
-  if (now !== undefined && unstarted) keys.push(...collection.unstartedProjectTaskKeys(project, now, unstarted.waitingBefore, unstarted.shown));
-  return loadTasksByIds(new Set(keys.map(key => key.slice(2))), filePath);
+  return loadTasksByIds(new Set(collection.taskProjectKeys([project]).map(key => key.slice(2))), filePath);
+}
+
+export function legatusWaitingTasks(project: string, now: number, waitingBefore: string, shownUnstarted: readonly string[],
+  shownHolds: readonly string[], holdCursor: readonly [number, string] | null, filePath = TASKS_FILE): BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) throw new Error("service tasks are waiting for the task store");
+  const context = linkedContext();
+  const machine = context.self?.id ?? "";
+  const holds = collection.elapsedProjectHoldKeys(project, now, machine, shownHolds, holdCursor);
+  const unstarted = collection.unstartedProjectTaskKeys(project, now, waitingBefore, shownUnstarted, machine);
+  return [...holds, ...unstarted].flatMap(key => {
+    const row = collection.get(key);
+    const task = row ? coerceTask(row) : null;
+    return task?.project === project && runsHere(task, context) ? [task] : [];
+  });
 }
 
 /** Prepare the bounded MCP selection reader without loading the collection. */
