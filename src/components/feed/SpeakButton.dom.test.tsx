@@ -48,14 +48,14 @@ const originalAudio = globalThis.Audio;
 const originalCreateObjectURL = URL.createObjectURL;
 const originalRevokeObjectURL = URL.revokeObjectURL;
 // Build the server view through its production resolver in the isolated test root.
-const backendInfo: TtsBackendInfo = ttsBackendInfo(Date.UTC(2026, 9, 29));
+const backendInfo: TtsBackendInfo = ttsBackendInfo();
 backendInfo.options = backendInfo.options.filter((option) => option.id === "openai" || option.id === "elevenlabs").map((option) => ({
   ...option, available: option.id === "openai", keyPath: `/keys/${option.id}`,
   ...(option.id === "elevenlabs" ? { voice: "Rachel" } : {}),
 }));
 
 function infoFixture(overrides: Omit<Partial<TtsBackendInfo>, "options"> & { options: (Partial<TtsBackendOption> & Pick<TtsBackendOption, "id">)[] }): TtsBackendInfo {
-  const info = ttsBackendInfo(Date.UTC(2026, 9, 29));
+  const info = ttsBackendInfo();
   return { ...info, ...overrides, options: overrides.options.map((option) => ({ ...info.options.find((base) => base.id === option.id)!, ...option })) };
 }
 
@@ -1173,149 +1173,27 @@ test("a change of the visible answer re-renders the header only, never a row's b
 });
 
 
-describe("Fish Audio UI before the free-model expiry", () => {
-let clock: ReturnType<typeof spyOn>;
-beforeEach(() => { clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-14T00:00:00Z")); });
-afterEach(() => clock.mockRestore());
-
-test("menu chooses a persisted model and states free and paid billing", async () => {
-  const fish: TtsBackendOption = { ...ttsBackendInfo(Date.UTC(2026, 9, 29)).options.find((option) => option.id === "fishaudio")!, id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeUntil: "2026-11-30", freeEnded: false, modelLockedByEnv: false };
-  let info = infoFixture({ backend: "fishaudio", lockedByEnv: false, options: [...backendInfo.options, fish] });
-  const posts: unknown[] = [];
-  globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
-    if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body)); posts.push(body);
-      info = { ...info, backend: body.backend, options: info.options.map((option) => option.id === "fishaudio" ? { ...option, model: body.model } : option) };
-    }
-    return Response.json(info);
-  }) as unknown as typeof fetch;
-  const view = await mount("Fish Audio choice");
-  try {
-    let menu = await openMenu(view);
-    expect(menu.textContent).toContain("Fish Audio");
-    expect(menu.textContent).toContain("free until November\u00a030,\u00a02026");
-    expect(menu.textContent).toContain("Next click: free synthesis of this answer");
-    expect(menu.textContent).toContain("may use the text");
-    expect(menu.textContent).not.toContain("left click");
-    const rows = [...menu.querySelectorAll<HTMLButtonElement>(':scope > div > button[role="menuitemradio"]')];
-    expect(rows.map((row) => row.querySelector(".min-w-0 > span")?.textContent)).toEqual(["OpenAI", "ElevenLabsnot set up", "Fish Audio"]);
-    expect(rows[2]!.textContent).toBe("Fish Audio");
-    expect(view.button.title).toContain("Read aloud (free model)");
-    const group = menu.querySelector('[role="group"]')!;
-    const paid = group.querySelectorAll<HTMLButtonElement>("button")[1]!;
-    expect(paid.textContent).toContain("S2.1 Pro — paid");
-    flushSync(() => paid.click()); await drainUpdates();
-    expect(posts).toEqual([{ backend: "fishaudio", model: "s2.1-pro" }]);
-    menu = await openMenu(view);
-    expect(menu.querySelector('[role="group"] button[aria-checked="true"]')?.textContent).toContain("S2.1 Pro — paid");
-    expect(menu.textContent).toContain("Cyrillic letters cost about twice as much");
-    expect(menu.textContent).not.toContain("UTF-8");
-    expect(view.button.title).toContain("Read aloud (paid)");
-  } finally { flushSync(() => view.root.unmount()); view.host.remove(); }
-});
-
-test.each(["model", "provider"])("%s lock disables both model rows", async (lock) => {
-  const info = infoFixture({ backend: lock === "provider" ? "openai" : "fishaudio", lockedByEnv: lock === "provider", options: [...backendInfo.options, { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, modelLockedByEnv: lock === "model" }] });
+describe("provider choice and refusals", () => {
+test("the menu offers the production providers and no retired one", async () => {
+  const info = ttsBackendInfo();
   globalThis.fetch = mock(async () => Response.json(info)) as unknown as typeof fetch;
-  const view = await mount("Fish Audio lock");
+  const view = await mount("Provider list");
   try {
     const menu = await openMenu(view);
-    const models = menu.querySelectorAll<HTMLButtonElement>('[role="group"]:not([data-tts-voice-group]) button');
-    expect(models.length).toBe(2); expect([...models].every((button) => button.disabled)).toBe(true);
+    const rows = [...menu.querySelectorAll<HTMLButtonElement>("button[data-tts-provider]")];
+    expect(rows.map((row) => row.querySelector(".min-w-0 > span")?.textContent?.replace("not set up", ""))).toEqual(["OpenAI", "ElevenLabs", "Soniox"]);
+    expect(menu.textContent).not.toContain("Fish");
   } finally { flushSync(() => view.root.unmount()); view.host.remove(); }
-});
-
-test("expired free model refuses in Ukrainian without synthesis", async () => {
-  const { setLocale } = await import("@/lib/i18n");
-  setLocale("uk");
-  const info = infoFixture({ backend: "fishaudio", lockedByEnv: false, options: [{ id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeEnded: true }] });
-  let posts = 0;
-  globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => { if (init?.method === "POST") posts++; return Response.json(info); }) as unknown as typeof fetch;
-  const view = await mount("Привіт світе");
-  try {
-    const menu = await openMenu(view);
-    expect(menu.textContent).toContain("безкоштовний період закінчився 30\u00a0листопада\u00a02026");
-    expect(menu.textContent).not.toContain("р.");
-    expect(menu.textContent).not.toContain("..");
-    expect(menu.textContent).not.toContain("Без оплати");
-    expect(menu.textContent).toContain("Оберіть нижче S2.1 Pro (платно)");
-    expect(menu.textContent).not.toContain("правою кнопкою");
-    await speak(view);
-    expect(posts).toBe(0);
-    expect(alertNode()?.textContent).toContain("Безкоштовна модель Fish Audio закінчилася");
-    expect(alertNode()?.textContent).toContain("S2.1 Pro (платно)");
-    expect(alertNode()?.textContent).toContain("правою кнопкою");
-    expect(alertNode()?.className).not.toContain("break-all");
-  } finally { flushSync(() => view.root.unmount()); view.host.remove(); setLocale("en"); }
-});
-
-
-test("provider refusal explains the paid choice without retrying", async () => {
-  const prior = { context: globalThis.AudioContext, frame: globalThis.requestAnimationFrame, cancel: globalThis.cancelAnimationFrame };
-  class Context {
-    state = "running"; currentTime = 0;
-    async resume() {} async close() { this.state = "closed"; }
-  }
-  Object.assign(globalThis, { AudioContext: Context, requestAnimationFrame: () => 1, cancelAnimationFrame: () => undefined });
-  const info = infoFixture({ backend: "fishaudio", lockedByEnv: false, options: [{ id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeEnded: false }] });
-  let calls = 0;
-  globalThis.fetch = mock(async (input: unknown) => {
-    if (String(input) === "/api/tts/backend") return Response.json(info);
-    if (String(input).startsWith("/api/tts/voices")) return Response.json({ backend: "fishaudio", voices: [], selected: { id: "default", name: null, known: true }, truncated: false });
-    calls++; return Response.json({ error: "provider refused", code: "fishaudio-free-refused" }, { status: 403 });
-  }) as unknown as typeof fetch;
-  const view = await mount("Fish refusal");
-  try {
-    await openMenu(view); await speak(view);
-    expect(calls).toBe(1);
-    expect(alertNode()?.textContent).toContain("Fish Audio refused its free model;");
-    expect(alertNode()?.textContent).not.toContain("HTTP");
-    expect(alertNode()?.textContent).toContain("S2.1 Pro (paid)");
-    expect(view.button.dataset.ttsPhase).toBe("idle");
-  } finally {
-    flushSync(() => view.root.unmount()); view.host.remove();
-    Object.assign(globalThis, { AudioContext: prior.context, requestAnimationFrame: prior.frame, cancelAnimationFrame: prior.cancel });
-  }
-});
-test("the ended free model never promises a charge-free read and names the provider one way", async () => {
-  const info = infoFixture({ backend: "fishaudio", lockedByEnv: false, options: [{ id: "fishaudio", available: false, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeEnded: true }] });
-  globalThis.fetch = mock(async () => Response.json(info)) as unknown as typeof fetch;
-  const view = await mount("Ended copy");
-  try {
-    const menu = await openMenu(view);
-    expect(menu.textContent).not.toContain("No charge");
-    expect(menu.textContent).toContain("Choose S2.1 Pro (paid) below");
-    expect(menu.textContent).not.toContain("Right-click");
-    expect(menu.textContent).not.toContain("fishaudio ·");
-    expect(menu.textContent).toContain("Add the Fish Audio API key at $CONFIG/fishaudio-api-key");
-    expect(menu.textContent).not.toContain("..");
-    const parent = menu.querySelector<HTMLButtonElement>('[role="menuitemradio"]')!;
-    expect(parent.className).not.toContain("bg-accent/10");
-    expect(parent.textContent).not.toContain("s2.1-pro-free");
-  } finally { flushSync(() => view.root.unmount()); view.host.remove(); }
-});
-
-test("a phone refusal says press and hold instead of right-click", async () => {
-  const original = (dom as unknown as { matchMedia: unknown }).matchMedia;
-  (dom as unknown as { matchMedia: unknown }).matchMedia = (query: string) => ({ matches: true, media: String(query), addEventListener() {}, removeEventListener() {} });
-  const info = infoFixture({ backend: "fishaudio", lockedByEnv: false, options: [{ id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeEnded: true }] });
-  globalThis.fetch = mock(async () => Response.json(info)) as unknown as typeof fetch;
-  const view = await mount("Phone refusal");
-  try {
-    await openMenu(view); await speak(view);
-    expect(alertNode()?.textContent).toContain("Press and hold this button");
-    expect(alertNode()?.textContent).not.toContain("Right-click");
-  } finally { flushSync(() => view.root.unmount()); view.host.remove(); (dom as unknown as { matchMedia: unknown }).matchMedia = original; }
 });
 
 test.each(["header", "row"])("a refusal raised from the %s shows one alert, not one per control", async (origin) => {
   const { conversationSpeech } = await import("./conversationSpeech");
   const prior = { context: globalThis.AudioContext, frame: globalThis.requestAnimationFrame, cancel: globalThis.cancelAnimationFrame };
   Object.assign(globalThis, { AudioContext: class { state = "running"; async resume() {} async close() {} }, requestAnimationFrame: () => 1, cancelAnimationFrame: () => undefined });
-  const info = infoFixture({ backend: "fishaudio", lockedByEnv: false, options: [{ id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeEnded: false }] });
+  const info = infoFixture({ backend: "openai", lockedByEnv: false, options: [{ id: "openai", available: true }] });
   globalThis.fetch = mock(async (input: unknown) => String(input) === "/api/tts/backend"
     ? Response.json(info)
-    : Response.json({ error: "provider refused", code: "fishaudio-free-refused" }, { status: 403 })) as unknown as typeof fetch;
+    : Response.json({ error: "provider refused" }, { status: 403 })) as unknown as typeof fetch;
   const scope = `single-alert-${origin}`;
   const speech = conversationSpeech(scope);
   speech.select({ id: "a", text: "Refused answer.", roots: () => [] });

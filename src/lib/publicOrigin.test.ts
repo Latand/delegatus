@@ -15,13 +15,14 @@ import { admitsMcpHttpAccess, MCP_HTTP_ACCESS_HEADER, mcpHttpAccessToken } from 
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of ["LLV_TOKEN", "LLV_PUBLIC_ORIGIN", "LLV_PUBLIC_HOST", "LLV_TS_HOST", "LLV_TS_URL", "HOSTNAME", "LLV_DOCKER_NSENTER_SHIMS"]) {
+  for (const key of ["LLV_TOKEN", "DELEGATUS_PUBLIC_ORIGIN", "LLV_PUBLIC_ORIGIN", "LLV_PUBLIC_HOST", "LLV_TS_HOST", "LLV_TS_URL", "HOSTNAME", "LLV_DOCKER_NSENTER_SHIMS"]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
 });
 
 function configure(origin = "https://viewer.example.net:8443") {
+  delete process.env.DELEGATUS_PUBLIC_ORIGIN;
   process.env.LLV_TOKEN = "test-access-key";
   process.env.LLV_PUBLIC_ORIGIN = origin;
   delete process.env.LLV_PUBLIC_HOST;
@@ -103,6 +104,31 @@ test("the configured public address cannot claim MCP loopback trust even with a 
     "x-forwarded-host": "127.0.0.1", "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http" }))).toBeFalse();
   expect(admitsMcpHttpAccess(request({ host: "viewer.example.net:8443", origin: "http://127.0.0.1" }))).toBeFalse();
   expect(admitsMcpHttpAccess(request({ host: "127.0.0.1", origin: "https://viewer.example.net:8443" }))).toBeFalse();
+});
+
+test("DELEGATUS_PUBLIC_ORIGIN names the public origin, wins over the legacy LLV_PUBLIC_ORIGIN, and needs the access key", () => {
+  configure();
+  delete process.env.LLV_PUBLIC_ORIGIN;
+  process.env.DELEGATUS_PUBLIC_ORIGIN = "https://board.example.net";
+  expect(configuredPublicOrigin()?.href).toBe("https://board.example.net/");
+  expect(publicOriginForRequest(incoming("board.example.net"))?.href).toBe("https://board.example.net/");
+  /* The legacy name alone keeps working. */
+  delete process.env.DELEGATUS_PUBLIC_ORIGIN;
+  process.env.LLV_PUBLIC_ORIGIN = "https://viewer.example.net:8443";
+  expect(configuredPublicOrigin()?.href).toBe("https://viewer.example.net:8443/");
+  /* Both set: the Delegatus name wins, and the legacy host no longer selects the origin. */
+  process.env.DELEGATUS_PUBLIC_ORIGIN = "https://board.example.net";
+  expect(configuredPublicOrigin()?.href).toBe("https://board.example.net/");
+  expect(publicOriginForRequest(incoming("viewer.example.net:8443"))).toBeNull();
+  /* The Delegatus name is validated like the legacy one. */
+  process.env.DELEGATUS_PUBLIC_ORIGIN = "http://board.example.net";
+  expect(configuredPublicOrigin()).toBeNull();
+  /* Without the access key neither name admits an origin. */
+  process.env.DELEGATUS_PUBLIC_ORIGIN = "https://board.example.net";
+  delete process.env.LLV_TOKEN;
+  expect(configuredPublicOrigin()).toBeNull();
+  delete process.env.DELEGATUS_PUBLIC_ORIGIN;
+  expect(configuredPublicOrigin()).toBeNull();
 });
 
 const get = (headers: Record<string, string>, url = "http://127.0.0.1:8898/api/team/invites") => new NextRequest(url, { headers });

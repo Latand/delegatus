@@ -12,6 +12,8 @@ import { claimAttemptRetirement } from "@/lib/pipelines/store";
 import { restoreRefusedAttemptTrash } from "@/lib/pipelines/retirementClaim";
 import { discoverAttemptCopies } from "./attemptCopyDiscovery";
 import { attemptEvidenceKey, readAttemptEvidenceBinding } from "./attemptEvidenceBinding";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 
 const HOUR = 3600000;
 /** Pin the nearest existing ancestor as well as each absent segment. A missing
@@ -156,8 +158,12 @@ export async function sweepEvidenceCopies(store: AttemptTempStore, options: Atte
 
 async function sweepOwnedCopies(store: AttemptTempStore, options: AttemptTempSweepOptions, policy: { agentCopiesManagedSeparately?: boolean }) {
   const now = options.now ?? Date.now, deadline = now() + attemptTempRemaining(10000);
+  const plan = new DeletionPlan("evidence-retention", { mode: options.mode ?? "on", now, via: "attempt evidence copies" });
   const report = { adopted: 0, sourceAttributed: 0, checked: 0, inspected: 0, removed: 0, removedBytes: 0, errors: 0,
-    unattributed: { count: 0, bytes: 0 } };
+    unattributed: { count: 0, bytes: 0 },
+    /** Copies the protected-path list holds, each with its reason. */
+    skippedProtected: [] as { path: string; reason: string }[],
+    plan: { pass: plan.pass, run: plan.run } };
   if (options.mode !== "dry-run") {
     try {
       const discovery = await adoptCopies(store, now, deadline);
@@ -186,7 +192,10 @@ async function sweepOwnedCopies(store: AttemptTempStore, options: AttemptTempSwe
       : { state: await options.state(owner, inventory), revision: "", isCurrent: () => true };
   };
   const visited = new Set<string>();
-  for (const row of (now() >= deadline || attemptTempRemaining() <= 0) ? [] : store.dueCopies(now(), 8)) {
+  const page = (now() >= deadline || attemptTempRemaining() <= 0) ? [] : store.dueCopies(now(), 8);
+  // The page is this call's deletion plan, recorded before any removal.
+  if (page.length) plan.admit(page.map(row => row.destination));
+  for (const row of page) {
     if ((now() >= deadline || attemptTempRemaining() <= 0)) break;
     visited.add(row.destination);
     report.checked++;
@@ -198,6 +207,13 @@ async function sweepOwnedCopies(store: AttemptTempStore, options: AttemptTempSwe
       const journal = attemptTempJournalPath(row.destination), pending = fs.existsSync(journal);
       if (pending && row.pipelineId && options.mode !== "dry-run")
         releaseClaim = await claimAttemptRetirement(row.pipelineId, row.destination, attemptTempRemaining(deadline - now()));
+      const protectedHold = plan.hold(row.destination);
+      if (protectedHold || !plan.allows(row.destination)) {
+        if (protectedHold) report.skippedProtected.push({ path: row.destination, reason: skippedProtectedReason(protectedHold) });
+        if (pending && options.mode !== "dry-run") restoreRefusedAttemptTrash(row.destination);
+        store.registerCopy({ ...row, checkedAt: now() + HOUR });
+        continue;
+      }
       const authority = await observe(row);
       const expiresAt = authority.expiresAt ?? null;
       store.registerCopy({ ...row, expiresAt, checkedAt: expiresAt && expiresAt > now() ? expiresAt : now() + (authority.state === "expired" ? 60000 : HOUR) });

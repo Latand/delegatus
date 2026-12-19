@@ -8,7 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { machineHome } from "../../src/lib/runtime/cpuAdmission";
+import { configuredGateLockDirectory, machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
 import { bounds, callers, describe, expired, type Bound } from "./callers";
 import { envClass } from "./env-classes";
@@ -298,6 +298,9 @@ export function health(env: Env, alias: string, now = Date.now()): Health {
 
 export interface Shipment {
   tree: string; commit: string; head?: string; base?: string; parent?: string; bundle: string; changed: string[];
+  /** A merge in progress: the commits being merged in that main already
+   * holds, whose content is public. Empty outside a merge of main. */
+  merged?: string[];
   /** The capture's own repository, its alternate and the commit the bundle leaves out. */
   gitDir: string; objects: string; prerequisite: string;
 }
@@ -340,7 +343,8 @@ export function ship(tree: Tree, scratch: string, mirrorMain: string | undefined
     const prerequisite = has(mirrorMain) ? mirrorMain! : shipGit(["merge-base", head, upstream.out]);
     const bundle = path.join(scratch, "run.bundle");
     shipGit(["bundle", "create", "--quiet", bundle, "refs/gate/tree", "refs/gate/head", "refs/gate/base", "--not", prerequisite]);
-    return { tree: treeId, commit, head, base: upstream.out, bundle, changed: [], gitDir: ship, objects, prerequisite };
+    const merged = mergeHeads(tree.root).filter(id => git(["--git-dir", ship, "merge-base", "--is-ancestor", id, upstream.out], { env: base }).ok);
+    return { tree: treeId, commit, head, base: upstream.out, bundle, changed: [], gitDir: ship, objects, prerequisite, ...(merged.length ? { merged } : {}) };
   }
   const exported = tree.record.head;
   shipGit(["read-tree", exported], { GIT_INDEX_FILE: index });
@@ -358,6 +362,23 @@ export function ship(tree: Tree, scratch: string, mirrorMain: string | undefined
   shipGit(["bundle", "create", "--quiet", bundle, "refs/gate/tree", "--not", parent]);
   const changed = shipGit(["diff", "--name-only", "-z", "--diff-filter=ACMRT", parent, commit]).split("\0").filter(Boolean);
   return { tree: treeId, commit, parent, bundle, changed, gitDir: ship, objects, prerequisite: parent };
+}
+
+/** The commits a merge in progress brings in (`MERGE_HEAD`, one per line for
+ * an octopus), or none. A line that names no commit is left out: its content
+ * is then read as any other change on top of the head. */
+function mergeHeads(root: string): string[] {
+  const file = git(["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"], { cwd: root });
+  if (!file.ok) return [];
+  let text: string;
+  try { text = fs.readFileSync(file.out, "utf8"); } catch { return []; }
+  const heads: string[] = [];
+  for (const line of text.split("\n").map(entry => entry.trim())) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(line)) continue;
+    const commit = git(["rev-parse", "--verify", "-q", `${line}^{commit}`], { cwd: root });
+    if (commit.ok && commit.out === line) heads.push(line);
+  }
+  return heads;
 }
 
 /** Settings under which `add -A` would keep an entry's recorded blob or mode
@@ -422,7 +443,9 @@ function scanBase(tree: Tree, shipment: Shipment): string | null {
  * out: what they exclude from the bundle is public, and a push whose phases
  * fetch main in between asks about the same tree. */
 function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
-  return privacyKey(["v3", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env)]);
+  return privacyKey(["v3", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env),
+    // A merge's public parents narrow what is read whole.
+    ...(shipment.merged?.length ? [`merged:${shipment.merged.join(",")}`] : [])]);
 }
 
 /** Files the tree's own gate reads to reach a verdict besides its subject:
@@ -678,9 +701,21 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
       runs.push(["--repository", scan, "--base", from, "--check-commits", "--require-known-values", "--added-lines"]);
       // What the captured tree changes on top of its head has no commit to
       // read: those files are read whole.
-      const uncommitted = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", shipment.head!, shipment.tree]);
+      const uncommitted = captured(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", shipment.head!, shipment.tree]);
       if (!uncommitted.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
       subject = uncommitted.out.split("\0").filter(Boolean);
+      // A merge of main in progress: a file the tree holds exactly as a
+      // merged parent main already published is main's, and public. Only
+      // what differs from every such parent (the lane's side is the head)
+      // is read whole: a resolution, or an edit made during the merge.
+      // Reading every file main changed since the lane's base ran the
+      // pre-commit scan past its budget.
+      for (const parent of shipment.merged ?? []) {
+        const differs = captured(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", parent, shipment.tree]);
+        if (!differs.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
+        const own = new Set(differs.out.split("\0").filter(Boolean));
+        subject = subject.filter(name => own.has(name));
+      }
       const unread = subject.filter(name => !passed.has(`${entries.get(name)?.blob}\t${name}`));
       if (unread.length) runs.push(["--repository", scan, "--base", from, "--require-known-values", "--paths", ...unread.map(name => path.join(scan, name))]);
     } else {
@@ -695,7 +730,7 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
     const gate = async (args: string[]): Promise<ScanVerdict> => {
       if (until - Date.now() <= 0) return unfinished();
       const ended = await runGate([process.execPath, path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], scan,
-        { ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
+        { ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: path.resolve(scratch) }),
           LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }, until, slotFd, signal);
       if (ended.kind === "cancelled") return { ok: false, line: "the scan was cancelled", cacheable: false, unfinished: true };
       if (ended.kind === "budget") return unfinished();
@@ -1078,6 +1113,8 @@ function sshSync(env: Env, alias: string, command: string, timeout: number, inpu
 
 async function main(argv: string[]): Promise<number> {
   const env = process.env;
+  try { configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR); }
+  catch (error) { say(`gate-runner: ${(error as Error).message}`); return 2; }
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
   let shapeName = "-", kind = "-", routable = false;

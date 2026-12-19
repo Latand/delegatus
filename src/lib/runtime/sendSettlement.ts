@@ -228,6 +228,24 @@ export interface SendReceipt {
   delivery?: RuntimeDeliveryMode;
   /** The running turn that delivery interrupted. */
   interruptedTurnId?: string;
+  /** When the recipient seat or the installation owner acknowledged this
+      unconfirmed delivery (`dismiss_attention` target `unconfirmed-delivery`).
+      The outcome and the resend guidance above are unchanged; a reader that
+      counts unconfirmed messages stops counting this one. Absent until then. */
+  acknowledgedAt?: string;
+  /** Present when the uncertainty of a send that was never confirmed was
+      closed because its recipient was a seat conversation a rotation replaced
+      a day or more before (16.12). The state stays what it was: such a send is
+      never reported as delivered. */
+  closedAs?: { outcome: "superseded-by-rotation"; reason: string; at: string; successorConversationId: string | null };
+}
+
+const SUPERSEDED_BY_ROTATION_REASON = "superseded by rotation: the recipient seat conversation was replaced and nobody reads it any more";
+
+function closedAsField(owner: { incomingUncertaintyAcknowledgement?: { at: string; by: { kind: string; conversationId: string | null } } } | null | undefined): Pick<SendReceipt, "closedAs"> {
+  const acknowledgement = owner?.incomingUncertaintyAcknowledgement;
+  return acknowledgement?.by.kind === "rotation" ? { closedAs: { outcome: "superseded-by-rotation", reason: SUPERSEDED_BY_ROTATION_REASON,
+    at: acknowledgement.at, successorConversationId: acknowledgement.by.conversationId } } : {};
 }
 
 type RouteSource = { delivery?: unknown; interruptedTurnId?: unknown } | null | undefined;
@@ -344,6 +362,10 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
   const delivery = deliveryForOperation(file, operationId);
   if (!owner && !delivery) return null;
   const attempt = retryAttemptOwner(file, operationId);
+  /* The acknowledgement lives on this operation's own owner row, the record
+     the alarm's count is kept from, so every reader joins the same mark. */
+  const acknowledgedAt = owner?.incomingUncertaintyAcknowledgement?.at;
+  const acknowledged = acknowledgedAt ? { acknowledgedAt } : {};
   const conversationId = (delivery?.conversationId ?? owner?.conversationId) ?? null;
   const clientMessageId = (delivery?.clientMessageId ?? owner?.clientMessageId) ?? null;
   const kind = (delivery?.command ?? owner?.command)?.kind ?? "send";
@@ -397,6 +419,8 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
       settledAt: owner?.settledAt ?? null,
       ...resendGuidance(settledOwner?.terminalDisposition ?? null, reason),
       evidence: "delivery-record",
+      ...acknowledged,
+      ...closedAsField(owner),
     };
   }
   return {
@@ -413,6 +437,7 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
     duplicateRisk: false,
     resend: null,
     evidence: "delivery-record",
+    ...acknowledged,
   };
 }
 
@@ -1821,7 +1846,7 @@ async function projectCurrentSend(
   const client = ports.client === undefined ? runtimeHostClient() : ports.client;
   if (!client) return { readable: true, value: { ...projected, evidence: "delivery-record" } };
   const journal = await readEvidence(
-    () => client.operationStatus(operationId, { currentRetryLeaf: true }),
+    () => client.operationStatus(operationId, { currentRetryLeaf: true, ...(ports.readMs !== undefined ? { timeoutMs: ports.readMs } : {}) }),
     "runtime host is unavailable",
   );
   if (!journal.readable) return journal;

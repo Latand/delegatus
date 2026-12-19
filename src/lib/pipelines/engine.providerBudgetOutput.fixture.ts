@@ -96,7 +96,21 @@ export function registerProviderOutputBudgetCases(
           await patchPipeline(loadPipelines()[0]!.id, { action: "pause" }, f.h.ports);
           await patchPipeline(loadPipelines()[0]!.id, { action: "resume" }, f.h.ports);
         }
-        while (f.now() < Date.parse("2026-10-05T23:05:00Z")) { f.advance(30_000); await tickPipelines([], { ...f.h.ports }); }
+        // Exercise the next two polls and both reset windows, including the
+        // one-minute grace period. Skip only the quiet time between them.
+        const start = f.now();
+        const tickAt = async (atMs: number) => {
+          if (atMs <= f.now()) return;
+          f.advance(atMs - f.now());
+          await tickPipelines([], { ...f.h.ports });
+        };
+        await tickAt(start + 30_000);
+        await tickAt(start + 60_000);
+        for (const edge of [firstReset, secondReset]) {
+          for (let offset = -60_000; offset <= 300_000; offset += 30_000) {
+            await tickAt(edge * 1_000 + offset);
+          }
+        }
         const owed = !["reply-after", "control-after", "operator-refused"].includes(activity);
         expect({ sends: f.sends.length, state: loadPipelines()[0]!.state, detail: loadPipelines()[0]!.stateDetail?.split("\n")[0] ?? null })
           .toMatchObject(owed ? { sends: 1, state: "running" } : activity === "reply-after" ? { sends: 0 } : { sends: 0, state: "needs_decision" });
