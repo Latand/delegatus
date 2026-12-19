@@ -112,7 +112,7 @@ for (const role of ["owner", "group", "guest"] as const) {
 }
 
 /** A ref the fake service answers with its own bytes and Content-Type. */
-type ServedFile = { bytes: Buffer; type: string };
+type ServedFile = { bytes: Buffer<ArrayBuffer>; type: string };
 const isPreviewImage = (mime?: string) => mime === "image/png" || mime === "image/jpeg";
 async function runnerCase(role: Role, engine: "claude" | "codex" | "codex-cloud", mode: "valid" | "overflow" | "unnegotiated" | "no_history_feature" | "lease_lost" | "bad_bytes" = "valid", chain = false,
   served: Record<string, ServedFile> = {}) {
