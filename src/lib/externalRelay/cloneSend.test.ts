@@ -65,8 +65,48 @@ for (const [status, code, mapped, fallback] of [
   [429,"rate_limited","rate_limited",false],
 ] as const) test(`unused key ${status}/${code} has explicit fallback=${fallback}`, async () => {
   const relay = await server(() => ({ status, body: { error: { code, key_state: "unused", retry_after_s: 7 } } }));
-  expect(await sendAsClone(relay, "fixture-clone", input())).toMatchObject({ kind: "refused", code: mapped, fallback,
+  expect(await sendAsClone(relay, "fixture-clone", input(), { now: () => 0, deadline: 7000 })).toMatchObject({ kind: "refused", code: mapped, fallback,
     ...(status === 429 ? { retryAfterSeconds: 7 } : {}) });
+});
+test("repeated limits wait for each refusal and stop when the next wait reaches the deadline", async () => {
+  let now = 0;
+  const times: number[] = [];
+  const relay = await server(() => {
+    times.push(now);
+    return { status: 429, headers: { "Retry-After": "3" }, body: { error: { code: "rate_limited" } } };
+  });
+  const result = await sendAsClone(relay, "fixture-clone", input(), { now: () => now, deadline: 9000,
+    sleep: async ms => { now += ms; } });
+  expect(times).toEqual([0, 3000, 6000]);
+  expect(result).toMatchObject({ kind: "refused", code: "rate_limited", retryAfterSeconds: 3, fallback: false });
+});
+test.each(["abort", "revoke", "late", "lost", "malformed"] as const)("rate limit followed by %s cannot switch senders", async mode => {
+  let now = 0, checks = 0, sends = 0;
+  const controller = new AbortController();
+  const relay = await server(() => {
+    if (++sends === 2) return mode === "lost" ? { drop: true } : { body: {} };
+    return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after: 2 } } };
+  });
+  const result = await sendAsClone(relay, "fixture-clone", input(), {
+    now: () => now, deadline: 5000, signal: controller.signal,
+    beforeSend: () => { if (++checks > 1 && mode === "revoke") throw new Error("revoked"); },
+    sleep: async ms => { now += ms; if (mode === "abort") controller.abort(); if (mode === "late") now = 5000; },
+  });
+  expect(checks).toBe(mode === "abort" || mode === "late" ? 1 : mode === "lost" ? 3 : 2);
+  expect(sends).toBe(mode === "lost" ? 3 : mode === "malformed" ? 2 : 1);
+  expect(now).toBe(mode === "late" ? 5000 : mode === "lost" ? 2100 : 2000);
+  expect(result).toMatchObject(mode === "lost" || mode === "malformed" ? { kind: "uncertain" }
+    : { kind: "refused", code: mode === "revoke" ? "chat_not_allowed" : "rate_limited", fallback: false });
+});
+test.each(["taken", "uncertain", "pending", "unknown"] as const)("a 429 with key state %s never starts a resend", async key_state => {
+  let sends = 0;
+  const relay = await server(() => {
+    sends++;
+    return { status: 429, body: { error: [{ code: "rate_limited", key_state, retry_after: 1 }] } };
+  });
+  const result = await sendAsClone(relay, "fixture-clone", input(), { sleep: async () => { throw new Error("unexpected retry"); } });
+  expect(result.kind).toBe("uncertain");
+  expect(sends).toBe(1);
 });
 for (const code of ["send_uncertain", "idempotency_conflict", "unrecognised"] as const)
   test(`409/${code} stops without fallback`, async () => {
@@ -142,6 +182,7 @@ test("an unmarked rate-limited plan is persisted before dispatch and leads coold
   });
   const marked = input({ chat_id: Number(relay.owner.id), publication_kind: "report" });
   const first = await sendAsClone(relay, "fixture-clone", marked, {
+    now: () => 0, deadline: 2000,
     onPublicationRefused: request => { persisted = request; },
   });
   expect(first).toMatchObject({ kind: "refused", code: "rate_limited" });
