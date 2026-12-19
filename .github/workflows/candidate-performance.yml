@@ -31,7 +31,7 @@ permissions:
 
 jobs:
   measure:
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -90,7 +90,7 @@ jobs:
           if-no-files-found: ignore
 
   dry-run:
-    if: github.event_name == 'pull_request'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:

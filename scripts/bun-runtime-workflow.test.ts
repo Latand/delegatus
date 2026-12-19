@@ -11,6 +11,7 @@ import {
 import { batchTests, discover } from "./gate-plan";
 import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
 import { isolatedEnvironment } from "./local-gate";
+import { evaluateExpression, laneGuarded } from "./workflow-lane-guard.fixture";
 
 /* The job in `bun-runtime.yml` is the answer to "nobody here can reproduce
    that": it runs the runtime verification at the pull request's own commit so
@@ -157,7 +158,7 @@ test("the job runs at the pull request's own commit", () => {
 
 test("the native queue campaign is manual-only and exercises twenty cases per supported CLI", () => {
   const campaign = workflow.jobs["native-queue-campaign"];
-  expect(campaign.if).toBe("github.event_name == 'workflow_dispatch' && inputs.native_queue_campaign");
+  expect(campaign.if).toBe(laneGuarded("github.event_name == 'workflow_dispatch' && inputs.native_queue_campaign"));
   expect(campaign.strategy?.matrix.repetition).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
   expect(campaign.strategy?.matrix.codex).toBe("${{ fromJSON(needs.codex-versions.outputs.versions) }}");
   const run = campaign.steps.find(step => step.name === "Exercise cold resume and native queue dispatch")!.run!;
@@ -165,17 +166,16 @@ test("the native queue campaign is manual-only and exercises twenty cases per su
   expect(run).toContain("NATIVE_CODEX_QUEUE_TEST_BINARY=");
   expect(run).toContain("grep -q '1 pass'");
   expect(run).toContain("set -euo pipefail");
-  expect(workflow.jobs["bun-runtime"].if).toBe("github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign");
+  expect(workflow.jobs["bun-runtime"].if).toBe(laneGuarded("github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign"));
 });
 
 /** A GitHub expression evaluated with the workflow's own boolean, string and
  * comparison operators, as the condition text appears in the workflow. */
 function evaluate(expression: string, context: { event: string; base?: string; head?: string; campaign?: boolean }) {
-  const body = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "").replace(/([!=])=/g, "$1==");
-  return new Function("github", "inputs", "startsWith", `return ${body}`)(
-    { event_name: context.event, base_ref: context.base ?? "", head_ref: context.head ?? "" },
-    { native_queue_campaign: context.campaign ?? false },
-    (value: string, prefix: string) => value.toLowerCase().startsWith(prefix.toLowerCase()));
+  return evaluateExpression(expression, {
+    github: { event_name: context.event, base_ref: context.base ?? "", head_ref: context.head ?? "" },
+    inputs: { native_queue_campaign: context.campaign ?? false },
+  });
 }
 
 test("the native Codex window resolves the latest three reviewed pins at the proposed commit", () => {
@@ -327,7 +327,7 @@ test("runtime CI requires installed-package MCP and audio smoke after prepack", 
 
 test("one stable runtime context receives the PR selection and every runtime job", () => {
   expect(runtimeGate.needs).toEqual(["runtime-controls", "bun-runtime", "native-codex-runtime", "native-codex-latest", "pull-request-tests"]);
-  expect(runtimeGate.if).toBe(`always() && (${workflow.jobs["bun-runtime"]!.if})`);
+  expect(runtimeGate.if).toBe(laneGuarded("always() && (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign)"));
   expect(workflow.jobs["runtime-controls"]!.if).toBe(workflow.jobs["bun-runtime"]!.if);
   expect([...scripts, ...controlScripts].join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
   // The checks that need no build do not wait for it.

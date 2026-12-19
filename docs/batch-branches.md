@@ -43,6 +43,32 @@ staging deployment target, docs/staging.md.)
    request then reruns.
 6. Delete the batch branch after it merges.
 
+## Lane pull requests in batch mode
+
+Pipeline lanes open their pull requests from `pipeline/*` branches straight
+into `main`, so every lane push used to start the whole matrix, and on
+2026-12-19 136 queued lane runs held a batch PR's required checks for more than
+17 minutes. While the merger lands lanes through batches, set the repository
+variable that keeps lane pull requests to the privacy checks:
+
+```sh
+gh variable set LANE_PR_CHECKS --body privacy-only
+```
+
+Every job of every workflow a pull request starts, apart from
+`privacy-publication` and `privacy-tracker-audit`, then skips for a pull
+request whose head branch is `pipeline/*`. The merge-batch PR that carries
+those lanes to main, every other branch, and pushes to main run as before
+(`scripts/lane-pull-request-checks.test.ts`). The skipped `typecheck` and
+`runtime-gate` report as passed on the lane, which lets the merger select it;
+the batch PR runs both in full before anything reaches main.
+
+A skipped required job also lets GitHub merge that lane PR on its own. Delete
+the variable (`gh variable delete LANE_PR_CHECKS`) before turning merge on
+review back on for the project, so lanes merged one by one run the full
+matrix again. Without the variable, or with any other value, lane pull
+requests run everything.
+
 Main's protection is unchanged: the same four required checks, `strict`, and
 admins included. Pushes to main still run the Bun runtime and image workflows,
 which the self-update gate and the published image depend on. The nightly

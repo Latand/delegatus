@@ -10,6 +10,7 @@ import { getBabelConfigFile } from "next/dist/build/get-babel-config-file";
 import { getSupportedBrowsers } from "next/dist/build/get-supported-browsers";
 import { findConfig } from "next/dist/lib/find-config";
 import { isImageInput, isMultiArchInput } from "./docker-image-scope.cjs";
+import { laneGuarded } from "./workflow-lane-guard.fixture";
 
 const root = path.resolve(import.meta.dir, "..");
 interface Job {
@@ -146,7 +147,7 @@ test("every PR reaches scope even for inputs omitted by the former trigger", () 
 
 test("workflow gates Docker steps and reserves capacity across different refs", () => {
   const { scope, build } = workflow.jobs;
-  expect(scope.if).toBe("github.event_name == 'pull_request'");
+  expect(scope.if).toBe(laneGuarded("github.event_name == 'pull_request'"));
   expect(scope["timeout-minutes"]).toBe(3);
   expect(scope.steps[0].with?.["fetch-depth"]).toBe(0);
   expect(scope.outputs?.build).toBe("${{ steps.inputs.outputs.build }}");
@@ -162,7 +163,7 @@ test("workflow gates Docker steps and reserves capacity across different refs", 
   });
   expect(scope.steps[1].run).toBe('node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"');
   expect(build.needs).toBe("scope");
-  expect(build.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
+  expect(build.if).toBe(laneGuarded("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}"));
   expect(build.concurrency).toEqual({
     group: "${{ github.event_name == 'pull_request' && 'docker-image-build' || 'docker-image-publish-build' }}",
     "cancel-in-progress": false, queue: "max",

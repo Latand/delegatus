@@ -49,6 +49,7 @@ jobs:
   # check at all. A doubt runs the job: anything this job cannot establish,
   # its own failure included, runs the macOS job.
   scope:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     timeout-minutes: 3
     name: Scope (macOS)
     runs-on: ubuntu-latest
@@ -77,7 +78,7 @@ jobs:
   darwin-identity:
     timeout-minutes: 20
     needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.run == 'true') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7

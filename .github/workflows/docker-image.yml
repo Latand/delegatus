@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   scope:
-    if: github.event_name == 'pull_request'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -49,7 +49,7 @@ jobs:
         run: echo 'Image verification skipped for a closed PR or merge batch.'
   build:
     needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 360 }}
     steps:
