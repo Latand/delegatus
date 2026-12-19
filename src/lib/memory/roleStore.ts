@@ -490,7 +490,8 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
     : roleScope(project, lesson.role ?? input.source.roleId!);
   const curatorCorrection = input.correction && input.source.roleId === "curator";
   const restrictedProject = () => {
-    const pass = curatorCorrection ? passForConversationAuthority(input.source.conversationId) : null;
+    const conversationId = "conversationId" in input.source && typeof input.source.conversationId === "string" ? input.source.conversationId : null;
+    const pass = curatorCorrection && conversationId ? passForConversationAuthority(conversationId) : null;
     if (pass && projectOnlyCuration(pass)) return canonicalProject(pass.project);
     return projectMemoryTrialOpen(project) ? project : null;
   };

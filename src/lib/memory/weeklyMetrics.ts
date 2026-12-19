@@ -48,7 +48,7 @@ export interface MetricsPipeline {
 export interface MetricsDelivery {
   at: string;
   project?: string | null;
-  conversationId?: string;
+  conversationId?: string | null;
   attempt?: { pipelineId: string; stageId?: string; attempt?: number };
   confirmed?: boolean;
   engineMemory?: readonly unknown[];

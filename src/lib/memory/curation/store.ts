@@ -150,11 +150,18 @@ const countMemos = countOwner.__llvCurationCounts ??= new MeasuredCache<string, 
 function* readPassSteps(id: string, fence?: CurationReadFence): Generator<null, CuratorPass | null> {
   const row = observedPass(id, fence);
   if (!row) return null;
-  const memoKey = JSON.stringify([statePath("state.sqlite"), row.project, id]);
+  const projectOnly = projectOnlyCuration(row);
+  const memoKey = JSON.stringify([statePath("state.sqlite"), row.project, id, projectOnly]);
   const aliases = JSON.stringify(projectAliasSnapshot().aliases);
   const sourceVersion = `${curationReadVersion()}:${aliases}`;
   let scopeKeys: string[] | undefined, family: string[] | undefined;
-  const familyKeys = () => family ??= curationReadScopeKeys(row.project, fence);
+  const readFamily = () => curationReadScopeKeys(row.project, projectOnly);
+  const familyKeys = () => {
+    if (family) return family;
+    family = readFamily();
+    fence?.value(scopesFenceKey(row.project, projectOnly), readFamily, family);
+    return family;
+  };
   const selectedKeys = () => scopeKeys ??= [...new Set([...familyKeys(), ...row.scopes.map(scope => `s:${canonicalScope(scope)}`)])];
   let rowStamp: string | undefined;
   const stamp = function* () {
@@ -167,7 +174,7 @@ function* readPassSteps(id: string, fence?: CurationReadFence): Generator<null, 
   if (cached && (cached.sourceVersion === sourceVersion || cached.stamp === (version = yield* stamp()))) {
     fence?.rows(cached.scopeKeys, cached.rowStamp);
     // The family can gain a scope not named by an older pass.
-    fence?.value("scopes:" + row.project, () => curationReadScopeKeys(row.project), cached.familyKeys);
+    fence?.value(scopesFenceKey(row.project, projectOnly), readFamily, cached.familyKeys);
     cached.sourceVersion = sourceVersion;
     countMemos.delete(memoKey); countMemos.set(memoKey, cached);
     return { ...row, counts: { ...cached.counts }, ...sweepCounts(row, fence) };
@@ -298,6 +305,11 @@ export function curationScopes(project: string): RoleMemoryScopeRow[] {
 }
 /** Preserve curationScopes' physical membership and ordering, while excluding
  * undo snapshots from status and count reconstruction. */
+/** One fence entry per membership rule: a project-only read and a full read of
+ *  the same project select different keys and must not be compared. */
+function scopesFenceKey(project: string, projectOnly: boolean) {
+  return `scopes:${canonicalProject(project)}:${projectOnly ? "project" : "all"}`;
+}
 function curationReadScopeKeys(project: string, projectOnly: boolean): string[] {
   if (!roleMemoryCollection()) return [];
   const projects = projectAliasKeys(project);
@@ -370,7 +382,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   const selectedKeys = () => {
     if (scopeKeys) return scopeKeys;
     scopeKeys = readKeys();
-    fence?.value("scopes:" + project, readKeys, scopeKeys);
+    fence?.value(scopesFenceKey(canonical, projectOnly), readKeys, scopeKeys);
     return scopeKeys;
   };
   let rowStamp: string | undefined;
@@ -384,7 +396,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   let summary = cached && (cached.sourceVersion === version || cached.stamp === (checkedStamp = yield* stampFor(cached.ruleKeys))) ? cached.summary : null;
   if (cached && summary) {
     fence?.rows([...cached.scopeKeys, ...cached.ruleKeys], cached.rowStamp);
-    fence?.value("scopes:" + project, readKeys, cached.scopeKeys);
+    fence?.value(scopesFenceKey(canonical, projectOnly), readKeys, cached.scopeKeys);
     fence?.serialized("project:" + canonicalProject(project), () => projectRows(project), cached.projectStamp);
   }
   if (cached) {

@@ -1,5 +1,6 @@
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -123,10 +124,10 @@ test("the legacy installation reversal restores engines with imported, learned a
   const record = { kind: "import", id: source.importId!, state: "ready", at: source.changedAt, previous: null, backup,
     files: 1, candidates: 1, parts: 1 } as const;
   await writeImportRows([record]);
-  const rule = { kind: "rule", id: "r_000000000000001a", scope: "project:atlas", state: "active",
+  const rule: RoleMemoryRule = { kind: "rule", id: "r_000000000000001a", scope: "project:atlas", state: "active",
     rule: "Read the current project settings before launching its worker.", why: "The settings follow the project.",
     hints: [], createdAt: source.changedAt, changedAt: source.changedAt,
-    source: { origin: "seat", project: "atlas", conversationId: "conversation_fixture", roleId: "orchestrator", fixRound: false } } as const;
+    source: { origin: "seat", project: "atlas", conversationId: "conversation_fixture", roleId: "orchestrator", fixRound: false } };
   roleMemoryCollection(true)!.boundedPatch(1, tx => tx.put({ ...rule, hints: [] }));
   fs.mkdirSync(backup, { recursive: true });
   const manifest = path.join(backup, "manifest.json"), native = path.join(root, "native-memory.md");
