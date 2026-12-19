@@ -259,6 +259,9 @@ export class ManagedCodexRuntime {
   }
 
   private async completeSignedIn(attempt: ActiveAttempt): Promise<void> {
+    /* A hidden account signed in from the «Неактивні» group returns to work at once. */
+    const { showAccountAfterSignIn } = await import("./inactiveAccounts");
+    await showAccountAfterSignIn("codex", attempt.accountId);
     try { await this.observeSignedIn(attempt.accountId); }
     catch { console.warn("Codex login completed, but its account observation failed"); }
     if (this.owns(attempt)) this.settle(attempt, "completed", null, true);
