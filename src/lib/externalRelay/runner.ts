@@ -457,14 +457,22 @@ export async function runClaimedRequest(
         else await pendingBeat;
       }
       if (caps?.rich && leaseUnavailable && !ownerExecution) return null;
+      // Custody keeps the cause of an explained expired handoff, so a late
+      // delivery after a restart still settles the record as a failure notice.
+      let handoffCause: OwnerTurnDiagnostic | null = null;
+      const withHandoffCause = (turn: NonNullable<RunRecord["ownerTurn"]>) =>
+        handoffCause && !turn.diagnostic ? { ...turn, diagnostic: handoffCause } : turn;
       const explainExpiredHandoff = (): Extract<ExternalRelayCompletion, { outcome: "answered" }> | null => {
         if (!ownerPastWindow() || !owner || !request || body.outcome !== "declined" || body.reason !== "handoff") return null;
         // The service can no longer accept a handoff. Keep an explanation in
         // the same durable delivery path as every other late owner answer.
         stagedAttachments = [];
-        const answer = ownerFailureAnswer(request, owner, ownerTurnDiagnostic("observation",
-          "The service window closed before the handoff could be requested", ownerCredentials), ownerCredentials);
-        return answer ? { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt } : null;
+        const cause = ownerTurnDiagnostic("observation", "The service window closed before the handoff could be requested", ownerCredentials);
+        const answer = ownerFailureAnswer(request, owner, cause, ownerCredentials);
+        if (!answer) return null;
+        handoffCause = cause;
+        recordDiagnostic(cause);
+        return { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt };
       };
       const expiredHandoff = explainExpiredHandoff();
       if (expiredHandoff) { body = expiredHandoff; failureNotice = true; }
@@ -554,7 +562,7 @@ export async function runClaimedRequest(
       if (ownerPastWindow() && body.outcome === "answered") {
         // Persist before sending: a restart can replay this idempotent delivery.
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       const initiallyLate = ownerPastWindow();
       const completionAllowed = allowOwnerReply || authorizeFixedHandoff
@@ -595,7 +603,7 @@ export async function runClaimedRequest(
         && (ownerPastWindow() || sent.refusalCode === "lease_lost")
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...row.ownerTurn!, completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
         sent = await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!);
       }
       if (!initiallyLate && allowOwnerReply && recorded && sent.delivery !== "unconfirmed") {
@@ -624,7 +632,7 @@ export async function runClaimedRequest(
       }
       if (initiallyLate && body.outcome === "answered" && sent.delivery !== "accepted") {
         await changeRunAsync(requestId, row => ({ ...row, ...(!ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}),
-          ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       if (allowOwnerReply && recorded && sent.delivery === "unconfirmed") {
         await changeRunAsync(requestId, row => ({ ...row,
