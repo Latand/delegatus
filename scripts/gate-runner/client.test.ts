@@ -178,7 +178,7 @@ test("two remote gate file workers share runner-local package caches through iso
   const runnerHome = scratch(), run = scratch(), callerHome = scratch();
   const home = spyOn(os, "homedir").mockReturnValue(runnerHome);
   const tree = gitTree();
-  const keys = ["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"] as const;
+  const keys = ["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR", "GOMODCACHE"] as const;
   const sent = remoteEnvironment(Object.fromEntries(keys.map(key => [key, path.join(callerHome, key)])), tree.root, tree.root);
   expect(sent).toEqual({ env: {}, outputs: {} });
   const manifest: Manifest = { version: 1, id: "000000000001", kind: "git", tree: "0".repeat(40),
@@ -192,7 +192,8 @@ test("two remote gate file workers share runner-local package caches through iso
     expect(first.HOME).not.toBe(second.HOME);
     expect(first.XDG_CACHE_HOME).not.toBe(second.XDG_CACHE_HOME);
     for (const [key, segments] of [
-      ["BUN_INSTALL_CACHE_DIR", [".bun", "install", "cache"]], ["UV_CACHE_DIR", [".cache", "uv"]], ["GOMODCACHE", ["go", "pkg", "mod"]],
+      ["BUN_INSTALL_CACHE_DIR", [".bun", "install", "cache"]], ["UV_CACHE_DIR", [".cache", "uv"]],
+      ["PIP_CACHE_DIR", [".cache", "pip"]], ["GOMODCACHE", ["go", "pkg", "mod"]],
     ] as const) {
       const cache = path.join(runnerHome, ...segments);
       expect(first[key]).toBe(cache);

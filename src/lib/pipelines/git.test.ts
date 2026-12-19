@@ -38,14 +38,15 @@ test("compiled publication preparation recognizes only the resolved canonical en
   expect(isPublicationPreparationInvocation("bun", [...prepare, "unexpected"], cwd)).toBe(false);
 });
 
-test("un-pinned publication workers share machine Bun, uv and Go caches after HOME isolation", () => {
-  const machine: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", GOPATH: "/machine/go" };
+test("un-pinned publication workers share machine package caches after HOME isolation", () => {
+  const machine: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", LOCALAPPDATA: "/machine/local", GOPATH: "/machine/go" };
   const first = pipelinePublicationHookEnv(machine), second = pipelinePublicationHookEnv(machine);
   expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
+    PIP_CACHE_DIR: process.platform === "win32" ? path.join("/machine/local", "pip", "Cache") : "/machine/cache/pip",
     GOMODCACHE: "/machine/go/pkg/mod" });
   expect(second).toEqual(first);
-  const explicit = pipelinePublicationHookEnv({ ...machine, BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go" });
-  expect(explicit).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go" });
+  const overrides = { BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", PIP_CACHE_DIR: "/shared/pip", GOMODCACHE: "/shared/go" };
+  expect(pipelinePublicationHookEnv({ ...machine, ...overrides })).toMatchObject(overrides);
 });
 
 test("canonical hook selection appends after scoped App credential configuration", () => {
