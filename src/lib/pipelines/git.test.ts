@@ -1969,7 +1969,7 @@ test("controller stage commit overrides inherited identities and leaves agent co
   }
 });
 
-test("read-only stage records a declared report without granting source commits", async () => {
+test.each(["new file", "mixed directory"] as const)("read-only stage records a declared output (%s)", async (shape) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-read-only-output-"));
   try {
     (await git(root, "init", "--initial-branch=main"));
@@ -1977,19 +1977,28 @@ test("read-only stage records a declared report without granting source commits"
     (await git(root, "config", "user.name", "Pipeline Test"));
     (await git(root, "config", "commit.gpgSign", "false"));
     fs.writeFileSync(path.join(root, "source.ts"), "export const value = 1;\n");
-    (await git(root, "add", "source.ts"));
+    const reports = path.join(root, "reports");
+    fs.mkdirSync(reports);
+    const previous = path.join(reports, "previous.md");
+    if (shape === "mixed directory") fs.writeFileSync(previous, "earlier audit\n");
+    (await git(root, "add", "."));
     (await git(root, "commit", "-m", "initial"));
 
     const subject = pipeline();
     subject.worktreeDir = root;
     subject.lastPassedCommit = (await git(root, "rev-parse", "HEAD"));
-    fs.mkdirSync(path.join(root, "reports"));
-    fs.writeFileSync(path.join(root, "reports", "audit.md"), "audited\n");
+    if (shape === "mixed directory") fs.writeFileSync(previous, "updated audit\n");
+    fs.writeFileSync(path.join(reports, "audit.md"), "audited\n");
 
-    expect(fs.readFileSync(path.join(root, "reports", "audit.md"), "utf8")).toBe("audited\n");
-    const result = (await commitPipelineStage(subject, "audit", false, realExec, ["reports/audit.md"]));
-    expect(result.ok).toBeTrue();
-    expect((await git(root, "show", "--name-only", "--format=", "HEAD"))).toBe("reports/audit.md");
+    const outputs = shape === "mixed directory" ? ["reports"] : ["reports/audit.md"];
+    expect(await git(root, "ls-files", "--others", "--exclude-standard", "--", "reports")).toBe("reports/audit.md");
+    const result = await commitPipelineStage(subject, "audit", false, realExec, outputs);
+    expect(result).toEqual({ ok: true, sha: await git(root, "rev-parse", "HEAD") });
+    expect(await git(root, "rev-parse", "HEAD^")).toBe(subject.lastPassedCommit);
+    expect(await git(root, "status", "--porcelain")).toBe("");
+    expect(await git(root, "show", "--name-only", "--format=", "HEAD")).toBe(
+      shape === "mixed directory" ? "reports/audit.md\nreports/previous.md" : "reports/audit.md",
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2029,9 +2038,9 @@ test.each([
 });
 
 test.each([
-  { label: "read-write", allowCommit: true, mutateAfterListing: 1 },
-  { label: "read-only", allowCommit: false, mutateAfterListing: 2 },
-])("$label settlement refuses an output that becomes ignored after discovery", async ({ allowCommit, mutateAfterListing }) => {
+  { label: "read-write", allowCommit: true },
+  { label: "read-only", allowCommit: false },
+])("$label settlement refuses an output that becomes ignored after discovery", async ({ allowCommit }) => {
   const box = await isolatedIdentityRepo();
   try {
     const subject = pipeline();
@@ -2039,12 +2048,10 @@ test.each([
     subject.lastPassedCommit = await box.run("rev-parse", "HEAD");
     const output = path.join(box.repo, "new.md");
     fs.writeFileSync(output, "stage output\n");
-    let listings = 0;
     const exec: ExecPort = async (command, args, cwd, env, options) => {
       const result = await box.exec(command, args, cwd, env, options);
       if (command === "git" && args[0] === "ls-files" && args.includes("--others")) {
-        listings += 1;
-        if (listings === mutateAfterListing) fs.appendFileSync(path.join(box.repo, ".git", "info", "exclude"), "\n/new.md\n");
+        fs.appendFileSync(path.join(box.repo, ".git", "info", "exclude"), "\n/new.md\n");
       }
       return result;
     };
