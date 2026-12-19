@@ -1,3 +1,4 @@
+import { workerReading } from "@/lib/operator/workerLimitView";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -3141,6 +3142,15 @@ function samePipelineSource(current: readonly Pipeline[], prepared: readonly Pip
 function announcedLaneKey(state: SeatTickProjectState, catchUpKey: string | null): string {
   return JSON.stringify([state.announcedLanes ?? [], catchUpKey]);
 }
+export function currentWorkers(project: string, sources: Pick<SeatTickSources, "workerCounts">) {
+  if (sources.workerCounts === projectWorkerCounts) {
+    const { limit, source, machine, running } = workerReading(project);
+    return { limit, source, machine, running };
+  }
+  const limit = effectiveWorkerLimit(project);
+  return { limit: limit.value, source: limit.source, machine: limit.machine,
+    running: sources.workerCounts?.().byProject.get(project) ?? 0 };
+}
 function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSources, cache: SeatTickRefreshCache,
   now: number, settings: ReturnType<typeof effectiveSeatTickSettings>): SeatTickCheckInput {
   const pauses = performanceSpans.sync("seat-tick.project", () => pauseInputs(cache.pausedLanes, input.seat, sources, now), cache.pausedLanes.length);
@@ -3164,7 +3174,8 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
     && input.pullRequests === cache.pullRequests && input.pullRequestsUnavailable === cache.pullRequestsUnavailable
     && input.settledDeploys === cache.settledDeploys && input.settledMaintenance === cache.settledMaintenance;
   const refreshed: SeatTickCheckInput = {
-    ...input, now, pipelines, tasks: cache.tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
+    ...input, now, pipelines, tasks: cache.tasks,
+    workers: currentWorkers(input.project, sources), ownLanes: cache.ownLanes, events: linked, signals, settings,
     instructionReview: instructionReviewFor(input.project, now, settings, cache.pipelinesSource, cache.tasksSource, input.seat),
     overdueTasks: overdueTaskInputs(sources, input.project, now, cache.openTasks, input.state.itemsShown ?? [], cache.tasksSource),
     changeFingerprint: fingerprintStable ? cache.fingerprint : seatTickFingerprint(pipelines, cache.tasks, input.children,
@@ -3751,10 +3762,7 @@ async function gatherSeatTickInputWork(
     now,
     seat,
     ...(machine ? { machine } : {}),
-    workers: { ...(() => {
-      const limit = effectiveWorkerLimit(canonical);
-      return { limit: limit.value, source: limit.source, machine: limit.machine };
-    })(), running: sources.workerCounts?.().byProject.get(canonical) ?? 0 },
+    workers: currentWorkers(canonical, sources),
     ...(seat ? {} : { seatEverHeld: sources.seatEverHeld?.(canonical) ?? true }),
     pipelines,
     tasks,

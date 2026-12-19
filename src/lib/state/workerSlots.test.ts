@@ -1,0 +1,182 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { workerCandidatesSql, acquireWorker, activeWorkers, releaseWorker, workerGrant, workerOccupancy, type WorkerRequest } from "./workerSlots";
+import { isWorkerGrant, isWorkerHold } from "./workerPolicy";
+import { effectiveWorkerLimit, setProjectWorkerLimit } from "@/lib/operator/workerLimit";
+import { directoryProjectId, localRepositoryProjectId } from "@/lib/projects/identity";
+import { persistProjectAliases } from "@/lib/projects/aliases";
+import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
+import { sharedStateReadonlyDatabase } from "./sqliteStateStore";
+
+const original = process.env.LLV_STATE_DIR;
+const actor = { kind: "operator", via: "test" } as const;
+const project = "orchard";
+const lane: WorkerRequest = { owner: "lane", project, kind: "local", generation: "design", readOnly: true,
+  now: "2026-07-01T10:00:00.000Z" };
+const helper: WorkerRequest = { ...lane, owner: "agent", generation: "prepare", kind: "helper", readOnly: false };
+let directory: string;
+beforeEach(() => {
+  directory = fs.mkdtempSync(path.join(os.tmpdir(), "worker-"));
+  process.env.LLV_STATE_DIR = directory;
+  setProjectWorkerLimit(project, 1, actor, null);
+});
+afterEach(() => {
+  if (original === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = original;
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+for (const [first, second] of [[lane, helper], [helper, lane], [{ ...lane, kind: "cloud" as const }, helper],
+  [helper, { ...helper, owner: "assistant" }], [lane, { ...lane, owner: "review" }]] as const) {
+  test(`${first.kind} holds the final slot against ${second.kind}, including recovery and late release`, async () => {
+    const { grant } = await acquireWorker({ ...first, dispatch: true });
+    expect(grant).toMatchObject({ before: 0, after: 1, limit: 1, source: "project", delta: 1, readOnlyStages: Number(first.readOnly) });
+    expect(isWorkerGrant(grant)).toBe(true);
+    expect(await acquireWorker(first)).toEqual({ grant: grant! });
+    expect((await acquireWorker({ ...first, generation: "successor" })).hold?.reason).toBe("predecessor");
+    for (const ms of [119999, 120000, 120001, 3600000]) {
+      const result = await acquireWorker({ ...second, now: new Date(Date.parse(lane.now!) + ms).toISOString() });
+      expect(isWorkerHold(result.hold)).toBe(true);
+      expect(result.hold).toMatchObject({ running: 1, limit: 1, reason: "capacity" });
+      expect(result.grant).toBeUndefined();
+      expect(projectWorkerCounts().byProject.get(project)).toBe(1);
+    }
+    expect(await releaseWorker(grant!.id, "unstarted")).toBe(false);
+    expect(await releaseWorker(grant!.id, "verified-exit")).toBe(true);
+    const next = await acquireWorker(second);
+    expect(next.grant).toMatchObject({ before: 0, after: 1 });
+    expect(await releaseWorker(grant!.id, "verified-exit")).toBe(false);
+    expect((await acquireWorker({ ...first, expected: grant!.id })).hold?.reason).toBe("predecessor");
+    expect(workerGrant(grant!.id)).toEqual(grant);
+    expect(workerOccupancy().machine).toBe(1);
+  });
+}
+
+test("a successor takes over an abandoned predecessor's slot in one write and never a slot it does not name", async () => {
+  const cloud: WorkerRequest = { ...lane, kind: "cloud", generation: "review-1", readOnly: false, dispatch: true };
+  const { grant: abandoned } = await acquireWorker(cloud);
+  const successor: WorkerRequest = { ...lane, generation: "review-2", readOnly: false, origin: "retry" };
+  expect((await acquireWorker(successor)).hold?.reason).toBe("predecessor");
+  expect((await acquireWorker({ ...successor, supersedes: "another-grant" })).hold?.reason).toBe("predecessor");
+  // A peer may never take over another owner's row.
+  expect((await acquireWorker({ ...helper, supersedes: abandoned!.id })).hold?.reason).toBe("capacity");
+  const { grant } = await acquireWorker({ ...successor, supersedes: abandoned!.id });
+  expect(grant).toMatchObject({ replaces: abandoned!.id, before: 0, after: 1, limit: 1, origin: "retry", kind: "local" });
+  expect(isWorkerGrant(grant)).toBe(true);
+  expect(activeWorkers().map(row => row.grant_id)).toEqual([grant!.id]);
+  expect(projectWorkerCounts().byProject.get(project)).toBe(1);
+  // A replay of the same takeover reads the same grant, and the predecessor's
+  // late settlement releases nothing it no longer holds.
+  expect(await acquireWorker({ ...successor, supersedes: abandoned!.id })).toEqual({ grant: grant! });
+  expect(await releaseWorker(abandoned!.id, "verified-exit")).toBe(false);
+  expect(workerGrant(abandoned!.id)).toEqual(abandoned);
+  expect((await acquireWorker(helper)).hold?.reason).toBe("capacity");
+});
+
+test("a takeover the limit no longer admits keeps the abandoned predecessor counted", async () => {
+  setProjectWorkerLimit(project, 2, actor, null);
+  const { grant: abandoned } = await acquireWorker({ ...lane, kind: "cloud", generation: "review-1", dispatch: true });
+  expect((await acquireWorker({ ...helper, dispatch: true })).grant).toBeDefined();
+  setProjectWorkerLimit(project, 1, actor, null);
+  const result = await acquireWorker({ ...lane, generation: "review-2", supersedes: abandoned!.id });
+  expect(result.hold).toMatchObject({ reason: "capacity", running: 2, limit: 1 });
+  expect(activeWorkers().map(row => row.grant_id)).toContain(abandoned!.id);
+  expect(projectWorkerCounts().byProject.get(project)).toBe(2);
+});
+
+test("a cold process and a peer contend for one grant and a restarted caller observes the winner", async () => {
+  const seed = await acquireWorker({ ...lane, owner: "seed", project: "elsewhere" });
+  expect(seed.grant).toBeDefined();
+  const script = `import {acquireWorker} from "./src/lib/state/workerSlots";
+    const result = await acquireWorker(JSON.parse(process.env.INPUT));
+    console.log(JSON.stringify(result));`;
+  const run = async (input: WorkerRequest) => {
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      env: { ...process.env, INPUT: JSON.stringify(input) }, stdout: "pipe", stderr: "pipe",
+    });
+    const [exit, out, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    if (exit) throw new Error(error);
+    return JSON.parse(out.trim());
+  };
+  const observations = await Promise.allSettled([run(lane), run(helper)]);
+  const results = observations.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+  const granted = results.findIndex(item => item.grant);
+  expect(results.filter(item => item.grant)).toHaveLength(1);
+  expect(results[1 - granted].hold.reason).toBe("capacity");
+  expect(await run(granted ? helper : lane)).toEqual(results[granted]);
+  expect(workerOccupancy().machine).toBe(2);
+}, 30000);
+
+test("directory succession joins occupancy and the override before alias persistence", async () => {
+  const cwd = fs.mkdtempSync(path.join(directory, "checkout-"));
+  const old = directoryProjectId(cwd);
+  setProjectWorkerLimit(old, 1, actor, null);
+  const started = await acquireWorker({ ...lane, project: old, directory: cwd });
+  expect(started.grant).toBeDefined();
+  const git = Bun.spawnSync(["git", "init", "-q", cwd]);
+  expect(git.exitCode).toBe(0);
+  const key = localRepositoryProjectId(cwd)!;
+  expect(workerOccupancy().byProject.get(key)).toBe(1);
+  expect(effectiveWorkerLimit(key).value).toBe(1);
+  expect((await acquireWorker({ ...helper, project: key, directory: cwd })).hold?.limit).toBe(1);
+});
+
+test("merging occupied projects withdraws only the undispatched reservation and preserves grant history", async () => {
+  const first = await acquireWorker({ ...lane, dispatch: true });
+  const other = { ...helper, project: "garden" };
+  const pending = await acquireWorker(other);
+  expect(pending.grant?.before).toBe(0);
+  expect(persistProjectAliases([{ source: project, target: other.project, displayName: "Garden" }])).toBe(true);
+  expect(projectWorkerCounts().byProject.get(other.project)).toBe(2);
+  expect((await acquireWorker(lane)).grant).toEqual(first.grant);
+  expect((await acquireWorker({ ...other, expected: pending.grant!.id, dispatch: true })).hold)
+    .toMatchObject({ running: 1, limit: 1, reason: "capacity" });
+  expect(await releaseWorker(first.grant!.id, "verified-exit")).toBe(true);
+  expect((await acquireWorker({ ...other, expected: pending.grant!.id, dispatch: true })).hold?.reason).toBe("predecessor");
+  const next = await acquireWorker({ ...other, dispatch: true });
+  expect(next.grant).toMatchObject({ before: 0, after: 1, limit: 1, source: "project" });
+  expect(next.grant!.id).not.toBe(pending.grant!.id);
+  expect(workerGrant(pending.grant!.id)).toEqual(pending.grant!);
+});
+
+test("reducing a limit withdraws a pending permit, unreadable settings never grant", async () => {
+  setProjectWorkerLimit(project, 2, actor, null);
+  await acquireWorker({ ...lane, dispatch: true });
+  const { grant } = await acquireWorker(helper);
+  expect(grant).toMatchObject({ stages: 1, helpers: 1, retained: 1, before: 1, after: 2 });
+  setProjectWorkerLimit(project, 1, actor, null);
+  expect((await acquireWorker({ ...helper, dispatch: true, expected: grant!.id })).hold?.reason).toBe("capacity");
+  expect(activeWorkers()).toHaveLength(1);
+  fs.writeFileSync(path.join(directory, "worker-limit.json"), "{");
+  expect((await acquireWorker(helper)).hold?.reason).toBe("unavailable");
+  const db = sharedStateReadonlyDatabase(path.join(directory, "state.sqlite"));
+  expect(JSON.stringify(db.query("EXPLAIN QUERY PLAN SELECT count(*) FROM worker_active WHERE project=?").all(project))).toContain("worker_project");
+});
+
+test("the active-owner query uses indexed keys independently of registry history", async () => {
+  const started = await acquireWorker(lane);
+  expect(started.grant).toBeDefined();
+  const db = new Database(path.join(directory, "state.sqlite"));
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS registry_rows (collection TEXT NOT NULL, row_key TEXT NOT NULL,
+      value_json TEXT NOT NULL, row_order INTEGER NOT NULL, PRIMARY KEY(collection, row_key));
+      WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<50000)
+      INSERT INTO registry_rows SELECT 'entries','old-'||n,'{"status":"dead"}',n FROM seq`);
+    const plan = db.query("EXPLAIN QUERY PLAN " + workerCandidatesSql)
+      .all(JSON.stringify([project]), "new", null, null) as { detail: string }[];
+    expect(plan.filter(step => step.detail.startsWith("SEARCH worker_active"))).toHaveLength(4);
+    expect(plan.some(step => step.detail.includes("worker_project"))).toBe(true);
+    expect(plan.some(step => step.detail.includes("registry_rows"))).toBe(false);
+    expect((await acquireWorker(helper)).hold?.running).toBe(1);
+    expect((await acquireWorker({ ...helper, project: "other" })).grant?.before).toBe(0);
+    setProjectWorkerLimit(project, 2, actor, null);
+    expect((await acquireWorker({ ...helper, owner: "other-helper" })).grant?.before).toBe(1);
+    expect(projectWorkerCounts().machine).toBe(3);
+  } finally { db.close(); }
+});

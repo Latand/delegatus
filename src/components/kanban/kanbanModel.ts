@@ -1,3 +1,4 @@
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { finishedWorkIndex } from "@/lib/attention/finishedWork";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
@@ -966,7 +967,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const working = members.filter((member) => member.working).length;
     /* Work in flight and when its newest part started: a working member's
        turn, or the attempt of a stage running in a lane that is not paused. */
-    const inFlight = summaries.flatMap((summary) => (summary.pipeline.state === "paused" ? [] : summary.chips
+    const inFlight = summaries.flatMap((summary) => (summary.pipeline.state === "paused" || waitingForWorker(summary.pipeline) ? [] : summary.chips
       .filter((chip) => IN_FLIGHT_STAGES.has(chip.state))
       .map((chip) => parseMs(latestAttempt(summary.pipeline, chip.stage.id)?.startedAt))));
     const workingSinceMs = working > 0 || inFlight.length > 0

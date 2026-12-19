@@ -1,0 +1,164 @@
+import { activeWorker, conversationWorker } from "@/lib/state/workerIdentity";
+import type { AgentRegistry, AgentRegistryEntry, RegistryConversation } from "@/lib/agent/registry";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { activeWorkers, acquireWorker, releaseWorker, rememberWorkerWait, workerWait } from "@/lib/state/workerSlots";
+import { processIdentityStatus } from "@/lib/processIdentity";
+import { workerWaitDetail } from "@/lib/state/workerPolicy";
+
+export class WorkerRecoveryHeld extends Error {
+  constructor() { super(workerWaitDetail); }
+}
+
+async function releaseExitedHost(registry: AgentRegistry, grant: string, conversation: RegistryConversation,
+  entry: AgentRegistryEntry, launchId: string | null) {
+  const { probePipelineStageHostTermination, workerTerminationProbe, pipelineStageHostTerminationSourceCurrent } = await import("@/lib/pipelines/hostTermination");
+  const proof = await workerTerminationProbe(grant, input =>
+    probePipelineStageHostTermination({ stageId: "worker", attempt: 1, paneId: null,
+      conversationId: conversation.id, launchId, agentPath: entry.artifactPath }, input, registry));
+  if (proof.terminated && proof.sourceRevision) await releaseWorker(grant, "verified-exit", () => {
+    const current = registry.hostEntry(entry.key);
+    return !!current && current.claimEpoch === entry.claimEpoch && !current.claimOwner
+      && current.structuredHostOperationId === entry.structuredHostOperationId
+      && pipelineStageHostTerminationSourceCurrent(proof.sourceRevision!, registry);
+  });
+}
+
+/** A terminal status alone cannot retire a worker. Probe the owning generation
+ * and its recorded tree, then compare the grant again under the state writer. */
+export async function reconcileWorkerHosts(registry: AgentRegistry) {
+  for (const worker of activeWorkers()) {
+    if (worker.kind !== "helper" || !worker.conversation || !worker.binding) continue;
+    const receipt = registry.spawnReceipt(worker.binding);
+    if (receipt && (receipt.state === "failed" || receipt.state === "conflicted") && !receipt.key
+      && !receipt.verifiedHost && !receipt.admissionOwner && (!receipt.hostSetupStartedAt || receipt.hostSetup?.cleanupConfirmed)) {
+      await releaseWorker(worker.grant_id, "no-dispatch", () => {
+        const latest = registry.spawnReceipt(receipt.launchId);
+        return !!latest && latest.state === receipt.state && !latest.key && !latest.verifiedHost && !latest.admissionOwner
+          && (!latest.hostSetupStartedAt || latest.hostSetup?.cleanupConfirmed === true);
+      });
+      continue;
+    }
+    const conversation = registry.conversation(worker.conversation as RegistryConversation["id"]);
+    const generation = conversation?.generations.at(-1);
+    if (!conversation || !generation) continue;
+    // Before publication the registry's latest generation is still the
+    // predecessor. Never use that evidence to release its successor.
+    const migration = conversation.migration;
+    const successor = migration?.operationId === worker.binding;
+    if (successor && migration?.phase !== "committed") continue;
+    const key = { engine: conversation.engine, sessionId: generation.id };
+    const entry = registry.structuredRecoveryFacts(key).entries[sessionKeyId(key)];
+    if (!entry || entry.artifactPath !== generation.path || entry.pendingAction || entry.claimOwner
+      || entry.pendingHostExits?.length || entry.status === "starting" || entry.status === "handoff"
+      || entry.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive") continue;
+    if (receipt && (!receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(key))) continue;
+    if (!receipt && !successor && worker.binding !== entry.structuredHostOperationId && worker.binding !== sessionKeyId(key)) continue;
+    await releaseExitedHost(registry, worker.grant_id, conversation, entry, receipt?.launchId ?? null);
+  }
+}
+
+async function coordinationRole(registry: AgentRegistry, conversation: RegistryConversation) {
+  const [{ activeOrchestratorSeats }, { productionDeputyPrincipal }] = await Promise.all([
+    import("@/lib/orchestrator/seats"), import("@/lib/orchestrator/deputies"),
+  ]);
+  const same = (id: string) => registry.canonicalConversationId(id as RegistryConversation["id"]) === conversation.id;
+  return activeOrchestratorSeats().some(seat => seat.conversationId && same(seat.conversationId))
+    || !!productionDeputyPrincipal(conversation.id);
+}
+
+/** Upgrade only. Remote execution has no local process to import at boot. */
+export async function adoptCloudWorkers(assertActive: () => void) {
+  const { selectControllerPipelines } = await import("@/lib/pipelines/store");
+  for (const lane of await selectControllerPipelines("legacy-cloud")) {
+    for (const run of lane.runs) for (const attempt of run.attempts) {
+      const cloud = attempt.cloud;
+      if (attempt.workerGrant || !cloud || cloud.fallback || cloud.phase === "completed" || cloud.failureConfirmed
+        || !cloud.taskId && (cloud.submissionAbandoned || cloud.phase !== "submitting" && !cloud.submissionUnresolved
+          && !(cloud.phase === "failed" && cloud.submissionUnresolved === undefined && (cloud.accountId || attempt.accountId)))) continue;
+      assertActive();
+      const result = await acquireWorker({ owner: "lane:" + lane.id, project: lane.project, directory: lane.repoDir,
+        generation: JSON.stringify([run.stageId, attempt.n, "cloud"]), kind: "cloud", readOnly: attempt.effectiveRole.access === "read-only",
+        dispatch: true, origin: "adoption" });
+      if (result.hold && result.hold.reason !== "predecessor") throw new WorkerRecoveryHeld();
+    }
+  }
+}
+
+/** For boot adoption a live process is imported even when the limit was
+ * lowered. A new process must reserve before the claim and again before exec. */
+export async function recoverWorker(registry: AgentRegistry, conversation: RegistryConversation | null,
+  entry: AgentRegistryEntry | null, operation?: string, reconnect = false, reservation?: "reserve" | { expected: string }) {
+  const generation = conversation?.generations.at(-1);
+  const key = entry?.key ?? (generation && conversation ? { engine: conversation.engine, sessionId: generation.id } : null);
+  if (!key) throw new WorkerRecoveryHeld();
+  const id = conversation?.id ?? sessionKeyId(key);
+  const prior = conversationWorker(id);
+  const memberships = conversation ? registry.conversationMemberships(conversation.id) : [];
+  const pipelineLinks = memberships.filter(member => member.kind === "pipeline");
+  const bound = entry?.structuredHostOperationId ?? prior?.binding;
+  const candidate = bound ? registry.spawnReceipt(bound) : null;
+  const receipt = candidate?.key && sessionKeyId(candidate.key) === sessionKeyId(key)
+    && candidate.conversationId === id ? candidate : null;
+  if (!prior && conversation && !receipt?.workerProject && !conversation.launcher && !pipelineLinks.length
+    && conversation.operatorOrigin && !conversation.delegationDepth
+    && !registry.structuredRecoveryFacts(key, { conversationId: conversation.id }).lineageEdges[conversation.id]) return null;
+  if (conversation && await coordinationRole(registry, conversation)) {
+    if (typeof reservation === "object") throw new WorkerRecoveryHeld();
+    return null;
+  }
+
+  const cwd = entry?.cwd ?? generation?.launchProfile.cwd;
+  let project = receipt?.workerProject ?? conversationProjectKey(conversation?.projectOwnership, generation?.launchProfile, { cwd });
+  let owner = "agent:" + id;
+  let token = operation ?? receipt?.launchId ?? entry?.structuredHostOperationId ?? sessionKeyId(key);
+  let kind: "helper" | "local" = "helper";
+  let readOnly = false;
+  if (pipelineLinks.length && conversation) {
+    const { findPipelineRecord } = await import("@/lib/pipelines/store");
+    for (const member of pipelineLinks) {
+      const lane = findPipelineRecord(member.containerId);
+      const attempt = lane?.runs.find(run => run.stageId === member.stageId)?.attempts.at(-1);
+      if (!lane || !attempt || lane.cursor?.stageId !== member.stageId || attempt.n !== member.round
+        || attempt.conversationId !== conversation.id || attempt.historical) continue;
+      kind = "local";
+      owner = "lane:" + lane.id;
+      token = JSON.stringify([member.stageId, attempt.n, kind]);
+      project = lane.project;
+      readOnly = attempt.effectiveRole.access === "read-only";
+      break;
+    }
+  }
+  const live = !!entry?.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive";
+  const binding = operation ?? receipt?.launchId ?? entry?.structuredHostOperationId ?? sessionKeyId(key);
+  if (prior && reconnect && live && (prior.binding === binding || prior.binding === sessionKeyId(key))) return prior.grant_id;
+  if (!project) throw new WorkerRecoveryHeld();
+  // A running lane can lose its native host without changing its cursor.
+  // Its ordinary terminal reaper will not run until the continuation finishes.
+  // Retire only the exact old launch after proving its whole tree exited.
+  if (reservation === "reserve" && operation === sessionKeyId(key) && conversation && generation && entry
+    && prior?.dispatched && prior.owner === owner && prior.binding && prior.binding !== binding
+    && prior.binding === entry.structuredHostOperationId && entry.artifactPath === generation.path
+    && !entry.claimOwner && !entry.pendingAction && !live && !entry.pendingHostExits?.length
+    && (entry.status === "dead" || entry.status === "unhosted")) {
+    await releaseExitedHost(registry, prior.grant_id, conversation, entry, prior.binding);
+  }
+  const wait = workerWait(owner, token);
+  const decision = await acquireWorker({ owner, project, directory: cwd, generation: token, binding, since: wait?.since,
+    expected: typeof reservation === "object" ? reservation.expected : undefined,
+    conversation: id, kind, readOnly, origin: reconnect && live ? "adoption" : "recovery", dispatch: reconnect && live || reservation !== "reserve" });
+  if (wait || decision.hold) await rememberWorkerWait(owner, token, decision.hold);
+  if (decision.hold) throw new WorkerRecoveryHeld();
+  return decision.grant.id;
+}
+
+export async function releaseUnclaimedWorker(grant: string | null) {
+  const row = grant && activeWorker(grant);
+  if (grant && row && row.kind === "helper" && !row.dispatched) {
+    await releaseWorker(grant, "unstarted");
+  }
+}
+
+export function assertWorkerCurrent(grant: string | null) {
+  if (grant && !activeWorker(grant)) throw new WorkerRecoveryHeld();
+}

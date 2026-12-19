@@ -28,6 +28,7 @@ import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
  * the driver is `conversationWindow.browser.test.tsx`.
  */
 
+import { LaunchChips } from "./LaunchChips";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -160,6 +161,7 @@ export type ConversationWindowCase =
   | "image-viewers"
   | "own-message-steps"
   | "payload-notice"
+  | "worker-slot"
   | "memory-cap"
   | "member-accounts"
   | "mcp-calls";
@@ -2498,7 +2500,19 @@ const requested = (params.get("case") as ConversationWindowCase | null) ?? "rece
 /* The lifecycle case mounts the production window itself — the feed, the
    composer and a fake host behind them — so it takes over the root rather than
    rendering one arranged frame. */
-if (root && requested === "memory-cap") {
+if (root && requested === "worker-slot") {
+  function WaitingLaunch() {
+    const [waiting, setWaiting] = useState(true);
+    return <main className="bg-canvas p-3 text-primary" data-evidence-case="worker-slot">
+      <LaunchChips launch={{ launchId: "example", clientAttemptId: null, accountId: null,
+        state: waiting ? "starting" : "binding", initialMessage: "pending", retrySafe: false, error: null,
+        ...(waiting ? { workerHold: { kind: "worker", reason: "capacity", running: 1, limit: 1,
+          since: "2026-07-01T10:00:00Z", retryAfter: "2026-07-01T10:00:05Z" } as const } : {}) }} />
+      <button onClick={() => setWaiting(false)}>{params.get("lang") === "uk" ? "Звільнити місце" : "Release slot"}</button>
+    </main>;
+  }
+  createRoot(root).render(<WaitingLaunch />);
+} else if (root && requested === "memory-cap") {
   const role = { roleId: "builder", engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null };
   const stage = { id: "build", kind: "run", next: null, prompt: "Implement the scoped memory cap.", effectiveRole: role };
   const unenforced = params.get("mode") === "unenforced";

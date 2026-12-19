@@ -1,5 +1,6 @@
 "use client";
 
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { roleNameById } from "@/components/builderCopy";
@@ -52,7 +53,7 @@ const LIVE_CHIP_STATES = new Set<StageChipState>(["running", "reviewing", "commi
 /** Keep real agent work visible when only another lane is queued. */
 export function cardWaitsForCpu(pipelines: readonly KanbanPipeline[], working: number): boolean {
   const active = pipelines.filter(({ pipeline }) => pipeline.state === "running" || pipeline.state === "provisioning");
-  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!parseCpuQueueDetail(pipeline.stateDetail));
+  return working === 0 && active.length > 0 && active.every(({ pipeline }) => waitingForWorker(pipeline) || !!parseCpuQueueDetail(pipeline.stateDetail));
 }
 
 /** How many findings of the card's ranked list it shows before counting. */
@@ -146,6 +147,7 @@ export function GraphEditLine({ edit }: { edit: PipelineGraphEdit }) {
 
 export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
   const { pipeline, chips } = summary;
+  if (waitingForWorker(pipeline)) return t("kanban.progress.worker");
   if (currentProviderWait(pipeline)) return pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
   const cpuWait = parseCpuQueueDetail(pipeline.stateDetail);
   if (cpuWait) return t(cpuWait.stalled ? "kanban.progress.cpuQueueStalled" : cpuWait.heldBy === "pressure" ? "kanban.progress.cpuPressure" : "kanban.progress.cpuQueue", { position: cpuWait.position, ordinal: ordinal(cpuWait.position), minutes: cpuWait.minutes, priority: t(`kanban.priority.${cpuWait.priority ?? "normal"}`) });

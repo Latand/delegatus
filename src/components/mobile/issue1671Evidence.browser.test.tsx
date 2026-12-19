@@ -17147,6 +17147,19 @@ describe("a closed conversation does not come back through Forward or a reload o
   }, 240_000);
 });
 
+browserTest("worker slot wait is readable in a helper conversation and clears on admission", async () => {
+  const { captureWorkerLaunchWait } = await import("@/components/kanban/issue1695BrowserHarness");
+  const sockets = ownedBrowserSocketEnvironment();
+  try {
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN,
+      env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      expect(await captureWorkerLaunchWait(browser, path.join(process.env.LLV_EVIDENCE_DIR!, "launch-4"),
+        [390])).toBe(4);
+    } finally { await browser.close(); }
+  } finally { sockets.close(); }
+}, 120_000);
+
 /* #5088: the phone answers a lane's question on the task screen, under the stage
    that asked it, over the same `resolve-decision` the seat's tool sends. A stale
    revision is refused with a refresh; the accepted answer then says it waits for

@@ -1,6 +1,6 @@
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -34,6 +34,15 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-engine-"));
+const fixtureState = process.env.LLV_STATE_DIR;
+afterEach(async () => {
+  // The fake host and its launch sequence are scoped to a single test.
+  if (process.env.LLV_STATE_DIR !== fixtureState) return;
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const owner of activeWorkers()) {
+    if (owner.owner.startsWith("lane:")) await releaseWorker(owner.grant_id, "verified-exit");
+  }
+});
 seedForgeCommitAccount();
 const engineModule = await import("./engine");
 // Native Git and reserved-host fixtures model their forge separately;

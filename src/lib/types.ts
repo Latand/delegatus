@@ -47,6 +47,7 @@ export function epochSecondsFromMs(ms: number): EpochSeconds {
 }
 
 export interface StructuredSpawnCardState {
+  workerHold?: import("./state/workerPolicy").WorkerHold;
   memoryCap?: import("@/lib/runtime/agentMemoryConfig").AgentMemoryCap;
   launchId: string;
   clientAttemptId: string | null;

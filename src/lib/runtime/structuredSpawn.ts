@@ -1,3 +1,6 @@
+import { reconcileWorkerHosts } from "./workerCustody";
+import { admitQueuedWorker, assertWorkerDestination } from "@/lib/agent/workerAdmission";
+import { activeWorker } from "@/lib/state/workerIdentity";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
@@ -52,7 +55,7 @@ import { forEachStartupBatch } from "./startupWork";
 import { readRuntimeSnapshot } from "./snapshotReads";
 import { registryKeysMatchingBounded, registryRowsMatching, type RowCollection } from "@/lib/agent/sqliteRegistryStore";
 import { yieldToRuntime } from "@/lib/cooperative";
-import type { SpawnResponse } from "@/lib/agent/spawnResponse";
+import { spawnResponseForReceipt, type SpawnResponse } from "@/lib/agent/spawnResponse";
 import { prepareManagedClaudeSpawnHome, viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { statePath } from "@/lib/configDir";
@@ -1149,6 +1152,25 @@ export const STALE_STRUCTURED_SPAWN_ACTUATION_CAP = 50;
 // A position in the active outbox, never a cache of terminal launch history.
 // One registry owns one cursor; restarting safely starts from the first page.
 const terminalSpawnOperationCursors = new WeakMap<AgentRegistry, number>();
+const spawnWaitCursors = new WeakMap<AgentRegistry, string>();
+
+// A page full of due waits in one project must leave other projects a turn.
+// The cursor is only a scheduling hint. Each pass still claims a durable receipt.
+function* openSpawnPage(registry: AgentRegistry, paged: boolean) {
+  const after = spawnWaitCursors.get(registry);
+  spawnWaitCursors.delete(registry);
+  if (paged) {
+    yield* registry.reaperOpenSpawnReceipts(after);
+    if (after) for (const receipt of registry.reaperOpenSpawnReceipts()) {
+      if (receipt.launchId > after) break;
+      yield receipt;
+    }
+  } else {
+    const receipts = registry.openSpawnReceipts();
+    const start = after ? receipts.findIndex(item => item.launchId === after) + 1 : 0;
+    for (let i = 0; i < receipts.length; i++) yield receipts[(start + i) % receipts.length]!;
+  }
+}
 
 function queuedPinnedSpawnForReceipt(receipt: SpawnReceipt): NonNullable<SpawnReceipt["queuedPinnedSpawn"]> | null {
   const queued = receipt.queuedPinnedSpawn;
@@ -1341,10 +1363,23 @@ async function actuateQueuedPinnedSpawn(
       throw new Error(supervisedRuntimeHostUnavailableReason("structured spawn runtime host"));
     }
     assertActive();
+    if (admissionClaim.receipt.workerProject) {
+      try {
+        assertMemberLaunchAllowed(admissionClaim.receipt);
+        assertWorkerDestination(admissionClaim.receipt);
+        assertProactiveTaskExecution([...(receipt.failureReporting?.taskIds ?? []),
+          ...proactiveConversationTaskIds([receipt.conversationId, receipt.parentConversationId], registry)]);
+      } catch (error) {
+        return failQueuedPinnedSpawn(registry, admissionClaim.receipt, structuredSpawnFailureReason(error));
+      }
+    }
+    const admitted = await admitQueuedWorker(registry, admissionClaim.receipt, currentTime);
+    if (admitted.workerHold || admitted.workerProject && !admitted.admissionOwner) return admitted;
+    assertActive();
     response = await (options.spawnStructuredConversation ?? spawnStructuredConversation)({
       engine: receipt.engine,
-      receipt: admissionClaim.receipt,
-      spec: claimedQueue.spec,
+      receipt: admitted,
+      spec: admitted.queuedPinnedSpawn?.spec ?? claimedQueue.spec,
       account,
       ["prompt"]: claimedQueue.prompt,
       imageRefs: claimedQueue.imageRefs,
@@ -1720,6 +1755,8 @@ export async function terminalizeStaleStructuredSpawns(
   const timeoutMs = options.timeoutMs ?? STALE_STRUCTURED_SPAWN_TIMEOUT_MS;
   const actuationCap = options.actuationCap ?? STALE_STRUCTURED_SPAWN_ACTUATION_CAP;
   const reconcile = options.reconcile ?? reconcileStructuredSpawnReplay;
+  await reconcileWorkerHosts(registry);
+  assertActive();
   const deferred = await registry.reconcileDeferredSetupFailures(actuationCap, assertActive);
   assertActive();
   if (options.repairFailures !== false) {
@@ -1791,7 +1828,7 @@ export async function terminalizeStaleStructuredSpawns(
     options.signal?.throwIfAborted();
     return registry.terminalizeAbandonedSpawnEntries({ now: now(), timeoutMs, limit: actuationCap, paged: options.pageRegistry });
   });
-  const openReceipts = options.pageRegistry ? registry.reaperOpenSpawnReceipts() : registry.openSpawnReceipts();
+  const openReceipts = openSpawnPage(registry, !!options.pageRegistry);
   const terminalized = deferred.terminalized;
   const recovered: string[] = [];
   let examined = deferred.examined;
@@ -1805,6 +1842,7 @@ export async function terminalizeStaleStructuredSpawns(
       if (Date.parse(queued.retryAt) > now()) continue;
       if (receipt.transport === "structured" && !client) continue;
       examined += 1;
+      if (receipt.workerProject) spawnWaitCursors.set(registry, receipt.launchId);
       try {
         const supersededReason = supersededQueuedSpawnReason(registry.spawnRecoverySnapshot([receipt.launchId]), receipt);
         const recoveredReceipt = supersededReason
@@ -3283,8 +3321,8 @@ export async function recoverStagedStructuredLaunch(
     // Foreground setup owns this launch until it explicitly hands recovery
     // back. A different live process cannot race its publication or send.
     if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead") return receipt;
-    const memberships = registry.readOnlySnapshot().memberships[registry.canonicalConversationId(receipt.conversationId)] ?? [];
-    const pipelineMember = memberships.some((membership) => membership.kind === "pipeline");
+    const memberships = registry.conversationMemberships(registry.canonicalConversationId(receipt.conversationId));
+    const pipelineMember = !receipt.workerProject && memberships.some((membership) => membership.kind === "pipeline");
     /* Before the gates below: a launch that no process can advance is exactly
        the one that must end, whoever holds its host (#2028). */
     const unadvanceable = unadvanceableStagedLaunch(receipt, recovery, pipelineMember, now());
@@ -3374,7 +3412,13 @@ export async function recoverStagedStructuredLaunch(
     const publicationDeadline = recovery.startedAt + (receipt.purpose === "resume-successor"
       ? RESUME_PUBLICATION_BOUND_MS : STAGED_RECOVERY_BUDGET_MS);
     const deadlineExpired = () => now() >= publicationDeadline;
-    const canPublishOrDispatch = () => !deadlineExpired() && current();
+    const canPublishOrDispatch = () => {
+      if (deadlineExpired() || !current()) return false;
+      if (!receipt.workerProject) return true;
+      assertWorkerDestination(receipt);
+      const worker = receipt.workerGrant && activeWorker(receipt.workerGrant.id);
+      return !!worker?.dispatched && worker.binding === receipt.launchId && worker.conversation === receipt.conversationId;
+    };
     const persist = async (value: StagedLaunchRecovery) => {
       // Compare the recovery record and writer inside the transaction: another
       // observer's uncertainty or a replacement writer must win over this read.
@@ -3628,6 +3672,13 @@ export async function spawnStructuredConversation(
   const admissionRetry = { now, ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}) };
   const operationId = input.receipt.launchId;
   const foregroundAdmissionOwner = input.receipt.admissionOwner;
+  const assertWorkerDispatch = () => {
+    if (!input.receipt.workerProject) return;
+    assertWorkerDestination(input.receipt);
+    const worker = input.receipt.workerGrant && activeWorker(input.receipt.workerGrant.id);
+    if (!worker?.dispatched || worker.binding !== operationId || worker.conversation !== input.receipt.conversationId)
+      throw new Error("worker grant is no longer current");
+  };
   const resumeSessionId = structuredResumeSessionId(input);
   const resumeKey = resumeSessionId ? sessionKey(input.engine, resumeSessionId) : null;
   const resumeIdentity = resumeIdentityForReceipt(input.registry, input.receipt);
@@ -3790,6 +3841,16 @@ export async function spawnStructuredConversation(
       assertAdmissionCurrent();
       await input.authorize?.();
       assertAdmissionCurrent();
+      // The foreground request can have waited in the deferred executor.
+      // A revoked reservation must not create even a runtime operation.
+      if (input.receipt.workerProject) {
+        const current = await admitQueuedWorker(input.registry, input.receipt, now());
+        input = { ...input, receipt: current };
+        if (current.workerHold || !current.admissionOwner) return;
+        await input.authorize?.();
+        assertAdmissionCurrent();
+        assertWorkerDestination(current);
+      }
       return input.client.command({
         kind: "spawn",
         operationId,
@@ -3807,6 +3868,8 @@ export async function spawnStructuredConversation(
       });
     }, { ...admissionRetry, ...(admissionDeadline !== null
       ? { deadlineMs: Math.min(input.admissionRetryMs ?? ADMISSION_RETRY_DEADLINE_MS, Math.max(0, admissionDeadline - now())) } : {}) });
+    if (input.receipt.workerProject && (input.receipt.workerHold || !input.receipt.admissionOwner))
+      return spawnResponseForReceipt(input.receipt);
     runtimeAdmitted = true;
     input = admittedStructuredLaunchInput(input);
     assertResumeSurvivorsRetired();
@@ -3834,6 +3897,13 @@ export async function spawnStructuredConversation(
         return attempt();
       }
     };
+    if (input.receipt.workerProject) {
+      const current = await admitQueuedWorker(input.registry, input.receipt, now(), true);
+      if (current.workerHold || !current.admissionOwner) return spawnResponseForReceipt(current);
+      input = { ...input, receipt: current };
+      assertAdmissionCurrent();
+      await input.authorize?.();
+    }
     const capability = await writeBeforeHost("registry.rotateSpawnCapabilityForReceipt", () =>
       input.registry.rotateSpawnCapabilityForReceipt(operationId));
     await writeBeforeHost("registry.setReceiptViewerMcpTransport", () =>
@@ -3879,6 +3949,7 @@ export async function spawnStructuredConversation(
             assertAdmissionCurrent();
             await input.authorize?.();
             assertAdmissionCurrent();
+            assertWorkerDispatch();
           }
           if ((!native && (durableSetupTimedOut || now() >= durableSetupDeadline
             || admissionDeadline !== null && now() >= admissionDeadline))
@@ -3921,7 +3992,10 @@ export async function spawnStructuredConversation(
     let setupWaiter: ProcessIdentity | undefined;
     const setupCustody = foregroundAdmissionOwner
       ? { enabled: () => setupCustodyActive,
-        beforeExec: () => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner),
+        beforeExec: () => {
+          assertWorkerDispatch();
+          return input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner);
+        },
         beforeExecOffLoop: () => writeSetupCustodyOffLoop(),
         record: (native: ProcessIdentity) => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner, native),
         recordOffLoop: async (native: ProcessIdentity, unit?: string | null) => {
@@ -3949,6 +4023,11 @@ export async function spawnStructuredConversation(
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
+    if (input.receipt.workerProject) {
+      await input.authorize?.();
+      assertAdmissionCurrent();
+      assertWorkerDispatch();
+    }
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
       ? dependencies.startHost(input, capability, mcpInitializeDeadline)
       : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));

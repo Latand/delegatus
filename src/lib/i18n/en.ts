@@ -6032,6 +6032,7 @@ export const en = {
   "kanban.progress.needs": "{stage} needs you",
   "kanban.progress.live": "{stage} {state}",
   "kanban.progress.cpuQueue": "Waiting for the CPU queue · {ordinal} · waited {minutes} min · {priority}",
+  "kanban.progress.worker": "Waiting for a worker slot",
   "kanban.progress.cpuPressure": "Held by CPU pressure · {ordinal} in the CPU queue · waited {minutes} min · {priority}",
   "kanban.progress.cpuQueueStalled": "CPU queue is stalled · {ordinal} · nothing started for {minutes} min · {priority}",
   "kanban.progress.failed": "{stage} failed · parked",

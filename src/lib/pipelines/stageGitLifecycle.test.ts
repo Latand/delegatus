@@ -17,12 +17,28 @@ test("a fresh controller database indexes terminal stage Git bindings on first s
     installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
     const candidates = () => db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='stage-git-retirement'").all();
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
-    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 2 });
-    installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
+    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 3 });
+    expect(installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!)).toBe(false);
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
 
     db.run("UPDATE state_rows SET value_json=?", [JSON.stringify({ state: "running", runs: [] })]);
     expect(candidates()).toEqual([]);
+  } finally { db.close(); }
+});
+
+test("upgrading the controller wakes completed lanes with a pending worker retry", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec("CREATE TABLE state_rows(collection TEXT, row_key TEXT, value_json TEXT, row_order INTEGER)");
+    db.exec("CREATE TABLE pipeline_controller_work_meta(version INTEGER); INSERT INTO pipeline_controller_work_meta VALUES (2)");
+    db.run("INSERT INTO state_rows VALUES ('pipelines','waiting',?,1)", [JSON.stringify({
+      state: "completed", workerRetry: { request: { action: "retry-stage" } }, runs: [],
+    })]);
+    expect(installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!)).toBe(true);
+    const retries = () => db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='remote'").all();
+    expect(retries()).toEqual([{ row_key: "waiting" }]);
+    db.run("UPDATE state_rows SET value_json=?", [JSON.stringify({ state: "completed", runs: [] })]);
+    expect(retries()).toEqual([]);
   } finally { db.close(); }
 });
 
