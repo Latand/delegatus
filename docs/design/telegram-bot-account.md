@@ -584,11 +584,11 @@ string unchanged. That is the one visible change to the personal side.
   modal.
 - **Chats list:** one compact row per chat: the title, a type chip and the
   "Agents may post" switch, under a list header that names the switch column.
-  Turning the switch on adopts the suggested alias when the chat has none, so
-  it is one tap. The alias field appears only once posting is on, prefilled,
-  to rename; a chat whose title yields no suggestion shows the field while
-  off and says an alias is needed. The switch carries whatever the field
-  holds, and pressing it never lets the field's own save on blur race it. A
+  Turning the switch on is one tap for every chat, and no surface asks for an
+  alias. The server keeps the chat's alias, or assigns one when it has none:
+  the title's slug, else `chat-<last six digits of the id>`, numbered while
+  another chat holds it, the same rule `add` uses. Agent tools name the chat
+  by that alias; the chat page shows it only among its Details lines. A
   visibility line appears only when a group differs from the bot-wide state,
   with its reason ("Sees all messages: admin here", or "re-add the bot to
   apply"). The last post time and the posting conversation's title follow
@@ -716,10 +716,10 @@ and replays scripted answers, with no network and a temp `LLV_STATE_DIR`:
   the input carries no value attribute; a title with no suggestion shows the
   field; a visibility line only where a group differs.
 - `TelegramBot.dom.test.tsx`: the switch in a mounted section. One tap allows
-  an unaliased chat under its suggested alias; an alias typed into a chat that
-  suggests none, then the switch, is one save; a rename of an allowed chat
-  then switching it off is one save carrying both (red when the switch's
-  pointerdown guard is removed).
+  any chat, including one whose title yields no alias, in one save with no
+  alias field on the page; switching an allowed chat off keeps its alias.
+  `service.test.ts` proves the server assigns the title slug or the
+  `chat-<id tail>` alias, numbered on a collision.
 
 Verification before the PR:
 

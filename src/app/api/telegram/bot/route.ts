@@ -15,9 +15,9 @@ export const dynamic = "force-dynamic";
 /**
  * The operator's surface for the Telegram bot account
  * (`docs/design/telegram-bot-account.md`, Decision 7). GET is the panel's
- * status; POST is `connect {token}`, `refresh`, `chat {chatId, alias,
- * postAllowed}`, `intake {chatId, enabled}` (store what a paired clone sees
- * in that group), `add {chat, alias?}`, `test {chat}`, `documents {roots}`
+ * status; POST is `connect {token}`, `refresh`, `chat {chatId, alias?,
+ * postAllowed}` (a chat allowed without an alias gets one assigned),
+ * `add {chat, alias?}`, `test {chat}`, `documents {roots}`
  * (where `telegram_bot_send_document` may read files; an empty list returns
  * to the default) and `remove`. `add`
  * allows a chat named by its id or @username, verified with `getChat`, so a
@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
   if (rejected) return rejected;
   const authority = requireOperatorAuthority(req);
   if (!authority.ok) return NextResponse.json({ error: authority.error, code: "operator_only" }, { status: authority.status });
-  let body: { action?: unknown; token?: unknown; chatId?: unknown; chat?: unknown; alias?: unknown; postAllowed?: unknown; enabled?: unknown; bot?: unknown; roots?: unknown };
+  let body: { action?: unknown; token?: unknown; chatId?: unknown; chat?: unknown; alias?: unknown; postAllowed?: unknown; bot?: unknown; roots?: unknown };
   try { body = await req.json() as typeof body; } catch { return NextResponse.json({ error: "Invalid JSON", code: "invalid_json" }, { status: 400 }); }
   const service = telegramBotService();
   try {
@@ -74,8 +74,6 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ bot: withReportDestinations(await service.refresh()) });
       case "chat":
         return NextResponse.json({ bot: withReportDestinations(service.setChat(body.chatId, body.alias, body.postAllowed)) });
-      case "intake":
-        return NextResponse.json({ bot: withReportDestinations(await service.setGroupIntake(body.chatId, body.enabled)) });
       case "add": {
         const added = await service.addChat(body.chat, body.alias);
         return NextResponse.json({ bot: withReportDestinations(added.status), added: { chat: added.chat, chatId: added.chatId } });

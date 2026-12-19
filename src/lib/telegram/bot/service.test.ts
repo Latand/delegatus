@@ -1625,38 +1625,41 @@ test("documents, photos and each album item carry native caption entities", asyn
   ]);
 });
 
-/* ---- group intake through a paired clone ---------------------------------- */
+/* ---- posting without an alias -------------------------------------------- */
 
-test("the group intake switch turns on only for a group the paired owner belongs to, and always turns off", async () => {
-  const asked: string[] = [];
-  let wakes = 0;
-  let membership: "member" | "not_member" | "unavailable" = "not_member";
-  service = newService({ ownerGroupMembership: async (chatId) => { asked.push(chatId); return membership; }, wakeGroupIntake: () => { wakes++; } });
-  const PERSON = { id: SENDER.id, type: "private", first_name: "Person" };
-  await connectWithChats([joined(TEAM, 1), said(PERSON, 2, 5)]);
-  const team = String(TEAM.id);
-  const intakeOf = (status: Awaited<ReturnType<typeof service.setGroupIntake>>, chatId: string) => status.chats.find((chat) => chat.chatId === chatId)?.intake;
+test("allowing a chat with no alias assigns one: the title's slug, else chat-<id tail>, numbered while taken; an alias already set stays", async () => {
+  /* Two Cyrillic-only titles whose ids end in the same six digits. */
+  const RELEASE = { id: -1000000000404, type: "supergroup", title: "Реліз" };
+  const RELEASE_TWO = { id: -1000001000404, type: "supergroup", title: "Реліз два" };
+  await connectWithChats([joined(TEAM, 1), joined(RELEASE, 2), joined(RELEASE_TWO, 3), joined(LOUNGE, 4)]);
+  const chatOf = (status: ReturnType<typeof service.status>, id: number) => status.chats.find((chat) => chat.chatId === String(id));
 
-  expect((await refusal(() => service.setGroupIntake(String(PERSON.id), true))).code).toBe("intake_not_owner_group");
-  expect((await refusal(() => service.setGroupIntake("-1000000000999", true))).code).toBe("chat_unknown");
-  expect(asked).toEqual([]);
-  expect(service.status().chats.find((chat) => chat.chatId === String(PERSON.id))?.intake).toBeUndefined();
-  expect(intakeOf(service.status(), team)).toEqual({ enabled: false, lastReadAt: null, reason: null });
+  expect(chatOf(service.setChat(String(RELEASE.id), "", true), RELEASE.id)).toMatchObject({ alias: "chat-000404", postAllowed: true });
+  /* An API caller that sends no alias at all behaves the same. */
+  expect(chatOf(service.setChat(String(RELEASE_TWO.id), undefined, true), RELEASE_TWO.id)).toMatchObject({ alias: "chat-000404-2", postAllowed: true });
+  expect(chatOf(service.setChat(String(TEAM.id), "", true), TEAM.id)).toMatchObject({ alias: "team-reports", postAllowed: true });
+  /* The alias is how agent tools name the chat. */
+  expect(service.knownChatId("chat-000404")).toBe(String(RELEASE.id));
+  expect(service.knownChatId("chat-000404-2")).toBe(String(RELEASE_TWO.id));
 
-  expect((await refusal(() => service.setGroupIntake(team, true))).code).toBe("intake_not_owner_group");
-  membership = "unavailable";
-  expect((await refusal(() => service.setGroupIntake(team, true))).code).toBe("intake_unavailable");
-  expect(intakeOf(service.status(), team)?.enabled).toBe(false);
-  expect(wakes).toBe(0);
+  /* Off keeps the alias the switch sends back; on again keeps it, however the title reads now. */
+  expect(chatOf(service.setChat(String(TEAM.id), "team-reports", false), TEAM.id)).toMatchObject({ alias: "team-reports", postAllowed: false });
+  expect(chatOf(service.setChat(String(TEAM.id), "", true), TEAM.id)).toMatchObject({ alias: "team-reports", postAllowed: true });
+  /* An alias the caller names is still the one stored, and its refusals stand. */
+  expect(chatOf(service.setChat(String(LOUNGE.id), "design-lounge", true), LOUNGE.id)).toMatchObject({ alias: "design-lounge", postAllowed: true });
+  expect((await refusal(() => service.setChat(String(LOUNGE.id), "team-reports", true))).code).toBe("alias_taken");
+  expect((await refusal(() => service.setChat(String(LOUNGE.id), "12345", true))).code).toBe("alias_invalid");
+  expect((await refusal(() => service.setChat("-1000000000999", "", true))).code).toBe("chat_unknown");
+  expect(chatOf(service.status(), LOUNGE.id)).toMatchObject({ alias: "design-lounge", postAllowed: true });
+});
 
-  membership = "member";
-  expect(intakeOf(await service.setGroupIntake(team, true), team)).toEqual({ enabled: true, lastReadAt: null, reason: null });
-  expect(asked).toEqual([team, team, team]);
-  expect(wakes).toBe(1);
-
-  /* Off asks nothing, whatever Celestia would answer now. */
-  membership = "unavailable";
-  expect(intakeOf(await service.setGroupIntake(team, false), team)?.enabled).toBe(false);
-  expect(asked).toHaveLength(3);
-  expect(wakes).toBe(2);
+test("a chat whose title slug another chat already holds gets the slug numbered", async () => {
+  const TEAM_COPY = { id: -1000000000909, type: "supergroup", title: "Team Reports" };
+  await connectWithChats([joined(TEAM, 1), joined(TEAM_COPY, 2)]);
+  service.setChat(String(TEAM.id), "", true);
+  const status = service.setChat(String(TEAM_COPY.id), "", true);
+  expect(status.chats.map(({ chatId, alias, postAllowed }) => ({ chatId, alias, postAllowed }))).toEqual(expect.arrayContaining([
+    { chatId: String(TEAM.id), alias: "team-reports", postAllowed: true },
+    { chatId: String(TEAM_COPY.id), alias: "team-reports-2", postAllowed: true },
+  ]));
 });
