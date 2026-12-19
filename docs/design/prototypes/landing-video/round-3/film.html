@@ -17,7 +17,7 @@
       <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
   </header>
   <main id="main">
-    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Give the Orchestrator a task. Builders write code and Reviewers catch bugs, while new Builders start with lessons from past work.</p></div>
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Hand the Orchestrator a task and agents build and review it. When one gets something wrong, it saves the lesson, and the next agent in that role starts with it.</p></div>
       <figure class="cinema">
         <div class="screen">
           <video playsinline preload="none" aria-label="Delegatus short film" src="media/film-en.mp4"></video>
@@ -64,7 +64,7 @@
         <li><button type="button" data-start="11.167">Split work on the Board</button></li>
         <li><button type="button" data-start="21.483">You make a decision</button></li>
         <li><button type="button" data-start="36.567">Build and review</button></li>
-        <li><button type="button" data-start="57.067">Following up on stalled work</button></li>
+        <li><button type="button" data-start="57.067">Nobody has to chase the report</button></li>
         <li><button type="button" data-start="68.583">Verified report and merge</button></li>
         <li><button type="button" data-start="80.75">Lessons saved for next time</button></li>
       </ol>
@@ -73,19 +73,19 @@
       <h2>What you stop doing by hand</h2>
       <article>
         <h3>Agents clear routine merge conflicts for you</h3>
-        <p>Skip manual conflict chores whenever main moves ahead. Turn on auto-merge so agents update ready pull requests and send conflict fixes to a separate Reviewer, with optional batching if your project adds that procedure.</p>
+        <p>When main moves ahead, agents bring your ready pull requests up to date, and a separate Reviewer checks each conflict fix before it merges. Turn on auto-merge once and stop updating branches by hand.</p>
       </article>
       <article>
-        <h3>Fresh Reviewers guard your main branch</h3>
-        <p>Keep stray pushes out of main. Auto-merge lands the approved commit and halts on any unexpected change, while Delegatus starts a fresh Reviewer each round and lets you assign Codex to check Claude’s code.</p>
+        <h3>A new Reviewer checks every round</h3>
+        <p>Each round goes to a Reviewer who hasn’t seen the code, and you can have Codex check what Claude wrote. Auto-merge ships only the commit that passed review and stops if anything else lands on the branch.</p>
       </article>
       <article>
         <h3>Agents keep working while you step away</h3>
-        <p>Quit babysitting stuck runs because Delegatus resumes interrupted stages after restarts and usage limits. While the service runs, the Tick checks open work with no model calls and wakes the Orchestrator only when a task needs attention.</p>
+        <p>If your machine restarts or an account hits its usage limit, Delegatus picks the work back up by itself. The Tick watches open tasks without spending tokens and wakes the Orchestrator only when one needs attention.</p>
       </article>
       <article>
-        <h3>Saved lessons stay short and current</h3>
-        <p>Give a correction once, and each working role keeps its own lessons while Reviewers stay clean. When duplicate lessons pile up, the Curator merges them into one rule and retires rules that no longer fit your code.</p>
+        <h3>Agents remember what you corrected</h3>
+        <p>When you or a Reviewer catch a mistake, the agent saves a rule for its role. The Curator merges repeats and retires rules your code has outgrown.</p>
       </article>
       <details>
         <summary>Compare with Claude Code</summary>
@@ -96,14 +96,14 @@
         </div>
         <div class="sources">
           <h3>After you close the tab</h3>
-          <p><strong>Delegatus</strong> Agents keep working after you close the tab while Delegatus runs.</p>
+          <p><strong>Delegatus</strong> Close the browser mid-run: Delegatus stays running, with nothing to relaunch.</p>
           <p><a href="https://code.claude.com/docs/en/workflows#resume-after-you-leave-the-session">Claude Code dynamic workflows</a> Leave the session mid-run and you relaunch the workflow yourself.</p>
         </div>
       </details>
     </section>
     <section class="interface" id="board">
       <div class="wrap">
-        <div class="section-head"><h2>See where you’re needed</h2><p>Open the Board to track live agent runs on one screen. Tasks waiting on a decision or outside reply sit in their own column.</p></div>
+        <div class="section-head"><h2>See where you’re needed</h2><p>One screen shows what every agent is doing, and anything waiting on you gets its own column.</p></div>
         <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Project Board with active refund tasks in progress and invoice migration waiting on finance in the Waiting column.">
       </div>
     </section>
