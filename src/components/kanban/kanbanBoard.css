@@ -719,6 +719,13 @@
   font-size: var(--text-caption); font-weight: 700; line-height: 1; color: var(--color-warning);
 }
 .pnext.wide { height: 18px; color: var(--color-secondary); }
+/* The card pill's compact form carries the next model's glyph after the arrow,
+   at the 14 px every model glyph is drawn for (docs/design/model-glyphs.md), and
+   a model with no glyph draws its engine mark at the same size. The pill takes
+   the wide form's 18 px so the mark clears the dashed border inside a 22 px
+   stage pill. */
+.pnext.marked { height: 18px; gap: 3px; padding: 0 4px 0 3px; }
+.pnext-arrow { width: 10px; height: 10px; flex-shrink: 0; }
 .pnext .nvals { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .pnext.wide .imodel, .pnext.wide .ieffort { color: var(--color-secondary); }
 /* The circled number: one meaning in the Viewer — how many times it fired.
@@ -2135,6 +2142,8 @@
 .card-state-words:not(.motion) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 /* The bar takes 43px of the line: on a narrow column a sentence that fit two lines without it gets a third, so its reason is not cut. */
 .card-state:has(> .task-progress) .card-state-words:not(.motion) { -webkit-line-clamp: 3; line-clamp: 3; }
+/* The check names appear only here, so let them wrap in a narrow column. */
+.card-state .card-state-words[data-check-lane] { display: block; overflow-wrap: anywhere; }
 .card-state-age { color: var(--color-muted); white-space: nowrap; }
 .card-state[data-card-state="you"] .card-state-words { color: var(--color-primary); font-weight: 600; }
 .card-state-toggle { display: flex; flex: 1; min-width: 0; text-align: left; color: inherit; border-radius: 4px; padding: 0 2px; margin: 0 -2px; }

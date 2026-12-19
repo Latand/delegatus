@@ -6,11 +6,12 @@ import type { ReactNode } from "react";
 
 import { classifyArtifact } from "@/lib/artifact/classify";
 
-import { artifactContentUrl, artifactMetaUrl } from "@/components/preview/artifactResource";
+import { artifactContentUrl, artifactMetaUrl, type FileGrant } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
 import { resolveLink, resolveRelative, type FileLinkTarget } from "@/lib/artifact/linkTarget";
 
 import { CopyButton, copyText } from "./CopyButton";
+import { useFileGrant } from "./fileGrant";
 import { useHighlighted } from "./highlight";
 import { MaterialSourceLine } from "@/components/preview/MaterialSourceLine";
 import { Lightbox, ReportMention, usePictureUrl, useThumbnail } from "./Lightbox";
@@ -146,11 +147,12 @@ function viewerHosts(): string[] {
     travels to the preview with the spelling, so the preview never re-reads
     the link without the host context it was resolved with. */
 function FileAnchor({ spelled, target, title, label }: { spelled: string; target: FileLinkTarget; title: string; label: ReactNode }) {
-  const local = artifactContentUrl(target.path);
+  const grant = useFileGrant();
+  const local = artifactContentUrl(target.path, { grant });
   const scoped = usePictureUrl(local);
   const kind = classifyArtifact(target.path);
   const contentUrl = kind?.kind === "image" && kind.mime !== "image/svg+xml" ? scoped : local;
-  const source = contentUrl === local ? undefined : { contentUrl, metaUrl: artifactMetaUrl(target.path) + contentUrl.slice(local.length) };
+  const source = contentUrl === local ? undefined : { contentUrl, metaUrl: artifactMetaUrl(target.path, grant) + contentUrl.slice(local.length) };
   return (
     <a
       href={contentUrl}
@@ -160,7 +162,7 @@ function FileAnchor({ spelled, target, title, label }: { spelled: string; target
       onClick={(event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
-        openArtifactPreview(spelled, target, { source });
+        openArtifactPreview(spelled, target, { source, grant });
       }}
     >
       {label}
@@ -225,16 +227,17 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
 /* Where an image's bytes come from: http(s)/data URIs load straight; a local
    path (or file:// URL, as agents emit) streams through /api/image. Inside a
    previewed document a path resolves against the document's directory and
-   loads through the preview's own file route, which serves SVG inertly. */
-function imageSrc(raw: string, scope: MdDocumentScope | null): string {
+   loads through the preview's own file route, which serves SVG inertly.
+   `grant` names the task the feed or document shows its files for. */
+function imageSrc(raw: string, scope: MdDocumentScope | null, grant: FileGrant | null = null): string {
   const url = raw.replace(/\\([()])/g, "$1");
   if (/^(?:https?:)?\/\//.test(url) || url.startsWith("data:")) return url;
   if (scope) {
     const target = resolveLink(resolveRelative(scope.baseDir, url) ?? url);
-    if (target?.kind === "file") return artifactContentUrl(target.path);
+    if (target?.kind === "file") return artifactContentUrl(target.path, { grant });
   }
   const local = url.replace(/^file:\/\//, "");
-  return `/api/image?path=${encodeURIComponent(local)}`;
+  return `/api/image?path=${encodeURIComponent(local)}${grant ? `&taskId=${encodeURIComponent(grant.taskId)}` : ""}`;
 }
 
 /* What stands where a picture's bytes never loaded: a frame that says so and
@@ -261,9 +264,12 @@ function MdImage({ alt, src, at, routed }: { alt: string; src: string; at?: numb
   const [full, setFull] = useState(false);
   const [failed, setFailed] = useState<string>();
   const scope = useContext(MdDocumentContext);
-  const resolved = routed ? src : imageSrc(src, scope);
+  const grant = useFileGrant();
+  const resolved = routed ? src : imageSrc(src, scope, grant);
   const thumbnail = useThumbnail(resolved);
   if (thumbnail.pending) return thumbnail.pending;
+  /* A failure belongs to the address that failed: the same picture asked
+     for a task that shows it loads again. */
   if (failed === thumbnail.request) return <MissingPicture alt={alt} src={src} />;
   return (
     <span className="inline-flex max-w-full flex-col align-top">
@@ -301,14 +307,14 @@ type Drawn = { next: number };
 /* The pictures `mdBlocks` draws for a feed text, in the order it draws them
    and with the source each one loads from, read without rendering: fenced
    code is skipped, and every other line goes through the same inline split. */
-export function mdImages(text: string): { alt: string; src: string }[] {
+export function mdImages(text: string, grant: FileGrant | null = null): { alt: string; src: string }[] {
   const found: { alt: string; src: string }[] = [];
   if (!text.includes("![")) return found;
   const inline = (part: string) => {
     for (const piece of inlineParts(part)) {
       if (piece.startsWith("**") && piece.endsWith("**")) inline(piece.slice(2, -2));
       const image = piece.match(IMAGE_PART_RE);
-      if (image) found.push({ alt: image[1], src: imageSrc(image[2], null) });
+      if (image) found.push({ alt: image[1], src: imageSrc(image[2], null, grant) });
     }
   };
   let fenced = false;

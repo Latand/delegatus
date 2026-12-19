@@ -4,6 +4,7 @@ import { z } from "zod";
 import { reportCacheRoots } from "@/lib/reportMedia/cacheFence";
 import { exportedDigest } from "@/lib/artifact/materialReceipts";
 import { codePointText } from "@/lib/textLimitSchema";
+import { ISSUE_REPORT_CHOICES } from "@/lib/issueReports/approvalForm";
 import { homeRoot, evidenceRoots, fencedStores, inFencedStore, resolveLocal, underRoot, realAllowedRoots } from "@/lib/artifact/localFile";
 import type { PublishPrototypeInput } from "./types";
 
@@ -30,7 +31,8 @@ export const prototypeQuestionsSchema = z.array(z.object({
 });
 export const prototypePublishSchema = z.object({
   clientRequestId: codePointText(160, 1, false, null), taskId: z.string().min(1).optional(),
-  title: codePointText(120, 1, true).optional(), issueReport: z.string().regex(/^[a-f0-9]{7,64}$/i).optional(), dir: localPath.optional(),
+  title: codePointText(120, 1, true).optional(), issueReport: z.string().regex(/^[a-f0-9]{7,64}$/i).optional(),
+  issueReportRecommend: z.enum(ISSUE_REPORT_CHOICES).optional().describe("With issueReport: the choice you recommend. publish (default), publish-and-fix, fix-locally or decline."), dir: localPath.optional(),
   variants: z.array(z.object({
     number: z.number().int().min(1).max(9), name: codePointText(60, 1, true),
     description: codePointText(300, 1, true),
@@ -48,7 +50,7 @@ export class PrototypeError extends Error {
 export function parsePrototypeInput(raw: unknown): PublishPrototypeInput {
   const parsed = prototypePublishSchema.safeParse(raw);
   if (!parsed.success) throw new PrototypeError(`invalid prototype publication: ${parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`);
-  if (!parsed.data.title || parsed.data.issueReport) throw new PrototypeError("a composed form needs a title");
+  if (!parsed.data.title || parsed.data.issueReport || parsed.data.issueReportRecommend) throw new PrototypeError("a composed form needs a title");
   if (parsed.data.taskId !== undefined && parsed.data.questions?.some(question => question.skippable !== undefined)) throw new PrototypeError("skippable is for a form published without taskId: a task round is copied to linked installations, which reject the field");
   if (new Set((parsed.data.variants ?? []).map(v => v.number)).size !== (parsed.data.variants ?? []).length) throw new PrototypeError("variant numbers must be unique");
   if (parsed.data.dir && (parsed.data.variants ?? []).some(v => v.frames?.length || v.videos?.length)) throw new PrototypeError("use dir or explicit frames and videos in variants");

@@ -31,9 +31,14 @@ import type { DecisionAnswer } from "./useOperatorDecisions";
  * shows its frames and opens the window.
  */
 
-export const DECISION_PRIMARY_BUTTON = "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-control bg-accent px-3.5 text-ui font-semibold text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11";
+const PRIMARY_SHAPE = "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-control px-3.5 text-ui font-semibold hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11";
+export const DECISION_PRIMARY_BUTTON = `${PRIMARY_SHAPE} bg-accent text-white`;
+/** The same button in the product's filled-primary fill (tokens.css, `--color-brand`),
+    which keeps its words readable in both schemes; white on the dark accent does not. */
+export const DECISION_BRAND_BUTTON = `${PRIMARY_SHAPE} bg-brand text-on-brand`;
 const PRIMARY = DECISION_PRIMARY_BUTTON;
-const SECONDARY = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11";
+export const DECISION_SECONDARY_BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11";
+const SECONDARY = DECISION_SECONDARY_BUTTON;
 
 /** A moment as the column writes it: the hours and minutes. */
 export const decisionClock = (at: string, locale: string) => new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(at));

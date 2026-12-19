@@ -190,14 +190,14 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
   try {
     let raw = await request.json();
     if (raw?.issueReport !== undefined) {
-      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId");
+      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId and issueReportRecommend");
       const target = await withPrototypeState(() => publicationTarget(request, undefined, world));
       if (target.taskId !== null || !target.seat) throw new PrototypeError("only the designated seat asks for issue-report approval", 403);
       const result = await resolveIssueReportDigest(raw.issueReport);
       if (result.kind === "ambiguous") return NextResponse.json({ error: "issueReport is ambiguous; pass more characters", code: "short_id_ambiguous", field: "issueReport", candidates: result.candidates }, { status: 409 });
       const preview = result.kind === "match" ? readIssueReportPreview(result.value) : null;
       if (!preview) throw new PrototypeError("issue-report preview not found", 404);
-      raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en") };
+      raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en", raw.issueReportRecommend) };
     }
     const input = parsePrototypeInput(raw);
     const { caller, stage, taskId, seat } = await withPrototypeState(() => publicationTarget(request,input.taskId,world));

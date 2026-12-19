@@ -164,7 +164,7 @@ async function genericDenied() {
     headers: { host: "localhost", cookie, [VIEWER_SPAWN_CAPABILITY_HEADER]: "fixture" },
   }));
   assert(!capability.ok);
-  generic.searchParams.delete("taskId");
+  generic.searchParams.delete("pictureTask");
   const direct = new URLSearchParams({ path: path.join(reportMediaRoot(), rows[0]!.file) });
   const { copyDoneFrameSource } = await import("@/lib/done/source");
   for (const query of [generic.searchParams, direct]) {
@@ -272,7 +272,7 @@ if (phase === "grant") {
   await admitted(b);
   if (mode === "legacy") {
     const { PATCH } = await import("@/app/api/tasks/[id]/route");
-    const id = new URL(b, "http://localhost").searchParams.get("taskId")!;
+    const id = new URL(b, "http://localhost").searchParams.get("pictureTask")!;
     const changed = await PATCH(new NextRequest("http://localhost/api/tasks/" + id, { method: "PATCH",
       headers: { host: "localhost", cookie: session(owner), "content-type": "application/json" },
       body: JSON.stringify({ details: "" }) }), { params: Promise.resolve({ id }) });

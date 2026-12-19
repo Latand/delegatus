@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { canReconcileUnconfirmedDelivery, type AgentRegistry } from "@/lib/agent/registry";
+import { canReconcileUnconfirmedDelivery, ROTATED_UNCONFIRMED_DELIVERY_TTL_MS, type AgentRegistry } from "@/lib/agent/registry";
 import { fileSignature } from "@/lib/agentState/transcript";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import { readEvidenceWithin } from "@/lib/runtime/evidence";
@@ -79,4 +79,30 @@ export async function reconcileSeatUnconfirmedDeliveries(
       }
     }
   }
+}
+
+/**
+ * Close what a seat's rotated-out predecessors were sent and never confirmed,
+ * once the send is a day old (16.12). The rotation record names who replaced
+ * whom (`rotationPredecessorsOf`); nobody reads a replaced conversation again,
+ * so its alarm stays open forever unless it closes here, as «superseded by
+ * rotation» and never as delivered. Null predecessors (an unreadable seat
+ * store) close nothing.
+ */
+export async function closeRotatedPredecessorDeliveries(
+  registry: Pick<AgentRegistry, "incomingDeliveryHealth" | "closeUnconfirmedDeliveriesSupersededByRotation">,
+  successorConversationId: string,
+  predecessors: readonly string[] | null,
+  now: number,
+  current: () => boolean,
+): Promise<string[]> {
+  const closed: string[] = [];
+  for (const predecessor of predecessors ?? []) {
+    if (!current()) break;
+    const id = predecessor as ViewerConversationId;
+    if (!(attempt(() => registry.incomingDeliveryHealth(id)?.uncertain ?? 0) ?? 0)) continue;
+    closed.push(...await registry.closeUnconfirmedDeliveriesSupersededByRotation(id, successorConversationId,
+      now - ROTATED_UNCONFIRMED_DELIVERY_TTL_MS, current));
+  }
+  return closed;
 }

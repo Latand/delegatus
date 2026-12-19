@@ -20,21 +20,24 @@ export function albumSelector(params: URLSearchParams) {
 }
 
 /** Validate the selector family before any repository or manifest lookup.
- * A historical chat URL may still carry live=1 beside its exact mention. */
+ * A historical chat URL may still carry live=1 beside its exact mention.
+ * `pictureTask` selects a picture a task's own text names; `taskId` beside a
+ * plain path is the feed's grant, the task a member reads the file for
+ * (taskAlbum/fileGrant.ts), and never selects a picture. */
 export function validPictureQuery(params: URLSearchParams) {
-  const keys = ["path", "mention", "live", "prototype", "taskId", "done", "media", "side", "binding"];
+  const keys = ["path", "mention", "live", "prototype", "taskId", "pictureTask", "done", "media", "side", "binding"];
   if (keys.some(key => params.getAll(key).length > 1 || params.get(key) === "")) return false;
   if (params.has("id") && keys.some(key => params.has(key))) return false;
   if (params.has("prototype") || params.has("done")) {
     if (params.has("prototype") === params.has("done") || !params.has("media")
-      || params.has("path") || params.has("mention") || params.has("live")) return false;
+      || params.has("path") || params.has("mention") || params.has("live") || params.has("pictureTask")) return false;
     if (params.has("prototype")) return !params.has("side") && !params.has("binding");
     const side = params.get("side");
     return !params.has("taskId") && (side === null ? !params.has("binding")
       : (side === "before" || side === "after") && /^[a-f0-9]{64}$/.test(params.get("binding") ?? ""));
   }
-  if (params.has("taskId")) return params.has("path") && /^[a-f0-9]{64}$/.test(params.get("mention") ?? "")
-    && [...params.keys()].every(key => ["taskId", "path", "mention"].includes(key));
-  return !["media", "taskId", "side", "binding"].some(key => params.has(key))
+  if (params.has("pictureTask")) return params.has("path") && /^[a-f0-9]{64}$/.test(params.get("mention") ?? "")
+    && [...params.keys()].every(key => ["pictureTask", "path", "mention"].includes(key));
+  return !["media", "side", "binding"].some(key => params.has(key))
     && (!params.has("live") || params.get("live") === "1");
 }

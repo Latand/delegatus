@@ -287,8 +287,9 @@ test.each(["http", "mcp"] as const)("%s retains plain task pictures and a failed
     await change(true);
     expect(await links(id)).toEqual(updated);
     expect((await open(initial[1]!)).status).toBe(404);
-    for (const bad of [updated[1]! + "&live=1", updated[1]! + "&taskId=" + id,
-      updated[1]!.replace("taskId=" + id, "taskId=" + raceTask), updated[1]!.replace("&taskId=" + id, "")]) {
+    for (const bad of [updated[1]! + "&live=1", updated[1]! + "&pictureTask=" + id, updated[1]! + "&taskId=" + id,
+      updated[1]!.replace("pictureTask=" + id, "pictureTask=" + raceTask), updated[1]!.replace("&pictureTask=" + id, ""),
+      updated[1]!.replace("pictureTask=" + id, "taskId=" + id)]) {
       expect((await open(bad)).ok).toBe(false);
     }
     const restart = async (revoked: boolean) => {
@@ -360,9 +361,9 @@ test.each(["http", "mcp"] as const)("%s retains plain task pictures and a failed
       headers: { host: "localhost", [VIEWER_SPAWN_CAPABILITY_HEADER]: "fixture" },
     }))).ok).toBe(false);
     const noTask = new URL(updated[1]!, "http://localhost");
-    noTask.searchParams.delete("taskId");
+    noTask.searchParams.delete("pictureTask");
     const wrong = new URL(noTask);
-    wrong.searchParams.set("taskId", raceTask);
+    wrong.searchParams.set("pictureTask", raceTask);
     for (const [route, get] of [["image", image], ["artifact", artifact]] as const) {
       for (const query of [noTask.searchParams, wrong.searchParams, direct]) {
         for (const capability of [false, true]) {

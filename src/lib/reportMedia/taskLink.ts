@@ -10,6 +10,6 @@ export function taskPictureLinks(task: BoardTask, includeDetails = true) {
   return writtenPicturePaths([task.text, includeDetails ? task.details : undefined]).slice(0, 64).map(name => {
     const side = sides[sha256Hex(name)];
     const mention = side?.mention && mentionPattern.test(side.mention) ? side.mention : "unavailable-unprepared";
-    return { alt: name.split("/").pop() ?? "", src: "/api/image?" + new URLSearchParams({ path: name, taskId: task.id, mention }) };
+    return { alt: name.split("/").pop() ?? "", src: "/api/image?" + new URLSearchParams({ path: name, pictureTask: task.id, mention }) };
   });
 }

@@ -199,7 +199,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (typeof value !== "string" || !value) return;
     if (["project", "projectId"].includes(key)) projects.push(value);
     if (["cwd", "repoDir"].includes(key)) projects.push(...await directoryProjects(value));
-    if (["taskId", "parentTaskId", "sourceTaskId"].includes(key)) projects.push(await taskProject(value));
+    if (["taskId", "parentTaskId", "sourceTaskId", "pictureTask"].includes(key)) projects.push(await taskProject(value));
     if (route === "/api/orchestrator/ghost" && ["askId", "retryAskId", "clientRequestId"].includes(key)) {
       const { readDeputies } = await import("@/lib/orchestrator/deputies");
       const row = readDeputies().find(row => key === "clientRequestId" ? row.clientRequestId === value.trim().slice(0, 128) : row.askId === value);
@@ -217,8 +217,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (key === "operationId" && route === "/api/runtime/delivery-progress") {
       const { readDeliveryProgress } = await import("@/lib/runtime/deliveryProgress");
       const record = readDeliveryProgress([value]).get(value);
-      if (record) projects.push(await workspaceConversationProject(record.conversationId));
-      else projects.push(null);
+      const { operationConversation } = await import("@/lib/runtime/operatorMessageDelivery");
+      const owner = operationConversation(agentRegistry(), value);
+      if (owner && record && owner !== record.conversationId) throw new WorkspaceRefusal("delivery owner mismatch");
+      const recipient = owner ?? record?.conversationId;
+      projects.push(recipient ? await workspaceConversationProject(recipient) : null);
     }
     if ((key === "keys" && route === "/api/attention/done") || (key === "done" && route === "/api/image")) {
       const { readDoneRows } = await import("@/lib/done/store");
@@ -238,8 +241,22 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
         const { place, row } = selection;
         const kept = row ? row.project : keptPictureProject(requested, place);
         const project = kept === undefined ? projectForCwd(dirname(await realpath(place))) : kept;
-        projects.push(requestWorkspaceScope(request)?.canReadFile(project) ? project : null);
+        const scope = requestWorkspaceScope(request);
+        if (scope?.canReadFile(project)) projects.push(project);
+        else {
+          /* Files in stage scratch, the temp root or an evidence folder
+             resolve to no workspace project; the task that shows one does. */
+          const { taskFileProject } = await import("@/lib/taskAlbum/fileGrant");
+          projects.push(scope ? await taskFileProject(scope, url.searchParams.get("taskId"), requested, undefined, url.searchParams.get("from")) : null);
+        }
       } catch { projects.push(null); }
+      return;
+    }
+    if (key === "name" && route === "/api/inbox") {
+      /* A pasted picture is the operator's until a task shows it. */
+      const scope = requestWorkspaceScope(request);
+      const { taskInboxProject } = await import("@/lib/taskAlbum/fileGrant");
+      projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));

@@ -12,7 +12,9 @@ process.env.LLV_STATE_DIR = SANDBOX;
 let parentByPid = new Map<number, number | null>();
 let livePids = new Set<number>();
 
+const processExports = { ...await import("./process") };
 mock.module("./process", () => ({
+  ...processExports,
   agentProcesses: () => [],
   argvEngine: (argv: string[]) => {
     const head = argv.slice(0, 2).map((token) => path.basename(token));

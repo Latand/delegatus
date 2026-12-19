@@ -790,6 +790,33 @@ export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<read
   return loadTasksForList(filePath);
 }
 
+const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
+
+/** The tasks that are not done, for the cleanup helper, which matches paths
+ * and names in them. The full list decodes every task ever written: about
+ * 480 MiB for 8,935 tasks on a production install, more than half the
+ * helper's 768 MiB cap. SQLite returns only the rows whose status is not
+ * `done` (a row it cannot classify is decoded and judged here), and the one
+ * cached answer is replaced when the collection, its file or the project
+ * aliases change. */
+export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return loadTasksForList(filePath).filter(task => task.status !== "done");
+  const aliasSnapshot = projectAliasSnapshot();
+  const key = JSON.stringify([databaseFileIdentity(collection.filename), collection.signature(), aliasSnapshot.aliases]);
+  const held = openTaskOwner.__delegatusOpenRetentionTasks;
+  if (held?.key === key) return held.tasks;
+  const canonical = projectAliasResolver(aliasSnapshot);
+  const tasks = collection.rowsWithFieldNot("t:", "status", "done").map(row => {
+    const task = coerceTask(row, canonical);
+    if (!task) throw new Error("invalid persisted task row");
+    return task;
+  });
+  const open = deepFreeze(reconcileOpenFindings(tasks).filter(task => task.status !== "done"));
+  openTaskOwner.__delegatusOpenRetentionTasks = { key, tasks: open };
+  return open;
+}
+
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
   const collection = taskCollection(filePath, "read");
   if (!collection) {

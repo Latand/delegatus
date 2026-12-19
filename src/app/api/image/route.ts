@@ -6,6 +6,7 @@ import { pictureProof } from "@/lib/reportMedia/reading";
 import { MATERIAL_HEADER } from "@/lib/artifact/materialSource";
 import { workspaceRoute, requestWorkspaceScope, workspaceDenied } from "@/lib/team/workspaceRoute";
 import { projectForCwd } from "@/lib/scanner/describe";
+import { taskFileProject } from "@/lib/taskAlbum/fileGrant";
 import type { promises as fsp } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -68,9 +69,9 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ApiError> | 
   let matchesTask: ((row?: ReportMediaRow) => boolean) | undefined;
   let assertAccess: (() => Promise<void>) | undefined;
   let accessDeadline: number | undefined;
-  if (params.has("taskId")) {
+  if (params.has("pictureTask")) {
     const { taskPictureAccess } = await import("@/lib/reportMedia/taskAccess");
-    const access = await taskPictureAccess(req, params.get("taskId")!, raw, params.get("mention")!).catch(() => undefined);
+    const access = await taskPictureAccess(req, params.get("pictureTask")!, raw, params.get("mention")!).catch(() => undefined);
     if (!access?.assertAccess) return NextResponse.json({ error: access?.reason ?? "picture not found" },
       { status: 404, headers: { "cache-control": "private, no-store" } });
     matchesTask = access.matches;
@@ -105,7 +106,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ApiError> | 
     const workspace = requestWorkspaceScope(req);
     /* A kept copy belongs to the project its picture lay in. */
     const kept = row ? row.project : keptPictureProject(requested, abs);
-    if (workspace && !workspace.canReadFile(kept === undefined ? projectForCwd(path.dirname(real)) : kept)) return workspaceDenied();
+    const folderProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
+    /* A member also reads a picture the named task shows. */
+    if (workspace && !workspace.canReadFile(folderProject)
+      && !await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested, undefined, req.nextUrl.searchParams.get("from"))) return workspaceDenied();
     handle = await openAdmitted(real);
     const stat = await handle.stat();
     if (!stat.isFile()) return NextResponse.json({ error: "not a file" }, { status: 404 });

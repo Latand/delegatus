@@ -1,6 +1,7 @@
 import { pictureItemId } from "@/lib/reportMedia/paths";
 import crypto from "node:crypto";
 
+import { classifyArtifact, stripLineSuffix } from "@/lib/artifact/classify";
 import { IMAGE_MIME_EXT, MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
 
 /**
@@ -92,6 +93,30 @@ export function pathsInText(text: string): string[] {
   return found;
 }
 
+/* An absolute or `~/` path of any kind, stopped where PATH_RE stops. */
+const ANY_PATH_RE = /(?:~\/|\/)[^\s"'`<>()[\]{}|*?,;\\]+/g;
+
+/** Every previewable file (a picture, a document, a source file) a piece of
+    text names by an absolute or `~/` path, in order, as written: the same
+    places PATH_RE reads, any extension the preview serves. A `file://` prefix,
+    a `:line` suffix, an `#anchor` and trailing sentence punctuation are
+    dropped, so the path is the one a link to it opens. */
+export function filePathsInText(text: string): string[] {
+  if (!text || text.length > MAX_SCANNED_STRING || !text.includes("/")) return [];
+  const scanned = text.replaceAll("file://", "       ");
+  const found: string[] = [];
+  for (const match of scanned.matchAll(ANY_PATH_RE)) {
+    /* A URL's path or the tail of a relative path is not a file path; one
+       after an escaped newline or tab (`\n/tmp/x.md` in a JSON argument) is. */
+    const before = scanned[match.index - 1];
+    if (before && /[A-Za-z0-9_.:-]/.test(before) && !(/[nt]/.test(before) && scanned[match.index - 2] === "\\")) continue;
+    const path = stripLineSuffix(match[0].replace(/#.*$/, "").replace(/[.:!]+$/, "")).replace(/[.:!]+$/, "");
+    if (path.length > MAX_PATH_CHARS || path.includes("//") || !classifyArtifact(path)) continue;
+    found.push(path);
+  }
+  return found;
+}
+
 /** Every string value inside a tool call's input, bounded. */
 function strings(value: unknown, out: string[], depth = 0): void {
   if (depth > 6 || out.length > 200) return;
@@ -148,6 +173,25 @@ class LineCollector {
       return true;
     }
     return false;
+  }
+}
+
+/** The files a line names or opened, for a member's read of a task's files:
+    the same parts the album reads (message text and tool-call arguments, never
+    tool output), every previewable kind. */
+class FileCollector extends LineCollector {
+  readonly files: string[] = [];
+
+  override named(text: string): void {
+    for (const path of filePathsInText(text)) this.files.push(path);
+  }
+
+  override file(path: string): void {
+    this.files.push(path);
+  }
+
+  override inline(_media: string, _data: string, _via: AlbumVia, path?: string): void {
+    if (path) this.files.push(path);
   }
 }
 
@@ -322,4 +366,11 @@ export function inlineImageAt(line: unknown, ordinal: number): { media: string; 
   const collect = new LineCollector(ordinal);
   walkLine(rec(line), collect, new Map());
   return collect.captured;
+}
+
+/** The files one parsed line names or opened, as written, in order. */
+export function extractLineFiles(line: unknown, reads: PendingReads): string[] {
+  const collect = new FileCollector();
+  walkLine(rec(line), collect, reads);
+  return collect.files;
 }

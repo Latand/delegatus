@@ -162,11 +162,14 @@ test("a picture a report named is drawn from its kept copy once it is gone from 
   const file = transcript("retired", [claudeSays(`![after](${named}) and ![lost](${lost})`, 1)]);
   const album = await readTaskAlbum("task-a", {}, deps([task("task-a", [file])]));
   /* The address carries the picture's own path, never the store's. */
-  expect(album.items.map((item) => item.src)).toEqual([`/api/artifact?${new URLSearchParams({ path: named })}`]);
+  expect(album.items.map((item) => item.src)).toEqual([`/api/artifact?${new URLSearchParams({ path: named, taskId: "task-a" })}`]);
   expect(album.items[0]!.name).toBe("after.png");
 
   /* A workspace member loads it when the member may read the project the
-     picture lay in; a member of another workspace is refused. */
+     picture lay in; a member of another workspace is refused. The address
+     names its task, which the gate reads from the board. */
+  const { saveTasks } = await import("@/lib/tasks/store");
+  saveTasks([{ ...task("task-a", [file]), project }]);
   resetTeamStoreForTests();
   const at = new Date().toISOString();
   const [owner, inside, outside] = ["a", "b", "c"].map((letter) => `m_${letter.repeat(32)}`);

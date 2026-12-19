@@ -4,6 +4,7 @@ import { pictureProof } from "@/lib/reportMedia/reading";
 import { MATERIAL_HEADER } from "@/lib/artifact/materialSource";
 import { workspaceRoute, requestWorkspaceScope, workspaceDenied } from "@/lib/team/workspaceRoute";
 import { projectForCwd } from "@/lib/scanner/describe";
+import { taskFileProject } from "@/lib/taskAlbum/fileGrant";
 import type { promises as fsp } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -15,7 +16,7 @@ import { frameUrl, mintFrameScope } from "@/lib/artifact/frameScope";
 import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import { artifactEtag, artifactLimits, artifactResponseHeaders, parseByteRange, SNIFF_BYTES, sniffAgrees } from "@/lib/artifact/serve";
-import { admittedAs, evidenceFrameAdmission, lexicalAllowedRoots, keptPictureProject, openAdmitted, selectPicture, realAllowedRoots, realpathAdmitted, resolveLocal, streamWindow, underRoot } from "@/lib/artifact/localFile";
+import { admittedAs, evidenceFrameAdmission, evidenceTypeRefused, lexicalAllowedRoots, keptPictureProject, openAdmitted, selectPicture, realAllowedRoots, realpathAdmitted, resolveLocal, streamWindow, underRoot } from "@/lib/artifact/localFile";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -32,7 +33,8 @@ export const dynamic = "force-dynamic";
  * (see `page.tsx`), and the allowed-root policy confines reads to the
  * recorded project folders, their checkouts, manual projects and stage scratch.
  * Managed or explicitly enabled evidence roots admit HTML metadata for the sandboxed frame. Direct
- * reads from evidence roots and the report picture store admit raster images.
+ * reads from evidence roots and the report picture store admit raster images; any other type there
+ * answers 415 `unsupported`, so a document is told apart from a path outside the roots (403).
  * The home directory itself is never an allowed root.
  *
  * Containment is enforced twice (lexical resolve, then realpath) so neither
@@ -79,7 +81,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   if (rejection) return rejection;
 
   const raw = req.nextUrl.searchParams.get("path") ?? "";
-  if (req.nextUrl.searchParams.has("taskId")) return fail("not-found", "picture not found");
+  /* A picture a task's own text names is read through /api/image alone. */
+  if (req.nextUrl.searchParams.has("pictureTask")) return fail("not-found", "picture not found");
   if (!raw) return NextResponse.json({ error: "path is required" }, { status: 400 });
 
   /* A picture a report named is read from its kept copy once it is gone. */
@@ -90,7 +93,11 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   if (!selection) return fail("not-found", "picture not found");
   const { place: abs, mention, row } = selection;
   const admission = admittedAs(abs, roots, row?.file) ?? (metadata && abs === requested && isHtmlReport(abs) ? evidenceFrameAdmission(abs, roots) : null);
-  if (!admission || (row && row.hiddenPathPolicy !== 2)) return fail("access-denied", "path is outside the allowed roots");
+  if (!admission || (row && row.hiddenPathPolicy !== 2)) {
+    /* A document under an evidence root is a type problem, not a root problem. */
+    if (!row && evidenceTypeRefused(abs, roots)) return fail("unsupported", "evidence folders serve images only; keep a document to open from chat in the project checkout or the stage scratch");
+    return fail("access-denied", "path is outside the allowed roots");
+  }
   const evidenceHtml = admission === "evidence-html";
   const evidenceRoot = evidenceHtml
     ? roots.evidenceReports.filter(root => underRoot(abs, root)).sort((a, b) => b.length - a.length)[0]
@@ -142,8 +149,14 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   const workspace = requestWorkspaceScope(req);
   /* A kept copy belongs to the project its picture lay in. */
   const kept = row ? row.project : keptPictureProject(requested, abs);
-  const workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
-  if (workspace && !workspace.canReadFile(workspaceProject)) return workspaceDenied();
+  let workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
+  if (workspace && !workspace.canReadFile(workspaceProject)) {
+    /* A member also reads a file the named task shows (stage scratch, temp,
+       evidence): its album, its conversations, or a document it names that
+       links to the file. That task's project is then the file's project. */
+    workspaceProject = await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested, undefined, req.nextUrl.searchParams.get("from"));
+    if (!workspaceProject) return workspaceDenied();
+  }
   /* realpath resolved every link above; a link appearing at the final
      component or at any directory above it between then and now is a race,
      refused. A FIFO does not wedge the open — its fstat below rejects it. */

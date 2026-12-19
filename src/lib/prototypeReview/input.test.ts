@@ -31,6 +31,19 @@ test("questions-only publications validate the short questionnaire contract", ()
   for (const patch of invalid) expect(() => parsePrototypeInput({ ...input, ...patch })).toThrow();
 });
 
+test("an issue-report ask names one known recommendation, and only beside issueReport", () => {
+  const ask = { clientRequestId: "report-ask", issueReport: "ab".repeat(32) };
+  for (const issueReportRecommend of ["publish", "publish-and-fix", "fix-locally", "decline"]) {
+    expect(prototypePublishSchema.safeParse({ ...ask, issueReportRecommend }).success).toBe(true);
+  }
+  expect(prototypePublishSchema.safeParse(ask).success).toBe(true);
+  for (const issueReportRecommend of ["edit", "Publish", "", 1, null]) {
+    expect(prototypePublishSchema.safeParse({ ...ask, issueReportRecommend }).success).toBe(false);
+  }
+  /* A composed form carries no report recommendation. */
+  expect(() => parsePrototypeInput({ clientRequestId: "composed", title: "Before work", questions, issueReportRecommend: "publish" })).toThrow();
+});
+
 test("Unicode code-point form maxima survive publication, reload and the replica reader", async () => {
   const now = "2026-11-01T10:00:00.000Z";
   setSystemTime(new Date(now));

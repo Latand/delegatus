@@ -71,7 +71,9 @@ export function doneFrameSource(deps: () => TaskAlbumDeps = productionAlbumDeps)
         return verified?.source?.kind === "checkout"
           ? { ...copied, access, source: verified.source, witness: selected.witness, expectedKey: verified.expectedKey } : { ...copied, access };
       }
-      if (url.searchParams.has("taskId")) return null;
+      /* A picture a task's own text names is never a Done frame. An album
+         address's taskId is the member grant and selects nothing. */
+      if (url.searchParams.has("pictureTask")) return null;
       const source = url.searchParams.get("path");
       if (!source || url.searchParams.getAll("path").length !== 1) return null;
       const requested = resolveLocal(source);

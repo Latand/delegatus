@@ -611,9 +611,11 @@ test("pre-mention history serves A or refuses, while explicit live still require
       { headers: { host: "localhost" } }));
     expect(Buffer.from(await (await read("")).arrayBuffer())).toEqual(PNG);
     expect(Buffer.from(await (await read("&live=1")).arrayBuffer())).toEqual(OTHER_PNG);
-    for (const extra of ["&media=x", "&taskId=x", "&side=before", "&binding=x", "&live=1&live=1"]) {
+    for (const extra of ["&media=x", "&pictureTask=x", "&side=before", "&binding=x", "&live=1&live=1"]) {
       expect((await read(extra)).ok).toBe(false);
     }
+    /* A feed's taskId is the member grant: it selects nothing for the operator. */
+    expect(Buffer.from(await (await read("&taskId=x")).arrayBuffer())).toEqual(PNG);
   }
   fs.unlinkSync(copy);
   expect((await served(shot)).status).toBe(404);
