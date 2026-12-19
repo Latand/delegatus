@@ -152,9 +152,16 @@ the trigger, its direct parent and, with `relay_history_media`, on history
 messages. A ready video downloads through the same lease-bound
 `GET /requests/{id}/media/{ref}` path, file limit (20 MiB; see Large media below), request budget
 (ten descriptors, 200 MiB) and deadlines as a photo, and `<inbound_media>` lists
-it with its `local_path` (`.mp4`, `.mov`, `.webm` and similar by type). Nothing
-decodes or previews a video: Claude and Codex receive no image block for it,
-and it is never an image seed. An oversized, unsupported or refused video stays
+it with its `local_path` (`.mp4`, `.mov`, `.webm` and similar by type). It is
+never an image seed. ffprobe checks each downloaded video; bytes that are not a
+video are named as an ordinary file. A restricted run (Claude, or ephemeral
+Codex) then receives up to twelve key frames of it as extra native images,
+within the ten-image input limit shared with photos, and a note with their
+timestamps and a transcript from the local faster-whisper helper, bounded by
+the request deadline less the answer reserve (`digestInboundVideos`). An owner
+Codex session reads the video by its `local_path`: a GPT-6.3 Astra session with
+the Video Understanding app watches it itself, and any other session gets its
+digest from the Codex host (`src/lib/videoInput.ts`). An oversized, unsupported or refused video stays
 on its message with that availability, and `<inbound_media>` names the reason
 (`readable: false`). A history video that fails structural checks is dropped
 like a history photo. A `get_media` result that returns a negotiated video

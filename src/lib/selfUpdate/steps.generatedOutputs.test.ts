@@ -106,7 +106,7 @@ test("the receipt writer's real output is accepted by a fresh process and checke
   const h = fixture();
   await realPorts(() => {}).withGeneratedOutputs!(h.release, h.sha, h.generate, h.root);
   const record = JSON.parse(fs.readFileSync(h.marker, "utf8"));
-  expect(record).toMatchObject({ version: 1, sha: h.sha, directory: h.release });
+  expect(record).toMatchObject({ version: 2, sha: h.sha, directory: h.release });
   expect(record.outputs["node_modules/"]).toMatch(/^[a-f0-9]{64}$/);
   const script = `import { prepareExistingRelease } from ${JSON.stringify(join(import.meta.dir, "steps.ts"))};
     console.log(JSON.stringify(await prepareExistingRelease(process.argv[1], process.argv[2])));`;

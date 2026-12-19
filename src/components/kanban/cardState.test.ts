@@ -7,7 +7,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { TaskMotion } from "@/lib/tasks/motion";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { cardAnswers, cardState, cardStateText, formAnswerTarget, laneState } from "./cardState";
+import { cardAnswers, cardCheckLane, cardState, cardStateText, formAnswerTarget, laneState } from "./cardState";
 import type { KanbanCard } from "./kanbanModel";
 
 /*
@@ -105,6 +105,33 @@ test("an automatic retry waits with its time; a cleared stop says who cleared it
   expect(state.owner).toBe("waiting");
   expect(cardStateText(en, state, clock)).toBe("Stopped · cleared (orchestrator)");
   expect(cardStateText(uk, state, clock)).toBe("Зупинилось · знято (оркестратор)");
+});
+
+test("the card puts check status before the unmet requirements in both languages", () => {
+  const waiting = lane("wait", "completed", { cursor: null, merge: { state: "waiting-checks", requestedAt: iso(9),
+    prNumber: 5, reason: "waiting for lint, build", updates: [] } as unknown as Pipeline["merge"] });
+  const state = cardState(card([waiting]), NOW / 1000)!;
+  expect(cardStateText(en, state, clock)).toBe("Waiting for PR #5 checks · lint, build");
+  expect(cardStateText(uk, state, clock)).toBe("Чекає перевірок PR #5 · lint, build");
+  expect(cardCheckLane(state)).toBe("wait");
+  Object.assign(waiting.merge!, { state: "queued", reason: "PR readiness changed before merge dispatch: waiting for ci" });
+  expect(cardStateText(en, state, clock)).toBe("Waiting for PR #5 checks · ci");
+  expect(cardStateText(uk, state, clock)).toBe("Чекає перевірок PR #5 · ci");
+  for (const reason of ["queued behind PR #4", "waiting for repository merge of PR #4", "waiting for merge readiness poll",
+    "PR readiness changed before merge dispatch: waiting for checks to settle"]) {
+    waiting.merge!.reason = reason;
+    expect(cardStateText(en, state, clock)).toBe("Waiting for PR #5 checks");
+    expect(cardCheckLane(state)).toBeNull();
+  }
+  Object.assign(waiting.merge!, { state: "waiting-checks", reason: "waiting for checks to settle" });
+  expect(cardStateText(en, state, clock)).toBe("Waiting for PR #5 checks");
+  Object.assign(waiting.merge!, { state: "blocked", blockedAt: iso(4), reason: "the PR is a draft: waiting for build" });
+  const stop = cardState(card([routed(waiting, "seat")]), NOW / 1000)!;
+  expect(cardStateText(en, stop, clock)).toContain("merge stopped: the PR is a draft · Required checks pending · build");
+  expect(cardCheckLane(stop)).toBe("wait");
+  waiting.merge!.reason = "checks did not finish in 90 min: waiting for e2e";
+  expect(cardStateText(en, stop, clock)).toContain("checks did not finish in 90 min · e2e");
+  expect(cardStateText(uk, stop, clock)).toContain("перевірки не завершились за 90 хв · e2e");
 });
 
 test("a seat-routed merge names its PR and reason; the most urgent lane leads the card", () => {

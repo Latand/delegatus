@@ -442,6 +442,13 @@ test("an issue-report reference stores the exact full consent form and legacy co
   expect(old.status).toBe(200);
   const mixed = await publishPOST(request("/api/prototype-reviews", { clientRequestId: "report-mixed", issueReport: preview.digest.slice(0, 8), title: "Override" }), seat);
   expect(mixed.status).toBe(400);
+  /* The seat's recommendation marks its option of the same server-built form. */
+  const recommended = await publishPOST(request("/api/prototype-reviews", { clientRequestId: "report-recommended", issueReport: preview.digest.slice(0, 8), issueReportRecommend: "fix-locally" }), seat);
+  expect(recommended.status).toBe(200);
+  const recommendedId = (await recommended.json()).reviewId;
+  expect(loadSeatRounds().find(round => round.id === recommendedId)!.questions).toEqual(issueReportApprovalForm(preview, operatorLocale() ?? "en", "fix-locally").questions);
+  const unknown = await publishPOST(request("/api/prototype-reviews", { clientRequestId: "report-unknown", issueReport: preview.digest.slice(0, 8), issueReportRecommend: "edit" }), seat);
+  expect(unknown.status).toBe(400);
 });
 
 test("review id prefixes resolve, keep full values and refuse unknown or ambiguous ids", async () => {
