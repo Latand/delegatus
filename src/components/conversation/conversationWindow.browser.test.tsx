@@ -8176,7 +8176,8 @@ describe("operator delivery evidence", () => {
           await page.reload();
           await ready();
           const reading = await page.evaluate(() => {
-            const rows = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery]")];
+            /* The indicators: a delivered message has none. */
+            const rows = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery]")].filter((row) => row.querySelector(":scope > button"));
             function luminance(color: string) {
               const ctx = document.createElement("canvas").getContext("2d")!;
               ctx.fillStyle = color;
@@ -8199,29 +8200,68 @@ describe("operator delivery evidence", () => {
           measurements.push({ width, theme, lang, reading });
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
           expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
-          for (const index of [0, 2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          expect(reading).toHaveLength(3);
+          for (const row of reading) expect(row.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          /* Waiting, unconfirmed and failed carry the indicator; the delivered
+             message is drawn like every delivered row, its copy beside it. */
           const triggers = page.locator("[data-user-bubble] [data-operator-delivery] > button");
-          expect(await triggers.count()).toBe(4);
+          expect(await triggers.count()).toBe(3);
+          const deliveredLook = () => page.evaluate(() => [...document.querySelectorAll("[data-operator-delivery=confirmed]")].map((marker) => {
+            const row = marker.closest("[data-message-row-root]")!;
+            return { indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
+              copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]")) };
+          }));
+          expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }]);
           expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
           /* The proven failure offers its one retry in its menu (the sheet on a phone). */
-          await triggers.nth(3).click();
+          await page.locator("[data-operator-delivery=lost] > button").click();
           expect(await page.locator("[data-message-menu]:visible [data-outbox-operation-retry]").count()).toBe(1);
           await page.keyboard.press("Escape");
           await page.locator("[data-message-menu]:visible").waitFor({ state: "hidden", timeout: 3000 });
           expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
-          await triggers.nth(1).click();
           const openPanel = page.locator("[data-message-menu]:visible");
-          expect(await openPanel.locator("button").count()).toBe(1);
-          await page.keyboard.press("Escape");
-          expect(await openPanel.count()).toBe(0);
-          await triggers.nth(0).click();
+          await page.locator("[data-operator-delivery=accepted] > button").click();
           await page.locator("[data-outbox-interrupt=item-0]").waitFor({ timeout: 3000 });
+          await page.waitForTimeout(100);
+          /* The desktop menu stands at its indicator and over no letter of any
+             message, nor over another bubble. */
+          const menuReading = await page.evaluate(() => {
+            const overlay = document.querySelector<HTMLElement>("[data-message-menu][popover]:popover-open");
+            if (!overlay) return null;
+            const cover = overlay.getBoundingClientRect();
+            const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
+            const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+            const covered: string[] = [];
+            const words = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
+            for (let node = words.nextNode(); node; node = words.nextNode()) {
+              if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) covered.push((node.textContent ?? "").trim().slice(0, 40));
+            }
+            for (const bubble of document.querySelectorAll("[data-user-bubble]"))
+              if (overlap(bubble.getBoundingClientRect(), cover)) covered.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
+            const dx = Math.max(0, at.left - cover.right, cover.left - at.right);
+            const dy = Math.max(0, at.top - cover.bottom, cover.top - at.bottom);
+            return { menu: [cover.left, cover.top, cover.right, cover.bottom].map(Math.round), indicator: [at.left, at.top, at.right, at.bottom].map(Math.round),
+              distance: Math.round(Math.hypot(dx, dy) * 10) / 10, covered,
+              inView: cover.left >= 0 && cover.top >= 0 && cover.right <= innerWidth && cover.bottom <= innerHeight };
+          });
+          measurements.push({ width, theme, lang, menu: menuReading });
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-menu.png`) });
+          if (width > 390) {
+            expect(menuReading).not.toBeNull();
+            expect({ width, theme, lang, covered: menuReading!.covered, inView: menuReading!.inView }).toEqual({ width, theme, lang, covered: [], inView: true });
+            expect(menuReading!.distance).toBeLessThanOrEqual(8);
+          }
           await page.locator("[data-outbox-interrupt=item-0]").click();
           await page.locator("[data-interrupted=item-0]").waitFor({ state: "attached", timeout: 5000 });
           await page.locator("[data-outbox-interrupt]").waitFor({ state: "detached", timeout: 5000 });
           expect(await openPanel.count()).toBe(0);
-          await triggers.nth(2).click();
+          /* Released and confirmed, it reads like the other delivered message. */
+          await page.locator("[data-operator-delivery=accepted]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }, { indicator: false, copy: true }]);
+          await page.locator("[data-operator-delivery=unknown] > button").click();
           await page.locator("[data-outbox-check]").click();
           await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
           expect(await page.locator("[data-method=GET]").count()).toBe(1);
@@ -8440,8 +8480,27 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
                   range.selectNodeContents(node);
                   if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) hidden.push((node.textContent ?? "").trim().slice(0, 40));
                 }
+                /* Nor over another message's bubble. */
+                for (const bubble of document.querySelectorAll("[data-user-bubble]"))
+                  if (overlap(bubble.getBoundingClientRect(), cover)) hidden.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
                 return hidden;
               });
+              /* The desktop menu stands at the indicator that opened it. */
+              const anchors = overlays.filter((overlay) => overlay.hasAttribute("popover")).map((overlay) => {
+                const menuBox = overlay.getBoundingClientRect();
+                const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
+                const dx = Math.max(0, at.left - menuBox.right, menuBox.left - at.right);
+                const dy = Math.max(0, at.top - menuBox.bottom, menuBox.top - at.bottom);
+                return { menu: [menuBox.left, menuBox.top, menuBox.right, menuBox.bottom].map(Math.round),
+                  indicator: [at.left, at.top, at.right, at.bottom].map(Math.round), distance: Math.round(Math.hypot(dx, dy) * 10) / 10 };
+              });
+              /* Every delivered own message: no indicator, the copy control outside the bubble. */
+              const delivered = [...document.querySelectorAll<HTMLElement>("[data-own-message]")]
+                .filter((row) => !row.hasAttribute("data-unconfirmed-message")
+                  && !row.querySelector("[data-operator-delivery]:not([data-operator-delivery=confirmed])"))
+                .map((row) => ({ text: (row.querySelector("[data-user-bubble]")?.textContent ?? "").trim().slice(0, 40),
+                  indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
+                  copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]") && visible(button)) }));
               const probe = document.createElement("span");
               probe.className = "text-danger";
               document.body.append(probe);
@@ -8457,7 +8516,7 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               const steps = document.querySelector("[data-own-steps]");
               const root = document.getElementById("root")!;
               return {
-                latin, controls, covers, items,
+                latin, controls, covers, anchors, delivered, items,
                 overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
                 unconfirmed: [...document.querySelectorAll("[data-unconfirmed-message]")].map((row) => row.getAttribute("data-unconfirmed-message")),
                 history: [...document.querySelectorAll("[data-feed-key^='history-'] [data-user-bubble]")].map((bubble) => (bubble.textContent ?? "").trim()),
@@ -8499,6 +8558,9 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
             if (!reading.overlaysInView) fail("a menu leaves the window");
             if (!reading.inDocumentRoot) fail("the phone sheet is drawn inside the feed");
             for (const what of reading.covers) fail(`the menu covers «${what}»`);
+            for (const anchor of reading.anchors) if (anchor.distance > 8) fail(`the menu stands ${anchor.distance}px from its indicator: ${JSON.stringify(anchor)}`);
+            for (const row of reading.delivered) if (row.indicator || !row.copy) fail(`delivered «${row.text}» is drawn apart: ${JSON.stringify(row)}`);
+            if (state === "interrupt" && !reading.delivered.some((row) => row.text === UNCONFIRMED_WAITING[lang])) fail("the released message is not drawn as delivered");
             const opened = state === "menu" ? "unconfirmed-m3-key" : state === "counter" ? "unconfirmed-m1-key" : null;
             if (opened) {
               if (JSON.stringify(reading.menuFor) !== JSON.stringify([opened])) fail(`open menus ${JSON.stringify(reading.menuFor)}, expected ${opened}`);
@@ -8524,6 +8586,8 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
     expect(failures).toEqual([]);
   }, 900_000);
 });
+
+const UNCONFIRMED_WAITING = { en: "Wait for the review, then publish.", uk: "Дочекайся рев’ю, тоді публікуй." } as const;
 
 const UNCONFIRMED_TEXT = {
   en: [

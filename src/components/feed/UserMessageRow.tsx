@@ -78,6 +78,9 @@ export function UserMessageRow({
 }) {
   const isMobile = useIsMobile();
   const delivery = useContext(MessageDeliveryPresentation);
+  /* A delivered message carries no indicator: it is drawn like every other
+     delivered row, the copy control beside it; only its marker stays. */
+  const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
     action = undefined;
     below = undefined;
@@ -103,7 +106,7 @@ export function UserMessageRow({
   const long = !attachment && text.length > LONG_MESSAGE;
   const gutter = action ?? <CopyButton text={copyText ?? body} label={tr("feed.copyMd")} className={MESSAGE_ACTION} />;
   return (
-    <div className="my-3 flex flex-col items-end" {...rowAttributes}>
+    <div className="my-3 flex flex-col items-end" data-message-row-root="" {...rowAttributes}>
       {sender ? <SenderLine sender={sender} mobile={isMobile} /> : null}
       {tone === "context" ? (
         <span data-message-context-chip className="mb-0.5 inline-flex items-center gap-1 text-caption font-semibold text-info">
@@ -115,12 +118,13 @@ export function UserMessageRow({
         className="group/msg flex w-full items-start justify-end gap-1.5"
         data-mobile-message={isMobile ? "user" : undefined}
       >
-        {isMobile || delivery ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
+        {isMobile || indicated ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
         {/* Mobile v2 (#1439, lane 4): the user keeps the bubble, at 86% and
             15 px on the phone (README §2.6). */}
         <div
           data-user-bubble
-          style={delivery ? { position: "relative", paddingRight: isMobile ? 44 : 36, minHeight: isMobile ? 44 : 36 } : undefined}
+          style={indicated ? { position: "relative", paddingRight: isMobile ? 44 : 36, minHeight: isMobile ? 44 : 36 }
+            : delivery ? { position: "relative" } : undefined}
           className={`${isMobile
             ? "max-w-[86%] whitespace-pre-wrap break-words rounded-surface bg-user px-3 py-[9px] text-title leading-[1.45]"
             : `${BUBBLE_MEASURE} whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5`}${tone === "context" ? " border border-dashed border-info/45" : ""}`}
@@ -171,9 +175,12 @@ export function UserMessageRow({
           {delivery?.controls(copyText ?? body)}
         </div>
       </div>
+      {/* The room the open menu stands in when nothing beside its indicator is
+          clear (`MessageDeliveryMenu`); empty otherwise. */}
+      {indicated && !isMobile ? <div data-message-menu-room="" aria-hidden className="w-full shrink-0" /> : null}
       {/* The 44 px target keeps its size; the negative margins hand the part
           of it past the text back to the gaps around the row. */}
-      {isMobile && !delivery ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
+      {isMobile && !indicated ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
       {below}
     </div>
   );

@@ -11,6 +11,7 @@ import { MobileSheet, MobileSheetRow } from "@/components/mobile/MobileSheet";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
+import { chooseMenuMode, MENU_EDGE, MENU_GAP, menuPosition, menuRoom, type Box, type MessageMenuMode } from "./messageMenuPlacement";
 import { settleMessageMenuRequest, useMessageMenuRequest } from "./unconfirmedDeliveries";
 
 const ROW_ACTION = "flex w-full items-center gap-2.5 rounded-lg px-3 min-h-11 sm:min-h-9 text-left text-sm hover:bg-sunken focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50";
@@ -34,7 +35,8 @@ export interface MessageMenuAction {
 /**
  * The one indicator inside an operator message's bubble, and the short menu
  * it opens (variant 1 of the unconfirmed-delivery prototype, chosen
- * 2026-12-19). A desktop gets a menu hung from the indicator; a phone gets a
+ * 2026-12-19). A desktop gets a menu at the indicator that covers no words of
+ * any message (`messageMenuPlacement.ts`); a phone gets a
  * sheet drawn at the document root, with the message's first line pinned so
  * the operator sees which message the actions belong to. Every menu ends
  * with Copy.
@@ -68,27 +70,41 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
   const entries: MessageMenuAction[] = [...actions,
     { id: "copy", label: t("common.copy"), icon: Copy, attrs: { "data-message-copy": messageKey }, onSelect: () => { void copyText(text); } }];
 
-  /* Hung from the indicator, over no words of any message where there is
-     room (see `menuPlace`). */
+  /* At the indicator, over no words of any message (see
+     `messageMenuPlacement.ts`). The chosen side holds while the menu is open;
+     a scroll carries the menu with the indicator. */
+  const mode = useRef<MessageMenuMode | null>(null);
+  const room = useRef<HTMLElement | null>(null);
+  const unfollow = useRef<(() => void) | null>(null);
+  const release = useCallback(() => {
+    mode.current = null;
+    if (room.current) room.current.style.height = "";
+    unfollow.current?.();
+    unfollow.current = null;
+  }, []);
   const place = useCallback(() => {
     const panel = menu.current, button = indicator.current;
-    if (!panel || !button) return;
-    const { left, top } = menuPlace(button, { width: panel.offsetWidth || 220, height: panel.offsetHeight || 120 });
-    Object.assign(panel.style, { left: left + "px", top: top + "px", right: "auto", bottom: "auto" });
-  }, []);
-
-  useEffect(() => {
-    const panel = menu.current;
     const view = panel?.ownerDocument.defaultView;
-    if (phone || !open || !panel || !view) return;
+    if (!panel || !button || !view) return;
+    room.current = menuRoomOf(button);
+    mode.current = placeMenu(panel, button, room.current, mode.current);
+    if (unfollow.current) return;
+    /* Attached as the menu is placed, so the scroll the room itself causes
+       (the feed following its tail) already carries the menu. */
     const hide = () => panel.hidePopover?.();
-    view.addEventListener("scroll", hide, true);
+    const follow = () => {
+      if (!mode.current) return;
+      if (!indicatorShown(button)) { hide(); return; }
+      mode.current = placeMenu(panel, button, room.current, mode.current);
+    };
+    view.addEventListener("scroll", follow, true);
     view.addEventListener("resize", hide);
-    return () => {
-      view.removeEventListener("scroll", hide, true);
+    unfollow.current = () => {
+      view.removeEventListener("scroll", follow, true);
       view.removeEventListener("resize", hide);
     };
-  }, [open, phone]);
+  }, []);
+  useEffect(() => release, [release]);
 
   /* The composer's counter asks for this message: it comes into view and its
      menu opens. The request is answered once; a later press makes a new one. */
@@ -102,6 +118,8 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
       setOpen(true);
       return;
     }
+    if (menu.current?.matches(":popover-open")) return;
+    mode.current = null;
     place();
     try { menu.current?.showPopover?.(); } catch { /* already open */ }
   }, [request, scope, phone, place]);
@@ -128,7 +146,10 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
       <button ref={indicator} type="button" popoverTarget={phone ? undefined : menuId} title={hint} aria-label={hint}
         aria-haspopup={phone ? "dialog" : "menu"} aria-expanded={open} {...indicatorAttrs}
         className="flex size-11 items-center justify-center rounded-xl text-secondary hover:text-accent focus-visible:ring-2 focus-visible:ring-accent sm:size-9"
-        onClick={() => { if (phone) setOpen(true); else place(); }}>
+        onClick={() => {
+          if (phone) setOpen(true);
+          else if (!menu.current?.matches(":popover-open")) { mode.current = null; place(); }
+        }}>
         <Icon aria-hidden size={15} className={iconClassName} />
       </button>
       <span role="status" className="sr-only"><strong data-outbox-status>{label}</strong>
@@ -154,7 +175,8 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
           data-message-menu="" data-message-menu-for={messageKey}
           onToggle={event => {
             setOpen(event.newState === "open");
-            if (event.newState === "open") place();
+            if (event.newState !== "open") release();
+            else if (!mode.current) place();
           }}
           className="fixed inset-auto m-0 w-max max-w-[min(20rem,calc(100vw-16px))] whitespace-normal rounded-xl border border-border bg-card p-1 shadow-lg">
           <p className="px-3 pb-1 pt-1.5 text-caption text-muted">{label}{detail ? <> · <span data-menu-detail>{detail}</span></> : null}</p>
@@ -171,14 +193,23 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
   );
 }
 
-/** The words drawn inside `root` near the band [top, bottom], as boxes on the screen. */
-function wordBoxes(root: Element, top: number, bottom: number): DOMRect[] {
+/** Every word, bubble and control of the messages near the band [top, bottom], as boxes on the screen. */
+function obstacleBoxes(root: Element, top: number, bottom: number): DOMRect[] {
   const boxes: DOMRect[] = [];
   /* A long transcript has thousands of text nodes; only rows that reach the
-     band the menu can stand in are read. */
-  for (const row of root.querySelectorAll<HTMLElement>("[data-feed-key]")) {
+     band the menu can stand in are read. A message drawn outside the feed is
+     its own row. */
+  const rows = [...root.querySelectorAll<HTMLElement>("[data-feed-key], [data-user-bubble]")]
+    .filter((row) => !row.parentElement?.closest("[data-feed-key]"));
+  for (const row of rows) {
     const box = row.getBoundingClientRect();
     if (box.bottom < top || box.top > bottom) continue;
+    for (const part of row.querySelectorAll("[data-user-bubble], button, img")) {
+      if (part.closest("[popover]")) continue;
+      const rect = part.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) boxes.push(rect);
+    }
+    if (row.matches("[data-user-bubble]")) boxes.push(box);
     const walker = row.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       if (!(node.textContent ?? "").trim() || node.parentElement?.closest(".sr-only, [popover]")) continue;
@@ -190,39 +221,72 @@ function wordBoxes(root: Element, top: number, bottom: number): DOMRect[] {
   return boxes;
 }
 
-/**
- * Where a message's desktop menu hangs: from the indicator, inside the feed,
- * over no words of any message, its own included. In order: left of the
- * indicator level with the bubble's bottom, left of it level with the
- * bubble's top, under the bubble, over it; the first place that is clear
- * wins, else beside the indicator kept inside the window.
- */
-function menuPlace(button: HTMLElement, size: { width: number; height: number }): { left: number; top: number } {
-  const GAP = 6, EDGE = 8;
+/** The menu's own size, read while it is still closed if need be. */
+function menuSize(panel: HTMLElement): { width: number; height: number } {
+  if (panel.matches(":popover-open")) return { width: panel.offsetWidth, height: panel.offsetHeight };
+  const { display, visibility } = panel.style;
+  Object.assign(panel.style, { display: "block", visibility: "hidden" });
+  const size = { width: panel.offsetWidth, height: panel.offsetHeight };
+  Object.assign(panel.style, { display, visibility });
+  return size;
+}
+
+/** The feed's visible box inside the window: where the menu may stand. */
+function menuFrame(button: HTMLElement): { frame: Box; feed: HTMLElement | null } {
   const view = button.ownerDocument.defaultView!;
-  const at = button.getBoundingClientRect();
-  const bubble = (button.closest("[data-user-bubble]") ?? button).getBoundingClientRect();
   const feed = button.closest<HTMLElement>("[data-log-feed-scroller]");
-  const frame = feed?.getBoundingClientRect() ?? new DOMRect(0, 0, view.innerWidth, view.innerHeight);
-  const scope = feed ?? button.ownerDocument.body;
-  const words = wordBoxes(scope, bubble.top - size.height - GAP, bubble.bottom + size.height + GAP);
-  const candidates = [
-    { left: bubble.left - GAP - size.width, top: bubble.bottom - size.height },
-    { left: bubble.left - GAP - size.width, top: bubble.top },
-    { left: at.right - size.width, top: bubble.bottom + GAP },
-    { left: at.right - size.width, top: bubble.top - GAP - size.height },
-  ];
-  const clear = ({ left, top }: { left: number; top: number }) =>
-    left >= Math.max(0, frame.left) + EDGE && top >= Math.max(0, frame.top) + EDGE
-    && left + size.width <= Math.min(view.innerWidth, frame.right) - EDGE && top + size.height <= Math.min(view.innerHeight, frame.bottom) - EDGE
-    && !words.some((box) => box.left < left + size.width && box.right > left && box.top < top + size.height && box.bottom > top);
-  const chosen = candidates.find(clear);
-  if (chosen) return { left: Math.round(chosen.left), top: Math.round(chosen.top) };
-  const above = at.bottom > view.innerHeight / 2;
+  const box = feed?.getBoundingClientRect();
   return {
-    left: Math.round(Math.min(Math.max(EDGE, at.right - size.width), view.innerWidth - EDGE - size.width)),
-    top: Math.round(Math.min(Math.max(EDGE, above ? at.top - 4 - size.height : at.bottom + 4), view.innerHeight - EDGE - size.height)),
+    feed,
+    frame: { left: Math.max(0, box?.left ?? 0), top: Math.max(0, box?.top ?? 0),
+      right: Math.min(view.innerWidth, box?.right ?? view.innerWidth), bottom: Math.min(view.innerHeight, box?.bottom ?? view.innerHeight) },
   };
+}
+
+function indicatorShown(button: HTMLElement): boolean {
+  const at = button.getBoundingClientRect();
+  const { frame } = menuFrame(button);
+  return at.bottom > frame.top && at.top < frame.bottom && at.right > frame.left && at.left < frame.right;
+}
+
+/** The room under the bubble the `room` side stands in (see `UserMessageRow`). */
+function menuRoomOf(button: HTMLElement): HTMLElement | null {
+  return button.closest("[data-user-bubble]")?.closest("[data-message-row-root]")?.querySelector<HTMLElement>(":scope > [data-message-menu-room]") ?? null;
+}
+
+/**
+ * Stands the menu at the indicator and returns the side it took: `held` keeps
+ * the side chosen when the menu opened (a scroll only carries it along).
+ */
+function placeMenu(panel: HTMLElement, button: HTMLElement, room: HTMLElement | null, held: MessageMenuMode | null): MessageMenuMode {
+  const size = menuSize(panel);
+  const bubbleOf = () => (button.closest("[data-user-bubble]") ?? button).getBoundingClientRect();
+  let chosen = held;
+  if (!chosen) {
+    if (room) room.style.height = "";
+    const bubble = bubbleOf();
+    const { frame, feed } = menuFrame(button);
+    chosen = chooseMenuMode({
+      indicator: button.getBoundingClientRect(), bubble, size, frame,
+      obstacles: obstacleBoxes(feed ?? button.ownerDocument.body, bubble.top - size.height - 2 * MENU_GAP,
+        bubble.bottom + size.height + 2 * MENU_GAP),
+    });
+    if (chosen === "room") {
+      if (room) room.style.height = `${menuRoom(size)}px`;
+      /* The room may end under the feed's edge: bring it into view. */
+      const bottom = bubbleOf().bottom + MENU_GAP + size.height;
+      const limit = menuFrame(button).frame.bottom - MENU_EDGE;
+      if (feed && bottom > limit) feed.scrollTop += Math.ceil(bottom - limit);
+    }
+  }
+  const view = button.ownerDocument.defaultView!;
+  const at = menuPosition(chosen, button.getBoundingClientRect(), bubbleOf(), size);
+  Object.assign(panel.style, {
+    left: Math.round(Math.min(Math.max(MENU_EDGE, at.left), view.innerWidth - MENU_EDGE - size.width)) + "px",
+    top: Math.round(Math.min(Math.max(MENU_EDGE, at.top), view.innerHeight - MENU_EDGE - size.height)) + "px",
+    right: "auto", bottom: "auto",
+  });
+  return chosen;
 }
 
 function firstLine(text: string): string {
