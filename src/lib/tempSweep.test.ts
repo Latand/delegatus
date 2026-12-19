@@ -1879,7 +1879,7 @@ test("the paths a refusing process names never stand in for its working director
   expect(attemptProcessReferencesClear(attempt, attempt, scan)).toBeTrue();
   expect(await warmCheckoutInventory(scan, new RepositoryLinkInventory())).toEqual({ checkouts: 0, incomplete: 0 });
   // The same paths read as a working directory would hold the tree and read the checkout.
-  const inspected: ProcessScan = { ownNamespace: null, processes: [{ ...refused, uninspectable: undefined }] };
+  const inspected: ProcessScan = { ownNamespace: null, processes: [{ ...refused, uninspectable: undefined, cwd: checkout }] };
   expect(attemptProcessReferencesClear(attempt, attempt, inspected)).toBeFalse();
   expect(await warmCheckoutInventory(inspected, new RepositoryLinkInventory())).toMatchObject({ checkouts: 1 });
 });
