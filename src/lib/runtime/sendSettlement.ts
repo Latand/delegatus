@@ -228,6 +228,11 @@ export interface SendReceipt {
   delivery?: RuntimeDeliveryMode;
   /** The running turn that delivery interrupted. */
   interruptedTurnId?: string;
+  /** When the recipient seat or the installation owner acknowledged this
+      unconfirmed delivery (`dismiss_attention` target `unconfirmed-delivery`).
+      The outcome and the resend guidance above are unchanged; a reader that
+      counts unconfirmed messages stops counting this one. Absent until then. */
+  acknowledgedAt?: string;
   /** Present when the uncertainty of a send that was never confirmed was
       closed because its recipient was a seat conversation a rotation replaced
       a day or more before (16.12). The state stays what it was: such a send is
@@ -357,6 +362,10 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
   const delivery = deliveryForOperation(file, operationId);
   if (!owner && !delivery) return null;
   const attempt = retryAttemptOwner(file, operationId);
+  /* The acknowledgement lives on this operation's own owner row, the record
+     the alarm's count is kept from, so every reader joins the same mark. */
+  const acknowledgedAt = owner?.incomingUncertaintyAcknowledgement?.at;
+  const acknowledged = acknowledgedAt ? { acknowledgedAt } : {};
   const conversationId = (delivery?.conversationId ?? owner?.conversationId) ?? null;
   const clientMessageId = (delivery?.clientMessageId ?? owner?.clientMessageId) ?? null;
   const kind = (delivery?.command ?? owner?.command)?.kind ?? "send";
@@ -410,6 +419,7 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
       settledAt: owner?.settledAt ?? null,
       ...resendGuidance(settledOwner?.terminalDisposition ?? null, reason),
       evidence: "delivery-record",
+      ...acknowledged,
       ...closedAsField(owner),
     };
   }
@@ -427,6 +437,7 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
     duplicateRisk: false,
     resend: null,
     evidence: "delivery-record",
+    ...acknowledged,
   };
 }
 
