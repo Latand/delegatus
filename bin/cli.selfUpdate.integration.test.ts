@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "bun:test";
@@ -20,9 +21,10 @@ import {
 
 registerSelfUpdateCleanup();
 
-test("relaunch replaces launcher, web and host under the same supervisor PID", async () => {
+test("relaunch keeps the supervisor PID and agent until Ctrl-C stops the replacement release", async () => {
   const fixture = install();
-  const { port, child } = await start(fixture);
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "uk";
+  const { port, child, output } = await start(fixture);
   const before = await until(() => {
     const record = readRecord(fixture.state);
     return record.web.state === "healthy" && record.runtimeHost.state === "healthy" ? record : null;
@@ -31,7 +33,8 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
   children.add(agent);
   const identity = captureProcessIdentity(agent.pid!);
   expect(processIdentityStatus(identity)).toBe("alive");
-  recordFixtureAgent(fixture.state, "codex", identity);
+  const installId = path.basename(before.socket).slice("runtime-host-".length, -".sock".length);
+  recordFixtureAgent(fixture.state, "codex", identity, installId);
   const next = release(fixture, "whole-install");
   writeFileSync(before.releasePointer, JSON.stringify({ sha: next.sha, dir: next.dir, checkoutHead: fixture.first }));
   writeFileSync(before.requestFile, JSON.stringify({ requestId: "whole-install", role: "relaunch", target: next.sha }));
@@ -43,6 +46,7 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
       && record.runtimeHost.state === "healthy" && record.runtimeHost.revision === next.sha.slice(0, 7) ? record : null;
   });
   expect(after.launcher.pid).toBe(before.launcher.pid);
+  expect(after.socket).toBe(before.socket);
   expect(readlinkSync(`/proc/${after.launcher.pid}/cwd`)).toBe(next.dir);
   expect(after.web.pid).not.toBe(before.web.pid);
   expect(after.runtimeHost.pid).not.toBe(before.runtimeHost.pid);
@@ -53,6 +57,14 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
   expect(await served(port)).toBe(next.dir);
   expect(child.exitCode).toBeNull();
   expect(processIdentityStatus(identity)).toBe("alive");
+  const stopLines = () => output().split(/\r?\n/).filter(line => /^\[delegatus\] (Зупинено агентів|Stopped )/.test(line));
+  expect(stopLines()).toEqual([]);
+
+  const closed = once(child, "close");
+  child.kill("SIGINT");
+  expect(await closed).toEqual([0, null]);
+  expect(processIdentityStatus(identity)).toBe("dead");
+  expect(stopLines()).toEqual(["[delegatus] Зупинено агентів: 1."]);
 }, 30_000);
 
 test.skipIf(process.platform !== "linux").each(["delegatus.service", "_viewer.service", "viewer:blue.service", String.raw`viewer@blue\x20team.service`])("managed launcher replacement restores persistent priority in %s", async unit => {
