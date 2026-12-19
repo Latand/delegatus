@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Фабрика ПЗ, що вчиться · Короткий фільм · Delegatus</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="film.css">
+  <script defer src="../assets/uk/captions.js"></script>
+  <script defer src="player.js"></script>
+</head>
+<body class="film">
+  <a class="skip" href="#main">Перейти до вмісту</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Навігація"><a href="#merge">Злиття</a><a href="#board">Інтерфейс</a><a href="#install">Встановлення</a>
+      <span class="langs"><a lang="en" hreflang="en" href="film.html">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html" aria-current="page">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>Фабрика&nbsp;ПЗ, <span>що вчиться</span></h1><p>У новій задачі агенти розробки застосовують уроки попередніх помилок.</p></div>
+      <figure class="cinema">
+        <div class="screen">
+          <video playsinline preload="none" aria-label="Короткий фільм про Delegatus" src="media/film-uk.mp4"></video>
+          <div class="poster map" aria-hidden="true">
+            <svg class="wires" viewBox="0 0 800 450" fill="none">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 0 10 5 0 10Z"/>
+                </marker>
+              </defs>
+              <g stroke-width="2" marker-end="url(#arrow)">
+                <path d="M163 112C220 112 199 195 253 195"/>
+                <path d="M163 291C213 291 209 253 253 253"/>
+                <path d="M540 202H620"/>
+              </g>
+            </svg>
+            <div class="node builder"><i></i>Розробник</div>
+            <div class="node orchestrator"><i></i>Оркестратор</div>
+            <div class="notebook">
+              <svg viewBox="0 0 260 220" fill="none" stroke-linecap="round">
+                <rect x="18" y="14" width="236" height="201" rx="10" fill="var(--stage-muted)"/>
+                <rect x="13" y="8" width="236" height="201" rx="10" fill="var(--paper)"/>
+                <path d="M6 40h15M6 75h15M6 110h15M6 145h15M6 180h15" stroke="var(--stage-muted)" stroke-width="5"/>
+                <path d="M38 66h184" stroke="currentColor" opacity=".32"/>
+                <path d="M46 101l6 6 12-16M46 153l6 6 12-16" stroke="currentColor" stroke-width="4"/>
+                <path d="M83 94h131M83 108h87M83 146h131M83 160h59" stroke="currentColor" stroke-width="6" opacity=".55"/>
+              </svg>
+              <strong>Спільна пам’ять</strong>
+            </div>
+            <div class="node builder next"><i></i>Інший Розробник</div>
+          </div>
+        </div>
+        <figcaption>
+          <div class="controls">
+            <button class="watch" type="button"><span aria-hidden="true">▶</span>Дивитися фільм</button>
+            <span>Українською<span> · 1:39</span></span>
+            <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters">Розділи й субтитри</button>
+          </div>
+          <label class="pick" hidden>Виберіть український фільм третього раунду <input type="file" accept="video/mp4"></label>
+        </figcaption>
+      </figure>
+      <ol id="chapters" hidden>
+        <li><button type="button" data-start="0">Оркестратор</button></li>
+        <li><button type="button" data-start="11.383">Дошка проєкту</button></li>
+        <li><button type="button" data-start="21.467">Рішення з Легатом</button></li>
+        <li><button type="button" data-start="36.817">Розробка й рев’ю</button></li>
+        <li><button type="button" data-start="56.867">Тікер</button></li>
+        <li><button type="button" data-start="67.533">Звіт</button></li>
+        <li><button type="button" data-start="80.55">Спільна пам’ять</button></li>
+      </ol>
+    </section>
+    <section class="merge wrap" id="merge">
+      <h2>Коли до злиття готові кілька PR</h2>
+      <article>
+        <h3>Злиття групи змін у main</h3>
+        <p>Delegatus перевіряє кожну пару PR на конфлікти. Локальні тести можна запустити раз на групу. Якщо перевірка не пройде, Git bisect допоможе знайти проблемний PR.</p>
+        <p>Коли автозлиття ввімкнене, Delegatus може окремо запустити злиття main з гілкою, що відстала чи має конфлікт. Рев’юер перевіряє лише розв’язання конфлікту. Якщо зміниться поведінка коду, агент покаже точні рядки й зачекає на ваше рішення.</p>
+      </article>
+      <article>
+        <h3>Перевірка останнього коміту</h3>
+        <p>У кожному раунді новий Рев’юер перевіряє останній коміт без чату Розробника й попередніх рев’ю. Код Claude може перевірити Codex. Якщо коміт у PR змінився, автозлиття зупиняється.</p>
+        <p>За замовчуванням є три раунди, максимум дев’ять. Після останнього виправлення система за вашим вибором продовжить без рев’ю, зачекає на схвалення або запустить ще одну перевірку.</p>
+      </article>
+      <article>
+        <h3>Робота триває без нагляду</h3>
+        <p>Тікер перевіряє збережений стан без виклику моделі. Є 23 причини розбудити Оркестратора, зокрема зависла задача чи незлитий PR. Якщо одне джерело недоступне, інші сигнали надходять і далі.</p>
+        <p>Після перезапуску агент може повторити етап у тій самій робочій копії. Якщо вичерпав ліміт, то може продовжити після його поновлення. Коли контекст заповниться наполовину, Оркестратор може передати роботу новій сесії.</p>
+      </article>
+      <article>
+        <h3>Пам’ять кожної ролі</h3>
+        <p>Куратор за розкладом об’єднує дублікати й архівує застарілі правила ролі, проєкту чи машини. Зміни можна скасувати. Рев’юери й верифікатори стартують без цих правил.</p>
+        <p>Delegatus може імпортувати нотатки Claude й Codex. З ваших відповідей у формах Куратор може вивести правила для подальших рішень Легата.</p>
+      </article>
+      <details>
+        <summary>Порівняти з Claude Code</summary>
+        <div class="sources">
+          <p><cite lang="en">Projects · Overview</cite> В огляді до групи Landing потрапляють PR у черзі на злиття та схвалені PR з автозлиттям.</p>
+          <p><cite lang="en">Code Review</cite> Під час рев’ю Claude публікує зауваження й має доступ до репозиторію лише для читання.</p>
+          <p><cite lang="en">Dynamic workflows</cite> Після виходу із сеансу процес продовжиться, коли Claude запустить його знову.</p>
+          <p><cite lang="en">Auto memory</cite> На старті Claude читає до 200 рядків індексу пам’яті в межах 25 КБ.</p>
+        </div>
+      </details>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>Дошка проєкту</h2><p>Колонки «Вхідні», «У роботі» й «Очікують» показують стан задач. На картці видно етапи пайплайна й причину очікування.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-uk.svg" alt="Дошка із задачами про повернення платежів у колонках «Вхідні», «У роботі» й «Очікують». На картці видно етапи розробки та перевірки.">
+      </div>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Встановити Delegatus</h2><p>Встановіть CLI за допомогою Bun і запустіть Delegatus.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+  <script type="text/vtt" id="epilogue">
+44
+00:01:20.950 --> 00:01:23.650
+Через велику літеру пошук не спрацював.
+
+45
+00:01:23.700 --> 00:01:26.700
+Після виправлення Розробник зберігає правило.
+
+46
+00:01:26.800 --> 00:01:29.500
+Ви просите вказати у звіті кількість тестів.
+
+47
+00:01:29.550 --> 00:01:32.150
+Оркестратор теж записує урок.
+
+48
+00:01:32.250 --> 00:01:35.450
+Інший Розробник уже має правило для пошуку.
+
+49
+00:01:35.550 --> 00:01:38.450
+Обидва запити знаходять ті самі звіти.
+  </script>
+</body>
+</html>

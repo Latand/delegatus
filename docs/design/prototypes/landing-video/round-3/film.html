@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A software factory that learns · Short film · Delegatus</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="film.css">
+  <script defer src="../assets/en/captions.js"></script>
+  <script defer src="player.js"></script>
+</head>
+<body class="film">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Navigation"><a href="#merge">Merging</a><a href="#board">Interface</a><a href="#install">Install</a>
+      <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Your coding agents carry lessons from past mistakes into the next task.</p></div>
+      <figure class="cinema">
+        <div class="screen">
+          <video playsinline preload="none" aria-label="Delegatus short film" src="media/film-en.mp4"></video>
+          <div class="poster map" aria-hidden="true">
+            <svg class="wires" viewBox="0 0 800 450" fill="none">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 0 10 5 0 10Z"/>
+                </marker>
+              </defs>
+              <g stroke-width="2" marker-end="url(#arrow)">
+                <path d="M163 112C220 112 199 195 253 195"/>
+                <path d="M163 291C213 291 209 253 253 253"/>
+                <path d="M540 202H620"/>
+              </g>
+            </svg>
+            <div class="node builder"><i></i>Builder</div>
+            <div class="node orchestrator"><i></i>Orchestrator</div>
+            <div class="notebook">
+              <svg viewBox="0 0 260 220" fill="none" stroke-linecap="round">
+                <rect x="18" y="14" width="236" height="201" rx="10" fill="var(--stage-muted)"/>
+                <rect x="13" y="8" width="236" height="201" rx="10" fill="var(--paper)"/>
+                <path d="M6 40h15M6 75h15M6 110h15M6 145h15M6 180h15" stroke="var(--stage-muted)" stroke-width="5"/>
+                <path d="M38 66h184" stroke="currentColor" opacity=".32"/>
+                <path d="M46 101l6 6 12-16M46 153l6 6 12-16" stroke="currentColor" stroke-width="4"/>
+                <path d="M83 94h131M83 108h87M83 146h131M83 160h59" stroke="currentColor" stroke-width="6" opacity=".55"/>
+              </svg>
+              <strong>Shared memory</strong>
+            </div>
+            <div class="node builder next"><i></i>Next Builder</div>
+          </div>
+        </div>
+        <figcaption>
+          <div class="controls">
+            <button class="watch" type="button"><span aria-hidden="true">▶</span>Play film</button>
+            <span>English<span> · 1:39</span></span>
+            <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters">Chapters and captions</button>
+          </div>
+          <label class="pick" hidden>Choose the English round 3 film <input type="file" accept="video/mp4"></label>
+        </figcaption>
+      </figure>
+      <ol id="chapters" hidden>
+        <li><button type="button" data-start="0">The Orchestrator</button></li>
+        <li><button type="button" data-start="11.167">The project Board</button></li>
+        <li><button type="button" data-start="21.483">A decision with Legatus</button></li>
+        <li><button type="button" data-start="36.567">Build and review</button></li>
+        <li><button type="button" data-start="57.067">The Tick</button></li>
+        <li><button type="button" data-start="68.583">The report</button></li>
+        <li><button type="button" data-start="80.75">Shared memory</button></li>
+      </ol>
+    </section>
+    <section class="merge wrap" id="merge">
+      <h2>When several pull requests are ready</h2>
+      <article>
+        <h3>Merge a batch into main</h3>
+        <p>Delegatus checks every pair of candidate PRs for conflicts. One local test run can cover the batch. If a check fails, Git bisect can help identify the PR that caused it.</p>
+        <p>With auto-merge on, Delegatus can start a separate task to merge main into a branch that fell behind or has conflicts. A Reviewer checks just the resolution. If it would change behaviour, the agent stops and shows you the exact lines.</p>
+      </article>
+      <article>
+        <h3>Review the latest commit</h3>
+        <p>Each round starts a fresh Reviewer on the latest commit, without the Builder’s chat or earlier reviews. Codex can review Claude’s code. If the PR no longer matches the queued commit, auto-merge stops.</p>
+        <p>The default is three rounds. You can set up to nine. After the last fix, your policy can allow the change through without another review, wait for your approval or require one last review.</p>
+      </article>
+      <article>
+        <h3>Keep work moving unattended</h3>
+        <p>The Tick checks saved state without calling a model. It can wake the Orchestrator for 23 reasons, including a stalled task or a PR left open. If one source goes offline, the other signals still get through.</p>
+        <p>After a restart, an interrupted stage can try again in the same worktree. If it hits a usage limit, it can resume after the reset. You can set the Orchestrator to hand over to a fresh session at half its context window.</p>
+      </article>
+      <article>
+        <h3>Keep role memory current</h3>
+        <p>A separate Curator periodically combines duplicates and archives stale rules by role, project or machine. You can undo a pass. Reviewers and verifiers start without these rules.</p>
+        <p>Delegatus can import Claude and Codex notes. The Curator can turn your answers on decision forms into preferences for Legatus.</p>
+      </article>
+      <details>
+        <summary>Compare with Claude Code</summary>
+        <div class="sources">
+          <p><cite lang="en">Projects · Overview</cite> The Landing group includes PRs queued to merge and approved PRs with auto-merge on.</p>
+          <p><cite lang="en">Code Review</cite> Claude posts review comments with read-only access to the repository.</p>
+          <p><cite lang="en">Dynamic workflows</cite> After you exit, Claude must relaunch the workflow to resume it.</p>
+          <p><cite lang="en">Auto memory</cite> At startup, Claude loads up to 200 lines or 25 KB of its memory index, whichever comes first.</p>
+        </div>
+      </details>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>The project Board</h2><p>Inbox, In progress and Waiting show where each task stands. Cards show the pipeline stages and what a task is waiting for.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-en.svg" alt="Board with refund tasks in Inbox, In progress and Waiting. The refunds card shows its build, review and verification stages.">
+      </div>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Install Delegatus</h2><p>Install the CLI with Bun, then start Delegatus.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+  <script type="text/vtt" id="epilogue">
+44
+00:01:21.150 --> 00:01:23.850
+A capital letter broke the search.
+
+45
+00:01:23.900 --> 00:01:26.900
+After the fix, the Builder saves a rule.
+
+46
+00:01:27.000 --> 00:01:29.700
+You ask for the test count in the report.
+
+47
+00:01:29.750 --> 00:01:32.350
+The Orchestrator saves that lesson too.
+
+48
+00:01:32.450 --> 00:01:35.650
+A new Builder starts with the search rule.
+
+49
+00:01:35.750 --> 00:01:38.650
+Both spellings find the same reports.
+  </script>
+</body>
+</html>
