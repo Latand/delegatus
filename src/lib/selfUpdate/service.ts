@@ -1715,6 +1715,7 @@ export class SelfUpdateService {
       bun: this.deps.bun,
       logDir: join(this.deps.dir, "steps"),
       releasesDir: record.releasesDir,
+      releasePointer: record.releasePointer,
       env: this.deps.buildEnv(scratch),
     }, (release, assertReady) => pointer.publish(release, assertReady), () => this.changed());
     this.runnerRecord = record.releasePointer;
