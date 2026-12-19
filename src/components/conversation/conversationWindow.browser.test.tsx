@@ -8498,7 +8498,12 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               const delivered = [...document.querySelectorAll<HTMLElement>("[data-own-message]")]
                 .filter((row) => !row.hasAttribute("data-unconfirmed-message")
                   && !row.querySelector("[data-operator-delivery]:not([data-operator-delivery=confirmed])"))
-                .map((row) => ({ text: (row.querySelector("[data-user-bubble]")?.textContent ?? "").trim().slice(0, 40),
+                .map((row) => ({ text: (() => {
+                  /* The words drawn, without what only a screen reader hears. */
+                  const words = row.querySelector("[data-user-bubble]")?.cloneNode(true) as HTMLElement | undefined;
+                  words?.querySelectorAll(".sr-only").forEach((node) => node.remove());
+                  return (words?.textContent ?? "").trim().slice(0, 60);
+                })(),
                   indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
                   copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]") && visible(button)) }));
               const probe = document.createElement("span");
