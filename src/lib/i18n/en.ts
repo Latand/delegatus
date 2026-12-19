@@ -2161,7 +2161,7 @@ export const en = {
   "telegram.bot.readd": "Re-add the bot to this group to apply privacy mode off",
   "telegram.bot.aliasLabel": "Alias agents use",
   "telegram.bot.aliasShort": "Alias",
-  "telegram.bot.aliasHint": "Optional",
+  "telegram.bot.aliasHint": "Set an alias to allow posting",
   "telegram.bot.mayPost": "Agents may post",
   "telegram.bot.storeMessages": "Store group messages",
   "telegram.bot.storeMessagesHint": "Reads what the paired clone sees in this group through Celestia, about once a minute.",
