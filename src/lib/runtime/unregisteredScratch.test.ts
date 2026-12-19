@@ -71,7 +71,8 @@ const empty: ProcessScan = { ownNamespace: null, processes: [] };
 const unreadableHolder: ProcessScan = { ownNamespace: null, processes: [
   { pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "ssh-agent" },
 ] };
-const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false, paths, references });
+const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false,
+  ...(paths[0] ? { cwd: paths[0] } : {}), paths, references });
 /** Real reference observer and admission; fixed container, lane and custody observations. */
 const ports = (over: Partial<UnregisteredScratchPorts> = {}): UnregisteredScratchPorts => ({
   mode: "on", now: () => NOW, scan: () => empty, containers: async () => true, availableBytes: () => 400e9,
