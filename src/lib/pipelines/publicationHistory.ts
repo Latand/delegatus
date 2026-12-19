@@ -6,8 +6,19 @@ export const APP_PUSH_WAIT_REASON = "waiting for GitHub to accept the App push";
 export const APP_PUSH_WINDOW_ENDED_REASON = `${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended`;
 export const APP_PUSH_RETRY_WINDOW_MS = 60 * 60_000;
 
+/** Remote reconciliation of a quiescent publisher whose accepted head is not
+ * on the remote. The first is written when the publisher left no outcome, the
+ * second when it recorded an unconfirmed success. Both park texts outlive the
+ * operation that produced them: a takeover replaces it with a new epoch. */
+export const INTERRUPTED_PUBLICATION_NOT_LANDED = "interrupted publication did not leave its accepted head on the remote";
+export const UNCONFIRMED_PUBLICATION_NOT_LANDED = "publication did not leave its accepted head on the remote; the executor completed without confirmation";
+
+export function notLandedPublicationPark(detail: string | null | undefined): boolean {
+  return detail === INTERRUPTED_PUBLICATION_NOT_LANDED || detail === UNCONFIRMED_PUBLICATION_NOT_LANDED;
+}
+
 export function publicationInterrupted(result: { error: string; outcome?: "not-landed" | "superseded" }): boolean {
-  return result.outcome !== "superseded" && (result.outcome === "not-landed" || result.error === "interrupted publication did not leave its accepted head on the remote");
+  return result.outcome !== "superseded" && (result.outcome === "not-landed" || result.error === INTERRUPTED_PUBLICATION_NOT_LANDED);
 }
 
 export function publicationEnvironmentFailure(result: { error: string; failure?: Pick<PipelinePublicationFailure, "step" | "outputTail"> & Partial<PipelinePublicationFailure> }): boolean {
