@@ -158,6 +158,8 @@ export interface ProjectAccountSelectionInput {
   unavailableIds?: readonly string[];
   /** Automatic seat replacement uses subscription capacity. Quota rotation also requires fresh usage below its threshold. */
   ranking?: AccountCapacityRanking;
+  /** Guest relay keeps a saved preference only while it has fresh included quota. */
+  guestRelay?: boolean;
   /**
    * Historical caller hint, retained for compatibility. Every unpinned launch
    * now ranks its permitted accounts by capacity and binding reset (#2018),
@@ -220,6 +222,13 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     : null;
   const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
+  /* A guest relay answer keeps its saved account while that account still has
+     fresh included quota; otherwise the ordinary ranking picks another. */
+  if (input.guestRelay && preferred && !input.excludedIds?.includes(preferred)) {
+    const saved = selectHeadlessAccount(candidates.filter(account => account.id === preferred), [...input.observations], preferred, [],
+      input.now, input.model, undefined, input.ranking, undefined, true);
+    if (saved.kind === "available") return saved;
+  }
   const selected = selectHeadlessAccount(
     candidates,
     [...input.observations],
@@ -227,9 +236,10 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     [...(input.excludedIds ?? [])],
     input.now,
     input.model,
-    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    input.guestRelay ? undefined : id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
     input.ranking,
     requestedId ? undefined : fallbackIds,
+    input.guestRelay,
   );
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : allowed ?? permitted.map((account) => account.id);
