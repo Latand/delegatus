@@ -7702,6 +7702,8 @@ describe("dictation recovery status", () => {
             expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
           }
           const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          // A notice that says the shown words stay in the field is true: they are there.
+          if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
           if (issue === "stored" || issue === "retried") {
             // The words that were on screen are in the field, and the retry sits beside the notice.
             expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
@@ -7711,7 +7713,7 @@ describe("dictation recovery status", () => {
             expect(box!.height).toBeGreaterThanOrEqual(width < 640 ? 44 : 32);
           } else {
             expect(await retry.count()).toBe(0);
-            expect(await field.inputValue()).toBe(draft);
+            if (issue !== "unsaved") expect(await field.inputValue()).toBe(draft);
           }
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);

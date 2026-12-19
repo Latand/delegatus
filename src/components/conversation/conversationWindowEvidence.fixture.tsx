@@ -2788,7 +2788,7 @@ function DictationStatusFixture() {
 function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: "en" | "uk" }) {
   const { t } = useLocale();
   const seeded = issue === "stored" || issue === "retried";
-  const composer = useComposer({ initialText: () => seeded ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
+  const composer = useComposer({ initialText: () => seeded || issue === "unsaved" ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
     dictationScope: seeded ? DICTATION_SCOPE : undefined });
   const recording = issue === "reconnecting" || issue === "offline";
   const status = recording || seeded ? composer.status : { kind: "err" as const, text: issue === "buffer" ? t("dictation.bufferLimit")
