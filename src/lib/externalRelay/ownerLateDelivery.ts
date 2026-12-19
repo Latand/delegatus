@@ -12,6 +12,7 @@ import { isDeepStrictEqual } from "node:util";
 import { answerCapabilities } from "./answerV2";
 import { isOwnerRequestTimeoutReply } from "./requestTimeout";
 import { ownerLateDeliveryAllowed } from "./ownerAuthority";
+import { recordRelayAnswerInBotStore } from "./answerBotStore";
 
 /** Older custody rows retained the input in the answer record. Reconstruct only
  * from that record and the already verified owner request, never from chat text. */
@@ -213,7 +214,16 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
       if (missingContextAlarm) console.error("ALARM: Owner relay late delivery pending-delivery-context; answer retained without execution reservation", JSON.stringify({ requestId }));
       return { body, delivery: "unconfirmed" };
     }
-    if (pending.parts.every(part => part.receipt)) return { body, delivery: "accepted" };
+    const accepted = async () => {
+      // Sent as the clone: record the Telegram ids in the bot store.
+      if (body.outcome === "answered") await recordRelayAnswerInBotStore({ relayId: relay.id, apiBase: relay.api_base, targetId, requestId,
+        conversationId: run.conversationId ?? null, answer: body.answer, at: Date.now(),
+        receipts: (pending?.parts ?? []).flatMap(part => part.receipt ? (part.receipt.messageIds?.length ? part.receipt.messageIds : [part.receipt.messageId])
+          .map((messageId, index) => ({ chatId: String(part.payload.chat_id), messageId, text: index === 0 ? part.payload.text : null,
+            topicId: part.payload.message_thread_id ?? null, replyToMessageId: part.payload.reply_to_message_id ?? null })) : []) });
+      return { body, delivery: "accepted" as const };
+    };
+    if (pending.parts.every(part => part.receipt)) return await accepted();
     if (["retry-expired", "refused"].includes(pending.status ?? "") || (pending.nextAttemptAt ?? 0) > Date.now())
       return { body, delivery: "unconfirmed" };
     for (let index = 0; index < pending.parts.length; index++) {
@@ -258,7 +268,7 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
         return { body, delivery: "unconfirmed" };
       }
     }
-    return { body, delivery: "accepted" };
+    return await accepted();
   } catch (error) {
     console.error("Owner relay late delivery pending", JSON.stringify({ requestId,
       diagnostic: ownerTurnDiagnostic("exception", error, [relay.credential]) }));

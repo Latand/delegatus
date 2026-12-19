@@ -2,6 +2,7 @@ import { RelayPollDiagnostics, relayPollFailure } from "./pollDiagnostics";
 import { ownerTierFor } from "./profile";
 import { removeOwnerRunDirectory } from "./runDirectory";
 import { ownerTurnDiagnostic } from "./diagnostic";
+import { recordRelayAnswerInBotStore } from "./answerBotStore";
 import { deliverOwnerLateAnswer, expireOwnerLateAnswer, ownerLateAnswerTerminal, ownerLateAnswerUndeliverable, ownerRecoveryRequest } from "./ownerLateDelivery";
 import { ownerFailureAnswer, ownerFailureHandoffStatus, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
 import { effectiveOwnerRunTier, ownerRelayFailureReplyAuthorized, ownerRunIsRequester } from "./ownerAuthority";
@@ -352,6 +353,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
           ...(delivery === "unconfirmed" ? { capacityReleased: true as const } : {}),
           ownerTurn: { ...row.ownerTurn!, ...(delivery !== "unconfirmed" ? { completionAttempt: undefined } : {}) },
         }), Date.now() + 5000);
+        if (delivery === "accepted") await recordRelayAnswerInBotStore({ relayId: relay.id, apiBase: relay.api_base, targetId: run.targetId,
+          requestId: run.requestId, conversationId: held.conversationId ?? null, answer, delivery: held.ownerTurn?.delivery ?? null, request, at: Date.now() });
         if (delivery !== "accepted") {
           // Keep uncertain attempts fenced. A definite refusal leaves the
           // saved reply eligible for late delivery once its deadline passes.
