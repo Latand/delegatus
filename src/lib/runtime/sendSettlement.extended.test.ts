@@ -2886,6 +2886,53 @@ test("a five-week switching-account hold closes without a receipt reader and sta
   } finally { active.close(); }
 });
 
+test("a send fenced at its deadline behind an account switch names that switch as its primary failure, also after restart", async () => {
+  const accepted = Date.parse("2026-12-18T21:14:26Z");
+  setSystemTime(accepted);
+  const { active } = completionFixture("named-switch-hold", { now: () => accepted, sqlite: true });
+  try {
+    active.registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
+      requestId: "named-switch", expectedRevision: active.registry.engineRouting("codex").revision });
+    const migration = active.registry.conversation(active.conversationId)!.migration!;
+    const held = active.registry.holdDelivery(active.conversationId, "an order for the seat", "named-switch-message");
+    setSystemTime();
+    expect(held).toMatchObject({ state: "held", fencedBy: migration.operationId });
+    const now = () => accepted + SETTLEMENT_WINDOW_MS + 60_000;
+    const result = await settleDueSends({ registry: active.registry, client: null, now });
+    expect(result.settled).toEqual([{ operationId: held.command.operationId, state: "failed", duplicateRisk: false }]);
+    const wait = migration.phase === "waiting-turn" ? "switch-after-turn" : "switching-accounts";
+    const named = {
+      state: "failed",
+      reason: SEND_LOST_REASON,
+      resend: "safe",
+      primaryFailure: {
+        status: "failed",
+        reason: `held behind account switch ${migration.operationId} to account target (${wait}, phase ${migration.phase} since ${migration.startedAt ?? migration.updatedAt}); the switch never released it, so nothing was sent`,
+      },
+    };
+    const receipt = sendReceiptFor(active.registry.deliverySnapshotForOperation(held.command.operationId), held.command.operationId);
+    expect({ state: receipt?.state, reason: receipt?.reason, resend: receipt?.resend, primaryFailure: receipt?.primaryFailure }).toEqual(named);
+    active.registry.close();
+    const reopened = new AgentRegistry(active.registryPath, undefined, undefined, { sqliteMode: "sqlite" });
+    try {
+      const replay = sendReceiptFor(reopened.deliverySnapshotForOperation(held.command.operationId), held.command.operationId);
+      expect({ state: replay?.state, reason: replay?.reason, resend: replay?.resend, primaryFailure: replay?.primaryFailure }).toEqual(named);
+    } finally { reopened.close(); }
+  } finally { active.close(); }
+});
+
+test("a send fenced at its deadline with no switch holding it carries no switch failure", async () => {
+  const accepted = Date.parse("2026-12-18T21:14:26Z");
+  setSystemTime(accepted);
+  const { active } = completionFixture("unswitched-hold", { now: () => accepted, sqlite: true });
+  try {
+    const held = active.registry.holdDelivery(active.conversationId, "an order for the seat", "unswitched-message");
+    setSystemTime();
+    const { heldSwitchFailure } = await import("./sendSettlement");
+    expect(heldSwitchFailure(active.registry.deliverySnapshotForOperation(held.command.operationId), held)).toBeUndefined();
+  } finally { active.close(); }
+});
+
 test("proven target death fences a queued send before its ordinary deadline", async () => {
   const { active } = completionFixture("dead-target-pending");
   try {
