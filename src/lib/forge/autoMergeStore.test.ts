@@ -2639,7 +2639,7 @@ test("full and summary rows explain admission from scoped evidence without savin
   lanes[0]!.closedAt = iso(T0 - 7200001);
   const links = { pipelines: Object.fromEntries(lanes.slice(0, 2).map((lane, index) =>
     [lane.id, { links: [{ kind: "pr", repository: REPO, number: index + 10, via: [] }] }])), tasks: {} };
-  const render = (enabled: boolean, state = "open", baseRefName: string | undefined = "main", headRefOid = HEAD) => {
+  const render = (enabled: boolean, state = "open", baseRefName: string | null = "main", headRefOid = HEAD) => {
     let calls = 0;
     const cache = { repository: () => ({ pr: (number: number) => ({ number, state, ...(baseRefName ? { baseRefName } : {}), headRefOid }) }) };
     const full = projectIntegration(lanes, links as unknown as Parameters<typeof projectIntegration>[1],
@@ -2659,7 +2659,7 @@ test("full and summary rows explain admission from scoped evidence without savin
      were read, another base, or a merge after a further push. The PR waits on
      nobody, so no hint (never "off", "earlier" or "unavailable") names one. */
   for (const enabled of [false, true]) {
-    expect(render(enabled, "merged", undefined)).toEqual([undefined, undefined, undefined]);
+    expect(render(enabled, "merged", null)).toEqual([undefined, undefined, undefined]);
     expect(render(enabled, "merged", "other")).toEqual([undefined, undefined, undefined]);
     expect(render(enabled, "merged", "main", "b".repeat(40))).toEqual([undefined, undefined, undefined]);
   }
@@ -2723,7 +2723,7 @@ test("an abandoned batch reservation stops holding lane creation and the queue a
     { batch: 99, now: Date.now() - BATCH_LANDING_ADMISSION_MS - 1 })).toBeNull();
   expect((await createPipelineWithDelivery(draft("creation-after"), target)).delivery?.disposition).toBe("owner");
   /* Past the lease the merger can no longer record an intent, so it never sends its merge. */
-  expect(await markBatchLandingIntent("creation-abandoned", REPO)).toBe("Batch landing reservation is gone");
+  expect(await markBatchLandingIntent("creation-abandoned", REPO)).toBe("Batch landing admission lease expired");
 
   /* The queue: a merger recorded its intent and stopped. */
   savePipelines([completedLane("batch-held")]);
