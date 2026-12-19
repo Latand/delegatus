@@ -2549,6 +2549,36 @@ const actionResponse = (sample: string, body: WireCall) => ({ body: {
   ...x1Results[sample]!, call_id: body.call_id, tool: "tool" in body ? body.tool : x1Results[sample]!.tool,
 } });
 
+for (const [label, wireCode, code, message, audience] of [
+  ["balance", "insufficient_balance", "insufficient_balance", "Insufficient balance.", undefined],
+  ["unknown", "unlisted service detail", "unrecognized_service_code", "The action failed.", undefined],
+  ["withheld", "insufficient_balance", "insufficient_balance", "Insufficient balance.", "owner"],
+] as const) test(`an image action error keeps a safe diagnostic through the runner (${label})`, async () => {
+  const request = x1Request("actions_admin");
+  request.request_id = `image_error_${label}`;
+  request.input.request_text = "Generate a quiet forest.";
+  const withheld = audience === "owner";
+  const serviceOutput = "Private service detail: " + wireCode;
+  const run = await runLoopCase({ request, runtime: { now: () => 0 },
+    plan: `if(round===1)return {action:'call',text:'',reply_to:null,calls:[call('generate_image',{prompt:'A quiet forest'})]};
+      return {...reply,text:results[0]?.code==='insufficient_balance'?'There is not enough balance to generate the image.':'The image could not be generated.'};`,
+    response: (body) => ({ body: { ...actionResponse("action_error", body).body, code: wireCode, output: serviceOutput, audience } }),
+  });
+  expect(run.calls).toHaveLength(1);
+  const projections = projectionsOf(run);
+  expect(projections).toHaveLength(1);
+  expect(projections[0]).toMatchObject({ effect: "action", status: "error", output: withheld ? "" : message });
+  if (withheld) expect(projections[0]).not.toHaveProperty("code");
+  else expect(projections[0].code).toBe(code);
+  expect(run.record?.toolCalls).toEqual([expect.objectContaining({
+    tool: "generate_image", effect: "action", status: "error", code, message, local: false, withheld,
+  })]);
+  expect(run.rounds[1].prompt).not.toContain(serviceOutput);
+  expect(JSON.stringify(run.record)).not.toContain(serviceOutput);
+  expect(run.completion).toMatchObject({ outcome: "answered", answer: { text: !withheld && code === "insufficient_balance"
+    ? "There is not enough balance to generate the image." : "The image could not be generated." } });
+});
+
 for (const status of ["ok", "error"] as const) test(`late generic action ${status} reaches the next runner round`, async () => {
   const request = x1Request("actions_admin");
   request.request_id = `generic_receipt_${status}`;
