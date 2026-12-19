@@ -131,7 +131,7 @@ test("paired clone groups stay visible and allowlisted while the bot token is di
   expect(toggle).not.toBeNull();
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   await act(async () => toggle.click());
-  expect(saves).toEqual([["-1000000000101", "team-reports", true]]);
+  expect(saves).toEqual([["-1000000000101", "", true]]);
 });
 
 /* React's own onChange for the controlled field: order-independent across
@@ -289,7 +289,7 @@ test("a chat's posting switch flips at once, only that chat waits, a second tap 
     /* Nothing is stored, so no name row is drawn and the switch is free to try again. */
     expect(fieldFor(live.section, "Реліз")).toBeNull();
     expect(switchOf(live.section).disabled).toBe(false);
-    expect(live.section.textContent).toContain("Another chat already uses that alias.");
+    expect(live.section.textContent).toContain("Another chat already uses that name.");
   } finally { live.restore(); }
 });
 

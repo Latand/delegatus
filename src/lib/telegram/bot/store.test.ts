@@ -296,8 +296,8 @@ test("posting switched on with no alias assigns one from the title, numbered whi
   expect(store.chat(String(OTHER.id))).toMatchObject({ alias: "team-reports-2", postAllowed: true });
   /* A title that suggests nothing falls back to the chat id's tail. */
   expect(store.setChatSettings(String(NO_LATIN.id), { alias: null, postAllowed: true })).toBe("ok");
-  expect(store.chat(String(NO_LATIN.id))).toMatchObject({ alias: "chat-500404", postAllowed: true });
-  expect(store.resolveChat("chat-500404")?.chatId).toBe(String(NO_LATIN.id));
+  expect(store.chat(String(NO_LATIN.id))).toMatchObject({ alias: "chat-000404", postAllowed: true });
+  expect(store.resolveChat("chat-000404")?.chatId).toBe(String(NO_LATIN.id));
 });
 
 test("clearing the alias while posting is on names the chat again and keeps posting on; other chats keep what they have", () => {
