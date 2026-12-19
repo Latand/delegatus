@@ -135,6 +135,15 @@ export function autoRotationStep(input: {
   return answer("wait", busy ? "seat is mid-turn" : "turn state is unknown or a wake is in flight");
 }
 
+/** The Claude account the incumbent seat runs on, or null for another engine
+    or an account the registry cannot name. */
+function claudeIncumbentAccount(sources: SeatTickSources, project: string, conversationId: string): string | null {
+  try {
+    if (sources.seatFor(project).active?.engine !== "claude") return null;
+    return sources.registry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.accountId ?? null;
+  } catch { return null; }
+}
+
 /** Persist intent before effects. The normal rotation command owns handoff and authority. */
 export async function runSeatAutoRotation(
   input: SeatTickCheckInput, sources: SeatTickSources,
@@ -264,7 +273,12 @@ export async function runSeatAutoRotation(
         return automaticReplacementHold(a.conversationId, sources, input.policy.stallAfterMs);
       };
       const rotate = ports.rotate ?? (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation;
+      /* A context rotation renews the seat's context only. A Claude successor
+         keeps the incumbent's account (operator decision, 2026-12-19); the
+         capacity pick never moves the seat to another Claude account. */
+      const claudeAccountId = claudeIncumbentAccount(sources, input.project, a.conversationId);
       const result = await rotate({ project: input.project, clientRequestId: seatAutoRotationKey(a.id), expectedIncumbentSeatEpoch: a.seatEpoch,
+        ...(claudeAccountId ? { accountId: claudeAccountId } : {}),
         handoffNotes: `Automatic rotation at the context threshold: ${a.tokens} of ${a.windowTokens} tokens (${Math.round(a.tokens / a.windowTokens * 100)}%, provider-reported); threshold ${a.thresholdPercent}%.` }, undefined, null,
       { autonomous: true, seatRecovery: true, replacementHold, automaticReplacement: { conversationId: a.conversationId, seatEpoch: a.seatEpoch,
         recheckCapacity: true, capacityPolicy: "headroom" } });

@@ -576,7 +576,9 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
 });
 
 
-test.each(parkedAccountCases.flatMap(item => (["binding", "login", "capacity"] as const).map(event => ({ ...item, event }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(parkedAccountCases.filter(item => item.engine === "codex").flatMap(item => (["binding", "login", "capacity"] as const).map(event => ({ ...item, event }))))
 ("a fresh allowed $engine account resumes a parked $kind stage after $event", async ({ engine, kind, event }) => {
   const f = await parkedAccountHarness(engine, kind);
   if (event !== "binding") f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
@@ -624,7 +626,9 @@ test.each(parkedAccountCases)("a pinned $engine $kind park requires fresh proof 
 });
 
 
-test.each(["claude", "codex"] as const)("a fresh allowed %s account replaces an authentication target refused before reservation", async engine => {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(["codex"] as const)("a fresh allowed %s account replaces an authentication target refused before reservation", async engine => {
   const f = await parkedAccountHarness(engine, "auth_required");
   await tickPipelines([], f.h.ports);
   const spawn = f.h.ports.spawnAgent;

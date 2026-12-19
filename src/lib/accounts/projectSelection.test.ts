@@ -479,6 +479,16 @@ test("fallback placement keeps ongoing work while new launches return to a prima
   expect(selectProjectAccount({ ...input, accounts: ACCOUNTS })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
+test("a Claude placement holds without room until the binding drops it; Codex still moves on lost room", () => {
+  const input = { project: ATLAS, observations: [observation(RESERVED, 100), observation(SPARE, 0)],
+    bindings: [binding(RESERVED), binding(SPARE)], now: NOW };
+  expect(placedAccountHolds({ ...input, engine: "claude", accountId: RESERVED })).toBe(true);
+  expect(placedAccountHolds({ ...input, engine: "claude", accountId: RESERVED, bindings: [binding(SPARE)] })).toBe(false);
+  expect(placedAccountHolds({ ...input, engine: "codex", accountId: RESERVED,
+    bindings: input.bindings.map(row => ({ ...row, engine: "codex" })),
+    observations: input.observations.map(row => ({ ...row, engine: "codex" })) })).toBe(false);
+});
+
 test("fallback covers blocked, limit-wait and credit-guarded primaries", () => {
   const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS,
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };

@@ -32,6 +32,8 @@ import { assertSeatTickWork, seatTickWorkRemainingMs, seatTickWorkSignal } from 
 import { StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
 import { effectiveSeatTickSettings, readSeatTickSettings } from "./seatTickSettings";
 import type { SeatQuotaWaitReason } from "./types";
+import { claudeAccountWaitReason, closeClaudeAccountDecisions, requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
+import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 
 type Seat = { conversationId: string; seatEpoch: number; designatedAt: string };
 export interface SeatQuotaObservation {
@@ -780,6 +782,16 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     waiting = false;
   }
   const threshold = (observation.usedPercent ?? 0) >= SEAT_QUOTA_ROTATION_PERCENT;
+  /* Operator decision, 2026-12-19: a Claude seat never rotates to another
+     Claude account by itself. At the threshold it stays and keeps working; a
+     quota refusal waits for the account's reset and asks the operator in a
+     decision form, whose answer can rotate the seat by hand. */
+  const claudeStays = observation.engine === "claude";
+  const rotate = claudeStays ? undefined : ports.rotate;
+  if (claudeStays && waiting) {
+    await setProactiveQuotaWait(canonicalProject(project), null);
+    waiting = false;
+  }
   let owed = row && open(row) ? row : null;
   let ready = false;
   let controlVerified = false;
@@ -797,7 +809,7 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
         const delivery = owed.state === "submitted" ? await ports.delivery?.(owed) : "absent";
         // Advance the finite control scan while capacity is held. A fresh
         // threshold rotation can transfer custody without dispatching a replay.
-        if ((delivery === "absent" || delivery === undefined) && (!threshold || !ports.rotate)) {
+        if ((delivery === "absent" || delivery === undefined) && (!threshold || !rotate)) {
           const verifying = owed;
           try {
             if (await stopped(verifying, ports)) owed = null;
@@ -812,24 +824,40 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
       }
     }
   }
+  if (claudeStays && row && open(row) && !owed) {
+    const episode = row.id;
+    closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, "the seat's quota episode ended");
+  }
 
   // A known reset can make the retained request runnable even while the last
   // quota sample still holds the proactive alarm. Settle that delivery first
   // when there is no fresh threshold crossing.
-  if (ready && owed && (!threshold || !ports.rotate)) {
+  if (ready && owed && (!threshold || !rotate)) {
+    if (claudeStays) {
+      const episode = owed.id;
+      closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, "the seat continued on its own account");
+    }
     await submitContinuation(project, owed, observation, ports);
     return true;
   }
-  if (ports.rotate && (threshold || waiting)) {
+  if (rotate && (threshold || waiting)) {
     const attributable = owed?.state === "owed" && sameSeat(seat, owed.seat)
       && observation.request?.operationId === owed.original.operationId && observation.rotationOwner?.() === true;
-    await rotateQuotaSeat(canonicalProject(project), seat, observation, ports, attributable ? owed! : undefined, true);
+    await rotateQuotaSeat(canonicalProject(project), seat, observation, { ...ports, rotate }, attributable ? owed! : undefined, true);
     return true;
   }
   if (!owed || !open(owed)) return waiting;
   if (!sameSeat(seat, owed.seat)) return true;
-  if (ports.rotate && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
-    try { await rotateQuotaSeat(canonicalProject(project), seat, observation, ports, owed); }
+  if (claudeStays && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
+    requestClaudeAccountDecision({ work: { kind: "seat", project: canonicalProject(project), seatEpoch: seat.seatEpoch,
+      conversationId: seat.conversationId, episode: owed.id }, accountId: owed.accountId, problem: "limit", resetsAt: owed.resetsAt,
+    now: ports.now() });
+    const label = (await listClaudeAccountsAsync()).find(account => account.id === owed!.accountId)?.label ?? owed.accountId;
+    ports.reportRotationWait?.(claudeAccountWaitReason("limit", label, owed.resetsAt, operatorLocale() === "en" ? "en" : "uk", operatorTimeZone()), "no-candidate");
+    return true;
+  }
+  if (rotate && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
+    try { await rotateQuotaSeat(canonicalProject(project), seat, observation, { ...ports, rotate }, owed); }
     catch (error) { if (!(error instanceof StructuredDispatchDeferredError)) throw error; }
   }
   return true;
