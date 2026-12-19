@@ -2126,10 +2126,10 @@ An update drain leaves the advertised `slots` unchanged. A request claimed
 during it waits in the drain hold and is declined `busy` with the detail
 `install update in progress` at its bound, at demotion, or when the launcher
 stops the Viewer; it runs if the drain ends first
-(`docs/design/relay-request-deadline.md` §4.5). While no generation polls,
+(`docs/design/relay-request-deadline.md` §4.5). While no Viewer claims,
 between the launcher's stop of one and the first claim of the next, the
-relay service keeps the request queued under its own rules (§A.6), and the
-next generation's first claim can take it.
+runtime host's standby claims and declines each request `busy` with the
+reason at once (§4.5.1 there).
 **[rc]** The hourly record sweep also reconciles unfinished records without a
 ledger entry, including a failed archive write followed by successful ledger
 cleanup. It snapshots record files before reading the active ledger, preserves

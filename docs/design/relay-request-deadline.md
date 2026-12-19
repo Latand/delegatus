@@ -426,27 +426,77 @@ holds the request in the gate. Three endings:
    shorter than the drain's bound, so most drain-held requests end at the
    request's own bound with `declined` / `busy` about 110 s after the start.
 2. **The drain is admitted and this Viewer is demoted.** `onDemoted`
-   (`viewerInstrumentation.ts:992-996`) stops the pollers and then ends with
-   `process.exit` (`:293-318`). Held requests exist only in memory and the
-   successor cannot continue them, so `onDemoted` awaits a new
-   `declineHeldRelayRequests(5_000)` right after `stopExternalRelayPollers()`.
-   It marks the registry as releasing, which turns every gate into an
-   immediate `declined` / `busy` (cause detail), sends those completions in
-   parallel, one attempt each with the existing 5 s call timeout, and
-   resolves when they settle or after 5 s, whichever is first. Then demotion
-   continues and the process exits. The chat gets the busy error at that
-   moment, without waiting for the service's deadline.
+   (`viewerInstrumentation.ts`) awaits `releaseExternalRelay(5_000)`
+   (`poller.ts`) and then ends with `process.exit`. Held requests exist only
+   in memory and the successor cannot continue them. The release marks the
+   registry as releasing first, which turns every gate into an immediate
+   `declined` / `busy` (cause detail), then stops the pollers, sends those
+   completions in parallel, one attempt each with the existing 5 s call
+   timeout, and resolves when they settle or after 5 s, whichever is first.
+   A claim still on the wire is left to end on its own: whatever it returns
+   from then on is declined `busy` with `releaseBusyDetail` (§4.5.1) instead
+   of being run. The chat gets the busy error at that moment, without waiting
+   for the service's deadline. Pollers armed again in the same process (a
+   promotion after a demotion) end the release.
 3. **The launcher stops the process** (SIGTERM, then SIGKILL after 2 s,
    `stopChild` in `bin/cli.mjs`), as an in-place relaunch for a deploy and a
    service stop do. That path never reaches `onDemoted`, so the Viewer
    installs `installExternalRelayExitRelease` (`poller.ts`) once its
-   controllers start: on SIGTERM it stops claiming and runs the same
-   `declineHeldRelayRequests` within 1.5 s. Next's own SIGTERM handler still
-   owns the exit; the release is one attempt per request and can lose that
-   race when Next finishes closing first.
+   controllers start. `next start` installed its own SIGTERM handler before
+   that, which closes the server and calls `process.exit(143)`; run beside
+   the release, it could end the process first. The install therefore takes
+   over the SIGTERM listeners present at that moment: on SIGTERM it runs the
+   release within 1.5 s and only then hands the signal to them in their
+   order (with none, it exits 143 itself). The release here also lets the
+   claims on the wire return until 300 ms before its bound, declines what
+   they return, aborts the rest, and waits for requests claimed just before
+   the signal to reach their decline. Nothing arms the pollers again in that
+   process. A listener added after the install still runs at once.
 4. **The process dies without either** (crash, SIGKILL). Held requests vanish
    without a completion, and the service posts its generic error at its
    deadline. Durable holds are under Deferred.
+
+#### 4.5.1 While no Viewer claims: the runtime host's standby
+
+The endings above cover what a Viewer holds. They do not cover the time when
+no Viewer claims at all: between a launcher stop and the next Viewer's first
+claim. The next Viewer starts its pollers only when its controllers start; in
+the incident that was about 100 s after the stop, and a deploy verdict of
+2026-11-21 measured 105.7 s from the relaunch to the Viewer process start
+alone. The service keeps a request queued for a claim only until 120 s after
+its creation, so a request created right after the stop was answered only if
+startup finished inside that window.
+
+The runtime host starts before the Viewer and outlives Viewer restarts, so it
+runs a standby claimer (`externalRelay/standby.ts`, started from
+`runtime-host/main.ts` once the host holds its fence). It claims only while
+the claimer markers prove a gap, and declines every request it claims
+`declined` / `busy` at once, with `install update in progress` while a drain
+is held and `install restarting` otherwise (`busyDetail.ts`). It never runs a
+request, holds no run ledger row and takes no slot.
+
+- **Markers** (`externalRelay/claimers.ts`): each Viewer process writes
+  `state/external-relay/claimers/<pid>.json` with its process start identity:
+  `claiming` when its pollers arm, `stopped` (with the time) when they stop.
+  A Viewer killed before it wrote `stopped` leaves `claiming`, and the
+  identity check finds it gone; the standby dates that gap from when it first
+  saw it. Each process writes only its own file, so a demoted generation
+  never overwrites its successor's.
+- **Gate**: a live `claiming` marker means a Viewer claims, and the standby
+  only rereads the markers every 2 s. Otherwise it claims while the latest
+  end is at most 10 minutes old (the launcher's startup deadline). With no
+  marker at all, as under a Viewer release older than the standby, it stays
+  idle, which is the behaviour before it.
+- **Claims** use `wait_s` 5, the Viewer's capabilities
+  (`claimCapabilities.ts`) and each enabled target's full concurrency, so the
+  service offers the standby every request it would offer the Viewer. A claim
+  the service answered after a Viewer armed is still declined by the
+  standby, because only the lease holder can complete it; the short wait
+  bounds that overlap to about 5 s.
+
+Known limit: a rollback to a Viewer release without markers, within 10
+minutes of a marked Viewer's stop, runs beside the standby, which then
+declines a share of requests busy until that bound passes.
 
 **Why a drain keeps claiming (incident 2026-12-14).** Until then
 `advertisedSlots` listed every target with `free: 0` while a drain was held.
@@ -463,7 +513,8 @@ fell back at 21:07:51 with its generic error. With truthful slots the claim of
 with `install update in progress` at its bound, inside the service's window,
 or answers it if the drain ends first.
 
-Holding never delays the exit or the drain. The drain's quiet probe does not
+Holding never delays the drain, and it delays an exit by at most the
+release's bound. The drain's quiet probe does not
 read the external relay run ledger (`selfUpdate/quiet.ts`; its "relay" fields
 belong to review flows), and today a running relay child is interrupted at
 exit and completed `install_restarted` by the successor's sweep

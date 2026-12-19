@@ -53,6 +53,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
+import { UPDATE_BUSY_DETAIL } from "./busyDetail";
 import { authoredRelayServiceStatus, relayServiceLanguage, relayServiceNoticeWithheld } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
@@ -223,8 +224,7 @@ function free(relay: PairedRelay, target: RelayTargetSettings) {
   const key = countKey(relay.id, target.id);
   active.set(key, Math.max(0, (active.get(key) ?? 1) - 1));
 }
-/** The reason a request held by an update drain carries on its `busy` decline. */
-export const UPDATE_BUSY_DETAIL = "install update in progress";
+export { UPDATE_BUSY_DETAIL } from "./busyDetail";
 const holdBusyDetail = (cause: RelayHoldCause | null): string | null =>
   cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null;
 /** Paths that decline at once instead of holding still name a drain they met. */
