@@ -2019,6 +2019,23 @@ const codexRefusalPipelines: Pipeline[] = CODEX_REFUSAL_MOVE ? [pipeline("lane-c
   { graphEdits: [{ seq: 1, at: iso(20 * MIN), actor: { kind: "agent", role: "pipeline-controller", conversationId: null }, action: "override-stage",
     stageId: "review", pipelineState: "running", effect: "pending-next-attempt", appliesFromAttempt: 3, cause: "codex-cybersecurity-refusal",
     summary: "moved stage review to Claude opus high after Codex refused it twice as a cybersecurity risk; applies from attempt 3" }] })] : [];
+/* `?scenario=lane-question` (#5088): the lane's builder stopped with a question for the operator. The
+   answer goes from the card itself over `resolve-decision`, with no orchestrator seat in the way. */
+const LANE_QUESTION = SCENARIO === "lane-question";
+const LANE_QUESTION_TEXT = L(
+  "Do you allow shipping the macOS installer unsigned in this release? I recommend yes: the certificate arrives next week, and an unsigned build only shows a warning on first launch. The other option is to hold the release until the certificate arrives.",
+  "Чи дозволяєте випустити інсталятор для macOS без підпису в цьому релізі? Рекомендую так: сертифікат прийде наступного тижня, а непідписана збірка лише покаже попередження під час першого запуску. Інший варіант — затримати реліз до сертифіката.",
+);
+const laneQuestionReport = { seq: 1, at: iso(12 * MIN), actor: { kind: "agent", role: "builder", conversationId: null }, verdict: { status: "needs_decision", findings: [] }, summary: LANE_QUESTION_TEXT, provenance: { state: "complete", outputs: [] }, calls: 1 };
+const laneQuestionPipelines: Pipeline[] = LANE_QUESTION ? [pipeline("lane-question", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "t-lane-question", "needs_decision",
+  [stage("implement", "builder", "verify"), stage("verify", "builder", null)],
+  [{ stageId: "implement", attempts: [attempt(1, "needs_decision", null, { startedAt: iso(40 * MIN), completedAt: iso(12 * MIN), verdict: { status: "needs_decision", findings: [] }, report: laneQuestionReport })] }],
+  { stageId: "implement", state: "needs_decision", input: null, activatedBy: null },
+  { stageReports: [{ seq: 1, at: iso(12 * MIN), actor: laneQuestionReport.actor, stageId: "implement", attempt: 1, status: "needs_decision", findings: 0, replaces: null, summary: LANE_QUESTION_TEXT }] })] : [];
+/* The scenario's record revision, as `GET /api/pipelines/:id` answers it: every accepted write moves it. */
+const laneRevisions = new Map<string, number>();
+const laneRevision = (id: string) => (laneRevisions.get(id) ?? 1).toString(16).padStart(64, "0");
+const bumpLaneRevision = (id: string) => laneRevisions.set(id, (laneRevisions.get(id) ?? 1) + 1);
 /* `?scenario=stageshapes` (redesign S2): one lane per graph shape the Stages window must draw, each on a task of
    its own, with invented stage ids and text (`stageShapes.fixture.ts`, which the phone's fixture reads too). */
 const STAGE_SHAPES = SCENARIO === "stageshapes";
@@ -2040,6 +2057,7 @@ const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
   ...codexRefusalPipelines,
+  ...laneQuestionPipelines,
   ...cloudChecksPipelines,
   ...wallPipelines,
   ...unstartedPipelines,
@@ -2433,6 +2451,7 @@ const tasks: BoardTask[] = [
     task("t-finish-hold", "assigned", L("Merge when the review passes", "Мердж, коли ревʼю пройдено"), L("The setting, the runner, and its docs.", "Налаштування, мердж і документація."), 50 * MIN),
     task("t-finish-done", "done", L("Conversation: wider agent replies", "Ширші відповіді агентів"), "", 75 * MIN),
   ] : []),
+  ...(LANE_QUESTION ? [task("t-lane-question", "assigned", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "", 12 * MIN)] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
@@ -3496,6 +3515,8 @@ const evidence = {
   loseNextPipelineAnswer: false,
   /* Another client saves this stage's prompt after the board's read and before its write lands. */
   changeStageBeforeNextPatch: null as { pipelineId: string; stageId: string; prompt: string } | null,
+  /* #5088: another write lands on this lane between the card's read and its answer. */
+  touchLaneBeforeNextPatch: null as string | null,
   /* Another client acts first: the pipeline now waits on this stage. */
   moveCursor(pipelineId: string, stageId: string) {
     const index = pipelines.findIndex((entry) => entry.id === pipelineId);
@@ -5492,7 +5513,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (method === "GET") {
       evidence.pipelineReads.push(id);
       const read = pipelines[index]!;
-      return json({ ok: true, pipeline: read, stageDigests: Object.fromEntries(read.stages.map((stage) => [stage.id, fixtureStageDigest(stage)])), graphDigest: read.stages.map((stage) => `${stage.id}>${stage.next ?? ""}`).join(",") });
+      return json({ ok: true, pipeline: read, ...(LANE_QUESTION ? { revision: laneRevision(id) } : {}), stageDigests: Object.fromEntries(read.stages.map((stage) => [stage.id, fixtureStageDigest(stage)])), graphDigest: read.stages.map((stage) => `${stage.id}>${stage.next ?? ""}`).join(",") });
     }
     if (method === "PATCH") {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -5517,6 +5538,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const target = record.stages.find((entry) => entry.id === between.stageId);
         if (target) target.prompt = between.prompt;
         pipelines[index] = structuredClone(record);
+      }
+      if (evidence.touchLaneBeforeNextPatch === id) {
+        evidence.touchLaneBeforeNextPatch = null;
+        bumpLaneRevision(id);
       }
       if (evidence.refuseNextPipelinePatch) {
         const refusal = evidence.refuseNextPipelinePatch;
@@ -5578,6 +5603,21 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       } else if (body.action === "retry-stage" || body.action === "skip-stage") {
         if (record.state !== "needs_decision") return json({ error: "pipeline does not have a stage awaiting a decision" }, 409);
         record.state = "running";
+      } else if (body.action === "resolve-decision") {
+        /* The engine's fences (`resolveDecision`): the revision the card read, then the stage and attempt it showed. */
+        if (body.expectedRevision !== laneRevision(id)) return stageChanged("expectedRevision", "the pipeline changed since it was read; read it again before answering");
+        const waiting = record.state === "needs_decision" ? record.cursor?.stageId ?? null : null;
+        if (waiting !== body.expectedStageId) return stageChanged("expectedStageId", `the pipeline waits on ${waiting ?? "no stage"}, not ${String(body.expectedStageId)}`);
+        const run = runs.find((entry) => entry.stageId === waiting)!;
+        const asked = run.attempts.at(-1) as { n: number; report?: { summary?: string } };
+        if (asked.n !== body.expectedAttempt) return stageChanged("expectedAttempt", `${waiting} waits on attempt ${asked.n}`);
+        const at = new Date().toISOString();
+        record.decisionAnswers = [...(record.decisionAnswers ?? []), { clientRequestId: String(body.clientRequestId), expectedRevision: String(body.expectedRevision), stageId: waiting!, attempt: asked.n, nextAttempt: asked.n + 1, question: asked.report?.summary ?? "", answer: String(body.answer), actor: { kind: "operator" }, at }];
+        run.attempts.push(attempt(asked.n + 1, "pending", null, { startedAt: null, decisionAnswerId: String(body.clientRequestId) }));
+        record.cursor = { stageId: waiting!, state: "pending", input: null, activatedBy: null } as Pipeline["cursor"];
+        record.state = "running";
+        record.stateDetail = null;
+        bumpLaneRevision(id);
       } else if (body.action === "retry-merge") {
         if (record.state !== "completed" || record.merge?.state !== "blocked") return json({ error: "only a stopped merge can be tried again" }, 409);
         record.merge = { ...record.merge, state: "queued", attempts: record.merge.attempts + 1, reason: null, blockedAt: null };
