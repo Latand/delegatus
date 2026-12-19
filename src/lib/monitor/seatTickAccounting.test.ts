@@ -303,6 +303,35 @@ test("predecessor owners come from the seat record's committed revocations, read
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("predecessor discovery resumes past recorded owners after reopening and caches only complete scans", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounting-history-"));
+  try {
+    const filename = path.join(dir, "state.sqlite");
+    const accounting = new SeatTickAccounting(filename, "viewer");
+    accounting.initialize(emptySeatTickState(), null);
+    const history = Array.from({ length: 201 }, (_, index) => ({
+      project: "viewer", conversationId: [CONVERSATION, index].join("_"),
+      seatEpoch: index + 1, revokedAt: "2026-09-05T10:00:00.000Z",
+    }));
+    let reads = 0;
+    const source = { identity: () => String(history.length), revocations: () => { reads++; return history; } };
+    const discover = (store: SeatTickAccounting) => store.discoverRevokedOwners(source, project => project === "viewer");
+    expect(discover(accounting)).toBe(true);
+    expect(accounting.page("owner", 250)).toHaveLength(200);
+    const reopened = new SeatTickAccounting(filename, "viewer");
+    expect(discover(reopened)).toBe(false);
+    expect(reopened.page("owner", 250)).toHaveLength(history.length);
+    expect(reopened.page("owner-poll", 250)).toHaveLength(history.length);
+    expect(discover(reopened)).toBe(false);
+    expect(reads).toBe(2);
+    // A new seat can arrive at the front of a long, already recorded list.
+    history.unshift({ ...history[0]!, seatEpoch: 202, conversationId: [CONVERSATION, "new"].join("_") });
+    expect(discover(reopened)).toBe(false);
+    expect(reopened.page("owner-poll", 250)).toHaveLength(history.length);
+    expect(reads).toBe(3);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 /* The poll queue is FIFO by sequence, with a head lane in front of it (#1465):
    a child discovery classifies terminal, a ledger the budget cut, and a
    settled child promoted from the running window are read by the next visit

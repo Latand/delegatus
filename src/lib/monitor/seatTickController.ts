@@ -2502,7 +2502,7 @@ async function check(
     if (!seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? []))
       throw new DeliveryAdmissionRefusedError(sender ? LEGATUS_ACCESS_CHANGED : "legatus-project-scope-changed");
   };
-  const reconcileResponse = async () => {
+  const reconcileResponse = async (phase: "opening" | "landed") => {
     const row = readState(canonical).wakeResponse;
     if (!row || !sources.wakeResponse) return;
     const active = sources.seatFor(canonical).active;
@@ -2567,8 +2567,7 @@ async function check(
       || evidence.scan && JSON.stringify(evidence.scan) !== JSON.stringify(row.scan))
       await persist({ ...row, progressAt: progress, ...(evidence.turnId ? { turnId: evidence.turnId } : {}), ...(evidence.generationId ? { generationId: evidence.generationId } : {}),
         ...(evidence.scan ? { scan: evidence.scan } : {}) });
-    if (!same() || sources.now() - Date.parse(progress) < row.boundMs) return;
-    responseHeld = true;
+    if (phase === "landed" || !same() || sources.now() - Date.parse(progress) < row.boundMs) return;
     let detail = evidence.wait;
     const quota = readSeatQuotaObligation(canonical);
     if (quota && ["owed", "submitted"].includes(quota.state) && quota.seat.conversationId === row.conversationId
@@ -2647,7 +2646,7 @@ async function check(
       card(`Delivered wake recovery nudge: ${outcome.ok ? "delivered or retained under its original key" : "not confirmed; same key retained for reconciliation"}.`);
     };
   };
-  await reconcileResponse();
+  await reconcileResponse("opening");
   // Quota retains the original send, while accounting for earlier deliveries
   // still proceeds below. An incremental verification is a visible hold.
   let quotaHeld = false;
@@ -2882,6 +2881,14 @@ async function check(
     settled = { ...settled, quotaAlarm: undefined };
   }
 
+  // A queued delivery can land after the opening response check. Observe its
+  // answer before preparing another ordinary wake, or admission will refuse
+  // that wake and leave a second outstanding dispatch. Recovery still goes
+  // through the opening quota and control checks on the next pass.
+  if (sources.wakeResponse && !opened.wakeResponse && settled.wakeResponse) {
+    await reconcileResponse("landed");
+    settled = readState(canonical);
+  }
   let incomingRecoveryRecord: SeatHostRecovery | undefined;
   // Keep the host-only attempt and its backoff when a reaped host cannot yet
   // be resumed. Original delivery receipts keep their own settlement fences.
