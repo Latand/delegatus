@@ -594,6 +594,8 @@ test.each(["queued", "host-write"] as const)("the structured queue refuses a sta
   let revokeAtWrite = phase === "host-write";
   const send = f.host.send.bind(f.host);
   const host = Object.assign(f.host, {
+    // The seat's Viewer tools are verified, so only the task grant can hold a reminder.
+    readViewerMcpObservation: (): ViewerMcpObservation => ({ ...MCP_DENIED, seq: 2, denied: [] }),
     send: async (entry: QueueEntry, _first?: unknown, authorize?: () => void): Promise<DeliveryReceipt> => {
       await Promise.resolve();
       if (revokeAtWrite) {
