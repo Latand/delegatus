@@ -190,7 +190,7 @@ A remote that already holds it requires no push. No persisted schema changes.
 | --- | --- |
 | Working rules | Full and short defaults, builder plain/fix variants, registry resolution, stored effective roles, assembled stage prompts and role previews. |
 | Stage prompt | Ordinary builders, generated refresh/fix stages, role-less writable stages, local-only and comparison delivery; read-only stages retain their commit prohibition. |
-| Integration proof | Explicit `publish acceptedSha` retains its existing tracking-ref read; automatic settlement supplies a freshly fetched, verified base SHA. Both use the same isolated clean-tree comparison. |
+| Integration proof | Explicit `publish acceptedSha` on a parked passed stage retains its existing tracking-ref read; automatic settlement supplies a freshly fetched, verified base SHA. A running merge stage's own `publish acceptedSha` for its main merge also reads main from the delivery remote and fetches it by SHA, since the caller could move its tracking ref. All three use the same isolated clean-tree comparison. |
 | Settlement | `commitAndAdoptStageBranch` invokes receipt verification; the writable passed-stage path accepts its result, updates provenance and queues normal publication. Producer repair keeps its stricter local receipt requirement. |
 
 `src/lib/pipelines/prompts.test.ts` and `src/lib/pipelines/roles.test.ts` pin
