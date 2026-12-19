@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { startTestRelay } from "./testRelay";
 import { clonePairing, cloneReceipt } from "./clone.fixture";
 import { deliverOwnerLateAnswer, ownerRecoveryRequest } from "./ownerLateDelivery";
@@ -16,6 +16,13 @@ import { endRequesterLease, openRequesterLease, requesterLeaseWriter } from "./r
 const context = { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: 12 };
 const body = { lease_id: "fixture", outcome: "answered" as const,
   answer: { action: "reply" as const, text: "Answer <with> & text", reply_to: "opaque_trigger" }, duration_ms: 121000 };
+/** Relay's documented proof that it refused the send without using the key.
+ * Without it a refusal is unproven, and the clone send retries it in-call. */
+const unusedKey = (code: string) => ({ error: { code, key_state: "unused" } });
+
+// A test that times out never reaches its own `finally`; a frozen Date.now
+// left behind would stall every later deadline in this file.
+afterEach(() => { mock.restore(); });
 
 for (const delivery of [undefined, "guest"] as const)
 test(`owner recovery requires the saved claim to identify the same owner trigger (${delivery ?? "ordinary"})`, () => {
@@ -249,7 +256,7 @@ test(`${status} keeps the exact answer queued for retry`, async () => {
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   const payloads: unknown[] = [];
   const f = await fixture(`retry_${status}`, context, true, (_req, payload) => {
-    payloads.push(payload); return calls++ === 0 ? { status, body: { error: { code } } } : { body: cloneReceipt() };
+    payloads.push(payload); return calls++ === 0 ? { status, body: unusedKey(code) } : { body: cloneReceipt() };
   });
   try {
     expect(await f.send()).toMatchObject({ delivery: "unconfirmed" });
@@ -296,7 +303,7 @@ test("a later unused-key refusal cannot clear an earlier unresolved delivery fen
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   const f = await fixture("unresolved_then_refused", context, true, () => {
     calls++; return calls === 1 ? { status: 409, body: { error: { code: "unrecognised" } } }
-      : { status: 503, body: { error: { code: "telegram_unavailable" } } };
+      : { status: 503, body: unusedKey("telegram_unavailable") };
   });
   try {
     await f.send(); const firstAttempt = f.pending()?.firstAttemptAt;
@@ -350,7 +357,7 @@ test("attachment omission note remains whole at the part boundary", async () => 
 test("a definite permanent text refusal is retained without automatic redispatch", async () => {
   let calls = 0;
   const f = await fixture("permanent_refusal", context, true, () => {
-    calls++; return { status: 400, body: { error: { code: "text_too_long" } } };
+    calls++; return { status: 400, body: unusedKey("text_too_long") };
   });
   try {
     expect(await f.send()).toMatchObject({ delivery: "unconfirmed" });
@@ -384,7 +391,7 @@ for (const unresolved of [false, true]) test(`legacy long HTML payload migration
   const payloads: import("./cloneSend").CloneSendInput[] = [];
   const f = await fixture(id, context, true, (_req, raw) => {
     const part = raw as typeof payloads[number]; payloads.push(part);
-    return part.parse_mode === "HTML" ? { status: 400, body: { error: { code: "text_too_long" } } }
+    return part.parse_mode === "HTML" ? { status: 400, body: unusedKey("text_too_long") }
       : { body: cloneReceipt(100 + payloads.length) };
   });
   const longBody = { ...body, answer: { ...body.answer, text: "x".repeat(5000) } };
