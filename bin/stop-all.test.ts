@@ -164,6 +164,31 @@ test.skipIf(!probe)("a full stop preserves the native exit receipt when an engin
   });
 }, 15_000);
 
+test.skipIf(!probe?.bootEpoch())("an unverified launch setup counts only while it can name a process of this boot", async () => {
+  const state = stateDirectory();
+  const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };
+  const epoch = probe!.bootEpoch()!;
+  // Exited identities: nothing is signalled in any case below.
+  const setup = (bootEpoch: string | null, createdAt: string) => ({
+    launchId: "setup", engine: "codex", state: "completed", createdAt,
+    admissionOwner: bootEpoch ? { pid: 999_999_998, startIdentity: "999999998:1", bootEpoch } : null,
+    hostSetup: {
+      phase: "executing", execPermitGranted: true, cleanupTreeUnverified: true,
+      processes: bootEpoch ? [{ pid: 999_999_997, startIdentity: "999999997:1", bootEpoch }] : [],
+    },
+  });
+  const stop = async (receipt: ReturnType<typeof setup>) => {
+    fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: {}, receipts: { setup: receipt } }));
+    return stopLauncherAgents(config, undefined, async () => {});
+  };
+  const now = new Date().toISOString();
+  expect(await stop(setup(otherBoot(epoch), now))).toEqual({ stopped: 0, unverified: 0 });
+  expect(await stop(setup(epoch, now))).toEqual({ stopped: 0, unverified: 1 });
+  // A setup that recorded no identity is judged by when it started.
+  expect(await stop(setup(null, "2000-01-01T00:00:00.000Z"))).toEqual({ stopped: 0, unverified: 0 });
+  expect(await stop(setup(null, now))).toEqual({ stopped: 0, unverified: 1 });
+});
+
 test.skipIf(!probe)("a full stop leaves a recorded host claimed by another live Viewer during shutdown", async () => {
   const state = stateDirectory();
   const installId = "aaaaaaaaaaaaaaaa";

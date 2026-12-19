@@ -6,6 +6,7 @@ import path from "node:path";
 import { expect, test } from "bun:test";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { ownFixtureTree } from "../src/lib/testing/fixtureProcess";
+import { restartIntentFile, writeRestartIntent } from "./restart-intent.mjs";
 import {
   BROKEN_HOST, RECORD_LINUX_FIXTURE_PROCESS, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, recordFixtureAgent, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, stopFixtureLauncher, trackFixtureProcesses, until,
 } from "./__fixtures__/cli-self-update";
@@ -488,6 +489,47 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))("Ctrl-C gives the r
   expect(processIdentityStatus(foreign.identity)).toBe("alive");
   expect(running.output().match(/\[delegatus\] Stopped 2 agents\./g)).toHaveLength(1);
 }, 25_000);
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("a service restart Delegatus declares keeps the recorded agent, and a plain SIGTERM after it stops the agent", async () => {
+  const fixture = install();
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "en";
+  let running = await start(fixture);
+  const installId = path.basename(readRecord(fixture.state).socket).slice("runtime-host-".length, -".sock".length);
+  const ready = path.join(fixture.root, "agent.ready");
+  const flushed = path.join(fixture.root, "agent.flushed");
+  const agent = spawn(process.execPath, ["-e", `
+    const { writeFileSync } = require("node:fs");
+    process.once("SIGTERM", () => { writeFileSync(process.argv[2], "flushed"); process.exit(0); });
+    writeFileSync(process.argv[1], "ready");
+    setInterval(() => {}, 1_000);
+  `, ready, flushed], { detached: true, stdio: "ignore" });
+  children.add(agent);
+  const identity = captureProcessIdentity(agent.pid!);
+  await until(() => existsSync(ready));
+  recordFixtureAgent(fixture.state, "codex", identity, installId);
+
+  /* The deploy's slice relocation: `systemctl stop` then `start`, declared
+     for the exact launcher it stops. */
+  const intent = restartIntentFile(path.join(fixture.state, "self-update", `launcher-${installId}.json`));
+  writeRestartIntent(intent, readRecord(fixture.state).launcher, "deploy-relocation", 60_000);
+  let settled = once(running.child, "close");
+  running.child.kill("SIGTERM");
+  expect(await settled).toEqual([0, null]);
+  expect(running.output()).toContain("[delegatus] Service restart (deploy-relocation): agents keep running.");
+  expect(running.output()).not.toContain("Stopped");
+  expect(existsSync(intent)).toBe(false);
+  expect(processIdentityStatus(identity)).toBe("alive");
+  expect(existsSync(flushed)).toBe(false);
+
+  /* `service stop`: the same signal with no intent is a full stop. */
+  running = await start(fixture);
+  settled = once(running.child, "close");
+  running.child.kill("SIGTERM");
+  expect(await settled).toEqual([0, null]);
+  expect(running.output().match(/\[delegatus\] Stopped 1 agent\./g)).toHaveLength(1);
+  expect(readFileSync(flushed, "utf8")).toBe("flushed");
+  expect(processIdentityStatus(identity)).toBe("dead");
+}, 60_000);
 
 for (const intervening of ["none", "runtime-host", "relaunch"] as const) {
 test(`a foreign port owner is left alone and recovery survives ${intervening}`, async () => {

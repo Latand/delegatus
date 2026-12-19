@@ -250,6 +250,7 @@ async function checkoutFixture(options: { ignoreHostname?: boolean; unevaluableA
     copyFile(path.resolve("bin/launcher-credentials.mjs"), path.join(bin, "launcher-credentials.mjs")),
     copyFile(path.resolve("bin/launcher-rollback-guard.mjs"), path.join(bin, "launcher-rollback-guard.mjs")),
     copyFile(path.resolve("bin/launcher-deadline.mjs"), path.join(bin, "launcher-deadline.mjs")),
+    copyFile(path.resolve("bin/restart-intent.mjs"), path.join(bin, "restart-intent.mjs")),
     copyFile(path.resolve("bin/launcher-adoption.mjs"), path.join(bin, "launcher-adoption.mjs")),
     copyFile(path.resolve("bin/launcher-lock.mjs"), path.join(bin, "launcher-lock.mjs")),
     copyFile(path.resolve("bin/telegram-connector-retire.mjs"), path.join(bin, "telegram-connector-retire.mjs")),

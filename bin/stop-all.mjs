@@ -371,6 +371,26 @@ function retainMember(members, id, member) {
   if (!prior || member.helper || (member.root && !prior.helper)) members.set(id, member);
 }
 
+/* A setup receipt whose tree was never proven gone stays unverified forever in
+   the registry, but it can only name processes of the boot it ran in. It is
+   unverified here only while something it records (its roots, the survivors
+   captured at cleanup, its admission owner) can still exist in this boot. An
+   identity without a boot, or a receipt naming none, is judged by when its
+   setup started. */
+function setupMayLiveThisBoot(receipt, probe, epoch) {
+  const setup = receipt.hostSetup;
+  const startedThisBoot = () => {
+    const started = Date.parse(receipt.hostSetupStartedAt ?? receipt.createdAt);
+    const bootTime = probe.bootTimeMs();
+    return !(Number.isFinite(started) && bootTime !== null && started < bootTime);
+  };
+  const identities = [...(setup.processes ?? []), ...(setup.cleanupSurvivors ?? []),
+    ...(receipt.admissionOwner ? [receipt.admissionOwner] : [])];
+  if (!identities.length) return startedThisBoot();
+  return identities.some(identity => typeof identity?.bootEpoch === "string" && identity.bootEpoch
+    ? epochVerdict(identity.bootEpoch, epoch) !== "earlier-boot" : startedThisBoot());
+}
+
 function agentSnapshot({ entries, setups }, config, probe, viewer) {
   const epoch = probe.bootEpoch();
   const table = probe.table();
@@ -390,8 +410,9 @@ function agentSnapshot({ entries, setups }, config, probe, viewer) {
     key: receipt.key ?? { engine: receipt.engine, sessionId: receipt.launchId },
     claimOwner: receipt.admissionOwner ? `structured-host:${JSON.stringify(receipt.admissionOwner)}` : null,
     structuredTerminationSurvivors: [...(receipt.hostSetup.processes ?? []), ...(receipt.hostSetup.cleanupSurvivors ?? [])],
-    unverifiedSetup: receipt.hostSetup.cleanupTreeUnverified === true
-      || (receipt.hostSetup.execPermitGranted === true && !receipt.hostSetup.processes?.length),
+    unverifiedSetup: (receipt.hostSetup.cleanupTreeUnverified === true
+      || (receipt.hostSetup.execPermitGranted === true && !receipt.hostSetup.processes?.length))
+      && setupMayLiveThisBoot(receipt, probe, epoch),
   }));
   for (const entry of [...entries, ...setupEntries]) {
     const key = `${entry.key?.engine} ${entry.key?.sessionId}`;

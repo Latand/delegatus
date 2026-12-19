@@ -80,7 +80,11 @@ before writing the service file; log in to the desktop and repeat
 
 Ctrl-C, `delegatus service stop`, and removing the login service stop the
 installation's agents. The launcher logs how many agents it stopped.
-Viewer restarts and release handoffs preserve agent sessions.
+Viewer restarts and release handoffs preserve agent sessions. So does a
+service restart Delegatus issues itself, such as a deploy moving the service
+into its CPU slice: before it stops the unit, it writes a short-lived restart
+intent naming the exact launcher, and that launcher keeps its agents. Any
+other stop of the service stops them.
 Agents that survive a crash appear in their usual board positions. The
 serving Viewer retires agents whose previous Viewer is gone once it verifies
 two hours of inactivity. `LLV_HOST_RETIREMENT_IDLE_HOURS` overrides the interval.

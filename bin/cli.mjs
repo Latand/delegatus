@@ -1031,8 +1031,9 @@ async function stopAll(serverProcess, tailscaleProcess, runtimeHostSupervisor) {
 }
 
 /* `serverRef.current` is whichever web process runs at shutdown: a
-   self-update restart (#2007) replaces the one startup launched. */
-function installSignalHandlers(stopProcesses) {
+   self-update restart (#2007) replaces the one startup launched. A SIGTERM
+   is a full stop unless Delegatus itself declared it a service restart. */
+function installSignalHandlers(stopProcesses, restartRequested = () => false) {
   let stopping = null;
   const stop = (fullStop = false) => stopping ??= (async () => {
     relaunch?.requestStop();
@@ -1042,15 +1043,20 @@ function installSignalHandlers(stopProcesses) {
       return 1;
     }
   })();
-  const shutdown = async () => {
-    process.exit(await stop(true));
+  const shutdown = async (restart = false) => {
+    process.exit(await stop(!restart));
   };
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => shutdown());
+  process.on("SIGTERM", () => {
+    let restart = false;
+    try { restart = stopping === null && restartRequested(); }
+    catch (error) { console.error(error instanceof Error ? error.message : String(error)); }
+    void shutdown(restart);
+  });
   /* The Viewer leads a session of its own and no longer hears the terminal
      hang up: this launcher stops it. */
-  process.on("SIGHUP", shutdown);
+  process.on("SIGHUP", () => shutdown());
   return stop;
 }
 
@@ -1333,6 +1339,7 @@ async function main() {
       }),
     },
   );
+  const { consumeRestartIntent, restartIntentFile } = await import("./restart-intent.mjs");
   // Register cleanup before starting the runtime host. Fatal startup errors and
   // terminal signals retire the same owned processes and cancel recovery.
   stopStartedProcesses = installSignalHandlers(async fullStop => {
@@ -1363,6 +1370,10 @@ async function main() {
       : `Stopped ${result.stopped} agent${result.stopped === 1 ? "" : "s"}.${result.unverified ? ` Could not verify shutdown for ${result.unverified}.` : ""}`;
     console.log(`[delegatus] ${text}`);
     return result.unverified ? 1 : 0;
+  }, () => {
+    const intent = consumeRestartIntent(restartIntentFile(selfUpdate.record), record.read().launcher);
+    if (intent) console.log(`[delegatus] ${LANG === "uk" ? `Перезапуск служби (${intent.reason}): агенти працюють далі.` : `Service restart (${intent.reason}): agents keep running.`}`);
+    return !!intent;
   });
   try {
     await runtimeHostSupervisor.start();
