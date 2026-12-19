@@ -548,7 +548,7 @@ test("a descendant's transient scope ending leaves the stage alone, and a lost s
   const worktreeDir = path.join(directory, "worktree");
   fs.mkdirSync(worktreeDir, { recursive: true });
   const descendantFile = path.join(directory, "descendant.pid");
-  const scoped = Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+  const scoped = Bun.which("systemd-run") !== null && Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
     { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
   const wrapper = scoped ? "systemd-run --user --scope --quiet --collect --" : "setsid";
   const agent = Bun.spawn(["bash", "-c",
@@ -873,7 +873,8 @@ test("a new attempt does not launch while a process captured from the earlier at
 }, 30_000);
 
 /** Whether this machine has a user manager to start transient scopes in. */
-const userScopes = process.platform === "linux" && Bun.spawnSync(["systemctl", "--user", "show-environment"],
+const userScopes = process.platform === "linux" && Bun.which("systemd-run") !== null &&
+  Bun.which("systemctl") !== null && Bun.spawnSync(["systemctl", "--user", "show-environment"],
   { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
 const scopeTest = userScopes ? test : test.skip;
 
