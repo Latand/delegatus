@@ -848,7 +848,7 @@ async function spawnPipelineAgent(
   admissionPhase?: (kind: "host" | "writer") => Promise<number>,
 ): Promise<PipelineStageSpawn> {
   // A reserved activation may still carry a role bound by an earlier release.
-  input = { ...input, role: { ...input.role, model: modelForLaunch(input.role.engine, input.role.model) } };
+  if (input.role) input = { ...input, role: { ...input.role, model: modelForLaunch(input.role.engine, input.role.model) } };
   // Standalone callers supply one cutoff; stage admission checkpoints host
   // work and writer acquisition separately through the phase callback.
   let deadline = input.spawnAdmissionDeadline ?? Infinity;
