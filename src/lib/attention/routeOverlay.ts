@@ -9,8 +9,8 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import { attentionEscalationIndex, readAttentionDismissals, type AttentionDismissalV1 } from "./dismissals";
-import type { AttentionEscalationMark } from "./routeTypes";
-import { conversationRoute, stampAttentionRoutes, waitingRoundIds, type AttentionRoutingInputs } from "./routing";
+import { laneNeedKind, type AttentionEscalationMark } from "./routeTypes";
+import { conversationRoute, laneRoute, stampAttentionRoutes, waitingRoundIds, type AttentionRoutingInputs } from "./routing";
 
 /*
  * The production half of attention routing (docs/design/attention-auto-resolve.md):
@@ -100,6 +100,32 @@ export function overlayAttentionRoutes(
     console.error("[attention routes] projection failed; every wait stays with the operator", error instanceof Error ? error.name : "unknown");
     for (const file of files) delete file.attentionRoute;
     for (const pipeline of pipelines) delete pipeline.attentionRoute;
+  }
+}
+
+/**
+ * Lanes handed to the board outside `/api/files`, with who answers each one
+ * that waits. The attention poll carries a lane admitted minutes ago from the
+ * store itself (#1836), and that row stands over the scan's until a complete
+ * scan retires it: without the stamp, a lane that stopped while it was being
+ * prepared asked the operator although its project has a seat. The stores are
+ * read only while one of the lanes waits, and a failure leaves the waits with
+ * the operator, as on the projection. The rows given are never changed.
+ */
+export function withLaneRoutes(
+  pipelines: readonly Pipeline[], now: number, sources: RoutingSources = productionRoutingSources(), waitingRounds: () => ReadonlySet<string> = storedWaitingRoundIds,
+): Pipeline[] {
+  if (!pipelines.some((pipeline) => laneNeedKind(pipeline))) return [...pipelines];
+  try {
+    let rounds: ReadonlySet<string> | undefined;
+    const inputs = { ...routingInputs(sources, now), formWaiting: (reviewId: string) => (rounds ??= waitingRounds()).has(reviewId) };
+    return pipelines.map((pipeline) => {
+      const route = laneRoute(pipeline, inputs);
+      return route ? { ...pipeline, attentionRoute: route } : pipeline;
+    });
+  } catch (error) {
+    console.error("[attention routes] pushed lanes unrouted; their waits stay with the operator", error instanceof Error ? error.name : "unknown");
+    return [...pipelines];
   }
 }
 

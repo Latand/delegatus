@@ -11,6 +11,7 @@ for (const [key, dir] of Object.entries({ HOME: "home", XDG_CONFIG_HOME: "config
   fs.mkdirSync(process.env[key]!, { recursive: true });
 }
 delete process.env.LLV_VIEWER_DEPLOY_TARGET;
+const { ensureLegatusProject } = await import("@/lib/orchestrator/legatusSeat");
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
@@ -66,7 +67,7 @@ function fixture(label: string) {
   const file = path.join(dir, "receipts.sqlite");
   let receipts = new SqliteMcpReceiptStore(file);
   const service = (control: ViewerControlDependencies = productionViewerControlDependencies()) => createMcpToolService(viewerMcpBindings(undefined, control, domain), receipts, undefined, { recovery: viewerMcpRecoverableTools(domain) });
-  return { registry, first: first!, successor: successor!, other: other!, project, seat, service,
+  return { registry, caller: caller!, first: first!, successor: successor!, other: other!, project, seat, service,
     setCaller: (id: typeof callerId) => { callerId = id; },
     reopen: () => { receipts.close(); receipts = new SqliteMcpReceiptStore(file); },
     receipt: (key: string) => receipts.lookup(`send_message_to_orchestrator:${key}`),
@@ -151,6 +152,69 @@ test("equal text under new keys and direct-send keys remains intentional separat
     expect(sent).toHaveLength(3);
     expect(new Set(sent.map((body) => body.clientMessageId)).size).toBe(3);
     expect(sent.map((body) => body.text)).toEqual([args.text, args.text, args.text]);
+  } finally { f.close(); }
+});
+
+test.each(["send_message", "send_message_to_orchestrator"] as const)("%s releases an unadmitted handoff for one same-key retry", async tool => {
+  const f = fixture("handoff-" + tool);
+  f.seat();
+  const intent = { project: ensureLegatusProject(), clientRequestId: "legatus-" + tool };
+  beginOrchestratorSeatIntent({ ...intent, mandate: "Coordinate", mode: "existing" });
+  completeOrchestratorSeatIntent({ ...intent, conversationId: f.caller.id, path: null });
+  const { McpDispatchVerdictError } = await import("./server");
+  const keys: unknown[] = [];
+  let deliveries = 0;
+  const dispatch: NonNullable<ViewerControlDependencies["dispatch"]> = async (_path, body) => {
+    keys.push(body.clientMessageId);
+    if (keys.length === 1) throw new McpDispatchVerdictError("Earlier message awaits handoff",
+      { code: "legatus_handoff_pending", admission: "refused", status: 503 });
+    deliveries++;
+    return { ok: true, operationId: "admitted-handoff", outcome: "delivered", state: "delivered" };
+  };
+  const args = { clientRequestId: "retry-handoff", text: "One instruction", ...(tool === "send_message"
+    ? { conversationId: f.first.id } : { project: f.project, urgent: true }) };
+  const call = () => f.service({ post: dispatch, dispatch }).callTool(tool, args);
+  try {
+    expect(await call()).toMatchObject({ ok: false, retryable: true, details: { nextAction: "retry-same-key" } });
+    f.reopen();
+    expect(await call()).toMatchObject({ ok: true, operationId: "admitted-handoff" });
+    expect(await call()).toMatchObject({ ok: true, operationId: "admitted-handoff" });
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    expect(deliveries).toBe(1);
+  } finally { f.close(); }
+});
+
+test("MCP recovers an urgent acknowledgement from the outbox before transport reservation", async () => {
+  const f = fixture("before-reservation");
+  f.seat();
+  const intent = { project: ensureLegatusProject(), clientRequestId: "legatus-before-reservation" };
+  beginOrchestratorSeatIntent({ ...intent, mandate: "Coordinate", mode: "existing" });
+  const result = completeOrchestratorSeatIntent({ ...intent, conversationId: f.caller.id, path: null });
+  if (result.kind !== "activated") throw new Error("fixture sender was not activated");
+  const { currentSeat } = await import("@/lib/orchestrator/seatChannel");
+  const { bindLegatusRelay } = await import("@/lib/monitor/legatusRelay");
+  const { legatusSeatOperationId, legatusMessageDigest } = await import("@/lib/monitor/seatAgenda");
+  const { McpDispatchUncertainError } = await import("./server");
+  const args = { clientRequestId: "ack-lost", project: f.project, urgent: true, text: "Retain the first instruction" };
+  let operation = "";
+  let dispatches = 0;
+  const dispatch: NonNullable<ViewerControlDependencies["dispatch"]> = async (_route, body) => {
+    dispatches++;
+    const key = String(body.clientMessageId);
+    operation = legatusSeatOperationId(f.caller.id, key);
+    await bindLegatusRelay({ operation, sender: f.caller.id, sender_epoch: result.seat.seatEpoch, project: f.project,
+      recipient: f.first.id, recipient_epoch: currentSeat(f.project)!.seatEpoch, digest: legatusMessageDigest(args), urgent: 1 },
+    undefined, { key, text: args.text });
+    throw new McpDispatchUncertainError("the Viewer exited before transport reservation");
+  };
+  const call = () => f.service({ post: dispatch, dispatch }).callTool("send_message_to_orchestrator", args);
+  try {
+    expect(await call()).toMatchObject({ ok: true, outcome: "accepted", state: "in-flight", operationId: operation });
+    expect(f.registry.hasDeliveryOperation(operation)).toBe(false);
+    f.reopen();
+    expect(await call()).toMatchObject({ ok: true, outcome: "accepted", operationId: operation });
+    expect(dispatches).toBe(1);
   } finally { f.close(); }
 });
 

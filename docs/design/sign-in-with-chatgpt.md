@@ -431,7 +431,7 @@ key. It is ordered by feature and then by request.
 | 2 | **Memory in chats** (when OpenAI is chosen): picks which stored memories to inject into an agent prompt | `src/lib/memory/controller.ts:161`, `:188-190` → `src/lib/memory/injection.ts:89-90` → `decisions.ts:33` | `POST /v1/decisions`, `gpt-6-luna` | text | **No**, same reasons; this also runs inside a 1.5 s injection budget. |
 | 3 | **Learned rules selection** (when OpenAI is chosen): picks role rules for a stage launch | `src/lib/memory/roleSelectionProvider.ts:85-93`, `:96-126` (`decideWithOpenAi` at `:126`) | `POST /v1/decisions`, `gpt-6-luna` | text | **No**, same reasons (threshold 0.3 on probabilities). |
 | 4 | **Dictation, recorded**: transcribes a recorded clip | `src/app/api/transcribe/route.ts:56-60` → `src/lib/transcribe/openai.ts:4-16` | `POST /v1/audio/transcriptions`, `gpt-transcribe` | audio in | **No**: "Audio/video input … and the transcription API are not supported by this flow." |
-| 5 | **Dictation, live**: mints a short-lived client secret; the browser streams the microphone | `src/app/api/transcribe/token/route.ts:39`, `:120-134` (mint); `src/hooks/useDictation.ts:52`, `:246` (browser call with the minted secret) | `POST /v1/realtime/client_secrets`, then `POST /v1/realtime/calls`; `gpt-live-transcribe` | audio in, realtime | **No**: audio, and a realtime route. |
+| 5 | **Dictation, live**: mints a short-lived client secret; the browser streams the microphone | `src/app/api/transcribe/token/route.ts:39`, `:120-134` (mint); `src/lib/transcribe/dictationSession.ts` (browser socket with the minted secret; WebRTC `POST /v1/realtime/calls` until 2026-12-10) | `POST /v1/realtime/client_secrets`, then `wss://api.openai.com/v1/realtime?intent=transcription`; `gpt-live-transcribe` | audio in, realtime | **No**: audio, and a realtime route. |
 | 6 | **Read aloud** (OpenAI voice): speaks agent text | `src/app/api/tts/route.ts:184-193` → `src/lib/ttsOpenAiRealtime.ts:10-13`; model and voice from `src/lib/ttsBackend.ts:125-133`, `:178`; key `src/lib/ttsBackend.ts:93-95` | `wss://api.openai.com/v1/realtime`, `gpt-realtime-2.1-mini` | audio out, realtime | **No**: audio output, realtime route. |
 | 7 | **Voice Delegatus, API backend: the live session**: the spoken conversation | `src/lib/voiceCompanion/provider.ts:59-75` (create), `:77-78` (attach), `:42-48` (hang up); model `src/lib/voiceCompanion/sessionConfig.ts:11`; key `src/lib/voiceCompanion/storage.ts:339-346` read at `src/lib/voiceCompanion/liveSession.ts:360` | `POST /v1/live/sessions` (WebRTC), `wss …/live/sessions/{id}/attach`, `POST …/hangup`; `gpt-live-1.1` | audio, realtime | **No**: audio. |
 | 8 | **Voice Delegatus, API backend: the delegation turn**: when the voice delegates, the server asks a text model to read the board, call Delegatus tools and write the answer the voice speaks | `src/lib/voiceCompanion/liveSession.ts:796-813` → `src/lib/voiceCompanion/provider.ts:50-58`; body `src/lib/voiceCompanion/sessionConfig.ts:92-98`; tools `src/lib/voiceCompanion/tools.ts:212-213`, `src/lib/voiceTools/snapshot.ts:61-63` | `POST /v1/responses`, `gpt-6-luna` (`sessionConfig.ts:12`) | text and function tools | **Yes, after body changes** (§8.9): `stream: true`; drop `max_output_tokens` and `service_tier`; group the function tools in a namespace; the model must be in the account's catalog. |
@@ -707,6 +707,32 @@ the button, and sends it with
   callback has not been taken, and the row shows the field whenever it does,
   for a local browser too. A local browser's callback reaches the listener
   first and the field goes away on the next poll.
+- **A page opened at a public address explains first.** When the page's own
+  host is not loopback (`src/hooks/useLoopbackPage.ts`), **Continue with
+  ChatGPT** starts the attempt and opens no tab. The row then shows, together
+  and in this order: what the tab will look like after sign-in and that this is
+  expected, the tunnel command of the next point, the link **Open the sign-in
+  page**, and the address field with **Paste from clipboard**. The clipboard
+  button calls
+  `navigator.clipboard.readText()` from the click and only fills the field;
+  the person still presses **Finish sign-in**, and the address goes through
+  the same `paste` action. A clipboard that is refused, missing (plain HTTP)
+  or empty is explained, and the field takes a manual paste. The link is the
+  owner status's `pendingAuthorizeUrl`, the provider page of the attempt that
+  waits, so it is still there after Settings was closed or the page reloaded,
+  and it follows an attempt replaced in another tab. A member's answer carries
+  the state alone. This choice picks words and steps and grants nothing. A
+  loopback page opens the tab from the click.
+- **An SSH tunnel finishes without pasting.** `callbackPort`, in the answer
+  that starts the attempt and in the owner's status while the callback is
+  awaited, is the port this attempt's listener holds. The row turns it into
+  `ssh -N -L <port>:127.0.0.1:<port> <server>`, visible before the sign-in
+  page is opened. Run on the browser's computer, it carries the redirect to
+  the listener with the exact `Host` it checks. `<server>` stays a placeholder:
+  no setting records an SSH name, and the public address can belong to a
+  proxy. The command holds nothing from the authorization request. The port
+  changes with every attempt and with a retry, and a closed attempt's port
+  refuses connections. `redirect_uri` and its validation are the same either way.
 - **The same protection as the callback** (`PlanOAuth.paste` in `oauth.ts`):
   the owner gate of every write; the pending attempt of this Viewer
   generation; `http`, host `127.0.0.1`, the attempt's exact port and
@@ -968,6 +994,8 @@ It uses the existing `KeyRow` layout and the row menu of
 | Not connected | What the sign-in is for: Voice Delegatus's text turns run on the ChatGPT plan instead of the OpenAI API key. It names no other feature while only Voice reaches `src/lib/chatgptPlan/session.ts`; memory and Asks you still need a key. The row says nothing about the agents' Codex accounts: the line under the OpenAI services list says it once, when a key is saved. | **Continue with ChatGPT** |
 | Connecting | "Finish sign-in in the browser tab." | Cancel |
 | Connecting, callback not taken | the same, then: if the tab shows an error page after sign-in, copy its address and paste it here; this happens when Delegatus runs on another computer | address field with **Finish sign-in** under it, at every size |
+| Connecting, callback not taken, page opened at a public address | what the tab shows after sign-in and that it is expected, then the optional tunnel command with this attempt's port | **Open the sign-in page**, Cancel, address field with **Paste from clipboard** and **Finish sign-in**, copy button for the command |
+| Clipboard refused, missing or empty | what to do instead | the same field |
 | Pasted address refused | the reason in words, with what to do next | the same field |
 | Pasted address refused because no attempt waits (`paste_no_attempt`) | the status read that follows ends the attempt and the field goes; the reason stays in the row until the next action | **Continue with ChatGPT** |
 | Connected | email (owner only) and "Using ChatGPT plan" | Menu: Manage usage (opens `https://chatgpt.com/settings/usage`), Sign out |
@@ -1096,6 +1124,11 @@ runs by path through `scripts/gate-slot.sh`.
     staging gives `off_staging`;
   - a remote Host and a Host rewritten to 127.0.0.1 both get
     `awaitingCallback` while pending;
+  - the owner's status names the waiting attempt's page and drops it when the
+    attempt ends, and a member's answer never carries it;
+  - a TCP forwarder standing in for `ssh -L` finishes the current attempt
+    through its `callbackPort`, while the port of a cancelled attempt refuses
+    connections and its address is refused at the current port;
   - the pasted address: success with one exchange, reuse, wrong scheme,
     host, user info, path or port, another or a repeated `state`, a cut
     address, an expired attempt, a member, a spawn-capability caller, and a

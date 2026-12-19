@@ -15,6 +15,7 @@ export interface LogStreamSub {
   id: string;
   path: string;
   offset: number;
+  revision?: string;
 }
 
 export type LogTailStreamResult = LogChunk | ApiError;
@@ -46,8 +47,9 @@ interface TailState {
   id: string;
   path: string;
   offset: number;
+  revision?: string;
   size: number | null;
-  initial: boolean;
+  needsChunk: boolean;
   watcher: WatchHandle | null;
 }
 
@@ -67,9 +69,9 @@ export function parseLogStreamSubs(raw: string | null): LogStreamSub[] {
   const out: LogStreamSub[] = [];
   for (const entry of parsed.slice(0, MAX_STREAM_SUBS)) {
     if (!entry || typeof entry !== "object") continue;
-    const { id, path, offset } = entry as Record<string, unknown>;
+    const { id, path, offset, revision } = entry as Record<string, unknown>;
     if (typeof id !== "string" || typeof path !== "string") continue;
-    out.push({ id, path, offset: typeof offset === "number" ? offset : 0 });
+    out.push({ id, path, offset: typeof offset === "number" ? offset : 0, ...(typeof revision === "string" ? { revision } : {}) });
   }
   return out;
 }
@@ -101,8 +103,9 @@ export class LogTailStreamSession {
       id: sub.id,
       path: sub.path,
       offset: Number.isFinite(sub.offset) && sub.offset >= 0 ? sub.offset : 0,
+      revision: sub.revision,
       size: null,
-      initial: true,
+      needsChunk: true,
       watcher: null,
     }));
     this.readTailChunk = options.readTailChunk ?? defaultReadTailChunk;
@@ -197,32 +200,33 @@ export class LogTailStreamSession {
     const previousOffset = state.offset;
     let chunk: LogChunk | null;
     try {
-      chunk = await this.readTailChunk(state.path, state.offset, budget);
+      chunk = state.revision === undefined
+        ? await this.readTailChunk(state.path, state.offset, budget)
+        : await this.readTailChunk(state.path, state.offset, budget, undefined, state.revision);
     } catch {
       if (!this.closed) {
-        state.initial = false;
+        state.needsChunk = true;
         emit({ id: state.id, chunk: { error: "failed to read log" } });
       }
       return 0;
     }
     if (this.closed) return 0;
     if (!chunk) {
-      state.initial = false;
+      state.needsChunk = true;
       emit({ id: state.id, chunk: { error: "path not allowed" } });
       return 0;
     }
 
     state.offset = chunk.offset;
+    state.revision = chunk.revision;
     state.size = chunk.size;
     if (!state.watcher) this.openWatcher(state);
 
     const spent = Math.max(0, chunk.offset - chunk.start);
-    if (state.initial || chunk.data.length > 0 || previousOffset > chunk.size) {
-      state.initial = false;
+    if (state.needsChunk || chunk.reset || chunk.data.length > 0 || previousOffset > chunk.size) {
       emit({ id: state.id, chunk });
-    } else {
-      state.initial = false;
     }
+    state.needsChunk = false;
     /* A partial UTF-8 append can leave bytes on disk without advancing the
        cursor. Wait for growth/restat instead of continuously rereading it.
        A subscriber starved by this batch still retries with a fresh budget. */
@@ -252,7 +256,7 @@ export class LogTailStreamSession {
         this.queue(state);
         continue;
       }
-      if (!state.watcher || state.size === null || stat.size !== state.size || stat.size < state.offset) this.queue(state);
+      if (state.needsChunk || !state.watcher || state.size === null || stat.size !== state.size || stat.size < state.offset) this.queue(state);
     }
   }
 }
@@ -295,7 +299,7 @@ export function createLogTailEventStream(subs: LogStreamSub[], signal?: AbortSig
       session = new LogTailStreamSession(subs, {
         signal,
         authorizeBatch,
-        ...(allowed ? { readTailChunk: (pathname, offset, budget) => defaultReadTailChunk(pathname, offset, budget, allowed) } : {}),
+        ...(allowed ? { readTailChunk: (pathname, offset, budget, _allowed, revision) => defaultReadTailChunk(pathname, offset, budget, allowed, revision) } : {}),
         onEvent: (event) => enqueue(encodeChunk(event)),
         onComment: (comment) => enqueue(encodeComment(comment)),
       });

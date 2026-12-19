@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
 import { readOperatorSettings, updateOperatorSettings } from "@/lib/operator/settings";
 import { importCollection } from "@/lib/memory/importStore";
+import { loadRoleDefinitions, loadRoleRegistrySnapshot, saveRoleMapping } from "@/lib/roles/store";
 import { memorySource } from "@/lib/memory/source";
 import { bridgeReportsEnabled, mergeOnReviewEnabled, setBridgeReports, setMergeOnReview } from "@/lib/projects/settings";
 import { ensureLegacyCollectionsImported } from "@/lib/state/legacyCollections";
@@ -106,7 +107,7 @@ describe("export", () => {
     expect((failure as TransferSecretError).key).toBe(`r:${seededSecret.ruleIds.at(-1)}`);
     expect((failure as Error).message).not.toContain(SECRET_SHAPED_VALUE);
     // Leaving the section out exports the rest.
-    expect((await exportFrom(other, { sections: ["settings.operator"] })).sections).toEqual([{ name: "settings.operator", records: 6 }]);
+    expect((await exportFrom(other, { sections: ["settings.operator"] })).sections).toEqual([{ name: "settings.operator", records: 4 }]);
   }, 60_000);
 
   test("names engine memory never imported, and after the switch to Delegatus memory the files added since; carries neither", async () => {
@@ -196,7 +197,7 @@ describe("round trip into an empty install", () => {
     expect(targetView.manual).toEqual([{ project: targetFolderKey, displayName: "beta" }]);
     expect(targetView.operator.locale?.value).toBe("uk");
     expect(targetView.operator.timeZone?.value).toBe("Europe/Kyiv");
-    expect(targetView.asks).toMatchObject({ enabled: true, capUsd: 3 });
+    expect(targetView.memoryCap).toBe(3);
     expect(targetView.tts).toBe("elevenlabs");
     expect(targetView.transcribe).toBe("soniox");
     expect(targetView.forge).toEqual(["owner/alpha"]);
@@ -375,7 +376,7 @@ describe("apply refusals", () => {
     try {
       const plan = await within(target, () => previewTransferImport(bundle, { mappings: mappingFor(target) }));
       const reasons = (name: string) => plan.sections.find(section => section.name === name)!.skippedReasons["target-file-unreadable"];
-      expect([reasons("memory.settings"), reasons("settings.operator")]).toEqual([1, 5]);
+      expect([reasons("memory.settings"), reasons("settings.operator")]).toEqual([1, 3]);
       expect(Object.entries(plan.revisions).filter(([store]) => /shared-memory-settings|asks-you-settings|operator-settings/.test(store)).map(([, revision]) => revision).sort())
         .toEqual(["unsupported:link", "unsupported:not-a-file", "unsupported:too-large"]);
       const { report } = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions, mappings: mappingFor(target) }));
@@ -406,7 +407,7 @@ describe("apply refusals", () => {
 
     const plan = await within(target, () => previewTransferImport(bundle, { mappings: mappingFor(target), replace: ["settings.operator"] }));
     const operator = plan.sections.find(section => section.name === "settings.operator")!;
-    expect([operator.new, operator.skippedReasons["target-file-unreadable"]]).toEqual([0, 5]);
+    expect([operator.new, operator.skippedReasons["target-file-unreadable"]]).toEqual([0, 3]);
     const { report } = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions, mappings: mappingFor(target), replace: ["settings.operator"] }));
     expect(report.sections.find(section => section.name === "settings.operator")!.balanced).toBe(true);
     expect({ oversized: hash(oversized), elsewhere: hash(elsewhere) }).toEqual(before);
@@ -547,7 +548,7 @@ test("OpenAI service choices transfer with voice baselines and hold until the ta
     writeTtsBackend("soniox");
     await writeKey("openai", credential);
     await chooseService("read", "openai");
-    await chooseService("asks", "openai");
+    await chooseService("memory", "openai");
     return (await exportFrom(source, { sections: ["settings.voice"], exportId: "services-transfer" })).bytes;
   });
   expect(zlib.gunzipSync(bytes).toString("utf8")).not.toContain(credential);
@@ -555,8 +556,83 @@ test("OpenAI service choices transfer with voice baselines and hold until the ta
     const plan = await previewTransferImport(bytes);
     await applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions });
     expect(resolveService("read")).toMatchObject({ requested: "openai", effective: "soniox", held: true, available: false });
-    expect(resolveService("asks")).toMatchObject({ requested: "openai", effective: "openrouter", held: true, available: false });
+    expect(resolveService("memory")).toMatchObject({ requested: "openai", effective: "openrouter", held: true, available: false });
     await writeKey("openai", credential);
     expect(resolveService("read")).toMatchObject({ effective: "openai", held: false, available: true });
   });
+});
+
+describe("the saved role mapping of a settings import", () => {
+  const AUDIT = "role-presets-audit.jsonl";
+  const AGY = { engine: "antigravity" as const, model: "gemini-4-neon", effort: "high" };
+  const ASTRA = { engine: "codex" as const, model: "gpt-6-astra", effort: "high" };
+  const builderOf = (install: Install) => within(install, () => loadRoleDefinitions().find(role => role.id === "builder")!.config);
+  const audit = (install: Install) => fs.existsSync(path.join(install.state, AUDIT))
+    ? fs.readFileSync(path.join(install.state, AUDIT), "utf8").trim().split("\n").map(line => JSON.parse(line) as { actor: { kind: string }; rows: { row: string; before: unknown; after: unknown }[] })
+    : [];
+
+  async function rolesBundle(name: string): Promise<Buffer> {
+    const other = makeInstall(parent, name);
+    await within(other, async () => {
+      await ensureLegacyCollectionsImported(() => {});
+      saveRoleMapping({ builder: { config: AGY }, reviewer: { config: ASTRA } });
+    });
+    return (await exportFrom(other, { sections: ["settings.roles"], exportId: name })).bytes;
+  }
+
+  test("a row that moves a role onto Antigravity waits as pending; the others arrive with one audit record by the transfer", async () => {
+    const roles = await rolesBundle("roles-source");
+    const target = await freshTarget("roles-target");
+    const own = { engine: "codex" as const, model: "gpt-6-sol", effort: "medium" };
+    await within(target, () => saveRoleMapping({ builder: { config: own } }));
+    const recordsBefore = audit(target).length;
+    const plan = await within(target, () => previewTransferImport(roles, { replace: ["settings.roles"] }));
+    const section = plan.sections.find(candidate => candidate.name === "settings.roles")!;
+    expect(section.pending).toBe(1);
+    expect(section.skippedReasons).toEqual(expect.objectContaining({ "pending:antigravity-confirmation": 1 }));
+    expect(plan.redo).toContainEqual({ code: "role_antigravity_confirmation", count: 1, detail: "builder" });
+    const { report } = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions, replace: ["settings.roles"] }));
+    expect(report.sections.find(candidate => candidate.name === "settings.roles")!.balanced).toBe(true);
+    expect(await builderOf(target)).toEqual(own);
+    expect(await within(target, () => loadRoleDefinitions().find(role => role.id === "reviewer")!.config)).toEqual(ASTRA);
+    const written = audit(target).slice(recordsBefore);
+    expect(written).toHaveLength(1);
+    expect(written[0]!.actor.kind).toBe("transfer");
+    expect(written[0]!.rows.map(row => row.row)).toEqual(["reviewer"]);
+  }, 60_000);
+
+  test("an import whose audit record cannot be stored is refused with nothing written", async () => {
+    const roles = await rolesBundle("roles-audit-source");
+    const target = await freshTarget("roles-audit-target");
+    const plan = await within(target, () => previewTransferImport(roles, {}));
+    fs.mkdirSync(path.join(target.state, AUDIT));
+    const before = await within(target, () => loadRoleDefinitions());
+    const failure = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions })).then(() => null, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(TransferImportError);
+    expect((failure as TransferImportError).code).toBe("role_audit_unavailable");
+    expect(await within(target, () => loadRoleDefinitions())).toEqual(before);
+    expect(await within(target, () => readImportRecords())).toEqual([]);
+  }, 60_000);
+
+  test("an import whose SQLite commit fails leaves the saved role mapping, the registry revision, the audit log and the import records as they were", async () => {
+    const roles = await rolesBundle("roles-fault-source");
+    const target = await freshTarget("roles-fault-target");
+    const plan = await within(target, () => previewTransferImport(roles, {}));
+    const registry = () => within(target, () => ({ roles: loadRoleDefinitions(), revision: loadRoleRegistrySnapshot().revision }));
+    const before = await registry();
+    const recordsBefore = audit(target).length;
+    process.env.LLV_TRANSFER_TEST_FAULT = "sqlite";
+    try {
+      const failure = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions })).then(() => null, (error: unknown) => error);
+      expect(String((failure as Error)?.message)).toMatch(/injected SQLite failure/);
+    } finally { delete process.env.LLV_TRANSFER_TEST_FAULT; }
+    expect(await registry()).toEqual(before);
+    expect(audit(target)).toHaveLength(recordsBefore);
+    expect(await within(target, () => readImportRecords())).toEqual([]);
+    /* The same bundle then lands, with one audit record. */
+    const retry = await within(target, () => previewTransferImport(roles, {}));
+    await within(target, () => applyTransferImport({ bundleSha256: retry.bundleSha256, revisions: retry.revisions }));
+    expect(await within(target, () => loadRoleDefinitions().find(role => role.id === "reviewer")!.config)).toEqual(ASTRA);
+    expect(audit(target).slice(recordsBefore)).toHaveLength(1);
+  }, 60_000);
 });

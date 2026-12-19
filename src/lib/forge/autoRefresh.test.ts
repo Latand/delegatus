@@ -651,7 +651,7 @@ test("one conflict starts one visible refresh on the same task and delivery, wit
 });
 
 
-test.each([false, true])("a spent budget's final passed fix may refresh only after a terminal re-check (terminal: %s)", async terminal => {
+test.each([false, true])("a spent budget's final passed fix can enter the merge queue and refresh (terminal: %s)", async terminal => {
   const value = finished();
   if (!terminal) {
     value.stages[1]!.next = "ship";
@@ -663,12 +663,9 @@ test.each([false, true])("a spent budget's final passed fix may refresh only aft
   value.runs[0]!.attempts[0]!.activatedBy = { edge: "fail", budgetSpent: true, stageId: "review", attempt: 1 };
   const h = harness({ lanes: [value], prs: [conflicting()] });
   await h.sweep();
-  expect(h.creates).toHaveLength(terminal ? 0 : 1);
-  if (terminal) {
-    expect(h.merge("finished")).toBeUndefined();
-    expect(h.calls).toEqual([]);
-    expect(h.writes).toEqual([]);
-  }
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")?.state).toBe("refreshing");
+  expect(h.writes).toHaveLength(0);
 });
 
 test("a second base movement waits for the running refresh, then starts one successor", async () => {
@@ -1166,7 +1163,7 @@ test("a formerly behind head gets a full checks deadline and still blocks when i
   expect(h.merge("queued-1")?.state).toBe("waiting-checks");
   h.advance(1);
   await h.sweep();
-  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.writes).toEqual([]);
 });
 
@@ -1181,7 +1178,7 @@ test("refresh waiting and the published head deadline survive a process restart"
       expect(h.merge("refresh-1")?.state).toBe("waiting-checks");
       h.advance(1);
       await h.sweep();
-      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
       expect(h.writes).toEqual([]);
       return;
     }
@@ -1535,7 +1532,7 @@ test("unknown queue: unfinished required checks keep their own timeout", async (
   await h.sweep();
   h.advance(MERGE_WAIT_LIMIT_MS);
   await h.sweep();
-  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.merges()).toEqual([]);
 });
 
@@ -3337,7 +3334,7 @@ test("closing the automatic resolution review of a published machine merge never
 });
 
 
-test("an exhausted resolution review cannot merge its unreviewed final fix", async () => {
+test("an exhausted resolution review cannot merge before its final fix passes", async () => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   await h.sweep();
   const child = h.pipeline("refresh-1");
@@ -3347,7 +3344,9 @@ test("an exhausted resolution review cannot merge its unreviewed final fix", asy
   const review = child.runs[1]!.attempts[0]!;
   review.state = "failed";
   review.budgetSpent = true;
-  child.runs[0]!.attempts[0]!.activatedBy = { edge: "fail", budgetSpent: true, stageId: "review", attempt: review.n };
+  const fix = child.runs.find(run => run.stageId === "fix")!;
+  fix.attempts.push({ ...child.runs[0]!.attempts[0]!, state: "failed",
+    activatedBy: { edge: "fail", budgetSpent: true, stageId: "review", attempt: review.n } });
   Object.assign(h.prs.get(11)!, { head: child.lastPassedCommit, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE" });
   await h.run(10 * MERGE_POLL_MS);
   expect(h.merge("refresh-1")).toBeUndefined();
@@ -3355,17 +3354,153 @@ test("an exhausted resolution review cannot merge its unreviewed final fix", asy
   expect(h.merges()).toHaveLength(0);
 });
 
-test("refresh stages defer tier and account selection to live launch capacity", async () => {
+/* Role rows as the registry would resolve them for a project: merger and
+   reviewer only, so a stage that fell back to another row would show it. */
+function roleRows(rows: Record<string, { engine: "claude" | "codex"; model: string; effort: string; serviceTier?: string }>) {
+  return (roleId: string) => rows[roleId] ? { ...rows[roleId]!, access: roleId === "reviewer" ? "read-only" as const : "read-write" as const,
+    promptScaffold: `${roleId} fixture guidance` } : roleId === "builder"
+    ? { engine: "codex" as const, model: "gpt-6.1-sol", effort: "xhigh", serviceTier: "ultrafast", access: "read-write" as const, promptScaffold: "builder fixture guidance" }
+    : null;
+}
+
+test.each([
+  ["claude", { merger: { engine: "claude", model: "opus", effort: "high" }, reviewer: { engine: "claude", model: "opus", effort: "medium" } }],
+  ["codex", { merger: { engine: "codex", model: "gpt-6.1-sol", effort: "medium", serviceTier: "priority" }, reviewer: { engine: "codex", model: "gpt-6.1-sol", effort: "low" } }],
+] as const)("refresh stages take the project's %s role runtime, as an ordinary stage with that role does", async (_engine, rows) => {
   const { refreshRequest } = await import("./autoRefresh");
+  const { normalizeStages } = await import("@/lib/pipelines/engine");
   const value = finished();
   value.merge = { prNumber: 11, refresh: { base: MAIN_1, head: HEAD_A } } as PipelineMerge;
   const request = refreshRequest(value);
   for (const stage of request.stages) {
-    expect(stage).toMatchObject({ preferredServiceTier: "ultrafast", engine: "codex", model: "gpt-6.1-sol", effort: "high" });
-    expect(stage.account).toBeUndefined();
-    expect(stage.serviceTier).toBeUndefined();
+    for (const field of ["engine", "model", "effort", "serviceTier", "preferredServiceTier", "account"] as const) expect(stage[field]).toBeUndefined();
   }
-  expect(request.stages.map(stage => stage.role?.roleId)).toEqual(["merger", "reviewer", "merger"]);
+  const lookup = roleRows(rows as Parameters<typeof roleRows>[0]);
+  const refresh = normalizeStages(request.stages, lookup, undefined, undefined, value.project);
+  expect(refresh.error).toBeUndefined();
+  const ordinary = normalizeStages([
+    { id: "merge", kind: "run", role: { roleId: "merger" }, prompt: "merge", next: "check", onFail: null },
+    { id: "check", kind: "run", role: { roleId: "reviewer" }, prompt: "review", next: null, onFail: null },
+  ], lookup, undefined, undefined, value.project);
+  expect(ordinary.error).toBeUndefined();
+  const runtime = (stage: Pipeline["stages"][number]) => {
+    const { engine, model, effort, serviceTier, preferredServiceTier } = stage.effectiveRole;
+    return { engine, model, effort, serviceTier, preferredServiceTier };
+  };
+  const [merger, reviewer] = ordinary.stages!.map(runtime);
+  expect(refresh.stages!.map(runtime)).toEqual([merger, reviewer, merger]);
+  expect(merger).toMatchObject({ engine: rows.merger.engine, model: rows.merger.model, effort: rows.merger.effort });
+  expect(reviewer).toMatchObject({ engine: rows.reviewer.engine, model: rows.reviewer.model, effort: rows.reviewer.effort });
+  expect(refresh.stages!.map(stage => stage.effectiveRole.roleId)).toEqual(["merger", "reviewer", "merger"]);
+  if (rows.merger.engine === "claude") {
+    for (const stage of refresh.stages!) {
+      expect(stage.effectiveRole.serviceTier).toBeUndefined();
+      expect(stage.effectiveRole.preferredServiceTier).toBeUndefined();
+    }
+  } else {
+    expect(merger!.serviceTier).toBe("priority");
+    expect(reviewer!.serviceTier).toBeUndefined();
+  }
+});
+
+const mergerScope = (prs: string | null, project: string | null = "repo-fixture") =>
+  ({ conversationId: "conversation_batch-merger", project, prs });
+
+test("no refresh lane starts for a PR a live batch merger of the project holds, and one starts once it ends", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  let scopes = [mergerScope(`9@${HEAD_B}, 11@${HEAD_A}`)];
+  Object.assign(h.ports, { mergerScopes: () => scopes });
+  await h.sweep();
+  expect(h.creates).toEqual([]);
+  expect(h.merge("finished")).toMatchObject({ state: "checking",
+    reason: `${MERGE_REASONS.conflict}; refresh held: live merger conversation_batch-merger holds PR #11 in its authorized scope` });
+  expect(h.merge("finished")!.refresh).toBeUndefined();
+  await h.run(3 * MERGE_POLL_MS);
+  expect(h.creates).toEqual([]);
+  scopes = [];
+  await h.run(2 * MERGE_POLL_MS, () => h.creates.length > 0);
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing", refresh: { pipelineId: "refresh-1" } });
+});
+
+test.each([
+  ["another PR", mergerScope(`12@${HEAD_A}`)],
+  ["another project", mergerScope(`11@${HEAD_A}`, "repo-other")],
+  ["an unscoped merger", mergerScope("")],
+])("a live merger holding %s leaves the refresh to start", async (_case, scope) => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  Object.assign(h.ports, { mergerScopes: () => [scope] });
+  await h.sweep();
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing", refresh: { pipelineId: "refresh-1" } });
+});
+
+test.each([
+  ["the registry read fails", () => { throw new Error("registry busy"); }, "refresh skipped: merger ownership of PR #11 could not be read: registry busy"],
+  ["the merger recorded no role parameters", () => [mergerScope(null)], "refresh skipped: live merger conversation_batch-merger recorded no authorized PR scope, so its ownership of PR #11 could not be read"],
+  ["the scope is not N@sha pairs", () => [mergerScope("11 and the rest")], "refresh skipped: live merger conversation_batch-merger has an unreadable authorized PR scope, so its ownership of PR #11 could not be read"],
+  ["the merger names the PR but no project", () => [mergerScope(`11@${HEAD_A}`, null)], "refresh skipped: live merger conversation_batch-merger names PR #11 but no project, so its ownership could not be read"],
+])("refresh is skipped with its reason recorded when %s", async (_case, scopes, reason) => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  Object.assign(h.ports, { mergerScopes: scopes });
+  await h.sweep();
+  expect(h.creates).toEqual([]);
+  expect(h.merge("finished")).toMatchObject({ state: "checking", reason: `${MERGE_REASONS.conflict}; ${reason}` });
+});
+
+test("a merger that takes the PR after the reservation keeps the reserved refresh from being created", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  let reads = 0;
+  // The reservation reads no hold; the merger appears before creation.
+  Object.assign(h.ports, { mergerScopes: () => (reads++ === 0 ? [] : [mergerScope(`11@${HEAD_A}`)]) });
+  await h.sweep();
+  expect(reads).toBe(2);
+  expect(h.creates).toEqual([]);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing",
+    reason: "refresh held: live merger conversation_batch-merger holds PR #11 in its authorized scope", refresh: { pipelineId: null } });
+  Object.assign(h.ports, { mergerScopes: () => [] });
+  await h.run(2 * MERGE_POLL_MS, () => h.creates.length > 0);
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")!.refresh!.pipelineId).toBe("refresh-1");
+});
+
+test("live merger scopes come from the registry's live hosts and the role parameters recorded at spawn", async () => {
+  const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
+  const conversation = (id: string, sessionId: string, role: string | null, profile: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}) => ({
+    id, engine: "claude", agentRole: role, supersededBy: null, continuityPaths: [], projectOwnership: null,
+    generations: [{ id: sessionId, path: `/transcripts/${sessionId}.jsonl`, accountId: null, launchProfile: profile, historyHash: null, host: null, createdAt: iso(T0), archivedAt: null }],
+    ...extra,
+  });
+  const entry = (sessionId: string, status: string) => ({ key: { engine: "claude", sessionId }, artifactPath: `/transcripts/${sessionId}.jsonl`, cwd: "/fixture/repository", status });
+  const profile = (params?: Record<string, string>) => ({ cwd: "/fixture/repository", project: "repo-fixture", ...(params ? { agentMemoryRoleParams: params } : {}) });
+  const file = {
+    conversations: {
+      conversation_scoped: conversation("conversation_scoped", "s-scoped", "merger", profile({ prs: `11@${HEAD_A}` })),
+      conversation_unscoped: conversation("conversation_unscoped", "s-unscoped", "merger", profile({})),
+      conversation_legacy: conversation("conversation_legacy", "s-legacy", "merger", profile()),
+      conversation_ended: conversation("conversation_ended", "s-ended", "merger", profile({ prs: `11@${HEAD_A}` })),
+      conversation_builder: conversation("conversation_builder", "s-builder", "builder", profile({ prs: `11@${HEAD_A}` })),
+      conversation_stage: conversation("conversation_stage", "s-stage", "merger", profile({ prs: `11@${HEAD_A}` })),
+      conversation_replaced: conversation("conversation_replaced", "s-replaced", "merger", profile({ prs: `11@${HEAD_A}` }),
+        { supersededBy: { conversationId: "conversation_scoped" } }),
+    },
+    entries: {
+      "claude:s-scoped": entry("s-scoped", "idle"),
+      "claude:s-unscoped": entry("s-unscoped", "live"),
+      "claude:s-legacy": entry("s-legacy", "starting"),
+      "claude:s-ended": entry("s-ended", "dead"),
+      "claude:s-builder": entry("s-builder", "live"),
+      "claude:s-stage": entry("s-stage", "live"),
+      "claude:s-replaced": entry("s-replaced", "live"),
+    },
+    memberships: { conversation_stage: [{ kind: "pipeline", role: "merger", createdAt: iso(T0) }] },
+    conversationAliases: {}, lineageEdges: {}, receipts: {},
+  } as unknown as Parameters<typeof liveMergerScopes>[0];
+  expect(liveMergerScopes(file).sort((a, b) => a.conversationId.localeCompare(b.conversationId))).toEqual([
+    { conversationId: "conversation_legacy", project: "repo-fixture", prs: null },
+    { conversationId: "conversation_scoped", project: "repo-fixture", prs: `11@${HEAD_A}` },
+    { conversationId: "conversation_unscoped", project: "repo-fixture", prs: "" },
+  ]);
 });
 
 test("automatic refresh carries the publication title separately from its local task", async () => {

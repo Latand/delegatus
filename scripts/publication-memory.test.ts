@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -44,6 +45,19 @@ test("publication memory uses host headroom and every finite cgroup ancestor", (
   expect(publicationHeadroom(f.env)).toEqual({ capacity: 14 * GiB, available: 0 });
   fs.rmSync(path.join(f.env.LLV_GATE_CGROUP_ROOT, "viewer", "memory.current"));
   expect(publicationHeadroom(f.env)).toBeNull();
+});
+
+test.each(["0::/\n", ""])("a process at its cgroup namespace root reads the root limit and the walk ends (cgroup file %j)", cgroupFile => {
+  const root = fs.mkdtempSync(path.join(tmpdir(), "publication-memory-"));
+  roots.push(root);
+  const f = memoryFixture(root);
+  fs.writeFileSync(path.join(f.env.LLV_GATE_PROC_ROOT, "self/cgroup"), cgroupFile);
+  f.control("", 12 * GiB, 4 * GiB);
+  // A walk that never stops must fail at this deadline instead of holding the file.
+  const child = spawnSync(process.execPath, ["-e", `const { publicationHeadroom } = require(${JSON.stringify(path.join(import.meta.dir, "publication-memory.ts"))});
+    process.stdout.write(JSON.stringify(publicationHeadroom(${JSON.stringify(f.env)})));`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  expect(child.signal, child.stderr).toBeNull();
+  expect(JSON.parse(child.stdout)).toEqual({ capacity: 12 * GiB, available: 8 * GiB });
 });
 
 test("publication memory waits for heap plus 2 GiB and defers at 60 seconds", async () => {
