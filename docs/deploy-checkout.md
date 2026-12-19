@@ -18,6 +18,15 @@ verification JSON file containing the full `sha`, `viewer: "pass"` and
 the clean target HEAD and `.next/BUILD_ID`, the install checkout HEAD, the
 verification record, and the unchanged baseline pointer before publication.
 
+A release built this way carries no provenance record of the self-update
+runner. When `deploy_exact_sha` or any other runner deploy later targets the
+same commit, it cannot prove the directory's contents its own. It moves the
+directory, whole, to `quarantine/` beside `releases`, says so in the checkout
+step's output, and builds the target fresh at its own path. A directory the
+release pointer names, or one a live process still uses, stays in place, and
+the deploy fails with that reason. Release retention and the worktree sweep
+never remove a quarantined tree; remove it by hand once it is no longer needed.
+
 Create a private JSON plan (`chmod 600`) outside the repository. Its fields are:
 
 | Field | Meaning |
