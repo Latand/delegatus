@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 
 /** Unit names are unique per launch. Legacy rows with no boot proof remain unkillable. */
@@ -44,6 +46,26 @@ export function differentKernelBoot(recorded: string, current: string | null): b
   const priorId = linux.exec(recorded)?.[1];
   const currentId = current ? linux.exec(current)?.[1] : null;
   return !!priorId && !!currentId && priorId !== currentId;
+}
+
+/** Where the user manager keeps a transient unit's file while it is loaded. */
+function transientUnitDirectory(): string | null {
+  const uid = process.getuid?.();
+  return process.platform === "linux" && uid !== undefined ? `/run/user/${uid}/systemd/transient` : null;
+}
+
+/** Whether a recorded scope of this boot is still loaded, read with one stat
+ * and no unit command. Agent scopes start with `--collect`: once their last
+ * process exits, systemd unloads them and removes the transient unit file, so
+ * the file stays while a process the agent detached still runs there. A
+ * scope from another boot, or with no boot proof, reads as not loaded. */
+export function agentScopeStillLoaded(scope: AgentScopeIdentity, options: {
+  bootEpoch?: () => string | null;
+  transientDirectory?: string | null;
+} = {}): boolean {
+  if (!normalizeAgentScope(scope) || !scope.bootEpoch || scope.bootEpoch !== (options.bootEpoch ?? systemBootEpoch)()) return false;
+  const directory = options.transientDirectory !== undefined ? options.transientDirectory : transientUnitDirectory();
+  return directory !== null && fs.existsSync(path.join(directory, scope.unit));
 }
 
 export function agentScopeCommand(args: string[]): Promise<string> {
