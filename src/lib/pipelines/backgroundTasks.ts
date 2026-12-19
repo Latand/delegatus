@@ -299,6 +299,28 @@ export const BACKGROUND_TASK_WAIT_CEILING_MS = 60 * 60_000;
 export const BACKGROUND_TASK_WAIT_LIMIT_MS = 4 * 60 * 60_000;
 export const BACKGROUND_TASK_WAIT_DETAIL_PREFIX = "waiting: ";
 
+/**
+ * The held tasks that can still act for a conversation that is no longer
+ * waited on turn by turn, such as a producer whose publication repair is
+ * judged. A harness records no expiry for `run_in_background` work, so a task
+ * whose host died never ends in the ledger. The stage wait above stops
+ * honouring such work after its bounds, and this applies the same bounds:
+ * work held past the whole-wait limit is not live, and neither is work in a
+ * transcript silent past the silence ceiling while no host is confirmed live.
+ */
+export function backgroundTasksWithinWaitBounds(
+  tasks: readonly RunningBackgroundTask[],
+  nowMs: number,
+  options: { lastRecordAt?: number | null; hostLive?: boolean | null },
+): RunningBackgroundTask[] {
+  return liveBackgroundTasks(tasks, nowMs).filter((task) => {
+    if (nowMs - task.startedAt >= BACKGROUND_TASK_WAIT_LIMIT_MS) return false;
+    if (options.hostLive === true) return true;
+    const silentSince = Math.max(task.startedAt, options.lastRecordAt ?? 0);
+    return nowMs - silentSince < BACKGROUND_TASK_WAIT_CEILING_MS;
+  });
+}
+
 /** A wait on background work, as the stage attempt or the flow records it.
     `openedAt` is when the wait began and bounds it as a whole; `since` is when
     the reader first saw the transcript silent at `silentSince` (its newest

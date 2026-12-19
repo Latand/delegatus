@@ -1714,6 +1714,23 @@ test.each([false, true])("startup retries a parked publication left by a dead Vi
   } finally { h.cleanup(); }
 }, 90_000);
 
+test("retry-stage on a publication left running by a dead Viewer generation republishes without a takeover", async () => {
+  const h = fixture();
+  try {
+    await leaveDeadPublication(h);
+    const interrupted = h.current().delivery!.operation!.id;
+    const answer = await patchPipeline(h.lane.id, { action: "retry-stage" }, h.ports);
+    expect(answer.error).toBeUndefined();
+    await h.tick();
+    expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: h.passed, publishedCommit: h.passed });
+    expect(h.current().delivery!.epoch).toBe(1);
+    expect(h.current().delivery!.journal.some(entry => entry.kind === "takeover")).toBe(false);
+    expect(h.current().delivery!.operation?.id).not.toBe(interrupted);
+    expect(h.current().runs[0]!.attempts).toHaveLength(1);
+    expect(h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`).split(/\s/)[0]).toBe(h.passed);
+  } finally { h.cleanup(); }
+}, 90_000);
+
 test("bounded startup returns during publication recovery and labels its remote wait", async () => {
   const h = fixture();
   const { tickPipelinesController } = await import("./controllerPass");

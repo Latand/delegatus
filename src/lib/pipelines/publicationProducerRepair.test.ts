@@ -339,3 +339,134 @@ test("MCP pipeline_action retries a refused pass through the HTTP service exactl
     receipts.close(); setAgentRegistryForTests(null); registry.close(); f.close();
   }
 });
+
+// A producer can stop answering in ways the turn readers never observe end:
+// its host dies holding a run_in_background task that records no expiry, a
+// delivered repair is never answered, or it misses its turn and never settles.
+// Each case must return to a fresh producer once the stage wait's own bounds
+// (BACKGROUND_TASK_WAIT_CEILING_MS of silence, BACKGROUND_TASK_WAIT_LIMIT_MS
+// in all) have passed, and a producer still working inside them keeps its hold.
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+function heldBackgroundTask(f: Awaited<ReturnType<typeof refusedFixture>>, startedAt: number, lastRecordAt = startedAt) {
+  f.h.ports.durableTurnEvidence = async () => ({ turn: "terminal", message: { text: "waiting on the heavy check", ts: lastRecordAt },
+    lastRecordAt, backgroundTasks: [{ id: "heavy-wait", kind: "command", startedAt, expiresAt: null }] });
+}
+
+test("a gone producer's no-expiry background task stops holding retry-stage after the silence ceiling", async () => {
+  const f = await refusedFixture("types", true);
+  try {
+    heldBackgroundTask(f, Date.parse(f.h.ports.now()));
+    f.h.ports.publicationRepairProducerGone = async () => true;
+    f.advance(HOUR - MINUTE);
+    await tickPipelines([], f.h.ports);
+    expect(current().state).toBe("needs_decision");
+    const held = await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports);
+    expect(held.status).toBe(409);
+    expect(held.error).toContain("background work is still held");
+    expect(current().runs[0]!.attempts).toHaveLength(1);
+    f.advance(MINUTE);
+    expect((await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
+    expect(current().cursor!.input).toContain("pre-push: types");
+    expect(current().lastPassedCommit).toBe(f.accepted);
+  } finally { f.close(); }
+});
+
+test("the controller itself replaces a producer whose background task outlived the whole wait bound", async () => {
+  const f = await refusedFixture("types", true);
+  try {
+    const startedAt = Date.parse(f.h.ports.now());
+    f.h.setConversationActive(null);
+    f.h.ports.publicationRepairProducerGone = async () => null;
+    // The transcript keeps a recent record, so only the whole bound applies.
+    f.advance(4 * HOUR - MINUTE);
+    heldBackgroundTask(f, startedAt, Date.parse(f.h.ports.now()) - 30 * MINUTE);
+    await tickPipelines([], f.h.ports);
+    expect(current().runs[0]!.attempts).toHaveLength(1);
+    expect((await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports)).status).toBe(409);
+    f.advance(MINUTE);
+    heldBackgroundTask(f, startedAt, Date.parse(f.h.ports.now()) - 30 * MINUTE);
+    await tickPipelines([], f.h.ports);
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    expect(current().publicationProducerRepairs).toBe(1);
+  } finally { f.close(); }
+});
+
+test("a live producer host keeps an old background task's hold on retry-stage", async () => {
+  const f = await refusedFixture("types", true);
+  try {
+    heldBackgroundTask(f, Date.parse(f.h.ports.now()));
+    f.advance(5 * HOUR);
+    await tickPipelines([], f.h.ports);
+    f.h.setConversationActive(true);
+    f.h.ports.publicationRepairProducerGone = async () => false;
+    expect((await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports)).status).toBe(409);
+    await tickPipelines([], f.h.ports);
+    expect(current().runs[0]!.attempts).toHaveLength(1);
+    expect(current().lastPassedCommit).toBe(f.accepted);
+  } finally { f.close(); }
+});
+
+test.each(["unknown host", "live host"])("a delivered repair that was never answered: %s", async host => {
+  const f = await refusedFixture("types", "accepted");
+  try {
+    expect(current().runs[0]!.attempts[0]!.publicationRepair?.requestedAt).toBeTruthy();
+    f.h.ports.stageRepairDelivery = async () => ({ operationId: "delivered-repair", state: "delivered", safeToReplace: false });
+    // Another message stays queued behind the silent producer.
+    f.h.ports.conversationDeliveryOutstanding = () => true;
+    f.h.setConversationActive(host === "live host" ? true : null);
+    f.h.ports.publicationRepairProducerGone = async () => null;
+    f.advance(1392_000);
+    await tickPipelines([], f.h.ports);
+    expect(current().state).toBe("needs_decision");
+    f.advance(4 * HOUR - 1392_000 - MINUTE);
+    const early = await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports);
+    expect(early.status).toBe(409);
+    expect(early.error).toContain("delivery delivered");
+    f.advance(MINUTE);
+    const late = await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports);
+    if (host === "live host") {
+      expect(late.status).toBe(409);
+      expect(current().runs[0]!.attempts).toHaveLength(1);
+      return;
+    }
+    expect(late.error).toBeUndefined();
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    expect(current().runs[0]!.attempts[0]!.publicationRepairAbandonment?.reason).toContain("settled delivered");
+  } finally { f.close(); }
+});
+
+test.each(["silent", "active"])("a producer that missed its repair turn and stays %s after it", async producer => {
+  const f = await refusedFixture("types", "accepted");
+  try {
+    f.h.ports.stageRepairDelivery = async () => ({ operationId: "delivered-repair", state: "delivered", safeToReplace: false });
+    // The native owner cannot be classified, as after the host lost its session.
+    f.h.ports.publicationRepairProducerState = async () => producer === "active" ? "active" : "unknown";
+    // The late repair is left uncommitted in the checkout.
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "fixed implementation\n");
+    f.advance(1392_000);
+    await tickPipelines([], f.h.ports);
+    expect(current().state).toBe("running");
+    expect(current().stateDetail).toContain("waiting for its producer to settle before cleanup");
+    // A running lane waits on no stage, so a person cannot retry it.
+    expect((await rawPatchPipeline(current().id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports)).status).toBe(409);
+    f.advance(HOUR - 1392_000 + 20 * MINUTE - MINUTE);
+    await tickPipelines([], f.h.ports);
+    expect(current().state).toBe("running");
+    f.advance(MINUTE);
+    await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("fixed implementation\n");
+    if (producer === "active") {
+      expect(current().state).toBe("running");
+      expect(current().runs[0]!.attempts).toHaveLength(1);
+      return;
+    }
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
+    expect(current().runs[0]!.attempts[0]!.verdict?.status).toBe("pass");
+    expect(current().lastPassedCommit).toBe(f.accepted);
+  } finally { f.close(); }
+});

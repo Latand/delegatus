@@ -24,6 +24,32 @@ itself can be a controller commit of dirty producer output. A foreign suffix,
 rewritten accepted history or a head raced during that proof parks the new
 attempt before it can consume the checkout.
 
+A producer that can no longer act cannot hold this recovery forever. The
+guards apply the stage wait's own bounds from `backgroundTasks.ts`:
+
+- A background task the harness never ended, such as a `run_in_background`
+  command, which records no expiry, stops counting once it is older than
+  `BACKGROUND_TASK_WAIT_LIMIT_MS`, or once the transcript has been silent past
+  `BACKGROUND_TASK_WAIT_CEILING_MS` while no host is confirmed live
+  (`backgroundTasksWithinWaitBounds`).
+- A repair whose delivery settled (delivered or failed) and was never answered
+  is abandoned once it is older than the whole-wait limit, provided the
+  transcript has been silent past the ceiling and no host is live. A message
+  still queued for that conversation no longer extends it.
+- When the producer missed its turn and refusal cleanup waits on a producer
+  that never settles, the lane used to stay running with no stage, so
+  `retry-stage` could not reach it. If cleanup has not started, the lane parks
+  once the repair deadline plus the silence ceiling has passed, with the
+  checkout untouched. The parked recovery then judges the producer and starts
+  a fresh one, keeping the late output in the checkout.
+
+A live host, recent transcript progress and background work inside those
+bounds keep every hold. `publicationProducerRepair.test.ts` covers each case
+and the live-producer holds. A publication left running by a Viewer generation
+that died is reconciled through its kernel fence and published again. A
+`retry-stage` on that park needs no takeover; the recovery group of
+`parkedPublication.test.ts` covers it.
+
 `startPublicationProducerRepair` is shared by controller recovery and manual
 retry. It preserves the accepted head and the passed attempt, records the
 settled publication failure, retires the failed publication operation and

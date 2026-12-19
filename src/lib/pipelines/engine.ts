@@ -151,7 +151,7 @@ import { writeCompletedTaskSummary, clearEngineParkedTaskNote, parkedTaskNote, w
 import { operatorLocale } from "@/lib/operator/settings";
 import { hasLocalPipelineController, requestPipelineTick } from "./controllerSignal";
 import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCapabilities";
-import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
+import { BACKGROUND_TASK_WAIT_CEILING_MS, BACKGROUND_TASK_WAIT_DETAIL_PREFIX, BACKGROUND_TASK_WAIT_LIMIT_MS, backgroundTasksWithinWaitBounds, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
 import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
@@ -6518,6 +6518,20 @@ function publicationRepairDeliveryDetail(repair: NonNullable<PipelineStageAttemp
   return `; operation ${delivery?.operationId ?? repair.clientMessageId ?? "unavailable"}; delivery ${delivery?.state ?? "unavailable"}`;
 }
 
+/** Background work the old producer can still act on. Work its harness never
+ * ended (a `run_in_background` command records no expiry) stops counting at
+ * the stage wait's own bounds, so a dead host cannot hold repair forever. */
+function repairProducerBackground(evidence: RepairProducerEvidence | undefined, nowMs: number) {
+  const durable = evidence?.durable;
+  return backgroundTasksWithinWaitBounds(durable?.backgroundTasks ?? [], nowMs,
+    { lastRecordAt: repairProducerProgressAt(durable), hostLive: evidence?.active });
+}
+
+function repairProducerProgressAt(durable: RepairProducerEvidence["durable"] | undefined): number | null {
+  const at = Math.max(durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0);
+  return at > 0 ? at : null;
+}
+
 /** Current activity fences recovery even after expiry. An old queue or open
  * transcript alone cannot keep a parked publication blocked indefinitely. */
 function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineStageAttempt,
@@ -6562,6 +6576,17 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   const failedOperationlessRepair = delivery?.state === "failed" && !delivery.operationId && !priorDeliveryId;
   const canProceedWithUnrelatedHeldDelivery = outstanding && evidence.hostGone === true && expired
     && (repairDeliverySettled || terminalRepairDelivery || failedOperationlessRepair);
+  const background = repairProducerBackground(evidence, unixMs(now));
+  // A repair that reached the producer, or settled undeliverable, and was
+  // never answered cannot hold the lane past the stage wait's whole bound
+  // once its transcript is silent past the silence ceiling and no host is
+  // confirmed live. A queued message or a custody park cannot extend it.
+  const progressAt = repairProducerProgressAt(durable);
+  if (repair && active !== true && background.length === 0 && age >= BACKGROUND_TASK_WAIT_LIMIT_MS
+    && unixMs(now) - (progressAt ?? 0) >= BACKGROUND_TASK_WAIT_CEILING_MS
+    && (terminalRepairDelivery || repairDeliverySettled || failedOperationlessRepair)) {
+    return abandon(`the repair delivery settled ${delivery?.state} and the producer has been silent for over ${BACKGROUND_TASK_WAIT_CEILING_MS / 60_000} min with no live host.`);
+  }
   // An unrelated message can remain held behind account migration after the
   // repair itself has failed. Once the old producer is freshly confirmed gone
   // and this repair's original window has elapsed, that older reservation
@@ -6570,9 +6595,7 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
   if (active === true) return refusal;
   if (active === false && evidence.hostGone !== false && (repair || bounded)) return abandon("the producer is gone or idle.");
-  const background = liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now));
-  const progressAt = durable?.lastRecordAt ?? durable?.message?.ts;
-  if ((durable?.turn === "busy" && typeof progressAt === "number"
+  if ((durable?.turn === "busy" && progressAt !== null
     && unixMs(now) - progressAt < IDLE_TURN_QUIET_MS)
     || background.some(task => unixMs(now) - task.startedAt < IDLE_TURN_QUIET_MS)) return refusal;
   if (evidence.idle && bounded) return abandon("the producer host is idle with no recent repair work.");
@@ -6650,7 +6673,7 @@ function publicationProducerRepairReady(pipeline: Pipeline, attempt: PipelineSta
   // The existing recovery guard above owns expiry and delivery admission.
   // A fresh writer also waits for any work the old harness still owns, even
   // when its foreground host is idle or gone.
-  return liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0
+  return repairProducerBackground(evidence, unixMs(ports.now())).length === 0
     && !(durable?.turn === "busy" && unixMs(ports.now()) - (durable.lastRecordAt ?? durable.message?.ts ?? 0) < IDLE_TURN_QUIET_MS);
 }
 
@@ -7180,6 +7203,8 @@ async function settleRejectedPublicationRepair(
   // One proof per observed revision, owned only by this cleanup invocation.
   // Git probes must not decode and clone retained attempt history each time.
   let proof: { version: string; current: boolean } | undefined;
+  // The last producer observation, kept to bound a wait that never ends.
+  let observed: { progressAt: number | null; live: boolean } | undefined;
   const idle = async () => {
     if (!worker?.conversationId) return false;
     const version = controllerPipelineVersionNow(pipeline.id);
@@ -7191,9 +7216,12 @@ async function settleRejectedPublicationRepair(
     const durable = await stageRepairEvidence(worker, ports);
     const active = await ports.conversationAgentActive(worker.conversationId);
     const native = await ports.publicationRepairProducerState?.(worker.conversationId);
+    const live = active === true || native === "active";
+    const progressAt = repairProducerProgressAt(durable);
+    observed = { progressAt, live };
     const quiescent = native === "idle" || native === "gone" || native === undefined && active === false;
     return quiescent && !ports.conversationDeliveryOutstanding?.(worker.conversationId)
-      && liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0
+      && backgroundTasksWithinWaitBounds(durable?.backgroundTasks ?? [], unixMs(ports.now()), { lastRecordAt: progressAt, hostLive: live }).length === 0
       && proof.current && controllerPipelineVersionNow(pipeline.id) === version;
   };
   const result = await restoreRejectedPublicationRepair(pipeline, repair, ports.exec, idle, persist, async head => {
@@ -7206,6 +7234,21 @@ async function settleRejectedPublicationRepair(
     return owned?.ok === true && owned.sha === head && await idle();
   });
   if (result === "done") return true;
+  // Cleanup that never started cannot wait forever on a producer that missed
+  // its turn and then went silent: a lane left running here waits on no stage,
+  // so retry-stage cannot reach it. Past the repair deadline plus the stage
+  // wait's silence ceiling, park with the checkout untouched; the parked
+  // recovery and retry-stage then judge the producer and start a fresh one.
+  const nowMs = unixMs(ports.now());
+  if (result === "waiting" && !repair.rollback && observed && !observed.live && proof?.current === true
+    && nowMs >= unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS + BACKGROUND_TASK_WAIT_CEILING_MS
+    && nowMs - (observed.progressAt ?? 0) >= BACKGROUND_TASK_WAIT_CEILING_MS) {
+    retirePendingStageReservation(pipeline);
+    attempt.error = publicationRepairParkDetail(repair, `${repair.outcome?.status === "rejected" ? repair.outcome.reason : "Repair refused."}\n`
+      + `The producer did not settle within ${BACKGROUND_TASK_WAIT_CEILING_MS / 60_000} min after its repair deadline; the checkout is preserved for a fresh producer attempt.`);
+    await park(pipeline, attempt.error);
+    return false;
+  }
   if (result === "waiting" || result.retryable) {
     pipeline.stateDetail = publicationRepairParkDetail(repair,
       `${repair.outcome?.status === "rejected" ? repair.outcome.reason : "Repair refused."}\n${result === "waiting"
