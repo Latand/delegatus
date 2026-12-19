@@ -2904,7 +2904,7 @@ async function childWork(
     const active = await mutateDiscovery("owner", () => accounting.owner(seat.conversationId, seat.seatEpoch));
     const current = expired() ? null : discover(active);
     if (!current && expired()) missing.add("the active seat lineage is still pending");
-    if (current && await commitDiscovery("discovery", () => accounting.discoverPages([current]))) progressed ||= current.moved;
+    if (current && await commitDiscovery("discovery", () => accounting.discoverPages([current]))) progressed ||= current.moved === true;
     // Read one revocation page outside the lock; a retried commit reuses it
     // and a scan another controller moved meanwhile defers it.
     const scanBefore = JSON.stringify(accounting.row()?.ownerScan ?? null);

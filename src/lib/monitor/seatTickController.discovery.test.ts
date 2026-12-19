@@ -221,7 +221,7 @@ test("the check deadline cuts a revocation page and a restarted process resumes 
   const clock = frozenClock();
   let armed = false;
   const commit = SeatTickAccounting.prototype.commitRevokedOwners;
-  const spy = spyOn(SeatTickAccounting.prototype, "commitRevokedOwners").mockImplementation(function (this: SeatTickAccounting, ...args) {
+  const spy = spyOn(SeatTickAccounting.prototype, "commitRevokedOwners").mockImplementation(function (this: InstanceType<typeof SeatTickAccounting>, ...args) {
     armed = true;
     try { return commit.apply(this, args); } finally { armed = false; }
   });

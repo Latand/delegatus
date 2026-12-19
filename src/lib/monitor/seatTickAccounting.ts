@@ -509,7 +509,7 @@ export class SeatTickAccounting {
     // Revalidate on every admission attempt without rereading the page: a
     // revocation edited at or before it since the read defers the page.
     const last = plan.kind === "page" ? plan.page.rows.at(-1)?.key : undefined;
-    if (last && !plan.unchanged(last)) return true;
+    if (plan.kind === "page" && last && !plan.unchanged(last)) return true;
     let incomplete = true;
     this.mutate((tx, row) => {
       const current = row.ownerScan;
