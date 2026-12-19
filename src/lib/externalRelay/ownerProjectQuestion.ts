@@ -5,23 +5,24 @@ import { bridgeDirectiveBody, bridgeDirectiveId } from "@/lib/bridge/directive";
 import { statePath } from "@/lib/configDir";
 import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
-import { namedProjectDirectory, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
+import { namedProjectDirectory, ProjectNameRefusal, resolveNamedProject, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { AnswerCapabilities } from "./answerV2";
 import { submitDirective } from "./dmTask";
 import { liveOwnerRelayRunRecord, OWNER_RELAY_DIRECTIVE } from "./ownerAuthority";
-import { elevatedRequesterFor, ownerBindingRefusal, ownerHandoffFor } from "./profile";
+import { liveOwnerEntry } from "./profile";
 import { ownerRequesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { labelInWords, messageWords, ownerSpelling, relayLanguage, spokenProjectMatches, type RelayLanguage } from "./spokenProjects";
-import { readRelayStore, withFileLockAsync, writeRelayFile, type PairedRelay, type RunRecord } from "./store";
+import { withFileLockAsync, writeRelayFile, type PairedRelay, type RunRecord } from "./store";
+import { markRelayServiceReply, relayServiceLanguage } from "./serviceStatus";
 
 /**
  * An owner handoff that failed only because the project was missing or not
  * recognised leaves a question in that owner's chat with the target. The
- * owner's next message there that names exactly one project, or that replies
- * to the relay, answers it: the original request goes to that project's
- * orchestrator once, under a key fixed by the question. Only the live verified
- * owner entry that asked can answer it.
+ * owner's next message there that selects exactly one project answers it:
+ * the original request goes to that project's orchestrator once, under a key
+ * fixed by the question. Only the live verified owner entry that asked can
+ * answer it.
  *
  * One record per owner, chat and target holds the open question and the
  * handovers already made. Every transition is one atomic write under one lock,
@@ -46,7 +47,7 @@ const questionSchema = z.strictObject({
   context: z.string().max(40_000),
   language: z.enum(["uk", "ru", "en"]),
   createdAt: z.iso.datetime(), expiresAt: z.iso.datetime(),
-  /** The follow-up that was asked again; a second miss lets the next message through. */
+  /** The follow-up that was asked again; a second ambiguity closes the question. */
   askedAgain: z.strictObject({ requestId: bounded(128), text: z.string().max(4_000) }).optional(),
   /** The earlier open request this question took the place of, in the owner's words. */
   replaced: z.strictObject({ requestId: bounded(128), excerpt: z.string().max(400) }).optional(),
@@ -138,7 +139,8 @@ export async function rememberProjectQuestion(conversationId: string, context: s
   if (typeof code !== "string" || !PROJECT_QUESTION_CODES.has(code) || !context.trim()) return none;
   const run = liveOwnerRelayRunRecord(conversationId);
   const turn = run?.ownerTurn;
-  if (!run || !turn?.request || turn.entry?.tier !== "owner" || turn.prototype) return none;
+  // An explicit forward already has a destination and frozen message text.
+  if (!run || !turn?.request || turn.entry?.tier !== "owner" || turn.prototype || turn.context?.forward) return none;
   // An accepted or unresolved handoff in this turn may already have reached a seat.
   if (turn.handoffOutcome && turn.handoffOutcome.status !== "refused") return none;
   const raw = turn.rawRequest as RequestKeys | undefined;
@@ -226,20 +228,6 @@ export function openProjectQuestion(relay: Pick<PairedRelay, "id">, request: Ext
   return open && open.requestId !== request.request_id ? open : null;
 }
 
-/** The verified owner entry this request comes from now, read from the live settings. */
-function liveOwnerEntry(relay: PairedRelay, request: ExternalRelayRequest): string | null {
-  const { relays } = readRelayStore();
-  const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
-  const target = paired?.targets.find(item => item.id === request.target_id);
-  if (!paired || !target || ownerBindingRefusal(paired, request) || !ownerRequesterTrigger(request.input)) return null;
-  if (request.delivery === "guest") {
-    const instruction = ownerHandoffFor(paired, target, request, relays);
-    return instruction?.entry?.tier === "owner" ? instruction.entry.id : null;
-  }
-  const grant = elevatedRequesterFor(paired, target, request, relays);
-  return grant?.entry.tier === "owner" ? grant.entry.id : null;
-}
-
 const seats = () => authorizedManagerSeats(productionManagerAuthoritySources()).filter(seat => seat.project !== null);
 /** Projects that can receive an owner handoff: a designated seat, never the Legatus service project. */
 const receivers = (directory: Pick<NamedProjectDirectory, "active">) => new Set([...directory.active].filter(project => !isLegatusProject(project)));
@@ -251,7 +239,6 @@ const COPY = {
     refused: (project: string | null, request: string) => `Запит${request ? ` «${request}»` : ""} не передано: ${project ? `проєкт ${project}` : "названий проєкт"} зараз не може його прийняти. Назвіть інший проєкт.`,
     refusedClosed: (project: string | null, request: string) => `Запит${request ? ` «${request}»` : ""} не передано: ${project ? `проєкт ${project}` : "названий проєкт"} зараз не може його прийняти. Надішліть цей запит ще раз.`,
     several: "Запит ще не передано: під цю назву підходить кілька проєктів. Напишіть точну назву.",
-    none: "Запит ще не передано: проєкту з такою назвою не знайдено. Напишіть назву проєкту.",
     ask: {
       project_required: "Запит не передано, бо не вказано проєкт. Напишіть назву проєкту наступним повідомленням, і я передам цей самий запит.",
       ambiguous_project: "Запит не передано, бо під цю назву підходить кілька проєктів. Напишіть точну назву наступним повідомленням, і я передам цей самий запит.",
@@ -266,7 +253,6 @@ const COPY = {
     refused: (project: string | null, request: string) => `Запрос${request ? ` «${request}»` : ""} не передан: ${project ? `проект ${project}` : "названный проект"} сейчас не может его принять. Назовите другой проект.`,
     refusedClosed: (project: string | null, request: string) => `Запрос${request ? ` «${request}»` : ""} не передан: ${project ? `проект ${project}` : "названный проект"} сейчас не может его принять. Отправьте этот запрос ещё раз.`,
     several: "Запрос ещё не передан: этому названию подходят несколько проектов. Напишите точное название.",
-    none: "Запрос ещё не передан: проекта с таким названием не найдено. Напишите название проекта.",
     ask: {
       project_required: "Запрос не передан, потому что не указан проект. Напишите название проекта следующим сообщением, и я передам этот же запрос.",
       ambiguous_project: "Запрос не передан, потому что этому названию подходят несколько проектов. Напишите точное название следующим сообщением, и я передам этот же запрос.",
@@ -281,7 +267,6 @@ const COPY = {
     refused: (project: string | null, request: string) => `The request${request ? ` "${request}"` : ""} was not handed over: ${project ? `the ${project} project` : "the named project"} cannot take it now. Name another project.`,
     refusedClosed: (project: string | null, request: string) => `The request${request ? ` "${request}"` : ""} was not handed over: ${project ? `the ${project} project` : "the named project"} cannot take it now. Send that request again.`,
     several: "Not handed over yet: several projects fit that name. Reply with the exact name.",
-    none: "Not handed over yet: no project has that name. Reply with the project's name.",
     ask: {
       project_required: "Not handed over: no project was named. Reply with the project's name and I will pass on this same request.",
       ambiguous_project: "Not handed over: several projects fit that name. Reply with the exact name and I will pass on this same request.",
@@ -325,20 +310,40 @@ export function projectQuestionText(question: OwnerProjectQuestion, language: Re
   return question.replaced ? `${ask} ${copy.replaced(question.replaced.excerpt)}` : ask;
 }
 
-/** True when the trigger replies to one of the relay's own messages. */
-function repliesToRelay(request: ExternalRelayRequest, trigger: { reply_to?: string | null }): boolean {
-  const replied = trigger.reply_to ? request.input.conversation.find(message => message.id === trigger.reply_to) : undefined;
-  return replied?.author.self === true;
+/** A project selection can be addressed to the bot and punctuated. The text
+ * before any comma must be the name itself or an explicit project field; a
+ * qualifier after the comma belongs to the pending request. */
+function selectionName(text: string): string | null {
+  const selection = text.trim().replace(/^(?:@[\w]+[ \t]+)+/u, "")
+    .replace(/^(?:project|проєкт|проект)[ \t]*:[ \t]*/iu, "").replace(/[.!]+$/u, "").trimEnd();
+  // The handover payload keeps the full reply, qualifier included.
+  const name = selection.split(",", 1)[0]!.trimEnd();
+  return name.length <= 256 && /^[\p{L}\p{N}][\p{L}\p{M}\p{N}._ \t-]*$/u.test(name)
+    && !/^(?:repo|dir)[._-]+[a-f0-9]{7,}$/iu.test(name) ? name : null;
+}
+
+function projectSelectionMatches(name: string, directory: NamedProjectDirectory): string[] {
+  const allowed = receivers(directory);
+  try {
+    const project = resolveNamedProject(name, directory);
+    return allowed.has(project) ? [project] : [];
+  } catch (error) {
+    if (!(error instanceof ProjectNameRefusal)) throw error;
+    if (error.details.code === "unknown_project") return spokenProjectMatches(name, directory, allowed, { wholeName: true });
+    const candidates = Array.isArray(error.details.candidates)
+      ? error.details.candidates.filter((project): project is string => typeof project === "string" && allowed.has(project)) : [];
+    // Eligibility may hide candidates, but it does not disambiguate an identity collision.
+    return candidates.length > 1 ? candidates : [];
+  }
 }
 
 export type ProjectFollowUpPorts = { deliver?: typeof submitDirective; now?: () => number };
 
 /**
  * Answer the owner's message while a question is open, or return null to let
- * ordinary routing take it. A message that names exactly one fitting project
- * hands the original request over; one that names several, or that replies to
- * the relay without naming any, asks once more, naming what this chat may see.
- * A message that does neither is ordinary chat and leaves the question open.
+ * ordinary routing take it. A selection of exactly one fitting project hands
+ * the original request over. An ambiguous selection asks once more, naming
+ * what this chat may see. Other messages leave the question open.
  */
 export async function answerProjectFollowUp(relay: PairedRelay, request: ExternalRelayRequest,
   caps: Pick<AnswerCapabilities, "rich" | "plainMax">, leaseHeld: () => boolean, ports: ProjectFollowUpPorts = {}): Promise<ExternalRelayAnswer | null> {
@@ -356,6 +361,8 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
     if (!question || (!handover && question.requestId === request.request_id)) return null;
     const entryId = liveOwnerEntry(relay, request);
     if (!entryId || entryId !== question.entryId) return null;
+    const selection = handover ? null : selectionName(trigger.text);
+    if (!handover && selection === null) return null;
     // A bare Latin project name says nothing about the owner's language.
     const said = request.input.request_text || trigger.text;
     const language = /\p{Script=Cyrillic}/u.test(said) || (said.match(/\p{L}+/gu) ?? []).length >= 3
@@ -367,18 +374,15 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
       || visibleNames(request, directory, [project]).length ? label : ownerSpelling(followUp, label);
 
     if (!handover) {
-      const allowed = receivers(directory);
-      const matches = spokenProjectMatches(trigger.text, directory, allowed);
-      // Neither a project name nor a reply to the relay: ordinary chat.
-      if (!matches.length && !repliesToRelay(request, trigger)) return null;
-      if (matches.length !== 1) {
+      const matches = projectSelectionMatches(selection!, directory);
+      if (!matches.length) return null;
+      if (matches.length > 1) {
         if (question.askedAgain && question.askedAgain.requestId !== request.request_id) {
           writeRecord(file, { ...record, open: null });
           return null;
         }
         writeRecord(file, { ...record, open: { ...question, askedAgain: { requestId: request.request_id, text: trigger.text.slice(0, 4_000) } } });
-        return reply(withNames(matches.length ? copy.several : copy.none, language,
-          visibleNames(request, directory, matches.length ? matches : [...allowed])));
+        return reply(withNames(copy.several, language, visibleNames(request, directory, matches)));
       }
       const project = matches[0]!;
       const label = directory.labels.get(project) ?? project;
@@ -395,6 +399,7 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
     const name = shownName(current.project, current.label, current.followUp);
     const excerpt = requestExcerpt(current.question);
     if (current.state === "delivered") return reply(copy.handed(name, excerpt));
+    const serviceLanguage = relayServiceLanguage(relay, request);
     const quoted = current.question.quoted.length ? `Owner messages this request replied to: ${JSON.stringify(current.question.quoted)}\n\n` : "";
     const text = bridgeDirectiveBody(`${OWNER_RELAY_DIRECTIVE}\n\nOwner request: ${JSON.stringify(current.question.request)}\n\n${quoted}`
       + `The relay asked which project should receive this request. The owner answered: ${JSON.stringify(current.followUp)}\n\n`
@@ -424,6 +429,7 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
     }
     // Unknown: the handover stays in flight under its key. Only a redelivery
     // of this same follow-up resends it; no other project is offered.
-    return reply(copy.unconfirmed(name, excerpt));
+    return markRelayServiceReply(reply(COPY[serviceLanguage ?? language].unconfirmed(name, excerpt)),
+      "handoff_uncertain", serviceLanguage);
   }, now() + LOCK_MS);
 }

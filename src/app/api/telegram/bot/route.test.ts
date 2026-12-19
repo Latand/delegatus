@@ -18,7 +18,7 @@ const { FakeBotTransport, fakeBotToken, ok, refused, unreachable } = await impor
 const { setCallerConversationResolverForTests } = await import("@/lib/agent/operatorAuthority");
 const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/capabilityHeader");
 const { clonePairing } = await import("@/lib/externalRelay/clone.fixture");
-const { cloneRouteId, cloneSenderIdentity } = await import("@/lib/externalRelay/cloneDirectory");
+const { cloneRouteId } = await import("@/lib/externalRelay/cloneDirectory");
 const { cloneMethodLimits, cloneMethodRights } = await import("@/lib/externalRelay/cloneMethods.fixture");
 const { sendAsClone } = await import("@/lib/externalRelay/cloneSend");
 const { startTestRelay } = await import("@/lib/externalRelay/testRelay");
@@ -55,20 +55,17 @@ beforeEach(async () => {
   const relay = clonePairing(relayServer.origin);
   const targetId = "fixture-clone";
   const send = { limits: cloneMethodLimits(), rights: cloneMethodRights() };
-  let confirmationSequence = 0;
   service = new TelegramBotService({
     ...productionTelegramBotDependencies(),
     clones: {
       route: async chatId => ({ id: cloneRouteId(relay.id, targetId), relay, targetId, chatId,
         name: "Report clone", methodsFeature: true, send }),
       peek: () => null,
-      confirmationSender: () => null,
       valid: (route, chatId) => route.chatId === chatId,
       invalidate: () => {},
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options),
     },
     transportFor: (token) => sendingTransports.get(token) ?? transport,
-    fileConfirmationId: () => `operator-route-fixture-${++confirmationSequence}`,
     now: () => new Date("2026-01-01T00:00:00Z"),
     sleep: async () => {},
     conversationTitle: () => "Report writer",
@@ -181,11 +178,8 @@ test.each(["send_media", "send_document"])("%s names the outside file and allowe
     const body = await response.json();
     expect(body.code).toBe("document_outside_roots");
     expect(body.retryable).toBe(false);
-    expect(body.error).toStartWith(`$HOME/outside.jpg is outside the allowed document roots (${roots}); write the file under one of them`);
-    expect(body.confirmation.id).toMatch(/^operator-route-fixture-\d+$/);
-    expect(body.confirmation.url).toBe(`/telegram-file-confirmation?id=${body.confirmation.id}`);
-    expect(body.error).toContain(body.confirmation.url);
-    expect(Number.isFinite(Date.parse(body.confirmation.expiresAt))).toBe(true);
+    expect(body).not.toHaveProperty("confirmation");
+    expect(body.error).toBe(`${op === "send_media" ? "photo 1: " : ""}$HOME/outside.jpg is outside the allowed document roots (${roots}); write the file under one of them`);
     expect(body.error).not.toContain(HOME);
   };
   await check("$HOME/handoff");
@@ -311,7 +305,6 @@ test("paired clone discovery reaches the tokenless operator status and chat allo
     clones: {
       discoverChats: async () => { discoveries++; return [{ chatId: String(TEAM.id), title: TEAM.title }]; },
       route: async () => route, peek: () => route, valid: () => true, invalidate: () => {},
-      confirmationSender: chat => chat === String(TEAM.id) ? cloneSenderIdentity(route) : null,
       send: async () => { throw new Error("unused in status test"); },
     },
     transportFor: () => transport,

@@ -156,7 +156,7 @@ test("a press starts one install by the program's name alone, and the row follow
   expect(starts(host).map((button) => button.getAttribute("data-onboarding-install-start"))).toEqual(["codex", "antigravity"]);
   expect(starts(host).every((button) => !button.disabled)).toBeTrue();
 
-  polls["operation-claude"] = [job("claude", { step: "install", elapsedMs: 12_400, details: { source: "https://claude.ai/install.sh", folder: "~/.local/bin", sha256: "ab".repeat(32), log: ["Downloading Claude Code 2.1.332", "Installing into ~/.local/bin"] } })];
+  polls["operation-claude"] = [job("claude", { step: "install", elapsedMs: 12_400, details: { source: "https://claude.ai/install.sh", folder: "~/.local/bin", sha256: "ab".repeat(32), log: ["Downloading Claude Code 2.1.334", "Installing into ~/.local/bin"] } })];
   await afterPoll();
   expect(words(host, "claude")).toBe("Installing · 12 s");
   expect(Array.from(claude().querySelectorAll("[data-install-step]")).map((step) => step.getAttribute("data-install-step-state"))).toEqual(["done", "current", "todo"]);
@@ -172,7 +172,7 @@ test("a press starts one install by the program's name alone, and the row follow
   expect(Array.from(details.querySelectorAll("dt, dd")).map(said)).toEqual(["From", "https://claude.ai/install.sh", "Into", "~/.local/bin"]);
   /* From and Into break only after a slash: a file name is one piece. */
   expect(Array.from(details.querySelectorAll("dd")).map((value) => Array.from(value.querySelectorAll("[data-path-piece]")).map((piece) => piece.textContent))).toEqual([["https://", "claude.ai/", "install.sh"], ["~/", ".local/", "bin"]]);
-  expect(said(details.querySelector("pre"))).toBe("Downloading Claude Code 2.1.332\nInstalling into ~/.local/bin");
+  expect(said(details.querySelector("pre"))).toBe("Downloading Claude Code 2.1.334\nInstalling into ~/.local/bin");
 
   /* It ends well: the same reads "Check again" makes follow once, and until they answer the row stays on its last step with nothing to cancel. */
   let release!: () => void;

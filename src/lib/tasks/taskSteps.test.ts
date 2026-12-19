@@ -53,6 +53,12 @@ test("running and operator-held checklist steps are summarized separately from w
   expect(asks).toMatchObject({ open: 1, needsYou: 1, working: 0, reasons: [] });
 });
 
+test("a step whose lane stopped on a decision is stopped and needs nobody: the lane's seat takes the stop", () => {
+  const derived = deriveTaskSteps([{ id: "lane-step", text: "Build", state: "open", ref: "lane" }], [{ id: "lane", state: "needs_decision" }]);
+  expect(derived.steps[0]!.motion).toBe("stopped");
+  expect(derived.summary).toMatchObject({ open: 1, needsYou: 0, working: 0, reasons: [{ kind: "stopped", note: "", count: 1 }] });
+});
+
 
 test("closed and cancelled references retain open reasons and dropped steps; completed work completes", () => {
   const items = [

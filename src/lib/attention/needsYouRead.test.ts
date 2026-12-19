@@ -94,7 +94,9 @@ test("a read at the audited population returns explicit partial evidence at its 
   try {
     const answer = await readNeedsYou("project-a", { kinds: ["memory"] }, "panel", input.readers);
     expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, rows: [], omissions: expect.arrayContaining(["tasks", "liveness", "row-evidence"]) });
-    expect(answer.count).toBe(1);
+    /* One memory row, and no form: the operator's count is zero. */
+    expect(answer.rowCount).toBe(1);
+    expect(answer.count).toBe(0);
     expect(answer).not.toHaveProperty("nextCursor");
     expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(24_000);
     expect(input.calls).toEqual([]);
@@ -110,7 +112,7 @@ test("row evidence stops at the pinned cutoff even when timers have not run", ()
       canonicalConversationId: id => { setSystemTime(new Date(now * 1000 + 3500)); return id; },
     }, { deadlineAt: now * 1000 + 3500 });
     expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, omissions: expect.arrayContaining(["row-evidence", "cleared"]) });
-    expect(answer.rows.length).toBeLessThan(answer.count);
+    expect(answer.rows.length).toBeLessThan(answer.rowCount);
     expect(answer).not.toHaveProperty("nextCursor");
   } finally { setSystemTime(); }
 });
@@ -151,6 +153,29 @@ test("the project read equals the panel projection in order, covering every row 
   expect(answer.rows.filter(r => r.kind === "decision").map(r => r.target)).toEqual([{ kind: "report", seq: 1 }, { kind: "report", seq: 2 }]);
 });
 
+test("the status count holds the open forms alone; every other row stays a diagnostic row", () => {
+  /* Zero forms and a parked lane in a project with no active seat: the operator's count is zero. */
+  const parked = { files: [], pipelines: [lane("parked", "needs_decision")], tasks: [] };
+  const stopped = needsYouAnswer(parked, null, now, "project-a", { ...ports(), tasks: [], pipelines: parked.pipelines });
+  expect(stopped).toMatchObject({ count: 0, rowCount: 1 });
+  expect(stopped.rows.map(row => row.kind)).toEqual(["lane-decision"]);
+  /* One open form beside the stops: exactly one. */
+  const form = { id: "task-form", project: "project-a", text: "Layout", status: "assigned", assignments: [],
+    prototypeReview: { latestReviewId: "round-form", waitingReviewId: "round-form", rounds: 1, title: "Layout", createdAt: at } } as unknown as BoardTask;
+  const mixed = { files: [file("memory", { memoryKill: { at } })], pipelines: [lane("parked", "needs_decision"), lane("review", "needs_review")], tasks: [form] };
+  expect(needsYouAnswer(mixed, null, now, "project-a", { ...ports(), tasks: mixed.tasks, pipelines: mixed.pipelines })).toMatchObject({ count: 1, rowCount: 4 });
+  /* The form answered and its delivery stuck: a record, never a form waiting on the operator. */
+  const answered = { ...form, prototypeReview: { latestReviewId: "round-form", waitingReviewId: null, rounds: 1, title: "Layout", createdAt: at,
+    undelivered: [{ reviewId: "round-form", title: "Layout", at }] } } as unknown as BoardTask;
+  const stuck = needsYouAnswer({ ...mixed, tasks: [answered] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines });
+  expect(stuck.count).toBe(0);
+  expect(stuck.rows.find(row => row.kind === "prototype")?.subject).toEqual({ reviewId: "round-form" });
+  /* The seat's form page reads the same count: undelivered answers wait on nobody. */
+  const page = needsYouAnswer({ ...mixed, tasks: [answered], files: [] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines },
+    { kinds: ["prototype", "lane-decision", "lane-review"], full: true }, "stale-first", { rows: Number.MAX_SAFE_INTEGER, bytes: Infinity });
+  expect(page).toMatchObject({ count: 0, rowCount: 3 });
+});
+
 test("role-bearing rows retain localized lane labels and the conversation's question text", () => {
   for (const [role, labels] of [["builder", { en: "Builder", uk: "Білдер" }], ["legacy-fixture", { en: "legacy-fixture", uk: "legacy-fixture" }]] as const) {
     const pipeline = lane("named-role", "needs_decision");
@@ -160,7 +185,8 @@ test("role-bearing rows retain localized lane labels and the conversation's ques
     const body = { files: [question], pipelines: [pipeline], tasks: [] };
     for (const locale of ["en", "uk"] as const) {
       const answer = needsYouAnswer(body, null, now, "project-a", { ...ports(), tasks: [], pipelines: [pipeline] }, { locale });
-      expect(answer.count).toBe(2);
+      expect(answer.rowCount).toBe(2);
+      expect(answer.count).toBe(0);
       expect(answer.rows.find(row => row.kind === "lane-decision")!.line).toContain(labels[locale].toLocaleLowerCase());
       /* The question in the agent's words, and one sentence on what to do. */
       expect(answer.rows.find(row => row.kind === "question")).toMatchObject({ question: "Choose", line: translate(locale, "needs.ask.question") });
@@ -275,7 +301,7 @@ test("the report's bounded read finds stale rows beyond the first panel page", (
   expect(needsYouAnswer(body, null, now, "project-a", facts).rows.some(r => r.stale)).toBe(false);
   const report = needsYouAnswer(body, null, now, "project-a", facts, {}, "stale-first");
   expect(report.rows[0]).toMatchObject({ id: "q-59", stale: true });
-  expect(report.count).toBe(60);
+  expect(report.rowCount).toBe(60);
   expect(report.staleCount).toBe(1);
 });
 
@@ -289,7 +315,7 @@ test("waits routed to the seat leave the operator's count and are counted for th
   expect(answer.rows.some(r => r.kind === "ask")).toBe(false);
   expect(answer.rows.some(r => r.kind === "lane-decision")).toBe(false);
   expect(answer.routedToSeat).toBe(2);
-  expect(answer.count).toBe(needsYouAnswer(fixture(), decision, now, "project-a", ports()).count - 2);
+  expect(answer.rowCount).toBe(needsYouAnswer(fixture(), decision, now, "project-a", ports()).rowCount - 2);
   /* A stamp drawn for another wait covers nothing. */
   ask.attentionRoute = { key: "reason:an-older-ask", owner: "seat", seat: "conversation_seat" };
   expect(needsYouAnswer(body, decision, now, "project-a", ports(body)).rows.some(r => r.kind === "ask")).toBe(true);
@@ -302,7 +328,7 @@ test("a wait the seat escalated to a decision form draws no row of its own and i
   ask.attentionRoute = { key: "reason:operator-ask", owner: "form", seat: "conversation_seat", form: { taskId: "task-1", reviewId: "round-1" } };
   const answer = needsYouAnswer(body, decision, now, "project-a", ports(body));
   expect(answer.rows.some(r => r.kind === "ask")).toBe(false);
-  expect(answer.count).toBe(before.count - 1);
+  expect(answer.rowCount).toBe(before.rowCount - 1);
   expect(answer.routedToSeat).toBeUndefined();
 });
 

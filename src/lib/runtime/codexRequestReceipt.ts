@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validGateCheckResult, type GateCheckResult } from "./gateCheckResult";
 
 /** RPC IDs are scoped to one app-server lifetime. The generation is minted by
  * the transport owner and never taken from a replayed request's parameters. */
@@ -20,7 +21,7 @@ export interface CodexRequestReceipt {
   /** Read-only recorded wait, bound to this callback's native generation/turn.
    * A refused wait (invalid arguments, foreign log) has no run id, but its
    * dispatched refusal is retained so a successor can resend it. */
-  gateWait?: { runId?: string; result?: { success: boolean; contentItems: { type: "inputText"; text: string }[] } };
+  gateWait?: { runId?: string; result?: GateCheckResult };
   dispatch?: { digest: string; at: string; selectionDigest?: string };
   serverResolution?: { at: string; outcome: "answered" | "server-resolved" };
   recovery?: { at: string; outcome: "delivery-uncertain" | "callback-unavailable"; reason: "timeout" | "process-lost" | "resumed-without-callback" };
@@ -66,10 +67,7 @@ export function validCodexRequestReceipt(value: unknown): value is CodexRequestR
     && timestamp(receipt.receivedAt) && digest(receipt.requestDigest)
     && (receipt.protocolError === undefined || typeof receipt.protocolError === "string")
     && (receipt.gateWait === undefined || typeof receipt.gateWait === "object" && !!receipt.gateWait && !Array.isArray(receipt.gateWait) && (receipt.gateWait.runId === undefined || digest(receipt.gateWait.runId)) && identity.method === "item/tool/call"
-      && (receipt.gateWait.result === undefined || !!receipt.dispatch && !!receipt.gateWait.result
-        && typeof receipt.gateWait.result.success === "boolean" && Array.isArray(receipt.gateWait.result.contentItems)
-        && receipt.gateWait.result.contentItems.length === 1 && receipt.gateWait.result.contentItems.every(item => !!item
-          && item.type === "inputText" && typeof item.text === "string" && item.text.length <= 131_072)
+      && (receipt.gateWait.result === undefined || !!receipt.dispatch && validGateCheckResult(receipt.gateWait.result)
         && codexRequestDigest(receipt.gateWait.result) === receipt.dispatch.digest))
     && (receipt.dispatch === undefined || !!receipt.dispatch && digest(receipt.dispatch.digest) && timestamp(receipt.dispatch.at)
       && (receipt.dispatch.selectionDigest === undefined || digest(receipt.dispatch.selectionDigest)))

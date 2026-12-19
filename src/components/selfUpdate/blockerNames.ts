@@ -7,6 +7,7 @@ import { projectTitle } from "@/lib/displayNames";
 import type { TFunction } from "@/lib/i18n";
 import type { BlockingStage, BlockingTurn, QuietBlockers } from "@/lib/selfUpdate/quiet";
 import type { ResumeWork } from "@/lib/selfUpdate/types";
+import { seatKey } from "@/lib/seatWords";
 
 import { roleNameById } from "@/components/builderCopy";
 
@@ -84,7 +85,7 @@ const ENGINES: Record<string, string> = { claude: "Claude", codex: "Codex", copi
 
 function turnLabel(turn: BlockingTurn, names: BlockerNames, t: TFunction): string {
   const project = turn.project ? projectTitle(turn.project, names.projects[turn.project], cachedProjectName(turn.project)) : null;
-  if (turn.seat) return project ? t("selfUpdate.auto.block.seat", { project }) : t("selfUpdate.auto.block.seatUnnamed");
+  if (turn.seat) return project ? t(seatKey(turn.project, "selfUpdate.auto.block.seat"), { project }) : t(seatKey(turn.project, "selfUpdate.auto.block.seatUnnamed"));
   const engine = ENGINES[turn.engine];
   const work = names.conversations[turn.conversationId]?.trim()
     || (engine ? t("selfUpdate.auto.block.agent", { engine }) : t("selfUpdate.auto.block.agentUnknown"));
@@ -157,7 +158,7 @@ export function workRows(work: ResumeWork | null | undefined, names: BlockerName
     const agent = engine ? t("selfUpdate.auto.block.agent", { engine }) : t("selfUpdate.auto.block.agentUnknown");
     const project = projectName(turn.project, names);
     if (turn.seat) {
-      rows.push({ key: `turn:${turn.conversationId}`, kind: "seat", title: t("selfUpdate.auto.block.seatUnnamed"), who: agent, project });
+      rows.push({ key: `turn:${turn.conversationId}`, kind: "seat", title: t(seatKey(turn.project, "selfUpdate.auto.block.seatUnnamed")), who: agent, project });
       continue;
     }
     const title = names.cards?.[turn.conversationId]?.trim() || names.conversations[turn.conversationId]?.trim() || agent;

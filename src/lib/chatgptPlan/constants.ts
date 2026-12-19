@@ -1,9 +1,19 @@
 export const ISSUER = "https://auth.openai.com";
 export const RESOURCE = "https://api.openai.com/v1";
 export const DYNAMIC_CLIENT = "dynamic_agent_client";
-/** Dynamic registration must be explicitly enabled by an installation owner. */
-export const configuredClientId = () => process.env.LLV_CHATGPT_PLAN_CLIENT_ID?.trim() || undefined;
-export const planConfigured = () => !!configuredClientId();
+/**
+ * The client ID the sign-in starts from. Without a setting it is OpenAI's
+ * open-source registration entry point, which needs no application and no
+ * secret (docs/design/sign-in-with-chatgpt.md §4.1, §8.2).
+ * `LLV_CHATGPT_PLAN_CLIENT_ID` overrides it with an issued ID, and `off`
+ * turns the feature off.
+ */
+export function configuredClientId(): string | undefined {
+  const value = process.env.LLV_CHATGPT_PLAN_CLIENT_ID?.trim();
+  if (!value) return DYNAMIC_CLIENT;
+  return value.toLowerCase() === "off" ? undefined : value;
+}
+export const planEnabled = () => !!configuredClientId();
 export const credentialStorageSupported = (platform = process.platform) => platform !== "win32";
 export const CALLBACK = "/auth/callback";
 export const PLAN_SCOPE = "chatgpt.tokens.use.direct";

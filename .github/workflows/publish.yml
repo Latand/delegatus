@@ -287,6 +287,8 @@ jobs:
       - name: Build and inspect npm package
         id: package
         if: steps.registry.outputs.exists == 'false'
+        env:
+          NODE_OPTIONS: --max-old-space-size=11264
         shell: bash
         run: |
           set -euo pipefail

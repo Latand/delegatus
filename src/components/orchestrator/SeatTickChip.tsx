@@ -1,14 +1,14 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { useModalLayer } from "@/components/modalLayer";
-import { useLocale } from "@/lib/i18n";
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 
-import { SeatTickActions, SeatTickBody, useSeatTickDraft } from "./SeatTickBody";
+import { SeatTickActions, SeatTickBody, SeatTickDot, useSeatTickDraft } from "./SeatTickBody";
 import { onSeatTickPanelRequest, takePendingSeatTickPanel } from "./openSeatTick";
 import { SeatTickSwitch } from "./SeatTickSwitch";
 import { seatTickReading } from "./seatTickView";
@@ -35,7 +35,7 @@ import { Z } from "@/components/layers";
 
 const POPOVER_WIDTH = 320;
 
-export function SeatTickChip({ project, projectName, className = "", carried = null, onOpenChange }: {
+export function SeatTickChip({ project, projectName, className = "", carried = null, onOpenChange, face = "switch" }: {
   project: string;
   projectName: string;
   className?: string;
@@ -43,8 +43,11 @@ export function SeatTickChip({ project, projectName, className = "", carried = n
   carried?: SeatTickSettingsAnswer | null;
   /** Told when this chip's popover opens or closes, so a list can hold its order while one is open. */
   onOpenChange?: (open: boolean) => void;
+  /** `button`: the schedule as a plain button that opens the same popover, for
+      a row of settings that names the tick beside it. */
+  face?: "switch" | "button";
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   /* WHICH project's popover is open, rather than whether one is: a project
      switch under an open popover would otherwise leave it describing the
      previous project's tick for a round-trip, and this closes it in render. */
@@ -91,17 +94,35 @@ export function SeatTickChip({ project, projectName, className = "", carried = n
 
   return (
     <>
-      <SeatTickSwitch
-        anchorRef={anchorRef}
-        read={read}
-        reading={reading}
-        now={now}
-        surface="desktop"
-        open={open}
-        onOpen={() => setOpenFor((previous) => (previous === project ? null : project))}
-        onRefused={() => setOpenFor(project)}
-        className={className}
-      />
+      {face === "button" ? (
+        <div ref={anchorRef} className={`inline-flex min-w-0 ${className}`}>
+          <button
+            type="button"
+            data-seat-tick-chip={reading.state}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-label={t("seatTick.chipAria", { line: reading.line })}
+            title={reading.line}
+            onClick={() => setOpenFor((previous) => (previous === project ? null : project))}
+            className="inline-flex h-6 min-w-0 items-center gap-1.5 rounded-control border border-border bg-card px-2 text-caption font-semibold text-secondary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            <SeatTickDot tone={reading.tone} />
+            <span data-seat-tick-face className="truncate tabular-nums">{reading.chip}</span>
+          </button>
+        </div>
+      ) : (
+        <SeatTickSwitch
+          anchorRef={anchorRef}
+          read={read}
+          reading={reading}
+          now={now}
+          surface="desktop"
+          open={open}
+          onOpen={() => setOpenFor((previous) => (previous === project ? null : project))}
+          onRefused={() => setOpenFor(project)}
+          className={className}
+        />
+      )}
       {open ? (
         <SeatTickPopover
           anchorRef={anchorRef}
@@ -122,7 +143,7 @@ function SeatTickPopover({ anchorRef, project, projectName, read, onClose }: {
   read: SeatTickSettingsRead;
   onClose: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const rootRef = useRef<HTMLDivElement>(null);
   const state = useSeatTickDraft(read);
   /* `onScreen` is consumed, not dropped (`SpeakAlert`'s reason, #1030): this
