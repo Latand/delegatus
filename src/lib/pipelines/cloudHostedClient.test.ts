@@ -677,6 +677,25 @@ test("refusal at the final turn dispatch guard is known not to have started work
   expect(f.frames.filter(frame => frame.method === "turn/start")).toHaveLength(1);
 });
 
+test.each([0, 1])("prompt privacy refusal permits only the %i already dispatched turns", async sent => {
+  const f = fixture();
+  const composed = "Review the accepted scope. ".repeat(2_000);
+  let checks = 0;
+  const error = await f.client.submit({ ...f.input,
+    preparePrompt: async () => composed,
+    dispatchPrompt: async (prompt, dispatch) => {
+      expect(prompt).toBe(composed);
+      if (checks++ === sent) throw new Error("Codex Cloud input privacy changed before dispatch");
+      return dispatch();
+    },
+  }).catch(error => error);
+  expect(error.message).toBe("Codex Cloud input privacy changed before dispatch");
+  expect(error instanceof CloudSubmissionNotStartedError).toBe(sent === 0);
+  expect(checks).toBe(sent + 1);
+  expect(f.frames.filter(frame => frame.method === "turn/start")).toHaveLength(sent);
+  expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
+});
+
 for (const expired of [false, true]) for (const size of [4_000, 70_000]) {
   const name = `multipart delivery uses a real stage deadline: expired=${expired} size=${size}`;
   test(name, async () => {

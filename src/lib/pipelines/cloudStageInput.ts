@@ -5,26 +5,32 @@ import type { EffectivePipelineRole, Pipeline, PipelineStage } from "./types";
 
 /** Render with the local composer; learned rules remain an intentional private
  * instruction block, not part of the scrubbed task and relayed output. */
-export async function composeCloudStageInput(
+export async function composeCloudStageText(
   pipeline: Pipeline, stage: PipelineStage, role: EffectivePipelineRole, previousOutput: string,
   context?: StagePromptContext, start?: MemoryEngineStart,
-): Promise<string[]> {
+): Promise<{ text: string; revision: string }> {
   // The hosted transport also uses the split/framing helpers in operator
   // scripts. Resolve state-owning composition modules only when composing.
   const { composeStageText } = await import("./stageInput");
   const { stageMemoryForLaunch } = await import("@/lib/memory/roleStage");
   const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
   const { withCurrentRoleMemory } = await import("@/lib/memory/privacy");
+  const { storedLessonRevision } = await import("@/lib/memory/roleStore");
   const { handoffDigest } = { ...pipeline.inputContext, ...context };
   if ((pipeline.srcConversationId || pipeline.srcPath) && !handoffDigest?.trim()) {
     throw new Error("A source conversation requires a handoff digest; raw transcripts are not accepted.");
   }
   return withCurrentRoleMemory(async () => {
+    const revision = storedLessonRevision();
     const prompt = await composeStageText(pipeline, stage, role, previousOutput, context);
     const profile = stageMemoryForLaunch(pipeline, stage, role.roleId);
     const memory = await learnedRulesForLaunchProfile({ ...profile, learnedRules: profile.learnedRules ?? undefined }, start);
-    return splitCloudInput([memory, prompt].filter(Boolean).join("\n\n"));
+    return { text: [memory, prompt].filter(Boolean).join("\n\n"), revision };
   });
+}
+
+export async function composeCloudStageInput(...args: Parameters<typeof composeCloudStageText>): Promise<string[]> {
+  return splitCloudInput((await composeCloudStageText(...args)).text);
 }
 
 /** Cut only between Unicode code points. Concatenation recovers every byte. */

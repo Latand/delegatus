@@ -55,6 +55,9 @@ export type CloudStageSubmitInput = {
   environmentId: string; branch: string; headSha: string; prompt: string; model: string;
   writable?: boolean;
   preparePrompt?: (threadId: string) => Promise<string>;
+  /** Validate the composed prompt before sending each part. Start the send
+   * synchronously inside the callback, after the final privacy check. */
+  dispatchPrompt?: <T>(prompt: string, send: () => Promise<T>) => Promise<T>;
   reasoningEffort: string | null; serviceTier?: string | null; environmentPrincipal?: string;
   environmentScope?: { repository: string; ref: string }; allowProviderModelFallback: false;
   account: AccountContext; signal: AbortSignal; assertCurrent: () => void;
