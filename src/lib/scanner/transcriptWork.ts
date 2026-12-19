@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import path from "node:path";
 
 import type { FileEntry } from "@/lib/types";
+import { claudeProjectRoots } from "@/lib/accounts/claude";
+import { codexSessionRoots } from "@/lib/accounts/codex";
 import type { TranscriptWork } from "@/lib/board/attemptWork";
 import { globalCache } from "./caches";
 import { TurnWindowTracker } from "./turnDuration";
@@ -12,7 +15,19 @@ const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const CHUNK_BYTES = 1024 * 1024;
 /** The bytes before a resume point that must still match for a grown file to count as the same transcript. */
 const TAIL_CHECK_BYTES = 4096;
-const CACHE_ENTRIES = 64;
+/**
+ * A chart of working tasks and open groups touches about 100 to 200 transcripts;
+ * an entry measures a few KB (`512 + tail + windows × 96` bytes), so the bound
+ * keeps the whole cache in the low megabytes. Least recently used goes first.
+ */
+export const TRANSCRIPT_WORK_CACHE_ENTRIES = 512;
+let cacheEntries = TRANSCRIPT_WORK_CACHE_ENTRIES;
+/** Test seam: a smaller bound, or `null` to restore the shipped one. */
+export function setTranscriptWorkCacheBoundForTests(entries: number | null): void {
+  cacheEntries = entries ?? TRANSCRIPT_WORK_CACHE_ENTRIES;
+}
+/** Paths of the entries now held, oldest first. */
+export function transcriptWorkCachedPaths(): string[] { return [...cache.keys()]; }
 
 /** What a read left behind: the tracker holds every complete line up to `offset`, so a file that only grew resumes from there. */
 interface ReadState {
@@ -98,7 +113,12 @@ async function readTranscriptWork(entry: Pick<FileEntry, "path" | "root" | "size
     if (!before.isFile() || before.size < entry.size || before.size > TRANSCRIPT_WORK_MAX_BYTES) return unread;
     const size = before.size;
     const cached = cache.get(entry.path);
-    if (cached && cached.size === size && cached.mtimeMs === before.mtimeMs && cached.ino === before.ino && cached.dev === before.dev) return cached.result;
+    if (cached && cached.size === size && cached.mtimeMs === before.mtimeMs && cached.ino === before.ino && cached.dev === before.dev) {
+      // A hit moves the entry to the newest end, so the chart's working set outlives a burst of one-off reads.
+      cache.delete(entry.path);
+      cache.set(entry.path, cached);
+      return cached.result;
+    }
     const sameFile = !!cached && cached.ino === before.ino && cached.dev === before.dev && cached.size < size && cached.offset <= size;
     const resumeFrom = cached && sameFile
       && (cached.tail.length === 0 || (await readBytes(handle, cached.offset - cached.tail.length, cached.tail.length))?.equals(cached.tail) === true) ? cached : null;
@@ -139,7 +159,7 @@ async function readTranscriptWork(entry: Pick<FileEntry, "path" | "root" | "size
     if (!tail) return unread;
     cache.delete(entry.path);
     cache.set(entry.path, { size, mtimeMs: before.mtimeMs, ino: before.ino, dev: before.dev, offset: consumed, skipping, tracker, tail, result });
-    while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value as string);
+    while (cache.size > cacheEntries) cache.delete(cache.keys().next().value as string);
     return result;
   } catch {
     return unread;
@@ -180,51 +200,99 @@ export function combineTranscriptWork(works: readonly TranscriptWork[]): Transcr
   return { windows: merged, lastRecordAt, complete: true };
 }
 
-/** The transcripts of one conversation among the files the caller may see: those sharing its id, and those its migration links name. */
-function generationsOf(seed: FileEntry, byConversation: ReadonlyMap<string, readonly FileEntry[]>, byPath: ReadonlyMap<string, FileEntry>): { files: FileEntry[]; linksResolved: boolean } {
-  const files = new Map<string, FileEntry>();
-  const queue = [seed];
-  let linksResolved = true;
-  while (queue.length) {
-    const file = queue.pop()!;
-    if (files.has(file.path)) continue;
-    files.set(file.path, file);
-    if (file.conversationId) queue.push(...(byConversation.get(file.conversationId) ?? []));
-    for (const link of [file.predecessorPath, file.migratedTo]) {
-      if (!link) continue;
-      const linked = byPath.get(link);
-      if (linked) queue.push(linked);
-      else linksResolved = false;
-    }
+/** Where a transcript path stands against the conversation roots. */
+export type WorkRoot = "claude-projects" | "codex-sessions";
+export type RootVerdict = WorkRoot | "outside" | "missing";
+
+/**
+ * The conversation root that contains a path after every symlink is resolved.
+ * `missing` is a path that does not resolve (a deleted transcript, a broken
+ * link); `outside` is one that resolves to a file no conversation root holds,
+ * whatever its name. The check is on the real path, so a link inside a root
+ * that points out of it is `outside`.
+ */
+export function rootVerdict(candidate: string, roots: readonly (readonly [WorkRoot, string])[]): RootVerdict {
+  let real: string;
+  try { real = fs.realpathSync(candidate); } catch { return "missing"; }
+  if (!real.endsWith(".jsonl")) return "outside";
+  for (const [label, root] of roots) {
+    let rootReal: string;
+    try { rootReal = fs.realpathSync(root); } catch { continue; }
+    if (real.startsWith(rootReal + path.sep)) return label;
   }
-  return { files: [...files.values()].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0), linksResolved };
+  return "outside";
 }
 
-/** The work of each requested identity (conversation id or transcript path) among the files the caller may see; null for one that resolves to nothing. */
-export async function transcriptWorkFor(files: readonly FileEntry[], identities: readonly string[]): Promise<Record<string, TranscriptWork | null>> {
-  const byIdentity = new Map<string, FileEntry>();
-  const byConversation = new Map<string, FileEntry[]>();
-  const byPath = new Map<string, FileEntry>();
-  for (const file of files) {
-    byPath.set(file.path, file);
-    if (file.conversationId) byConversation.set(file.conversationId, [...(byConversation.get(file.conversationId) ?? []), file]);
-    for (const identity of [file.conversationId, file.path]) if (identity && !byIdentity.has(identity)) byIdentity.set(identity, file);
-  }
+/** The registered transcript roots on this machine, with their labels. */
+export function conversationWorkRoots(): Array<readonly [WorkRoot, string]> {
+  return [
+    ...claudeProjectRoots().map(root => ["claude-projects", root] as const),
+    ...codexSessionRoots().map(root => ["codex-sessions", root] as const),
+  ];
+}
+
+/** What the resolver needs from the world: the transcripts an identity names, and the root holding each. */
+export interface WorkSources {
+  /** Every transcript path of the identity (a conversation id or a path), or null when nothing knows it. */
+  paths(identity: string): string[] | null;
+  rootOf(candidate: string): RootVerdict;
+}
+
+/** The registry's keyed reads and the registered roots. Never the scan window, never a snapshot of the whole registry. */
+export async function registryWorkSources(): Promise<WorkSources> {
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const registry = agentRegistry();
+  const roots = conversationWorkRoots();
+  return {
+    paths(identity) {
+      const conversation = identity.startsWith("conversation_")
+        ? registry.conversation(identity as `conversation_${string}`)
+        : registry.conversationForPath(identity);
+      if (!conversation) return identity.startsWith("conversation_") ? null : [identity];
+      const paths = conversation.generations.map(generation => generation.path);
+      if (!identity.startsWith("conversation_") && !paths.includes(identity)) paths.push(identity);
+      return [...new Set(paths)].sort();
+    },
+    rootOf: candidate => rootVerdict(candidate, roots),
+  };
+}
+
+/**
+ * The work of each requested identity: every generation of its conversation
+ * resolved by keyed reads and read through (`transcriptWork`), sequentially, so
+ * one request never runs two parses on the loop. An identity that names no
+ * transcript, or any path outside the conversation roots, answers null; a
+ * transcript that cannot be read through, or whose read throws, answers
+ * `complete: false` for that identity alone.
+ */
+export async function transcriptWorkForIdentities(identities: readonly string[], sources: WorkSources, allowed: (identity: string) => boolean | Promise<boolean> = () => true): Promise<Record<string, TranscriptWork | null>> {
+  const unread: TranscriptWork = { windows: [], lastRecordAt: null, complete: false };
   const answer: Record<string, TranscriptWork | null> = {};
   const settled = new Map<string, TranscriptWork>();
   for (const identity of identities) {
-    const seed = byIdentity.get(identity);
-    if (!seed) { answer[identity] = null; continue; }
-    const generations = generationsOf(seed, byConversation, byPath);
-    const key = generations.files.map(file => file.path).join("\0");
-    let work = settled.get(key);
-    if (!work) {
-      const reads: TranscriptWork[] = [];
-      for (const file of generations.files) reads.push(await transcriptWork(file));
-      work = generations.linksResolved ? combineTranscriptWork(reads) : { windows: [], lastRecordAt: null, complete: false };
-      settled.set(key, work);
+    try {
+      const paths = sources.paths(identity);
+      if (!paths?.length || !(await allowed(identity))) { answer[identity] = null; continue; }
+      const verdicts = paths.map(candidate => [candidate, sources.rootOf(candidate)] as const);
+      if (verdicts.some(([, verdict]) => verdict === "outside")) { answer[identity] = null; continue; }
+      const key = paths.join("\0");
+      let work = settled.get(key);
+      if (!work) {
+        if (verdicts.some(([, verdict]) => verdict === "missing")) work = unread;
+        else {
+          const reads: TranscriptWork[] = [];
+          for (const [candidate, verdict] of verdicts) {
+            const stat = await fs.promises.stat(candidate);
+            reads.push(await transcriptWork({ path: candidate, root: verdict as WorkRoot, size: stat.size, mtime: stat.mtimeMs / 1000 }));
+          }
+          work = combineTranscriptWork(reads);
+        }
+        settled.set(key, work);
+      }
+      answer[identity] = work;
+    } catch {
+      answer[identity] = unread;
     }
-    answer[identity] = work;
   }
   return answer;
 }
