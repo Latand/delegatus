@@ -8406,8 +8406,12 @@ async function continueRestoredClaudeStage(
     /* No host ever took the continuation: the stage has no agent. The
        controller retries it itself, in a fresh attempt on the same worktree,
        rather than parking for a person to press retry-stage. Work after the
-       cut, or anything else replacement refuses, still parks below. */
-    if (!recovery.acceptedAt && !outstanding
+       cut, evidence that cannot exclude operator input since the cut, or
+       anything else replacement refuses, still parks below. */
+    const evidenceAdmitsRetry = !!durable && durable.promptCount !== undefined && recovery.promptBoundary !== null
+      && (!durable.snapshot || stageTurnEvidenceCurrent(durable) === true) && !durable.hasUndatedExternalPrompt
+      && !durable.prompts?.some(prompt => prompt.origin === "external" && prompt.ts <= 0) && !external(durable);
+    if (!recovery.acceptedAt && !outstanding && evidenceAdmitsRetry
       && await recoverRestartCutStage(pipeline, stage, attempt, durable, ports, persist)) return true;
     if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore("no stage report arrived after the restart");

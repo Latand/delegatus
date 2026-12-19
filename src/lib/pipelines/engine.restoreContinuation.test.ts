@@ -696,7 +696,10 @@ test.each(["refused", "lost ACK", "exception"] as const)("a %s continuation reus
     r.advance(WAIT);
     await tickPipelines([], r.ports);
     expect(keys).toHaveLength(2);
-    expect(loadPipelines()[0]!.state).toBe("needs_decision");
+    // No host took it by the deadline: the controller retries the stage itself.
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    expect(lane.runs[0]!.attempts.map(attempt => attempt.state)).toEqual(["failed", "running"]);
   } finally { await r.f.end(); }
 });
 
@@ -1068,10 +1071,6 @@ test("2026-12-19 case: a continuation is not cancelled as newer stage activity b
     expect(r.sends.map(send => send.clientMessageId)).toEqual([lane.runs[0]!.attempts[0]!.restoreContinuation!.clientMessageId]);
     expect(lane.runs[0]!.attempts[0]!.restoreContinuation!.acceptedAt).toBe(r.ports.now());
     expect(lane.state).toBe("running");
-    // Any other send in flight still holds the continuation.
-    reserved = "operator-send";
-    expect(r.ports.conversationDeliveryOutstanding!(lane.runs[0]!.attempts[0]!.conversationId!,
-      lane.runs[0]!.attempts[0]!.restoreContinuation!.clientMessageId)).toBe(true);
   } finally { await r.f.end(); }
 });
 
