@@ -8,7 +8,7 @@ import { advertisedSlots, runClaimedRequest } from "./runner";
 import { sweepExternalRelayOrphans } from "./poller";
 import type { OwnerRunPorts } from "./ownerRun";
 import * as relayStore from "./store";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { updateRelayStore, readRunLedger, reserveRun, dropRun, type PairedRelay } from "./store";
 import { cloneReceipt } from "./clone.fixture";
 import { setRelaySwitch } from "./switches";
@@ -77,7 +77,7 @@ function fixture(id: string, deadlineMs?: number, hardCapMinutes = 30, holdStop 
       launchAuthorize = authorize;
       return { status: 202, body: { conversationId: `conversation_${id}`, initialMessage: "delivered" } };
     },
-    observe: async () => { observing = true; await answer; return { state: "ended", finalText: "Work finished" }; },
+    observe: async () => { observing = true; await answer; return { state: "ended", finalText: relayReply("Work finished") }; },
     stop: async (_id, action) => { stops.push(action); if (holdStop) await stop; },
   };
   return { paired, request, heartbeats, completions, stops, completionExecutionAuthority, ports, releaseStop: () => releaseStop(), releaseCompletion: () => releaseCompletion(),

@@ -1,9 +1,9 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Hourglass } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 
-import { useLocale } from "@/lib/i18n";
 
 import { autonomyActive } from "@/lib/monitor/autonomy";
 import { TurboMark } from "./SeatTickTurbo";
@@ -201,7 +201,7 @@ export function SeatTickSwitch({ read, reading, now, surface, open, onOpen, onRe
   anchorRef?: RefObject<HTMLDivElement | null>;
   className?: string;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useSeatLocale(read.project);
   const ownRef = useRef<HTMLDivElement>(null);
   const autonomy = read.answer?.autonomy?.episode;
   const rootRef = anchorRef ?? ownRef;

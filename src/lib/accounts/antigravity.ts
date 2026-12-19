@@ -8,7 +8,7 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "./contracts";
 
 /**
- * Antigravity CLI (`agy`) account boundary (docs/design/antigravity-engine.md §3.6).
+ * Delegatus exposes one Antigravity CLI account with sessions in `accounts/antigravity/default/sessions` beside `stateDir()`.
  *
  * `agy 1.5.13` resolves Google OAuth credentials from the host machine's
  * signed-in account even when `HOME` is redirected, so v1 models a single host

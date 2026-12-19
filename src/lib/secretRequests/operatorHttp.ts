@@ -5,6 +5,7 @@ import { operatorDecisions } from "@/lib/prototypeReview/read";
 import { isStagingMode } from "@/lib/staging";
 import { accessKeyWithheld, teamActor } from "@/lib/team";
 import { operatorSecretRequests } from "./operatorRead";
+import { kickSecretOutcome } from "./outcome";
 import { findSecretRequestRecord } from "./store";
 import { SecretRequestError, secretError, type SecretRefusal } from "./types";
 import { isSecretRequestId, SECRET_BODY_LIMIT, SECRET_BODY_TYPE, SECRET_REVISION_HEADER } from "./view";
@@ -91,5 +92,7 @@ export async function secretOperatorPOST(request: NextRequest, params: Promise<{
     return keysJson({ code }, refusalStatus(code));
   } finally {
     buffer?.fill(0);
+    // Entered, declined or found expired: the asker's one message, when owed.
+    kickSecretOutcome(id);
   }
 }

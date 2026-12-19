@@ -1,6 +1,6 @@
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
 import fs from "node:fs";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -8,12 +8,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
-import { attachmentPath, sweepAttachments } from "@/lib/tasks/attachments";
+import { attachmentPath, attachmentWithinReach, sweepAttachments } from "@/lib/tasks/attachments";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { projectTaskPipelineIds, type TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { createTask, type CreateTaskInput, type CreateTaskResult } from "@/lib/tasks/commands";
-import { loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
+import { loadTasksByIds, loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -25,16 +25,13 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** The query parameters GET reads. */
-const LIST_PARAMETERS = new Set(["project", "status"]);
+const LIST_PARAMETERS = new Set(["project", "status", "id"]);
 const TASK_STATUSES = new Set<string>(["inbox", "assigned", "blocked", "done"]);
 
 /**
- * With no query, every task, as it always answered: the Viewer's own callers
- * pass none. `project` keeps one project's tasks and `status` (repeated or
- * comma-separated) the tasks in those states (#1845 defect A). Before this
- * every query parameter was ignored, so `?project=<a project with none>`
- * answered all 1.7 MB of every project's tasks rather than nothing. A
- * parameter this route does not read, or a status that is none, is refused.
+ * With no query, return every visible task. Repeated `id` parameters select
+ * tasks in collection order. Project, status and workspace filters apply to
+ * both the keyed and full reads.
  */
 async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: TaskPipelineReadModel[] } | ApiError>> {
   const params = req.nextUrl.searchParams;
@@ -44,6 +41,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
       error: `unsupported query parameter${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}; this route reads ${[...LIST_PARAMETERS].join(", ")}`,
     }, { status: 400 });
   }
+  const ids = new Set(params.getAll("id"));
   const projects = new Set(params.getAll("project"));
   const statuses = new Set(params.getAll("status").flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean));
   const badStatus = [...statuses].filter((status) => !TASK_STATUSES.has(status));
@@ -58,7 +56,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
        Both reads are the shared list caches, never a copy of every stored row:
        the projection below copies each task it returns and only reads the
        pipelines. */
-    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), loadTasksForList()).filter((task) => (projects.size === 0 || projects.has(task.project))
+    const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
+    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), rows).filter((task) => (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status)));
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
     // Agents read prototype contents through the project-scoped review tool.
@@ -87,10 +86,13 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
 
   const result = mutateTasksFile<CreateTaskResult>((state) => {
     assertWorkspaceProject(req, typeof body.project === "string" ? body.project : null);
+    const reach = limitedImageReach(req);
     const outcome = createTask(state.tasks, body, state.recentCreates, {
       /* An attachment ref only becomes task-owned once its bytes are actually
-         in the store — a stale/forged ref is rejected loudly, never dangling. */
-      attachmentExists: (att) => fs.existsSync(attachmentPath(att)),
+         in the store — a stale/forged ref is rejected loudly, never dangling.
+         A teammate attaches the images of the tasks in their projects and
+         their own uploads: any other answers as if it were not stored. */
+      attachmentExists: (att) => fs.existsSync(attachmentPath(att)) && (!reach || attachmentWithinReach(att, reach, state.tasks)),
       defaultDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });

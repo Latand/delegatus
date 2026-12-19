@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { matchPrototypeAnswer, parsePrototypeAnswer, prototypeCopyLine, prototypeReference } from "./telegramAnswer";
+import { matchPrototypeAnswer, parsePrototypeAnswer, prototypeCopyLine, prototypeReference, routePrototypeAnswer } from "./telegramAnswer";
 import { ownerTelegramReply, telegramRound, telegramTask } from "./telegram.fixture";
 import { normalizePrototypeAnswers } from "./questions";
 
 test("the owner's recommended answer keeps the reservation verbatim", () => {
   const round = telegramRound();
   round.id = "pr_20fbd832000000000000000000000000";
-  const text = ownerTelegramReply;
+  const text = ownerTelegramReply.replace("#proto-20fbd832", prototypeReference(round));
+  expect(parsePrototypeAnswer(round, ownerTelegramReply)).toHaveProperty("error");
   const match = parsePrototypeAnswer(round, text);
   expect(match).toHaveProperty("input");
   expect(match.input).toMatchObject({ chosen: [], originalReply: text,
@@ -16,8 +17,58 @@ test("the owner's recommended answer keeps the reservation verbatim", () => {
   expect(match.input?.skip).toBeUndefined();
 });
 
+test.each(["2)c", "2c", "2) c", "2 - c"])("editing the recommended copy with %s overrides only the second answer", override => {
+  const round = telegramRound();
+  round.title = "Огляд макета: що показати в застосунку й Mini App";
+  round.questions![1]!.options.push({ label: "Tablet" });
+  const copy = prototypeCopyLine(round);
+  for (const prefix of [copy, "рекомендовані", "Ответы рекомендованные", "рекомендованное", "Answers recommended", "recommended"]) {
+    const text = `${prefix} , ${override} ,  `;
+    const input = parsePrototypeAnswer(round, text, prefix !== copy).input;
+    expect(input).toMatchObject({ originalReply: text, comment: "", answers: [
+      { questionId: "place", options: [0] }, { questionId: "scope", options: [2] }, { questionId: "timing", options: [0] },
+    ] });
+    expect(input?.recommendedWithReservation).toBeUndefined();
+    expect(input?.skip).toBeUndefined();
+  }
+});
+
+test("recommendation overrides share option bounds and duplicate checks with explicit answers", () => {
+  const round = telegramRound();
+  const copy = prototypeCopyLine(round);
+  expect(parsePrototypeAnswer(round, `${copy}, 1)b, 3 - b,`).input?.answers?.map(a => a.options)).toEqual([[1], [0], [1]]);
+  for (const suffix of ["0a", "1b, 2)", "2)z", "4a", "1b, 1a", "2b, 2)b"])
+    expect(parsePrototypeAnswer(round, `${copy} , ${suffix} ,`)).toHaveProperty("error");
+  // A list of choices that stops mid-way asks again; completing it applies every override.
+  const wide = telegramRound();
+  wide.questions![1]!.options.push({ label: "Tablet" });
+  const incomplete = `${copy}, 2)c, 3 - ,`;
+  expect(parsePrototypeAnswer(wide, incomplete)).toHaveProperty("error");
+  for (const dangling of [", 2c, 3 -", ", 2c, 3)", ", 2 - ,"]) expect(parsePrototypeAnswer(wide, copy + dangling)).toHaveProperty("error");
+  expect(parsePrototypeAnswer(wide, `${copy}, 2)c, 3 - b ,`).input?.answers?.map(a => a.options)).toEqual([[0], [2], [1]]);
+  const note = ", 2) check the wording.";
+  expect(parsePrototypeAnswer(round, copy + note).input?.comment).toBe(note);
+});
+
+test("closed or unavailable references stay on the form route without authorizing a new decision", () => {
+  const round = telegramRound();
+  const next = telegramRound("later");
+  const parent = `🧪 Review\n${prototypeReference(round)}`;
+  expect(routePrototypeAnswer(prototypeCopyLine(next), [telegramTask([round])], undefined, [], parent)).toMatchObject({
+    round, error: expect.any(String),
+  });
+  expect(routePrototypeAnswer("1b", [telegramTask([round, next])], undefined, [], parent)).toMatchObject({ round, closed: "expired" });
+  expect(routePrototypeAnswer("1b", [], undefined, [], parent)).toBe("unavailable");
+  expect(routePrototypeAnswer(prototypeCopyLine(round), [telegramTask([round])], undefined, [round])).toBe("unavailable");
+  const seat = { ...round, taskId: null, decision: { chosen: [1], comment: "", at: round.createdAt,
+    delivery: { state: "sent" as const, conversationId: null, clientMessageId: "decision", text: "decision" } } };
+  expect(routePrototypeAnswer("1b", [], undefined, [seat], parent)).toMatchObject({ round: seat, closed: "decided" });
+  expect(routePrototypeAnswer("1b", [], seat.id, [seat], parent)).toHaveProperty("input");
+});
+
 test("copy lines round trip recommendations and each variant within the clipboard limit", () => {
   const round = telegramRound();
+  expect(prototypeReference(round)).toBe(`#proto-${round.id}`);
   round.title = "Довга назва · #proto- title «quoted» ".repeat(8);
   expect(prototypeCopyLine(round).length).toBeLessThanOrEqual(256);
   expect(parsePrototypeAnswer(round, prototypeCopyLine(round))).toMatchObject({ input: { chosen: [], skip: true, comment: "" } });
@@ -29,6 +80,20 @@ test("copy lines round trip recommendations and each variant within the clipboar
   }
   delete round.questions;
   expect(parsePrototypeAnswer(round, prototypeCopyLine(round, 2))).toMatchObject({ input: { chosen: [2] } });
+});
+
+test("full Telegram references survive a removed collision while legacy prefixes cannot select its survivor", () => {
+  const removed = telegramRound("removed");
+  removed.id = `pr_12345678${"a".repeat(24)}`;
+  const survivor = telegramRound("survivor");
+  survivor.id = `pr_12345678${"b".repeat(24)}`;
+  const survivorTask = telegramTask([survivor]);
+  const current = prototypeReference(removed);
+  const legacy = "#proto-12345678";
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${current}\nПроєкт: Former project`)).toBeNull();
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${legacy}\nПроєкт: Former project`)).toBeNull();
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${prototypeReference(survivor)}\nПроєкт: Other project`)).toHaveProperty("input");
+  expect(parsePrototypeAnswer(survivor, `${legacy} · Відповіді 1b`)).toHaveProperty("error");
 });
 
 test("edited multiple answers, Other, comments, combinations and escaped Markdown survive relay normalization", () => {
@@ -279,7 +344,7 @@ test("contextual answers preserve recommendations, custom comments, authority bo
     expect(parsePrototypeAnswer(round, text, true).input).toMatchObject({ originalReply: text, skip: true });
   const comment = "  Мій власний варіант.\n  Збережіть  пробіли.  ";
   expect(parsePrototypeAnswer(round, comment, true).input).toMatchObject({ originalReply: comment, comment: "Мій власний варіант.\nЗбережіть  пробіли." });
-  for (const text of ["b", "так", "1", "1a 1b", "1ab", "9a", "1l"])
+  for (const text of ["b", "так", "1", "???", "1a 1b", "1ab", "9a", "1l"])
     expect(parsePrototypeAnswer(round, text, true)).toHaveProperty("error");
   expect(parsePrototypeAnswer(round, "1b, 2a, 2b, 3b", true).input?.answers?.[1]).toEqual({ questionId: "scope", options: [0, 1] });
   expect(matchPrototypeAnswer("1b", [telegramTask([round])], undefined, [])).toBeNull();

@@ -7,6 +7,12 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import { stateImportIncidents } from "@/lib/state/legacyImport";
 import { readStateCollectionRevision, readStateCollectionRows, readStateImport } from "@/lib/state/sqliteStateStore";
+import { checkpointHotStateRollbackMirrorsInWorker } from "@/lib/state/durability";
+import { acknowledgeHotStateFence, HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { flowStateCollectionSeed } from "@/lib/flows/store";
+import { pipelineStateCollectionSeeds } from "@/lib/pipelines/store";
+import { workflowStateCollectionSeed } from "@/lib/workflows/store";
+import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
 
 import {
   acknowledgeBridgeReports,
@@ -372,6 +378,37 @@ describe("corrupted sources", () => {
 });
 
 describe("rollback mirror", () => {
+  test("the real checkpoint worker finishes and verifies a large nested channel mirror before fence acknowledgement", async () => {
+    const { state } = sandbox();
+    const channelFile = bridgeChannelPath(SCOPE);
+    writeJson(channelFile, {
+      schemaVersion: 1, rootId: "root_large", project: SCOPE.project,
+      seatConversationId: SCOPE.seatConversationId, managerRecordRef: "orchestrator",
+      managerReportCursor: 11, updatedAt: NOW.toISOString(),
+      outstanding: { token: "m".repeat(128 * 1024 ** 2), throughSeq: 11, issuedAt: NOW.toISOString() },
+    });
+    initializeStateCollections(path.join(state, "state.sqlite"), [
+      flowStateCollectionSeed(), ...pipelineStateCollectionSeeds(), workflowStateCollectionSeed(),
+    ]);
+    importLegacyBridgeChannels(state, { reconcile: true });
+    const revision = "b".repeat(40);
+    writeJson(path.join(state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision });
+    const fence = publishHotStateAuthority(state, "fencing", revision);
+    const previousRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
+    process.env[HOT_STATE_RELEASE_REVISION_ENV] = revision;
+    try {
+      const revisions = await checkpointHotStateRollbackMirrorsInWorker(state, fence);
+      const mirrored = JSON.parse(fs.readFileSync(channelFile, "utf8")) as { outstanding: { token: string } };
+      expect(mirrored.outstanding.token).toBe("m".repeat(128 * 1024 ** 2));
+      expect(fs.statSync(channelFile).size).toBeGreaterThan(128 * 1024 ** 2);
+      const acknowledged = acknowledgeHotStateFence(state, fence, revisions);
+      expect(acknowledged.checkpoint?.revisions).toEqual(revisions);
+    } finally {
+      if (previousRevision === undefined) delete process.env[HOT_STATE_RELEASE_REVISION_ENV];
+      else process.env[HOT_STATE_RELEASE_REVISION_ENV] = previousRevision;
+    }
+  }, 120_000);
+
   test("a rollback release's appends and cursor moves fold back on roll-forward", () => {
     const { db } = sandbox();
     seedLegacy();

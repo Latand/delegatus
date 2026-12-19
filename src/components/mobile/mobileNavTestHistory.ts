@@ -10,10 +10,12 @@ import type { MobileNavHost } from "./mobileNav";
  * another document, and a traversal asked for while it loads cancels the
  * load, as Chrome's does.
  */
-export function fakeHistory(url = "http://localhost/#p=atlas", { hold = false, lateMs = 0, settleMs }: {
+export function fakeHistory(url = "http://localhost/#p=atlas", { hold = false, lateMs = 0, manual = false, settleMs }: {
   hold?: boolean;
   /** A traversal lands this late, as on a busy main thread; zero lands inside the call. */
   lateMs?: number;
+  /** A traversal lands only when the test calls `release`: a busy main thread with no clock in it. */
+  manual?: boolean;
   /** How long the store waits for its own pop to land. */
   settleMs?: number;
 } = {}) {
@@ -24,6 +26,7 @@ export function fakeHistory(url = "http://localhost/#p=atlas", { hold = false, l
   const deferred: Array<() => void> = [];
   let loading: string | null = null;
   const cancelled: string[] = [];
+  const late: Array<() => void> = [];
   const land = () => {
     const event = {};
     for (const listener of [...listeners]) listener(entries[index]!.state, event);
@@ -40,7 +43,8 @@ export function fakeHistory(url = "http://localhost/#p=atlas", { hold = false, l
       index = to;
       land();
     };
-    if (lateMs > 0) setTimeout(move, lateMs);
+    if (manual) late.push(move);
+    else if (lateMs > 0) setTimeout(move, lateMs);
     else move();
   };
   const host: MobileNavHost = {
@@ -94,6 +98,10 @@ export function fakeHistory(url = "http://localhost/#p=atlas", { hold = false, l
     deliver(state: unknown) {
       const event = {};
       for (const listener of [...listeners]) listener(state, event);
+    },
+    /** Lands every traversal held back by `manual`, including the ones a landing asks for in turn. */
+    release() {
+      while (late.length) late.shift()!();
     },
     /** Runs the store's held deferred work. */
     flush() {

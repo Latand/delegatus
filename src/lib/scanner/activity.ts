@@ -2,7 +2,7 @@ import fs from "node:fs";
 
 import type { TurnState } from "@/lib/accounts/migration/contracts";
 import { touchCacheEntry } from "@/lib/cacheTelemetry";
-import type { Activity, RootKey, TranscriptEngine } from "../types";
+import type { Activity, ConversationRoot, RootKey, TranscriptEngine } from "../types";
 import { globalCache } from "./caches";
 import { readHead } from "./head";
 import { outputHolders } from "./process";
@@ -472,12 +472,17 @@ export interface ActivityVerdict {
 }
 
 export function activityVerdict(
-  root: RootKey,
+  root: ConversationRoot,
   pathname: string,
   mtime: number,
   size: number,
 ): ActivityVerdict {
   const age = Date.now() / 1000 - mtime;
+  if (root === "opencode-sessions") {
+    return age < 900
+      ? { state: "recent", reason: "mtime_recent", complete: true }
+      : { state: "idle", reason: "mtime_old", complete: true };
+  }
   if (root === "claude-tasks" && pathname.endsWith(".output")) {
     if (outputHolders().has(pathname)) return { state: "live", reason: "output_held", complete: true };
     return { state: age < 900 ? "recent" : "idle", reason: "output_released", complete: true };

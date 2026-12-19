@@ -4,10 +4,11 @@
  *   bun run build && bun scripts/capture-readme-media.ts
  *
  * The driver seeds an invented home (scripts/readme-demo-state.ts) under a
- * fresh capture directory under /var/tmp that the run allocates and never
- * clears (LLV_README_CAPTURE_ROOT may name an existing `llv-readme-*` parent
- * there), serves the production build against it
- * on a port the OS assigns, and captures each shot twice: a PNG for human
+ * fresh capture directory under /var/tmp for normal captures (seed/layout
+ * checks use TMPDIR). The run allocates it
+ * beneath an existing `llv-readme-*` parent if LLV_README_CAPTURE_ROOT names one.
+ * It serves the production build against that home on a port the OS assigns
+ * and captures each shot twice: a PNG for human
  * review, copied to the evidence directory and never committed, and a vector
  * SVG, which is what the README uses. An SVG reaches the repository only
  * after Chrome, rendering it back the way a README shows it, draws what its
@@ -28,6 +29,8 @@
  * --seed-only checks the complete seed without a build or browser.
  * --check-layout checks every frame in the built Viewer without vector conversion
  * or changing repository media; PNGs and bounds stay in its private capture root.
+ * --only=<id,...> captures selected frames and writes their provenance to the
+ * evidence directory.
  * Requirements: a completed `bun run build`, Chrome (CHROME_BIN, default
  * /usr/bin/google-chrome-stable) and poppler's `pdftocairo`.
  */
@@ -49,6 +52,11 @@ export const README_MEDIA_DIR = "docs/media/readme";
     existing `llv-readme-*` directory beneath it to hold them instead. */
 export const SCRATCH_ROOT = "/var/tmp";
 export const EVIDENCE_DIR = process.env.LLV_README_EVIDENCE_DIR ?? "/var/tmp/llv-readme-evidence";
+
+/** Normal capture storage is independent of caller TMPDIR; checks use their isolated temp root. */
+export function captureTempRoot(checkOnly: boolean): string {
+  return checkOnly ? os.tmpdir() : SCRATCH_ROOT;
+}
 
 type Target =
   | { kind: "overview" }
@@ -330,17 +338,18 @@ export const SHOTS: ReadmeShot[] = [
        whole three-question form, each question's «Already decided» row, its
        Telegram line and the Answer row fit in the column. */
     viewport: { width: WIDE.width, height: 1200 },
-    /* The column opens on Decisions while a form waits: the seeded retry
+    /* The column opens on Needs you while a form waits: the seeded retry
        window, which the seat handed on and Telegram received. */
-    requiredText: ["Orchestrator", "workers ", "Decisions", "Reports", "Take the open harbor-api work", "Retry policy for failed webhook deliveries", "Sent to Telegram"],
+    requiredText: ["Orchestrator", "workers ", "Reports", "Take the open harbor-api work", "it waits in Needs you with two related questions", "Retry policy for failed webhook deliveries", "Sent to Telegram"],
     /* A seat nothing hosts reads as finished, with the resume banner. */
-    absentText: ["tmux", "Untitled task", "resume ·", "has not reported anything yet", "finished", "has finished its run"],
+    absentText: ["Decisions", "tmux", "Untitled task", "resume ·", "has not reported anything yet", "finished", "has finished its run"],
     /* The demo seat's conversation is not in the agent registry, so the
        header has no model to size the context window by and would show a
        bare byte estimate; a real seat shows its share of the window. */
     /* The seat's resize grip straddles its bottom edge, half over the board
        below, and the frame of the panel would slice it. */
     prepare: async (page) => {
+      await page.getByRole("tab", { name: /^Needs you\b/, selected: true }).waitFor({ state: "visible" });
       await page.locator("[data-orchestrator-context], [data-seat-grip]").evaluateAll((elements) => {
         for (const element of elements) (element as HTMLElement).style.setProperty("display", "none", "important");
       });
@@ -406,7 +415,11 @@ export const SHOTS: ReadmeShot[] = [
     id: "card-menu",
     subjects: ['[role="menu"]'],
     target: { kind: "project", project: "harbor-api" },
-    viewport: WIDE,
+    /* The menu hangs from the card's ⋯ over the cards under it and is 300 px
+       wide, so In progress has to be wider than the longest title or waiting
+       line plus the menu for those lines to stay readable beside it. Its
+       track grows with the screen. */
+    viewport: { width: 2560, height: WIDE.height },
     /* The priority hints («Top of the Inbox») belong to an Inbox card; this card is assigned, so its menu shows the three priorities as bare segments. */
     requiredText: ["Idempotent refunds", "Inbox", "Done", "High", "Normal", "Low", "Appearance", "Pipeline actions", "keeps working"],
     absentText: ["tmux", "Untitled task", "resume ·", "Top of the Inbox", "Bottom of the Inbox"],
@@ -417,9 +430,8 @@ export const SHOTS: ReadmeShot[] = [
       await page.waitForSelector('[role="menu"]');
       await page.waitForTimeout(400);
     },
-    /* The card's column and the next one, so the menu and the cards around it
-       read at README width. */
-    crop: cropToColumns(["assigned", "blocked"]),
+    /* The card's own column: the menu and the cards beside it read at README width. */
+    crop: cropToColumns(["assigned"]),
     description: "A task card's ⋯ menu: the columns in a row, icon actions with what hiding leaves running, the priorities, and the sections that open in place.",
   },
   {
@@ -509,6 +521,7 @@ export function buildCaptureEnvironment(root: string, source = process.env): Nod
     NEXT_TELEMETRY_DISABLED: "1",
     /* A production server: without this it would send the install ping. */
     DELEGATUS_TELEMETRY: "0",
+    DELEGATUS_AGENT_CPU: source.DELEGATUS_AGENT_CPU,
     /* One multiplexed stream is a request that never ends, so a page using
        it never reaches network idle; each stream on its own connection
        draws the same page and lets the capture wait for it. */
@@ -956,6 +969,34 @@ function forbiddenHostText(): string[] {
 
 /* ── run ────────────────────────────────────────────────────────────────── */
 
+export function readmeCaptureInputs(repoRoot: string) {
+  const generator = "scripts/capture-readme-media.ts";
+  const seed = "scripts/readme-demo-state.ts";
+  return {
+    generator, generatorSha256: sha256(fs.readFileSync(path.join(repoRoot, generator))),
+    seed, seedSha256: sha256(fs.readFileSync(path.join(repoRoot, seed))),
+  };
+}
+
+export function writeReadmeCaptureRecord(
+  evidenceDir: string, outputDir: string, runId: string, startedAt: number,
+  inputs: ReturnType<typeof readmeCaptureInputs>, assets: readonly { path: string; sha256: string }[],
+): void {
+  const record = {
+    schemaVersion: 2,
+    classification: "synthetic",
+    runId,
+    capturedAt: new Date(startedAt).toISOString(),
+    ...inputs,
+    command: "bun run build && bun scripts/capture-readme-media.ts",
+    assets,
+  };
+  const original = path.join(evidenceDir, `${runId}.json`);
+  fs.writeFileSync(original, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
+  fs.copyFileSync(original, path.join(outputDir, "capture-run.json"));
+  fs.copyFileSync(original, path.join(outputDir, "provenance.json"));
+}
+
 async function main(): Promise<void> {
   const repoRoot = path.resolve(import.meta.dir, "..");
   const checkOnly = process.argv.includes("--seed-only") || process.argv.includes("--check-layout");
@@ -965,11 +1006,12 @@ async function main(): Promise<void> {
     prefix: "llv-readme",
     raw: process.env.LLV_README_CAPTURE_ROOT,
     repoRoot,
-    tempRoot: checkOnly ? os.tmpdir() : SCRATCH_ROOT,
+    tempRoot: captureTempRoot(checkOnly),
   });
   process.stdout.write(`capture root ${captureRoot}\n`);
   const env = buildCaptureEnvironment(captureRoot);
   const now = process.argv.includes("--seed-only") ? Date.parse("2026-10-19T12:00:00Z") : Date.now();
+  const inputs = readmeCaptureInputs(repoRoot);
   const layout = await materialize(env, now);
   if (process.argv.includes("--seed-only")) {
     process.stdout.write("README seed completed\n");
@@ -1008,7 +1050,7 @@ async function main(): Promise<void> {
       await new Promise(() => {});
       return;
     }
-    await captureShots(repoRoot, baseUrl, layout, captureRoot, now);
+    await captureShots(repoRoot, baseUrl, layout, captureRoot, now, inputs);
   } finally {
     fs.closeSync(seatHold);
     stop();
@@ -1113,7 +1155,10 @@ export async function assertFrameLayout(page: Page, shot: ReadmeShot, crop: Crop
     minute on both boards, so rounded and floored ages name the same minute. */
 export const FRAME_MOMENT_AFTER_SEED_MS = 82_000;
 
-async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, captureRoot: string, seededAt: number): Promise<void> {
+async function captureShots(
+  repoRoot: string, baseUrl: string, layout: Layout, captureRoot: string,
+  seededAt: number, inputs: ReturnType<typeof readmeCaptureInputs>,
+): Promise<void> {
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome-stable",
@@ -1125,7 +1170,7 @@ async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, c
   const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length).split(",");
   const checkLayout = process.argv.includes("--check-layout");
   const evidenceDir = checkLayout ? path.join(captureRoot, "layout") : EVIDENCE_DIR;
-  const manifest: unknown[] = [];
+  const manifest = [];
   try {
     fs.mkdirSync(evidenceDir, { recursive: true });
     for (const shot of SHOTS) {
@@ -1283,22 +1328,9 @@ async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, c
   } finally {
     await browser.close();
   }
-  if (!only && !checkLayout) {
-    const driver = fs.readFileSync(path.join(repoRoot, "scripts/capture-readme-media.ts"));
-    const seed = fs.readFileSync(path.join(repoRoot, "scripts/readme-demo-state.ts"));
-    fs.writeFileSync(
-      path.join(repoRoot, README_MEDIA_DIR, "provenance.json"),
-      `${JSON.stringify({
-        schemaVersion: 1,
-        classification: "synthetic",
-        generator: "scripts/capture-readme-media.ts",
-        generatorSha256: sha256(driver),
-        seed: "scripts/readme-demo-state.ts",
-        seedSha256: sha256(seed),
-        command: "bun run build && bun scripts/capture-readme-media.ts",
-        assets: manifest,
-      }, null, 2)}\n`,
-    );
+  if (!checkLayout) {
+    const outputDir = only ? evidenceDir : path.join(repoRoot, README_MEDIA_DIR);
+    writeReadmeCaptureRecord(evidenceDir, outputDir, path.basename(captureRoot), seededAt, inputs, manifest);
   }
 }
 

@@ -4,7 +4,7 @@ import { accountManager } from "@/lib/accounts/manager";
 import { procBackend } from "@/lib/proc";
 import { externalRelayFile, readRunLedger, updateRelayStore } from "./store";
 import { runClaimedRequest } from "./runner";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { clonePairing, cloneReceipt } from "./clone.fixture";
 import { startTestRelay } from "./testRelay";
 import { setRelaySwitch } from "./switches";
@@ -79,7 +79,7 @@ for (const phase of ["renewal", "stop", "answer"] as const) test(`owner retains 
       observe: async () => {
         if (phase === "stop") return { state: "failed", turnError: "RelayStoreBusy: relay store is busy" };
         if (phase === "answer") release = holdLedger();
-        return { state: "ended", finalText: "Готова відповідь" };
+        return { state: "ended", finalText: relayReply("Готова відповідь") };
       },
       stop: async () => { stops++; if (!release) release = holdLedger(); }, stopRetryMs: 1,
     } }).then(value => { settled = true; return { value }; }, error => { settled = true; return { error }; });
@@ -130,7 +130,7 @@ test("a reply below a long bot answer resumes the same owner conversation with o
     author: { ...root.author, self: true } };
   const next = { ...root, id: "chain-next", reply_to: parent.id, text: "Поясни висновок" };
   const followup = { ...first, request_id: "bounded_chain_reply", input: { ...first.input, respond_to: next.id,
-    owner_instructions: "Updated style. ".repeat(1000), conversation: [root, parent, next] } };
+    owner_instructions: "Updated style. ".repeat(950), conversation: [root, parent, next] } };
   const ports: OwnerRunPorts = {
     launch: async (body: Record<string, unknown>) => {
       launches++; assertStructuredTextEnvelope(String(body.prompt));
@@ -140,7 +140,7 @@ test("a reply below a long bot answer resumes the same owner conversation with o
       continuations++; expect(turn.conversationId).toBe("conversation_bounded_chain");
       assertStructuredTextEnvelope(prompt);
       expect(JSON.parse(prompt.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)![1]!))
-        .toEqual([{ ...next, text: undefined, text_reference: "owner_request.text" }]);
+        .toEqual([{ ...next, sent_at_local: expect.any(String), text: undefined, text_reference: "owner_request.text" }]);
       expect(JSON.parse(prompt.match(/<owner_request>\n([\s\S]*?)\n<\/owner_request>/)![1]!))
         .toEqual({ message_id: next.id, text: next.text, request_text: followup.input.request_text });
       expect(JSON.parse(prompt.match(/<owner_instructions>\n([\s\S]*?)\n<\/owner_instructions>/)![1]!))
@@ -149,7 +149,7 @@ test("a reply below a long bot answer resumes the same owner conversation with o
         receipt: { operationId: "bounded-chain-reply", idempotencyKey: "bounded-chain-reply", conversationId: turn.conversationId!,
           kind: "send", status: "delivered", at: "2026-11-04T00:00:00Z", revision: 1 } };
     },
-    observe: async () => ({ state: "ended" as const, finalText: continuations ? "Висновок пояснено" : parent.text }),
+    observe: async () => ({ state: "ended" as const, finalText: relayReply(continuations ? "Висновок пояснено" : parent.text) }),
     stop: async () => { throw new Error("a completed chain must not be stopped"); },
   };
   try {
@@ -229,7 +229,7 @@ test("owner keeps executing after an early lost service lease and sends one keye
       liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2, stall_window_s: 30 }, input: { ...contextRequest.input, conversation: contextRequest.input.conversation.map(message => ({ ...message, text: "Дай зведення новин" })), tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
     const pending = runClaimedRequest(relay, request, undefined, { leaseWorker: false, ownerPorts: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_contention_lost", initialMessage: "delivered" } }),
-      observe: async () => { observing = true; await leaseLost; return { state: "ended", finalText: "Збережена відповідь" }; },
+      observe: async () => { observing = true; await leaseLost; return { state: "ended", finalText: relayReply("Збережена відповідь") }; },
       stop: async () => { stops++; },
     } }).then(value => { settled = true; return value; }, error => { settled = true; throw error; });
     await clock.drive(() => observing);

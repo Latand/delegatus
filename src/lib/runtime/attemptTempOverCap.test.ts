@@ -43,13 +43,17 @@ function fixture() {
       runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", launchId: id, effectiveRole: base.stages[0]!.effectiveRole,
         conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: completedAt, completedAt,
         input: null, activatedBy: null, output: null, verdict: null, error: null }] }] };
-    if (state === "paused") Object.assign(pipeline, { state: "paused", pausedState: "running", closedAt: null });
+    if (state === "paused") {
+      fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(pipeline.worktreeDir!, ".git"), { recursive: true });
+      Object.assign(pipeline, { state: "paused", pausedState: "running", closedAt: null });
+    }
     lanes.push(pipeline); savePipelines(lanes);
     return pipeline;
   };
   const store = () => new AttemptTempStore();
-  /** One registered stage root holding `bytes` of data, released by its attempt. */
-  const make = (name: string, pipeline: Pipeline, bytes = MiB) => {
+  /** One registered stage root holding `bytes` of data. */
+  const make = (name: string, pipeline: Pipeline, bytes = MiB, released = false) => {
     // Stage roots carry exactly the six characters `mkdtemp` appends.
     const directory = statePath("scratch", `llv-stage-${name.padEnd(6, "0").slice(0, 6)}`);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -58,7 +62,7 @@ function fixture() {
     try {
       ledger.register({ directory, pipelineId: pipeline.id, launchId: pipeline.runs[0]!.attempts[0]!.launchId!, retainUntilClose: false,
         createdAt: Date.parse(pipeline.runs[0]!.attempts[0]!.completedAt!) - HOUR });
-      ledger.release(directory);
+      if (released) ledger.release(directory);
       ledger.measure(directory, bytes);
     } finally { ledger.close(); }
     return directory;
@@ -91,7 +95,8 @@ test("a ledger over its cap with ample free space reclaims finished scratch olde
   // The two oldest finishes bring four MiB under two and a half.
   expect(present(directories)).toEqual([true, true, false, false]);
   expect(report.overCap).toMatchObject({ removed: 2, checked: 2, ended: "cleared", errors: 0 });
-  expect(report.expiryPage.removed).toBe(0);
+  expect(report.expiryPage).toMatchObject({ checked: 0, removed: 0 });
+  expect(f.written().checked).toBe(2);
   expect(report.removed).toBe(2);
   expect(report.overCapBytes).toBe(0);
   expect(f.written().condition.overCap).toBeFalse();
@@ -140,7 +145,7 @@ test("over the cap, every existing proof still keeps its root", async () => {
   const directories = {} as Record<typeof cases[number], string>;
   for (const name of cases) directories[name] = f.make(name, f.lane(`lane-${name}`, 5, name === "open" ? "paused" : "completed"));
   f.processes.push({ pid: 41, namespace: null, stamped: false, cwd: directories.live, paths: [directories.live] });
-  f.processes.push({ pid: 42, namespace: null, stamped: false, paths: [f.repo], references: [`--input=${directories.argv}/payload`] });
+  f.processes.push({ pid: 42, namespace: null, stamped: false, cwd: f.repo, paths: [f.repo], references: [`--input=${directories.argv}/payload`] });
   plantKeepMarker(path.join(directories.keep, ".delegatus-keep"));
   const git = path.join(directories.git, "export", ".git");
   fs.mkdirSync(path.join(git, "objects"), { recursive: true }); fs.mkdirSync(path.join(git, "refs"));
@@ -412,7 +417,7 @@ test("a tick whose expiry page spends the whole budget lets reclaim go first on 
 
 test("an expired root whose removal was cut after it began is finished by the expiry page", async () => {
   const f = fixture();
-  const directory = f.make("expcut", f.lane("lane-expired-cut", 40));
+  const directory = f.make("expcut", f.lane("lane-expired-cut", 2), MiB, true);
   const stat = fs.lstatSync(directory), identity = `${stat.dev}:${stat.ino}`;
   // What a scheduled removal cut after it began leaves: its queued intent, the
   // quarantined tree and the journal. No evidence copy or check names the tree.

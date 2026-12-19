@@ -1,3 +1,4 @@
+import { ABBREVIATED_PROTOTYPE_ID } from "@/lib/prototypeReview/reference";
 import { textLengthError } from "@/lib/textLimits";
 import { TASK_HOLD_KINDS, type TaskHold, type TaskHoldKind } from "./types";
 
@@ -14,9 +15,13 @@ export function normalizeHoldKind(kind: unknown): unknown {
 }
 
 /** New authoritative input is refused before any task or step is persisted. */
-export function validateTaskHoldInput(value: unknown, field = "hold"): { ok: false; error: string; status: 400; code: "TASK_INVALID_FIELD"; field: string } | null {
+export function validateTaskHoldInput(value: unknown, field = "hold", exactStepRefs: readonly string[] = []): { ok: false; error: string; status: 400; code: "TASK_INVALID_FIELD"; field: string } | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
+  if (normalizeHoldKind(raw.kind) === "operator" && typeof raw.ref === "string"
+    && ABBREVIATED_PROTOTYPE_ID.test(raw.ref) && !exactStepRefs.includes(raw.ref)) {
+    return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: `${field}.ref`, error: `${field}.ref must use a full review ID` };
+  }
   for (const [key, max] of [["note", TASK_HOLD_NOTE_LIMIT], ["ref", TASK_HOLD_REF_LIMIT]] as const) {
     const text = key === "note" ? sentence(raw[key]) : typeof raw[key] === "string" ? raw[key] : "";
     if (text.length > max) return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: `${field}.${key}`, error: textLengthError(`${field}.${key}`, text.length, max, "UTF-16 code units") };
@@ -26,7 +31,8 @@ export function validateTaskHoldInput(value: unknown, field = "hold"): { ok: fal
 
 /** Waiting reasons normalize bad kinds to unstated. Writers validate length
     separately; readers preserve retained text, including legacy overages.
-    Provenance and first-write time belong to the server. */
+    Provenance and first-write time belong to the server. A form or step
+    reference is stored as supplied and compared by exact identity. */
 export function readTaskHold(value: unknown, now: string, by: TaskHold["by"], previous?: TaskHold, conversationId?: string, notes?: string[]): TaskHold | undefined {
   if (value === null || value === undefined) return undefined;
   const raw = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

@@ -16,7 +16,7 @@ export function publicationPushBudgetMs(changed: readonly string[] | null, retry
   // Allow the observed multi-minute compilation and type checking under load,
   // with room for the remaining runtime verifiers and pack, under a finite cap.
   if (changed.some(file => file === "Dockerfile" || file.startsWith("bin/") || file.startsWith("src/runtime-host/"))) return RUNTIME_PUBLICATION_PUSH_MS;
-  return changed.some(file => /^src\/lib\/pipelines\/(?:engine(?:\.[^/]+)?\.ts|git\.ts|parkedPublication\.test\.ts)$/.test(file))
+  return changed.some(file => /^src\/lib\/pipelines\/(?:engine(?:\.[^/]+)?\.ts|git\.ts|parkedPublication\.test\.ts|publication(?:\.test)?\.ts)$/.test(file))
     ? PIPELINE_PUBLICATION_PUSH_MS : DEFAULT_PUBLICATION_PUSH_MS;
 }
 

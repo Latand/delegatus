@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { INVALID_REQUESTER_DETAIL, requestSchema, type ExternalRelayRequest } from "./protocol";
+import { INVALID_REQUESTER_DETAIL, requestSchema, type ExternalRelayRequest, type ExternalRelayTool } from "./protocol";
 import { ownerTierFor } from "./profile";
 import { x1Dir } from "./toolLoop.fixture";
 import { destinationRelay } from "./ownerDestination.fixture";
 import { startTestRelay } from "./testRelay";
-import { answerPrompt } from "./prompt";
+import { answerPrompt, conversationTurnPrompt, toolRoundPrompt } from "./prompt";
+import type { RelayConversation } from "./conversations";
 import { callableTools } from "./toolLoop";
 import * as index from "./toolIndex";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- hostile edits of raw wire JSON
@@ -87,6 +88,130 @@ test("compact and describe respect audiences and truncate at whole tool boundari
   expect(Buffer.byteLength(JSON.stringify(described))).toBeLessThanOrEqual(65_536);
 });
 
+test("on-demand hydration keeps the claimed audience when lookup omits it", async () => {
+  const request = requestSchema.parse(fixture("claimed_tools_on_demand_owner").request);
+  const ownerClaim = request.input.tools!.find(tool => tool.audience === "owner" && tool.mode === "direct" && tool.spec && !tool.parameters)!;
+  const resultFixture = fixture("lookup_results");
+  const abort = new AbortController();
+  const server = await startTestRelay((_req, body) => {
+    const call = body as { call_id: string };
+    const first = resultFixture.truncated.tools[0];
+    return { body: { ...resultFixture.truncated, call_id: call.call_id,
+      tools: [{ ...first, name: ownerClaim.name, audience: undefined }], truncated: false } };
+  });
+  try {
+    const hydrated = await index.hydrateToolIndex({ ...destinationRelay(), api_base: `${server.origin}/v1` }, request,
+      { signal: abort.signal, ack: async () => true, lose: () => abort.abort() }, {});
+    expect(hydrated.request.input.tools!.find(tool => tool.name === ownerClaim.name)?.audience).toBe("owner");
+    expect(index.describeToolIndex(hydrated.request, [ownerClaim.name]).tools).toHaveLength(1);
+    hydrated.request.input.requester!.is_owner = false;
+    expect(index.describeToolIndex(hydrated.request, [ownerClaim.name]).tools).toEqual([]);
+  } finally { await server.close(); }
+});
+
+const directRead = (name: string, audience?: ExternalRelayTool["audience"]): ExternalRelayTool =>
+  ({ name, summary: "Read a record", mode: "direct", effect: "read", parameters: { type: "object" }, audience });
+const onDemand = (tool: ExternalRelayTool): ExternalRelayTool =>
+  ({ ...tool, parameters: undefined, spec: "a".repeat(16) });
+
+test("lookup guidance in initial and continued member prompts follows admitted direct tools", async () => {
+  const request = requestSchema.parse(fixture("claimed_tools_on_demand_owner").request);
+  Object.assign(request.input.requester!, { is_owner: false, is_admin: false });
+  const publicRead = directRead("public_read");
+  const privateRead = directRead("private_read");
+  const redirectedRead = directRead("redirected_read");
+  request.input.tools = [publicRead, privateRead, redirectedRead].map(onDemand);
+  const publicText = "Public reader guidance.";
+  const privateText = "Private reader guidance.";
+  const handoffText = "Redirected reader guidance.";
+  const lookup = fixture("lookup_results").truncated;
+  const server = await startTestRelay((_req, body) => ({ body: { ...lookup, call_id: (body as { call_id: string }).call_id,
+    truncated: false,
+    tools: [publicRead, { ...privateRead, audience: "owner" }, { ...redirectedRead, mode: "handoff", parameters: undefined }],
+    guidance: [
+      { tools: [privateRead.name], text: privateText },
+      { tools: [redirectedRead.name], text: handoffText },
+      { tools: [publicRead.name, privateRead.name], text: publicText },
+    ],
+  } }));
+  const abort = new AbortController();
+  try {
+    const hydrated = await index.hydrateToolIndex({ ...destinationRelay(), api_base: `${server.origin}/v1` }, request,
+      { signal: abort.signal, ack: async () => true, lose: () => abort.abort() });
+    const first = toolRoundPrompt(hydrated.request, 1, { results: [], callsLeft: 4, final: false });
+    const record = { seen: [], staticDigest: null } as unknown as RelayConversation;
+    const prior = conversationTurnPrompt(request, record, "[round]");
+    const trigger = request.input.conversation.find(message => message.id === request.input.respond_to)!;
+    const followup = { ...trigger, id: "member_followup", reply_to: trigger.id };
+    const continued = conversationTurnPrompt({ ...hydrated.request, input: { ...hydrated.request.input,
+      respond_to: followup.id, conversation: [...hydrated.request.input.conversation, followup] },
+    }, { ...record, seen: prior.seen, staticDigest: prior.digest }, "[round]").prompt;
+    for (const prompt of [first, continued]) {
+      expect(prompt).toContain(publicText);
+      expect(prompt).not.toContain(privateText);
+      expect(prompt).not.toContain(handoffText);
+    }
+    expect(callableTools(hydrated.request).map(tool => tool.name)).toEqual([publicRead.name]);
+    expect(index.describeToolIndex(hydrated.request, [publicRead.name, privateRead.name], hydrated.guidance)).toMatchObject({
+      guidance: [{ tools: [publicRead.name], text: publicText }], missing: [privateRead.name],
+    });
+  } finally { await server.close(); }
+});
+
+for (const claimAudience of ["owner", "admin"] as const) for (const role of [claimAudience, "both"] as const)
+  test(`hydration refuses conflicting ${claimAudience} claims for a ${role} requester`, async () => {
+    const request = requestSchema.parse(fixture("claimed_tools_on_demand_owner").request);
+    Object.assign(request.input.requester!, {
+      is_owner: role === "owner" || role === "both",
+      is_admin: role === "admin" || role === "both",
+    });
+    const claim = directRead("conflicting_read", claimAudience);
+    const control = directRead("matching_read", claimAudience);
+    request.input.tools = [claim, control].map(onDemand);
+    const lookup = fixture("lookup_results").truncated;
+    const server = await startTestRelay((_req, body) => {
+      const call = body as { call_id: string; describe: string[] };
+      expect(call.describe).toEqual([claim.name, control.name]);
+      return { body: { ...lookup, call_id: call.call_id, truncated: false,
+        tools: [{ ...claim, audience: claimAudience === "owner" ? "admin" : "owner" }, control], guidance: [] } };
+    });
+    const abort = new AbortController();
+    try {
+      const hydrated = await index.hydrateToolIndex({ ...destinationRelay(), api_base: `${server.origin}/v1` }, request,
+        { signal: abort.signal, ack: async () => true, lose: () => abort.abort() });
+      expect(index.compactToolIndex(hydrated.request).map(tool => tool.name)).toEqual([control.name]);
+      expect(index.describeToolIndex(hydrated.request, [claim.name])).toMatchObject({ tools: [], missing: [claim.name] });
+      expect(callableTools(hydrated.request)).toEqual([control]);
+    } finally { await server.close(); }
+  });
+
+test("a later lookup failure cannot restore an inline descriptor with conflicting audiences", async () => {
+  const request = requestSchema.parse(fixture("claimed_tools_on_demand_owner").request);
+  Object.assign(request.input.requester!, { is_owner: true, is_admin: true });
+  const claim = directRead("conflicting_inline_read", "owner");
+  const control = directRead("public_inline_read");
+  const pending = onDemand(directRead("paged_read"));
+  request.input.tools = [claim, control, pending];
+  request.input.tool_guidance = "Inline guidance for the advertised index.";
+  const lookup = fixture("lookup_results").truncated;
+  const reads: string[][] = [];
+  const server = await startTestRelay((_req, body) => {
+    const call = body as { call_id: string; describe: string[] };
+    reads.push(call.describe);
+    return reads.length === 1
+      ? { body: { ...lookup, call_id: call.call_id, tools: [{ ...claim, audience: "admin" }], guidance: [] } }
+      : { body: { ...lookup, call_id: call.call_id, status: "denied", code: "not_permitted", tools: [], guidance: [] } };
+  });
+  const abort = new AbortController();
+  try {
+    const hydrated = await index.hydrateToolIndex({ ...destinationRelay(), api_base: `${server.origin}/v1` }, request,
+      { signal: abort.signal, ack: async () => true, lose: () => abort.abort() });
+    expect(reads).toEqual([[claim.name, pending.name, control.name], [pending.name, control.name]]);
+    expect(callableTools(hydrated.request)).toEqual([control]);
+    expect(hydrated.request.input.tool_guidance).toBeNull();
+  } finally { await server.close(); }
+});
+
 test("a trigger with a cleared owner flag cannot expose owner-only tools", async () => {
   const request = requestSchema.parse(fixture("claimed_tools_on_demand_owner").request);
   request.input.requester!.is_owner = false;
@@ -125,7 +250,12 @@ for (const [name, delivery, alter, outcome] of [
   ["swapped requester key", "ordinary", (r: Raw) => { r.input.requester.key = MEMBER.key; }, "refused"],
   ["normal guest", "guest", () => {}, "guest"],
   ["guest forged owner flag with a member-authored trigger", "guest", (r: Raw) => { r.input.conversation[0].author = MEMBER; }, "refused"],
-  ["guest owner flag false with the owner author", "guest", (r: Raw) => { r.input.requester.is_owner = false; }, "refused"],
+  // The key is opaque, so is_owner=false on the owner's own trigger is a non-owner
+  // guest. Since #4363 (docs/design/relay.md, `requester` row) that guest is admitted
+  // on the restricted path when it claims no admin capability, and still sees no owner tool.
+  ["guest owner flag false with the owner author", "guest", (r: Raw) => { r.input.requester.is_owner = false; }, "guest"],
+  ...(["is_admin", "can_restrict_members", "can_delete_messages", "is_anonymous_admin"] as const).map(flag =>
+    [`guest owner flag false with ${flag}`, "guest", (r: Raw) => { r.input.requester.is_owner = false; r.input.requester[flag] = true; }, "refused"] as const),
 ] as const) test(`requester validation precedes tool exposure: ${name}`, () => {
   const raw = structuredClone(fixture(delivery === "guest" ? "claimed_guest_owner" : "claimed_tools_owner").request) as Raw;
   // The guest claim offers no owner-audience tool; add one so the guest rows prove it stays hidden.
@@ -147,6 +277,8 @@ for (const [name, delivery, alter, outcome] of [
     expect(callableTools(request)).toEqual([]);
     // The guest prompt does list audience-free handoffs, so the empty owner probe is meaningful.
     expect(answerPrompt(request)).toContain(`"list_my_grids"`);
+    // The owner-only guest exception (project-seat handoff) stays with the owner flag.
+    expect(ownerTierFor({ ownerTier: true }, request, { guestHandoff: true }) !== null).toBe(request.input.requester!.is_owner);
   }
 });
 

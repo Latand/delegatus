@@ -66,9 +66,7 @@ test("the shell renders the attention toast on both surfaces, and no longer inli
   expect(code).not.toContain("viewer.agentWaiting");
 });
 
-test("the shell renders the needs-you panel and no cross-project Next", () => {
-  expect(code).toMatch(/import\s*\{[^}]*\bAttentionPanel\b[^}]*\}\s*from\s*"\.\/attention\/AttentionPanel"/);
-  expect(code).toMatch(/<AttentionPanel\b/);
+test("the shell has no cross-project Next", () => {
   /* docs/design/needs-you-options.md, option B: the walk that moved the
      operator from project to project is gone; only the N key walks, and only
      the project on screen. */

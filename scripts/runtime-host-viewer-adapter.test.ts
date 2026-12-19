@@ -6,14 +6,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { checkEnvironment } from "./gate-cache";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
 import { MCP_TOOL_NAMES, MCP_UPDATE_BRIDGE_TOOL_NAMES } from "../src/lib/mcp/server";
 import { UnixRuntimeHostClient } from "../src/lib/runtime/client";
-import { viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
+import { artifactKey, viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
 import { RuntimeHost } from "../src/runtime-host/host";
 import { RuntimeJournal } from "../src/runtime-host/journal";
+import { ViewerDeploymentCoordinator } from "../src/runtime-host/deployment";
+import { writeCollidingCommits } from "../src/lib/testing/collidingCommits.fixture";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
@@ -25,6 +28,7 @@ import { RuntimeHostFence } from "../src/runtime-host/runtimeHostFence";
 import { HostCommandViewerDeploymentAdapter } from "../src/runtime-host/deploymentAdapter";
 import { adapterFailureReason } from "../src/runtime-host/deploymentFailureReport";
 import { serveRuntimeHost } from "../src/runtime-host/socket";
+import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import {
   completeHotStatePreparation,
   HOT_STATE_BACKEND,
@@ -38,10 +42,15 @@ import {
 import { flowStateCollectionSeed } from "../src/lib/flows/store";
 import { pipelineStateCollectionSeeds } from "../src/lib/pipelines/store";
 import { workflowStateCollectionSeed } from "../src/lib/workflows/store";
-import { initializeStateCollections } from "../src/lib/state/sqliteStateStore";
+import { initializeStateCollections, readStateImport } from "../src/lib/state/sqliteStateStore";
+import { pipelineEvidenceSchemaReady } from "../src/lib/state/pipelineEvidenceIndex";
+import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
-import { candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
+import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
+import { RUNTIME_HOST_REHEARSAL_REPORT_PREFIX } from "../src/runtime-host/hostRehearsal";
+import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
+import { passingArtifact } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
 
 const root = path.resolve(import.meta.dir, "..");
 const adapter = path.join(root, "scripts", "runtime-host-viewer-adapter.ts");
@@ -50,7 +59,7 @@ afterEach(() => {
   for (const sandbox of mirrorSandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function canonicalAdapterFixture() {
+function canonicalAdapterFixture(trackedBranch = "main") {
   const sandbox = createGateSandbox();
   mirrorSandboxes.push(sandbox);
   const env = isolatedEnvironment(sandbox, checkEnvironment(process.env));
@@ -91,7 +100,7 @@ if [ "$1" = compose ]; then
 fi
 exit 0
 `, { mode: 0o700 });
-  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false) => {
+  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false, tracked = false) => {
     fs.writeFileSync(log, "");
     fs.rmSync(checkout, { force: true });
     const child = Bun.spawn([process.execPath, adapter, action], {
@@ -100,11 +109,12 @@ exit 0
         ...env, PATH: `${bin}:${env.PATH}`, GIT_ALLOW_PROTOCOL: allowTransport ? "file" : "",
         MIRROR_GIT_LOG: log, MIRROR_CHECKOUT: checkout,
         LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1", LLV_VIEWER_CANONICAL_REMOTE: source,
+        LLV_SELF_UPDATE_BRANCH: trackedBranch,
         LLV_VIEWER_PORT: "1", LLV_MCP_RUNTIME_ROOT: path.join(sandbox, "mcp-runtime"),
       },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
-    child.stdin.write(`${JSON.stringify({ revision: requested, deploymentId: "mirror-fixture" })}\n`);
+    child.stdin.write(`${JSON.stringify({ [tracked ? "trackedRevision" : "revision"]: requested, deploymentId: "mirror-fixture" })}\n`);
     child.stdin.end();
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { code, stdout, stderr, calls: fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean),
@@ -153,11 +163,83 @@ test("canonical mirror candidate fetches an absent commit before exact checkout"
   expect(result.calls.some(call => call.includes(" fetch "))).toBe(true);
 });
 
+test("tracked admission covers a full SHA while canonical rollback can still resolve the side branch", async () => {
+  const fixture = canonicalAdapterFixture();
+  fixture.git(fixture.source, "checkout", "-b", "side");
+  fixture.commit("side only");
+  const side = fixture.git(fixture.source, "rev-parse", "HEAD");
+  for (const length of [39, 40]) {
+    const refused = await fixture.invoke("resolve-revision", side.slice(0, length), true, true);
+    expect(refused.code, refused.stderr).toBe(0);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found on the tracked branch") });
+  }
+  const tracked = await fixture.invoke("resolve-revision", fixture.revision, true, true);
+  expect(JSON.parse(tracked.stdout)).toEqual({ revision: fixture.revision });
+  const rollback = await fixture.invoke("resolve-revision", side);
+  expect(JSON.parse(rollback.stdout)).toEqual({ revision: side });
+});
+
+test("adapter resolves prefixes only on the configured literal branch", async () => {
+  const branch = "release/canary+1";
+  const fixture = canonicalAdapterFixture(branch);
+  fixture.git(fixture.source, "branch", branch);
+  fixture.commit("main only");
+  const main = fixture.git(fixture.source, "rev-parse", "HEAD");
+  const onBranch = await fixture.invoke("resolve-revision", fixture.revision.slice(0, 9), true, true);
+  expect(onBranch.code, onBranch.stderr).toBe(0);
+  expect(JSON.parse(onBranch.stdout)).toEqual({ revision: fixture.revision });
+  const offBranch = await fixture.invoke("resolve-revision", main.slice(0, 9), true, true);
+  expect(offBranch.code, offBranch.stderr).toBe(0);
+  expect(JSON.parse(offBranch.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
+});
+
+test("managed admission resolves the hidden parent and refuses its collision in a depth-one mirror", async () => {
+  const { git, source, sandbox, mirror, invoke } = canonicalAdapterFixture();
+  const { parent, tip } = await writeCollidingCommits(path.join(sandbox, "objects"), (...args) => git(source, ...args));
+  const resetMirror = () => {
+    fs.rmSync(mirror, { recursive: true });
+    git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+    expect(git(mirror, "rev-list", "HEAD")).toBe(tip);
+  };
+  const commands = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+    if (action !== "resolve-revision" || typeof input.trackedRevision !== "string") throw new Error(`unexpected action ${action}`);
+    const result = await invoke(action, input.trackedRevision, true, true);
+    if (result.code !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout);
+  });
+  resetMirror();
+  const journal = new RuntimeJournal(path.join(sandbox, "runtime.sqlite"));
+  try {
+    const coordinator = new ViewerDeploymentCoordinator(journal, commands, { pid: 10, startIdentity: "10:1" });
+    await expect(coordinator.requestViewerDeployment({ trackedRevision: parent.slice(0, 7), idempotencyKey: "mirror-collision" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("several commits") });
+    expect(journal.listViewerDeployments().deployments).toEqual([]);
+    resetMirror();
+    expect(await commands.resolveRevision(parent.slice(0, 9), true)).toBe(parent);
+  } finally { journal.close(); }
+});
+
+test("an incomplete canonical upstream causes an operational prefix lookup failure", async () => {
+  const { git, source, sandbox, mirror, revision, invoke, commit } = canonicalAdapterFixture();
+  commit("next release");
+  const complete = path.join(sandbox, "complete");
+  fs.renameSync(source, complete);
+  git(sandbox, "clone", "--depth=1", pathToFileURL(complete).href, source);
+  fs.rmSync(mirror, { recursive: true });
+  git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+  const result = await invoke("resolve-revision", revision.slice(0, 9), true, true);
+  expect(result.code).toBe(1);
+  expect(result.calls.some(call => call.includes(" fetch ") && call.includes("--unshallow"))).toBe(true);
+  expect(result.stderr.trim()).not.toBe("");
+  expect(result.stdout.trim()).toBe("");
+  expect(result.calls.some(call => call.includes(" rev-list "))).toBe(false);
+});
+
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {
   const fixture = canonicalAdapterFixture();
   fixture.commit("next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");
-  for (const requested of [next, "origin/main", "refs/heads/main"]) {
+  for (const requested of [next, next.slice(0, 9), "origin/main", "refs/heads/main"]) {
     fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "update-ref", "refs/heads/main", fixture.revision);
     const result = await fixture.invoke("resolve-revision", requested, true);
     expect(result.code, result.stderr).toBe(0);
@@ -167,6 +249,9 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "fetch", "origin", "refs/tags/release:refs/tags/release");
   const tag = fixture.git(fixture.source, "rev-parse", "refs/tags/release");
+  const unknown = await fixture.invoke("resolve-revision", "d".repeat(9), true);
+  expect(unknown.code, unknown.stderr).toBe(0);
+  expect(JSON.parse(unknown.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
   const peeled = await fixture.invoke("resolve-revision", tag, true);
   expect(peeled.code, peeled.stderr).toBe(0);
   expect(JSON.parse(peeled.stdout)).toEqual({ revision: next });
@@ -176,7 +261,10 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   for (const action of ["resolve-revision", "build-candidate"] as const) {
     for (const requested of [fixture.tree, blob, absent, ...(action === "resolve-revision" ? ["HEAD", "--upload-pack=touch"] : [])]) {
       const result = await fixture.invoke(action, requested, true);
-      expect(result.code).toBe(1);
+      if (action === "resolve-revision" && [fixture.tree, blob, absent].includes(requested)) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found in the canonical repository") });
+      } else expect(result.code).toBe(1);
       expect(result.checkedOut).toBeNull();
       if (action === "resolve-revision" && (requested === "HEAD" || requested.startsWith("--"))) expect(result.calls).toEqual([]);
     }
@@ -392,6 +480,14 @@ const release = {
   image: "viewer:test",
   revision: "a".repeat(40),
 };
+
+test("a serving rehearsal baseline read error stays inconclusive and distinguishable from confirmed absence", async () => {
+  expect(await candidateRehearsalBaseline(null, async () => { throw new Error("unexpected read"); })).toEqual({ state: "none" });
+  expect(await candidateRehearsalBaseline(release, async () => false)).toEqual({ state: "read", previous: null });
+  expect(await candidateRehearsalBaseline(release, async () => true)).toEqual({ state: "read", previous: release });
+  expect(await candidateRehearsalBaseline(release, async () => { throw new Error("mirror unavailable"); }))
+    .toEqual({ state: "unavailable", detail: "mirror unavailable" });
+});
 
 async function currentRelease(options: { target: string; containerState?: "running" | "exited"; timeoutMs?: number }) {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-current-release-adapter-"));
@@ -651,6 +747,7 @@ test("issue 2220: a recovered DNS warning does not retry a permanent final Docke
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; printf 'services: {}\\n' > "$6/docker-compose.yml"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "prune" ]; then exit 0; fi
@@ -728,6 +825,7 @@ test("issue 2220: a final Docker DNS verdict starts the bounded build retry", as
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; printf 'services: {}\\n' > "$6/docker-compose.yml"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "prune" ]; then exit 0; fi
@@ -907,6 +1005,7 @@ async function runAction(options: {
 function initializeHotStateFixture(
   state: string,
   candidate: typeof release & { hotStateBackend: typeof HOT_STATE_BACKEND },
+  afterInitialize?: () => void,
 ): void {
   const previousState = process.env.LLV_STATE_DIR;
   const previousRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
@@ -920,6 +1019,7 @@ function initializeHotStateFixture(
       ...pipelineStateCollectionSeeds(),
       workflowStateCollectionSeed(),
     ]);
+    afterInitialize?.();
   } finally {
     if (previousState === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousState;
@@ -954,6 +1054,161 @@ test("promotion atomically publishes the matching MCP runtime with durable evide
     publishedAt: expect.any(String),
     durable: true,
   });
+});
+
+test.each(["missing-envelope", "container-image-mismatch"] as const)("artifact promotion refuses %s before switching", async fault => {
+  const candidate = { ...release, artifactEvidence: true, mcpRuntime: {
+    source: "managed" as const, revision: release.revision, releaseId: "candidate-release",
+    artifactDigest: "e".repeat(64), stagedAt: "2026-01-01T00:00:00.000Z",
+  } };
+  const containerId = "a".repeat(64);
+  const imageId = `sha256:${"b".repeat(64)}`;
+  const dockerScript = `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "image inspect" ]; then printf '%s %s %s\\n' '${imageId}' '${candidate.revision}' '${"c".repeat(40)}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then printf '{"Id":"${containerId}","Image":"%s"}\\n' '${fault === "container-image-mismatch" ? `sha256:${"d".repeat(64)}` : imageId}'; exit 0; fi
+exit 1
+`;
+  const result = await runAction({
+    action: "promote", input: { candidate }, dockerScript,
+    setupState: state => {
+      if (fault === "missing-envelope") return;
+      const directory = path.join(state, "deployments", "artifact-evidence");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, `${artifactKey(candidate.container)}.json`), JSON.stringify({
+        candidateImage: imageId, evidence: passingArtifact(),
+      }));
+    },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain(fault === "missing-envelope" ? "ENOENT" : "candidate container image does not match");
+  expect(result.target).toBeNull();
+  expect(result.dockerCalls.some(call => call.includes("image inspect"))).toBe(fault === "container-image-mismatch");
+});
+
+test("promotion recovers a legacy census and reopens its fixed obligations after publication", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), hotStateBackend: undefined, artifactEvidence: true };
+  const incumbent = { ...release, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+exit 1
+`;
+  const promote = () => runAction({ action: "promote", input: { candidate }, sandbox, preserveSandbox: true,
+    snapshots: [incumbent.container], dockerScript });
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { legacy: 4 }, fenced: false }));
+    fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(incumbent));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', ?, ?)").run("old", JSON.stringify({
+        claimEpoch: 8, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const first = await promote();
+    expect(first.code, first.stderr).toBe(0);
+    const saved = fs.readFileSync(`${evidence}.handoff.json`, "utf8");
+    expect(JSON.parse(saved)).toMatchObject({ predecessor: incumbent, fenced: true, census: { hosts: { legacy: 4 }, pendingMarkers: {} } });
+    expect(JSON.parse(saved).census.pendingMarkers).toEqual({});
+    const recovered = await promote();
+    expect(recovered.code, recovered.stderr).toBe(0);
+    expect(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).toBe(saved);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({
+      ...JSON.parse(saved), predecessor: { ...incumbent, hotStateBackend: HOT_STATE_BACKEND }, fenceEpoch: 17,
+    }));
+    const superseded = await promote();
+    expect(superseded.code).toBe(1);
+    expect(superseded.stderr).toContain("another promotion fence");
+    expect(superseded.authority).toEqual(recovered.authority);
+    expect(superseded.target).toEqual(recovered.target);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ ...JSON.parse(saved), census: { hosts: {} } }));
+    const refused = await promote();
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("saved host census is unreadable");
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
+});
+
+test.each(["recover", "supersede"] as const)("artifact promotion resumes only its restored SQLite checkpoint (%s)", async scenario => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), artifactEvidence: true };
+  const incumbent = { ...sqliteIncumbent, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+if [ "$1" = inspect ]; then echo running; exit 0; fi
+exit 1
+`;
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    const targetFile = path.join(state, "viewer-release.json");
+    fs.writeFileSync(targetFile, JSON.stringify(incumbent));
+    const checkpoint = { acknowledgedAt: "2026-01-01T00:00:00Z", revisions: { flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 } };
+    const fence = publishHotStateAuthority(state, "fencing", incumbent.revision, { checkpoint });
+    const census = { hosts: { incumbent: 7 }, pendingMarkers: { older: 3 } };
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { incumbent: 7 }, fenced: false }));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', 'older', ?)").run(JSON.stringify({
+        claimEpoch: 3, claimOwner: "unverifiable-claim", status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const promote = (options: Partial<Parameters<typeof runAction>[0]>) => runAction({
+      action: "promote", input: { candidate }, sandbox, preserveSandbox: true, snapshots: [incumbent.container], dockerScript, ...options,
+    });
+    const interrupted = await promote({ environment: { NODE_ENV: "test", LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY: "1" } });
+    expect(interrupted.code, interrupted.stderr).toBe(86);
+    expect(interrupted.releaseSwitchIntentExists).toBe(true);
+    expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8"))).toMatchObject({
+      census, fenced: true, fenceEpoch: fence.epoch,
+    });
+    expect(interrupted.target).toEqual(incumbent);
+    expect(interrupted.authority?.epoch).toBe(fence.epoch + 1);
+    if (scenario === "supersede") {
+      // Identical predecessor, checkpoint and E+2, without a restoration by this intent.
+      const superseding = publishHotStateAuthority(state, "fencing", incumbent.revision, { checkpoint });
+      const refused = await promote({});
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("unexpected hot-state authority");
+      expect(refused.authority).toEqual(superseding);
+      expect(refused.target).toEqual(incumbent);
+      expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).fenceEpoch).toBe(fence.epoch);
+      return;
+    }
+    const resumed = await promote({ environment: { LLV_INCUMBENT_HOT_STATE_RELEASE_TIMEOUT_MS: "0" }, observe: async (_, child) => {
+      const exited = child.exited.then(() => true);
+      while (JSON.parse(fs.readFileSync(targetFile, "utf8")).revision !== candidate.revision) {
+        if (await Promise.race([exited, Bun.sleep(5).then(() => false)])) return;
+      }
+      markHotStateActivationReady(state, readHotStateAuthority(state)!);
+    } });
+    expectAdapterSuccess(resumed);
+    expect(resumed.releaseSwitchIntentExists).toBe(false);
+    expect(resumed.target).toEqual(candidate);
+    expect(resumed.authority?.epoch).toBe(fence.epoch + 3);
+    expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8"))).toMatchObject({
+      census, fenced: true, fenceEpoch: fence.epoch + 2,
+    });
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
 });
 
 test("SQLite promotion waits for completed runtime activation", async () => {
@@ -1030,6 +1285,166 @@ function sqliteCandidate(revision: string, releaseId: string) {
     },
   };
 }
+
+function pipelineEvidenceTriggers(db: Database) {
+  return db.query<{ name: string; sql: string }, []>(
+    "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'pipeline_evidence_*' ORDER BY name",
+  ).all();
+}
+
+function installIncumbentEvidenceSchema(db: Database): void {
+  db.exec(`
+    DROP TRIGGER pipeline_evidence_insert;
+    DROP TRIGGER pipeline_evidence_update;
+    DROP TRIGGER pipeline_evidence_delete;
+    DROP TRIGGER pipeline_stage_authority_before_insert;
+    DROP TRIGGER pipeline_stage_authority_update;
+    DROP TABLE pipeline_stage_authority;
+    DROP TABLE pipeline_stage_authority_lane_scopes;
+  `);
+  db.exec(fs.readFileSync(path.join(root, "scripts/fixtures/pipeline-evidence-before-4553.sql"), "utf8"));
+}
+
+test.each(["before target publication", "through candidate activation"] as const)(
+  "promotion across the pipeline evidence schema change %s",
+  async (boundary) => {
+    const stopBeforeTarget = boundary === "before target publication";
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-older-evidence-promotion-"));
+    mirrorSandboxes.push(sandbox);
+    const incumbent = { ...sqliteIncumbent, revision: "c38535d43308f13c59e47b6f225e6e55e84beb72" };
+    const candidate = sqliteCandidate("6".repeat(40), "deploy-evidence-upgrade");
+    const owner = { pid: 2_147_483_647, startIdentity: null, bootEpoch: null };
+    expect(processIdentityStatus(owner)).toBe("dead");
+    const revisions = { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 };
+    let oldTriggers: ReturnType<typeof pipelineEvidenceTriggers>;
+    let newTriggers: ReturnType<typeof pipelineEvidenceTriggers>;
+
+    const assertCheckpoint = (state: string) => {
+      expect(readHotStateAuthority(state)).toMatchObject({
+        mode: "sqlite", releaseRevision: candidate.revision,
+        checkpoint: { acknowledgedAt: expect.any(String), revisions },
+      });
+      for (const filename of ["flows.json", "pipelines.json", "pipelines-archive.json", "workflows.json"]) {
+        expect(JSON.parse(fs.readFileSync(path.join(state, filename), "utf8"))).toMatchObject({ _sqliteRevision: 0 });
+      }
+      const database = path.join(state, "state.sqlite");
+      using db = new Database(database, { readonly: true });
+      expect(pipelineEvidenceTriggers(db)).toEqual(oldTriggers);
+      expect(db.query("SELECT collection FROM state_leases").all()).toEqual([]);
+      expect(readStateImport(database, "tasks")).toMatchObject({
+        mirrorRevision: expect.any(Number),
+        mirrorSha256: new Bun.CryptoHasher("sha256").update(fs.readFileSync(path.join(state, "tasks.json"))).digest("hex"),
+      });
+    };
+
+    const result = await runAction({
+      action: "promote",
+      input: { candidate },
+      sandbox,
+      preserveSandbox: true,
+      environment: {
+        LLV_HOT_STATE_ACTIVATION_TIMEOUT_MS: "8000",
+        LLV_HOT_STATE_ACTIVATION_POLL_MS: "5",
+        ...(stopBeforeTarget ? { NODE_ENV: "test", LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY: "1" } : {}),
+      },
+      setupState: (state) => {
+        const tasks = path.join(state, "tasks.json");
+        initializeHotStateFixture(state, incumbent, () => {
+          fs.writeFileSync(tasks, JSON.stringify({ tasks: [] }));
+          expect(importLegacyTasks(tasks)).toMatchObject({ state: "imported" });
+        });
+        expect(fs.statSync(tasks).isDirectory()).toBe(true);
+        publishHotStateAuthority(state, "sqlite", incumbent.revision, { activationOwner: owner });
+        for (const filename of ["flows.json", "pipelines.json", "pipelines-archive.json", "workflows.json"]) {
+          expect(fs.existsSync(path.join(state, filename))).toBe(false);
+        }
+        using db = new Database(path.join(state, "state.sqlite"));
+        newTriggers = pipelineEvidenceTriggers(db);
+        installIncumbentEvidenceSchema(db);
+        oldTriggers = pipelineEvidenceTriggers(db);
+        expect(oldTriggers).toHaveLength(3);
+        expect(oldTriggers).not.toEqual(newTriggers);
+        expect(pipelineEvidenceSchemaReady(db)).toBe(false);
+      },
+      observe: stopBeforeTarget ? undefined : async (state, child) => {
+        const targetFile = path.join(state, "viewer-release.json");
+        const exited = child.exited.then(() => true);
+        while (JSON.parse(fs.readFileSync(targetFile, "utf8")).revision !== candidate.revision) {
+          if (await Promise.race([exited, Bun.sleep(5).then(() => false)])) return;
+        }
+        assertCheckpoint(state);
+        const activation = Bun.spawn([process.execPath, "-e", `
+          import { openStateMutationActivation } from "./src/lib/state/stateMutationBarrier";
+          import { establishHotStateCutoverBoundary, initializeHotStateStoresAtStartup } from "./src/lib/viewerInstrumentation";
+          import { markHotStateActivationReady } from "./src/lib/state/hotStateAuthority";
+          import { viewerReleaseOwnsTraffic } from "./src/lib/viewerReleaseTraffic";
+          openStateMutationActivation();
+          const boundary = await establishHotStateCutoverBoundary(viewerReleaseOwnsTraffic);
+          const authority = await initializeHotStateStoresAtStartup(boundary);
+          markHotStateActivationReady(process.env.LLV_STATE_DIR!, authority!);
+        `], {
+          cwd: root,
+          env: { ...process.env, LLV_STATE_DIR: state, LLV_VIEWER_DEPLOY_TARGET: targetFile,
+            PORT: new URL(candidate.endpoint).port,
+            [HOT_STATE_RELEASE_REVISION_ENV]: candidate.revision },
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [code, stderr] = await Promise.all([activation.exited, new Response(activation.stderr).text()]);
+        expect(code, stderr).toBe(0);
+      },
+      dockerScript: liveIncumbentDocker,
+    });
+
+    if (stopBeforeTarget) {
+      expect(result.code, result.stderr).toBe(86);
+      expect(result.target).toEqual(incumbent);
+      assertCheckpoint(result.state);
+    } else {
+      expectAdapterSuccess(result);
+      expect(result.target).toEqual(candidate);
+      expect(result.authority?.activationReadyAt).toEqual(expect.any(String));
+      using db = new Database(path.join(result.state, "state.sqlite"), { readonly: true });
+      expect(pipelineEvidenceTriggers(db)).toEqual(newTriggers!);
+      expect(pipelineEvidenceSchemaReady(db)).toBe(true);
+    }
+  },
+  20_000,
+);
+
+test.each([
+  ["missing", "DELETE FROM state_collections WHERE collection = 'flows'"],
+  ["incompatible version", "UPDATE state_collections SET schema_version = 999 WHERE collection = 'flows'"],
+  ["incompatible migration", "UPDATE state_collections SET migration_id = 'other' WHERE collection = 'flows'"],
+])("promotion refuses a %s hot-state marker without acknowledging the fence", async (_fault, sql) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-incompatible-marker-"));
+  mirrorSandboxes.push(sandbox);
+  const result = await runAction({
+    action: "promote",
+    input: { candidate: sqliteCandidate("6".repeat(40), "deploy-invalid-marker") },
+    sandbox,
+    preserveSandbox: true,
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      using db = new Database(path.join(state, "state.sqlite"));
+      db.exec(sql!);
+    },
+    dockerScript: liveIncumbentDocker,
+  });
+
+  expect(result.code).toBe(1);
+  expect(adapterFailureReason(result.stderr)).toStartWith(
+    `hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
+      + "missing or incompatible flows SQLite marker during rollback checkpoint",
+  );
+  expect(adapterFailureReason(result.stderr)).toMatch(/origin=adapter-fallback collection=flows elapsed=\d+ms prior-bytes=unknown outcome=failed$/);
+  expect(result.target).toEqual(sqliteIncumbent);
+  expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: sqliteIncumbent.revision });
+  expect(result.authority?.checkpoint).toBeUndefined();
+  expect(fs.existsSync(path.join(result.state, "flows.json"))).toBe(false);
+  using db = new Database(path.join(result.state, "state.sqlite"), { readonly: true });
+  expect(db.query("SELECT collection FROM state_leases").all()).toEqual([]);
+});
 
 test("promote that never sees hot-state activation fails with a named reason", async () => {
   const candidate = sqliteCandidate("5".repeat(40), "deploy-1216-never");
@@ -1119,7 +1534,14 @@ test("hand-over budgets configured past the host deadline still expire inside it
   const result = await runAction({
     action: "promote",
     input: { candidate },
-    setupState: (state) => { initializeHotStateFixture(state, sqliteIncumbent); },
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      // Isolate the activation budget. This synthetic host allowance cannot
+      // fit a checkpoint worker plus its reap reserve.
+      publishHotStateAuthority(state, "fencing", sqliteIncumbent.revision, {
+        checkpoint: { acknowledgedAt: "2026-01-01T00:00:00Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+      });
+    },
     environment: {
       LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "3000",
       LLV_HOT_STATE_ACTIVATION_TIMEOUT_MS: "600000",
@@ -1138,6 +1560,28 @@ test("hand-over budgets configured past the host deadline still expire inside it
   expect(waited).not.toBeNull();
   expect(Number(waited![2])).toBeLessThanOrEqual(3);
 }, 30_000);
+
+test("a short host publication allowance refuses before launching a fallback checkpoint worker", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-clamped-checkpoint-"));
+  mirrorSandboxes.push(sandbox);
+  const result = await runAction({
+    action: "promote",
+    input: { candidate: sqliteCandidate("6".repeat(40), "deploy-clamped-checkpoint") },
+    setupState: (state) => { initializeHotStateFixture(state, sqliteIncumbent); },
+    environment: { LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "3000" },
+    dockerScript: liveIncumbentDocker,
+    sandbox,
+    preserveSandbox: true,
+  });
+
+  expect(result.code).toBe(1);
+  expect(adapterFailureReason(result.stderr)).toContain("hot-state checkpoint exhausted its quiescence deadline before launch");
+  expect(fs.existsSync(path.join(result.state, "helpers"))).toBe(false);
+  expect(result.releaseSwitchIntentExists).toBe(false);
+  expect(result.target).toEqual(sqliteIncumbent);
+  expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: sqliteIncumbent.revision });
+  expect(result.authority?.checkpoint).toBeUndefined();
+});
 
 test("promotion from SQLite to a legacy release checkpoints rollback mirrors first", async () => {
   const current = { ...release, hotStateBackend: HOT_STATE_BACKEND };
@@ -1169,6 +1613,78 @@ test("promotion from SQLite to a legacy release checkpoints rollback mirrors fir
     checkpoint: { revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
   });
 });
+
+test("fallback checkpoint reaps one worker past ten seconds and acknowledges its fence epoch", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-sized-checkpoint-"));
+  mirrorSandboxes.push(sandbox);
+  const preload = path.join(sandbox, "slow-checkpoint.ts");
+  const receipt = path.join(sandbox, "checkpoint-worker.jsonl");
+  const budgetFile = path.join(sandbox, "checkpoint-budget");
+  const releaseFile = path.join(sandbox, "release-checkpoint");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import path from "node:path";
+    const receipt = ${JSON.stringify(receipt)};
+    const releaseFile = ${JSON.stringify(releaseFile)};
+    if (process.argv[1]?.endsWith("/runtime-host-viewer-adapter.ts")) {
+      let clockMs = 0;
+      Object.defineProperty(performance, "now", { value: () => clockMs });
+      const schedule = globalThis.setTimeout;
+      globalThis.setTimeout = (expire, timeoutMs, ...args) => {
+        if (!new Error().stack?.includes("runDurabilityWorker")) return schedule(expire, timeoutMs, ...args);
+        fs.writeFileSync(${JSON.stringify(budgetFile)}, String(timeoutMs));
+        // Advance the fixture clock once the worker reaches its barrier.
+        // Only this timer fires from the simulated clock.
+        const timer = setInterval(() => {
+          if (!fs.existsSync(receipt + ".ready")) return;
+          clearInterval(timer);
+          clockMs = 11_000;
+          if (timeoutMs <= clockMs) expire(...args);
+          else fs.writeFileSync(releaseFile, "");
+        }, 5);
+        return timer;
+      };
+    }
+    if (process.argv[1]?.endsWith("/stateBackup.worker.ts")) {
+      const authority = JSON.parse(fs.readFileSync(path.join(process.env.LLV_STATE_DIR, "hot-state-authority.json"), "utf8"));
+      fs.appendFileSync(receipt, JSON.stringify({ pid: process.pid, mode: authority.mode, epoch: authority.epoch }) + "\\n");
+      fs.writeFileSync(receipt + ".ready", "");
+      while (!fs.existsSync(releaseFile)) await Bun.sleep(5);
+    }
+  `);
+  const candidate = { ...sqliteCandidate("3".repeat(40), "deploy-sized-checkpoint"), hotStateBackend: undefined };
+  const result = await runAction({
+    action: "promote",
+    input: { candidate },
+    sandbox,
+    preserveSandbox: true,
+    environment: { BUN_OPTIONS: `--preload=${preload}` },
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      for (const [file, bytes] of Object.entries({
+        "flows.json": 2_600_000, "pipelines.json": 11_900_000,
+        "pipelines-archive.json": 108_157_821, "workflows.json": 1_400,
+      })) {
+        const mirror = path.join(state, file);
+        fs.writeFileSync(mirror, "");
+        fs.truncateSync(mirror, bytes);
+      }
+    },
+    dockerScript: "#!/bin/sh\nexit 1\n",
+  });
+
+  const workers = fs.readFileSync(receipt, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  expect(workers).toEqual([{ pid: expect.any(Number), mode: "fencing", epoch: 2 }]);
+  expect(() => process.kill(workers[0].pid, 0)).toThrow("ESRCH");
+  expect(fs.readdirSync(path.join(result.state, "helpers"))).toEqual([]);
+  expectAdapterSuccess(result);
+  expect(fs.readFileSync(budgetFile, "utf8")).toBe("25000");
+  expect(result.target).toEqual(candidate);
+  expect(result.authority).toMatchObject({
+    mode: "legacy", epoch: workers[0].epoch + 1, releaseRevision: candidate.revision,
+    checkpoint: { revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+  });
+}, 40_000);
 
 /** A deployed package tree as the successor generation's own image carries it.
     `node_modules` is a symlink so staging copies the link, not 33k files. */
@@ -1363,7 +1879,7 @@ test("a failed first-boot MCP probe restores the old release target and retires 
   }
 }, 20_000);
 
-test("candidate build stages the matching MCP package and stable dispatcher", async () => {
+test.each(["legacy", "verified", "missing", "mismatch"] as const)("candidate build uses the established artifact policy (%s)", async (mode) => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-build-adapter-"));
   const state = path.join(sandbox, "state");
   const bin = path.join(sandbox, "bin");
@@ -1372,6 +1888,11 @@ test("candidate build stages the matching MCP package and stable dispatcher", as
   const runtimeHome = path.join(sandbox, "runtime-home");
   const dockerLog = path.join(sandbox, "docker.log");
   const revision = "7".repeat(40);
+  const tree = "8".repeat(40);
+  const artifact = passingArtifact();
+  artifact.artifact.revision = artifact.artifact.image.revisionLabel = revision;
+  artifact.artifact.tree = mode === "mismatch" ? "9".repeat(40) : tree;
+  const preload = path.join(sandbox, "fetch.ts");
   fs.mkdirSync(bin, { recursive: true });
   fs.mkdirSync(path.join(template, "bin"), { recursive: true });
   fs.writeFileSync(path.join(template, "bin", "mcp-server.mjs"), "process.stdout.write('dispatcher\\n');\n");
@@ -1401,10 +1922,31 @@ test("candidate build stages the matching MCP package and stable dispatcher", as
   if (fixtureInstall.exitCode !== 0) {
     throw new Error(new TextDecoder().decode(fixtureInstall.stderr));
   }
+  fs.writeFileSync(preload, `
+    globalThis.fetch = async (input) => {
+      const url = new URL(input);
+      if (url.host !== "api.github.com" || !url.pathname.startsWith("/repos/example/project/")) throw new Error("unexpected fixture URL");
+      if (url.pathname.endsWith("/check-runs")) return Response.json(${JSON.stringify({ check_runs: mode === "missing" ? [] : [{
+        id: 4, name: CANDIDATE_ARTIFACT_CHECK, app: { id: 15368 }, status: "completed", conclusion: "success", head_sha: revision,
+        external_id: candidateArtifactExternalId(artifact.producer), output: { text: JSON.stringify(artifact) },
+      }] })});
+      if (url.pathname.endsWith("/candidate-performance.yml/runs")) return Response.json({ workflow_runs: [] });
+      if (url.pathname.endsWith("/attempts/2")) return Response.json(${JSON.stringify({
+        id: artifact.producer.runId, run_attempt: artifact.producer.runAttempt, head_branch: "main", head_sha: revision,
+        path: artifact.producer.path, event: "push", status: "completed", conclusion: "success",
+      })});
+      throw new Error("unexpected fixture API route");
+    };
+  `);
   const git = path.join(bin, "git");
   fs.writeFileSync(git, `#!/bin/sh
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then
+  if [ "$FAKE_ARTIFACT_MODE" != "legacy" ]; then printf 'present\\n'; fi
+  exit 0
+fi
+if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ] && [ "\${5:-}" = "$FAKE_REVISION^{tree}" ]; then printf '%s\\n' "$FAKE_ARTIFACT_TREE"; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; cp -R "$FAKE_SOURCE_TEMPLATE/." "$6/"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
@@ -1422,15 +1964,21 @@ if [ "$1 $2" = "build --pull" ]; then exit 0; fi
 if [ "$1 $2" = "build --target" ]; then exit 0; fi
 if [ "$1 $2" = "container ls" ]; then exit 0; fi
 if [ "$1 $2" = "image rm" ]; then exit 0; fi
+if [ "$1 $2" = "image inspect" ]; then printf '%s %s %s\\n' "$FAKE_IMAGE_ID" "$FAKE_REVISION" "$FAKE_ARTIFACT_TREE"; exit 0; fi
 exit 1
 `, { mode: 0o755 });
-  const child = Bun.spawn([process.execPath, adapter, "build-candidate"], {
+  const child = Bun.spawn([process.execPath, "--preload", preload, adapter, "build-candidate"], {
     cwd: root,
     env: {
       ...process.env,
       HOME: runtimeHome,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       FAKE_COMPOSE: composeSnapshot(),
+      FAKE_ARTIFACT_MODE: mode,
+      FAKE_REVISION: revision,
+      FAKE_ARTIFACT_TREE: tree,
+      FAKE_IMAGE_ID: `sha256:${"a".repeat(64)}`,
+      LLV_VIEWER_CANONICAL_REMOTE: "https://github.com/example/project.git",
       FAKE_DOCKER_LOG: dockerLog,
       FAKE_SOURCE_TEMPLATE: template,
       LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1",
@@ -1450,9 +1998,16 @@ exit 1
   const stderr = await new Response(child.stderr).text();
   try {
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    if (mode === "missing" || mode === "mismatch") {
+      expect(fs.existsSync(dockerLog)).toBeFalse();
+      expect(JSON.parse(stdout)).toMatchObject({ buildRefused: expect.stringContaining(mode === "missing" ? "no artifact evidence" : "the candidate is") });
+      return;
+    }
     const candidate = JSON.parse(stdout) as {
+      artifactEvidence: boolean;
       mcpRuntime: { revision: string; releaseId: string; artifactDigest: string };
     };
+    expect(candidate.artifactEvidence).toBe(mode === "verified");
     const candidateReleaseId = candidate.mcpRuntime.releaseId;
     expect(typeof candidateReleaseId).toBe("string");
     expect(candidate.mcpRuntime).toMatchObject({
@@ -1469,7 +2024,11 @@ exit 1
       .find((line) => line.startsWith("build --pull"));
     expect(buildCall).toContain(`--build-arg LLV_RUNTIME_HOME=${runtimeHome}`);
     const gateCall = fs.readFileSync(dockerLog, "utf8").split("\n").find((line) => line.startsWith("build --target candidate-gate"));
-    expect(gateCall).toContain(`-t ${(JSON.parse(stdout) as { image: string }).image}-gate`);
+    if (mode === "legacy") expect(gateCall).toContain(`-t ${(JSON.parse(stdout) as { image: string }).image}-gate`);
+    else {
+      expect(gateCall).toBeUndefined();
+      expect(buildCall).toContain(`--label dev.live-log-viewer.tree=${tree}`);
+    }
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
@@ -1487,6 +2046,7 @@ test("issue 1045: a Compose key the running deployer cannot apply is refused bef
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "remote" ] || [ "\${3:-}" = "fetch" ] || [ "\${3:-}" = "cat-file" ]; then exit 0; fi
@@ -1699,6 +2259,183 @@ exit 1
   expect(evidence).not.toHaveProperty("containerLog");
 });
 
+const provisioningReceipt = {
+  workerEntry: ".next/server/provision-toolchain-worker.js",
+  runtime: "bun-container",
+  readyFrame: true,
+  graph: "a".repeat(64),
+};
+const provisioningLine = (fields = {}) => `provisioning-release ${JSON.stringify({ ...provisioningReceipt, ...fields })}`;
+const provisioningCases = [
+  { name: "nonzero exit", code: 23,
+    stdout: ["discarded stdout", ...Array(10).fill("earlier line"), provisioningLine(), `long stdout ${"x".repeat(2000)}`, "last stdout"].join("\n"),
+    stderr: ["discarded stderr", ...Array(10).fill("earlier line"), `long stderr ${"y".repeat(2000)}`,
+      `last stderr ${["registry-fixture", "invalid"].join(".")} ENOTFOUND cachebox getaddrinfo EAI_AGAIN privatehost /home/fixture owner/private cache /root/fixture owner/private cache`].join("\n"),
+    expected: ["exited with code 23", "stdout:", "stderr:", "long stdout", "last stdout", "long stderr", "last stderr", "ENOTFOUND [redacted-host]", "EAI_AGAIN [redacted-host]", "[redacted-path]"] },
+  { name: "timeout", stdout: "started receiving receipt", stderr: "still waiting",
+    expected: ["timed out after 100s", "stdout:", "started receiving receipt", "stderr:", "still waiting"] },
+  { name: "timeout exit zero without receipt", stdout: "descendant holds the output pipe", code: 0,
+    expected: ["timed out after 100s", "missing the provisioning-release report line"] },
+  { name: "timeout exit zero with valid receipt", stdout: provisioningLine(), code: 0, expected: [] },
+  { name: "missing report", stdout: "stdout without a receipt", stderr: provisioningLine(),
+    expected: ["missing the provisioning-release report line", "stdout without a receipt"] },
+  { name: "workerEntry mismatch", stdout: provisioningLine({ workerEntry: "wrong-worker.js" }),
+    expected: ['workerEntry expected ".next/server/provision-toolchain-worker.js", got "wrong-worker.js"'] },
+  { name: "runtime mismatch", stdout: `${provisioningLine()}\n${provisioningLine({ runtime: "bun-container " })}`,
+    expected: ['runtime expected "bun-container", got "bun-container "'] },
+  { name: "runtime mismatch preserves significant spaces", stdout: provisioningLine({ runtime: "bun  container" }),
+    expected: ['runtime expected "bun-container", got "bun  container"'] },
+  { name: "readyFrame mismatch", stdout: provisioningLine({ readyFrame: false }),
+    expected: ["readyFrame expected true, got false"] },
+  { name: "graph mismatch", stdout: provisioningLine({ graph: `bad digest ${"z".repeat(2000)}` }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got "bad digest'] },
+  { name: "structured graph mismatch", stdout: provisioningLine({ graph: { actual: "bad digest", nested: [1, true] } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"actual":"bad digest","nested":[1,true]}'] },
+  { name: "structured graph mismatch redacts path and preserves JSON", stdout: provisioningLine({ graph: { path: '/home/fixture owner/cache/quoted\\"name', extra: "  keep spaces  " } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"path":"[redacted-path]","extra":"  keep spaces  "}'] },
+  { name: "structured mismatch redacts DNS strings before JSON serialization", stdout: provisioningLine({ graph: { error: "getaddrinfo EAI_AGAIN privatehost" } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"error":"getaddrinfo EAI_AGAIN [redacted-host]"}'] },
+  { name: "invalid JSON", stdout: 'provisioning-release {"workerEntry":',
+    expected: ["invalid provisioning-release report", "JSON"] },
+  { name: "null report", stdout: "provisioning-release null",
+    expected: ["invalid provisioning-release report", "null"] },
+  { name: "command exception", expected: ["could not run", "fixture could not launch the command"] },
+  { name: "valid last report", stdout: `provisioning-release null\n${provisioningLine()}\nfinished`, expected: [] },
+] satisfies Array<{ name: string; stdout?: string; stderr?: string; code?: number; expected: string[] }>;
+
+test.each(provisioningCases)("candidate provisioning reports $name", async ({ name, stdout = "", stderr = "", code = 0, expected }) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provisioning-adapter-"));
+  mirrorSandboxes.push(sandbox);
+  const mcp = path.join(sandbox, "mcp");
+  fs.mkdirSync(path.join(mcp, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(mcp, "bin", "mcp-server.mjs"), `
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) continue;
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+        : method === "tools/list"
+          ? { tools: ["deployment_status", "board_snapshot"].map(name => ({ name, inputSchema: { type: "object" } })) }
+          : { content: [], structuredContent: { ok: true } };
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }
+  `);
+  const ready = path.join(sandbox, "timeout-ready");
+  const timeoutFired = path.join(sandbox, "timeout-fired");
+  const preload = path.join(sandbox, "provisioning-preload.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    if (process.argv[1]?.endsWith("/runtime-host-viewer-adapter.ts")) {
+      const fault = ${JSON.stringify(name)};
+      if (fault === "command exception") {
+        const spawn = Bun.spawn;
+        Bun.spawn = (argv, options) => {
+          if (Array.isArray(argv) && argv.at(-1) === "scripts/verify-provisioning-release.mjs") {
+            throw new Error("fixture could not launch the command");
+          }
+          return spawn(argv, options);
+        };
+      }
+      if (fault.startsWith("timeout")) {
+        const schedule = setTimeout;
+        globalThis.setTimeout = (expire, delay) => {
+          if (delay !== 100_000) return schedule(expire, delay);
+          const timer = setInterval(() => {
+            if (!fs.existsSync(${JSON.stringify(ready)})) return;
+            clearInterval(timer);
+            fs.writeFileSync(${JSON.stringify(timeoutFired)}, "fired");
+            expire();
+          }, 5);
+          return timer;
+        };
+      }
+    }
+  `);
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1")
+      return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
+    return new Response('<script src="/_next/static/app.js"></script>');
+  } });
+  const candidate = { ...release, endpoint: server.url.origin, artifactEvidence: true, mcpRuntime: {
+    source: "managed" as const, revision: release.revision, releaseId: "provisioning-fixture",
+    artifactDigest: "b".repeat(64), stagedAt: "2026-01-01T00:00:00Z",
+  } };
+  const count = { windowMs: 15_000, polls: 30, answered: 30, abandoned: 15 };
+  const hostReport = RUNTIME_HOST_REHEARSAL_REPORT_PREFIX + JSON.stringify({
+    checkedAt: "2026-01-01T00:00:00Z", runtime: "bun-container", ok: true,
+    succession: { predecessorReadyMs: 100, successorTookOverMs: 200, completed: true },
+    listener: count, socket: count,
+  });
+  const verifyCandidate = async (input: Record<string, unknown>) => {
+    const result = await runAction({
+      action: "verify-candidate", input, sandbox, preserveSandbox: true, snapshots: [candidate.container],
+      environment: { BUN_OPTIONS: `--preload=${preload}`, LLV_MCP_RUNTIME_ROOT: mcp,
+        FIXTURE_STDOUT: stdout, FIXTURE_STDERR: stderr, FIXTURE_READY: ready },
+      dockerScript: `#!/bin/sh
+set -eu
+if [ "$1 $2" = "container inspect" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+case "$*" in
+  *hostRehearsalRun.ts) printf '%s\\n' '${hostReport}' ;;
+  *verify-provisioning-release.mjs)
+    printf '%s\\n' "$FIXTURE_STDOUT"
+    printf '%s\\n' "$FIXTURE_STDERR" >&2
+    ${name === "timeout exit zero without receipt" || name === "timeout exit zero with valid receipt"
+    ? 'sleep 10 & : > "$FIXTURE_READY"; exit 0' : name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
+  *) exit 1 ;;
+esac
+`,
+    });
+    expectAdapterSuccess(result);
+    expect(result.stdout).not.toContain("cachebox");
+    expect(result.stdout).not.toContain("/home/fixture owner/private cache");
+    if (name.startsWith("timeout exit zero")) expect(fs.existsSync(timeoutFired)).toBe(true);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    if (expected.length === 0) {
+      const evidence = await verifyCandidate({ candidate });
+      expect(evidence).toMatchObject({
+        provisioning: { ok: true, workerEntry: provisioningReceipt.workerEntry, runtime: "bun-container", readyFrame: true },
+        detail: expect.stringContaining("the saved envelope is missing"),
+      });
+      return;
+    }
+    const adapter = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+      if (action === "resolve-revision") return { revision: candidate.revision };
+      if (action === "build-candidate") return candidate;
+      if (action === "start-candidate" || action === "retire") return null;
+      if (action === "verify-candidate") return verifyCandidate(input);
+      throw new Error(`unexpected action ${action}`);
+    });
+    const journalFile = path.join(sandbox, "runtime.sqlite");
+    const journal = new RuntimeJournal(journalFile);
+    let deploymentId: string;
+    try {
+      const coordinator = new ViewerDeploymentCoordinator(journal, adapter, { pid: 10, startIdentity: "10:1" }, { log: () => {} });
+      const receipt = await coordinator.requestViewerDeployment({ revision: candidate.revision, idempotencyKey: "provisioning-fixture" });
+      deploymentId = receipt.deploymentId;
+      await coordinator.waitForDeployment(deploymentId);
+    } finally { journal.close(); }
+    const reader = new RuntimeJournal(journalFile);
+    try {
+      const record = reader.viewerDeployment(deploymentId);
+      const detail = record?.error ?? "";
+      expect(record).toMatchObject({ phase: "failed", terminal: true, error: detail,
+        health: [{ ok: false, detail, localChecks: { readiness: { ok: false, detail } } }] });
+      if (name === "timeout exit zero without receipt")
+        expect(detail).toStartWith("candidate provisioning rehearsal: timed out after 100s |");
+      for (const fragment of expected) expect(detail).toContain(fragment);
+      expect(detail.length).toBeLessThan(1000);
+      for (const privateText of ["discarded stdout", "discarded stderr", "registry-fixture.invalid", "fixture owner", "cachebox", "privatehost", "/home/fixture owner", "/root/fixture owner"])
+        expect(detail).not.toContain(privateText);
+    } finally { reader.close(); }
+  } finally {
+    await server.stop(true);
+  }
+});
+
 test("rollback forensics reads the candidate's last 200 lines before retirement", async () => {
   const candidate = { ...release, container: "viewer-candidate" };
   const result = await runAction({
@@ -1723,7 +2460,7 @@ exit 1
   expect(lines.at(-1)).toBe("line-230");
 });
 
-test("rollback starts and health-checks the retained release before switching the stable target", async () => {
+test("rollback starts and health-checks the standby before publishing it", async () => {
   let probes = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -1733,7 +2470,7 @@ test("rollback starts and health-checks the retained release before switching th
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", releaseReady: true },
           { headers: { connection: "close" } },
         );
       }
@@ -1761,12 +2498,23 @@ test("rollback starts and health-checks the retained release before switching th
       action: "rollback",
       input: { previous, candidate: release, previousMcpRuntime },
       snapshots: [previous.container],
+      setupState: state => {
+        fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(release));
+        publishHotStateAuthority(state, "legacy", release.revision);
+      },
       dockerScript: `#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2" = "container inspect" ]; then exit 0; fi
-if [ "$1" = "inspect" ]; then printf 'running\n'; exit 0; fi
-if [ "$1" = "start" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then
+  grep -q '"container":"viewer-current"' "$LLV_STATE_DIR/viewer-release.json"
+  printf 'running\n'
+  exit 0
+fi
+if [ "$1" = "start" ]; then
+  grep -q '"container":"viewer-current"' "$LLV_STATE_DIR/viewer-release.json"
+  exit 0
+fi
 exit 1
 `,
     });
@@ -1786,6 +2534,180 @@ exit 1
   }
 });
 
+test.each([
+  "fresh", "failed-next", "failed-prepare", "failed-preload", "failed-bare", "outgoing-fenced",
+  "healthy-with-fence-log", "fence-log-with-503", "unrelated-500", "changed-fence-during-http",
+  "changed-fence", "changed-target", "changed-container", "changed-generation",
+  "changed-fence-during-inspect", "changed-target-during-reinspect", "changed-fence-during-restart", "logs-unavailable", "unverifiable",
+] as const)(
+  "rollback handles an incumbent with %s startup evidence", async (scenario) => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-fenced-incumbent-"));
+    mirrorSandboxes.push(sandbox);
+    const state = path.join(sandbox, "state");
+    const bootFile = path.join(state, "incumbent-boot.json");
+    const fixture = path.join(sandbox, "docker.fixture.ts");
+    const id = "b".repeat(64);
+    const bootFailure = "hot-state cutover cannot replace an active rollback fence";
+    const server = Bun.serve({ hostname: "127.0.0.2", port: 0, fetch(request) {
+      const boot = fs.existsSync(bootFile) ? JSON.parse(fs.readFileSync(bootFile, "utf8")) : null;
+      const pathname = new URL(request.url).pathname;
+      if (!boot?.ready && scenario !== "healthy-with-fence-log") {
+        if (scenario === "changed-fence-during-http" && pathname === "/" && readHotStateAuthority(state)?.mode === "sqlite") {
+          publishHotStateAuthority(state, "fencing", sqliteIncumbent.revision);
+        }
+        const status = scenario === "fence-log-with-503" ? 503 : 500;
+        return new Response(scenario === "unrelated-500" ? "Internal Server Error" : bootFailure, { status });
+      }
+      if (pathname === "/api/runtime/deployments/capabilities/v1") {
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
+      }
+      if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
+      return new Response('<script src="/_next/static/app.js"></script>');
+    } });
+    try {
+      const previous = { ...sqliteIncumbent, endpoint: server.url.origin };
+      const candidate = sqliteCandidate("3".repeat(40), "deploy-fenced-incumbent");
+      fs.writeFileSync(fixture, `
+        import fs from "node:fs";
+        const [action, subcommand, ...args] = process.argv.slice(2);
+        const state = process.env.LLV_STATE_DIR;
+        const file = state + "/incumbent-boot.json";
+        const authorityFile = state + "/hot-state-authority.json";
+        const targetFile = state + "/viewer-release.json";
+        const previous = ${JSON.stringify(previous)};
+        const id = ${JSON.stringify(id)};
+        const scenario = ${JSON.stringify(scenario)};
+        const failure = ${JSON.stringify(bootFailure)};
+        const authority = JSON.parse(fs.readFileSync(authorityFile, "utf8"));
+        const target = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+        const boot = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+        const generations = ["0001-01-01T00:00:00Z", "2026-01-01T00:00:00.000000001Z", "2026-01-01T00:00:00.000000002Z"];
+        const identity = { id, image: previous.image, revision: previous.revision, managed: "1",
+          status: boot ? "running" : "exited", startedAt: generations[boot?.number ?? 0] };
+        if (process.env.FAKE_DOCKER_LOG) fs.appendFileSync(process.env.FAKE_DOCKER_LOG, process.argv.slice(2).join(" ") + "\\n");
+        if (action === "seed" || action === "start" || action === "restart") {
+          if (action !== "seed") {
+            fs.appendFileSync(state + "/docker-start.jsonl", JSON.stringify({
+              action, container: [subcommand, ...args].at(-1), authority: authority.mode, epoch: authority.epoch,
+              revision: authority.releaseRevision, target: target.revision,
+            }) + "\\n");
+          }
+          if (action === "restart" && ![subcommand, ...args].includes(id)) process.exit(1);
+          if (action === "start" && boot) process.exit(0);
+          const ready = scenario === "outgoing-fenced" || (authority.mode === "sqlite"
+            && authority.releaseRevision === previous.revision && target.revision === previous.revision);
+          fs.writeFileSync(file, JSON.stringify({ ready, number: (boot?.number ?? 0) + 1 }));
+          if (scenario === "changed-fence-during-restart" && action === "restart") changeFence();
+        } else if (action === "container" && subcommand === "inspect") {
+          if (args[0] !== "--format") process.exit(0);
+          if (scenario === "unverifiable") { console.log("{}"); process.exit(0); }
+          if (scenario === "changed-fence-during-inspect") changeFence();
+          if (fs.existsSync(state + "/logs-read")) {
+            if (scenario === "changed-container") identity.id = "e".repeat(64);
+            if (scenario === "changed-generation") identity.startedAt = generations[2];
+            if (scenario === "changed-target-during-reinspect") changeTarget();
+          }
+          console.log(JSON.stringify(identity));
+        } else if (action === "inspect") {
+          console.log(identity.status);
+        } else if (action === "logs" || (action === "container" && subcommand === "logs")) {
+          const argv = [subcommand, ...args];
+          if (!argv.includes(id) || argv[argv.indexOf("--since") + 1] !== identity.startedAt) process.exit(1);
+          if (scenario === "logs-unavailable") process.exit(1);
+          fs.writeFileSync(state + "/logs-read", "");
+          if (scenario === "changed-fence") changeFence();
+          if (scenario === "changed-target") changeTarget();
+          if (!boot?.ready) {
+            const wrapped = "Error: An error occurred while loading instrumentation hook: " + failure;
+            const line = {
+              "failed-prepare": "Failed to prepare server " + wrapped,
+              "failed-preload": "⨯ Failed to preload entries: " + wrapped,
+              "failed-bare": failure,
+              "unrelated-500": "Error: unrelated startup failure",
+            }[scenario] ?? wrapped;
+            console.error(line + "\\n    at async registerInstrumentation (instrumentation-globals.external.js:143:27)");
+          }
+        } else process.exit(1);
+        function changeFence() {
+          fs.writeFileSync(authorityFile, JSON.stringify({ ...authority, mode: "fencing", epoch: authority.epoch + 1 }));
+        }
+        function changeTarget() {
+          fs.writeFileSync(targetFile, JSON.stringify({ ...target, container: "other-viewer" }));
+        }
+      `);
+      const options = {
+        action: "rollback" as const,
+        input: { previous, candidate, previousMcpRuntime: {
+          source: "legacy", revision: previous.revision, releaseId: null, artifactDigest: "a".repeat(64), stagedAt: null,
+        } },
+        sandbox, preserveSandbox: true,
+        snapshots: [previous.container],
+        environment: { LLV_ROLLBACK_READINESS_TIMEOUT_MS: "1500" },
+        dockerScript: `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`,
+      };
+      const alreadyFailed = scenario !== "fresh" && scenario !== "outgoing-fenced";
+      const result = await runAction({ ...options, setupState: (directory) => {
+        const outgoing = scenario === "outgoing-fenced" ? candidate : previous;
+        initializeHotStateFixture(directory, outgoing);
+        publishHotStateAuthority(directory, "fencing", outgoing.revision, {
+          checkpoint: { acknowledgedAt: "2026-01-01T00:00:01Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+        });
+        if (alreadyFailed) {
+          const seeded = Bun.spawnSync([process.execPath, fixture, "seed"], {
+            env: { LLV_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe",
+          });
+          expect(seeded.exitCode).toBe(0);
+          expect(JSON.parse(fs.readFileSync(bootFile, "utf8"))).toEqual({ ready: false, number: 1 });
+        }
+      } });
+      const dockerStartFile = path.join(state, "docker-start.jsonl");
+      if (scenario === "healthy-with-fence-log") {
+        expectAdapterSuccess(result);
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+        const replay = await runAction(options);
+        expectAdapterSuccess(replay);
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+      } else if (scenario === "fresh" || scenario.startsWith("failed-") || scenario === "outgoing-fenced") {
+        expectAdapterSuccess(result);
+        const expected = scenario === "outgoing-fenced" ? {
+          action: "start", container: id,
+          authority: "fencing", epoch: 2, revision: candidate.revision, target: candidate.revision,
+        } : {
+          action: alreadyFailed ? "restart" : "start", container: id,
+          authority: "sqlite", epoch: 3, revision: previous.revision, target: previous.revision,
+        };
+        const starts = () => fs.readFileSync(dockerStartFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        expect(starts()).toEqual([expected]);
+        const replay = await runAction(options);
+        expectAdapterSuccess(replay);
+        expect(starts()).toEqual([expected]);
+      } else if (scenario === "fence-log-with-503" || scenario === "unrelated-500") {
+        expect(result.code).toBe(1);
+        expect(adapterFailureReason(result.stderr)).toContain(scenario === "fence-log-with-503" ? "HTTP 503" : "HTTP 500");
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+      } else {
+        expect(result.code).toBe(1);
+        expect(adapterFailureReason(result.stderr)).toContain(
+          scenario.startsWith("changed-fence") ? "rollback authority changed"
+            : scenario.startsWith("changed-target") ? "rollback target changed"
+              : "rollback incumbent identity",
+        );
+        if (scenario === "changed-fence-during-restart") {
+          expect(JSON.parse(fs.readFileSync(dockerStartFile, "utf8"))).toEqual({
+            action: "restart", container: id, authority: "sqlite", epoch: 3,
+            revision: previous.revision, target: previous.revision,
+          });
+          expect(result.dockerCalls.some(call => call.startsWith("inspect "))).toBe(false);
+        } else {
+          expect(fs.existsSync(dockerStartFile)).toBe(false);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  }, 15_000,
+);
+
 test("rollback checkpoints hot state before publishing a legacy target", async () => {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -1794,7 +2716,7 @@ test("rollback checkpoints hot state before publishing a legacy target", async (
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { headers: { connection: "close" } },
         );
       }
@@ -1849,6 +2771,80 @@ exit 1
   }
 });
 
+test("rollback completes an unacknowledged incumbent fence before serving that release", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-retained-fence-recovery-"));
+  mirrorSandboxes.push(sandbox);
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") {
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" }, { headers: { connection: "close" } });
+      }
+      if (new URL(request.url).pathname === "/_next/static/app.js") return new Response("self.__viewer=true", { headers: { connection: "close" } });
+      return new Response('<script src="/_next/static/app.js"></script>', { headers: { connection: "close", "content-type": "text/html" } });
+    },
+  });
+  const previous = { ...release, revision: "6".repeat(40), container: "viewer-retained-fence", image: "viewer:retained-fence",
+    endpoint: `http://127.0.0.1:${server.port}`, hotStateBackend: HOT_STATE_BACKEND };
+  const candidate = { ...release, revision: "7".repeat(40), container: "viewer-failed-candidate", image: "viewer:failed-candidate",
+    hotStateBackend: HOT_STATE_BACKEND };
+  const previousMcpRuntime = { source: "legacy" as const, revision: previous.revision, releaseId: null,
+    artifactDigest: "6".repeat(64), stagedAt: null };
+  try {
+    const first = await runAction({
+      action: "rollback", input: { previous, candidate, previousMcpRuntime }, snapshots: [previous.container], sandbox, preserveSandbox: true,
+      setupState: state => {
+        initializeHotStateFixture(state, previous);
+        let authority = readHotStateAuthority(state)!;
+        authority = publishHotStateAuthority(state, "sqlite", previous.revision, {
+          expectedCurrent: authority, activationReadyAt: "2026-01-01T00:00:00.000Z",
+          activationOwner: { pid: 2_147_483_647, startIdentity: "retired-owner", bootEpoch: "retired-boot" },
+        });
+        publishHotStateAuthority(state, "fencing", previous.revision, {
+          expectedCurrent: authority, retirementOwner: captureProcessIdentity(process.pid),
+        });
+        fs.mkdirSync(path.join(state, "flows.json"));
+      },
+      dockerScript: `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  printf '%s\\n' '${JSON.stringify({ id: "6".repeat(64), image: previous.image, revision: previous.revision, managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" })}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+if [ "$1" = "logs" ]; then exit 0; fi
+exit 1
+`,
+    });
+    expect(first.code).toBe(1);
+    expect(adapterFailureReason(first.stderr)).toContain("collection=flows");
+    expect(first.target).toEqual(previous);
+    expect(first.authority).toMatchObject({ mode: "fencing", releaseRevision: previous.revision });
+    expect(first.authority?.checkpoint).toBeUndefined();
+    expect(fs.statSync(path.join(first.state, "flows.json")).isDirectory()).toBe(true);
+    fs.rmSync(path.join(first.state, "flows.json"), { recursive: true, force: true });
+    const result = await runAction({
+      action: "rollback", input: { previous, candidate, previousMcpRuntime }, snapshots: [previous.container],
+      sandbox, preserveSandbox: true,
+      dockerScript: `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  printf '%s\\n' '${JSON.stringify({ id: "6".repeat(64), image: previous.image, revision: previous.revision, managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" })}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+if [ "$1" = "logs" ]; then exit 0; fi
+exit 1
+`,
+    });
+    expect(result.code, `${result.stderr}\n${result.dockerCalls.join("\n")}`).toBe(0);
+    expect(result.target).toEqual(previous);
+    expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: previous.revision, checkpoint: { acknowledgedAt: expect.any(String) } });
+  } finally { server.stop(true); }
+}, 90_000);
+
 test("rollback publishes destination authority before changing the stable target", async () => {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -1856,7 +2852,7 @@ test("rollback publishes destination authority before changing the stable target
     fetch(request) {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
-        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
       }
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { "content-type": "text/html" } });
@@ -1911,7 +2907,7 @@ test("rollback resumes after a crash between destination authority and target pu
     fetch(request) {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
-        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
       }
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { "content-type": "text/html" } });
@@ -1974,7 +2970,7 @@ test("SQLite rollback recovers an interrupted promotion before health and keeps 
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { status: previousWriterReady() ? 200 : 503 },
         );
       }
@@ -2019,7 +3015,16 @@ test("SQLite rollback recovers an interrupted promotion before health and keeps 
   previousWriterReady = () => writerReady(previous.revision);
   const dockerScript = `#!/bin/sh
 set -eu
-if [ "$1 $2" = "container inspect" ]; then exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then
+  if [ "$3" = "--format" ]; then
+    printf '%s\n' '${JSON.stringify({
+      id: "2".repeat(64), image: previous.image, revision: previous.revision, managed: "1", status: "running",
+      startedAt: "2026-01-01T00:00:00Z",
+    })}'
+  fi
+  exit 0
+fi
+if [ "$1" = "logs" ]; then exit 0; fi
 if [ "$1" = "inspect" ]; then printf 'running\n'; exit 0; fi
 if [ "$1" = "start" ]; then exit 0; fi
 exit 1
@@ -2058,6 +3063,22 @@ exit 1
     expect(writerReady(previous.revision)).toBe(false);
     expect(writerReady(candidate.revision)).toBe(false);
 
+    const handoffPath = path.join(crashed.state, "deployments", "artifact-evidence", `${artifactKey(candidate.container)}.handoff.json`);
+    fs.mkdirSync(path.dirname(handoffPath), { recursive: true });
+    const intent = JSON.parse(fs.readFileSync(path.join(crashed.state, "viewer-release-switch-intent.json"), "utf8"));
+    const handoff = fs.existsSync(handoffPath) ? JSON.parse(fs.readFileSync(handoffPath, "utf8")) : {
+      revision: candidate.revision, predecessor: previous, census: { hosts: {}, pendingMarkers: {} }, fenced: true,
+      fenceEpoch: intent.previousAuthority.epoch,
+    };
+    handoff.fenced = true;
+    handoff.fenceEpoch = intent.previousAuthority.epoch;
+    handoff.predecessor = previous;
+    handoff.census ??= { hosts: {}, pendingMarkers: {} };
+    handoff.census.pendingMarkers ??= {};
+    handoff.census.pendingMarkers["codex:recovered-witness"] = 4;
+    handoff.markerSources = { markers: { "codex:recovered-witness": {} } };
+    fs.writeFileSync(handoffPath, JSON.stringify(handoff));
+
     expect(previousWriterReady()).toBe(false);
     const recovered = await runAction({
       action: "rollback",
@@ -2075,6 +3096,9 @@ exit 1
       activationReadyAt: originalAuthority!.activationReadyAt,
       releaseReadyAt: originalAuthority!.releaseReadyAt,
     });
+    const recoveredHandoff = JSON.parse(fs.readFileSync(handoffPath, "utf8"));
+    expect(recoveredHandoff.markerSources.markers).toHaveProperty("codex:recovered-witness");
+    expect(recoveredHandoff.fenceEpoch).toBe(intent.previousAuthority.epoch);
     expect(previousWriterReady()).toBe(true);
     expect(writerReady(candidate.revision)).toBe(false);
   } finally {
@@ -2091,7 +3115,7 @@ test("rollback retains the SQLite target when mirror checkpointing fails", async
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { headers: { connection: "close" } },
         );
       }
@@ -2138,9 +3162,9 @@ exit 1
     expect(result.code).toBe(1);
     // The recorded refusal names the checkpoint and the worker's own cause.
     expect(adapterFailureReason(result.stderr)).toStartWith(`hot-state fence checkpoint for release ${candidate.revision.slice(0, 12)} failed: `);
-    expect(adapterFailureReason(result.stderr)).toContain("flows.json");
+    expect(adapterFailureReason(result.stderr)).toContain("collection=flows");
     expect(result.target).toEqual(candidate);
-    expect(result.authority).toMatchObject({ mode: "fencing", releaseRevision: candidate.revision });
+    expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: candidate.revision });
     expect(result.authority?.checkpoint).toBeUndefined();
   } finally {
     server.stop(true);
@@ -2321,7 +3345,7 @@ for (const legacyGuard of [false, true]) {
   let nativeIdentity: ReturnType<typeof captureProcessIdentity> | null = null;
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-docker-rollback-"));
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
     if (new URL(request.url).pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
     return new Response('<script src="/_next/static/app.js"></script>');
   } });
@@ -2471,8 +3495,9 @@ exec '${process.execPath}' '${adapter}' "$1"
     holder.exec("BEGIN IMMEDIATE");
     const refusal = await host.promote(sqliteCandidate("3".repeat(40), "deploy-refusal"))
       .then(() => "promoted", (error: Error) => error.message);
-    expect(refusal).toBe(`hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
-      + "the backup worker ran past 10000 ms and was stopped");
+    expect(refusal).toStartWith(`hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
+      + "the backup worker ran past 25000 ms and was stopped");
+    expect(refusal).toMatch(/origin=adapter-fallback collection=flows elapsed=\d+ms prior-bytes=unknown outcome=timeout$/);
   } finally {
     holder.close();
   }
@@ -2482,32 +3507,50 @@ exec '${process.execPath}' '${adapter}' "$1"
 /* Rollback readiness against a previous release that is restarting. */
 async function rollbackAgainst(options: {
   healthyAfterRounds: number;
+  releaseReady?: boolean;
+  servingActivationReady?: boolean;
   dockerScript?: string;
   environment?: Record<string, string>;
 }) {
   let rounds = 0;
+  const candidate = sqliteCandidate("b".repeat(40), "deploy-rollback-source");
+  let startingAuthority: ReturnType<typeof readHotStateAuthority>;
+  let stateDirectory: string;
+  let changedDuringProbe = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
+      if (!hotStateSqliteWriterReady(stateDirectory, { [HOT_STATE_RELEASE_REVISION_ENV]: candidate.revision })
+        || readHotStateAuthority(stateDirectory)?.epoch !== startingAuthority?.epoch
+        || JSON.parse(fs.readFileSync(path.join(stateDirectory, "viewer-release.json"), "utf8")).mcpRuntime?.revision !== candidate.revision) {
+        changedDuringProbe = true;
+      }
       const pathname = new URL(request.url).pathname;
       const capability = pathname === "/api/runtime/deployments/capabilities/v1";
       if (capability) rounds += 1;
       const headers = { connection: "close" };
       if (rounds <= options.healthyAfterRounds) return new Response("Internal Server Error", { status: 500, headers });
-      if (capability) return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" }, { headers });
+      if (capability) return Response.json({ capability: "viewer-deployments", version: 1,
+        registryBackendMode: "sqlite", releaseReady: options.releaseReady ?? true,
+        servingActivationReady: options.servingActivationReady ?? true }, { headers });
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true", { headers });
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { ...headers, "content-type": "text/html" } });
     },
   });
   const previous = { ...release, container: "viewer-restarting", image: "viewer:restarting", endpoint: `http://127.0.0.1:${server.port}` };
   try {
-    return await runAction({
+    const result = await runAction({
       action: "rollback",
-      input: { previous, candidate: release, previousMcpRuntime: {
+      input: { previous, candidate, previousMcpRuntime: {
         source: "legacy", revision: "8".repeat(40), releaseId: null, artifactDigest: "8".repeat(64), stagedAt: null,
       } },
       snapshots: [previous.container],
+      setupState: state => {
+        initializeHotStateFixture(state, candidate);
+        stateDirectory = state;
+        startingAuthority = readHotStateAuthority(state);
+      },
       environment: options.environment,
       dockerScript: options.dockerScript ?? `#!/bin/sh
 if [ "$1 $2" = "container inspect" ]; then exit 0; fi
@@ -2516,6 +3559,7 @@ if [ "$1" = "start" ]; then exit 0; fi
 exit 1
 `,
     });
+    return { ...result, candidate, startingAuthority: startingAuthority!, rounds, changedDuringProbe };
   } finally {
     server.stop(true);
   }
@@ -2543,7 +3587,7 @@ exit 1
   expect(result.dockerCalls.filter((call) => call === "look").length).toBeGreaterThanOrEqual(4);
 }, 30_000);
 
-test("rollback of a release that never answers fails inside its budget and names what it saw", async () => {
+test("rollback of an unhealthy standby preserves traffic, MCP and writer authority", async () => {
   const result = await rollbackAgainst({
     healthyAfterRounds: Number.MAX_SAFE_INTEGER,
     environment: { LLV_ROLLBACK_READINESS_TIMEOUT_MS: "1500" },
@@ -2551,4 +3595,27 @@ test("rollback of a release that never answers fails inside its budget and names
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("candidate readiness timed out");
   expect(result.stderr).toContain("HTTP 500");
+  expect(result.rounds).toBeGreaterThan(0);
+  expect(result.changedDuringProbe).toBe(false);
+  // The target carries both stable traffic and the managed MCP publication.
+  expect(result.target).toEqual(result.candidate);
+  expect(result.authority).toEqual(result.startingAuthority);
+  expect(result.releaseSwitchIntentExists).toBe(false);
+}, 30_000);
+
+test("rollback refuses a standby whose serving activation is incomplete", async () => {
+  const result = await rollbackAgainst({
+    healthyAfterRounds: 0,
+    // A passive port can report releaseReady=true; only serving activation
+    // proves the stateful startup ran before rollback publication.
+    releaseReady: true,
+    servingActivationReady: false,
+    environment: { LLV_ROLLBACK_READINESS_TIMEOUT_MS: "1500" },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("serving activation is incomplete");
+  expect(result.changedDuringProbe).toBe(false);
+  expect(result.target).toEqual(result.candidate);
+  expect(result.authority).toEqual(result.startingAuthority);
+  expect(result.releaseSwitchIntentExists).toBe(false);
 }, 30_000);

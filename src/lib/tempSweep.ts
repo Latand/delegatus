@@ -18,6 +18,9 @@ import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
 import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
+import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathHold, skippedProtectedReason, type ProtectedPathHold } from "@/lib/maintenance/protectedPaths";
 
 /**
  * The bounded sweeper for temp directories Delegatus left behind (#1957).
@@ -209,6 +212,8 @@ export type ScannedProcess = {
   namespace: string | null;
   /** Carries the structured-host stamp: an agent Delegatus started. */
   stamped: boolean;
+  /** Its working directory, as procfs or the platform reported it. Checkout
+   * discovery reads only this field, never a position in {@link paths}. */
   cwd?: string;
   /** Paths it is using: cwd, open files, and the directories named by {@link IN_USE_ENV}. */
   paths: string[];
@@ -218,9 +223,8 @@ export type ScannedProcess = {
   /** Identities of the files it has mapped. */
   mapped?: string[];
   /** Set for a process of this user whose `/proc` links refuse inspection, to
-   * the kernel's name for it. Only its command line is known: `paths` and
-   * `references` come from that alone, it has no `cwd` (so `paths[0]` is no
-   * working directory), and what it works in or holds open cannot be seen. */
+   * the kernel's name for it. Known paths are retained. When even its
+   * namespace is unreadable only its command line is known. */
   uninspectable?: string;
 };
 
@@ -243,7 +247,7 @@ export const UNINSPECTABLE_DAEMONS: ReadonlySet<string> = new Set([
 function uninspectableProcess(base: string, pid: number): ScannedProcess | null {
   const read = (file: string) => { try { return fs.readFileSync(path.join(base, file), "utf8"); } catch { return ""; } };
   try { if (fs.statSync(base).uid !== process.getuid?.()) return null; }
-  catch { return null; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; }
   // The state letter follows the parenthesised name, which may itself hold parentheses.
   const stat = read("stat");
   if (/^[ZXx]/.test(stat.slice(stat.lastIndexOf(")") + 1).trimStart())) return null;
@@ -256,10 +260,11 @@ export function processPathWithinLimits(file: string): boolean {
   return Buffer.byteLength(file) < 4096 && file.split(path.sep).every(name => Buffer.byteLength(name) <= 255);
 }
 
-function readLink(file: string): string | null {
+function readLink(file: string, failed?: (error: unknown) => void): string | null {
   try {
     return fs.readlinkSync(file);
-  } catch {
+  } catch (error) {
+    failed?.(error);
     return null;
   }
 }
@@ -288,23 +293,30 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
     try { namespace = fs.readlinkSync(path.join(base, "ns", "mnt")); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      const refused = code === "EACCES" || code === "EPERM" ? uninspectableProcess(base, Number(name)) : null;
+      const refused = code === "ENOENT" || code === "ESRCH" ? null : uninspectableProcess(base, Number(name));
       if (refused) processes.push(refused);
       continue;
     }
     const paths = new Set<string>();
-    const cwd = readLink(path.join(base, "cwd"));
+    let incomplete = false;
+    const link = (relative: string) => readLink(path.join(base, relative), error => {
+      // An fd can close between readdir and readlink. A refused link may
+      // still be the process's only reference to a candidate.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH") incomplete = true;
+    });
+    const cwd = link("cwd");
     if (cwd) paths.add(cwd);
     try {
       for (const fd of fs.readdirSync(path.join(base, "fd"))) {
-        const target = readLink(path.join(base, "fd", fd));
+        const target = link(path.join("fd", fd));
         if (target?.startsWith("/")) paths.add(target);
       }
     } catch {
-      /* Exited mid-scan, or not ours. */
+      incomplete = true;
     }
-    for (const link of ["exe", "root"]) {
-      const target = readLink(path.join(base, link));
+    for (const name of ["exe", "root"]) {
+      const target = link(name);
       if (target?.startsWith("/") && target !== "/") paths.add(target);
     }
     const references: string[] = [];
@@ -323,7 +335,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
         const identity = mappedFileIdentity(line);
         if (identity) mapped.add(identity);
       }
-    } catch { /* A process can exit during inspection. */ }
+    } catch { incomplete = true; }
     let stamped = false;
     try {
       for (const pair of fs.readFileSync(path.join(base, "environ"), "utf8").split("\0")) {
@@ -335,9 +347,11 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
         else if ((IN_USE_ENV as readonly string[]).includes(key) && pair.length > equals + 1) paths.add(pair.slice(equals + 1));
       }
     } catch {
-      /* Exited mid-scan, or not ours. */
+      incomplete = true;
     }
-    processes.push({ pid: Number(name), namespace, stamped, ...(cwd ? { cwd } : {}), paths: [...paths], references, procDirectory: base, mapped: [...mapped] });
+    const refused = incomplete ? uninspectableProcess(base, Number(name)) : null;
+    processes.push({ pid: Number(name), namespace, stamped, ...(cwd ? { cwd } : {}), paths: [...paths], references, procDirectory: base,
+      mapped: [...mapped], ...(refused && { uninspectable: refused.uninspectable }) });
   }
   return { ownNamespace: readLink(path.join(procRoot, "self", "ns", "mnt")), processes };
   });
@@ -683,15 +697,27 @@ export type TempSweepReport = {
   /** `ledger` counts roots the attempt ledger owns and retires; this sweep
       skips them without a walk, so their bytes are the ledger's to report.
       Absent in reports written before it was separated from `inUse`. */
-  kept: { young: number; inUse: number; worktree: number; deferred: number; ledger?: number };
+  kept: { young: number; inUse: number; worktree: number; deferred: number; ledger?: number;
+    /** Candidates the protected-path list holds; absent in older reports. */
+    protected?: number };
   /** Allocations retained under each guard; absent in older report versions. */
   keptBytes?: TempSweepReport["kept"];
   /** The reason specific directories remain protected. */
-  held?: { path: string; via: string; reason: TreeHold | ReferenceHold | "pinned" | "attempt-owner-unlisted" | "shared-access"; bytes: number }[];
+  held?: { path: string; via: string; reason: TreeHold | ReferenceHold | "pinned" | "attempt-owner-unlisted" | "shared-access" | "skipped-protected"; bytes: number;
+    /** For `skipped-protected`: the protected entry and its reason. */
+    detail?: string }[];
+  /** The deletion plan this pass recorded before deleting: its ledger and run. */
+  plan?: { pass: string; run: string };
   /** The prefix-independent pass over `/tmp` and `/var/tmp`; absent when it is off. */
   stray?: { maxAgeHours: number; removed: number; removedBytes: number; agentLedger: number; deferred: number };
   errors: string[];
+  /** The pass stopped at a safe boundary and left the rest for a later one. */
+  paused?: true;
 };
+
+/** The walk reached a checkpoint that asked it to stop. Thrown between
+ * candidates and inside read-only walks, never inside a removal. */
+class TempSweepPaused extends Error {}
 
 export type TempSweepOptions = {
   maxAgeMs: number;
@@ -721,6 +747,8 @@ export type TempSweepOptions = {
   maxRemovals?: number;
   /** Exact roots registered by an attempt; never broadened to siblings. */
   onlyDirectories?: readonly string[];
+  /** The deletion plan of the calling pass; the temp sweep records its own. */
+  plan?: DeletionPlan;
   /** Re-read durable attempt authority after asynchronous measurements. */
   eligible?: (directory: string) => Promise<boolean>;
   /** Whether the attempt ledger lists this root. A root that carries the
@@ -737,6 +765,8 @@ export type TempSweepOptions = {
   /** Recovered roots keep their original journal until expired authority admits replay. */
   keepRefusedTrash?: boolean;
   measure?: (directory: string) => Promise<number>;
+  /** True once the pass should stop, such as under memory pressure. */
+  checkpoint?: () => boolean;
   /** Consider directories of any name in `/tmp` and `/var/tmp` on the stray
       proof. `provenance` is the durable agent ledger; a row whose inode
       matches orders that tree first and names it in the removal journal. */
@@ -744,7 +774,7 @@ export type TempSweepOptions = {
 };
 
 export type TreeHold = "git-checkout" | "unreadable-tree" | "entry-limit" | "mount-boundary" | "changed-during-inspection" | "evidence" | "socket";
-export type TreeInspection = { newestMs: number; entries: number; hold: TreeHold | null };
+export type TreeInspection = { newestMs: number; entries: number; hold: TreeHold | null; interrupted?: true };
 
 /** Read mount boundaries in the namespace that owns the path. Failure holds the candidate. */
 export function mountPointsUnder(directory: string, via = "", read = (file: string) => fs.readFileSync(file, "utf8")): string[] {
@@ -772,6 +802,9 @@ export function inspectTree(directory: string, options: {
   /** Hold a tree holding a Unix socket: a listener keeps its socket open as a
       descriptor that names no path, and its file's times never move. */
   sockets?: boolean;
+  /** Lets a sliced caller stop a recursive audit without treating its partial
+   * tree as evidence for retention or deletion. */
+  checkpoint?: () => boolean;
   stat?: (file: string) => fs.Stats;
 } = {}): TreeInspection {
   const result: TreeInspection = { newestMs: 0, entries: 0, hold: null };
@@ -782,6 +815,7 @@ export function inspectTree(directory: string, options: {
       || options.mounts?.length) return { ...result, hold: "mount-boundary" };
     const pending = [directory];
     while (pending.length) {
+      if (options.checkpoint?.()) return { ...result, interrupted: true };
       const current = pending.pop()!;
       const own = stat(current);
       if (++result.entries > (options.limit ?? TREE_INSPECTION_ENTRY_LIMIT)) return { ...result, hold: "entry-limit" };
@@ -805,7 +839,10 @@ export function inspectTree(directory: string, options: {
         if (options.git !== "linked" && names.includes("objects") && ["HEAD", "config", "refs"].some(name => names.includes(name)))
           return { ...result, hold: "git-checkout" };
       }
-      for (const name of names) pending.push(path.join(current, name));
+      for (let index = 0; index < names.length; index++) {
+        if (index % 256 === 0 && options.checkpoint?.()) return { ...result, interrupted: true };
+        pending.push(path.join(current, names[index]!));
+      }
     }
   } catch (error) {
     result.hold = (error as NodeJS.ErrnoException).code === "ENOENT" ? "changed-during-inspection" : "unreadable-tree";
@@ -834,6 +871,8 @@ export async function removeTreeViaTrash(directory: string, options: {
   idleRequiredMs?: number;
   cleaner?: import("@/lib/cleaner/diskJournal").CleanerAuditBinding;
 }): Promise<boolean> {
+  // Shared last fence: no pass deletes what the protected-path list holds.
+  if (protectedPathHold(directory)) return false;
   const trash = path.join(path.dirname(directory), `.delegatus-trash-${path.basename(directory)}-${randomUUID()}`);
   const original = fs.lstatSync(directory);
   if (!original.isDirectory() || original.isSymbolicLink()) return false;
@@ -900,6 +939,8 @@ export async function finishTreeTrash(journal: string, held: (trash: string) => 
   remove?: (trash: string, mutationStarted: () => void) => Promise<void>, validate?: (trash: string) => boolean, allowDisposable = false, dispatch?: (trash: string) => boolean, keepRefusedTrash = false): Promise<boolean> {
   const row = JSON.parse(fs.readFileSync(journal, "utf8")) as { directory: string; trash: string; uid: number; identity: string; snapshot?: TreeSnapshot; disposable?: boolean; cleaner?: unknown };
   const trashPath = journaledTrash(journal, row);
+  // Shared last fence: a protected original keeps its quarantined tree.
+  if (typeof row.directory === "string" && protectedPathHold(row.directory) || protectedPathHold(trashPath)) return false;
   const matches = () => row.snapshot ? matchesSnapshot(trashPath, row.snapshot) : allowDisposable && row.disposable === true;
   if (path.dirname(row.directory) !== path.dirname(row.trash)
     || !path.basename(row.trash).startsWith(`.delegatus-trash-${path.basename(row.directory)}-`)) return false;
@@ -989,7 +1030,8 @@ export function matchesSnapshot(directory: string, snapshot: TreeSnapshot): bool
 }
 
 /** Allocated bytes under a directory, without following symlinks; a lower bound past the entry limit. */
-async function measureBytes(directory: string, seen = new Set<string>(), includeRoot = false, excluded: readonly string[] = [], linkedFiles?: Set<string>): Promise<number> {
+async function measureBytes(directory: string, seen = new Set<string>(), includeRoot = false, excluded: readonly string[] = [], linkedFiles?: Set<string>,
+  checkpoint?: () => boolean): Promise<number> {
   let bytes = 0;
   const excludedDirectories = new Set<string>();
   const excludedPaths: string[] = [];
@@ -1015,6 +1057,7 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
   let visited = 0;
   const pending = [directory];
   while (pending.length > 0 && visited < MEASURE_ENTRY_LIMIT) {
+    if (checkpoint?.()) throw new TempSweepPaused();
     const current = pending.pop()!;
     let entries: fs.Dir;
     try {
@@ -1026,6 +1069,7 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
       for await (const entry of entries) {
         if (visited >= MEASURE_ENTRY_LIMIT) break;
         visited += 1;
+        if (visited % 256 === 0 && checkpoint?.()) throw new TempSweepPaused();
         const child = path.join(current, entry.name);
         try {
           const stat = await fs.promises.lstat(child);
@@ -1039,9 +1083,40 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
           /* Gone mid-walk. */
         }
       }
-    } catch { /* Iteration can fail after opendir succeeds (Bun EACCES). Keep the measured lower bound. */ }
+    } catch (error) {
+      if (error instanceof TempSweepPaused) throw error;
+      /* Iteration can fail after opendir succeeds (Bun EACCES). Keep the measured lower bound. */
+    }
   }
   return bytes;
+}
+
+/** One bounded walk per physical checkout, which also covers namespace
+ * aliases. Each walk keeps its own visited set and drops it afterwards: only
+ * the checkout roots and the hard-linked identities outlive it. A shared set
+ * of every inode across hundreds of retained checkouts outgrew the sweep
+ * helper's 768 MiB cap. Returns how many checkouts were walked. */
+export async function seedRetainedLinks(roots: readonly Pick<TempSweepRoot, "via" | "anchor" | "path">[], checkouts: readonly string[],
+  measure: (directory: string, seen: Set<string>, includeRoot: boolean, excluded: readonly string[], linkedFiles: Set<string>) => Promise<number>,
+  linked: Set<string>, stillVisible: (root: Pick<TempSweepRoot, "via" | "anchor" | "path">) => boolean = () => true): Promise<number> {
+  const walkedRoots = new Set<string>();
+  let walked = 0;
+  for (const root of roots) {
+    for (const checkout of checkouts) {
+      let identity: string;
+      try {
+        const stat = fs.statSync(root.via + checkout);
+        identity = `${stat.dev}:${stat.ino}`;
+      } catch { continue; }
+      if (walkedRoots.has(identity)) continue;
+      walkedRoots.add(identity);
+      const links = new Set<string>();
+      await measure(root.via + checkout, new Set<string>(), false, [], links);
+      walked++;
+      if (stillVisible(root)) for (const link of links) linked.add(link);
+    }
+  }
+  return walked;
 }
 
 /** Bounded allocation observation for the attempt ledger. */
@@ -1147,6 +1222,24 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     held: [],
     errors: [],
   };
+  const plan = options.plan ?? new DeletionPlan("temp-sweep", { mode: options.mode ?? "on", now: options.now });
+  report.plan = { pass: plan.pass, run: plan.run };
+  /** A namespace view is checked both as reached and as its own path. */
+  const protectedHold = (root: TempSweepRoot, candidate: string): ProtectedPathHold | null =>
+    plan.hold(root.via + candidate) ?? (root.via ? plan.hold(candidate) : null);
+  const keepProtected = (root: TempSweepRoot, candidate: string, hold: ProtectedPathHold, bytes = 0) => {
+    report.kept.protected = (report.kept.protected ?? 0) + 1;
+    report.keptBytes!.protected = (report.keptBytes!.protected ?? 0) + bytes;
+    report.held!.push({ path: candidate, via: root.via, reason: "skipped-protected", detail: skippedProtectedReason(hold), bytes });
+  };
+  /** The recorded plan and the protected list, read again at the removal edge. */
+  const removalRefused = (root: TempSweepRoot, candidate: string, bytes: number) => {
+    const hold = protectedHold(root, candidate);
+    if (hold) { keepProtected(root, candidate, hold, bytes); return true; }
+    if (plan.allows(root.via + candidate)) return false;
+    report.errors.push(`${candidate}: absent from the recorded deletion plan; kept`);
+    return true;
+  };
   const strayRootSafety = new Map<TempSweepRoot, boolean>();
   /** A stray root must be the directory itself, with no link at it or at any
       parent, so a removal can never land behind a redirected parent. */
@@ -1166,17 +1259,23 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   };
   const maxAgeFor = (root: TempSweepRoot, candidate: string) => strayCandidate(root, path.basename(candidate))
     ? options.stray!.maxAgeMs : options.maxAgeMs;
+  const pauseHere = () => { if (options.checkpoint?.()) throw new TempSweepPaused(); };
   const inspect = (reachable: string, root: TempSweepRoot, candidate: string, afterQuarantine = false) => {
     const stray = strayCandidate(root, path.basename(candidate));
+    let inspection: TreeInspection;
     // Agents keep evidence under their evidence directory; a stray tree's
     // media files (a dependency's icons, a scratch screenshot) are not that.
-    try { return (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
+    try { inspection = (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
       mounts: (options.mountPoints ?? mountPointsUnder)(candidate, root.via), ignoreRootCtime: afterQuarantine,
-      preserveEvidence: !options.disposable && !stray, ...(stray ? { sockets: true } : {}) }); }
+      preserveEvidence: !options.disposable && !stray, ...(stray ? { sockets: true } : {}),
+      // A quarantined tree is mid-removal: its inspection runs to the end.
+      ...(afterQuarantine || !options.checkpoint ? {} : { checkpoint: options.checkpoint }) }); }
     catch (error) {
       report.errors.push(`${candidate}: inspection failed: ${String(error)}`);
       return { newestMs: 0, entries: 0, hold: "unreadable-tree" as const };
     }
+    if (inspection.interrupted) throw new TempSweepPaused();
+    return inspection;
   };
   /* Every reference check resolves each scanned path's links, and a process
      table holds tens of thousands of them (mapped libraries, environment
@@ -1369,10 +1468,11 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     : path.join(root.via + root.path, `.delegatus-sweep-${randomUUID()}.json`);
   const seenCandidates = new Set<string>();
   const seenAllocations = new Set<string>();
-  const measure: typeof measureBytes = async (...args) => {
-    try { return await rawMeasure(...args); }
+  const measure: typeof measureBytes = async (directory, seen, includeRoot, excluded, linkedFiles) => {
+    try { return await rawMeasure(directory, seen, includeRoot, excluded, linkedFiles, options.checkpoint); }
     catch (error) {
-      report.errors.push(`${args[0]}: allocation observation failed: ${String(error)}`);
+      if (error instanceof TempSweepPaused) throw error;
+      report.errors.push(`${directory}: allocation observation failed: ${String(error)}`);
       return 0;
     }
   };
@@ -1383,7 +1483,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   const ledgerRow = (root: TempSweepRoot, name: string, identity: string) => options.stray?.provenance?.find(row =>
     row.root === root.path && row.name === name && row.identity === identity
     && (row.namespace ?? null) === (root.anchor?.namespace ?? scan.ownNamespace ?? null));
+  const walk = async () => {
   for (const root of roots) {
+    pauseHere();
     if (!namespaceStill(root.anchor, procRoot)) {
       report.errors.push(`${root.path} (via ${root.via}): namespace is unavailable; skipped`);
       continue;
@@ -1401,6 +1503,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     for (const name of names.filter(name => name.startsWith(".delegatus-sweep-") && name.endsWith(".json"))) {
       if (options.mode === "dry-run") continue;
       try {
+        pauseHere();
         const journal = path.join(root.via + root.path, name);
         if (options.onlyDirectories && !fs.existsSync(journal)) continue;
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
@@ -1413,6 +1516,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         const owner = detachedOwner(root, path.basename(candidate));
         const removalBegan = owner === "gate" && !!row.snapshot?.entries?.[GATE_ALLOCATION_FILE];
         const quarantine = journaledTrash(journal, row);
+        const replayHold = protectedHold(root, candidate);
+        if (replayHold) { keepProtected(root, candidate, replayHold); continue; }
+        plan.admit([root.via + candidate, quarantine]);
+        if (!plan.allows(quarantine)) continue;
         const left = fs.existsSync(quarantine);
         // Resolve a native remover's post-journal claim before eligibility;
         // the original journal path can be empty while the partial tree lives
@@ -1438,7 +1545,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           if (stray) { report.stray!.removed++; report.stray!.removedBytes += bytes; replayed.stray++; }
           else replayed.owned++;
         }
-      } catch (error) { report.errors.push(String(error)); }
+      } catch (error) {
+        if (error instanceof TempSweepPaused) throw error;
+        report.errors.push(String(error));
+      }
     }
     for (const name of names.sort()) {
       const stray = !isOwnedTempName(name) && !detachedOwner(root, name) && strayCandidate(root, name);
@@ -1454,18 +1564,13 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       candidates.push({ root, candidate, modified, stray, ...(ledger ? { ledger } : {}) });
     }
   }
+  // The plan: every candidate this pass may delete, recorded before the first
+  // removal. What the protected-path list holds is recorded and set aside.
+  const planned = plan.admit(candidates.map(({ root, candidate }) => root.via + candidate));
   // Retained checkouts own their shared file allocations. Seed only hard-link
   // identities; enclosing temp trees still own the checkout directory blocks.
-  // One bounded walk per physical checkout also covers namespace aliases.
-  const seenAccounted = new Set<string>();
-  for (const root of candidates.length ? roots : []) {
-    if (!namespaceStill(root.anchor, procRoot)) continue;
-    for (const checkout of accounted) {
-      const links = new Set<string>();
-      await measure(root.via + checkout, seenAccounted, false, [], links);
-      if (namespaceStill(root.anchor, procRoot)) for (const identity of links) seenAllocations.add(identity);
-    }
-  }
+  if (candidates.length) await seedRetainedLinks(roots.filter(root => namespaceStill(root.anchor, procRoot)), accounted, measure, seenAllocations,
+    root => namespaceStill(root.anchor, procRoot));
   // Nested owned roots receive their own allocations before a parent walk.
   // Strays come after owned names; among strays, trees an agent was recorded
   // using come first, then the oldest.
@@ -1473,6 +1578,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     || Number(a.stray) - Number(b.stray) || Number(!a.ledger) - Number(!b.ledger)
     || a.modified - b.modified || a.candidate.localeCompare(b.candidate))) {
     try {
+      pauseHere();
+      const protectedCandidate = planned.held.get(path.resolve(root.via + candidate)) ?? protectedHold(root, candidate);
+      if (protectedCandidate) { keepProtected(root, candidate, protectedCandidate); continue; }
       if (!namespaceStill(root.anchor, procRoot)) {
         report.errors.push(`${root.path} (via ${root.via}): namespace changed before inspection; skipped`);
         continue;
@@ -1640,6 +1748,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           continue;
         }
         if (options.eligible && !await options.eligible(reachable)) { await keep("inUse", bytes); continue; }
+        // The last boundary: a removal that begins runs to its end.
+        pauseHere();
+        if (removalRefused(root, candidate, bytes)) continue;
         if (options.mode !== "dry-run" && !await removeTreeViaTrash(reachable, {
           journal: trashJournal(root, candidate), remove: options.remove, disposable: options.disposable,
           ...(options.idleRequiredMs ? { idleRequiredMs: options.idleRequiredMs } : {}),
@@ -1666,11 +1777,19 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         report.removed.push(removal);
         report.removedBytes += bytes;
       } catch (error) {
+        if (error instanceof TempSweepPaused) throw error;
         report.errors.push(`${reachable}: ${(error as Error).message}`);
       }
     } catch (error) {
+      if (error instanceof TempSweepPaused) throw error;
       report.errors.push(`${candidate}: inspection failed: ${String(error)}`);
     }
+  }
+  };
+  try { await walk(); }
+  catch (error) {
+    if (!(error instanceof TempSweepPaused)) throw error;
+    report.paused = true;
   }
   return report;
 }
@@ -1706,6 +1825,18 @@ const JOURNAL_FILE = () => statePath("temp-sweep-journal.ndjson");
 function readTempSweepReport(): TempSweepReport | null {
   try { return JSON.parse(fs.readFileSync(REPORT_FILE(), "utf8")) as TempSweepReport; }
   catch { return null; }
+}
+
+/** The minute attempt worker writes its own counters and time, independently
+ * of the stray sweep. Older reports may predate these counters. */
+export function attemptTempSweepStatus(): { at: string; removed: number; held: number; deferred: number } | null {
+  try {
+    const { at, stageScratch } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    if (typeof at === "string" && Number.isFinite(Date.parse(at)) && stageScratch
+      && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
+      return { at, removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
+  } catch { /* A missing or unreadable report has no counts for the wake. */ }
+  return null;
 }
 
 /** Operator summary for the existing resources surface. Held directories
@@ -1748,11 +1879,31 @@ function megabytes(bytes: number): string {
   return `${(bytes / 1_048_576).toFixed(1)} MB`;
 }
 
+/* The helper runs this sweep under a 768 MiB cap. Loading every lane whole
+   (285 MiB for 437 lanes on a production install) left too little of it for
+   the walk, and reading the registry once for every candidate kept another
+   copy in flight. Lanes are read as retention facts, and each source is read again
+   only after its store changed: the change stamp is taken before the read, so
+   a write during the read shows at the next question. */
 async function cleanupWorktrees() {
-  const [{ loadPipelinesForList }, { readWorktreeSweepReport, conversationCwdStatus, liveOrWaitingConversationCwds }, { agentRegistry }] = await Promise.all([
+  const [{ laneRetentionFacts, pipelineChangeSource }, { readWorktreeSweepReport, conversationCwdStatus, liveOrWaitingConversationCwds }, { agentRegistry }] = await Promise.all([
     import("@/lib/pipelines/store"), import("@/lib/pipelines/worktreeSweep"), import("@/lib/agent/registry"),
   ]);
-  const snapshot = () => agentRegistry().worktreeProtectionSnapshot();
+  let protection: { stamp: string; read: ReturnType<ReturnType<typeof agentRegistry>["worktreeProtectionSnapshot"]> } | null = null;
+  const snapshot = () => {
+    const registry = agentRegistry(), stamp = registry.worktreeProtectionStamp();
+    if (stamp !== null && protection?.stamp === stamp) return protection.read;
+    const read = registry.worktreeProtectionSnapshot();
+    protection = stamp === null ? null : { stamp, read };
+    return read;
+  };
+  let lanes: { revision: number; worktrees: string[] } | null = null;
+  const laneWorktrees = () => {
+    const revision = pipelineChangeSource().revision();
+    if (lanes?.revision !== revision) lanes = { revision, worktrees: laneRetentionFacts()
+      .map(lane => lane.worktreeDir).filter((dir): dir is string => !!dir) };
+    return lanes.worktrees;
+  };
   return {
     conversationCwds: () => liveOrWaitingConversationCwds(snapshot()),
     conversationProtection: () => {
@@ -1760,8 +1911,8 @@ async function cleanupWorktrees() {
       const { held, deferred } = conversationCwdStatus(snapshot(), undefined, undefined, ended);
       return { held: [...held, ...deferred], ended };
     },
-    worktrees: loadPipelinesForList().map(pipeline => pipeline.worktreeDir).filter((dir): dir is string => !!dir),
-    currentWorktrees: () => loadPipelinesForList().map(pipeline => pipeline.worktreeDir).filter((dir): dir is string => !!dir),
+    worktrees: laneWorktrees(),
+    currentWorktrees: laneWorktrees,
     accountedWorktrees: (readWorktreeSweepReport()?.kept ?? []).map(row => row.path),
   };
 }
@@ -1780,7 +1931,7 @@ async function sweepFilesResponseResultFiles(mode: "on" | "dry-run", now?: () =>
   }
 }
 
-type TempSweepPorts = Pick<TempSweepOptions, "roots" | "scan" | "now" | "inspect" | "mountPoints" | "containerMounts">;
+type TempSweepPorts = Pick<TempSweepOptions, "roots" | "scan" | "now" | "inspect" | "mountPoints" | "containerMounts" | "checkpoint">;
 
 /** The production sweep: threshold from the environment, worktrees from the pipelines store. */
 export async function runTempSweepInHelper(env: NodeJS.ProcessEnv = process.env, ports: TempSweepPorts = {}): Promise<TempSweepReport | null> {
@@ -1827,7 +1978,7 @@ export async function runTempSweepInHelper(env: NodeJS.ProcessEnv = process.env,
   recordTempSweep(report);
   const { young, inUse, worktree, deferred, ledger = 0 } = report.kept;
   console.log(
-    `[temp sweep] removed ${report.removed.length} stale director${report.removed.length === 1 ? "y" : "ies"} (${megabytes(report.removedBytes)});`
+    `[temp sweep]${report.paused ? " paused;" : ""} removed ${report.removed.length} stale director${report.removed.length === 1 ? "y" : "ies"} (${megabytes(report.removedBytes)});`
     + ` kept ${young} young, ${inUse} in use, ${worktree} worktree, ${deferred} deferred, ${ledger} owned by the attempt ledger;`
     + ` ${(report.held ?? []).filter(hold => hold.reason === "attempt-owner-unlisted").length} attempt root(s) outside the ledger; ${report.errors.length} error(s)`
     + (report.stray ? `; strays: removed ${report.stray.removed} (${megabytes(report.stray.removedBytes)}, ${report.stray.agentLedger} recorded agent trees), ${report.stray.deferred} deferred` : ""),
@@ -1866,11 +2017,15 @@ export function startTempSweep(ports: {
   const arm = (delayMs: number) => {
     const timer = schedule(() => {
       running = true;
+      let deferred = false;
       void withViewerOperation("temp.sweep", sweep)
-        .catch((error) => console.error("[temp sweep] failed", error instanceof Error ? error.message : String(error)))
+        .catch((error) => {
+          if (error instanceof SweepWalkDeferred) deferred = true;
+          else console.error("[temp sweep] failed", error instanceof Error ? error.message : String(error));
+        })
         .finally(() => {
           running = false;
-          if (sweepHost.__llvTempSweepTimer === timer) arm(ports.intervalMs ?? TEMP_SWEEP_INTERVAL_MS);
+          if (sweepHost.__llvTempSweepTimer === timer) arm(deferred ? 60_000 : ports.intervalMs ?? TEMP_SWEEP_INTERVAL_MS);
         });
     }, delayMs);
     timer.unref?.();

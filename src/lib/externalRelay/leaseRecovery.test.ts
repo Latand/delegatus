@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { runClaimedRequest, advertisedSlots, runningCount } from "./runner";
 import { sweepExternalRelayOrphans } from "./poller";
 import { readRunLedger, updateRelayStore } from "./store";
@@ -87,7 +87,7 @@ test("lease heartbeat advances while the runner event loop is synchronously bloc
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
     done = runClaimedRequest(paired, request, undefined, { timeoutMs: 15_000, ownerPorts: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_lease_stall" } }),
-      observe: async () => { if (!ownerDone) await heldOwner; return { state: "ended", finalText: "Ready" }; },
+      observe: async () => { if (!ownerDone) await heldOwner; return { state: "ended", finalText: relayReply("Ready") }; },
       stop: async () => { throw new Error("settled owner work must not be stopped"); }, pollMs: 5,
     } });
     const first = await nextFrame();
@@ -143,7 +143,7 @@ test("accepted completion retries a refused capacity marker and sweep finishes c
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
   const completion = runClaimedRequest(paired, request, undefined, { ownerPorts: {
     launch: async () => ({ status: 202, body: { conversationId: "conversation_marker_retry" } }),
-    observe: async () => ({ state: "ended", finalText: "Accepted" }),
+    observe: async () => ({ state: "ended", finalText: relayReply("Accepted") }),
     stop: async () => { throw new Error("settled owner work must not be stopped"); }, pollMs: 1,
   } }).then(value => ({ value }), error => ({ error }));
   try {

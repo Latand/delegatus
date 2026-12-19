@@ -52,11 +52,30 @@ test("revision readiness reaches its handler through the perimeter with an unenc
 
 const originalToken = process.env.LLV_TOKEN;
 const originalPublicHost = process.env.LLV_PUBLIC_HOST;
+const originalAllowedHosts = process.env.DELEGATUS_ALLOWED_HOSTS;
 afterEach(() => {
   if (originalPublicHost === undefined) delete process.env.LLV_PUBLIC_HOST;
   else process.env.LLV_PUBLIC_HOST = originalPublicHost;
   if (originalToken === undefined) delete process.env.LLV_TOKEN;
   else process.env.LLV_TOKEN = originalToken;
+  if (originalAllowedHosts === undefined) delete process.env.DELEGATUS_ALLOWED_HOSTS;
+  else process.env.DELEGATUS_ALLOWED_HOSTS = originalAllowedHosts;
+});
+
+test("the proxy rejects cross-origin writes on configured Hosts before every mutation handler", () => {
+  process.env.LLV_TOKEN = "fixture";
+  process.env.DELEGATUS_ALLOWED_HOSTS = "board-a.example.test board-b.example.test";
+  const make = (method: string, origin: string) => new NextRequest("https://board-b.example.test/api/tasks", {
+    method, headers: { host: "board-b.example.test", authorization: ["Bearer", process.env.LLV_TOKEN!].join(" "), origin },
+  });
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    expect(proxy(make(method, "https://board-a.example.test")).status).toBe(403);
+    expect(proxy(make(method, "https://board-b.example.test")).headers.get("x-middleware-next")).toBe("1");
+  }
+  const peer = new NextRequest("https://board-b.example.test/api/peer/v1/grant", {
+    method: "DELETE", headers: { host: "board-b.example.test" },
+  });
+  expect(proxy(peer).headers.get("x-middleware-next")).toBe("1");
 });
 
 function remote(authorization: string): NextRequest {

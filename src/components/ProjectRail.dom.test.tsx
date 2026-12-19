@@ -60,12 +60,14 @@ Object.assign(globalThis, {
    what the root picker lists (issue #1223). */
 const realFetch = globalThis.fetch;
 let suggestedDirs: string[] = [];
+/* What a Viewer inside WSL 2 adds to the directories answer; undefined elsewhere. */
+let suggestedWsl: unknown;
 let suggestionQueries: string[] = [];
 globalThis.fetch = (async (input: unknown) => {
   const url = String(input);
   if (url.startsWith("/api/projects/directories")) {
     suggestionQueries.push(new URL(url, "http://localhost").searchParams.get("q") ?? "");
-    return { ok: true, status: 200, json: async () => ({ dirs: suggestedDirs }) };
+    return { ok: true, status: 200, json: async () => (suggestedWsl === undefined ? { dirs: suggestedDirs } : { dirs: suggestedDirs, wsl: suggestedWsl }) };
   }
   return { ok: false, status: 503, json: async () => ({}) };
 }) as unknown as typeof fetch;
@@ -110,6 +112,7 @@ afterEach(() => {
   setLocale("en");
   viewportWidth = 1280;
   suggestedDirs = [];
+  suggestedWsl = undefined;
   suggestionQueries = [];
 });
 
@@ -274,6 +277,22 @@ test("a row is one line: the name, a column for each mark, a short age; the conv
   expect(slots("harbor")).toEqual(["age:3 год"]);
   expect(row("ledger").getAttribute("title")).toBe("ledger · 2 чекають на вас · 1 працює · 2 розмови · оновлено 30 с");
   expect(sections(container)).toEqual([["Проєкти", "2", false]]);
+});
+
+test("projects that share a name say where each one lives, in the row, its tooltip and its menu's name; other rows stay one line (#37)", () => {
+  const container = renderRail(() => {}, {
+    files: [
+      fileEntry({ path: "/sessions/first.jsonl", project: "dir-first", projectName: "new-chat" }),
+      fileEntry({ path: "/sessions/second.jsonl", project: "dir-second", projectName: "new-chat" }),
+      fileEntry({ path: "/sessions/notes.jsonl", project: "dir-notes", projectName: "Мої нотатки" }),
+    ],
+    projectCwds: { "dir-first": "/srv/Codex/2026-07-09/new-chat", "dir-second": "/srv/Codex/2026-07-10/new-chat", "dir-notes": "/srv/Мої нотатки" },
+    selected: "dir-first",
+  });
+  const place = (project: string) => container.querySelector(`[data-rail-project="${project}"] [data-rail-place]`)?.textContent ?? null;
+  expect(["dir-first", "dir-second", "dir-notes"].map(place)).toEqual(["2026-07-09", "2026-07-10", null]);
+  expect(container.querySelector('[data-rail-project="dir-second"]')!.getAttribute("title")).toStartWith("new-chat · 2026-07-10 · ");
+  expect(container.querySelector('[data-rail-row-menu="dir-second"]')!.getAttribute("aria-label")).toBe(translate("en", "rail.row.actions", { name: "new-chat, 2026-07-10" }));
 });
 
 test("the archive is a labelled fold with its count; unfolded, its rows select and their menu restores instead of crowning", () => {
@@ -879,4 +898,35 @@ test("create-project: the hook sends {name} for a name alone, and forwards the w
 /* Restore the real fetch for any later test file sharing this process. */
 afterAll(() => {
   globalThis.fetch = realFetch;
+});
+
+
+test("create-project under WSL 2: the server's drives are offered, a pasted Windows path is created as its mount, and the drive gets its line", async () => {
+  suggestedDirs = ["/home/user/Projects/fresh-idea"];
+  suggestedWsl = { mountRoot: "/mnt/", distro: "Ubuntu", drives: ["/mnt/c", "/mnt/d"] };
+  const creations: Array<[string, string | null]> = [];
+  const ui = await openCreateForm(async (name, root) => {
+    creations.push([name, root]);
+    return { ok: true, project: "dir-0123456789abcdef0123456789abcdef" };
+  });
+  ui.openPicker();
+  expect(ui.optionValues()).toEqual(["/home/user/Projects/fresh-idea", "/mnt/c", "/mnt/d"]);
+  ui.typePath("D:\\projects\\foo");
+  expect(ui.chosenRoot()).toBe("/mnt/d/projects/foo");
+  expect(ui.nameInput().value).toBe("foo");
+  expect(ui.form().querySelector("[data-directory-wsl-hint]")?.textContent).toContain("WSL home");
+  ui.submit();
+  await settle();
+  expect(creations).toEqual([["foo", "/mnt/d/projects/foo"]]);
+});
+
+test("create-project off WSL: the same answer without its WSL part offers no drives and no line", async () => {
+  suggestedDirs = ["/home/user/Projects/fresh-idea"];
+  const ui = await openCreateForm(async () => ({ ok: true, project: "dir-0123456789abcdef0123456789abcdef" }));
+  ui.openPicker();
+  expect(ui.optionValues()).toEqual(["/home/user/Projects/fresh-idea"]);
+  expect(ui.form().querySelector("[data-directory-drives]")).toBeNull();
+  ui.typePath("/mnt/d/projects/foo");
+  expect(ui.chosenRoot()).toBe("/mnt/d/projects/foo");
+  expect(ui.form().querySelector("[data-directory-wsl-hint]")).toBeNull();
 });

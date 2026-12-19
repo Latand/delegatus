@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { cloudCommand, runCloudChecks, type CloudJob, type CloudResult } from "./cloud-checks";
 import { plan, type PlanEnvironment } from "./gate-plan";
+import { effectiveTestRunnerCap, TEST_RUNNER_PROTOCOL } from "./gate-test-slots";
 
 const job: CloudJob = { head: "a".repeat(40), tree: "b".repeat(40), base: "c".repeat(40), inputs: {}, bundle: "bundle", timeoutMs: 1000 };
 const verdict = (code: number): CloudResult => ({ kind: "verdict", head: job.head, tree: job.tree, base: job.base, inputs: cloudInputDigest(job.inputs), code });
@@ -41,6 +42,29 @@ test("a bound Cloud exit 75 is a deadline only with explicit no-verdict evidence
 test("a receipt for another tree cannot authorize publication", async () => {
   expect(await runCloudChecks(job, { run: async () => ({ ...verdict(0), tree: "d".repeat(40) }) }, async () => 0)).toBe(1);
 });
+test.each([true, false])("Cloud forwards only a bounded retry warning from a matching receipt: %s", async matching => {
+  const output = [
+    "touched-tests: warning: fixture/private.test.ts remained incomplete after the longer whole-file retry",
+    "touched-tests: warning: 1 file still incomplete after whole-file retry",
+    `DELEGATUS_GATE ${job.head} ${matching ? job.tree : "d".repeat(40)} ${job.base} ${cloudInputDigest(job.inputs)} 0`,
+  ].join("\n");
+  const transport = new AppServerCloudTransport(config, async () => fakeRpc(output).rpc, () => {});
+  const lines: string[] = [];
+  const status = await runCloudChecks(job, transport, () => { throw new Error("unexpected local fallback"); }, undefined, line => lines.push(line));
+  expect(status).toBe(matching ? 0 : 1);
+  expect(lines[0]).toContain(matching ? "1 test file still incomplete after whole-file retry" : "[invalid receipt]");
+  expect(lines.join("\n")).not.toContain("private.test.ts");
+});
+test("Cloud rejects an unsafe warning path even when the command receipt reports a timeout", async () => {
+  const selectedJob = { ...job, testFiles: ["scripts/fixture.test.ts"] };
+  const output = [
+    "touched-tests: warning: ../private.test.ts remained incomplete after the longer whole-file retry; any unjudged tests were omitted",
+    "pre-push: no verdict within the push budget of 15 s: touched tests",
+    `DELEGATUS_GATE ${job.head} ${job.tree} ${job.base} ${cloudInputDigest(job.inputs, selectedJob.testFiles)} 75`,
+  ].join("\n");
+  const result = await new AppServerCloudTransport(config, async () => fakeRpc(output, 75, "completed").rpc).run(selectedJob);
+  expect(result).toMatchObject({ kind: "invalid", code: 1, diagnostic: { category: "invalid receipt" } });
+});
 test("a receipt for another merge base cannot authorize a hosted retry", async () => {
   let calls = 0, local = 0;
   expect(await runCloudChecks(job, { run: async () => { calls++; return { ...verdict(0), base: "d".repeat(40) }; } }, async () => { local++; return 0; })).toBe(1);
@@ -62,6 +86,60 @@ test("Cloud commands bind the caller deadline and start an isolated candidate wi
   expect(command).toContain('bun scripts/local-gate.ts pre-push --admitted');
   expect(command).not.toContain('bun "$setup_source/scripts/local-gate.ts"');
 });
+
+test.skipIf(effectiveTestRunnerCap(process.env) === 0).each(["1", "4"])("Cloud fences an older setup and runs a compatible capped comparator (%s)", async cap => {
+  const root = mkdtempSync(path.join(tmpdir(), "cloud-comparator-"));
+  const source = path.join(root, "setup"), candidate = path.join(root, "candidate");
+  const tools = path.join(import.meta.dir, "local-gate-tests.ts");
+  const comparator = path.join(source, "scripts/local-gate-tests.ts");
+  const env = isolatedEnvironment(path.join(root, "isolation"), process.env);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: candidate, env, encoding: "utf8", stdio: "pipe" }).trim();
+  try {
+    mkdirSync(path.join(candidate, "scripts"), { recursive: true });
+    git("init", "-q");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "noreply@example.invalid");
+    writeFileSync(path.join(candidate, "example.test.ts"),
+      'import { test } from "bun:test"; test("selected", () => console.log("COMPARATOR_FILE_RAN"));');
+    git("add", "."); git("commit", "-qm", "Base");
+    const base = git("rev-parse", "HEAD");
+    writeFileSync(path.join(candidate, "scripts/cloud-check-dependencies.ts"), "export {};");
+    writeFileSync(path.join(candidate, "scripts/local-gate.ts"), `
+console.log("CHECKS_STARTED");
+const result = Bun.spawn([process.execPath, process.env.LLV_GATE_CANONICAL_COMPARATOR!, "--admitted",
+  "--runner-cap", ${JSON.stringify(cap)}, "--runner-protocol", ${JSON.stringify(TEST_RUNNER_PROTOCOL)},
+  "--base", ${JSON.stringify(base)}, "./example.test.ts"],
+  { stdout: "inherit", stderr: "inherit" });
+process.exitCode = await result.exited;
+`);
+    git("add", "."); git("commit", "-qm", "Candidate");
+    const head = git("rev-parse", "HEAD"), tree = git("rev-parse", "HEAD^{tree}");
+    const bundle = path.join(root, "bundle"); git("bundle", "create", bundle, "HEAD");
+    git("clone", "-q", candidate, source);
+    execFileSync("git", ["checkout", "-q", "--detach", base], { cwd: source, env });
+    mkdirSync(path.dirname(comparator), { recursive: true });
+    const selectedJob = { ...job, head, tree, base, cappedComparator: true,
+      bundle: readFileSync(bundle).toString("base64"), inputs: { LLV_GATE_TEST_RUNNERS: cap } };
+    const run = () => spawnSync("bash", ["-c", cloudCommand(selectedJob)], { cwd: source,
+      env: { ...env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${env.PATH}` }, encoding: "utf8", timeout: 30_000 });
+    writeFileSync(comparator, 'if (process.argv[2] !== "--base") process.exit(1); console.log("OLDER_FILES_STARTED");');
+    const refused = run();
+    expect(refused.status, refused.stdout + refused.stderr).toBe(78);
+    expect(refused.stdout).not.toMatch(/CHECKS_STARTED|OLDER_FILES_STARTED|DELEGATUS_GATE/);
+    const result = await new AppServerCloudTransport(config, async () => fakeRpc(refused.stdout + refused.stderr, 78, "failed").rpc, () => {}).run(selectedJob);
+    expect(result).toMatchObject({ kind: "invalid", code: 78,
+      diagnostic: { category: "environment", reason: expect.stringContaining("rerun environment setup") } });
+
+    rmSync(comparator);
+    symlinkSync(tools, comparator);
+    const supported = run();
+    expect(supported.status, supported.stdout + supported.stderr).toBe(0);
+    expect(supported.stdout).toContain("CHECKS_STARTED");
+    expect(supported.stdout).toContain(`touched-tests: test runner cap: ${cap}`);
+    expect(supported.stdout).toContain("head file example.test.ts:");
+    expect(supported.stdout).toContain(`DELEGATUS_GATE ${head} ${tree} ${base}`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
 
 test("the candidate planner selects all transport checks with a canonical comparator", () => {
   const checks = ["scripts/local-gate.transport.native.test.ts", "scripts/local-gate.transport.budget.test.ts", "scripts/local-gate.transport.custody.test.ts"];
@@ -313,7 +391,7 @@ test("cancellation does not start local checks", async () => {
 });
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { checkEnvironment } from "./gate-cache";
@@ -357,7 +435,9 @@ test("Cloud maps tracked file inputs and refuses unavailable host paths and exec
     expect(cloudCheckInputs(fixture.dir, { LLV_GATE_CHECK_ENV: "PROBE_FILE,ABSENT", PROBE_FILE: input, LLV_TOKEN: "private", LANG: "uk_UA.UTF-8" })).toEqual({
       ABSENT: null, LANG: "uk_UA.UTF-8", LLV_GATE_CHECK_ENV: "PROBE_FILE,ABSENT", PROBE_FILE: { file: "example.ts" },
     });
-    expect(cloudCheckInputs(fixture.dir, { LLV_GATE_CANONICAL_TOOLS: "1" })).toEqual({});
+    const portable = cloudCheckInputs(fixture.dir, { LLV_GATE_CANONICAL_TOOLS: "1", LLV_GATE_TEST_RUNNERS: "2" });
+    expect(portable).toEqual({ LLV_GATE_TEST_RUNNERS: "2" });
+    expect(cloudCommand({ ...job, inputs: portable })).toContain("LLV_GATE_TEST_RUNNERS='2'");
     for (const name of ["HOME", "PATH", "LLV_STATE_DIR", "LLV_GATE_EXECUTION", "GIT_DIR", "GIT_CONFIG_COUNT", "LLV_SKIP_HOOKS", "XDG_CONFIG_HOME", "BAD-NAME"]) {
       expect(() => cloudCheckInputs(fixture.dir, { LLV_GATE_CHECK_ENV: name, [name]: "1" })).toThrow("input name");
     }

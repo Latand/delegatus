@@ -40,6 +40,10 @@ jobs:
           key: bun-typecheck-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock') }}
       - name: Install dependencies
         run: bun install --frozen-lockfile
+      # The Viewer build on a pull request skips its own type pass, so this
+      # check covers Next's generated route and page validators as well.
+      - name: Generate Next route types
+        run: bunx next typegen
       - name: Full type check
         env:
           # The check peaks near 6.5 GB of heap on main, so a 6144 MB limit
@@ -63,3 +67,13 @@ jobs:
           LLV_STATE_DIR: ${{ runner.temp }}/memory-replay-state
           XDG_CONFIG_HOME: ${{ runner.temp }}/memory-replay-config
         run: bun scripts/ci-test.ts scripts/memory-selection.test.ts scripts/ci-test.test.ts scripts/source-nuls.test.ts
+      - name: Check role-memory retention and reversible curation
+        env:
+          LLV_STATE_DIR: ${{ runner.temp }}/memory-curation-state
+          XDG_CONFIG_HOME: ${{ runner.temp }}/memory-curation-config
+        run: >-
+          bun scripts/ci-test.ts
+          src/lib/memory/roleConsolidate.test.ts
+          src/lib/memory/roleView.test.ts
+          src/lib/memory/curation/curation.test.ts
+          src/lib/memory/curation/decisionEvidence.test.ts

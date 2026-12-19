@@ -95,7 +95,7 @@ async function sdk() {
   let readSequence = 0;
   return { client, prepare: (change: () => void) => { preparation = change; }, authorize: (value: boolean) => { authorized = value; },
     call: async (args: Record<string, unknown>) => {
-      const result = await client.callTool({ name: "dismiss_attention", arguments: { clientRequestId: `panel-read-${++readSequence}`, ...args, full: true } });
+      const result = await client.callTool({ name: "dismiss_attention", arguments: { clientRequestId: `panel-read-${++readSequence}`, ...args } });
       return result.structuredContent ?? JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
     },
     close: async () => { await client.close(); listener.stop(true); } };
@@ -120,7 +120,9 @@ test("SDK HTTP: taskless and decided rows have withdrawal targets, exact counts,
   };
   try {
     const read = await f.call({ project: PROJECT }) as unknown as NeedsYouAnswer;
-    expect(read.count).toBe(6);
+    /* Five open forms; the task's answer with a failing delivery is a row, never a form waiting on the operator. */
+    expect(read.count).toBe(5);
+    expect(read.rowCount).toBe(6);
     const beforeTick = await tickForms();
     expect(beforeTick.rows.map(row => row.subject.reviewId).sort()).toEqual(read.rows.map(row => row.subject.reviewId).sort());
     expect(beforeTick.rows.filter(row => row.taskId === null)).toHaveLength(5);

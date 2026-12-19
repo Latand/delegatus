@@ -4,12 +4,170 @@ import fs from "node:fs";
 import path from "node:path";
 import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox";
 import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CpuAdmissionQueue, inheritedCpuSlot } from "../src/lib/runtime/cpuAdmission";
-import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
+import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited } from "../src/lib/runtime/signalSandboxContext";
+import { cpuPriorityEnv } from "../src/lib/runtime/cpuPriority";
 import { realExec } from "../src/lib/workflows/provision";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
 import { runSteps } from "./local-gate";
-import { fixtureGitEnv } from "./local-gate.fixture";
+import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
+
+test("an expired publication ticket releases the queue before launching a check", async () => {
+  const f = fixture();
+  try {
+    const [command, ...args] = f.command("unexpected");
+    const result = await realExec(command!, args, process.cwd(), {
+      ...f.env, LLV_GATE_PUBLICATION_ADMIT_BY: "1", LLV_GATE_RUNNER: "off",
+    }, { timeoutMs: 10_000 });
+    expect(result.code, result.stderr).toBe(76);
+    expect(result.stderr).toContain("publication CPU admission expired before checks started");
+    expect(f.count()).toBe(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+  } finally { f.close(); }
+});
+
+function publicationQueueFixture(lockTimeoutMs?: number) {
+  const f = fixture(), minute = 60_000, start = Date.UTC(2030, 0, 1);
+  const clock = path.join(f.dir, "clock"), preload = path.join(f.dir, "clock.ts"), bun = path.join(f.dir, "gate-bun");
+  const advance = (minutes: number) => {
+    fs.writeFileSync(clock + ".next", String(start + minutes * minute));
+    fs.renameSync(clock + ".next", clock);
+  };
+  advance(0);
+  fs.writeFileSync(preload, 'import fs from "node:fs"; Date.now = () => Number(fs.readFileSync(process.env.QUEUE_CLOCK!, "utf8"));');
+  fs.writeFileSync(bun, '#!/bin/sh\ncase "$1" in */cpu-admission.ts) exec "$QUEUE_BUN" --preload "$QUEUE_PRELOAD" "$@" ;; esac\nexec "$QUEUE_BUN" "$@"\n', { mode: 0o700 });
+  const database = path.join(f.dir, "admission.sqlite");
+  const q = new CpuAdmissionQueue(database, () => Number(fs.readFileSync(clock, "utf8")), CPU_QUEUE_SPACING_MS,
+    CPU_QUEUE_MAX_WAIT_MS, undefined, { status: cpuOwnerStatus, exited: cpuOwnerExited });
+  f.db.exec("CREATE TABLE state_rows (collection TEXT, row_key TEXT, value_json TEXT, PRIMARY KEY(collection, row_key))");
+  for (const priority of ["high", "low"]) f.db.query("INSERT INTO state_rows VALUES ('tasks', ?, ?)").run("t:" + priority, JSON.stringify({ priority }));
+  const owner = cpuOwnerIdentity(process.pid);
+  const high = { database, taskIds: ["high"] }, low = { database, taskIds: ["low"] };
+  const peer = (name: string, claim = false) => q.check("command:bounded:peer:" + name, claim, owner, claim, high, true);
+  const control = new AbortController();
+  const head = "a".repeat(40), lane = "waiting-lane";
+  const launch = (deadline: number, acceptedHead = head, waitingLane = lane) => realExec("bash", f.command("admitted").slice(1), process.cwd(), {
+    ...f.env, ...cpuPriorityEnv(low), DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1",
+    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: lockTimeoutMs?.toString(), LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
+    LLV_GATE_LANE_ID: waitingLane, LLV_GATE_PUSH_HEAD: acceptedHead, LLV_GATE_PUBLICATION_ADMIT_BY: String(start + deadline * minute),
+  }, { timeoutMs: 30_000, signal: AbortSignal.any([control.signal, AbortSignal.timeout(30_000)]) });
+  const ticket = () => f.db.query<{ since: number; fifo_seq: number }, []>(
+    "SELECT since, fifo_seq FROM tickets WHERE key GLOB 'command:bounded:drained:*' AND priority = 2").get();
+  const saved = () => f.db.query<{ since: number; fifo_seq: number }, [string]>(
+    "SELECT since, fifo_seq FROM deferred_publications WHERE publication = ?").get(JSON.stringify([lane, head]));
+  return { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control };
+}
+
+test.skipIf(process.platform === "win32")("a publication keeps its FIFO age through a writer lock timeout and two hook expiries", async () => {
+  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture(250);
+  let running: ReturnType<typeof launch> | undefined;
+  try {
+    peer("initial");
+    running = launch(7);
+    await until(() => !!ticket(), 10_000);
+    const first = ticket();
+    expect(first?.since).toBe(start);
+    f.db.exec("BEGIN IMMEDIATE");
+    try {
+      advance(1);
+      const locked = await running;
+      expect(locked.code, locked.stderr).toBe(1);
+      expect(locked.stderr).toContain("CPU admission queue lock deadline exceeded");
+    } finally { f.db.exec("ROLLBACK"); }
+    expect(saved()).toEqual(first);
+    expect(peer("initial", true)).toBeNull();
+    expect(ticket()).toBeNull();
+    expect(q.activeGateSlots()).toHaveLength(0);
+    peer("first-arrival");
+    for (const [from, deadline, departing, next] of [[2, 7, "first-arrival", "second-arrival"], [8, 15, "second-arrival", "third-arrival"]] as const) {
+      advance(from);
+      running = launch(deadline);
+      await until(() => !!ticket(), 10_000);
+      expect(ticket()).toEqual(first);
+      peer(next);
+      advance(deadline);
+      const expired = await running;
+      expect(expired.code, expired.stderr).toBe(76);
+      expect(ticket()).toBeNull();
+      expect(saved()).toEqual(first);
+      expect(peer(departing, true)).toBeNull();
+      expect(q.activeGateSlots()).toHaveLength(0);
+      expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    }
+    for (const [from, otherHead, otherLane] of [[16, "b".repeat(40), lane], [18, head, "another-lane"]] as const) {
+      advance(from);
+      running = launch(from + 1, otherHead, otherLane);
+      await until(() => !!ticket(), 10_000);
+      expect(ticket()?.since).toBe(start + from * minute);
+      advance(from + 1);
+      expect((await running).code).toBe(76);
+    }
+    advance(20);
+    peer("fourth-arrival");
+    expect(peer("third-arrival", true)).toBeNull();
+    advance(21);
+    running = launch(27);
+    const admitted = await running;
+    expect(admitted.code, admitted.stderr).toBe(0);
+    expect(saved()).toBeNull();
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("admitted\n");
+    expect(q.activeGateSlots()).toHaveLength(0);
+  } finally { control.abort(); await running; q.close(); f.close(); }
+}, 90_000);
+
+test.skipIf(process.platform !== "linux")("a legacy holder timeout preserves the publication ticket for a fresh wrapper", async () => {
+  const { f, q, start, advance, launch, peer, ticket, saved, control } = publicationQueueFixture();
+  const release = path.join(f.dir, "release"), ready = path.join(f.dir, "holder-ready");
+  let holder: ReturnType<typeof realExec> | undefined, running: ReturnType<typeof launch> | undefined;
+  try {
+    const legacy = legacyGateTree(f.dir), bin = pathWithoutFlock(f.dir);
+    fs.rmSync(path.join(bin, "systemctl"), { force: true });
+    const env = { ...f.env, PATH: bin, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off",
+      LLV_GATE_SLOTS: "1", DELEGATUS_CPU_PRESSURE: "off", HOLDER_READY: ready, HOLDER_RELEASE: release };
+    withoutInheritedGate(env);
+    holder = realExec("/bin/bash", ["scripts/gate-slot.sh", "bash", "-c",
+      'touch "$HOLDER_READY"; while [[ ! -f "$HOLDER_RELEASE" ]]; do sleep 0.02; done'],
+      legacy, env, { timeoutMs: 30_000, signal: control.signal });
+    await until(() => fs.existsSync(ready), 10_000);
+    running = launch(30);
+    await until(() => !!ticket(), 10_000);
+    const first = ticket();
+    expect(first?.since).toBe(start);
+    // Registration commits before the legacy holder probe. Let the wrapper
+    // finish a wait cycle with the holder live before expiring its ticket.
+    advance(1);
+    await until(() => !!f.db.query("SELECT 1 FROM tickets WHERE fifo_seq = ? AND polled > ?").get(first!.fifo_seq, start), 10_000);
+    expect(saved()).toEqual(first);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    advance(12);
+    const expired = await running;
+    expect(expired.code, expired.stderr).toBe(75);
+    expect(expired.stderr).toContain("Waiting for legacy heavy commands to drain");
+    expect(expired.stderr).toContain("legacy heavy-command ownership is unverified");
+    expect(ticket()).toBeNull();
+    expect(saved()).toEqual(first);
+    expect(q.activeGateSlots()).toHaveLength(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    fs.writeFileSync(release, "release");
+    expect((await holder).code).toBe(0);
+    expect(peer("during-backoff", true)).toBeNull();
+    peer("later");
+    advance(15);
+    running = launch(26);
+    await until(() => !!ticket(), 10_000);
+    expect(ticket()).toEqual(first);
+    advance(20);
+    const admitted = await running;
+    expect(admitted.code, admitted.stderr).toBe(0);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("admitted\n");
+    expect(saved()).toBeNull();
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled([holder, running]);
+    q.close(); f.close();
+  }
+}, 90_000);
 
 for (const exitCode of [0, 23]) test.skipIf(process.platform === "win32")(`macOS identity workflow admits a loaded runner and preserves command exit ${exitCode}`, async () => {
   const workflow = Bun.YAML.parse(fs.readFileSync(path.join(import.meta.dir, "../.github/workflows/macos-identity.yml"), "utf8")) as {
@@ -380,6 +538,46 @@ for (const [kind, title] of [
   }
 }, 40_000);
 
+test.skipIf(process.platform !== "linux")("a wrapper whose command runs on the gate runner is no legacy holder for a local entrant", async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "entrant-stderr");
+  const env = { ...f.env, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", DELEGATUS_CPU_PRESSURE: "off", CPU_SLOT_RELEASE: release };
+  const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  try {
+    // An earlier admission arms the legacy holder scan; no slot is held now.
+    const first = await realExec("bash", f.command("first").slice(1), process.cwd(), env, { timeoutMs: 15_000 });
+    expect(first.code, first.stderr).toBe(0);
+    expect(f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last).not.toBeNull();
+    // The current wrapper, whose runner client keeps the command remote.
+    const routed = path.join(f.dir, "routed");
+    fs.mkdirSync(path.join(routed, "scripts", "gate-runner"), { recursive: true });
+    for (const name of ["gate-slot.sh", "cpu-admission.ts"]) fs.symlinkSync(path.resolve("scripts", name), path.join(routed, "scripts", name));
+    fs.writeFileSync(path.join(routed, "scripts", "gate-runner", "client.ts"), `import fs from "node:fs";
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-start\\n");
+      while (!fs.existsSync(process.env.CPU_SLOT_RELEASE)) await Bun.sleep(20);
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-end\\n");`);
+    pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", "exit 0"], routed,
+      { ...env, LLV_GATE_RUNNER: "fixture", NODE_ENV: "production" }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output() === "first\nremote-start\n", 10_000, () => new Error("routed wrapper did not start: " + output()));
+    pending.push(realExec("/bin/bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "local-entrant", ...f.command("entrant")],
+      process.cwd(), { ...env, CPU_SLOT_STDERR: stderr }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output().includes("entrant\n"), 10_000, () => new Error("local entrant did not start: " + log()));
+    expect(output()).toBe("first\nremote-start\nentrant\n");
+    expect(log()).not.toContain("legacy heavy commands");
+    fs.writeFileSync(release, "release");
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), JSON.stringify(results)).toEqual([0, 0]);
+    expect(output()).toBe("first\nremote-start\nentrant\nremote-end\n");
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled(pending);
+    f.close();
+  }
+}, 40_000);
+
 test.skipIf(process.platform !== "linux")("an aged gate respects the strictest active cap under sustained pressure", async () => {
   const f = fixture(), control = new AbortController();
   const pending: ReturnType<typeof realExec>[] = [];
@@ -623,6 +821,230 @@ test.skipIf(process.platform !== "linux")("an admitted parent can finish nested 
     expect(inheritedCpuSlot({ ...env, LLV_GATE_SLOT_LEASE: fs.readFileSync(ready, "utf8") })).toBeNull();
   } finally { clearTimeout(deadline); controls.forEach(c => c.abort()); await Promise.allSettled(pending); f.close(); }
 }, 20_000);
+
+function gateJobs(f: ReturnType<typeof fixture>) {
+  const children: Bun.Subprocess[] = [];
+  const jobs: Promise<{ code: number; stdout: string; stderr: string }>[] = [];
+  const run = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => {
+    const child = Bun.spawn(["bash", ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    children.push(child);
+    const job = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      .then(([code, stdout, stderr]) => ({ code, stdout, stderr }));
+    jobs.push(job);
+    return job;
+  };
+  const marker = (name: string) => path.join(f.dir, name);
+  const ready = (name: string) => fs.existsSync(marker(`${name}-ready`));
+  const release = (name: string) => fs.writeFileSync(marker(`${name}-release`), "");
+  const hold = (name: string, cap: number, extraEnv?: Partial<NodeJS.ProcessEnv>) => run([
+    "scripts/gate-slot.sh", "bash", "-c", 'touch "$1"; while [[ ! -f "$2" ]]; do sleep 0.02; done',
+    "gate-holder", marker(`${name}-ready`), marker(`${name}-release`),
+  ], process.cwd(), { ...f.env, LLV_GATE_SLOTS: String(cap), ...extraEnv });
+  const slots = () => f.db.query<{ slot: number; cap: number }, []>("SELECT slot, cap FROM gate_slots ORDER BY slot").all();
+  const close = async () => {
+    for (const child of children) if (child.exitCode === null) child.kill("SIGTERM");
+    await Promise.allSettled(jobs);
+  };
+  return { run, ready, release, hold, slots, close };
+}
+
+test.skipIf(process.platform !== "linux")("check-step reuses slot two after env lowers its cap and a fresh gate runs alongside it", async () => {
+  const f = fixture(), gates = gateJobs(f), roots: string[] = [];
+  try {
+    const work = createHookFixture(process.cwd(), roots, false, false, undefined, true);
+    work.git("remote", "add", "origin", ".");
+    // Start check-step after slot one has drained. Keep its test running
+    // until an independent gate proves it can start during the pair.
+    fs.writeFileSync(work.writablePath("shims/bun"), `#!/bin/bash
+case "$*" in
+  'scripts/local-gate.ts check-step touched tests')
+    touch "$GATE_FIXTURE_SYNC/outer-ready"
+    while [[ ! -f "$GATE_FIXTURE_SYNC/outer-release" ]]; do sleep 0.02; done ;;
+esac
+exec "$HOOK_BUN" "$@"
+`);
+    fs.writeFileSync(work.writablePath("example.test.ts"), `
+import { test } from "bun:test";
+import fs from "node:fs";
+test("touched fixture", async () => {
+  fs.writeFileSync(${JSON.stringify(path.join(f.dir, "touched-ready"))}, "");
+  while (!fs.existsSync(${JSON.stringify(path.join(f.dir, "touched-release"))})) await Bun.sleep(10);
+}, 20_000);
+`);
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+    const fill = gates.hold("fill", 6);
+    await until(() => gates.ready("fill"));
+    const outerState: { result?: Awaited<ReturnType<typeof realExec>> } = {};
+    const env = withoutInheritedGate({ ...f.env, ...work.env, LLV_GATE_LOCK_DIR: f.dir, LLV_GATE_SLOTS: "6",
+      LLV_GATE_BUN: process.execPath, GATE_FIXTURE_SYNC: f.dir }, { keepSandbox: true });
+    const outer = gates.run(["scripts/gate-slot.sh", "env", "LLV_GATE_SLOTS=1", "bun", "scripts/local-gate.ts", "check-step", "touched tests"],
+      work.dir, env);
+    void outer.then(result => { outerState.result = result; });
+    await until(() => gates.ready("outer") || outerState.result !== undefined);
+    expect(outerState.result, outerState.result?.stderr).toBeUndefined();
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    gates.release("fill");
+    expect((await fill).code).toBe(0);
+    expect(gates.slots()).toEqual([{ slot: 2, cap: 6 }]);
+    gates.release("outer");
+    await until(() => gates.ready("touched") || f.count() !== 0 || outerState.result !== undefined, 15_000)
+      .catch(async (error: Error) => {
+        await gates.close();
+        const result = await outer;
+        throw new Error(`${error.message}\n${result.stdout}\n${result.stderr}`);
+      });
+    expect(outerState.result, outerState.result?.stderr).toBeUndefined();
+    expect(f.count(), "the nested check must never submit a ticket").toBe(0);
+    expect(gates.slots()).toEqual([{ slot: 2, cap: 6 }]);
+    const fresh = gates.hold("fresh", 6);
+    await until(() => gates.ready("fresh"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    expect(outerState.result).toBeUndefined();
+    gates.release("touched");
+    const result = await outer;
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout + result.stderr).toMatch(/head file example\.test\.ts: .*0 failures; complete/);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }]);
+    gates.release("fresh");
+    expect((await fresh).code).toBe(0);
+    expect(gates.slots()).toEqual([]);
+  } finally {
+    await gates.close();
+    for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
+    f.close();
+  }
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("a full narrower cap yields to eligible gates and equal caps keep FIFO", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  try {
+    const pressure = (load: number) => fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, `some avg10=${load}.00 total=1\n`);
+    pressure(0);
+    const holder = gates.hold("holder", 3);
+    await until(() => gates.ready("holder"));
+    pressure(90);
+    const narrow = gates.hold("narrow", 1);
+    await until(() => f.count() === 1);
+    const first = gates.hold("first", 2);
+    await until(() => f.count() === 2);
+    const second = gates.hold("second", 2);
+    await until(() => f.count() === 3);
+    pressure(0);
+    await until(() => gates.ready("first") || gates.ready("second"));
+    expect(gates.ready("first")).toBe(true);
+    expect(gates.ready("second")).toBe(false);
+    expect(gates.ready("narrow")).toBe(false);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 3 }, { slot: 2, cap: 2 }]);
+    gates.release("first");
+    expect((await first).code).toBe(0);
+    await until(() => gates.ready("second"));
+    expect(gates.ready("narrow")).toBe(false);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 3 }, { slot: 2, cap: 2 }]);
+    gates.release("holder");
+    gates.release("second");
+    expect((await holder).code).toBe(0);
+    expect((await second).code).toBe(0);
+    await until(() => gates.ready("narrow"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 1 }]);
+    gates.release("narrow");
+    expect((await narrow).code).toBe(0);
+    expect(f.count()).toBe(0);
+    expect(gates.slots()).toEqual([]);
+  } finally { await gates.close(); f.close(); }
+}, 45_000);
+
+test.skipIf(process.platform !== "linux")("a prepared publication keeps its age and lifetime cap while waiting for slot one", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  const pressureOff = { DELEGATUS_CPU_PRESSURE: "off" };
+  const tickets = () => f.db.query(`SELECT key, since, fifo_seq ${queuedTickets} ORDER BY fifo_seq`).all();
+  try {
+    const holder = gates.hold("holder", 6, pressureOff);
+    await until(() => gates.ready("holder"));
+    const prepared = gates.hold("prepared", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 1);
+    const reservation = tickets();
+    const independent = gates.hold("independent", 3, pressureOff);
+    await until(() => gates.ready("independent"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 3 }]);
+    expect(gates.ready("prepared")).toBe(false);
+    expect(tickets()).toEqual(reservation);
+
+    const next = gates.hold("next-publication", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 2);
+    gates.release("holder");
+    expect((await holder).code).toBe(0);
+    await until(() => gates.ready("prepared"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 2 }, { slot: 2, cap: 3 }]);
+    expect(gates.ready("next-publication")).toBe(false);
+    gates.release("prepared");
+    await until(() => gates.ready("next-publication"));
+    expect(tickets()).toEqual([]);
+    gates.release("next-publication");
+    gates.release("independent");
+    expect((await Promise.all([prepared, independent, next])).map(result => result.code)).toEqual([0, 0, 0]);
+    expect(gates.slots()).toEqual([]);
+  } finally { await gates.close(); f.close(); }
+}, 30_000);
+
+test.skipIf(process.platform !== "linux")("an overlapping wait probe of an idle cap marker allows the first eligible claim", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  const marker = path.join(f.dir, "llv-heavy-gate.slot1.cap1.lock");
+  const preload = path.join(f.dir, "observe.ts"), gateBun = path.join(f.dir, "gate-bun");
+  const verdict = path.join(f.dir, "claim-verdict");
+  const env = { ...f.env, CPU_PROBE_ROOT: f.dir, CPU_PROBE_MARKER: marker, CPU_SLOT_REAL_BUN: process.execPath };
+  // Pause the real wait helper after its native probe acquires the idle cap
+  // marker. The claim helper uses the flock command against the same inode.
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const close = fs.closeSync;
+const root = process.env.CPU_PROBE_ROOT;
+fs.closeSync = fd => {
+  if (fs.readlinkSync("/proc/self/fd/" + fd) === process.env.CPU_PROBE_MARKER) {
+    fs.writeFileSync(root + "/observer-ready", "");
+    while (!fs.existsSync(root + "/observer-release")) Bun.sleepSync(10);
+  }
+  close(fd);
+};
+`);
+  fs.writeFileSync(gateBun, `#!/bin/bash
+case "$2" in
+  --wait)
+    "$CPU_SLOT_REAL_BUN" "$@" || exit $?
+    touch "$CPU_PROBE_ROOT/claim-ready"
+    while [[ ! -f "$CPU_PROBE_ROOT/claim-release" ]]; do sleep 0.02; done ;;
+  --claim)
+    code=0; "$CPU_SLOT_REAL_BUN" "$@" || code=$?
+    printf '%s\\n' "$code" >> "$CPU_PROBE_ROOT/claim-verdict"
+    exit "$code" ;;
+  *) exec "$CPU_SLOT_REAL_BUN" "$@" ;;
+esac
+`, { mode: 0o755 });
+  try {
+    const holder = gates.hold("holder", 6, { DELEGATUS_CPU_PRESSURE: "off" });
+    await until(() => gates.ready("holder"));
+    fs.writeFileSync(marker, "");
+    const entrant = gates.hold("entrant", 6, { ...env, DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_BUN: gateBun });
+    await until(() => gates.ready("claim"));
+    void gates.run(["-c", 'exec "$@"', "observer", process.execPath, "--preload", preload, "scripts/cpu-admission.ts",
+      "--wait", "command:bounded:drained:observer", String(process.pid)], process.cwd(), { ...env, PATH: pathWithoutFlock(f.dir), LLV_GATE_SLOTS: "6" });
+    await until(() => gates.ready("observer"));
+    const markerHeld = () => Bun.spawnSync(["flock", "-n", marker, "true"]).exitCode;
+    expect(markerHeld()).toBe(1);
+    gates.release("claim");
+    await until(() => fs.existsSync(verdict) && fs.statSync(verdict).size > 0);
+    expect(fs.readFileSync(verdict, "utf8").split("\n")[0]).toBe("0");
+    await until(() => gates.ready("entrant"));
+    expect(markerHeld()).toBe(1);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    gates.release("entrant");
+    gates.release("holder");
+    expect((await Promise.all([entrant, holder])).map(result => result.code)).toEqual([0, 0]);
+  } finally {
+    gates.release("observer");
+    gates.release("claim");
+    await gates.close();
+    f.close();
+  }
+}, 30_000);
 
 test("pre-push keeps completed admission waits outside its budget across later steps", async () => {
   const f = fixture();

@@ -24,6 +24,7 @@ import { tierWindowKey, type EngineLimits, type TierWindowKey } from "@/lib/type
 import { useIsMobile } from "@/hooks/useIsMobile";
 
 import { AccountRowOpening, revealRow } from "./AccountRowOpening";
+import { AccountSparkline, useWeeklySeries } from "./AccountSparkline";
 import { BurndownPanel } from "./BurndownPanel";
 import { AccountSpendCredits, paidSpendingActive, showsCreditsBlock } from "./AccountSpendCredits";
 import { AccountRemovalRefusal, liveWorkHref, refusalText } from "./AccountRemovalRefusal";
@@ -35,7 +36,7 @@ import { receipts as tabReceipts, type ReceiptStore } from "./mobile/MobileRecei
 import { formatCheckedClock, formatQuotaAsOf, formatResetClock, windowLabel } from "./rateLimit";
 import { engineTintOf } from "./utils";
 import { Z } from "@/components/layers";
-import { AntigravityBody, useAntigravityAccount } from "./onboarding/AntigravityCard";
+import { AntigravityBody, useAntigravityAccount } from "./onboarding/AntigravityAccount";
 import { TransferAccountsChecklist, useImportedAccounts } from "./TransferAccountsChecklist";
 
 const AUTH_HEALTH_KEY = {
@@ -102,7 +103,17 @@ function rowState(account: AccountOption, activeId: string): RowState {
  * One open row per panel; the state lives in the surface that lists the rows.
  */
 
-const PhoneContext = createContext(false);
+/** Claude's sign-in as the panel sets it, on the desktop and on the phone: its actions, its status and failure lines, the
+    hint under the code field, the field, Submit, and where the hint and Cancel stand in the form that holds all four. */
+const PANEL_LOGIN = {
+  loginText: "text-[11px]",
+  loginNote: "text-[11px] text-muted",
+  loginError: "text-[10.5px]",
+  loginHint: "basis-full text-[10px] text-muted",
+  loginField: "px-2 text-[11.5px]",
+  loginSubmit: "px-2.5 text-[11px]",
+  loginCancel: "flex basis-full justify-end",
+};
 
 /** Sizes: the panel's on the desktop, 44 px targets and the phone's type on the phone screen. The name's line fills the head exactly, so a second line of a long name keeps the gap one line has. */
 const DESK = {
@@ -126,6 +137,7 @@ const DESK = {
   gap: "mt-2",
   tail: "-ml-1 -mr-1.5 w-6",
   chevron: "h-4 w-4",
+  ...PANEL_LOGIN,
 };
 const PHONE: typeof DESK = {
   name: "text-body leading-5",
@@ -147,10 +159,34 @@ const PHONE: typeof DESK = {
   gap: "mt-1.5",
   tail: "-ml-2 -mr-3.5 w-11",
   chevron: "h-4 w-4 -translate-x-0.5",
+  ...PANEL_LOGIN,
+};
+/**
+ * A sign-in drawn inside a program's row of the setup guide (`AccountSignInBlock`): the row's own type, 12 px, where
+ * the panel's is 10 to 11 px, and 44 px targets under 640 px as the guide's buttons have. Under 768 px the row's card
+ * is about 300 px wide, which a code field beside Submit cannot share without cutting its placeholder: there the field
+ * takes the whole line, the hint follows it, and Submit stands on the next line with Cancel. The placeholder is set in
+ * the sans face, so it is whole at 16 px too, the size every field has on a touch screen (`globals.css`).
+ */
+const GUIDE: typeof DESK = {
+  ...DESK,
+  line: "text-ui leading-snug",
+  action: "min-h-8 text-ui max-sm:min-h-11 max-sm:min-w-11",
+  endLine: "",
+  edge: "",
+  loginText: "text-ui",
+  loginNote: "text-ui text-secondary",
+  loginError: "text-ui",
+  loginHint: "basis-full text-ui text-secondary max-md:order-1",
+  loginField: "px-2.5 text-ui placeholder:font-sans max-md:basis-full",
+  loginSubmit: "px-3.5 text-ui max-md:order-2",
+  loginCancel: "flex basis-full justify-end max-md:order-3 max-md:ml-auto max-md:basis-auto",
 };
 
+const SizesContext = createContext<typeof DESK>(DESK);
+
 function useSizes(): typeof DESK {
-  return useContext(PhoneContext) ? PHONE : DESK;
+  return useContext(SizesContext);
 }
 
 const ACTION_BASE = "inline-flex shrink-0 items-center gap-1 rounded-[6px] px-1.5 font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-40";
@@ -635,7 +671,7 @@ type RowSurface = {
   chart?: { openId: string | null; toggle: (accountId: string) => void };
 };
 
-type AccountSignIn = {
+export type AccountSignIn = {
   /** The link and code a press was handed, for as long as the account is signing in. */
   challenge: { accountId: string; deviceAuth: DeviceAuth } | null;
   start: (account: AccountOption) => void;
@@ -643,7 +679,7 @@ type AccountSignIn = {
 };
 
 /** The sign-in a row can start. A Codex device sign-in hands its link and code back in the answer to the tap only, so the surface keeps them for the row. They are kept while the account is signing in: the first list read after the answer that no longer shows the account signing in ends them, whether it signed in or gave up. */
-function useAccountSignIn(state: EngineAccountsState, receipts?: ReceiptStore): AccountSignIn {
+export function useAccountSignIn(state: EngineAccountsState, receipts?: ReceiptStore): AccountSignIn {
   const { t } = useLocale();
   const [held, setHeld] = useState<{ accountId: string; deviceAuth: DeviceAuth; read: AccountOption[] } | null>(null);
   const engine = state.engine;
@@ -683,6 +719,9 @@ function AccountRow({ account, engine, quota, surface }: {
   const isActive = facts.status === "active";
   const nextChosen = account.nextChosen === true;
   const tint = engineTintOf(engine).color;
+  // The week behind the row: only an account that reports a weekly window and is signed in has one to draw.
+  const weekRow = account.authPresent ? facts.windows.find((row) => row.key === "weekly") ?? null : null;
+  const weekSeries = useWeeklySeries(engine, account.id, weekRow !== null);
   const open = openId === account.id;
   const toggle = () => setOpenId(open ? null : account.id);
   const removal = useArmed(() => void state.remove(account.id));
@@ -716,14 +755,14 @@ function AccountRow({ account, engine, quota, surface }: {
   const challenge = engine === "codex" ? account.deviceAuth ?? (signIn.challenge?.accountId === account.id ? signIn.challenge.deviceAuth : null) : null;
   const creditsOn = facts.credits && account.spendCredits === true;
   return (
-    <PhoneContext.Provider value={phone}>
+    <SizesContext.Provider value={s}>
       <div
         ref={rowRef}
         data-account-row={account.id}
         data-account-next-chosen={nextChosen ? "true" : undefined}
         {...(phone ? { "data-mobile2-account": account.id, "data-mobile2-account-state": facts.status } : {})}
         aria-busy={state.removing === account.id || undefined}
-        className={`relative ${s.rowPad} ${focused ? "ring-2 ring-inset ring-accent/50" : ""} ${state.removing === account.id ? "opacity-60" : ""}`}
+        className={`relative isolate ${s.rowPad} ${focused ? "ring-2 ring-inset ring-accent/50" : ""} ${state.removing === account.id ? "opacity-60" : ""}`}
         // The default account reads as a tinted wash + hairline identity bar —
         // no boxed borders, so the list stays one quiet column.
         style={isActive ? { background: `color-mix(in srgb, ${tint} 7%, transparent)`, boxShadow: `inset 2px 0 0 ${tint}` } : undefined}
@@ -733,6 +772,7 @@ function AccountRow({ account, engine, quota, surface }: {
           if (!open && event.currentTarget.contains(event.target as Node) && !(event.target as Element).closest("button, a, input, code")) toggle();
         }}
       >
+        {weekRow ? <AccountSparkline series={weekSeries} color={limitInk(Math.max(0, Math.min(100, 100 - weekRow.window.value.usedPercent)), engine)} stale={weekRow.window.stale} active={isActive} /> : null}
         <div data-account-head className={`flex items-start ${s.head}`}>
           <AccountStatusDot
             accountId={account.id}
@@ -789,7 +829,7 @@ function AccountRow({ account, engine, quota, surface }: {
           <RowRefusal account={account} state={state} engine={engine} phone={phone} />
         </div>
       </div>
-    </PhoneContext.Provider>
+    </SizesContext.Provider>
   );
 }
 
@@ -874,7 +914,7 @@ function ProjectAccountDetail({ context }: { context: ProjectAccountContext }) {
     signed_out or error — legacy Main included (issue #470) — and never removes
     the account. Codex rows never mount this (device login owns its own inline
     affordance in AccountRow). */
-function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow = false }: {
+function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow = false, primary = false }: {
   account: AccountOption;
   state: EngineAccountsState;
   loginBusy: boolean;
@@ -882,6 +922,8 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
   headSignIn?: boolean;
   /** Drawn inside an account row, on the row's own left edge. */
   inRow?: boolean;
+  /** The code's Submit is the surface's one filled button (the setup guide, while no agent is signed in). */
+  primary?: boolean;
 }) {
   const { t } = useLocale();
   const rowSizes = useSizes();
@@ -942,7 +984,7 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
       <div className="flex items-center gap-2">
         {/* Inside a row the status dot already spins for the sign-in in progress. */}
         {inRow ? null : <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none text-muted" aria-hidden />}
-        <span className="min-w-0 flex-1 text-[11px] text-muted">{t(key)}</span>
+        <span className={`min-w-0 flex-1 ${rowSizes.loginNote}`}>{t(key)}</span>
         {cancelable ? cancelButton : null}
       </div>
     );
@@ -964,10 +1006,12 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
             {/* The link renders only in awaiting_code — it is stale once the code
                 is submitted. The URL is server-vetted; render it verbatim. */}
             {login.loginUrl ? (
-              <a href={login.loginUrl} target="_blank" rel="noreferrer noopener" className="inline-flex min-h-[44px] items-center self-start text-[11px] font-semibold text-accent underline sm:min-h-6">
+              <a href={login.loginUrl} target="_blank" rel="noreferrer noopener" className={`inline-flex min-h-[44px] items-center self-start font-semibold text-accent underline sm:min-h-6 ${rowSizes.loginText}`}>
                 {t("accounts.claudeLogin.openLink")}
               </a>
             ) : null}
+            {/* One form lays out the field, Submit, the hint and Cancel, so a narrow surface can give the field the
+                whole line and stand Submit beside Cancel under the hint (the `login*` sizes say where). */}
             <form
               onSubmit={(event) => {
                 event.preventDefault();
@@ -977,7 +1021,7 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
                   void state.submitLoginCode(login.operationId, code);
                 });
               }}
-              className="flex items-center gap-2"
+              className="flex flex-wrap items-center gap-x-2 gap-y-1.5"
             >
               <input
                 type="text"
@@ -991,18 +1035,19 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
                 aria-label={t("accounts.claudeLogin.codeLabel")}
                 aria-describedby={hintId}
                 placeholder={t("accounts.claudeLogin.codePlaceholder")}
-                className="h-11 min-w-0 flex-1 rounded-[8px] border border-border bg-canvas px-2 font-mono text-[11.5px] outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8"
+                className={`h-11 min-w-0 flex-1 rounded-[8px] border border-border bg-canvas font-mono outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8 ${rowSizes.loginField}`}
               />
               <button
                 type="submit"
                 disabled={busy || submitted || code.trim() === ""}
-                className="h-11 shrink-0 rounded-[8px] border border-border bg-canvas px-2.5 text-[11px] font-semibold hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8"
+                data-account-login-submit={account.id}
+                className={`h-11 shrink-0 rounded-[8px] font-semibold disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8 ${rowSizes.loginSubmit} ${primary ? "bg-brand text-on-brand hover:opacity-90" : "border border-border bg-canvas hover:bg-sunken"}`}
               >
                 {t("accounts.claudeLogin.submit")}
               </button>
+              <p id={hintId} className={`leading-snug ${rowSizes.loginHint}`}>{t("accounts.claudeLogin.codeHint")}</p>
+              <div className={rowSizes.loginCancel}>{cancelButton}</div>
             </form>
-            <p id={hintId} className="text-[10px] leading-snug text-muted">{t("accounts.claudeLogin.codeHint")}</p>
-            <div className="flex justify-end">{cancelButton}</div>
           </>
         ) : null}
       </div>
@@ -1013,12 +1058,12 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
   if (login && login.result?.status === "failure") {
     return (
       <div ref={rowRef} tabIndex={-1} role="alert" className={`flex items-center gap-2 ${pad} focus-visible:outline-none`}>
-        <span className="min-w-0 flex-1 text-[10.5px] font-semibold text-danger">{claudeLoginErrorText(t, login.result.code)}</span>
+        <span className={`min-w-0 flex-1 font-semibold text-danger ${rowSizes.loginError}`}>{claudeLoginErrorText(t, login.result.code)}</span>
         <button
           type="button"
           onClick={() => activate(() => void state.retryLogin(account.id))}
           disabled={busy || loginBusy}
-          className="inline-flex min-h-[44px] shrink-0 items-center rounded-[7px] border border-border bg-canvas px-2 py-0.5 text-[11px] font-semibold hover:bg-sunken disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-6"
+          className={`inline-flex min-h-[44px] shrink-0 items-center rounded-[7px] border border-border bg-canvas px-2 py-0.5 font-semibold hover:bg-sunken disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-6 ${rowSizes.loginText}`}
         >
           {t("accounts.retry")}
         </button>
@@ -1049,6 +1094,107 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
   }
 
   return null;
+}
+
+/* ── What a program's row in the setup guide embeds (docs/design/onboarding-v2.md §3.2, §4.4) ── */
+
+/** The share of the session limit an account has left and when that limit starts over; null without a session reading. */
+export function accountSessionLeft(account: AccountOption, now: number): { left: number; resetsAt: number | null } | null {
+  const session = accountQuota(account, now).session;
+  if (!session) return null;
+  return { left: Math.round(Math.max(0, Math.min(100, 100 - session.value.usedPercent))), resetsAt: session.value.resetsAt };
+}
+
+/** Whether a row may start this account's sign-in: the rule the account rows use. */
+export function accountSignInAvailable(engine: "claude" | "codex", account: AccountOption): boolean {
+  return mobileSignInAvailable(engine, account);
+}
+
+/** What an account's sign-in has on screen: a sign-in under way, a Claude sign-in that failed and offers Retry, or nothing. */
+export function accountSignInPhase(engine: "claude" | "codex", account: AccountOption, signIn: AccountSignIn): "running" | "failed" | null {
+  if (engine === "claude") {
+    if (account.provider || account.login == null) return null;
+    if (NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase)) return "running";
+    return account.login.result?.status === "failure" ? "failed" : null;
+  }
+  return account.loginPending || account.deviceAuth || signIn.challenge?.accountId === account.id ? "running" : null;
+}
+
+/**
+ * One account's sign-in as this panel draws it, for a row of the setup guide that
+ * embeds it, at that row's scale (`GUIDE`): Claude's link, code field and Cancel (or
+ * its failure with Retry), Codex's link, device code and Cancel. It draws nothing
+ * while {@link accountSignInPhase} is null.
+ */
+export function AccountSignInBlock({ state, account, signIn, primary = false }: {
+  state: EngineAccountsState;
+  account: AccountOption;
+  signIn: AccountSignIn;
+  /** Claude's Submit is the surface's one filled button. */
+  primary?: boolean;
+}) {
+  const { t } = useLocale();
+  const engine = state.engine;
+  const s = GUIDE;
+  const loginBusy = engine === "claude" && state.accounts.some((candidate) => candidate.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(candidate.login.phase));
+  const challenge = engine === "codex" ? account.deviceAuth ?? (signIn.challenge?.accountId === account.id ? signIn.challenge.deviceAuth : null) : null;
+  return (
+    <SizesContext.Provider value={s}>
+      {engine === "claude" ? (
+        <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn inRow primary={primary} />
+      ) : challenge ? (
+        <DeviceSignInLine account={account} deviceAuth={challenge} onCancel={() => signIn.cancel(account)} />
+      ) : account.loginPending ? (
+        /* A device sign-in the page did not start itself (a reload, another tab): its link and code were handed to that press only. */
+        <div data-account-signin={account.id} className={`flex items-center gap-x-2 leading-snug ${s.loginNote}`}>
+          <span className="min-w-0 flex-1">{t("accounts.pendingLogin")}</span>
+          <button type="button" data-account-signin-cancel={account.id} onClick={() => signIn.cancel(account)} className={`${quietAction(s)} ${s.edge}`}>{t("mobile2.accounts.cancelSignIn")}</button>
+        </div>
+      ) : null}
+    </SizesContext.Provider>
+  );
+}
+
+/**
+ * The name a new account needs before its sign-in can start, as a row's own
+ * form: the field, Add and Cancel. Add creates the account and starts the
+ * engine's sign-in, as the accounts screen's add row does. The field is 16 px
+ * on a phone so iOS never zooms.
+ */
+export function AddAccountForm({ state, disabled, onClose }: { state: EngineAccountsState; disabled: boolean; onClose: () => void }) {
+  const { t } = useLocale();
+  const [label, setLabel] = useState("");
+  const busy = state.mutation !== null;
+  return (
+    <form
+      data-account-add-form={state.engine}
+      className="flex min-w-0 flex-wrap items-center gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const trimmed = label.trim();
+        if (!trimmed || busy || disabled) return;
+        void state.add(trimmed).then((created) => { if (created) onClose(); });
+      }}
+    >
+      <input
+        value={label}
+        onChange={(event) => setLabel(event.target.value)}
+        aria-label={t("mobile2.accounts.addLabel")}
+        placeholder={t("accounts.labelPlaceholder")}
+        autoComplete="off"
+        autoCapitalize="words"
+        // eslint-disable-next-line jsx-a11y/no-autofocus -- the action the person just pressed became this field
+        autoFocus
+        className="h-8 min-w-0 max-w-[280px] flex-[1_1_12rem] rounded-[8px] border border-border bg-canvas px-2.5 text-ui text-primary outline-none placeholder:text-muted focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11 max-sm:max-w-none max-sm:flex-[1_1_100%] max-sm:text-[16px]"
+      />
+      <button type="submit" disabled={busy || disabled || label.trim() === ""} className="inline-flex h-8 shrink-0 items-center justify-center rounded-[8px] border border-border bg-card px-3.5 text-ui font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-50 max-sm:h-11">
+        {t("accounts.confirmAdd")}
+      </button>
+      <button type="button" onClick={onClose} className="inline-flex min-h-8 shrink-0 items-center justify-center rounded-[6px] px-1.5 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11 max-sm:min-w-11">
+        {t("mobile2.accounts.addCancel")}
+      </button>
+    </form>
+  );
 }
 
 /** Derived polite announcement for the sign-in live region (C9): the code-ready

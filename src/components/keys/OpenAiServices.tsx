@@ -1,6 +1,6 @@
 "use client";
 
-import { AudioLines, Brain, ChevronRight, ListChecks, Lock, MessageCircleQuestion, Mic, Volume2, type LucideIcon } from "lucide-react";
+import { AudioLines, Brain, ChevronRight, ListChecks, Lock, Mic, Volume2, type LucideIcon } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { SettingSwitch } from "@/components/ProjectSettingRow";
@@ -26,7 +26,7 @@ const WITHIN = "shadow-[inset_2px_0_0_var(--border-default)]";
 type Size = "menu" | "sheet";
 type T = ReturnType<typeof useLocale>["t"];
 
-export const SERVICE_FEATURES = ["asks", "memory", "rules", "dictation", "read", "voice"] as const;
+export const SERVICE_FEATURES = ["memory", "rules", "dictation", "read", "voice"] as const;
 export type ServiceFeature = typeof SERVICE_FEATURES[number];
 export interface ServiceOption { id: string; available: boolean }
 /** One feature as the route answers it: the policy's resolution without its credential, and the feature's choices. */
@@ -41,13 +41,13 @@ export interface ServiceState {
 }
 export interface ServicesView { openaiKey: KeySource; features: ServiceState[] }
 
-const ICON: Record<ServiceFeature, LucideIcon> = { asks: MessageCircleQuestion, memory: Brain, rules: ListChecks, dictation: Mic, read: Volume2, voice: AudioLines };
+const ICON: Record<ServiceFeature, LucideIcon> = { memory: Brain, rules: ListChecks, dictation: Mic, read: Volume2, voice: AudioLines };
 const NAME: Record<ServiceFeature, MessageKey> = {
-  asks: "asksYou.label", memory: "openaiServices.feature.memory", rules: "roleMemory.row",
+  memory: "openaiServices.feature.memory", rules: "roleMemory.row",
   dictation: "onboarding.voiceTitle", read: "openaiServices.feature.read", voice: "voiceCompanion.settings.label",
 };
 const WHAT: Record<ServiceFeature, MessageKey> = {
-  asks: "openaiServices.what.asks", memory: "openaiServices.what.memory", rules: "openaiServices.what.rules",
+  memory: "openaiServices.what.memory", rules: "openaiServices.what.rules",
   dictation: "openaiServices.what.dictation", read: "openaiServices.what.read", voice: "openaiServices.what.voice",
 };
 /* The sentence each feature's own menu shows when its variable fixes the choice. */

@@ -7,6 +7,7 @@ import { GLYPH_STATE, GLYPH_TURN_MS, glyphTier, modelGlyphKind, modelGlyphName }
 test("every catalogued Claude and Codex model has its glyph, by family", () => {
   expect(ENGINE_MODELS.claude.map((option) => modelGlyphKind("claude", option.id))).toEqual(["opus", "fable", "fable", "fable", "sonnet", "sonnet", "haiku", "haiku", "haiku"]);
   expect(ENGINE_MODELS.codex.map((option) => [option.id, modelGlyphKind("codex", option.id)])).toEqual([
+    ["gpt-6.3-astra", "astra"],
     ["gpt-6.2-sol", "sol"],
     ["gpt-6.2-astra", "astra"],
     ["gpt-6-astra", "astra"],
@@ -100,6 +101,7 @@ test("GPT-6.2 models retain their family glyph and catalogue label", () => {
   expect(modelGlyphKind("codex", "gpt-6.2-sol")).toBe("sol");
   expect(modelGlyphKind("codex", "gpt-6.2-astra")).toBe("astra");
   expect(modelGlyphName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+  expect(modelGlyphName("codex", "gpt-6.3-astra")).toBe("GPT-6.3-Astra");
   expect(modelGlyphName("codex", "gpt-6.2-astra")).toBe("GPT-6.2-Astra");
 });
 

@@ -10,6 +10,8 @@ const EDGE = 8;
 
 type Box = { top: number; bottom: number; left: number; right: number; width: number };
 export type BubblePosition = { left: number; top: number; maxWidth?: number; width?: number; minHeight?: number };
+/** What a host's placement answers while it is still working its place out in a later task: the bubble stays hidden until the host renders again. */
+export const PLACEMENT_PENDING = "pending";
 
 /**
  * Where a bubble of `size` goes against `anchor`: on the asked side when it
@@ -60,8 +62,8 @@ export function TooltipBubble({
   className: string;
   /** The host's own box, read when the bubble is placed: the side that keeps the bubble inside it is preferred. */
   within?: () => { top: number; bottom: number } | null;
-  /** A placement of the host's own, tried first; it may narrow the bubble. Null falls back to above or below the anchor. */
-  place?: (bubble: HTMLElement) => BubblePosition | null;
+  /** A placement of the host's own, tried first; it may narrow the bubble. Null falls back to above or below the anchor; PLACEMENT_PENDING keeps the bubble hidden until the host renders again with its answer. */
+  place?: (bubble: HTMLElement) => BubblePosition | null | typeof PLACEMENT_PENDING;
   children: ReactNode;
 }) {
   const bubbleRef = useRef<HTMLSpanElement>(null);
@@ -76,6 +78,7 @@ export function TooltipBubble({
       bubble.style.width = "";
       bubble.style.minHeight = "";
       const own = place?.(bubble);
+      if (own === PLACEMENT_PENDING) { setPosition(null); return; }
       if (own) { setPosition(own); return; }
       setPosition(
         tooltipPlacement(

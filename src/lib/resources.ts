@@ -2,6 +2,7 @@ import { agentStateMetricsForStorage, validAgentStateDisplay, agentStateActivity
 import { normalizeAgentStateMetrics } from "@/lib/agentState/store";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { procBackend } from "@/lib/proc";
+import { systemLoad } from "@/lib/proc/load";
 import type { ProcBackend } from "@/lib/proc";
 import { systemBootEpoch, systemBootEpochAsync } from "@/lib/processIdentity";
 import crypto from "node:crypto";
@@ -38,6 +39,7 @@ import { recordHelperGroup } from "@/lib/helperLease";
 import { fsyncPath } from "@/lib/state/durableJson";
 
 import { RESOURCE_STRUCTURED_HOST_LIMIT, type FileEntry, type ResourceSession, type ResourcesPayload, type ResourcesViewer } from "./types";
+import type { BackgroundWork } from "./maintenance/types";
 
 /**
  * System memory pressure + per-agent-session memory attribution, the data
@@ -143,6 +145,7 @@ export function parseResourcesFixture(raw: string): ResourcesPayload {
     && finiteNonNegative(system.ramAvailable)
     && finiteNonNegative(system.swapTotal)
     && finiteNonNegative(system.swapUsed)
+    && validResourceLoad(system)
     && typeof system.capturedAt === "string"
     && Number.isFinite(Date.parse(system.capturedAt))
   );
@@ -164,13 +167,24 @@ export function parseResourcesFixture(raw: string): ResourcesPayload {
   if (candidate.viewer !== undefined && candidate.viewer !== null && !validResourceViewer(candidate.viewer)) {
     throw new Error("invalid resources fixture: viewer must be a Delegatus process section");
   }
+  if (candidate.background !== undefined && !validBackgroundWork(candidate.background)) {
+    throw new Error("invalid resources fixture: background must be a background work report");
+  }
   return {
     system: system ?? null,
     sessions: candidate.sessions,
     ...(sessionsCapturedAt !== undefined ? { sessionsCapturedAt } : {}),
     ...(candidate.sessionsStale !== undefined ? { sessionsStale: candidate.sessionsStale } : {}),
     ...(candidate.viewer !== undefined ? { viewer: candidate.viewer } : {}),
+    ...(candidate.background !== undefined ? { background: candidate.background } : {}),
   };
+}
+
+function validBackgroundWork(value: unknown): value is BackgroundWork {
+  return record(value) && ["on", "dry-run", "off", "forced-off"].includes(value.cleaner as string) && Array.isArray(value.workers)
+    && value.workers.every((worker) => record(worker) && typeof worker.id === "string" && typeof worker.running === "boolean"
+      && (worker.cpuPercent === null || finiteNonNegative(worker.cpuPercent)) && (worker.rssBytes === null || finiteNonNegative(worker.rssBytes))
+      && Array.isArray(worker.passes) && Array.isArray(worker.waiting));
 }
 
 function validResourceViewer(value: unknown): value is ResourcesViewer {
@@ -187,7 +201,10 @@ function validResourceViewer(value: unknown): value is ResourcesViewer {
 }
 
 function timestampSystemMemory(system: ReturnType<ProcBackend["systemMemory"]>): ResourcesPayload["system"] {
-  return system ? { ...system, capturedAt: new Date().toISOString() } : null;
+  /* The load average rides on every memory stamp: the same poll, the same
+     payload, no second timer. A host that cannot report one omits both keys. */
+  const load = system ? systemLoad() : null;
+  return system ? { ...system, ...(load ?? {}), capturedAt: new Date().toISOString() } : null;
 }
 
 type CaptureResourceSystem = (previous?: ResourcesPayload["system"]) => ResourcesPayload["system"];
@@ -1115,13 +1132,22 @@ function nullableBoolean(value: unknown): value is boolean | null {
   return value === null || typeof value === "boolean";
 }
 
+/** Both load keys are present together or absent together; an older payload and a host with no load average carry neither. */
+function validResourceLoad(value: { loadAverage?: unknown; cpuCores?: unknown }): boolean {
+  const hasLoad = value.loadAverage !== undefined;
+  const hasCores = value.cpuCores !== undefined;
+  if (!hasLoad && !hasCores) return true;
+  return finiteNonNegative(value.loadAverage) && Number.isSafeInteger(value.cpuCores) && (value.cpuCores as number) > 0;
+}
+
 function validResourceSystem(value: unknown): boolean {
   if (value === null) return true;
-  if (!record(value) || !exactKeys(value, ["ramTotal", "ramAvailable", "swapTotal", "swapUsed", "capturedAt"])) return false;
+  if (!record(value) || !exactKeys(value, ["ramTotal", "ramAvailable", "swapTotal", "swapUsed", "capturedAt"], ["loadAverage", "cpuCores"])) return false;
   return finiteNonNegative(value.ramTotal)
     && finiteNonNegative(value.ramAvailable)
     && finiteNonNegative(value.swapTotal)
     && finiteNonNegative(value.swapUsed)
+    && validResourceLoad(value)
     && typeof value.capturedAt === "string"
     && Number.isFinite(Date.parse(value.capturedAt));
 }
@@ -1322,11 +1348,23 @@ export function readCachedResourceSessions(): { sessions: ResourceSession[]; sta
       || observation.value.payload.sessionsStale === true || observation.degradedReason !== undefined };
 }
 
+/** The stored system reading keeps the five memory keys earlier releases read
+    strictly: the load average is a live display value, and an older MCP server or
+    a rolled-back Viewer rejects the whole observation if it finds the load pair. */
+function systemForStorage(system: ResourcesPayload["system"]): ResourcesPayload["system"] {
+  if (!system) return system;
+  const { ramTotal, ramAvailable, swapTotal, swapUsed, capturedAt } = system;
+  return { ramTotal, ramAvailable, swapTotal, swapUsed, capturedAt };
+}
+
 export function serializeResourceObservationForStorage(observation: ResourceObservation<CollectedResources>): string {
   const payload = observation.value.payload;
-  const storedObservation = payload.agentState
-    ? { ...observation, value: { ...observation.value, payload: { ...payload, agentState: agentStateMetricsForStorage(payload.agentState) } } }
-    : observation;
+  const storedPayload = {
+    ...payload,
+    system: systemForStorage(payload.system),
+    ...(payload.agentState ? { agentState: agentStateMetricsForStorage(payload.agentState) } : {}),
+  };
+  const storedObservation = { ...observation, value: { ...observation.value, payload: storedPayload } };
   return JSON.stringify({ version: RESOURCE_OBSERVATION_SCHEMA_VERSION, observation: storedObservation }) + "\n";
 }
 
@@ -2712,6 +2750,22 @@ async function withViewerSection(read: ResourcesRead, deadline?: number): Promis
   return { ...read, payload: { ...read.payload, viewer, viewerUnavailable: unavailable } };
 }
 
+/** Only the Viewer started these processes, so only it reports them. A failed
+    reading leaves the section out. */
+async function readViewerBackgroundWork(): Promise<BackgroundWork | null> {
+  if (stateOwner() !== "viewer") return null;
+  try {
+    const [{ readBackgroundWork }, { cleanerPanelState }] = await Promise.all([
+      import("@/lib/maintenance/workers"), import("@/lib/cleaner/mode"),
+    ]);
+    const { operatorDiskCleanerEnabled } = await import("@/lib/operator/settings");
+    return await readBackgroundWork({ cleaner: cleanerPanelState(process.env, operatorDiskCleanerEnabled()) });
+  } catch (error) {
+    console.error(`[resources] background work unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
 export async function readResourcesWithDiagnostic(fresh = false, options: ResourcesReadOptions = {}): Promise<ResourcesRead> {
   const fixturePath = process.env.LLV_RESOURCES_FIXTURE;
   if (fixturePath) {
@@ -2746,6 +2800,7 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
   );
   const { currentMemoryPressure } = await import("@/lib/state/memoryPressure");
   const memoryPressure = currentMemoryPressure();
+  const background = await readViewerBackgroundWork();
   return {
     ...read,
     payload: {
@@ -2753,6 +2808,7 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
       agentState: readAgentStateMetrics(agentRegistry()),
       diskPressure: pressure,
       ...(memoryPressure ? { memoryPressure } : {}),
+      ...(background ? { background } : {}),
       worktreeSweep: worktreeSweepStatus(),
       tempSweep: tempSweepStatus(),
       releaseRetention: releaseRetentionStatus(),

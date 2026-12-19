@@ -6,7 +6,7 @@ import type { NextRequest } from "next/server";
 
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
+import { jsonRpcMessages, TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
 import { mcpHttpRefusal as refusal, MCP_REFUSAL_HEADER, MCP_CHECK_HEADER, MCP_CHECK_PATTERN } from "./httpResponse";
 import { MCP_MAX_REQUEST_BODY_BYTES } from "./inputLimits";
 import { logCallerIdentificationError } from "./callerIdentification";
@@ -123,11 +123,6 @@ function inflightKey(capability: string, connectionId: string, requestId: unknow
   return JSON.stringify([capability, connectionId, requestId]);
 }
 
-function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
-  const messages = Array.isArray(body) ? body : [body];
-  return messages.filter((message): message is Record<string, unknown> => Boolean(message) && typeof message === "object");
-}
-
 let testDependencies: McpHttpDependencies | null = null;
 
 /** Test seam: a Next route takes no dependency argument. */
@@ -225,6 +220,13 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
     return refusal(400, -32700, "Parse error: the request body is not JSON.");
   }
   const messages = jsonRpcMessages(body);
+  if (messages.length > 1 && messages.some(message => {
+    if (message.method !== "tools/call") return false;
+    const params = message.params as { name?: unknown; arguments?: { action?: unknown } } | undefined;
+    return params?.name === "recorded_check" && params.arguments?.action === "read";
+  })) {
+    return refusal(400, -32600, "recorded_check receipt reads must be sent outside a JSON-RPC batch.");
+  }
   const connectionId = request.headers.get(CONNECTION_HEADER) ?? "";
   if (connectionId && !CONNECTION_PATTERN.test(connectionId)) {
     return refusal(400, -32600, "The MCP connection identifier is malformed.");

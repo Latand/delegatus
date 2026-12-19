@@ -13,18 +13,19 @@ import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSucce
 import { isReleasePublishStage } from "@/lib/pipelines/releaseTagPolicy";
 import { createPipelineFromRequest } from "@/lib/pipelines/engine";
 import { releaseCutFromTag } from "../../../scripts/release-verify";
-import { readReleaseProject } from "./store";
+import { readReleaseProject, terminalReleasePreparation } from "./store";
 import type { CreatePipelineRequest, Pipeline } from "@/lib/pipelines/types";
 import { MAX_STAGE_PROMPT_LENGTH } from "@/lib/pipelines/limits";
-import { productionReleaseController, releaseRequestDigest, ReleaseValidationRefusal, type ReleasePorts } from "./run";
+import { productionReleaseController, ReleaseForgeUnavailable, releaseRequestDigest, ReleaseValidationRefusal, type ReleasePorts } from "./run";
 import { releaseCut, type ReleaseChange, type ReleaseDeployment } from "./policy";
 import { RELEASE_DEFAULTS } from "./settings";
 import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
-import { proveForgeRelease, type MergedReleasePr } from "./mergeProof";
+import { proveForgeRelease, proveReleasePrIdentity, releasePrIsAncestor, type MergedReleasePr } from "./mergeProof";
 
 const commitSha = /^[a-f0-9]{40}$/;
 async function command(file: string, args: string[], cwd?: string): Promise<string> {
-  return (await promisify(execFile)(file, args, { cwd, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
+  const env = file === "git" ? { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } : process.env;
+  return (await promisify(execFile)(file, args, { cwd, env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
 }
 function compareReleaseVersions(a: string, b: string): number {
   const left = a.slice(1).split(".").map(BigInt), right = b.slice(1).split(".").map(BigInt);
@@ -37,23 +38,37 @@ export async function latestReleaseTag(repoDir: string, run: typeof command = co
   return readLatestReleaseTag(repoDir, run);
 }
 async function readLatestReleaseTag(repoDir: string, run: typeof command) {
-  const refs = (await run("git", ["ls-remote", "--tags", "--refs", "origin"], repoDir)).split("\n")
-    .map(line => line.trim().split(/\s+/)).filter(parts => parts.length === 2 && /^refs\/tags\/v\d+\.\d+\.\d+$/.test(parts[1]!));
-  refs.sort((a, b) => compareReleaseVersions(a[1]!.slice("refs/tags/".length), b[1]!.slice("refs/tags/".length)));
-  const [object, ref] = refs[0] ?? [];
-  if (!object || !ref) throw new Error("release waits for an existing version tag");
-  const name = ref.slice("refs/tags/".length);
-  const local = await run("git", ["rev-parse", ref], repoDir);
-  if (local !== object) throw new Error("latest remote release tag is missing or differs locally");
-  const annotation = await run("git", ["cat-file", "-p", ref], repoDir);
+  const tag = (await remoteReleaseTags(repoDir, run))[0];
+  if (!tag) throw new Error("release waits for an existing version tag");
+  const git = (...args: string[]) => run("git", args, repoDir);
+  const target = await releaseTagTarget(tag, git);
+  if (!target) throw new Error("latest remote release tag is missing or differs locally");
+  const { name, ref } = tag;
+  const timestamp = await git("for-each-ref", "--format=%(creatordate:unix)", ref);
+  if (!/^\d+$/.test(timestamp)) throw new Error("latest remote release tag date is unreadable");
+  return { name, version: name.slice(1), at: Number(timestamp) * 1000, boundary: target.boundary };
+}
+async function remoteReleaseTags(repoDir: string, run: typeof command) {
+  return (await run("git", ["ls-remote", "--tags", "--refs", "origin"], repoDir)).split("\n")
+    .map(line => line.trim().split(/\s+/))
+    .filter(parts => parts.length === 2 && commitSha.test(parts[0]!) && /^refs\/tags\/v\d+\.\d+\.\d+$/.test(parts[1]!))
+    .map(([object, ref]) => ({ object: object!, ref: ref!, name: ref!.slice("refs/tags/".length) }))
+    .sort((a, b) => compareReleaseVersions(a.name, b.name));
+}
+async function releaseTagTarget(tag: { ref: string; object: string }, git: (...args: string[]) => Promise<string>) {
+  if (await git("rev-parse", tag.ref) !== tag.object) return null;
+  const revision = await git("rev-parse", "--verify", `${tag.object}^{commit}`);
+  if (!commitSha.test(revision)) throw new Error("remote release tag revision is unreadable");
+  if (revision === tag.object) return { revision, boundary: null };
+  const annotation = await git("cat-file", "-p", tag.object);
   const boundary = releaseCutFromTag(annotation);
   if (boundary) {
-    try { await run("git", ["merge-base", "--is-ancestor", boundary, `${name}^{commit}`], repoDir); }
-    catch { throw new Error("latest remote release tag has an invalid changelog boundary"); }
+    try { await git("merge-base", "--is-ancestor", boundary, revision); }
+    catch { throw new Error("remote release tag has an invalid changelog boundary"); }
+  } else if (/^Release-Cut:/im.test(annotation)) {
+    throw new Error("remote release tag has an invalid changelog boundary");
   }
-  const timestamp = await run("git", ["for-each-ref", "--format=%(creatordate:unix)", ref], repoDir);
-  if (!/^\d+$/.test(timestamp)) throw new Error("latest remote release tag date is unreadable");
-  return { name, version: name.slice(1), at: Number(timestamp) * 1000, boundary };
+  return { revision, boundary };
 }
 async function releasePackage(revision: string, git: (...args: string[]) => Promise<string>): Promise<{ name: string; version: string } | null> {
   if (!await git("ls-tree", "--name-only", revision, "--", "package.json")) return null;
@@ -63,59 +78,63 @@ async function releasePackage(revision: string, git: (...args: string[]) => Prom
   }
   return { name: metadata.name, version: metadata.version };
 }
-async function registryHasRelease(packageName: string, version: string): Promise<boolean> {
+async function registryRelease(packageName: string, version: string): Promise<{ version?: string; gitHead?: string } | null> {
   const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(15_000) });
   if (!response.ok && response.status !== 404) throw new Error("release registry status is unreadable");
-  return response.ok && (await response.json() as { version?: string }).version === version;
+  return response.ok ? await response.json() : null;
 }
-export async function mergedReleasePullRequests(repo: string, version: string, main: string, git: (...args: string[]) => Promise<string>, run: typeof command = command): Promise<MergedReleasePr[]> {
-  if (!/^\d+\.\d+\.\d+$/.test(version)) return [];
+async function registryHasRelease(packageName: string, version: string, revision: string): Promise<boolean> {
+  const manifest = await registryRelease(packageName, version);
+  return manifest?.version === version && manifest.gitHead === revision;
+}
+export async function mergedReleasePullRequests(repo: string, search: string | { branch: string; taggedVersion: string },
+  main: string, git: (...args: string[]) => Promise<string>, run: typeof command = command): Promise<MergedReleasePr[]> {
+  const stableVersion = /^\d+\.\d+\.\d+$/;
+  if (typeof search === "string" && !stableVersion.test(search)) return [];
+  const filter = typeof search === "string" ? ["--search", `Release ${search}`] : ["--head", search.branch];
+  const titlePrefix = typeof search === "string" ? `Release ${search}` : "Release ";
+  let rows: {
+    title?: string; number?: number; baseRefName?: string; mergedAt?: string | null; headRefOid?: string;
+    headRefName?: string; isCrossRepository?: boolean; body?: string; mergeCommit?: { oid?: string } | null;
+  }[];
   try {
-    const rows = JSON.parse(await run("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--base", "main", "--search", `Release ${version}`, "--limit", "100", "--json", "title,number,baseRefName,mergedAt,headRefOid,headRefName,isCrossRepository,mergeCommit,body"])) as {
-      title?: string; number?: number; baseRefName?: string; mergedAt?: string | null; headRefOid?: string;
-      headRefName?: string; isCrossRepository?: boolean; body?: string; mergeCommit?: { oid?: string } | null;
-    }[];
-    const candidates: MergedReleasePr[] = [];
-    for (const row of rows) {
-      const commit = row.mergeCommit?.oid;
-      if (row.title !== `Release ${version}` || row.baseRefName !== "main" || !row.mergedAt
-        || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
-      try {
-        await git("merge-base", "--is-ancestor", commit!, main);
-        const pkg = await releasePackage(commit!, git);
-        if (pkg?.version === version) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
-          branch: row.headRefName, body: row.body, sameRepository: row.isCrossRepository === false });
-      } catch { /* A stale or unreadable PR is not recovery evidence. */ }
+    rows = JSON.parse(await run("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--base", "main", ...filter, "--limit", "100", "--json", "title,number,baseRefName,mergedAt,headRefOid,headRefName,isCrossRepository,mergeCommit,body"]));
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+      throw new Error("invalid merged release PR list");
     }
-    return candidates;
-  } catch { return []; }
+  } catch (error) { throw new ReleaseForgeUnavailable(error); }
+  const candidates: MergedReleasePr[] = [];
+  for (const row of rows) {
+    const commit = row.mergeCommit?.oid;
+    if (typeof row.title !== "string" || !row.title.startsWith(titlePrefix) || row.baseRefName !== "main" || !row.mergedAt
+      || (typeof search !== "string" && row.headRefName !== search.branch)
+      || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
+    if (!await releasePrIsAncestor(git, commit!, main)) continue;
+    try {
+      const pkg = await releasePackage(commit!, git);
+      if (!pkg) continue;
+      const versionMatches = typeof search === "string" ? pkg.version === search
+        : pkg.version !== search.taggedVersion && stableVersion.test(pkg.version) && row.title.startsWith(`Release ${pkg.version}`);
+      if (versionMatches) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
+        branch: row.headRefName, body: row.body, sameRepository: row.isCrossRepository === false });
+    } catch (error) { throw new ReleaseForgeUnavailable(error); }
+  }
+  return candidates;
 }
 /** A tag alone cannot prove publication, and an unrelated cut cannot supersede this run. */
 export async function supersedingReleaseTag(repoDir: string, saved: { cut: string; lastTag: string }, run: typeof command = command,
   published: typeof registryHasRelease = registryHasRelease): Promise<string | null> {
-  const old = saved.lastTag.slice(1).split(".").map(BigInt);
   await run("git", ["fetch", "origin", "main", "--tags"], repoDir);
-  const lines = (await run("git", ["ls-remote", "--tags", "--refs", "origin"], repoDir)).split("\n")
-    .map(line => line.trim().split(/\s+/)).filter(parts => parts.length === 2 && /^refs\/tags\/v\d+\.\d+\.\d+$/.test(parts[1]!))
-    .map(([object, ref]) => ({ object: object!, name: ref!.slice("refs/tags/".length) }))
-    .sort((a, b) => compareReleaseVersions(a.name, b.name));
-  const candidates = lines.filter(({ name }) => {
-    const next = name.slice(1).split(".").map(BigInt);
-    for (let index = 0; index < old.length; index++) {
-      if (next[index] !== old[index]) return next[index] > old[index];
-    }
-    return false;
-  });
-  if (candidates.length === 0) return null;
-  const pkg = await releasePackage("origin/main", (...args) => run("git", args, repoDir));
-  if (!pkg) return null;
-  for (const { name, object } of candidates) {
-    const version = name.slice(1);
-    if (await run("git", ["rev-parse", `refs/tags/${name}`], repoDir) !== object) continue;
-    const revision = await run("git", ["rev-parse", `${name}^{commit}`], repoDir);
-    try { await run("git", ["merge-base", "--is-ancestor", saved.cut, revision], repoDir); }
+  const git = (...args: string[]) => run("git", args, repoDir);
+  for (const tag of await remoteReleaseTags(repoDir, run)) {
+    if (compareReleaseVersions(tag.name, saved.lastTag) >= 0) break;
+    const target = await releaseTagTarget(tag, git);
+    if (!target?.boundary) continue;
+    try { await git("merge-base", "--is-ancestor", saved.cut, target.boundary); }
     catch (error) { if ((error as { code?: number }).code === 1) continue; throw error; }
-    if (await published(pkg.name, version)) return name;
+    const version = tag.name.slice(1);
+    const pkg = await releasePackage(target.revision, git);
+    if (pkg?.version === version && await published(pkg.name, version, target.revision)) return tag.name;
   }
   return null;
 }
@@ -220,6 +239,11 @@ export async function createReleasePipeline(request: CreatePipelineRequest, key:
   }
   throw new Error(result.error ?? "release pipeline refused");
 }
+function mergeActive(lane: Pipeline): boolean {
+  return !!lane.delivery?.active || !!lane.merge
+    && ["queued", "checking", "waiting-checks", "updating", "merging", "refreshing"].includes(lane.merge.state);
+}
+
 export function releaseControllerForSources(sources: SeatTickSources) {
   // The original preparation can retain a cancelled merge after ownership moves.
   const lanes = () => {
@@ -264,30 +288,47 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       }
       const cut = frozenCut ? { revision: frozenCut } : await releaseCut(deployments, isAncestor, sources.now());
       const changes = cut ? await changesSinceRelease(repoDir, name, cut.revision, command, tag.boundary) : [];
-      const registryHasTag = await registryHasRelease(pkg.name, version);
+      const registryHasTag = (await registryRelease(pkg.name, version))?.version === version;
       const repo = await command("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], repoDir);
       const snapshot = lanes();
-      const releasePrs = pkg.version !== version ? await mergedReleasePullRequests(repo, pkg.version, main, git) : [];
+      let savedReleases: ReturnType<typeof readReleaseProject> | undefined;
+      const releaseProject = () => savedReleases ??= readReleaseProject(project);
+      const versionMismatch = pkg.version !== version;
+      let releasePrs: MergedReleasePr[] = [];
+      if (versionMismatch) {
+        releasePrs = await mergedReleasePullRequests(repo, pkg.version, main, git);
+      } else if (frozenCut) {
+        // A correction can restore the tagged version before the first handoff.
+        // Look up that preparation's branch so the landing can still be proved.
+        const { live } = releaseProject();
+        if (live?.cut === frozenCut && live.lastTag === name && live.phase !== "publish" && live.pipelineId) {
+          const ref = snapshot.find(live.pipelineId)?.delivery?.target.branch;
+          if (ref?.startsWith("refs/heads/") && ref.length > "refs/heads/".length) {
+            releasePrs = await mergedReleasePullRequests(repo, { branch: ref.slice("refs/heads/".length), taggedVersion: version }, main, git);
+          }
+        }
+      }
       let recovery: { commit: string; pr: number; cut: string | null } | null = null;
       let recoveryForPipeline: string | undefined;
       if (releasePrs.length) {
-        const { live, history } = readReleaseProject(project);
-        const recorded = [live, ...history];
+        const { live, history } = releaseProject();
+        const recorded = versionMismatch ? [live, ...history] : [live];
         const proven: { commit: string; pr: number; cut: string; preparationId: string }[] = [];
         for (const runRecord of recorded) {
           if (!runRecord || runRecord.lastTag !== name || !commitSha.test(runRecord.cut)) continue;
           const preparationId = runRecord.releasePipelineId ?? runRecord.pipelineId;
           const preparation = preparationId && snapshot.find(preparationId);
           if (!preparation || canonicalOrchestratorProject(preparation.project) !== project) continue;
-          const receipt = snapshot.resolve(preparation).merge;
+          const mergeOwner = snapshot.resolve(preparation);
+          const receipt = mergeOwner.merge;
           for (const releasePr of releasePrs) {
-            const directHandoff = receipt?.state === "merged" && receipt.by === "auto-merge"
-              && receipt.prNumber === releasePr.pr && receipt.mergeCommit === releasePr.commit
-              && receipt.repository?.toLowerCase() === repo.toLowerCase();
-            if (directHandoff) {
-              try { await git("merge-base", "--is-ancestor", runRecord.cut, main); }
-              catch { continue; }
-              proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
+            // A numbered engine receipt binds the candidate before either route can prove the handoff.
+            if (receipt?.state === "merged" && receipt.by === "auto-merge" && receipt.prNumber != null) {
+              if (receipt.prNumber === releasePr.pr && receipt.mergeCommit === releasePr.commit
+                && receipt.repository?.toLowerCase() === repo.toLowerCase() && receipt.mergedHead === releasePr.head
+                && await proveReleasePrIdentity(repo, releasePr, runRecord.cut, project, preparation, mergeOwner, git)) {
+                proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
+              }
               continue;
             }
             // Outside-merge receipts are written by the watcher after GitHub
@@ -299,12 +340,12 @@ export function releaseControllerForSources(sources: SeatTickSources) {
             }
           }
         }
-        const unique = [...new Map(proven.map(proof => [`${proof.pr}:${proof.cut}:${proof.preparationId}`, proof])).values()];
+        const unique = [...new Map(proven.map(proof => [`${proof.pr}:${proof.commit}:${proof.cut}:${proof.preparationId}`, proof])).values()];
         if (unique.length === 1) {
           const proof = unique[0]!;
           recovery = { commit: proof.commit, pr: proof.pr, cut: proof.cut };
           recoveryForPipeline = proof.preparationId;
-        } else if (releasePrs.length === 1) {
+        } else if (versionMismatch && releasePrs.length === 1) {
           // Preserve the named missing-cut blocker when GitHub has a candidate
           // but no recorded preparation proves it.
           recovery = { commit: releasePrs[0]!.commit, pr: releasePrs[0]!.pr, cut: null };
@@ -329,9 +370,13 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const lane = snapshot.resolve(p);
           const published = !lane.stages.some(stage => stage.id === "prepare")
             && lane.stages.some(stage => isReleasePublishStage(stage));
-          if (lane.state === "completed" && !published && !lane.delivery?.active
-            && (lane.merge?.state === "cancelled" || lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed")) return false;
-          return !(lane.state === "completed" && (lane.merge?.state === "merged" || published));
+          if (lane.state !== "completed") return true;
+          if (lane.merge?.state === "merged" || published) return false;
+          if (mergeActive(lane)) return true;
+          if (lane.merge?.state === "cancelled" || lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed") return false;
+          const { history, retiredPreparations, supersededPreparations } = releaseProject();
+          return !retiredPreparations?.includes(p.id) && !supersededPreparations?.includes(p.id)
+            && !history.some(run => terminalReleasePreparation(run) === p.id);
         }),
         mainVersion: pkg.version, lastTag: { name, version, at, boundary: tag.boundary }, registryHasTag,
         checks: await requiredReleaseChecks(repo, [main, ...(cut ? [cut.revision] : [])]), hold: null,
@@ -365,7 +410,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       const saved = snapshot.find(id);
       const lane = saved ? snapshot.resolve(saved) : null;
       return lane ? { state: lane.state, merged: lane.merge?.state === "merged", mergeBy: lane.merge?.by,
-        mergeActive: !!lane.delivery?.active || !!lane.merge && (["queued", "checking", "waiting-checks", "updating", "merging", "refreshing"].includes(lane.merge.state)),
+        mergeActive: mergeActive(lane),
         mergeCancelled: lane.merge?.state === "cancelled",
         mergeStopReason: lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed" ? lane.merge.reason : null,
         mergeCommit: lane.merge?.mergeCommit, pr: lane.merge?.prNumber,

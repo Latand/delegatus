@@ -1,6 +1,6 @@
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
 import { runHeadlessClaudeOnce } from "@/lib/agent/claudeHeadless";
-import { readClaudeCredentials } from "@/lib/accounts/claudeCredentials";
+import { readClaudeCredentialsAsync } from "@/lib/accounts/claudeCredentials";
 import { paidCredits } from "@/lib/accounts/creditGuard";
 import { claudeTierDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import fs from "node:fs";
@@ -617,7 +617,7 @@ export async function fetchClaudeLimits(
     if (cli.status === "done" && terminal?.subtype === "success" && terminal.is_error !== true && terminal.local_command === "usage" && terminal.num_turns === 0) {
       const data = claudeCliWindows(cli.records, clock());
       if (data) {
-        const metadata = readClaudeCredentials(home);
+        const metadata = await readClaudeCredentialsAsync(home);
         const oauth = metadata.state === "present" ? metadata.document.claudeAiOauth : undefined;
         return { data: { ...data, ...claudePlan(oauth) }, reason: null, source: "live" };
       }
@@ -626,7 +626,7 @@ export async function fetchClaudeLimits(
   if (!subscriptionApiConsent().enabled) return { data: null, reason: "Claude CLI limits unavailable; direct subscription API calls are off", source: "unavailable" };
   // Read after the CLI wait: it may have refreshed or rotated credentials.
   // These values remain in this server closure and never reach a child argv.
-  const credentials = readClaudeCredentials(path.dirname(credentialsPath));
+  const credentials = await readClaudeCredentialsAsync(path.dirname(credentialsPath));
   if (credentials.state !== "present") {
     return { data: null, reason: credentials.state === "absent" ? "credentials absent" : "credential store unavailable", source: "unavailable" };
   }
@@ -1391,6 +1391,36 @@ export function collectCodexRateLimitSeries(sessionsDir: string, sinceUnix: numb
   return { session, weekly, sessionWindowSeconds, weeklyWindowSeconds, sessionResetsAt, weeklyResetsAt };
 }
 
+/** Transcript backfills are synchronous, so an account's panel rows share one
+    scan for a minute. Keep the cache small because it lives in the Viewer. */
+const CODEX_SERIES_CACHE_MS = 60_000;
+const CODEX_SERIES_CACHE_MAX = 32;
+const codexSeriesCache = new Map<string, { at: number; series: CodexTranscriptSeries }>();
+
+export function resetCodexSeriesCacheForTests(): void {
+  codexSeriesCache.clear();
+}
+
+function cachedCodexRateLimitSeries(sessionsDir: string, sinceUnix: number, accountId: string, now = Date.now()): CodexTranscriptSeries {
+  const key = `${accountId}\0${sessionsDir}`;
+  const cached = codexSeriesCache.get(key);
+  if (cached && now - cached.at < CODEX_SERIES_CACHE_MS) {
+    // Refresh insertion order so the bounded map evicts the least recently used account.
+    codexSeriesCache.delete(key);
+    codexSeriesCache.set(key, cached);
+    return cached.series;
+  }
+  const series = collectCodexRateLimitSeries(sessionsDir, sinceUnix, accountId);
+  codexSeriesCache.delete(key);
+  codexSeriesCache.set(key, { at: now, series });
+  while (codexSeriesCache.size > CODEX_SERIES_CACHE_MAX) {
+    const oldest = codexSeriesCache.keys().next().value;
+    if (oldest === undefined) break;
+    codexSeriesCache.delete(oldest);
+  }
+  return series;
+}
+
 export { buildSeries };
 
 export function buildEngineBurndown(
@@ -1434,7 +1464,7 @@ export function buildEngineBurndown(
 /** Burndown history for both engines. Reads the current live snapshot (which
     also records a forward sample), merges the persisted poll history, and
     backfills the Codex curve from transcripts so it is never empty. */
-export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsReader } = {}): Promise<BurndownPayload> {
+export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsReader; transcriptBackfill?: boolean; cacheNow?: number } = {}): Promise<BurndownPayload> {
   const payload = await readLimits(options);
   const now = Math.round(Date.now() / 1000);
   const since = now - RETENTION_S;
@@ -1444,7 +1474,7 @@ export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsR
   let codex: EngineBurndown | null = null;
   const codexAccount = payload.codexAccountId ? listedAccount(() => accountForSpawn(payload.codexAccountId)) : null;
   if (payload.codexAccountId && codexAccount) {
-    const backfill = collectCodexRateLimitSeries(codexAccount.sessionsDir, since, codexAccount.id);
+    const backfill = options.transcriptBackfill === false ? null : cachedCodexRateLimitSeries(codexAccount.sessionsDir, since, codexAccount.id, options.cacheNow);
     codex = buildEngineBurndown("codex", payload.codexAccountId, payload.codex, now, backfill);
   }
   return {
@@ -1457,17 +1487,17 @@ export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsR
 }
 
 /** Burndown history for one named account of an engine, or null when the engine
-    lists no such account. The engine's active account answers through
-    {@link readBurndown}, with its live read. Any other account makes no provider
-    read: its chart is the stored history plus the registry's latest observation,
-    the reading its footer line shows, and a Codex account adds its transcript
-    backfill. The id is only a lookup key, never part of a path. */
-export async function readAccountBurndown(engine: "claude" | "codex", accountId: string): Promise<BurndownPayload | null> {
+    lists no such account. Full chart reads use {@link readBurndown} for the
+    active account and add Codex transcript backfill. Stored-only reads, used by
+    row sparklines, use persisted history plus the registry's latest observation
+    for every account and do not read transcripts. The id is only a lookup key,
+    never part of a path. */
+export async function readAccountBurndown(engine: "claude" | "codex", accountId: string, options: { transcriptBackfill?: boolean; cacheNow?: number } = {}): Promise<BurndownPayload | null> {
   const codexAccount = engine === "codex" ? listedAccount(() => accountForSpawn(accountId)) : null;
   if (engine === "codex" ? !codexAccount || codexAccount.id !== accountId : !listClaudeAccounts().some((account) => account.id === accountId)) return null;
   const activeId = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
-  if (activeId === accountId) {
-    const payload = await readBurndown();
+  if (activeId === accountId && options.transcriptBackfill !== false) {
+    const payload = await readBurndown(options);
     return (engine === "claude" ? payload.claudeAccountId : payload.codexAccountId) === accountId ? payload : null;
   }
   const now = Math.round(Date.now() / 1000);
@@ -1476,7 +1506,9 @@ export async function readAccountBurndown(engine: "claude" | "codex", accountId:
   const live: EngineLimits | null = observation?.limits
     ? { ...observation.limits, capturedAt: observation.limits.capturedAt ?? (Number.isFinite(observedAt) ? Math.round(observedAt) : null) }
     : null;
-  const backfill = codexAccount ? collectCodexRateLimitSeries(codexAccount.sessionsDir, now - RETENTION_S, codexAccount.id) : null;
+  const backfill = codexAccount && options.transcriptBackfill !== false
+    ? cachedCodexRateLimitSeries(codexAccount.sessionsDir, now - RETENTION_S, codexAccount.id, options.cacheNow)
+    : null;
   const series = buildEngineBurndown(engine, accountId, live, now, backfill);
   return {
     claude: engine === "claude" ? series : null,

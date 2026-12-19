@@ -14,14 +14,13 @@ export type RootKey =
   | "copilot-sessions"
   | "antigravity-sessions";
 
-export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity";
-export type Activity = "live" | "recent" | "stalled" | "idle";
-export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity";
+export type ConversationRoot = RootKey | "opencode-sessions";
 
-/** The engines that write a structured transcript the Viewer parses — every
-    `Engine` except `"shell"`, whose background tasks are plain output logs.
-    Named once so the readers that must switch on the dialect (title and search
-    text, turn state, model, effort, the feed) all agree on the same set. */
+export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity" | "opencode";
+export type Activity = "live" | "recent" | "stalled" | "idle";
+export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity" | "opencode";
+
+/** The engines handled by the file-based transcript and turn parsers. */
 export type TranscriptEngine = Extract<Engine, "codex" | "claude" | "openclaw" | "copilot" | "antigravity">;
 
 declare const epochSecondsBrand: unique symbol;
@@ -154,7 +153,7 @@ export interface FileEntry {
       controls resolve and fence ownership again when the operator acts. */
   controlHost?: { conversationId: string; transport: "structured" };
   path: string;
-  root: RootKey;
+  root: ConversationRoot;
   /** Path relative to its root. */
   name: string;
   project: string;
@@ -633,6 +632,9 @@ export interface LogChunk {
   /** Current file size in bytes. */
   size: number;
   data: string;
+  /** Non-append-only feed snapshot owning these byte offsets. */
+  revision?: string;
+  reset?: true;
 }
 
 /** One action on the activity timeline, extracted from a transcript tail. */
@@ -827,6 +829,10 @@ export interface ResourcesSystem {
   ramAvailable: number;
   swapTotal: number;
   swapUsed: number;
+  /** One-minute load average and the core count it is read against. Both are
+      absent on a host with no load average (Windows) and in older payloads. */
+  loadAverage?: number;
+  cpuCores?: number;
   /** ISO timestamp of the snapshot behind these numbers. */
   capturedAt: string;
 }
@@ -911,6 +917,8 @@ export type ResourcesViewerUnavailable = "not-the-viewer" | "measurement-failed"
 
 /** GET /api/resources response. `system` is null when no platform probe worked. */
 export interface ResourcesPayload {
+  /** Effective CPU and I/O weights for the Linux user service and agent slice. */
+  servicePriority?: import("./runtime/servicePriority").ServicePriority;
   agentState?: import("./agentState/model").AgentStateMetrics;
   /** Free space on the volumes Delegatus writes to, and the open pressure episode. */
   diskPressure?: import("./state/diskPressure").DiskPressure;
@@ -924,6 +932,8 @@ export interface ResourcesPayload {
   tempSweep?: ReturnType<typeof import("./tempSweep").tempSweepStatus>;
   /** Files-response result cleanup: removed and kept counts with bytes. */
   filesResponseSweep?: ReturnType<typeof import("./scanner/filesResponseResults").filesResponseSweepStatus>;
+  /** Delegatus's background maintenance: running processes and last results. */
+  background?: import("./maintenance/types").BackgroundWork;
   system: ResourcesSystem | null;
   sessions: ResourceSession[];
   /** When the session table was captured. The system block carries its own

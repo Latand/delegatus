@@ -1,6 +1,7 @@
 import type { Member, TeamActor } from "./contract";
 import { TeamError } from "./members";
 import { existingTeamStore, type TeamStore } from "./store";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { knownWorkspaceProjects, workspaceDirectory } from "./workspaces";
 
@@ -77,4 +78,10 @@ export interface WorkspaceProjectFilter {
 
 export function projectInWorkspaceFilter(filter: WorkspaceProjectFilter, project: string | null): boolean {
   return Boolean(project && project !== "project_unresolved" && filter.allowed.includes(project));
+}
+
+/** Raw Legatus records can quote forms from several projects. Indexed fragments
+ * and historical byte ranges carry no per-form authorization metadata. */
+export function memberTranscriptProject(project: string | null | undefined): boolean {
+  return !!project && !isLegatusProject(project);
 }

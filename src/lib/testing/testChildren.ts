@@ -5,6 +5,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { procBackend } from "@/lib/proc";
 import { stopFixtureProcess } from "./fixtureProcess";
 import { admitPortableTestRunner } from "./portableTestAdmission";
+import { OWNED_GUARDIAN_FINISH_MS, waitForOwnedScopeDrain } from "./ownedDrain";
 
 /** A zombie can retain its PID and start token until the runner reaps its
  * handle. It has exited and must not keep an owned-child teardown open. */
@@ -15,6 +16,8 @@ export function ownedTestChildIsRunning(
 ): boolean {
   return status(identity) === "alive" && !exited(identity.pid);
 }
+
+export { waitForOwnedScopeDrain };
 
 /** The preload owns real subprocess handles before spawn returns. This covers
  * imported aliases, fork/execFile and product helpers exercised by a test, too.
@@ -93,7 +96,7 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
       finally { clearTimeout(force); }
     }
     fs.writeFileSync(`${ledger}.done`, "done");
-    if (guardian) await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => {
+    if (guardian) await Promise.race([guardian.exited, Bun.sleep(OWNED_GUARDIAN_FINISH_MS).then(() => {
       guardian.kill("SIGKILL"); throw new Error("owned test child guardian did not finish");
     })]);
     const identities = fs.readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
@@ -101,12 +104,7 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
     // Native CLIs can fork their own protocol servers. Keep the test runner
     // alive while those kernel-owned children finish shutdown, then fail with
     // identities if they exceed the bound. The service reaps persistent tails.
-    const scopeDeadline = Date.now() + 2_000;
-    let remaining = scopeChildren();
-    while (remaining.length && Date.now() < scopeDeadline) {
-      await Bun.sleep(20);
-      remaining = scopeChildren();
-    }
+    const remaining = await waitForOwnedScopeDrain({ members: scopeChildren, wait: milliseconds => Bun.sleep(milliseconds) });
     if (remaining.length) throw new Error(`owned test scope children survived teardown: ${remaining.map(pid => `${pid} (${procBackend.processIdentity(pid)})`).join(", ")}`);
     if (survivors.length || bunSurvivors.length || (guardian && guardian.exitCode !== 0)) {
       throw new Error(`owned test children survived teardown: ${[...survivors, ...bunSurvivors].map(child => child.pid).join(", ")}; guardian=${guardian?.exitCode ?? "kernel"}`);

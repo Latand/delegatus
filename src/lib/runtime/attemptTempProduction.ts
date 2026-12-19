@@ -4,9 +4,10 @@ import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
 import { attemptTempEffectiveCapBytes, AttemptTempStore, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
-import { pipelineChangeSource, pipelineRecordReader } from "@/lib/pipelines/store";
+import { laneRetentionFacts, pipelineChangeSource, pipelineRecordReader, type LaneRetentionFacts } from "@/lib/pipelines/store";
 import { laneFinish, FINISHED_LANE_RETENTION_MS } from "@/lib/pipelines/laneFinish";
 import type { PipelineStageAttempt } from "@/lib/pipelines/types";
+import type { ProvisionStep } from "@/lib/pipelines/provisioningRecord";
 import { attemptTempJournalPath, tempSweepMode } from "@/lib/tempSweep";
 import { attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { runUnregisteredScratchPass, unregisteredScratchSummary, type UnregisteredScratchReport } from "./unregisteredScratch";
@@ -15,8 +16,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { RepositoryLinkInventory, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import * as attemptTempFilesystem from "./attemptTempFilesystem";
 import { attributeCopyBeforeRootRetirement, sweepEvidenceCopies } from "./attemptEvidenceCopies";
-import { measureAttemptAllocation } from "./attemptTempFilesystem";
+import { scratchRootUseCheck } from "./attemptScratchLanes";
 import { agentRegistry } from "@/lib/agent/registry";
 import { finishedAgent } from "./temporaryDataProduction";
 import { stateDatabaseBusy } from "@/lib/state/lockWait";
@@ -28,6 +30,41 @@ const checkoutReads: RetainedCheckoutReads = new Map();
 const ALLOCATION_WINDOW_MS = 5_000;
 /** Root work of one tick, shared by the expiry page and over-cap reclaim. */
 const ROOT_BUDGET_MS = 40_000;
+/** Preparation and at least one small root still get time when reclaim leads. */
+const EXPIRY_RESERVE_MS = 10_000;
+let openLaneCheckoutSnapshot: { stateFile: string; revision: number; candidates: Map<string, boolean>; paths: readonly string[] } | undefined;
+
+// These steps follow checkout verification. A lane can reach one before it
+// has a launch receipt, including when dependency preparation is paused.
+const verifiedCheckoutSteps = new Set<ProvisionStep>(["checkingDependencies", "validatingSealedGraph",
+  "preparingToolchain", "waitingForCache", "installingPrivateDependencies", "waitingForLegacyInstaller", "applyingCheckout"]);
+export function establishedCheckout(lane: LaneRetentionFacts): boolean {
+  const state = lane.state === "paused" ? lane.pausedState : lane.state;
+  return lane.checkoutVerified === true
+    || lane.runs.some(run => run.attempts.some(attempt => !attempt.historical && (!!attempt.launchId || !!attempt.retiredLaunches?.length)))
+    || !!lane.provisioningJob?.step && verifiedCheckoutSteps.has(lane.provisioningJob.step)
+    || !!lane.lastPassedCommit && (state === "running" || state === "needs_review");
+}
+
+function openLaneCheckouts(stateFile: string, revision: number): readonly string[] {
+  const sameRevision = !!openLaneCheckoutSnapshot && openLaneCheckoutSnapshot.stateFile === stateFile
+    && openLaneCheckoutSnapshot.revision === revision;
+  const candidates = sameRevision ? openLaneCheckoutSnapshot!.candidates : new Map<string, boolean>();
+  // The helper's memory cap rules out loading every lane whole for this.
+  if (!sameRevision) for (const lane of laneRetentionFacts()) {
+    if (lane.state === "draft" || lane.state === "closed" || lane.state === "completed") continue;
+    const established = establishedCheckout(lane);
+    for (const root of [lane.worktreeDir, lane.repoDir]) if (root) candidates.set(root, established || candidates.get(root) === true);
+  }
+  const previouslyEstablished = new Set(openLaneCheckoutSnapshot?.stateFile === stateFile ? openLaneCheckoutSnapshot.paths : []);
+  const paths = [...candidates].filter(([root, established]) => {
+    if (established || checkoutReads.has(root) || previouslyEstablished.has(root)) return true;
+    try { return !!fs.lstatSync(path.join(root, ".git"), { throwIfNoEntry: false }); }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+  }).map(([root]) => root).sort();
+  openLaneCheckoutSnapshot = { stateFile, revision, candidates, paths };
+  return openLaneCheckoutSnapshot.paths;
+}
 
 export async function attemptTempAuthority(owner: AttemptTempOwner, _inventory = new RepositoryLinkInventory(), now = Date.now,
   retentionMs = FINISHED_LANE_RETENTION_MS, policy: "lane" | "attempt" | "scratch" = "lane"): Promise<AttemptTempAuthority> {
@@ -50,8 +87,12 @@ export async function attemptTempAuthority(owner: AttemptTempOwner, _inventory =
         && (state !== "expired" || now() >= expiresAt!) };
   }
   const reader = pipelineRecordReader(owner.pipelineId), version = reader.version();
+  const dependencies = policy === "scratch" ? pipelineChangeSource() : null;
+  const dependencyRevision = dependencies?.revision();
+  const checkouts = dependencies ? openLaneCheckouts(statePath("state.sqlite"), dependencyRevision!) : [];
   const observed = (state: AttemptTempState, expiresAt: number | null = null): AttemptTempAuthority => ({ state, expiresAt, revision: version,
-    isCurrent: () => reader.version() === version && (state !== "expired" || expiresAt !== null && now() >= expiresAt) });
+    isCurrent: () => reader.version() === version && (!dependencies || dependencies.revision() === dependencyRevision)
+      && (state !== "expired" || expiresAt !== null && now() >= expiresAt) });
   const pipeline = reader.read();
   if (!pipeline) return observed("orphan");
   const matches = (attempt: PipelineStageAttempt) => attempt.launchId === owner.launchId
@@ -62,8 +103,7 @@ export async function attemptTempAuthority(owner: AttemptTempOwner, _inventory =
   if (attempt?.launchId === owner.launchId && attempt.state === "running") return observed("live");
   if (policy === "scratch") {
     const expiry = attemptScratchExpiry(pipeline, owner);
-    if (expiry !== null) return { ...observed(now() >= expiry ? "expired" : "closed", expiry),
-      ...(pipeline.state === "closed" || pipeline.state === "completed" ? {} : { checkout: pipeline.worktreeDir ?? pipeline.repoDir }) };
+    if (expiry !== null) return { ...observed(now() >= expiry ? "expired" : "closed", expiry), ...(checkouts.length ? { checkouts } : {}) };
     return observed(attempt || pipeline.state === "closed" || pipeline.state === "completed" ? "live" : "unknown");
   }
   if (pipeline.state === "closed" || pipeline.state === "completed") {
@@ -214,12 +254,14 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     let backfill: Awaited<ReturnType<typeof backfillAttemptTempRetention>> = { checked: 0, updated: 0 };
     let cleanupChildCpuSeconds = 0;
     let sourceAttributedBeforeRetirement = 0;
-    // Roots nothing owns are removed by age and liveness, ahead of the ledger
-    // page, so a ledger that is under its cap cannot leave them on the disk.
+    const accountCpuSeconds = (seconds: number) => { if (Number.isFinite(seconds) && seconds > 0) cleanupChildCpuSeconds += seconds; };
+    // Unattributed scratch goes before legacy discovery, which can add an
+    // ownership marker to a root. Reserve time for registered expiry/reclaim.
     let unregistered: UnregisteredScratchReport | null = null;
     try {
-      unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references, availableBytes: ports.availableBytes,
-        checkoutReads, accountCpuSeconds: seconds => { if (Number.isFinite(seconds) && seconds > 0) cleanupChildCpuSeconds += seconds; } });
+      const budgetMs = attemptTempRemaining() - ROOT_BUDGET_MS;
+      if (budgetMs > 0) unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references,
+        availableBytes: ports.availableBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
     } catch (error) { console.error("[attempt temp] unregistered scratch pass failed", attemptTempFailureDetail(error)); }
     const file = statePath("attempt-temp-report.json");
     const previous = recordedReport(file, mode);
@@ -228,8 +270,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const options: AttemptTempSweepOptions = {
       runBudgetMs: attemptTempRemaining(ROOT_BUDGET_MS),
       state: recordingAttemptTempState(store), authority: attemptScratchAuthority, evidenceAuthority: attemptTempAuthority,
-      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads,
-      accountCpuSeconds: seconds => { if (Number.isFinite(seconds) && seconds > 0) cleanupChildCpuSeconds += seconds; },
+      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads, checkoutProgress: store,
+      rootInUse: scratchRootUseCheck(),
+      accountCpuSeconds,
       prepare: async rootRemaining => {
         store.upgradeScratchRetention();
         const end = sweepMonotonicNow() + Math.min(ALLOCATION_WINDOW_MS, rootRemaining());
@@ -240,24 +283,42 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
           backfill = await backfillAttemptTempRetention(store, { audit: true, remaining: () => auditEnd - sweepMonotonicNow() });
         }
         const remaining = () => end - sweepMonotonicNow();
-        for (const owner of store.allocationDue(Date.now(), 4)) {
+        const due = store.allocationDue(Date.now(), 64), measurable: typeof due = [];
+        for (const [index, owner] of due.entries()) {
           if (remaining() <= 0) break;
-          let bytes: number | null = null;
+          if (mode === "on" && store.rebindRenumberedRoot(owner)) continue;
           try {
-            if (mode === "on" && store.rebindRenumberedRoot(owner)) continue; // Measured under its new binding next.
             const before = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
             if (!before && !store.recoveredTrash(owner.directory)
-              && !fs.lstatSync(attemptTempJournalPath(owner.directory), { throwIfNoEntry: false })) bytes = 0;
-            if (before?.isDirectory() && `${before.dev}:${before.ino}` === owner.identity) {
-              const measured = await measureAttemptAllocation(owner.directory, { budgetMs: Math.max(1, remaining()) });
-              const after = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
-              if (after?.isDirectory() && `${after.dev}:${after.ino}` === owner.identity)
-                bytes = measured.unreadable ? Math.max(owner.bytes, measured.bytes) : measured.bytes;
-            }
-          } catch { /* Keep the last allocation when the observation could not complete. */ }
-          // Advance even on ENOENT, a replaced inode or a refused read.
-          // Ownership and any quarantine remain available for normal replay.
-          store.recordAllocation(owner, bytes, Date.now());
+              && !fs.lstatSync(attemptTempJournalPath(owner.directory), { throwIfNoEntry: false })) {
+              store.recordAllocation(owner, 0, Date.now() + index);
+            } else if (before?.isDirectory() && `${before.dev}:${before.ino}` === owner.identity) measurable.push(owner);
+            else store.recordAllocation(owner, null, Date.now() + index, false);
+          } catch { store.recordAllocation(owner, null, Date.now() + index, false); }
+        }
+        if (measurable.length && remaining() > 0) {
+          // The worker reports one complete inode sample per operand. Keep
+          // samples across timeouts, including links into roots it cannot read.
+          const observed = store.allocationObservationRoots().filter(owner => {
+            try {
+              const current = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
+              return current?.isDirectory() && `${current.dev}:${current.ino}` === owner.identity;
+            } catch { return false; } // Keep the last sample for an unavailable path.
+          });
+          // Only started operands move back. An interrupted root cannot keep
+          // the same unvisited suffix behind it on the next tick.
+          const ordered = observed.sort((a, b) =>
+            (a.allocationAttemptAt ?? 0) - (b.allocationAttemptAt ?? 0) || a.directory.localeCompare(b.directory));
+          const attemptedAt = Date.now();
+          try {
+            const observations = await attemptTempFilesystem.measureAttemptAllocations(ordered.map(owner => owner.directory), { budgetMs: Math.max(1, remaining()) });
+            store.recordAllocationPage(ordered, observations, attemptedAt);
+          } catch {
+            // The attempt time is separate from the last successful sample.
+            // Stagger equal-time failures so one oversized root cannot pin the
+            // head of the next page indefinitely.
+            for (const [index, owner] of ordered.entries()) store.recordAllocation(owner, null, attemptedAt + index, false);
+          }
         }
       },
       beforeRootRetirement: (directory, identity) => {
@@ -275,8 +336,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const rootTimeLeft = () => attemptTempRemaining(Math.max(0, ROOT_BUDGET_MS - (sweepMonotonicNow() - rootsStarted)));
     const reclaim = async (capBytes: number, leads: boolean): Promise<OverCapReport | null> => {
       try {
-        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads,
-          availableBytes: ports.availableBytes, capBytes, configuredCapBytes, runBudgetMs: rootTimeLeft(), leads,
+        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store,
+          availableBytes: ports.availableBytes, capBytes, configuredCapBytes,
+          runBudgetMs: Math.min(rootTimeLeft(), leads ? ROOT_BUDGET_MS - EXPIRY_RESERVE_MS : ROOT_BUDGET_MS), leads,
           scratchAuthority: attemptScratchAuthority,
           laneAuthority: (owner, inventory) => attemptTempAuthority(owner, inventory, Date.now, 0, "attempt"),
           beforeRootRetirement: options.beforeRootRetirement, accountCpuSeconds: options.accountCpuSeconds,
@@ -315,9 +377,23 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       (cpu.user + cpu.system) / 1e6 + cleanupChildCpuSeconds);
     // The tick's totals cover both paths; `overCap` keeps its own share.
     const bytes = store.bytes();
-    const classified = new Map([...roots.outcomes, ...overCap?.outcomes ?? []].map(row => [row.directory, row]));
+    // Keep the outcome from the last phase that actually ran for each path:
+    // leading reclaim precedes expiry, while follow-up reclaim comes after it.
+    const classifiedRows = leading
+      ? [...overCap?.outcomes ?? [], ...roots.outcomes]
+      : [...roots.outcomes, ...overCap?.outcomes ?? []];
+    const classified = new Map(classifiedRows.map(row => [row.directory, row]));
     const accounted = [...classified.values()].filter(row => mode === "dry-run" || row.disposition !== "removed").reduce((sum, row) => sum + row.bytes, 0);
-    const report = { ...roots, errors: roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0), copies, backfill,
+    const registered = [...classified.values()];
+    const stageScratch = {
+      removed: mode === "on" ? registered.filter(row => row.disposition === "removed").length
+        + (unregistered?.removed ?? 0) + (unregistered?.finishedInterrupted ?? 0) : 0,
+      held: registered.filter(row => row.disposition !== "removed" && row.disposition !== "deferred" && row.reasonCode !== "root_missing").length
+        + (unregistered?.held ?? 0),
+      deferred: registered.filter(row => row.disposition === "deferred").length + (unregistered?.deferredRoots ?? 0),
+    };
+    const report = { ...roots, stageScratch, errors: roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0), copies, backfill,
+      checked: roots.checked + (overCap?.checked ?? 0),
       removed: roots.removed + (overCap?.removed ?? 0), removedBytes: roots.removedBytes + (overCap?.removedBytes ?? 0),
       reclaimedBytes: roots.reclaimedBytes + (overCap?.reclaimedBytes ?? 0), rebound: roots.rebound + (overCap?.rebound ?? 0),
       bytes, overCapBytes: Math.max(0, bytes - roots.capBytes), unexaminedBytes: Math.max(0, bytes - accounted),
@@ -359,7 +435,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       const unregisteredText = u ? unregisteredScratchSummary(u, mode, gb) : "";
       const summary = passText + overCapText + unregisteredText + `${report.lowSpace ? "Scratch free space is below the working reserve. " : ""}`
         + `${report.spaceError ? `Scratch free-space observation failed: ${report.spaceError}. ` : ""}`
-        + `Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
+        + `This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
         + `budget deferred ${gb(report.deferredBytes)}; held live ${gb(report.liveHeldBytes)}; held by evidence ${gb(report.evidenceHeldBytes)}; `
         + `held for the operator ${gb(report.operatorHeldBytes)}; other holds ${gb(report.otherHeldBytes)}; failed ${gb(report.failedBytes)}; outside this page ${gb(report.unexaminedBytes)}. `
         + `${report.blocked.roots} roots in the ledger (${gb(report.blocked.bytes)}) hold directories this user cannot remove; they are listed under "blocked". `

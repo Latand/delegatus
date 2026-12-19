@@ -2,12 +2,13 @@ import fs from "node:fs";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
 import { currentPrototypeSummary, prototypeReviewSummary } from "@/lib/prototypeReview/model";
+import { ABBREVIATED_PROTOTYPE_ID } from "@/lib/prototypeReview/reference";
 import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssociationForm";
 import { redactMonitorText } from "@/lib/monitor/redact";
 
 import { statePath } from "@/lib/configDir";
 import type { PipelinePatchResult } from "@/lib/pipelines/engine";
-import { laneMovedSince } from "@/lib/pipelines/laneMovement";
+import { finishedLaneWorkDismissed, laneMovedSince } from "@/lib/pipelines/laneMovement";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
@@ -245,7 +246,11 @@ const prototypeIndex = dismissalsStore.existingIndex(file => {
 
 /** Decisions look up prototype keys, including aliases contributed by other subjects. */
 export function readExistingPrototypeDismissals(filePath = attentionDismissalsFile()): Map<string, AttentionDismissalV1> {
-  return prototypeIndex(filePath);
+  return prototypeIndex.snapshot(filePath);
+}
+
+export function existingPrototypeDismissal(reviewId: string, filePath = attentionDismissalsFile()) {
+  return prototypeIndex.get(filePath, `prototype:${reviewId}`);
 }
 
 /** Each conversation's dismissal, by durable id and by transcript path, for
@@ -331,7 +336,8 @@ export interface DismissalPorts {
   pipeline(pipelineId: string): Pipeline | null;
   /** Stamp or clear a lane. `drawnMovedAt`, when stated, is the movement the
       card drew; a lane that moved since answers `moved` and is not stamped. */
-  setPipelineDismissal(pipelineId: string, dismiss: boolean, by: DismissedBy, drawnMovedAt?: number | null, note?: string): Promise<PipelinePatchResult>;
+  setPipelineDismissal(pipelineId: string, dismiss: boolean, by: DismissedBy, drawnMovedAt?: number | null, note?: string,
+    assertCurrent?: (pipeline: Pipeline) => void): Promise<PipelinePatchResult>;
   /** Resolve decision requests in the report log, or take the mark back. */
   resolveReports(seqs: readonly number[], resolve: boolean, by: DismissedBy, at: string, project?: string, note?: string): { resolved: number[]; alreadyClear: number[]; unknown: number[] };
 }
@@ -563,6 +569,10 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
   for (const request of requested) {
     if (request.kind !== "prototype" || seen.has(`prototype:${request.reviewId}`)) continue;
     seen.add(`prototype:${request.reviewId}`);
+    if (ABBREVIATED_PROTOTYPE_ID.test(request.reviewId)) {
+      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found; use its full review ID", 404);
+      continue;
+    }
     const task = request.taskId === null ? null : ports.task(request.taskId);
     const round = request.taskId === null ? findSeatRound(request.reviewId)
       : (task?.prototypeReviews ?? task?.prototypeReviewReplica?.rounds ?? []).find(round => round.id === request.reviewId);
@@ -575,11 +585,16 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
     const subject = `prototype:${request.reviewId}`;
     const result = mutate((records) => {
       const held = records.find(record => record.subject === subject && record.taskId === request.taskId);
+      if (!round && summary?.waitingReviewId !== request.reviewId && !held) return { result: null };
       if (undo) return held ? { records: records.filter(record => record !== held), result: true } : { result: false };
       if ((!round && summary?.waitingReviewId !== request.reviewId) || held) return { result: false };
       return { records: [...records, { kind: "prototype", taskId: request.taskId, subject, conversationId: null, path: null, at, by, reason: null, reasonId: null,
         ...(note ? { note } : {}), ...(options.operationKey ? { operationKey: options.operationKey } : {}) }], result: true };
     }, now);
+    if (result === null) {
+      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
+      continue;
+    }
     (result ? dismissed : alreadyClear).push(answer);
   }
 
@@ -592,7 +607,12 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
       if (target.kind === "pipeline") throw new DismissalError("PIPELINE_NOT_FOUND", `no pipeline ${request.pipelineId}`, 404);
       continue;
     }
-    const nothing = undo ? !pipeline.dismissedAt : !laneAsks(pipeline) || laneWaitCleared(pipeline);
+    // An explicit lane dismissal also acknowledges finished work that still
+    // appears in seat wakes. Task-wide dismissals still follow the board asks.
+    const finished = target.kind === "pipeline" && pipeline.state === "completed" && !pipeline.hiddenAt;
+    const localWork = finished && !finishedLaneWorkDismissed(pipeline);
+    const boardWait = laneAsks(pipeline) && !laneWaitCleared(pipeline);
+    const nothing = undo ? !pipeline.dismissedAt : !(localWork || boardWait);
     if (nothing || pipeline.state === "draft" || pipeline.state === "closed") {
       alreadyClear.push(answer);
       continue;
@@ -605,8 +625,14 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
       changed.push(answer);
       continue;
     }
-    const result = await ports.setPipelineDismissal(pipeline.id, !undo, by, drawn, note);
-    if (!result.pipeline) throw new DismissalError("PIPELINE_REFUSED", result.error ?? "the pipeline refused the dismissal", result.status ?? 409);
+    const result = await ports.setPipelineDismissal(pipeline.id, !undo, by, drawn, note, current => {
+      options.assertCurrent?.();
+      if (target.kind === "pipeline" && options.project && canonicalOrchestratorProject(current.project) !== options.project) {
+        throw new DismissalError("DISMISS_NOT_PERMITTED", "the pipeline's project changed before dismissal", 403);
+      }
+    });
+    if (!result.pipeline) throw new DismissalError(result.status === 404 ? "PIPELINE_NOT_FOUND" : "PIPELINE_REFUSED",
+      result.error ?? "the pipeline refused the dismissal", result.status ?? 409);
     (result.moved ? changed : dismissed).push(answer);
   }
 
@@ -753,7 +779,8 @@ async function productionDismissalPorts(): Promise<DismissalPorts> {
     task: (taskId) => loadTasksByIds(new Set([taskId]))[0] ?? null,
     pipelines: () => loadPipelinesForList(),
     pipeline: (pipelineId) => getPipeline(pipelineId) ?? null,
-    setPipelineDismissal: (pipelineId, dismiss, by, drawnMovedAt, note) => setPipelineDismissal(pipelineId, dismiss, by, undefined, drawnMovedAt, note),
+    setPipelineDismissal: (pipelineId, dismiss, by, drawnMovedAt, note, assertCurrent) =>
+      setPipelineDismissal(pipelineId, dismiss, by, undefined, drawnMovedAt, note, assertCurrent),
     resolveReports: (seqs, resolve, by, at, project, note) => resolveBridgeAsks(seqs, { by, at, undo: !resolve, inProject: project ? (held) => canonicalOrchestratorProject(held) === project : undefined, note }),
   };
 }

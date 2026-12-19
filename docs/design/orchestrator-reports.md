@@ -1138,6 +1138,21 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   picker over the chats the bot may post in, the add-by-id form, "Name in
   reports", the public-group warning, and Save. It writes the project's
   `reportTelegram` through `PUT /api/projects/settings`.
+- **Chat avatars** (operator request, 2026-12-15). Each group row shows a
+  round avatar between its radio mark and its name: the chat's Telegram photo
+  (`src/components/telegram/ChatAvatar.tsx`), or, without one, the chat's
+  first letter on a colour its key picks, drawn with the team's
+  `MemberAvatar`. The browser loads `GET /api/telegram/bot/avatar?chat=<alias>`;
+  the server resolves only a chat it already knows, reads `getChat` →
+  `photo.small_file_id` → `getFile` → the file endpoint through a native bot
+  that can see it (a private chat's photo is the person's own), and keeps the
+  bytes under `<state>/telegram/avatars` for a day
+  (`src/lib/telegram/bot/chatAvatars.ts`: 256 KiB per photo, 256 entries and
+  8 MiB in all, expired then oldest evicted). A chat without a photo is
+  remembered the same way; a transient failure is held in memory for five
+  minutes and never written. Every answer but a photo is a 404 with
+  `x-delegatus-avatar: placeholder`, and the row keeps its letter, so a
+  missing photo never shows a broken image and the fixed-size box never moves.
 - **The opt-in stays explicit.** A project that never chose reads off.
   Switching on writes nothing until a group is picked and saved; switching off
   on a project that posts stores "Log only"; switching off a draft writes

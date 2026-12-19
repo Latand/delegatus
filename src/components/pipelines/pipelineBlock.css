@@ -154,6 +154,17 @@
    dot at the end of the first line and the age alone on the next. */
 .kb .board.narrow .card.shelf .pblock .pb-meta { flex-shrink: 1; min-width: 0; flex-direction: column; align-items: flex-end; gap: 0; }
 .kb .board.narrow .card.shelf .pblock .pb-meta .pb-sep { display: none; }
+/* A lane head that carries its own title, in a narrow shelf (the 220 px narrow
+   layout and the 280 px scrolling layout's shelves, never a reading column or
+   the wide layout): the title and the state word did not fit one line in uk
+   («Розмова: ширші відповіді» under «завершено»), and the meta's shrink above
+   let its nowrap words spill over the title. The title takes the line to
+   itself and the state, its age and the chevron take the next, so the chevron
+   always sits beside the state and never wraps alone. The lane that has no
+   title of its own (the chain's tail above) keeps the rules above. */
+.kb :is(.board.narrow, .board.scroll) .column:not(.reading, .wide, .agent) .card.shelf .pblock .pb-head .pb-open:has(.pb-meta:not(:empty)) { flex-wrap: wrap; row-gap: 0; }
+.kb :is(.board.narrow, .board.scroll) .column:not(.reading, .wide, .agent) .card.shelf .pblock .pb-head .pb-open:has(.pb-meta:not(:empty)) .pb-title { flex: 1 0 100%; max-width: 100%; }
+.kb :is(.board.narrow, .board.scroll) .column:not(.reading, .wide, .agent) .card.shelf .pblock .pb-head .pb-open:has(.pb-meta:not(:empty)) .pb-meta { flex-shrink: 0; min-width: min-content; }
 
 .pblock .stage-report { margin: 2px 0 0; font-size: var(--text-label); color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pblock .stage-findings { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
@@ -284,14 +295,30 @@
    line; a unit wraps whole, so a stage never leaves its fix behind. The word
    "branch" is left to the elbow. */
 @container pb-lane (min-width: 380px) {
+  /* The chain owns its line: when the stages fit the row but not beside the
+     work links, the age and the way into the stages, those move under the
+     chain rather than push a stage to a second line. */
+  .pblock .pb-chain { flex-wrap: wrap; row-gap: 4px; }
   .pblock .pb-chain > .pb-pills { align-items: flex-start; }
+  /* A chain longer than its row wraps whole units, so an arrow never leaves
+     the stage it points to; a unit that starts a line draws no arrow. Every
+     arrow is 12 px with its 4 px margin, the row starts 16 px early (the first
+     unit, which has no arrow, gives those 16 px back), and the strip clips
+     what lies left of the lane's edge, which is exactly the arrow of each unit
+     that starts a line. The clip leaves 3 px for a focus ring and the shadow
+     of a selected pill. */
+  .pblock .pb-chain > .pb-pills {
+    margin-inline-start: -16px;
+    clip-path: polygon(13px -16px, calc(100% + 16px) -16px, calc(100% + 16px) calc(100% + 16px), 13px calc(100% + 16px));
+  }
+  .pblock .pb-chain > .pb-pills > .pb-unit:first-child { margin-inline-start: 16px; }
   .pblock .pb-chain > .pb-pills[data-branches] { row-gap: var(--pb-chain-gap); }
   .pblock .pb-chain .pb-unit {
     display: inline-grid; grid-template-columns: auto minmax(0, auto); row-gap: var(--pb-chain-gap);
     align-items: center; justify-items: start; min-width: 0; max-width: 100%;
   }
   .pblock .pb-chain .pb-unit > .pb-step:not([data-step="branch"]) { display: contents; }
-  .pblock .pb-chain .pb-unit > .pb-step > .pb-arrow { grid-column: var(--pb-gc, 1); grid-row: 1; margin-inline-end: 4px; }
+  .pblock .pb-chain .pb-unit > .pb-step > .pb-arrow { grid-column: var(--pb-gc, 1); grid-row: 1; width: 12px; text-align: center; margin-inline-end: 4px; }
   .pblock .pb-chain .pb-unit > .pb-step:not([data-step="branch"]) > .pb-pill { grid-column: calc(var(--pb-gc, 1) + 1); grid-row: 1; }
   /* The last gate with a branch and the stages after it are one unit (--pb-gc is a late stage's arrow column):
      the unit takes the row's free room and its last column, so the branch may reach the lane's right edge. */
