@@ -5542,7 +5542,7 @@ test.each(["codex", "claude"] as const)("%s answers a large chained group reques
   const paired = relay(`${service.origin}/v1`);
   paired.targets[0]!.engine = engine;
   updateRelayStore(store => ({ ...store, relays: [paired] }));
-  const request = { ...sampleRequest, request_id: `group_page_${engine}`, chat: { key: "group-page" },
+  const request = { ...sampleRequest, request_id: `group_page_${engine}`, chat: { key: "group-page-fixture", type: "group" },
     input: { ...sampleRequest.input, requester: { ...contextRequest.input.requester, is_admin: false, can_restrict_members: false },
       documents: Array.from({ length: 5 }, (_, i) => ({ title: String(i), text: "x".repeat(13600) })) } };
   // Select a reader from the structured catalogue and the actual CLI schema.

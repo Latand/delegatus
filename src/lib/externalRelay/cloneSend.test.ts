@@ -80,7 +80,13 @@ test("repeated limits wait for each refusal and stop when the next wait reaches 
   expect(times).toEqual([0, 3000, 6000]);
   expect(result).toMatchObject({ kind: "refused", code: "rate_limited", retryAfterSeconds: 3, fallback: false });
 });
-test.each(["abort", "revoke", "late", "lost", "malformed"] as const)("rate limit followed by %s cannot switch senders", async mode => {
+test.each([
+  ["abort", 1, 1, 2000, "rate_limited"],
+  ["revoke", 2, 1, 2000, "chat_not_allowed"],
+  ["late", 1, 1, 5000, "rate_limited"],
+  ["lost", 3, 3, 2100, "uncertain"],
+  ["malformed", 2, 2, 2000, "uncertain"],
+] as const)("rate limit followed by %s cannot switch senders", async (mode, expectedChecks, expectedSends, elapsed, code) => {
   let now = 0, checks = 0, sends = 0;
   const controller = new AbortController();
   const relay = await server(() => {
@@ -92,11 +98,16 @@ test.each(["abort", "revoke", "late", "lost", "malformed"] as const)("rate limit
     beforeSend: () => { if (++checks > 1 && mode === "revoke") throw new Error("revoked"); },
     sleep: async ms => { now += ms; if (mode === "abort") controller.abort(); if (mode === "late") now = 5000; },
   });
-  expect(checks).toBe(mode === "abort" || mode === "late" ? 1 : mode === "lost" ? 3 : 2);
-  expect(sends).toBe(mode === "lost" ? 3 : mode === "malformed" ? 2 : 1);
-  expect(now).toBe(mode === "late" ? 5000 : mode === "lost" ? 2100 : 2000);
-  expect(result).toMatchObject(mode === "lost" || mode === "malformed" ? { kind: "uncertain" }
-    : { kind: "refused", code: mode === "revoke" ? "chat_not_allowed" : "rate_limited", fallback: false });
+  expect(checks).toBe(expectedChecks);
+  expect(sends).toBe(expectedSends);
+  expect(now).toBe(elapsed);
+  expect(result).toMatchObject(code === "uncertain" ? { kind: "uncertain" } : { kind: "refused", code, fallback: false });
+});
+test("ambiguous rate limits cannot authorize retry or fallback", () => {
+  const unused = { code: "rate_limited", key_state: "unused" };
+  expect(classifyCloneFailure(new ExternalRelayError("other", 429, 1, { error: { key_state: "unused" } }))).toBeNull();
+  expect(classifyCloneFailure(new ExternalRelayError("rate_limited", 429, 1,
+    { error: [unused, { key_state: "pending" }] }))).toBeNull();
 });
 test.each(["taken", "uncertain", "pending", "unknown"] as const)("a 429 with key state %s never starts a resend", async key_state => {
   let sends = 0;
