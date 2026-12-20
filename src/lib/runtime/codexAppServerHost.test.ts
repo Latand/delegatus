@@ -218,7 +218,7 @@ test.skipIf(process.platform !== "linux").each([false, true])("a second recorded
     // Run the actual recorder in its own private portable gate. The first
     // callback stays pending throughout this command's start and completion.
     const bin = path.join(metadataState, "bin"); fs.mkdirSync(bin);
-    for (const name of ["bash", "date", "mkdir", "flock", "sleep", "dirname", "mktemp", "touch", "rm", "which", "true"])
+    for (const name of ["bash", "date", "mkdir", "flock", "sleep", "dirname", "mktemp", "ln", "touch", "rm", "which", "true"])
       fs.symlinkSync(`/usr/bin/${name}`, path.join(bin, name));
     const log = path.join(metadataState, "second.log");
     child = spawn("/bin/bash", [path.resolve(import.meta.dir, "../../../scripts/gate-slot.sh"), "--record", log,
