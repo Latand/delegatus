@@ -16,7 +16,7 @@ import { hasRequesterRelayCustody, ownerRelayHandoff, ownerRelayTargetMatches } 
 import { authorizedManagerSeats, type AuthorizedManagerSeat } from "./authority";
 import { deputyAskerOf } from "./deputyAsker";
 import { productionManagerAuthoritySources } from "./managerAuthoritySources";
-import { relayMessageText } from "./relayText";
+import { linkedSeatRelayMessageText, relayMessageText } from "./relayText";
 import { canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor } from "./seats";
 import { nativeRelayConversation } from "./nativeRelayHandoff";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
@@ -228,7 +228,11 @@ export function resolveOrchestratorRelay(
       ].map(([, row]) => row))).filter(row => row.clientMessageId === key
         && projectRecipients.has(canonical(row.conversationId))
         && (recipient === undefined || formerRecipient || canonical(row.conversationId) === canonical(recipient)));
+      const { linkedSeat, ...legacyLinkedOrigin } = payload.origin;
       const originalRows = keyRows.filter(row => sameMessageOrigin(row.command.origin, payload.origin)
+        // A pre-upgrade inbox row can already have a durable reservation.
+        // Its frozen author and original words can recover that send once.
+        || (linkedSeat && !linkedSeat.installationLabel && sameMessageOrigin(row.command.origin, legacyLinkedOrigin))
         || (seat && row.command.origin?.kind === "agent" && row.command.origin.role === "orchestrator"
           && row.command.origin.conversationId === seat.conversationId));
       if (recipient !== undefined && keyRows.length && !originalRows.length)
@@ -241,8 +245,10 @@ export function resolveOrchestratorRelay(
         // name and prelude while verifying the same authenticated sender.
         const origin = originalRows[0].command.origin;
         if (!origin || (seat && !origin.project)) return refused("idempotency_conflict", "the original relay has no source project", 409);
-        payload = { text: origin.kind === "agent" && origin.role === "orchestrator" && origin.project ? relayMessageText(text, origin.project)
-          : origin.kind === "agent" && origin.role === "owner-relay" ? payload.text : text, origin };
+        const originalText = origin.kind === "agent" && origin.role === "orchestrator" && origin.project
+          ? origin.linkedSeat ? linkedSeatRelayMessageText(text, origin.project, origin.linkedSeat) : relayMessageText(text, origin.project)
+          : origin.kind === "agent" && origin.role === "owner-relay" ? payload.text : text;
+        payload = { text: originalText, origin };
         const original = lookupOriginalSend(snapshot, { conversationId: originalRecipient, clientMessageId: key, ...payload });
         if (original.kind !== "found") return refused("idempotency_conflict", "the relay key does not match its original send", 409);
         operationId = original.operationId;
@@ -285,9 +291,15 @@ export function resolveOrchestratorRelay(
 }
 
 /** Remote senders must be a designated seat of this shared project. */
-export function linkedRelayCaller(request: Pick<NextRequest, "headers">, project: string): AuthorizedManagerSeat | null {
-  const conversationId = callerConversationId(request);
-  if (conversationId && hasRequesterRelayCustody(conversationId)) return null;
-  return conversationId ? authorizedManagerSeats(productionManagerAuthoritySources())
-    .find(seat => seat.conversationId === conversationId && !!seat.project && canonicalOrchestratorProject(seat.project) === canonicalOrchestratorProject(project)) ?? null : null;
+export function linkedRelayCaller(conversationId: string | null, project: string): (AuthorizedManagerSeat & { seatEpoch: number }) | null {
+  if (!conversationId || hasRequesterRelayCustody(conversationId)) return null;
+  const sources = productionManagerAuthoritySources();
+  // Authorize and stamp the epoch from the same set of designations.
+  const designations = sources.activeSeats();
+  const sender = authorizedManagerSeats({ ...sources, activeSeats: () => designations }, conversationId)
+    .find(seat => seat.project && canonicalOrchestratorProject(seat.project) === project);
+  if (!sender?.project) return null;
+  const matches = designations.filter(seat => seat.state === "active" && seat.project === sender.project
+    && seat.conversationId && sources.resolveAlias(seat.conversationId) === sender.conversationId);
+  return matches.length === 1 ? { ...sender, seatEpoch: matches[0]!.seatEpoch } : null;
 }

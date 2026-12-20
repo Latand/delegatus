@@ -437,6 +437,7 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
 
 const DOT: Record<SeatTickReading["tone"], string> = {
   ok: "bg-success",
+  pending: "bg-accent",
   warn: "bg-warning",
   muted: "bg-muted",
   unknown: "border border-strong bg-transparent",

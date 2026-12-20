@@ -441,6 +441,8 @@ export interface SpawnReceipt {
     execProcessRecorded?: true;
     /** Reaped waiters whose owner never published permission to start. */
     startWithheld?: ProcessIdentity[];
+    /** Guarded fallback roots verified gone before any native exec ACK was attempted. */
+    execAckWithheld?: ProcessIdentity[];
     adoptionClaimEpoch?: number;
     /** Unstaged resume owns the predecessor's writer until cleanup settles. */
     resumeClaimEpoch?: number;
@@ -526,6 +528,7 @@ export interface StructuredSetupCleanupEvidence {
   cleanupScope?: SetupScope;
   refused?: { identity: ProcessIdentity; engine: boolean }[];
   startWithheld?: ProcessIdentity[];
+  execAckWithheld?: ProcessIdentity[];
   cleanupIncomplete?: true;
   cleanupTreeUnverified?: true;
   cleanupSurvivors?: ProcessIdentity[];
@@ -1035,8 +1038,15 @@ export interface DeliveryOperationOwner {
 
 export interface DeliveryUncertaintyAcknowledgement {
   at: string;
-  by: { kind: "operator" | "seat"; conversationId: string | null };
+  /** `rotation`: closed with the outcome «superseded by rotation» because the
+      recipient was a seat conversation a rotation replaced over a day before;
+      `conversationId` names the successor seat. Never a delivery. */
+  by: { kind: "operator" | "seat" | "rotation"; conversationId: string | null };
 }
+
+/** How long a send to a rotated-out seat conversation keeps its uncertainty
+    open before it closes as superseded by rotation. */
+export const ROTATED_UNCONFIRMED_DELIVERY_TTL_MS = 24 * 60 * 60_000;
 
 type UnconfirmedTranscriptProof = { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number };
 type UnconfirmedDeliveryOutcome = Omit<Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number], "conversationId">;
@@ -1061,7 +1071,7 @@ function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUn
   if (!value || typeof value !== "object") return;
   const { at, by } = value as Partial<DeliveryUncertaintyAcknowledgement>;
   if (typeof at !== "string" || !Number.isFinite(Date.parse(at))
-    || (by?.kind !== "operator" && by?.kind !== "seat")
+    || (by?.kind !== "operator" && by?.kind !== "seat" && by?.kind !== "rotation")
     || (typeof by.conversationId !== "string" && (by.kind !== "operator" || by.conversationId !== null))) return;
   return { at, by: { kind: by.kind, conversationId: by.conversationId } };
 }
@@ -2510,6 +2520,9 @@ export function missingSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]
     its boundary; a waiter-only receipt remains ambiguous. */
 function setupHasExecProcessEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
   if (setup.execProcessRecorded === true) return true;
+  // The guarded fallback can retain both a launcher and its wait owner
+  // without either having executed the engine.
+  if (setup.execAckWithheld?.length) return false;
   const withheld = setup.startWithheld;
   if (withheld?.length) return setup.processes.every(process => withheld.some(waiter => sameSetupProcess(process, waiter)));
   const first = setup.processes[0];
@@ -2559,9 +2572,17 @@ function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]
   if (evidence.cleanupUnresolvedPids?.length) {
     setup.cleanupUnresolvedPids = [...new Set([...(setup.cleanupUnresolvedPids ?? []), ...evidence.cleanupUnresolvedPids])].sort((a, b) => a - b);
   }
+  const withheldExec = normalizeStructuredTerminationSurvivors(evidence.execAckWithheld ?? [])!
+    .filter(identity => identity.startIdentity && identity.bootEpoch);
   for (const { identity, engine } of evidence.refused ?? []) {
     normalizeStructuredTerminationSurvivors([identity]);
-    retainSetupProcess(setup, identity, engine);
+    retainSetupProcess(setup, identity, engine && !withheldExec.some(root => sameSetupProcess(root, identity)));
+  }
+  for (const root of withheldExec) {
+    if (setup.processes.some(process => sameSetupProcess(process, root))
+      && !setup.execAckWithheld?.some(process => sameSetupProcess(process, root))) {
+      (setup.execAckWithheld ??= []).push(root);
+    }
   }
   for (const waiter of normalizeStructuredTerminationSurvivors(evidence.startWithheld ?? [])!) {
     if (setup.processes.some(process => sameSetupProcess(process, waiter))
@@ -2581,6 +2602,11 @@ function sameCoveredProcess(left: ProcessIdentity, right: ProcessIdentity): bool
     && (left.bootEpoch === undefined || right.bootEpoch === undefined || left.bootEpoch === right.bootEpoch);
 }
 
+function setupExecAckWithheld(setup: NonNullable<SpawnReceipt["hostSetup"]>, root: ProcessIdentity): boolean {
+  return !!root.startIdentity && !!root.bootEpoch
+    && !!setup.execAckWithheld?.some(waiter => sameSetupProcess(waiter, root));
+}
+
 /** Recorded launch roots without positive proof that their process tree is
     gone. A setup without an exec permit never let an engine start, and a
     withheld waiter never received its permit. Adoption and staged hosts keep
@@ -2590,11 +2616,12 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
   setup: NonNullable<SpawnReceipt["hostSetup"]>): ProcessIdentity[] {
   if (receipt.key || setup.adoptionClaimEpoch !== undefined || setup.execPermitGranted !== true) return [];
   return setup.processes.filter(root => !setup.startWithheld?.some(waiter => sameCoveredProcess(waiter, root))
-    && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root)));
+    && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root))
+    && !setupExecAckWithheld(setup, root));
 }
 
-function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
-  return !missingSetupProcess(setup)
+function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
+  return (!missingSetupProcess(setup) || withheldExec)
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
     && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
@@ -2604,7 +2631,11 @@ function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>): bool
     Subsequent readers, including older Viewers, rely on persisted coverage. */
 export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
   setup: NonNullable<SpawnReceipt["hostSetup"]>, proof?: SetupExitProof): boolean {
-  if (!setupProcessesGone(setup)) return false;
+  // The fallback launcher may have stopped before native exec. Accept that
+  // proof only for the exact unstaged roots the launcher observed and reaped.
+  const withheldExec = !receipt.key && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
+    && setup.processes.every(root => setupExecAckWithheld(setup, root));
+  if (!setupProcessesGone(setup, withheldExec)) return false;
   if (!setup.cleanupTreeUnverified) return unprovenSetupRoots(receipt, setup).length === 0;
   return proof === "previous boot" || !!proof && !!setup.cleanupScope && setup.cleanupScope.uid === process.getuid?.();
 }
@@ -2688,7 +2719,8 @@ function ownsDeferredSetupFailure(receipt: SpawnReceipt | null | undefined, fail
 }
 
 function hasSetupCleanupEvidence(evidence: StructuredSetupCleanupEvidence): boolean {
-  return !!(evidence.refused?.length || evidence.startWithheld?.length || evidence.cleanupCovered?.length
+  return !!(evidence.refused?.length || evidence.startWithheld?.length || evidence.execAckWithheld?.length
+    || evidence.cleanupCovered?.length
     || evidence.cleanupSurvivors?.length || evidence.cleanupUnresolvedPids?.length
     || evidence.cleanupIncomplete || evidence.cleanupTreeUnverified);
 }
@@ -2722,10 +2754,42 @@ function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt, proof?: SetupExi
   // recorded process evidence before it writes a cleanup confirmation.
   return (failedUnstagedStructuredSetup(receipt) || failedResumeSetup(receipt) && setup?.resumeClaimEpoch)
     && setup && setup.processes.length > 0
+    && (!setup.execAckWithheld?.length || receipt.admissionOwner && !setupProcessMayOwn(receipt.admissionOwner))
     && setupTreeProvenGone(receipt, setup, proof);
 }
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
+
+/** Receipts of one transcript read per page while looking for its resume
+    fence, and the pages read before the answer becomes unknown. Claim
+    refusals carry no setup and are skipped, so they cannot hide a fence
+    unless a transcript gathers thousands of them. */
+const RESUME_FENCE_PAGE = 128;
+const RESUME_FENCE_PAGE_LIMIT = 64;
+
+/** Whether this resume holds its predecessor's writer claim until the machine
+    boots again. Its admitting process must still hold exactly that claim, its
+    recorded processes must all be gone, and its tree must be unprovable on
+    this boot: no captured launch scope, and roots recorded on the current
+    boot. The resume may have failed, or runtime evidence may have settled it
+    afterwards (route recovery) while its setup cleanup stayed unverified,
+    which is the shape the 2026-12-16 seat left. A scope proof that may still
+    arrive, or a root that may still run, is not such a fence. */
+function resumeSetupFencedUntilReboot(receipt: SpawnReceipt, entry: AgentRegistryEntry, holder: ProcessIdentity, boot: string): boolean {
+  const setup = receipt.hostSetup;
+  const admitted = receipt.admissionOwner;
+  if (!setup || !admitted || receipt.engine !== entry.key.engine || receipt.resumeSourcePath !== entry.artifactPath) return false;
+  const recovered = receipt.purpose === "resume-successor" && receipt.transport === "structured" && receipt.state === "completed"
+    && !!receipt.key && sessionKeyId(receipt.key) === sessionKeyId(entry.key) && receipt.artifactPath === entry.artifactPath
+    && setup.adoptionClaimEpoch === undefined;
+  if (!failedResumeSetup(receipt) && !recovered) return false;
+  // Writers since #5133 record the claim epoch; older and recovered receipts may not.
+  return (setup.resumeClaimEpoch === undefined || setup.resumeClaimEpoch === entry.claimEpoch)
+    && admitted.pid === holder.pid && admitted.startIdentity === holder.startIdentity && admitted.bootEpoch === holder.bootEpoch
+    && !setup.cleanupConfirmed && setup.cleanupTreeUnverified === true && !setup.cleanupScope
+    && setup.processes.length > 0 && setup.processes.every(root => root.bootEpoch === boot)
+    && setupProcessesGone(setup);
+}
 
 interface LaunchSetupVerdict {
   launchId: string;
@@ -3201,7 +3265,7 @@ const LIVE_CHILD_RECEIPT_STATES = new Set<SpawnReceipt["state"]>([
   "prompt-delivered",
   "path-pending",
 ]);
-const LIVE_CHILD_HOST_STATES = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
+export const LIVE_CHILD_HOST_STATES: ReadonlySet<AgentHostStatus> = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
 export const SPAWN_STARTING_ADMISSION_LEASE_MS = 2 * 60_000;
 
 function childEntries(
@@ -3406,7 +3470,7 @@ function parseDeferredSetupFailure(text: string): DeferredStructuredSpawnFailure
     || !hasSetupCleanupEvidence(evidence)) throw new Error("invalid deferred setup failure");
   normalizeStructuredTerminationSurvivors([record.owner], 1);
   if (evidence.cleanupScope !== undefined && !validSetupScope(evidence.cleanupScope)) throw new Error("invalid setup scope");
-  for (const field of ["startWithheld", "cleanupSurvivors", "cleanupCovered"] as const) {
+  for (const field of ["startWithheld", "execAckWithheld", "cleanupSurvivors", "cleanupCovered"] as const) {
     normalizeStructuredTerminationSurvivors(evidence[field]);
   }
   if (evidence.refused !== undefined) {
@@ -5481,6 +5545,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
     || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
+    || value.hostSetup.execAckWithheld !== undefined && !Array.isArray(value.hostSetup.execAckWithheld)
     || value.hostSetup.cleanupSurvivors !== undefined && !Array.isArray(value.hostSetup.cleanupSurvivors)
     || value.hostSetup.cleanupCovered !== undefined && !Array.isArray(value.hostSetup.cleanupCovered)
     || value.hostSetup.cleanupUnresolvedPids !== undefined && (!Array.isArray(value.hostSetup.cleanupUnresolvedPids)
@@ -5516,6 +5581,9 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
       ...(value.hostSetup.startWithheld === undefined ? {} : {
         startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
+      }),
+      ...(value.hostSetup.execAckWithheld === undefined ? {} : {
+        execAckWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.execAckWithheld),
       }),
       ...(value.hostSetup.cleanupSurvivors === undefined ? {} : {
         cleanupSurvivors: normalizeStructuredTerminationSurvivors(value.hostSetup.cleanupSurvivors),
@@ -6369,6 +6437,10 @@ export class AgentRegistry {
       onRowPayloadRead: storage.onSqliteRowPayloadRead,
       onRowPayloadParse: storage.onSqliteRowPayloadParse,
       onRevisionQuery: storage.onSqliteRevisionQuery,
+      /* The files projection worker reads the registry once per build and
+         replays the journal between builds; retaining a parse of every hot
+         row was the largest part of its resident memory. */
+      retainRowParses: process.env.LLV_FILES_RESPONSE_WORKER !== "1" && process.env.LLV_FILE_SCANNER_WORKER !== "1",
     });
     if (probeReader && backend.pendingJsonImport) {
       throw new RegistryReadError("the registry is waiting for the serving Viewer to import it");
@@ -6651,6 +6723,13 @@ export class AgentRegistry {
       return revision;
     }
     return sqliteMirrorRevision(this.filename);
+  }
+
+  /** The journal position of the newest change to any of `collections`, or
+      null when this registry keeps no journal (JSON mode). */
+  latestChangeIn(collections: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeIn(collections) ?? null; }
+    catch { return null; }
   }
 
   storageDiagnostics(): AgentRegistryStorageDiagnostics {
@@ -7510,6 +7589,15 @@ export class AgentRegistry {
       }) : reader(this.readOnlySnapshot()), true);
   }
 
+  /** The one-shot scanner only needs paths, project attribution and parentage.
+   * Project these synchronously inside a read transaction. No lazy row or
+   * lookup may escape. In-process scans keep sharing the Viewer's snapshot. */
+  readForFileScan<T>(project: (file: RegistryFile) => T): T {
+    return process.env.LLV_FILE_SCANNER_WORKER === "1"
+      ? this.readKeyed(project, { skipColdKeyInitialization: true })
+      : project(this.readOnlySnapshot());
+  }
+
   /** Ordered controller discovery, with predicates applied before payloads are
       decoded. Terminal delivery history stays available for keyed receipts. */
   migrationWorkPage<C extends "heldDeliveries" | "conversations" | "pendingSuccessorCleanups" | "migrationIntents">(
@@ -7938,6 +8026,45 @@ export class AgentRegistry {
         delete owner.incomingUncertaintyObserved;
         conversation!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
         return { changed: true, acknowledgement: clone(acknowledgement) };
+      }, { deliveryOnly: true }));
+  }
+
+  /** Close the unconfirmed deliveries of a seat conversation a rotation
+      replaced, admitted before `before` (16.12). Nobody reads that
+      conversation again, so its alarm is closed with the outcome «superseded
+      by rotation», attributed to the successor. Like an acknowledgement it
+      keeps the transport outcome and replay fences: such a send is never
+      reported as delivered. `authorize` is rechecked inside the write.
+      Answers the operation ids it closed. */
+  async closeUnconfirmedDeliveriesSupersededByRotation(
+    conversationId: ViewerConversationId,
+    successorConversationId: string,
+    before: number,
+    authorize: () => boolean,
+  ): Promise<string[]> {
+    const candidates = this.unconfirmedDeliveryOwners(conversationId)
+      .filter(owner => Date.parse(owner.createdAt) < before).map(owner => owner.command.operationId);
+    if (!candidates.length || !authorize()) return [];
+    return this.withUnconfirmedDeliveryWriter({ label: "delivery.supersede-by-rotation" }, () =>
+      this.mutate(file => {
+        if (!authorize()) return [];
+        const id = resolveConversationAlias(file, conversationId);
+        const conversation = file.conversations[id];
+        if (!conversation) return [];
+        const at = new Date(this.now()).toISOString();
+        const closed: string[] = [];
+        for (const operationId of candidates) {
+          const owner = file.deliveryOperationOwners[operationId];
+          if (!owner?.incomingUncertaintyObserved || owner.incomingUncertaintyAcknowledgement
+            || resolveConversationAlias(file, owner.conversationId) !== id || !(Date.parse(owner.createdAt) < before)) continue;
+          const health = incomingHealthWithAdoptedOwners(file, conversation);
+          if (!health) continue;
+          owner.incomingUncertaintyAcknowledgement = { at, by: { kind: "rotation", conversationId: successorConversationId } };
+          delete owner.incomingUncertaintyObserved;
+          conversation.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+          closed.push(operationId);
+        }
+        return closed;
       }, { deliveryOnly: true }));
   }
 
@@ -8838,7 +8965,7 @@ export class AgentRegistry {
         const admission = launchSetupAdmissionOwner(receipt);
         // Keep the fence through writer contention. Only a committed proof
         // removes the unverified flag and retires this row from the index.
-        if ((setup && (setup.cleanupTreeUnverified || !setupProcessesGone(setup)))
+        if ((setup && (setup.cleanupTreeUnverified || setup.execAckWithheld?.length || !setupProcessesGone(setup)))
           || (admission && processIdentityMayOwn(admission))) {
           return receipt.launchId;
         }
@@ -8848,6 +8975,57 @@ export class AgentRegistry {
       // under a known launch id until a later cadence can establish absence.
       if (keys.length > LAUNCH_SETUP_CLEANUP_BATCH) return file.receipts[keys[LAUNCH_SETUP_CLEANUP_BATCH]!]?.launchId ?? keys[LAUNCH_SETUP_CLEANUP_BATCH]!;
       return null;
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** Why resuming this session cannot take its writer claim until the
+      machine boots again, or null. A resume whose setup failed keeps the
+      predecessor's claim until its setup tree is proven gone, and a tree
+      whose roots died before any census, with no captured launch scope, is
+      proven gone only by a new boot. While the process that admitted it
+      lives, every claim of this boot is refused as writer-owned, so a seat is
+      replaced instead of retried. A live host, a claim held by anyone else, a
+      dead holder (its claim is granted), an operation still open on this
+      transcript, or an incomplete read all answer null. */
+  resumeFencedUntilReboot(key: SessionKey): string | null {
+    const boot = systemBootEpoch();
+    if (!boot) return null;
+    return this.readKeyed(file => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.host || host.process || !entry.claimOwner || entry.pendingAction
+        || host.writerClaimEpoch !== entry.claimEpoch || entry.structuredTerminationSurvivors?.length
+        || (entry.status !== "dead" && entry.status !== "unhosted")) return null;
+      const holder = structuredClaimIdentity(entry.claimOwner);
+      if (!holder || !this.ownerAlive(holder)) return null;
+      let fenced = false;
+      let after = "";
+      for (let page = 0; page < RESUME_FENCE_PAGE_LIMIT; page++) {
+        const keys = registryCollectionPage(file, "receipts", after, RESUME_FENCE_PAGE, { field: "artifactPath", value: entry.artifactPath });
+        for (const id of keys) {
+          const receipt = file.receipts[id];
+          if (!receipt) continue;
+          // An operation still in flight on this transcript may be the claim's user.
+          if (CLAIMABLE_RECEIPT_STATES.has(receipt.state)) return null;
+          if (!fenced && resumeSetupFencedUntilReboot(receipt, entry, holder, boot)) fenced = true;
+        }
+        if (keys.length < RESUME_FENCE_PAGE) {
+          return fenced ? "an earlier resume of this session failed and its processes cannot be proven gone until the machine restarts" : null;
+        }
+        after = keys.at(-1)!;
+      }
+      console.error("[agent registry] resume fence unknown: the transcript's receipts exceed the read bound", {
+        key: sessionKeyId(key), receipts: RESUME_FENCE_PAGE * RESUME_FENCE_PAGE_LIMIT,
+      });
+      return null;
+    });
+  }
+
+  launchSetupPipeline(launchId: string): { id: string; stageId: string | null } | null {
+    return this.readKeyed(file => {
+      const receipt = file.receipts[launchId];
+      const membership = receipt && file.memberships[receipt.conversationId]?.find(row => row.kind === "pipeline");
+      return membership ? { id: membership.containerId, stageId: membership.stageId } : null;
     }, { skipColdKeyInitialization: true });
   }
 
@@ -11960,6 +12138,39 @@ export class AgentRegistry {
         || entry.claimOwner !== owner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
+      entry.claimOwner = null;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
+  /**
+   * Releases a resume setup claim that nothing can still finish.
+   *
+   * A resume claims the row for this process with pending host columns
+   * (`stdio:pending`, no process) before it starts the engine. When that
+   * setup died before staging its identity, the receipt was failed later by
+   * the setup census and the claim stayed on the row, owned by this very
+   * Viewer, which is alive: every later resume of the conversation was
+   * refused as writer-owned until the Viewer restarted. Released only when
+   * the claim is this process's own, the row records no engine and no
+   * adoption cleanup, and no open launch other than `exceptLaunchId` names
+   * this row. The claim epoch stays, so a late step of the abandoned setup is
+   * fenced off by its epoch. True when released.
+   */
+  releaseAbandonedResumeSetupClaim(key: SessionKey, owner: ProcessIdentity, exceptLaunchId: string): boolean {
+    invalidateAgentState(this.filename, key);
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.claimOwner !== structuredClaimOwner(owner)
+        || host.process !== null || host.endpoint !== "stdio:pending" || host.writerClaimEpoch !== entry.claimEpoch
+        || (entry.structuredTerminationSurvivors?.length ?? 0) > 0 || recordedAgentScope(host)
+        || unfinishedStructuredAdoption(file, key)) return false;
+      const open = (receipt: SpawnReceipt) => receipt.launchId !== exceptLaunchId
+        && CLAIMABLE_RECEIPT_STATES.has(receipt.state);
+      if (registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(open)
+        || registryRowsMatching(file, "receipts", "artifactPath", entry.artifactPath).some(open)) return false;
       entry.claimOwner = null;
       entry.updatedAt = now();
       return true;
