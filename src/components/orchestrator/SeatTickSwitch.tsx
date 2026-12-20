@@ -2,7 +2,7 @@
 
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Hourglass } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 
 
 import { autonomyActive } from "@/lib/monitor/autonomy";
@@ -27,6 +27,7 @@ import {
   seatTickStopWord,
   type SeatTickMotion,
 } from "./seatTickStops";
+import { SNAKE_LAP_MS, SNAKE_STROKE, snakeBeads, snakeOutline, snakeRestingTransform } from "./seatTickSnake";
 import { seatTickLocalTime, type SeatTickReading } from "./seatTickView";
 import type { SeatTickSettingsRead } from "./useSeatTickSettings";
 
@@ -132,14 +133,27 @@ function useThumbMotion(rootRef: RefObject<HTMLElement | null>, target: number, 
   }, []);
 }
 
-/** The selected snake follows the measured track at a constant speed. */
-function AutonomyRing() {
+/** Whether someone asked for less motion, kept current as they change it. */
+function subscribeReducedMotion(changed: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+  query.addEventListener?.("change", changed);
+  return () => query.removeEventListener?.("change", changed);
+}
+
+/** The selected snake follows the measured track at a constant speed
+    (`seatTickSnake.ts`). It takes no props and is memoised, so the header
+    re-rendering around it never reaches it; its beads move on the
+    compositor, so a busy main thread does not stop them. */
+const AutonomyRing = memo(function AutonomyRing() {
   /* Measured from the track it sits in: its parent, the one element whose
      border box the ring has to trace, in every host and container query. */
-  const svgRef = useRef<SVGSVGElement>(null);
+  const ringRef = useRef<HTMLSpanElement>(null);
+  const snakeRef = useRef<HTMLSpanElement>(null);
   const [box, setBox] = useState<{ w: number; h: number } | null>(null);
+  const still = useSyncExternalStore(subscribeReducedMotion, reducedMotion, () => false);
   useLayoutEffect(() => {
-    const track = svgRef.current?.parentElement;
+    const track = ringRef.current?.parentElement;
     if (!track) return;
     const measure = () => setBox((previous) => (previous && previous.w === track.offsetWidth && previous.h === track.offsetHeight ? previous : { w: track.offsetWidth, h: track.offsetHeight }));
     measure();
@@ -148,42 +162,55 @@ function AutonomyRing() {
     observer.observe(track);
     return () => observer.disconnect();
   }, []);
-  const rect = box ? { x: 1, y: 1, width: box.w - 2, height: box.h - 2, rx: (box.h - 2) / 2, pathLength: 100 } : null;
+  const outline = useMemo(() => (box ? snakeOutline(box.w, box.h) : null), [box]);
+  const beads = useMemo(() => (outline ? snakeBeads(outline) : []), [outline]);
+  /* Started together in one pass, so every bead shares one clock; each keeps
+     its place in the lap through a negative delay. */
+  useLayoutEffect(() => {
+    const snake = snakeRef.current;
+    if (!snake || !outline || still) return;
+    const running: Animation[] = [];
+    for (const [index, node] of [...snake.children].entries()) {
+      const bead = beads[index];
+      if (!bead || typeof (node as HTMLElement).animate !== "function") continue;
+      running.push((node as HTMLElement).animate(outline.keyframes, { duration: SNAKE_LAP_MS, delay: -bead.phase * SNAKE_LAP_MS, iterations: Infinity, easing: "linear" }));
+    }
+    return () => { for (const animation of running) animation.cancel(); };
+  }, [outline, beads, still]);
+  const rect = box ? { x: 1, y: 1, width: box.w - 2, height: box.h - 2, rx: (box.h - 2) / 2 } : null;
   return (
-    <svg
-      ref={svgRef}
+    <span
+      ref={ringRef}
       aria-hidden
       data-seat-tick-autonomy-ring="snake"
-      className="seat-tick-autonomy pointer-events-none absolute overflow-visible"
-      style={{ left: -1, top: -1 }}
-      width={box?.w ?? 0}
-      height={box?.h ?? 0}
+      className="seat-tick-autonomy pointer-events-none absolute"
+      style={{ left: -1, top: -1, width: box?.w ?? 0, height: box?.h ?? 0 }}
     >
-      {!rect ? null : (
-        <>
-          <g className="seat-tick-autonomy-snakes">
-            {SNAKE.map((layer, index) => <rect key={index} {...rect} className="seat-tick-autonomy-snake" style={layer.style} />)}
-          </g>
-          <rect {...rect} className="seat-tick-autonomy-still seat-tick-autonomy-solid" />
-        </>
-      )}
-    </svg>
+      {outline && !still ? (
+        <span ref={snakeRef} className="seat-tick-autonomy-snakes">
+          {beads.map((bead, index) => (
+            <span
+              key={index}
+              className="seat-tick-autonomy-snake"
+              style={{
+                width: bead.length,
+                marginLeft: -bead.length / 2,
+                /* Where the lap puts it at time 0: what shows if no animation runs. */
+                transform: snakeRestingTransform(outline, bead),
+                opacity: Number(bead.opacity.toFixed(4)),
+                borderRadius: `${bead.capBack ? SNAKE_STROKE / 2 : 0}px ${bead.capFront ? SNAKE_STROKE / 2 : 0}px ${bead.capFront ? SNAKE_STROKE / 2 : 0}px ${bead.capBack ? SNAKE_STROKE / 2 : 0}px`,
+              }}
+            />
+          ))}
+        </span>
+      ) : null}
+      {rect && still ? (
+        <svg className="seat-tick-autonomy-still absolute left-0 top-0 overflow-visible" width={box!.w} height={box!.h}>
+          <rect {...rect} className="seat-tick-autonomy-solid" />
+        </svg>
+      ) : null}
+    </span>
   );
-}
-
-/* The snake is SNAKE_LAYERS strokes that share a head, each at
-   SNAKE_ALPHA opacity: layer k is SNAKE_LENGTH × (1 − α)^k long, so where n
-   layers overlap the stroke reads 1 − (1 − α)^n and the opacity falls about
-   evenly from the head (≈0.96) to nothing at the tail, in steps of at most α.
-   A gradient cannot follow an SVG outline, and butted segments leave seams
-   at their joins; overlapping ones leave none. A layer of length L starts
-   SNAKE_LENGTH − L ahead of the longest, which is that share of a lap. */
-const SNAKE_LENGTH = 24;
-const SNAKE_LAYERS = 40;
-const SNAKE_ALPHA = 0.08;
-const SNAKE = Array.from({ length: SNAKE_LAYERS }, (_, index) => {
-  const length = SNAKE_LENGTH * (1 - SNAKE_ALPHA) ** index;
-  return { length, style: { strokeDasharray: `${length.toFixed(3)} ${(100 - length).toFixed(3)}`, animationDelay: `calc(var(--autonomy-lap) * ${(-(SNAKE_LENGTH - length) / 100).toFixed(4)})` } };
 });
 
 export function SeatTickSwitch({ read, reading, now, surface, open, onOpen, onRefused, anchorRef, className = "" }: {

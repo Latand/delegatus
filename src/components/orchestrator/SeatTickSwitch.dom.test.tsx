@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -38,7 +38,14 @@ let reduceMotion = false;
   matches: reduceMotion && query.includes("prefers-reduced-motion"), media: query, addEventListener() {}, removeEventListener() {},
 });
 
+/* The chip reads its state once per render; counting those reads counts its renders. */
+let chipRenders = 0;
+const seatTickView = await import("./seatTickView");
+const readingOf = seatTickView.seatTickReading;
+mock.module("./seatTickView", () => ({ ...seatTickView, seatTickReading: (...args: Parameters<typeof readingOf>) => { chipRenders += 1; return readingOf(...args); } }));
+
 const { SeatTickChip } = await import("./SeatTickChip");
+const { snakeBeads, snakeOutline } = await import("./seatTickSnake");
 const { resetSeatTickSettingsCacheForTests } = await import("./useSeatTickSettings");
 const { resetMaintainerRoleCacheForTests } = await import("./useMaintainerRole");
 const { setLocale } = await import("@/lib/i18n");
@@ -51,6 +58,8 @@ interface Row { enabled: boolean; wakeIntervalMinutes: number | null; reason: st
 const DEFAULT_ROW: Row = { enabled: true, wakeIntervalMinutes: null, reason: null, until: null };
 /** The viewer project's stored record; the route stores no other. */
 let row: Row;
+/** Full autonomy is on for every project the route answers for. */
+let autonomyOn = false;
 /** Other projects' records, and how long the route takes to read one. */
 const others = new Map<string, Row>();
 const readDelay = new Map<string, number>();
@@ -84,6 +93,7 @@ function answer(project = PROJECT): SeatTickSettingsAnswer {
     lastRun: null,
     lastDelivery: null,
     journalError: null,
+    ...(autonomyOn ? { switchState: { autonomy: { active: true, until: null }, turbo: { active: false, until: null, paid: false } } } : {}),
   } as SeatTickSettingsAnswer;
 }
 
@@ -128,6 +138,7 @@ beforeEach(() => {
   resetMaintainerRoleCacheForTests();
   setLocale("en");
   reduceMotion = false;
+  autonomyOn = false;
   writes.length = 0;
   putDelay = 0;
   refuse = null;
@@ -681,4 +692,89 @@ test("a move queued behind a write in flight is dropped when the header switches
   expect(position()).toBe(1);
   expect(thumb().textContent).toBe("4 h");
   expect(popover()).toBeNull();
+});
+
+/* The snake (seatTickSnake.ts). A real browser runs its beads' transforms on
+   the compositor; here `animate` records what each bead was asked to run, and
+   the track has the desktop pill's size, which happy-dom does not lay out. */
+async function withSnakeHost(run: (started: Array<{ node: Element; keyframes: Keyframe[]; options: KeyframeAnimationOptions; cancelled: boolean }>) => Promise<void>): Promise<void> {
+  const prototype = dom.HTMLElement.prototype as unknown as Record<string, unknown>;
+  const saved = ["animate", "offsetWidth", "offsetHeight"].map(name => [name, Object.getOwnPropertyDescriptor(prototype, name)] as const);
+  const started: Array<{ node: Element; keyframes: Keyframe[]; options: KeyframeAnimationOptions; cancelled: boolean }> = [];
+  Object.defineProperty(prototype, "animate", { configurable: true, writable: true, value(this: Element, keyframes: Keyframe[], options: KeyframeAnimationOptions) {
+    const entry = { node: this, keyframes, options, cancelled: false };
+    started.push(entry);
+    return { cancel() { entry.cancelled = true; } };
+  } });
+  const track = (pixels: number) => function (this: Element) { return this.hasAttribute("data-seat-tick-track") ? pixels : 0; };
+  Object.defineProperty(prototype, "offsetWidth", { configurable: true, get: track(112) });
+  Object.defineProperty(prototype, "offsetHeight", { configurable: true, get: track(24) });
+  try { await run(started); } finally {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(prototype, name, descriptor);
+      else delete prototype[name];
+    }
+  }
+}
+
+test("full autonomy draws the snake as beads moved by transform alone, one lap in four seconds, sharing one head", async () => {
+  autonomyOn = true;
+  await withSnakeHost(async (started) => {
+    await mount();
+    expect(control().getAttribute("data-seat-tick-autonomy")).toBe("on");
+    const beads = [...control().querySelectorAll(".seat-tick-autonomy-snake")];
+    const expected = snakeBeads(snakeOutline(112, 24)!);
+    expect(beads.length).toBe(expected.length);
+    expect(started.map(entry => entry.node)).toEqual(beads);
+    for (const [index, entry] of started.entries()) {
+      /* Nothing but transform is animated, so no frame needs the main thread. */
+      expect(entry.keyframes.flatMap(frame => Object.keys(frame)).filter(name => name !== "offset" && name !== "transform")).toEqual([]);
+      expect(entry.options).toMatchObject({ duration: 4000, iterations: Infinity, easing: "linear" });
+      expect(entry.options.delay).toBeCloseTo(-expected[index]!.phase * 4000, 6);
+    }
+    expect(control().querySelector("[data-seat-tick-autonomy-ring] svg")).toBeNull();
+  });
+});
+
+test("the header re-rendering on every transcript update reaches neither the chip nor its snake", async () => {
+  autonomyOn = true;
+  await withSnakeHost(async (started) => {
+    const host = dom.document.createElement("div");
+    dom.document.body.append(host);
+    const root = createRoot(host as unknown as HTMLElement);
+    roots.add(root);
+    /* The header row as the seat's conversation drives it: a new transcript
+       reading on each update, the chip's own props unchanged. */
+    const header = (update: number) => <div data-transcript-update={update}><SeatTickChip project={PROJECT} projectName={PROJECT} /></div>;
+    flushSync(() => root.render(header(0)));
+    for (let round = 0; round < 4; round += 1) {
+      await sleep(0);
+      flushSync(() => root.render(header(0)));
+    }
+    const renders = chipRenders;
+    const animations = started.length;
+    const beads = [...control().querySelectorAll(".seat-tick-autonomy-snake")];
+    expect(animations).toBeGreaterThan(0);
+    for (let update = 1; update <= 50; update += 1) flushSync(() => root.render(header(update)));
+    expect(host.firstElementChild?.getAttribute("data-transcript-update")).toBe("50");
+    expect(chipRenders).toBe(renders);
+    expect(started.length).toBe(animations);
+    expect(started.some(entry => entry.cancelled)).toBe(false);
+    expect([...control().querySelectorAll(".seat-tick-autonomy-snake")]).toEqual(beads);
+    /* A change of the chip's own props still renders it. */
+    flushSync(() => root.render(<div data-transcript-update={51}><SeatTickChip project={PROJECT} projectName="Viewer" /></div>));
+    expect(chipRenders).toBe(renders + 1);
+  });
+});
+
+test("with less motion asked for the ring is still and solid, and nothing is animated", async () => {
+  autonomyOn = true;
+  reduceMotion = true;
+  await withSnakeHost(async (started) => {
+    await mount();
+    expect(control().getAttribute("data-seat-tick-autonomy")).toBe("on");
+    expect(control().querySelectorAll(".seat-tick-autonomy-snake").length).toBe(0);
+    expect(control().querySelector("[data-seat-tick-autonomy-ring] .seat-tick-autonomy-solid")).not.toBeNull();
+    expect(started).toEqual([]);
+  });
 });

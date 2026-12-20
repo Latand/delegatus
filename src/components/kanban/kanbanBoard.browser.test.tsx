@@ -45542,7 +45542,9 @@ describe("full autonomy", () => {
           await page.emulateMedia({ reducedMotion: "reduce" });
           await seek(page);
           expect(await active.locator(".seat-tick-autonomy-solid").evaluate(node => getComputedStyle(node).display)).toBe("inline");
-          expect(await active.locator(".seat-tick-autonomy-snake").first().evaluate(node => getComputedStyle(node).animationName)).toBe("none");
+          expect(await active.locator(".seat-tick-autonomy-snake").count()).toBe(0);
+          expect(await page.evaluate(() => document.getAnimations().filter(animation => (animation.effect as KeyframeEffect | null)?.target instanceof Element
+            && ((animation.effect as KeyframeEffect).target as Element).matches(".seat-tick-autonomy-snake")).length)).toBe(0);
           const reduced = await measure();
           expect(reduced.ring).not.toBeNull();
           await page.screenshot({ path: path.join(out, `${label}-reduced.png`) });
