@@ -47,12 +47,13 @@ test("the client and the wrapper both look for the runner file under the passwd 
   fs.mkdirSync(bin); fs.mkdirSync(path.join(passwdHome, ".config", "delegatus"), { recursive: true }); fs.mkdirSync(path.join(home, ".config", "delegatus"), { recursive: true });
   fs.writeFileSync(path.join(bin, "getent"), `#!/bin/sh\necho "user:x:1:1::${passwdHome}:/bin/sh"\n`, { mode: 0o755 });
   const marker = path.join(dir, "client-started");
+  const owned = path.join(dir, "owned-runner-started");
   // A stand-in Bun: the reuse probe answers "no inherited slot", the client
   // records that it started and decides "here", and the local run is a no-op.
-  fs.writeFileSync(path.join(bin, "fake-bun"), `#!/bin/bash\ncase "$1" in\n  */cpu-admission.ts) exit 75 ;;\n  */gate-runner/client.ts) echo started > ${marker}; echo here > "$LLV_GATE_RUNNER_DECISION"; exit 0 ;;\n  *) exit 0 ;;\nesac\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "fake-bun"), `#!/bin/bash\ncase "$1:$2" in\n  */cpu-admission.ts:--reuse-slot) exit 75 ;;\n  */cpu-admission.ts:--wait|*/cpu-admission.ts:--claim|*/cpu-admission.ts:--release-slot) exit 0 ;;\n  */gate-runner/client.ts:*) echo started > ${marker}; echo here > "$LLV_GATE_RUNNER_DECISION"; exit 0 ;;\n  */owned-runner.ts:*) echo owned > ${owned}; exit 0 ;;\n  *) exit 0 ;;\nesac\n`, { mode: 0o755 });
   const wrapper = path.join(REPO, "scripts", "gate-slot.sh");
-  const run = () => spawnSync("/bin/bash", [wrapper, "/bin/true"], {
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), LLV_GATE_BUN: path.join(bin, "fake-bun"), DELEGATUS_AGENT_CPU: "off", LLV_GATE_LOCK_DIR: dir, LLV_GATE_POLL_SECONDS: "0" } as unknown as NodeJS.ProcessEnv,
+  const run = (terminalBinding?: string) => spawnSync("/bin/bash", [wrapper, "/bin/true"], {
+    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), LLV_GATE_BUN: path.join(bin, "fake-bun"), DELEGATUS_AGENT_CPU: "off", LLV_GATE_LOCK_DIR: dir, LLV_GATE_POLL_SECONDS: "0", LLV_GATE_TERMINAL_BINDING: terminalBinding } as unknown as NodeJS.ProcessEnv,
     encoding: "utf8", timeout: 20_000,
   });
   fs.writeFileSync(path.join(home, ".config", "delegatus", "gate-runner.json"), "{}");
@@ -61,6 +62,11 @@ test("the client and the wrapper both look for the runner file under the passwd 
   fs.writeFileSync(path.join(passwdHome, ".config", "delegatus", "gate-runner.json"), "{}");
   run();
   expect(fs.readFileSync(marker, "utf8")).toBe("started\n");
+  fs.rmSync(marker);
+  const local = run("issued-run-binding");
+  expect(local.status).toBe(0);
+  expect(fs.readFileSync(owned, "utf8")).toBe("owned\n");
+  expect(fs.existsSync(marker)).toBeFalse();
 });
 
 function gitTree(): Tree { return { kind: "git", root: REPO }; }

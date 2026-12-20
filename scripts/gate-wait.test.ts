@@ -2,6 +2,7 @@ import { materializeStructuredHostAccess } from "../src/lib/runtime/structuredSp
 import { readAttemptCheckTiming } from "../src/lib/runtime/attemptCheckTiming";
 import { reportCpuWait, cpuInheritedWaitMs } from "../src/lib/runtime/cpuAdmissionBudget";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { z } from "zod";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,8 +15,9 @@ import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
 import { checkEnvironment } from "./gate-cache";
 import { isolatedEnvironment } from "./local-gate";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
-import { stopFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+import { signalFixtureIdentity, stopFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 import { buildManifest, digest, writeEnvelope, readEnvelope, terminalSchema, descriptorSchema, reportSchema, physical } from "../src/lib/recordedChecks/wire";
+import { GATE_TERMINAL_FILE, claimGatePhase, gateTerminalBinding, recordGateManagerFailure } from "../src/lib/runtime/gateTerminal";
 
 const roots: string[] = [];
 const children: ChildProcess[] = [];
@@ -36,6 +38,38 @@ function ticket(f: ReturnType<typeof fixture>, text = "") {
 function complete(dir: string, code: number) {
   fs.writeFileSync(path.join(dir, "exit.tmp"), `${code}\n`);
   fs.renameSync(path.join(dir, "exit.tmp"), path.join(dir, "exit"));
+}
+const terminalRecord = (dir: string) => path.join(dir, GATE_TERMINAL_FILE, "record.json");
+function writeTerminal(dir: string, value: unknown) {
+  fs.mkdirSync(path.join(dir, GATE_TERMINAL_FILE), { recursive: true, mode: 0o700 });
+  writeEnvelope(terminalRecord(dir), value);
+}
+const nativeReservationSchema = z.object({
+  runId: z.string().regex(/^[a-f0-9]{64}$/), ticketDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  unit: z.string().regex(/^delegatus-gate-[a-f0-9-]{36}\.service$/),
+}).strict();
+const nativeInvocationSchema = nativeReservationSchema.extend({
+  invocation: z.string().regex(/^[a-f0-9]{32}$/), cgroup: z.string().min(1),
+}).strict();
+function nativeGateUnit(serviceValue: unknown, invocationValue: unknown, expectedRunId: string): string | null {
+  const service = nativeReservationSchema.safeParse(serviceValue);
+  const invocation = nativeInvocationSchema.safeParse(invocationValue);
+  if (!service.success || !invocation.success || service.data.runId !== expectedRunId
+    || invocation.data.runId !== expectedRunId || invocation.data.unit !== service.data.unit
+    || invocation.data.ticketDigest !== service.data.ticketDigest) return null;
+  return service.data.unit;
+}
+function signalNativeGateMain(env: NodeJS.ProcessEnv, serviceValue: unknown, invocationValue: unknown,
+  runId: string, signal: "SIGTERM" | "SIGINT"): boolean {
+  const unit = nativeGateUnit(serviceValue, invocationValue, runId);
+  if (!unit) return false;
+  const active = spawnSync("systemctl", ["--user", "show", "--property=InvocationID", "--value", unit], { env, encoding: "utf8" });
+  const invocation = nativeInvocationSchema.safeParse(invocationValue);
+  if (!invocation.success || active.status !== 0 || active.stdout.trim() !== invocation.data.invocation) return false;
+  return spawnSync("systemctl", ["--user", "kill", "--signal=" + signal, "--kill-whom=main", unit], { env }).status === 0;
+}
+function killRecordedWrapper(identity: Parameters<typeof signalFixtureIdentity>[0]): boolean {
+  return signalFixtureIdentity(identity, "SIGKILL");
 }
 const wrapper = path.join(import.meta.dir, "gate-slot.sh");
 const cli = (log: string, seconds = "0", env = process.env) => spawnSync("/bin/bash", [wrapper, "--wait", log, seconds], {
@@ -93,6 +127,54 @@ test("completion before subscription and during a wait both settle", async () =>
   const waiting = waitForGate(f.log); complete(f.dir, 0);
   expect((await waiting).code).toBe(0);
   expect((await waitForGate(f.log)).code).toBe(0);
+});
+
+test("a wrapper exit waits for its reserved service's delayed terminal receipt", async () => {
+  const f = fixture(); ticket(f);
+  const recorder = cpuOwnerIdentity(process.pid);
+  const ticketRecord = { runId: "a".repeat(64), log: f.log, rootDirectoryIdentity: physical(f.root), recorder,
+    directoryIdentity: physical(f.dir), deadlineUptimeMs: 60_000, terminalVersion: 1 as const };
+  writeEnvelope(path.join(f.dir, "completion.json"), ticketRecord);
+  const binding = gateTerminalBinding(f.dir, ticketRecord);
+  const unit = `delegatus-gate-${crypto.randomUUID()}.service`;
+  const reservation = { runId: ticketRecord.runId, ticketDigest: binding.ticketDigest, unit };
+  const invocation = { ...reservation, invocation: "b".repeat(32), cgroup: `/delegatus-agents-work.slice/${unit}` };
+  writeEnvelope(path.join(f.dir, "gate-service.json"), reservation);
+  writeEnvelope(path.join(f.dir, "gate-invocation.json"), invocation);
+  complete(f.dir, 0);
+
+  expect(gateSnapshot(f.log)).toMatchObject({ state: "awaiting terminal receipt", outcome: "unknown" });
+  const waiting = waitForGate(f.log, 5_000);
+  setTimeout(() => writeTerminal(f.dir, {
+    version: 1, runId: ticketRecord.runId, ticketDigest: binding.ticketDigest,
+    service: { ...invocation, result: "exit-code", status: { exit: 37, signal: null } },
+    command: { exit: 37, signal: null }, stop: null, cleanup: "confirmed", runnerExit: null, recorderLost: false,
+  }), 25);
+  await expect(waiting).resolves.toMatchObject({ state: "finished exit=37", code: 37,
+    evidence: { command: { exit: 37, signal: null }, cleanup: "confirmed" } });
+});
+
+test("synthetic wrapper 124 preserves explicit unknown command status while a genuine 124 stays known", () => {
+  for (const known of [false, true]) {
+    const f = fixture(); ticket(f);
+    const ticketRecord = { runId: (known ? "d" : "c").repeat(64), log: f.log, rootDirectoryIdentity: physical(f.root),
+      recorder: cpuOwnerIdentity(process.pid), directoryIdentity: physical(f.dir), deadlineUptimeMs: 60_000, terminalVersion: 1 as const };
+    writeEnvelope(path.join(f.dir, "completion.json"), ticketRecord);
+    const binding = gateTerminalBinding(f.dir, ticketRecord);
+    const unit = `delegatus-gate-${crypto.randomUUID()}.service`;
+    const reservation = { runId: ticketRecord.runId, ticketDigest: binding.ticketDigest, unit };
+    const invocation = { ...reservation, invocation: (known ? "e" : "f").repeat(32), cgroup: `/delegatus-agents-work.slice/${unit}` };
+    writeEnvelope(path.join(f.dir, "gate-service.json"), reservation);
+    writeEnvelope(path.join(f.dir, "gate-invocation.json"), invocation);
+    writeTerminal(f.dir, { version: 1, runId: ticketRecord.runId, ticketDigest: binding.ticketDigest,
+      service: { ...invocation, result: "exit-code", status: { exit: 124, signal: null } },
+      command: { exit: known ? 124 : null, signal: null }, stop: null, cleanup: "confirmed", runnerExit: null, recorderLost: false });
+    complete(f.dir, 124);
+    const result = gateSnapshot(f.log);
+    if (known) expect(result).toMatchObject({ state: "finished exit=124", code: 124 });
+    else expect(result).toMatchObject({ state: "finished outcome=unknown", code: 124, outcome: "unknown",
+      reason: "gate terminal status unknown (service result: exit-code)" });
+  }
 });
 
 test("bundled wait tooling reads a completed run without source-tree imports", async () => {
@@ -175,7 +257,7 @@ function portableEnvironment(f: ReturnType<typeof fixture>) {
   const env = withoutInheritedGate(isolatedEnvironment(f.root, checkEnvironment(process.env)));
   const bin = path.join(f.root, "bin"); fs.mkdirSync(bin);
   // The fixture owns its one slot and queue. No real systemd service or live state.
-  for (const name of ["bash", "date", "mkdir", "flock", "sleep", "dirname", "mktemp", "touch", "rm", "which", "true"]) {
+  for (const name of ["bash", "date", "mkdir", "flock", "sleep", "dirname", "mktemp", "ln", "touch", "rm", "which", "true"]) {
     fs.symlinkSync(`/usr/bin/${name}`, path.join(bin, name));
   }
   Object.assign(env, { TMPDIR: f.root, PATH: bin, LLV_GATE_BUN: process.execPath, LLV_GATE_LOCK_DIR: f.root,
@@ -383,9 +465,90 @@ test("a gate refused before admission still publishes its exit for later waits",
   const f = fixture();
   const result = background(["--record", f.log, "/bin/true"], { ...portableEnvironment(f), LLV_GATE_SLOTS: "0" });
   expect(await result.closed).toBe(2);
-  expect(gateSnapshot(f.log)).toEqual({ state: "finished exit=2", code: 2, tail: "LLV_GATE_SLOTS must be a positive integer" });
+  expect(gateSnapshot(f.log)).toMatchObject({ state: "finished exit=2", code: 2, tail: "LLV_GATE_SLOTS must be a positive integer",
+    evidence: { command: { exit: null, signal: null }, cleanup: "confirmed", runnerExit: 2 } });
+  expect(fs.existsSync(path.join(f.dir, GATE_TERMINAL_FILE))).toBe(true);
   expect(cli(f.log).status).toBe(2);
 });
+
+test("manager absence and transport loss retain unknown evidence through the production settlement helper", () => {
+  const f = fixture(); ticket(f);
+  const ticketRecord = { runId: "b".repeat(64), log: f.log, rootDirectoryIdentity: physical(f.root), recorder: cpuOwnerIdentity(process.pid),
+    directoryIdentity: physical(f.dir), deadlineUptimeMs: 60_000, terminalVersion: 1 as const };
+  writeEnvelope(path.join(f.dir, "completion.json"), ticketRecord);
+  const binding = gateTerminalBinding(f.dir, ticketRecord);
+  const unit = `delegatus-gate-${crypto.randomUUID()}.service`;
+  writeEnvelope(path.join(f.dir, "gate-service.json"), { runId: ticketRecord.runId, ticketDigest: binding.ticketDigest, unit });
+  expect(recordGateManagerFailure(binding, 2, "present")).toBe(false);
+  expect(fs.existsSync(path.join(f.dir, GATE_TERMINAL_FILE))).toBe(false);
+  expect(recordGateManagerFailure(binding, 2, "absent")).toBe(true);
+  complete(f.dir, 2);
+  const result = cli(f.log);
+  expect(result.status).toBe(124);
+  expect(result.stdout).toContain("finished outcome=unknown");
+  expect(gateSnapshot(f.log)).toMatchObject({ state: "finished outcome=unknown", code: 124, outcome: "unknown",
+    evidence: { admission: "unknown", managerState: "absent", service: null,
+      command: { exit: null, signal: null }, cleanup: "unknown", runnerExit: 2 } });
+  expect(fs.statSync(terminalRecord(f.dir)).nlink).toBe(1);
+
+  const lost = fixture(); ticket(lost);
+  const lostTicket = { ...ticketRecord, runId: "c".repeat(64), log: lost.log,
+    rootDirectoryIdentity: physical(lost.root), directoryIdentity: physical(lost.dir) };
+  writeEnvelope(path.join(lost.dir, "completion.json"), lostTicket);
+  const lostBinding = gateTerminalBinding(lost.dir, lostTicket);
+  writeEnvelope(path.join(lost.dir, "gate-service.json"), { runId: lostTicket.runId, ticketDigest: lostBinding.ticketDigest, unit });
+  expect(recordGateManagerFailure(lostBinding, 137, "unknown")).toBe(true);
+  complete(lost.dir, 137);
+  expect(gateSnapshot(lost.log)).toMatchObject({ state: "finished outcome=unknown",
+    evidence: { admission: "unknown", managerState: "unknown", runnerExit: 137, cleanup: "unknown" } });
+});
+
+test("the queued custodian and dispatcher have one atomic phase winner", () => {
+  for (const [first, second] of [["closed", "dispatch"], ["dispatch", "closed"]] as const) {
+    const f = fixture(); ticket(f);
+    const owner = readEnvelope(path.join(f.dir, "owner.json"));
+    const completion = { runId: "a".repeat(64), log: f.log, rootDirectoryIdentity: physical(f.root), recorder: owner,
+      directoryIdentity: physical(f.dir), deadlineUptimeMs: 60_000, terminalVersion: 1 as const };
+    writeEnvelope(path.join(f.dir, "completion.json"), completion);
+    const binding = gateTerminalBinding(f.dir, completion);
+    expect(claimGatePhase(binding, first)).toBe(true);
+    expect(claimGatePhase(binding, second)).toBe(false);
+    expect(fs.readFileSync(path.join(f.dir, "gate-phase"), "utf8")).toBe(first + "\n");
+  }
+});
+
+test("fixture signaling rejects zero, mismatched and stale process identities", () => {
+  let delivered = 0;
+  const send = () => { delivered++; };
+  const current = cpuOwnerIdentity(process.pid);
+  expect(signalFixtureIdentity({ ...current, pid: 0 }, "SIGTERM", send)).toBe(false);
+  expect(signalFixtureIdentity({ ...current, startIdentity: "mismatched" }, "SIGTERM", send)).toBe(false);
+  expect(signalFixtureIdentity({ ...current, bootEpoch: "stale-boot" }, "SIGINT", send)).toBe(false);
+  expect(delivered).toBe(0);
+});
+
+test.skipIf(process.platform !== "linux")("a detached custodian records queued owner loss once without dispatch", async () => {
+  const f = fixture(), env = portableEnvironment(f);
+  const lock = spawn("/bin/bash", ["-c", 'exec 9>"$1"; /usr/bin/flock 9; echo ready; read -r release', "holder", path.join(f.root, "llv-heavy-gate.slot1.lock")], { stdio: ["pipe", "pipe", "ignore"] });
+  children.push(lock); await once(lock.stdout!, "data");
+  const command = path.join(f.root, "executions");
+  const recording = background(["--record", f.log, "/bin/bash", "-c", `echo run >> ${command}`], env);
+  await recording.ticketReady;
+  await observe(f.dir, () => fs.existsSync(path.join(f.dir, "queued")));
+  const waitOnly = readEnvelope(path.join(f.dir, "wait-only.json")) as { wrapper: Parameters<typeof stopFixtureIdentity>[0] };
+  expect(killRecordedWrapper(waitOnly.wrapper)).toBe(true);
+  recording.child.kill("SIGKILL");
+  await recording.closed;
+  await observe(f.dir, () => fs.existsSync(path.join(f.dir, GATE_TERMINAL_FILE)));
+  const receipt = fs.readFileSync(terminalRecord(f.dir));
+  const result = await waitForGate(f.log, 1000);
+  expect(result).toMatchObject({ state: "finished exit=137", outcome: "interrupted", reason: "managed stop: owner",
+    evidence: { service: null, command: { exit: null, signal: null }, cleanup: "confirmed", recorderLost: true } });
+  expect(fs.existsSync(path.join(f.dir, "gate-dispatched"))).toBe(false);
+  expect(fs.existsSync(command)).toBe(false);
+  expect(fs.readFileSync(terminalRecord(f.dir))).toEqual(receipt);
+  lock.stdin!.end("release\n");
+}, 30_000);
 
 async function declaredRecording(f: ReturnType<typeof fixture>, env: NodeJS.ProcessEnv, deadlineMs: number, wallShift = 0) {
   const script = path.join(f.root, "command.ts"), declaration = path.join(f.root, "manifest.json");
@@ -418,6 +581,10 @@ test.skipIf(process.platform !== "linux")("a declared queued cancellation retain
   expect(terminal.cancellation?.reason).toBe("SIGTERM");
   expect(terminal.report).toBeNull();
   expect(fs.existsSync(path.join(f.root, "executions"))).toBeFalse();
+  expect(fs.existsSync(path.join(f.dir, GATE_TERMINAL_FILE))).toBeTrue();
+  expect(fs.existsSync(path.join(f.dir, "gate-dispatched"))).toBeFalse();
+  expect(gateSnapshot(f.log)).toMatchObject({ state: "finished exit=143", outcome: "interrupted", reason: "managed stop: SIGTERM",
+    evidence: { command: { exit: null, signal: null }, cleanup: "confirmed" } });
 }, 45_000);
 
 test.skipIf(process.platform !== "linux")("the original custody deadline expires a queued record without dispatching its command", async () => {
@@ -461,7 +628,7 @@ test.skipIf(process.platform !== "linux")("the original absolute deadline closes
   expect(fs.readFileSync(path.join(f.root, "executions"), "utf8")).toBe("run\n");
 }, 45_000);
 
-test.skipIf(process.platform !== "linux")("recorder death ends its original supervised command without inventing a terminal recorder result", async () => {
+test.skipIf(process.platform !== "linux")("a surviving portable supervisor records the original command's interruption after recorder death", async () => {
   const f = fixture(), env = portableEnvironment(f);
   const recording = await declaredRecording(f, env, 30_000);
   await observe(f.root, () => fs.existsSync(path.join(f.root, "started")));
@@ -478,10 +645,144 @@ test.skipIf(process.platform !== "linux")("recorder death ends its original supe
     expect(report.cancellation?.reason).toBe("owner");
     expect(fs.existsSync(path.join(f.dir, "result.json"))).toBeFalse();
     expect(fs.existsSync(path.join(f.dir, "exit"))).toBeFalse();
-    await expect(waitForGate(f.log, 1000)).rejects.toThrow("ownership unavailable");
+    const result = await waitForGate(f.log, 5000);
+    expect(result).toMatchObject({ state: "finished exit=137", outcome: "interrupted", reason: "managed stop: owner",
+      evidence: { service: null, recorderLost: true, command: { exit: null, signal: "SIGTERM" }, cleanup: "confirmed" } });
     expect(fs.readFileSync(path.join(f.root, "executions"), "utf8")).toBe("run\n");
   } finally { if (descriptor.wrapper) await stopFixtureIdentity(descriptor.wrapper, 5000); }
 }, 45_000);
+
+test.skipIf(process.platform !== "linux")("wrapper loss cannot publish an unknown placeholder ahead of its live runner", async () => {
+  const f = fixture(), env = portableEnvironment(f), work = path.join(f.root, "work.ts");
+  fs.writeFileSync(work, `import fs from "node:fs";
+const root=import.meta.dir; fs.writeFileSync(root+"/started","yes");
+await new Promise(resolve=>{const check=()=>{if(fs.existsSync(root+"/release")){watcher.close();resolve();}};const watcher=fs.watch(root,check);check();});
+process.exit(37);`);
+  const recording = background(["--record", f.log, process.execPath, work], env, f.root);
+  await observe(f.root, () => fs.existsSync(path.join(f.root, "started")));
+  const waitOnly = readEnvelope(path.join(f.dir, "wait-only.json")) as { wrapper: Parameters<typeof stopFixtureIdentity>[0] };
+  expect(killRecordedWrapper(waitOnly.wrapper)).toBe(true);
+  await recording.closed;
+  expect(fs.existsSync(path.join(f.dir, GATE_TERMINAL_FILE))).toBe(false);
+  fs.writeFileSync(path.join(f.root, "release"), "release");
+  await observe(f.dir, () => fs.existsSync(path.join(f.dir, GATE_TERMINAL_FILE)));
+  const receipt = fs.readFileSync(terminalRecord(f.dir));
+  expect(await waitForGate(f.log, 1000)).toMatchObject({ state: "finished exit=37", code: 37,
+    evidence: { command: { exit: 37, signal: null }, cleanup: "confirmed" } });
+  expect(fs.readFileSync(terminalRecord(f.dir))).toEqual(receipt);
+}, 45_000);
+
+const nativeTools = ["systemctl", "systemd-run", "systemd-notify"] as const;
+const userBus = process.env.DBUS_SESSION_BUS_ADDRESS
+  ?? (process.env.XDG_RUNTIME_DIR ? `unix:path=${path.join(process.env.XDG_RUNTIME_DIR, "bus")}` : undefined);
+const nativeGate = process.platform === "linux" && Boolean(process.env.LLV_OWNED_TEST_RUN_CGROUP)
+  && Boolean(userBus) && nativeTools.every(tool => Bun.which(tool));
+
+for (const mode of ["exit", "signal", "install-owner-loss", "main-term", "main-int"] as const) {
+  test.skipIf(!nativeGate)(`native recorded gate retains one terminal receipt after ${mode}`, async () => {
+    const f = fixture(), env = portableEnvironment(f);
+    for (const tool of nativeTools) fs.symlinkSync(Bun.which(tool)!, path.join(env.PATH!, tool));
+    env.PATH = [env.PATH, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
+    env.DBUS_SESSION_BUS_ADDRESS = userBus;
+    env.LLV_SIGNAL_SANDBOX = process.env.LLV_SIGNAL_SANDBOX;
+    env.LLV_GATE_RUNNER = "off";
+    env.LLV_OWNED_RUN_TIMEOUT_MS = "20000";
+    // The local fixture's install phase stays open until explicitly released.
+    // It writes a durable start marker before the recorder is eligible to die.
+    const work = path.join(f.root, "install.ts");
+    fs.writeFileSync(work, `import fs from "node:fs";
+const root = import.meta.dir;
+fs.appendFileSync(root + "/phases", "install\\n");
+${mode === "install-owner-loss" ? 'process.on("SIGTERM", () => { fs.appendFileSync(root + "/phases", "shutdown\\n"); process.exit(29); });' : ""}
+await new Promise(resolve => {
+  const check = () => { if (fs.existsSync(root + "/release")) { watcher.close(); resolve(); } };
+  const watcher = fs.watch(root, check); check();
+});
+fs.appendFileSync(root + "/phases", "command\\n");
+${mode === "signal" ? 'process.kill(process.pid, "SIGKILL");' : 'process.exit(37);'}
+`);
+    const read = path.join(f.root, "read.ts");
+    fs.writeFileSync(read, `import { bindGateCheckRoot, runGateCheckTool } from ${JSON.stringify(path.join(import.meta.dir, "../src/lib/runtime/gateCheckTool.ts"))};
+const [root, log, runId] = process.argv.slice(2);
+const held = runGateCheckTool({ reason: "fixture check", ...(runId ? { runId } : { log }) }, bindGateCheckRoot(root), new AbortController().signal);
+console.log("reader waiting");
+console.log(JSON.stringify(await held));
+`);
+    const reader = (runId?: string) => {
+      const child = spawn(process.execPath, [read, f.root, f.log, ...(runId ? [runId] : [])], { env, stdio: ["ignore", "pipe", "pipe"] });
+      children.push(child);
+      let output = "", diagnostic = "";
+      let waiting!: () => void;
+      const ready = new Promise<void>(resolve => { waiting = resolve; });
+      child.stdout!.on("data", chunk => { output += chunk; if (output.includes("reader waiting")) waiting(); });
+      child.stderr!.on("data", chunk => { diagnostic += chunk; });
+      const closed = new Promise<number | null>(resolve => { child.once("close", resolve); child.once("error", () => resolve(-1)); });
+      const result = async () => {
+        expect(await closed, diagnostic).toBe(0);
+        const answer = JSON.parse(output.trim().split("\n").at(-1)!);
+        expect(answer.success, answer.contentItems[0].text).toBe(true);
+        return JSON.parse(answer.contentItems[0].text);
+      };
+      return { child, ready, closed, result };
+    };
+
+    const recording = background(["--record", f.log, process.execPath, work], env, f.root);
+    const closed = recording.closed.then(code => code, () => -1);
+    const receipt = terminalRecord(f.dir);
+    try {
+      await observe(f.root, () => fs.existsSync(path.join(f.root, "phases")));
+      await recording.ticketReady;
+      const runId = recording.output().stdout.match(/runId=([a-f0-9]{64})/)?.[1];
+      expect(runId).toHaveLength(64);
+      if (!runId) throw new Error("recorded gate run id is unavailable");
+      const service = nativeReservationSchema.parse(readEnvelope(path.join(f.dir, "gate-service.json")));
+      const invocation = nativeInvocationSchema.parse(readEnvelope(path.join(f.dir, "gate-invocation.json")));
+      expect(service).toMatchObject({ runId, unit: expect.stringMatching(/^delegatus-gate-.*\.service$/) });
+      expect(invocation).toMatchObject({ ...service, invocation: expect.stringMatching(/^[a-f0-9]{32}$/) });
+      expect(fs.existsSync(receipt)).toBe(false);
+      if (mode === "install-owner-loss") {
+        const first = reader();
+        await Promise.race([first.ready, first.closed.then(() => { throw new Error("reader exited before starting its wait"); })]);
+        first.child.kill("SIGKILL");
+        await first.closed;
+        recording.child.kill("SIGKILL");
+        expect(await closed).toBeNull();
+        await observe(f.dir, () => fs.existsSync(receipt));
+        expect(fs.existsSync(path.join(f.dir, "exit"))).toBe(false);
+      } else if (mode === "main-term" || mode === "main-int") {
+        expect(nativeGateUnit({ ...service, unit: "delegatus-gate-invalid.service" }, invocation, runId)).toBeNull();
+        expect(nativeGateUnit(service, invocation, "0".repeat(64))).toBeNull();
+        expect(nativeGateUnit(service, { ...invocation, unit: `delegatus-gate-${crypto.randomUUID()}.service` }, runId)).toBeNull();
+        expect(signalNativeGateMain(env, service, invocation, runId, mode === "main-term" ? "SIGTERM" : "SIGINT")).toBe(true);
+        expect(await closed).toBe(mode === "main-term" ? 143 : 130);
+      } else {
+        fs.writeFileSync(path.join(f.root, "release"), "release");
+        expect(await closed).toBe(mode === "signal" ? 137 : 37);
+      }
+      const original = fs.readFileSync(receipt);
+      const byLog = await reader().result();
+      const byId = await reader(runId).result();
+      expect(byLog).toEqual(byId);
+      const expectedCode = mode === "exit" ? 37 : mode === "main-term" ? 143 : mode === "main-int" ? 130 : 137;
+      const expectedStop = mode === "install-owner-loss" ? "owner" : mode === "main-term" ? "SIGTERM" : mode === "main-int" ? "SIGINT" : null;
+      expect(byId).toMatchObject({ runId, terminal: true, code: expectedCode, evidence: {
+        runId, service: { ...(invocation as object), result: "exit-code", status: { exit: expectedCode, signal: null } },
+        command: mode === "exit" || mode === "install-owner-loss" ? { exit: mode === "exit" ? 37 : 29, signal: null }
+          : mode === "main-term" || mode === "main-int" ? { exit: null, signal: "SIGTERM" } : { exit: null, signal: "SIGKILL" },
+        stop: expectedStop, recorderLost: mode === "install-owner-loss", cleanup: "confirmed",
+      } });
+      if (mode === "install-owner-loss") expect(byId).toMatchObject({ outcome: "interrupted", reason: "managed stop: owner" });
+      expect(fs.readFileSync(receipt)).toEqual(original);
+      expect(fs.readFileSync(path.join(f.root, "phases"), "utf8"))
+        .toBe(mode === "install-owner-loss" ? "install\nshutdown\n" : "install\ncommand\n");
+    } finally {
+      fs.writeFileSync(path.join(f.root, "release"), "release");
+      await stopFixtureProcess(recording.child);
+      await closed;
+      if (fs.existsSync(path.join(f.dir, "gate-invocation.json"))) await observe(f.dir, () => fs.existsSync(receipt));
+    }
+  }, 50_000);
+}
 
 
 // Review regression: Bun's node:child_process reports neither a code nor a

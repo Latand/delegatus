@@ -33,11 +33,13 @@ if [[ ${1:-} == --record || ${1:-} == --wait ]]; then
 fi
 admit_bun=("$gate_bun")
 owned_bun=("$gate_bun")
+isolated_wrapper=no
 if [[ ${1:-} == --isolated-wrapper ]]; then
   shift
   [[ -n ${LLV_ISOLATED_SOURCE:-} && ${LLV_GATE_RUNNER:-} == off &&
      ${1:-} == "$PWD/.gate/bin/bun" && ${2:-} == test ]] ||
     { echo "isolated wrapper refused" >&2; exit 69; }
+  isolated_wrapper=yes
   admit_bun=(/usr/bin/python3 -I -S "$PWD/scripts/isolated-exec.py" admission)
   owned_bun=(/usr/bin/python3 -I -S "$PWD/scripts/isolated-exec.py" runner)
 fi
@@ -147,10 +149,33 @@ run() {
     printf 'running\n' > "$LLV_GATE_WAIT_STARTED"
     unset LLV_GATE_WAIT_STARTED
   fi
+  # Queue messages go through the recorder. Once admitted, both streams use
+  # the open log so a dead recorder cannot break the supervisor's output.
+  claim_recorded_dispatch() {
+    local phase_file=${LLV_GATE_TERMINAL_PHASE_FILE:-} phase_temp dispatch_file=${LLV_GATE_TERMINAL_DISPATCH_FILE:-}
+    if [[ ${isolated_wrapper:-} == yes ]]; then
+      phase_file=$LLV_GATE_TIMING_DIRECTORY/gate-phase
+      dispatch_file=$LLV_GATE_TIMING_DIRECTORY/gate-dispatched
+    elif [[ -z ${LLV_GATE_TERMINAL_BINDING:-} ]]; then
+      return 0
+    fi
+    if [[ -z $phase_file ]]; then echo "gate-slot: recorded dispatch claim is missing" >&2; exit 69; fi
+    phase_temp=$(mktemp "${phase_file}.XXXXXXXX")
+    printf 'dispatch\n' > "$phase_temp"
+    if ln "$phase_temp" "$phase_file" 2>/dev/null; then
+      rm -f -- "$phase_temp"
+    else
+      rm -f -- "$phase_temp"
+      if [[ $(<"$phase_file") != dispatch ]]; then exit 137; fi
+    fi
+    if [[ -n $dispatch_file ]]; then printf 'admitted\n' > "$dispatch_file"; fi
+    exec 2>&1
+  }
   # A nested worker has already passed this publication admission.
   unset LLV_GATE_PUBLICATION_ADMIT_BY
   if [[ -n ${LLV_SIGNAL_SANDBOX:-} ]] && ! user_manager; then
     echo "gate-slot: no reachable systemd user manager, so no gate service with MemoryMax=${LLV_GATE_MEM:-14G}; running in a bounded leaf of this agent's own scope instead, under the agent's memory cap" >&2
+    claim_recorded_dispatch
     exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --namespace "$@"
   fi
   if cpu_applies; then
@@ -158,11 +183,14 @@ run() {
     systemctl --user set-property --runtime "$slice" CPUWeight=100 "CPUQuota=${aggregate}%" CPUQuotaPeriodSec=20ms >/dev/null 2>&1 \
       || refuse "the user manager refused the quota for $slice"
     export LLV_OWNED_RUN_CPU_SLICE="$slice" LLV_OWNED_RUN_CPU_QUOTA="$scope_quota"
+    claim_recorded_dispatch
     exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" /bin/bash "${BASH_SOURCE[0]}" --in-cpu-scope "$@"
   fi
   if user_manager; then
+    claim_recorded_dispatch
     exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" "$@"
   fi
+  claim_recorded_dispatch
   exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --portable "$@"
 }
 # Bind the bypass to the wrapper that took this branch. The marker can
@@ -203,7 +231,9 @@ if [[ $reuse_code != 75 ]]; then exit "$reuse_code"; fi
 # is then admitted and run on this machine as before. A saturation decision
 # is advisory: it skips no pressure, queue, slot or containment checks below.
 runner_client="$(dirname "${BASH_SOURCE[0]}")/gate-runner/client.ts"
-if [[ ${LLV_GATE_RUNNER:-} != off && ( ${NODE_ENV:-} != test || -n ${LLV_GATE_WAIT_STARTED:-} ) && -f $runner_client && $(uname -s 2>/dev/null) == Linux ]] \
+# Recorded invocations bind their run ID to a local service receipt before
+# dispatch. Keep those runs on this host so remote setup cannot lose custody.
+if [[ ${LLV_GATE_RUNNER:-} != off && -z ${LLV_GATE_TERMINAL_BINDING:-} && ( ${NODE_ENV:-} != test || -n ${LLV_GATE_WAIT_STARTED:-} ) && -f $runner_client && $(uname -s 2>/dev/null) == Linux ]] \
   && [[ -n ${LLV_GATE_RUNNER:-} || -n ${LLV_GATE_RUNNER_CONFIG:-} || -f "$(getent passwd "$(id -u)" | cut -d: -f6)/.config/delegatus/gate-runner.json" ]]; then
   runner_decision=$(mktemp "${TMPDIR:-/tmp}/gate-runner-decision.XXXXXXXX")
   # The client runs as a job so a TERM or INT sent to this shell reaches it:

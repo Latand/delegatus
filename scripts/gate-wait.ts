@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import { publishGateRun, recorderGatePaths } from "../src/lib/runtime/gateCheckRecord";
 import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
 import { descriptorDigest, identitySchema, manifestSchema, readEnvelope, writeEnvelope, verifyManifest, physical, reportSchema, producerCommandIdentity, custodyClock, type Descriptor, type Terminal } from "../src/lib/recordedChecks/wire";
+import { GATE_TERMINAL_ENV, GATE_TERMINAL_FILE, finalizeQueuedGateLoss, gateTerminalBinding, recordGatePortableExit } from "../src/lib/runtime/gateTerminal";
 export { buildManifest } from "../src/lib/recordedChecks/wire";
 
 import { waitForGate } from "../src/lib/runtime/gateWait";
@@ -37,7 +38,17 @@ export function closedQueueSpans(directory: string | null): { start: number; end
   } catch { return undefined; }
 }
 
-export async function openGateRecording(requestedLog: string, command: string[], manifestFile?: string) {
+async function startGateCustodian(binding: ReturnType<typeof gateTerminalBinding>) {
+  const custodian = spawn(process.execPath, [import.meta.path, "--custodian", JSON.stringify(binding)], {
+    detached: true, stdio: "ignore", env: process.env,
+  });
+  await new Promise<void>((resolve, reject) => {
+    custodian.once("spawn", () => { custodian.unref(); resolve(); });
+    custodian.once("error", reject);
+  });
+}
+
+export async function openGateRecording(requestedLog: string, command: string[], manifestFile?: string, owned = false) {
   const { log, root } = recorderGatePaths(requestedLog, process.env.TMPDIR ?? tmpdir());
   const rootDirectoryIdentity = physical(root);
   const runId = randomBytes(32).toString("hex");
@@ -66,17 +77,23 @@ export async function openGateRecording(requestedLog: string, command: string[],
     writeEnvelope(path.join(dir, "descriptor.json"), descriptor);
   }
   const deadlineUptimeMs = descriptor?.deadlineUptimeMs ?? custodyClock() + COMPLETION_WAIT_MS;
+  const completion = { runId, log, rootDirectoryIdentity, recorder: identitySchema.parse(cpuOwnerIdentity(process.pid)),
+    directoryIdentity: physical(dir), deadlineUptimeMs, ...(owned ? { terminalVersion: 1 as const } : {}) };
   try {
-    const completion = { runId, log, rootDirectoryIdentity, recorder: identitySchema.parse(cpuOwnerIdentity(process.pid)), directoryIdentity: physical(dir), deadlineUptimeMs };
-    fs.writeFileSync(path.join(dir, "completion.json"), JSON.stringify(completion), { mode: 0o600, flag: "wx" });
+    writeEnvelope(path.join(dir, "completion.json"), completion);
+    for (const parent of new Set([root, path.dirname(log)])) {
+      const handle = fs.openSync(parent, "r");
+      try { fs.fsyncSync(handle); } finally { fs.closeSync(handle); }
+    }
+    if (owned) await startGateCustodian(gateTerminalBinding(dir, completion));
     publishGateRun(root, completion);
     if (physical(root) !== rootDirectoryIdentity) throw new Error("gate temporary root identity changed before dispatch");
   } catch (error) { fs.closeSync(fd); throw error; }
-  return { log, dir, fd, root, rootDirectoryIdentity, runId, deadlineUptimeMs, descriptor };
+  return { log, dir, fd, root, rootDirectoryIdentity, runId, deadlineUptimeMs, descriptor, completion };
 }
 
 export async function recordGate(log: string, command: string[], manifestFile?: string): Promise<number> {
-  const recording = await openGateRecording(log, command, manifestFile);
+  const recording = await openGateRecording(log, command, manifestFile, true);
   const { dir, fd, root, rootDirectoryIdentity, runId, deadlineUptimeMs, descriptor } = recording;
   log = recording.log;
   let queueTiming: string | null = path.join(dir, "queue-timing");
@@ -107,6 +124,12 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
         // Custody requires local supervisor receipts. Test fixtures also stay
         // local, but a lane can set NODE_ENV=test before recording a real run.
         LLV_GATE_RUNNER: isolated || descriptor || process.env.LLV_TEST_STARTUP_HOME ? "off" : process.env.LLV_GATE_RUNNER,
+        // The isolated runner reconstructs this ticket from its pinned timing directory.
+        ...(isolated ? {} : {
+          [GATE_TERMINAL_ENV]: JSON.stringify(gateTerminalBinding(dir, recording.completion)),
+          LLV_GATE_TERMINAL_DISPATCH_FILE: path.join(dir, "gate-dispatched"),
+          LLV_GATE_TERMINAL_PHASE_FILE: path.join(dir, "gate-phase"),
+        }),
         LLV_GATE_TIMING_DIRECTORY: dir, LLV_GATE_TIMING_DIRECTORY_IDENTITY: physical(dir),
         LLV_GATE_RECORD_WAIT_REQUEST: recorder ? waitOnly : undefined,
         LLV_GATE_RECORD_WAIT_PARENT: recorder ? JSON.stringify(recorder) : undefined,
@@ -143,7 +166,7 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     });
     const cancel = (reason: NonNullable<Terminal["cancellation"]>["reason"], signal: NodeJS.Signals) => {
       cancellation ??= { reason, at: Date.now(), atUptimeMs: custodyClock() };
-      if (descriptor) writeEnvelope(path.join(dir, "cancellation.json"), cancellation);
+      writeEnvelope(path.join(dir, "cancellation.json"), cancellation);
       invalidateWaitOnly();
       child.kill(signal);
     };
@@ -195,6 +218,12 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
       wrapperExit: code, wrapperSignal, cancellation, queueSpans, closedAt: Date.now(), closedUptimeMs: custodyClock(), report, reports,
       dispatch: fs.existsSync(path.join(dir, "running")) || report || reports.length ? "started" : "not-started" } satisfies Terminal);
   }
+  if (!fs.existsSync(path.join(dir, GATE_TERMINAL_FILE))) {
+    const binding = gateTerminalBinding(dir, recording.completion);
+    if (!fs.existsSync(path.join(dir, "gate-phase"))) {
+      recordGatePortableExit(binding, { command: { exit: null, signal: null }, stop: null, cleanup: "confirmed", runnerExit: code });
+    }
+  }
   retainForegroundCheckTiming(dir, closedQueueSpans(queueTiming));
   publishGateExit(dir, code);
   return code;
@@ -211,6 +240,10 @@ export function publishGateExit(dir: string, code: number) {
 if (import.meta.main) {
   try {
     const [mode, filename, ...args] = process.argv.slice(2);
+    if (mode === "--custodian" && filename) {
+      await finalizeQueuedGateLoss(JSON.parse(filename));
+      process.exit(0);
+    }
     if (!filename) throw new Error("usage: gate-slot.sh --record LOG command [args...] | --wait LOG [timeout-seconds]");
     const log = path.resolve(filename);
     if (mode === "--record" && args.length) {
@@ -221,7 +254,7 @@ if (import.meta.main) {
     else if (mode === "--wait" && args.length <= 1) {
       const ms = args[0] === undefined ? undefined : Number(args[0]) * 1000;
       const result = await waitForGate(log, ms);
-      console.log(`gate-slot: ${result.state} | tail=${JSON.stringify(result.tail)}`);
+      console.log(`gate-slot: ${result.state}${result.reason ? ` | reason=${JSON.stringify(result.reason)}` : ""} | tail=${JSON.stringify(result.tail)}`);
       process.exitCode = result.code;
     } else throw new Error("invalid gate wait arguments");
   } catch (error) {

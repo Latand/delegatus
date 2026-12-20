@@ -1,7 +1,9 @@
 import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { descendantPids } from "@/lib/proc/memory";
+import { cpuOwnerStatus, signalSandboxContext } from "@/lib/runtime/signalSandboxContext";
 
 const trees = new WeakMap<ChildProcess, ProcessIdentity>();
 const treeStops = new WeakMap<ChildProcess, Promise<void>>();
@@ -15,8 +17,22 @@ export function ownFixtureTree<T extends ChildProcess>(child: T): T {
 
 /** A recorded identity is the only authority for a PID signal. */
 export function signalFixtureIdentity(identity: ProcessIdentity, signal: NodeJS.Signals, send = process.kill): boolean {
-  if (processIdentityStatus(identity) !== "alive" || procBackend.processExited(identity.pid)) return false;
-  try { send(identity.pid, signal); return true; }
+  if (!Number.isSafeInteger(identity.pid) || identity.pid <= 1 || !identity.startIdentity || !identity.bootEpoch) return false;
+  const context = signalSandboxContext();
+  if (context && (identity.bootEpoch !== context.hostEpoch || cpuOwnerStatus(identity) !== "alive")) return false;
+  if (!context && (processIdentityStatus(identity) !== "alive" || procBackend.processExited(identity.pid))) return false;
+  let targetPid = identity.pid;
+  if (context) {
+    try {
+      const directory = context.hostProc + "/" + identity.pid;
+      if (fs.readlinkSync(directory + "/ns/pid") !== context.pidNamespace) return false;
+      const status = fs.readFileSync(directory + "/status", "utf8");
+      const pids = /^NSpid:\s+(.+)$/m.exec(status)?.[1]?.trim().split(/\s+/).map(Number);
+      if (!pids?.length || !Number.isSafeInteger(pids.at(-1)) || pids.at(-1)! <= 1) return false;
+      targetPid = pids.at(-1)!;
+    } catch { return false; }
+  }
+  try { send(targetPid, signal); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; return false; }
 }
 

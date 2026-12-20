@@ -89,7 +89,7 @@ export function prepareGateCheckTool(args: unknown, binding: GateCheckRoot | nul
   if (!binding) throw new Error(`stage temporary root is unavailable: the verified listener's launch TMPDIR or directory identity proof is unavailable or does not match (root=null, log=${JSON.stringify(input.log)})`);
   const { root, physicalRoot: ownerRoot } = binding;
   validateGateCheckRoot(binding);
-  const record = typeof input.runId === "string" ? resolveGateRun(ownerRoot, input.runId) : null;
+  let record = typeof input.runId === "string" ? resolveGateRun(ownerRoot, input.runId) : null;
   const requestedLog = record?.log ?? (input.log as string);
   let parent: string;
   try {
@@ -102,7 +102,12 @@ export function prepareGateCheckTool(args: unknown, binding: GateCheckRoot | nul
   if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
     throw new Error(`gate log is outside this stage's temporary root (root=${JSON.stringify(root)}, log=${JSON.stringify(input.log)}, resolvedRoot=${JSON.stringify(ownerRoot)}, resolvedLog=${JSON.stringify(log)})`);
   validateGateCheckRoot(binding);
-  return { log, reason: input.reason, runId: gateCompletionIdentity(log).runId, record };
+  const { runId, publishedRunId } = gateCompletionIdentity(log);
+  if (!record && publishedRunId) {
+    record = resolveGateRun(ownerRoot, publishedRunId);
+    if (record.log !== log) throw new Error("ambiguous gate completion run identity");
+  }
+  return { log, reason: input.reason, runId, record };
 }
 
 export async function runGateCheckTool(args: unknown, binding: GateCheckRoot | null, signal: AbortSignal, expectedRunId?: string) {

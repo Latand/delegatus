@@ -11,8 +11,9 @@ import { cpuOwnerIdentity, signalSandboxContext } from "./signalSandboxContext";
 import { cpuWaitBudget, cpuInheritedWaitMs, cpuBudgetTimer } from "./cpuAdmissionBudget";
 import { parseMemorySize } from "./agentMemory";
 import { commandStatus, spawnOwnedCommand, type OwnedCommandOutput } from "./ownedCommandProcess";
+import { gateTerminalObligation, recordGatePortableExit, type GateTerminalBinding } from "./gateTerminal";
 
-type Gate = { root: string; inode: string; owner: ProcessIdentity; parent: ProcessIdentity; timeoutMs: number; startedAt: number; directory: string; waitRoot: string; recorded?: RecordedSupervisorObligation | null };
+type Gate = { root: string; inode: string; owner: ProcessIdentity; parent: ProcessIdentity; timeoutMs: number; startedAt: number; directory: string; waitRoot: string; recorded?: RecordedSupervisorObligation | null; terminal?: GateTerminalBinding | null };
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const handles = new WeakMap<Gate, number>();
 
@@ -77,14 +78,20 @@ export async function guardSandboxGate(file: string): Promise<never> {
   fs.writeFileSync(path.join(gate.directory, "guardian-ready"), "ready");
   for (;;) {
       if (fs.existsSync(path.join(gate.directory, "done"))) break;
-      if (processIdentityStatus(gate.owner) !== "alive" || processIdentityStatus(gate.parent) !== "alive"
-        || recordedSupervisorRefusal(gate.recorded ?? null)
-        || Date.now() - gate.startedAt - cpuInheritedWaitMs() >= gate.timeoutMs + 2_000) {
+      const ownerLost = processIdentityStatus(gate.owner) !== "alive" || processIdentityStatus(gate.parent) !== "alive";
+      const stop = recordedSupervisorRefusal(gate.recorded ?? null) ?? (ownerLost ? "owner"
+        : Date.now() - gate.startedAt - cpuInheritedWaitMs() >= gate.timeoutMs + 2_000 ? "deadline" : null);
+      if (stop) {
         console.error("owned runner: namespace owner ended or deadline expired");
         await empty(gate);
         removeRoot(gate);
         fs.rmSync(gate.directory, { recursive: true, force: true });
         fs.rmSync(gate.waitRoot, { recursive: true, force: true });
+        if (gate.terminal) {
+          try { recordGatePortableExit(gate.terminal, { command: { exit: null, signal: null }, stop, cleanup: "confirmed",
+            runnerExit: stop === "owner" ? 137 : 124 }); }
+          catch { console.error("owned runner: could not retain the namespace gate outcome"); }
+        }
         if (processIdentityStatus(gate.owner) === "alive") process.kill(gate.owner.pid, "SIGKILL");
         process.exit(124);
       }
@@ -97,7 +104,7 @@ export async function guardSandboxGate(file: string): Promise<never> {
 /** Execute locally, inside the already established signal domain. The user
  * manager never starts the workload. A blocked child enters the bounded leaf
  * before its first exec, and a separate guardian owns its whole cgroup. */
-export async function runSandboxGate(command: string[], timeoutMs: number, entry: string, output?: OwnedCommandOutput): Promise<never> {
+export async function runSandboxGate(command: string[], timeoutMs: number, entry: string, output?: OwnedCommandOutput, terminal?: GateTerminalBinding | null): Promise<never> {
   const context = signalSandboxContext();
   if (!context) throw new Error("owned runner namespace context is missing");
   const currentGroup = fs.readFileSync("/proc/self/cgroup", "utf8").split("\n").find(line => line.startsWith("0::"))!.slice(3);
@@ -114,10 +121,11 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
   let guardian: ReturnType<typeof spawn> | undefined;
   let stopTimer = () => {};
   let cancel: (() => void) | undefined;
+  let interrupt: (() => void) | undefined;
   let cleanup: Promise<void> | undefined;
   const gate: Gate = { root, inode: fs.statSync(root, { bigint: true }).ino.toString(),
     owner: captureProcessIdentity(process.pid), parent: captureProcessIdentity(process.ppid), timeoutMs, startedAt: Date.now(), directory,
-    waitRoot: JSON.parse(budget.env.LLV_CPU_WAIT_ROOTS!).at(-1)!, recorded: recordedSupervisorObligation() };
+    waitRoot: JSON.parse(budget.env.LLV_CPU_WAIT_ROOTS!).at(-1)!, recorded: recordedSupervisorObligation() ?? gateTerminalObligation(terminal ?? null), terminal };
   try {
     verifiedRoot(gate);
     if (![gate.owner, gate.parent].every(identity => identity.startIdentity && identity.bootEpoch)) throw new Error("owned runner has no verified namespace owner identity");
@@ -171,10 +179,14 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
       child!.once("error", () => resolve(1));
     });
     let interrupted = 0;
+    let stop: "SIGTERM" | "SIGINT" | "deadline" | null = null;
     const endWork = () => cleanup ??= empty(gate);
-    cancel = () => { interrupted ||= 143; endWork().catch(error => console.error(error)); };
-    process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
-    stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { if (!interrupted) { console.error("owned runner: deadline expired"); interrupted = 124; endWork().catch(error => console.error(error)); } });
+    cancel = () => { stop ??= "SIGTERM"; interrupted ||= 143; endWork().catch(error => console.error(error)); };
+    interrupt = () => { stop ??= "SIGINT"; interrupted ||= 143; endWork().catch(error => console.error(error)); };
+    process.on("SIGTERM", cancel); process.on("SIGINT", interrupt);
+    stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { if (!interrupted) {
+      stop = "deadline"; console.error("owned runner: deadline expired"); interrupted = 124; endWork().catch(error => console.error(error));
+    } });
     if (!child.pid) throw new Error("owned runner namespace worker did not start");
     fs.writeFileSync(path.join(work, "cgroup.procs"), String(child.pid));
     if (!fs.readFileSync(`/proc/${child.pid}/cgroup`, "utf8").split("\n").includes(`0::${cgroup}`)) throw new Error("owned runner worker escaped its bounded leaf");
@@ -198,14 +210,17 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
     const guardCode = await guarded;
     await finished;
     stopTimer();
-    process.off("SIGTERM", cancel); process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel); process.off("SIGINT", interrupt);
     budget.close();
     removeRoot(gate);
     fs.rmSync(directory, { recursive: true, force: true });
     producerReport("namespace", commandIdentity, { ...await execution(), phase: "close", commandExit, commandSignal, cleanup: guardCode === 0 ? "confirmed" : "unknown" });
     if (completionReceipt && completionToken && (commandExit !== null || commandSignal !== null) && guardCode === 0)
       fs.writeFileSync(completionReceipt, completionToken, { flag: "wx", mode: 0o600 });
-    return process.exit(interrupted || (guardCode === 124 ? 124 : code || guardCode || (survivors ? 1 : 0)));
+    const runnerExit = interrupted || (guardCode === 124 ? 124 : code || guardCode || (survivors ? 1 : 0));
+    if (terminal && guardCode === 0) recordGatePortableExit(terminal, { command: { exit: commandExit, signal: commandSignal },
+      stop, cleanup: "confirmed", runnerExit });
+    return process.exit(runnerExit);
   } catch (error) {
     try { await empty(gate); }
     finally {
@@ -218,7 +233,8 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
     throw error;
   } finally {
     stopTimer();
-    if (cancel) { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); }
+    if (cancel) process.off("SIGTERM", cancel);
+    if (interrupt) process.off("SIGINT", interrupt);
     budget.close();
   }
 }
