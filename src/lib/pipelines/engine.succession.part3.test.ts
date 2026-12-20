@@ -861,7 +861,7 @@ for (const engine of ["claude", "codex"] as const) {
     f.h.setConversationActive(false);
     f.h.ports.accountForTranscript = () => ({ accountId: pool.at(-1)!, label: "last account" });
     f.h.durableTurns.set(successor.agentPath!, { turn: "terminal", message: null, terminalProviderMessage: {
-      text: "You've hit your session limit", errorClass: engine === "claude" ? "rate_limit" : "usage_limit_exceeded", ts: f.now(), usageLimit: { resetsAt: f.resetsAt },
+      text: "You've hit your session limit", errorClass: "usage_limit_exceeded", ts: f.now(), usageLimit: { resetsAt: f.resetsAt },
     } });
     await tickPipelines([], f.h.ports);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");

@@ -28,6 +28,8 @@ import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/l
 import { applyBoardCommand } from "@/lib/board/command";
 import { boardFor, mutateBoard, patchBoard } from "@/lib/board/store";
 import { DeadlineExceededError } from "@/lib/deadline";
+import { THERMAL_POLICY_FILE_NAME } from "@/lib/runtime/thermalPolicy";
+import { intelMachine, thermalFixture } from "@/lib/runtime/thermalPolicy.fixture";
 import { CORPUS_BODY_MARKERS, pipelineCorpus } from "@/lib/pipelines/fixtures/corpus";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -1865,6 +1867,36 @@ test("deployment_status uses Viewer HTTP while resources keeps its resource read
     "/api/runtime/deployments?limit=25",
     "resources:true",
   ]);
+});
+
+test("resources quotes this machine's thermal policy from its own critical temperature and override", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-thermal-"));
+  sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = sandbox;
+  const previousRoot = process.env.LLV_THERMAL_ROOT;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    readResources: async () => ({ system: null, sessions: [] }),
+  } as never);
+  const read = async (root: string) => {
+    process.env.LLV_THERMAL_ROOT = root;
+    return (await bindings.resources({ clientRequestId: `thermal-${path.basename(root)}`, fresh: false })).thermal as {
+      policy: { critC: number; sampleStopC: number; rollingStopC: number; source: string; override: { status: string } };
+      reading: { packageC: number | null };
+    };
+  };
+  try {
+    const hot = thermalFixture(intelMachine({ critC: 100, packageC: 61 }), sandbox);
+    const cool = thermalFixture(intelMachine({ critC: 90, packageC: 55, machineId: "fedcba9876543210fedcba9876543210" }), sandbox);
+    expect(await read(hot)).toMatchObject({ policy: { critC: 100, sampleStopC: 99, rollingStopC: 92, source: "derived", override: { status: "absent" } }, reading: { packageC: 61 } });
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 82, source: "derived" }, reading: { packageC: 55 } });
+
+    fs.writeFileSync(path.join(sandbox, THERMAL_POLICY_FILE_NAME), JSON.stringify({ version: 1, machines: { fedcba9876543210fedcba9876543210: { rollingStopC: 80 } } }));
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 80, source: "override", override: { status: "applied" } } });
+    expect(await read(hot)).toMatchObject({ policy: { rollingStopC: 92, source: "derived", override: { status: "none-for-machine" } } });
+  } finally {
+    if (previousRoot === undefined) delete process.env.LLV_THERMAL_ROOT;
+    else process.env.LLV_THERMAL_ROOT = previousRoot;
+  }
 });
 
 test.each(["kill", "interrupt", "resume", "compact"])("conversation_action dispatches %s through Viewer controls with a stable receipt", async (action) => {

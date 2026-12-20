@@ -11430,6 +11430,13 @@ async function tickRunStage(
        since it was created is checked against that engine, and only limits
        hit on that engine exclude its accounts. */
     const engine = attempt.definition ? attempt.effectiveRole.engine : stage.effectiveRole.engine;
+    // A refusal before reservation records the first launch's admitted target
+    // with no turn or recovery action. Keep its stale pool excluded through
+    // both reads. Relaunches carry actionAt or the retained Claude account.
+    const claudeLaunchTarget = claudeStaysOnAccount(engine) && !attempt.claudeAccountKept
+      && attempt.providerWait?.turnTs === 0 && !attempt.providerWait.actionAt
+      && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
+      ? providerTargetAccountOn(attempt, engine) : undefined;
     const usageLimitedAccounts = usageLimitsOn(attempt, engine);
     if (usageLimitedAccounts.length > 0) {
       // Quota history survives a later capacity cut. Its pending relaunch must
@@ -11439,8 +11446,8 @@ async function tickRunStage(
       const latestLimited = usageLimitedAccounts.at(-1)!;
       /* A Claude retry returns to the account it was limited on, and waits
          there; only an account a person set on the stage overrides that. */
-      const claudeSource = claudeStaysOnAccount(engine) ? latestLimited.accountId : null;
-      const requestedId = attemptStage(stage, attempt).account ?? capacitySource ?? claudeSource;
+      const claudeSource = claudeStaysOnAccount(engine) && !claudeLaunchTarget ? latestLimited.accountId : null;
+      const requestedId = attemptStage(stage, attempt).account ?? capacitySource ?? claudeLaunchTarget ?? claudeSource;
       const unavailableIds = claudeSource ? [] : usageLimitedAccounts
         .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
         .map((limited) => limited.accountId).concat(providerPendingSpentAccountsOn(pipeline, attempt, engine, ports));
@@ -11458,7 +11465,7 @@ async function tickRunStage(
         return;
       }
       if (resolution.kind !== "available" || unavailableIds.includes(resolution.account.accountId)
-        || (capacitySource || claudeSource) && resolution.account.accountId !== requestedId) {
+        || (capacitySource || claudeLaunchTarget || claudeSource) && resolution.account.accountId !== requestedId) {
         if (await holdCapacityAdmission(pipeline, stage, attempt, "waiting for capacity source admission", ports, persist)) return;
         const resetCandidates = [
           ...usageLimitedAccounts.map((limited) => limited.resetsAt),
@@ -11609,7 +11616,7 @@ async function tickRunStage(
         requestedAccountId: bound.account ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? claudeRetryAccount ?? null,
         requireAccountCapacity: Boolean(providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || priorAttempt?.suspension),
         ...(!bound.account && (providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || claudeRetryAccount) ? { accountChosenAutomatically: true } : {}),
-        unavailableAccountIds: claudeStaysOnAccount(attempt.effectiveRole.engine) ? [] : [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
+        unavailableAccountIds: claudeStaysOnAccount(attempt.effectiveRole.engine) && !claudeLaunchTarget ? [] : [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
           .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
           .map((limited) => limited.accountId).concat(((attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === attempt.effectiveRole.engine
             ? attempt.providerWait?.failedAccounts ?? [] : [])
@@ -13099,7 +13106,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
       let failedAccounts: string[] = [];
       try {
         if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) return false;
-        const pinned = attemptAccountPin(stage, attempt)?.trim();
+        const pinned = attemptAccountPin(stage, attempt)?.trim() || (claudeStaysOnAccount(engine) ? attempt.claudeAccountKept : undefined);
         failedAccounts = authRefusal && attempt.accountId
           && ports.accountRecovered?.(engine, attempt.accountId, cutAt, attempt.effectiveRole.model, "auth_required") !== true
           ? [attempt.accountId] : [];
