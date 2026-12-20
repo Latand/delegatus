@@ -9,8 +9,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 167,
-        "bottom": 891.5625,
+        "top": 177,
+        "bottom": 783.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -21,40 +21,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 498.375,
-            "bottom": 528.375,
+            "top": 508.375,
+            "bottom": 538.375,
             "height": 30
           },
           {
-            "top": 532.375,
-            "bottom": 562.375,
+            "top": 542.375,
+            "bottom": 572.375,
             "height": 30
           },
           {
-            "top": 566.375,
-            "bottom": 596.375,
+            "top": 576.375,
+            "bottom": 606.375,
             "height": 30
           },
           {
-            "top": 600.375,
-            "bottom": 630.375,
+            "top": 610.375,
+            "bottom": 640.375,
             "height": 30
           },
           {
-            "top": 634.375,
-            "bottom": 664.375,
+            "top": 644.375,
+            "bottom": 674.375,
             "height": 30
           },
           {
-            "top": 668.375,
-            "bottom": 698.375,
+            "top": 678.375,
+            "bottom": 708.375,
             "height": 30
           }
         ],
@@ -77,7 +76,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 847.5625,
+        "bottom": 729.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -88,8 +87,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -127,7 +125,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 745.5625,
+        "bottom": 627.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -138,8 +136,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -161,7 +158,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 698.3125,
+        "bottom": 580.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -172,8 +169,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -195,7 +191,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 742.8125,
+        "bottom": 624.8125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -206,8 +202,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -233,7 +228,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 713.3125,
+        "bottom": 595.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -244,8 +239,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabsnot set upeleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -267,7 +261,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 683.5625,
+        "bottom": 565.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": null,
@@ -278,8 +272,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -296,52 +289,12 @@
       "height": 900,
       "locale": "en",
       "scheme": "light",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 950.984375,
-        "right": 1250.984375,
-        "top": 177,
-        "bottom": 727.5625,
-        "background": "rgb(255, 253, 250)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Voice name or id",
-        "placeholderColor": "rgb(108, 108, 121)",
-        "textColor": "rgb(28, 28, 34)",
-        "providerRows": [
-          "OpenAInot set upgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 686.5625,
-            "bottom": 716.5625,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
-      }
-    },
-    {
-      "width": 1440,
-      "height": 900,
-      "locale": "en",
-      "scheme": "light",
       "state": "selected-unknown",
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 130,
-        "bottom": 891.5625,
+        "top": 177,
+        "bottom": 820.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -352,40 +305,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 498.375,
-            "bottom": 528.375,
+            "top": 545.375,
+            "bottom": 575.375,
             "height": 30
           },
           {
-            "top": 532.375,
-            "bottom": 562.375,
+            "top": 579.375,
+            "bottom": 609.375,
             "height": 30
           },
           {
-            "top": 566.375,
-            "bottom": 596.375,
+            "top": 613.375,
+            "bottom": 643.375,
             "height": 30
           },
           {
-            "top": 600.375,
-            "bottom": 630.375,
+            "top": 647.375,
+            "bottom": 677.375,
             "height": 30
           },
           {
-            "top": 634.375,
-            "bottom": 664.375,
+            "top": 681.375,
+            "bottom": 711.375,
             "height": 30
           },
           {
-            "top": 668.375,
-            "bottom": 698.375,
+            "top": 715.375,
+            "bottom": 745.375,
             "height": 30
           }
         ],
@@ -406,8 +358,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 66,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 884.8125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -418,40 +370,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 444.625,
-            "bottom": 528.625,
+            "top": 555.625,
+            "bottom": 639.625,
             "height": 84
           },
           {
-            "top": 532.625,
-            "bottom": 562.625,
+            "top": 643.625,
+            "bottom": 673.625,
             "height": 30
           },
           {
-            "top": 566.625,
-            "bottom": 596.625,
+            "top": 677.625,
+            "bottom": 707.625,
             "height": 30
           },
           {
-            "top": 600.625,
-            "bottom": 630.625,
+            "top": 711.625,
+            "bottom": 741.625,
             "height": 30
           },
           {
-            "top": 634.625,
-            "bottom": 664.625,
+            "top": 745.625,
+            "bottom": 775.625,
             "height": 30
           },
           {
-            "top": 668.625,
-            "bottom": 698.625,
+            "top": 779.625,
+            "bottom": 809.625,
             "height": 30
           }
         ],
@@ -489,8 +440,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 85,
+        "bottom": 691.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -501,40 +452,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 339.375,
-            "bottom": 369.375,
+            "top": 416.375,
+            "bottom": 446.375,
             "height": 30
           },
           {
-            "top": 373.375,
-            "bottom": 403.375,
+            "top": 450.375,
+            "bottom": 480.375,
             "height": 30
           },
           {
-            "top": 407.375,
-            "bottom": 437.375,
+            "top": 484.375,
+            "bottom": 514.375,
             "height": 30
           },
           {
-            "top": 441.375,
-            "bottom": 471.375,
+            "top": 518.375,
+            "bottom": 548.375,
             "height": 30
           },
           {
-            "top": 475.375,
-            "bottom": 505.375,
+            "top": 552.375,
+            "bottom": 582.375,
             "height": 30
           },
           {
-            "top": 509.375,
-            "bottom": 539.375,
+            "top": 586.375,
+            "bottom": 616.375,
             "height": 30
           }
         ],
@@ -556,8 +506,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 21,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 681.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -568,25 +518,24 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 352.375,
-            "bottom": 382.375,
+            "top": 460.375,
+            "bottom": 490.375,
             "height": 30
           },
           {
-            "top": 386.375,
-            "bottom": 416.375,
+            "top": 494.375,
+            "bottom": 524.375,
             "height": 30
           },
           {
-            "top": 420.375,
-            "bottom": 450.375,
+            "top": 528.375,
+            "bottom": 558.375,
             "height": 30
           }
         ],
@@ -606,8 +555,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 123,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 579.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -618,8 +567,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -641,7 +589,7 @@
         "left": 581,
         "right": 881,
         "top": 129,
-        "bottom": 650.3125,
+        "bottom": 532.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -652,8 +600,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -674,8 +621,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 126,
-        "bottom": 691.8125,
+        "top": 129,
+        "bottom": 576.8125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -686,8 +633,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -713,7 +659,7 @@
         "left": 581,
         "right": 881,
         "top": 129,
-        "bottom": 665.3125,
+        "bottom": 547.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -724,8 +670,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabsnot set upeleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -747,7 +692,7 @@
         "left": 581,
         "right": 881,
         "top": 129,
-        "bottom": 635.5625,
+        "bottom": 517.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": null,
@@ -758,8 +703,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -776,52 +720,12 @@
       "height": 700,
       "locale": "en",
       "scheme": "light",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 581,
-        "right": 881,
-        "top": 129,
-        "bottom": 679.5625,
-        "background": "rgb(255, 253, 250)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Voice name or id",
-        "placeholderColor": "rgb(108, 108, 121)",
-        "textColor": "rgb(28, 28, 34)",
-        "providerRows": [
-          "OpenAInot set upgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 638.5625,
-            "bottom": 668.5625,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
-      }
-    },
-    {
-      "width": 1000,
-      "height": 700,
-      "locale": "en",
-      "scheme": "light",
       "state": "selected-unknown",
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 48,
+        "bottom": 691.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -832,40 +736,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 376.375,
-            "bottom": 406.375,
+            "top": 416.375,
+            "bottom": 446.375,
             "height": 30
           },
           {
-            "top": 410.375,
-            "bottom": 440.375,
+            "top": 450.375,
+            "bottom": 480.375,
             "height": 30
           },
           {
-            "top": 444.375,
-            "bottom": 474.375,
+            "top": 484.375,
+            "bottom": 514.375,
             "height": 30
           },
           {
-            "top": 478.375,
-            "bottom": 508.375,
+            "top": 518.375,
+            "bottom": 548.375,
             "height": 30
           },
           {
-            "top": 512.375,
-            "bottom": 542.375,
+            "top": 552.375,
+            "bottom": 582.375,
             "height": 30
           },
           {
-            "top": 546.375,
-            "bottom": 576.375,
+            "top": 586.375,
+            "bottom": 616.375,
             "height": 30
           }
         ],
@@ -898,8 +801,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -969,8 +871,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 167,
-        "bottom": 891.5625,
+        "top": 177,
+        "bottom": 783.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -981,40 +883,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 498.375,
-            "bottom": 528.375,
+            "top": 508.375,
+            "bottom": 538.375,
             "height": 30
           },
           {
-            "top": 532.375,
-            "bottom": 562.375,
+            "top": 542.375,
+            "bottom": 572.375,
             "height": 30
           },
           {
-            "top": 566.375,
-            "bottom": 596.375,
+            "top": 576.375,
+            "bottom": 606.375,
             "height": 30
           },
           {
-            "top": 600.375,
-            "bottom": 630.375,
+            "top": 610.375,
+            "bottom": 640.375,
             "height": 30
           },
           {
-            "top": 634.375,
-            "bottom": 664.375,
+            "top": 644.375,
+            "bottom": 674.375,
             "height": 30
           },
           {
-            "top": 668.375,
-            "bottom": 698.375,
+            "top": 678.375,
+            "bottom": 708.375,
             "height": 30
           }
         ],
@@ -1037,7 +938,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 847.5625,
+        "bottom": 729.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1048,8 +949,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1087,7 +987,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 745.5625,
+        "bottom": 627.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1098,8 +998,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1121,7 +1020,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 698.3125,
+        "bottom": 580.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1132,8 +1031,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1155,7 +1053,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 742.8125,
+        "bottom": 624.8125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1166,8 +1064,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -1193,7 +1090,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 713.3125,
+        "bottom": 595.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1204,8 +1101,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabsnot set upeleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1227,7 +1123,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 683.5625,
+        "bottom": 565.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": null,
@@ -1238,8 +1134,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -1256,52 +1151,12 @@
       "height": 900,
       "locale": "en",
       "scheme": "dark",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 950.984375,
-        "right": 1250.984375,
-        "top": 177,
-        "bottom": 727.5625,
-        "background": "rgb(25, 27, 35)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Voice name or id",
-        "placeholderColor": "rgb(139, 139, 152)",
-        "textColor": "rgb(232, 232, 236)",
-        "providerRows": [
-          "OpenAInot set upgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 686.5625,
-            "bottom": 716.5625,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
-      }
-    },
-    {
-      "width": 1440,
-      "height": 900,
-      "locale": "en",
-      "scheme": "dark",
       "state": "selected-unknown",
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 130,
-        "bottom": 891.5625,
+        "top": 177,
+        "bottom": 820.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1312,40 +1167,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 498.375,
-            "bottom": 528.375,
+            "top": 545.375,
+            "bottom": 575.375,
             "height": 30
           },
           {
-            "top": 532.375,
-            "bottom": 562.375,
+            "top": 579.375,
+            "bottom": 609.375,
             "height": 30
           },
           {
-            "top": 566.375,
-            "bottom": 596.375,
+            "top": 613.375,
+            "bottom": 643.375,
             "height": 30
           },
           {
-            "top": 600.375,
-            "bottom": 630.375,
+            "top": 647.375,
+            "bottom": 677.375,
             "height": 30
           },
           {
-            "top": 634.375,
-            "bottom": 664.375,
+            "top": 681.375,
+            "bottom": 711.375,
             "height": 30
           },
           {
-            "top": 668.375,
-            "bottom": 698.375,
+            "top": 715.375,
+            "bottom": 745.375,
             "height": 30
           }
         ],
@@ -1366,8 +1220,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 66,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 884.8125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1378,40 +1232,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 444.625,
-            "bottom": 528.625,
+            "top": 555.625,
+            "bottom": 639.625,
             "height": 84
           },
           {
-            "top": 532.625,
-            "bottom": 562.625,
+            "top": 643.625,
+            "bottom": 673.625,
             "height": 30
           },
           {
-            "top": 566.625,
-            "bottom": 596.625,
+            "top": 677.625,
+            "bottom": 707.625,
             "height": 30
           },
           {
-            "top": 600.625,
-            "bottom": 630.625,
+            "top": 711.625,
+            "bottom": 741.625,
             "height": 30
           },
           {
-            "top": 634.625,
-            "bottom": 664.625,
+            "top": 745.625,
+            "bottom": 775.625,
             "height": 30
           },
           {
-            "top": 668.625,
-            "bottom": 698.625,
+            "top": 779.625,
+            "bottom": 809.625,
             "height": 30
           }
         ],
@@ -1449,8 +1302,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 85,
+        "bottom": 691.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1461,40 +1314,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 339.375,
-            "bottom": 369.375,
+            "top": 416.375,
+            "bottom": 446.375,
             "height": 30
           },
           {
-            "top": 373.375,
-            "bottom": 403.375,
+            "top": 450.375,
+            "bottom": 480.375,
             "height": 30
           },
           {
-            "top": 407.375,
-            "bottom": 437.375,
+            "top": 484.375,
+            "bottom": 514.375,
             "height": 30
           },
           {
-            "top": 441.375,
-            "bottom": 471.375,
+            "top": 518.375,
+            "bottom": 548.375,
             "height": 30
           },
           {
-            "top": 475.375,
-            "bottom": 505.375,
+            "top": 552.375,
+            "bottom": 582.375,
             "height": 30
           },
           {
-            "top": 509.375,
-            "bottom": 539.375,
+            "top": 586.375,
+            "bottom": 616.375,
             "height": 30
           }
         ],
@@ -1516,8 +1368,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 21,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 681.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1528,25 +1380,24 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 352.375,
-            "bottom": 382.375,
+            "top": 460.375,
+            "bottom": 490.375,
             "height": 30
           },
           {
-            "top": 386.375,
-            "bottom": 416.375,
+            "top": 494.375,
+            "bottom": 524.375,
             "height": 30
           },
           {
-            "top": 420.375,
-            "bottom": 450.375,
+            "top": 528.375,
+            "bottom": 558.375,
             "height": 30
           }
         ],
@@ -1566,8 +1417,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 123,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 579.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1578,8 +1429,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1601,7 +1451,7 @@
         "left": 581,
         "right": 881,
         "top": 129,
-        "bottom": 650.3125,
+        "bottom": 532.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1612,8 +1462,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1634,8 +1483,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 126,
-        "bottom": 691.8125,
+        "top": 129,
+        "bottom": 576.8125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1646,8 +1495,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -1673,7 +1521,7 @@
         "left": 581,
         "right": 881,
         "top": 129,
-        "bottom": 665.3125,
+        "bottom": 547.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1684,8 +1532,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabsnot set upeleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1707,7 +1554,7 @@
         "left": 581,
         "right": 881,
         "top": 129,
-        "bottom": 635.5625,
+        "bottom": 517.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": null,
@@ -1718,8 +1565,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -1736,52 +1582,12 @@
       "height": 700,
       "locale": "en",
       "scheme": "dark",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 581,
-        "right": 881,
-        "top": 129,
-        "bottom": 679.5625,
-        "background": "rgb(25, 27, 35)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Voice name or id",
-        "placeholderColor": "rgb(139, 139, 152)",
-        "textColor": "rgb(232, 232, 236)",
-        "providerRows": [
-          "OpenAInot set upgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 638.5625,
-            "bottom": 668.5625,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
-      }
-    },
-    {
-      "width": 1000,
-      "height": 700,
-      "locale": "en",
-      "scheme": "dark",
       "state": "selected-unknown",
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 48,
+        "bottom": 691.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -1792,40 +1598,39 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 376.375,
-            "bottom": 406.375,
+            "top": 416.375,
+            "bottom": 446.375,
             "height": 30
           },
           {
-            "top": 410.375,
-            "bottom": 440.375,
+            "top": 450.375,
+            "bottom": 480.375,
             "height": 30
           },
           {
-            "top": 444.375,
-            "bottom": 474.375,
+            "top": 484.375,
+            "bottom": 514.375,
             "height": 30
           },
           {
-            "top": 478.375,
-            "bottom": 508.375,
+            "top": 518.375,
+            "bottom": 548.375,
             "height": 30
           },
           {
-            "top": 512.375,
-            "bottom": 542.375,
+            "top": 552.375,
+            "bottom": 582.375,
             "height": 30
           },
           {
-            "top": 546.375,
-            "bottom": 576.375,
+            "top": 586.375,
+            "bottom": 616.375,
             "height": 30
           }
         ],
@@ -1858,8 +1663,7 @@
         "providerRows": [
           "OpenAInot set upgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxnot set uptts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxnot set uptts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -1929,8 +1733,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 112,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 832.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -1941,40 +1745,39 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 492.125,
-            "bottom": 522.125,
+            "top": 557.125,
+            "bottom": 587.125,
             "height": 30
           },
           {
-            "top": 526.125,
-            "bottom": 556.125,
+            "top": 591.125,
+            "bottom": 621.125,
             "height": 30
           },
           {
-            "top": 560.125,
-            "bottom": 590.125,
+            "top": 625.125,
+            "bottom": 655.125,
             "height": 30
           },
           {
-            "top": 594.125,
-            "bottom": 624.125,
+            "top": 659.125,
+            "bottom": 689.125,
             "height": 30
           },
           {
-            "top": 628.125,
-            "bottom": 658.125,
+            "top": 693.125,
+            "bottom": 723.125,
             "height": 30
           },
           {
-            "top": 662.125,
-            "bottom": 692.125,
+            "top": 727.125,
+            "bottom": 757.125,
             "height": 30
           }
         ],
@@ -1996,8 +1799,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 166,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 778.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2008,25 +1811,24 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 546.125,
-            "bottom": 576.125,
+            "top": 557.125,
+            "bottom": 587.125,
             "height": 30
           },
           {
-            "top": 580.125,
-            "bottom": 610.125,
+            "top": 591.125,
+            "bottom": 621.125,
             "height": 30
           },
           {
-            "top": 614.125,
-            "bottom": 644.125,
+            "top": 625.125,
+            "bottom": 655.125,
             "height": 30
           }
         ],
@@ -2047,7 +1849,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 800.8125,
+        "bottom": 676.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2058,8 +1860,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2081,7 +1882,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 753.5625,
+        "bottom": 629.0625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2092,8 +1893,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2115,7 +1915,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 798.0625,
+        "bottom": 673.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2126,8 +1926,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -2153,7 +1952,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 768.5625,
+        "bottom": 644.0625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2164,8 +1963,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabsне налаштованоeleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2187,7 +1985,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 754.5625,
+        "bottom": 630.0625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": null,
@@ -2198,8 +1996,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -2216,52 +2013,12 @@
       "height": 900,
       "locale": "uk",
       "scheme": "light",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 950.984375,
-        "right": 1250.984375,
-        "top": 177,
-        "bottom": 782.8125,
-        "background": "rgb(255, 253, 250)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Назва або id голосу",
-        "placeholderColor": "rgb(108, 108, 121)",
-        "textColor": "rgb(28, 28, 34)",
-        "providerRows": [
-          "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 741.8125,
-            "bottom": 771.8125,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
-      }
-    },
-    {
-      "width": 1440,
-      "height": 900,
-      "locale": "uk",
-      "scheme": "light",
       "state": "selected-unknown",
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 75,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 869.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2272,27 +2029,11 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
-          {
-            "top": 492.125,
-            "bottom": 522.125,
-            "height": 30
-          },
-          {
-            "top": 526.125,
-            "bottom": 556.125,
-            "height": 30
-          },
-          {
-            "top": 560.125,
-            "bottom": 590.125,
-            "height": 30
-          },
           {
             "top": 594.125,
             "bottom": 624.125,
@@ -2306,6 +2047,21 @@
           {
             "top": 662.125,
             "bottom": 692.125,
+            "height": 30
+          },
+          {
+            "top": 696.125,
+            "bottom": 726.125,
+            "height": 30
+          },
+          {
+            "top": 730.125,
+            "bottom": 760.125,
+            "height": 30
+          },
+          {
+            "top": 764.125,
+            "bottom": 794.125,
             "height": 30
           }
         ],
@@ -2326,8 +2082,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 11,
-        "bottom": 892.0625,
+        "top": 135,
+        "bottom": 891.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2338,40 +2094,39 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 438.375,
-            "bottom": 522.375,
+            "top": 562.375,
+            "bottom": 646.375,
             "height": 84
           },
           {
-            "top": 526.375,
-            "bottom": 556.375,
+            "top": 650.375,
+            "bottom": 680.375,
             "height": 30
           },
           {
-            "top": 560.375,
-            "bottom": 590.375,
+            "top": 684.375,
+            "bottom": 714.375,
             "height": 30
           },
           {
-            "top": 594.375,
-            "bottom": 624.375,
+            "top": 718.375,
+            "bottom": 748.375,
             "height": 30
           },
           {
-            "top": 628.375,
-            "bottom": 658.375,
+            "top": 752.375,
+            "bottom": 782.375,
             "height": 30
           },
           {
-            "top": 662.375,
-            "bottom": 692.375,
+            "top": 786.375,
+            "bottom": 816.375,
             "height": 30
           }
         ],
@@ -2409,8 +2164,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 37,
+        "bottom": 692.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2421,40 +2176,39 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 403.875,
-            "bottom": 433.875,
+            "top": 417.125,
+            "bottom": 447.125,
             "height": 30
           },
           {
-            "top": 437.875,
-            "bottom": 467.875,
+            "top": 451.125,
+            "bottom": 481.125,
             "height": 30
           },
           {
-            "top": 471.875,
-            "bottom": 501.875,
+            "top": 485.125,
+            "bottom": 515.125,
             "height": 30
           },
           {
-            "top": 505.875,
-            "bottom": 535.875,
+            "top": 519.125,
+            "bottom": 549.125,
             "height": 30
           },
           {
-            "top": 539.875,
-            "bottom": 569.875,
+            "top": 553.125,
+            "bottom": 583.125,
             "height": 30
           },
           {
-            "top": 573.875,
-            "bottom": 603.875,
+            "top": 587.125,
+            "bottom": 617.125,
             "height": 30
           }
         ],
@@ -2476,8 +2230,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 91,
+        "bottom": 692.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2488,25 +2242,24 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 403.875,
-            "bottom": 433.875,
+            "top": 471.125,
+            "bottom": 501.125,
             "height": 30
           },
           {
-            "top": 437.875,
-            "bottom": 467.875,
+            "top": 505.125,
+            "bottom": 535.125,
             "height": 30
           },
           {
-            "top": 471.875,
-            "bottom": 501.875,
+            "top": 539.125,
+            "bottom": 569.125,
             "height": 30
           }
         ],
@@ -2526,8 +2279,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 68,
-        "bottom": 691.8125,
+        "top": 129,
+        "bottom": 628.3125,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2538,8 +2291,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2560,8 +2312,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 115,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 581.0625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2572,8 +2324,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2594,8 +2345,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 71,
-        "bottom": 692.0625,
+        "top": 129,
+        "bottom": 625.5625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2606,8 +2357,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -2632,8 +2382,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 100,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 596.0625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": 32,
@@ -2644,8 +2394,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabsне налаштованоeleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2666,8 +2415,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 114,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 582.0625,
         "background": "rgb(255, 253, 250)",
         "sideways": false,
         "inputHeight": null,
@@ -2678,8 +2427,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -2689,46 +2437,6 @@
         "summaryFits": true,
         "providerVoiceFits": true,
         "selectedVoiceFits": false
-      }
-    },
-    {
-      "width": 1000,
-      "height": 700,
-      "locale": "uk",
-      "scheme": "light",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 581,
-        "right": 881,
-        "top": 86,
-        "bottom": 691.8125,
-        "background": "rgb(255, 253, 250)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Назва або id голосу",
-        "placeholderColor": "rgb(108, 108, 121)",
-        "textColor": "rgb(28, 28, 34)",
-        "providerRows": [
-          "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 650.8125,
-            "bottom": 680.8125,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
       }
     },
     {
@@ -2752,8 +2460,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2818,8 +2525,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -2889,8 +2595,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 112,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 832.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -2901,40 +2607,39 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 492.125,
-            "bottom": 522.125,
+            "top": 557.125,
+            "bottom": 587.125,
             "height": 30
           },
           {
-            "top": 526.125,
-            "bottom": 556.125,
+            "top": 591.125,
+            "bottom": 621.125,
             "height": 30
           },
           {
-            "top": 560.125,
-            "bottom": 590.125,
+            "top": 625.125,
+            "bottom": 655.125,
             "height": 30
           },
           {
-            "top": 594.125,
-            "bottom": 624.125,
+            "top": 659.125,
+            "bottom": 689.125,
             "height": 30
           },
           {
-            "top": 628.125,
-            "bottom": 658.125,
+            "top": 693.125,
+            "bottom": 723.125,
             "height": 30
           },
           {
-            "top": 662.125,
-            "bottom": 692.125,
+            "top": 727.125,
+            "bottom": 757.125,
             "height": 30
           }
         ],
@@ -2956,8 +2661,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 166,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 778.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -2968,25 +2673,24 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 546.125,
-            "bottom": 576.125,
+            "top": 557.125,
+            "bottom": 587.125,
             "height": 30
           },
           {
-            "top": 580.125,
-            "bottom": 610.125,
+            "top": 591.125,
+            "bottom": 621.125,
             "height": 30
           },
           {
-            "top": 614.125,
-            "bottom": 644.125,
+            "top": 625.125,
+            "bottom": 655.125,
             "height": 30
           }
         ],
@@ -3007,7 +2711,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 800.8125,
+        "bottom": 676.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3018,8 +2722,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3041,7 +2744,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 753.5625,
+        "bottom": 629.0625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3052,8 +2755,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3075,7 +2777,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 798.0625,
+        "bottom": 673.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3086,8 +2788,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -3113,7 +2814,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 768.5625,
+        "bottom": 644.0625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3124,8 +2825,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabsне налаштованоeleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3147,7 +2847,7 @@
         "left": 950.984375,
         "right": 1250.984375,
         "top": 177,
-        "bottom": 754.5625,
+        "bottom": 630.0625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": null,
@@ -3158,8 +2858,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -3176,52 +2875,12 @@
       "height": 900,
       "locale": "uk",
       "scheme": "dark",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 950.984375,
-        "right": 1250.984375,
-        "top": 177,
-        "bottom": 782.8125,
-        "background": "rgb(25, 27, 35)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Назва або id голосу",
-        "placeholderColor": "rgb(139, 139, 152)",
-        "textColor": "rgb(232, 232, 236)",
-        "providerRows": [
-          "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 741.8125,
-            "bottom": 771.8125,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
-      }
-    },
-    {
-      "width": 1440,
-      "height": 900,
-      "locale": "uk",
-      "scheme": "dark",
       "state": "selected-unknown",
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 75,
-        "bottom": 891.8125,
+        "top": 177,
+        "bottom": 869.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3232,27 +2891,11 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
-          {
-            "top": 492.125,
-            "bottom": 522.125,
-            "height": 30
-          },
-          {
-            "top": 526.125,
-            "bottom": 556.125,
-            "height": 30
-          },
-          {
-            "top": 560.125,
-            "bottom": 590.125,
-            "height": 30
-          },
           {
             "top": 594.125,
             "bottom": 624.125,
@@ -3266,6 +2909,21 @@
           {
             "top": 662.125,
             "bottom": 692.125,
+            "height": 30
+          },
+          {
+            "top": 696.125,
+            "bottom": 726.125,
+            "height": 30
+          },
+          {
+            "top": 730.125,
+            "bottom": 760.125,
+            "height": 30
+          },
+          {
+            "top": 764.125,
+            "bottom": 794.125,
             "height": 30
           }
         ],
@@ -3286,8 +2944,8 @@
       "reading": {
         "left": 950.984375,
         "right": 1250.984375,
-        "top": 11,
-        "bottom": 892.0625,
+        "top": 135,
+        "bottom": 891.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3298,40 +2956,39 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 438.375,
-            "bottom": 522.375,
+            "top": 562.375,
+            "bottom": 646.375,
             "height": 84
           },
           {
-            "top": 526.375,
-            "bottom": 556.375,
+            "top": 650.375,
+            "bottom": 680.375,
             "height": 30
           },
           {
-            "top": 560.375,
-            "bottom": 590.375,
+            "top": 684.375,
+            "bottom": 714.375,
             "height": 30
           },
           {
-            "top": 594.375,
-            "bottom": 624.375,
+            "top": 718.375,
+            "bottom": 748.375,
             "height": 30
           },
           {
-            "top": 628.375,
-            "bottom": 658.375,
+            "top": 752.375,
+            "bottom": 782.375,
             "height": 30
           },
           {
-            "top": 662.375,
-            "bottom": 692.375,
+            "top": 786.375,
+            "bottom": 816.375,
             "height": 30
           }
         ],
@@ -3369,8 +3026,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 37,
+        "bottom": 692.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3381,40 +3038,39 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 403.875,
-            "bottom": 433.875,
+            "top": 417.125,
+            "bottom": 447.125,
             "height": 30
           },
           {
-            "top": 437.875,
-            "bottom": 467.875,
+            "top": 451.125,
+            "bottom": 481.125,
             "height": 30
           },
           {
-            "top": 471.875,
-            "bottom": 501.875,
+            "top": 485.125,
+            "bottom": 515.125,
             "height": 30
           },
           {
-            "top": 505.875,
-            "bottom": 535.875,
+            "top": 519.125,
+            "bottom": 549.125,
             "height": 30
           },
           {
-            "top": 539.875,
-            "bottom": 569.875,
+            "top": 553.125,
+            "bottom": 583.125,
             "height": 30
           },
           {
-            "top": 573.875,
-            "bottom": 603.875,
+            "top": 587.125,
+            "bottom": 617.125,
             "height": 30
           }
         ],
@@ -3436,8 +3092,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 8,
-        "bottom": 692,
+        "top": 91,
+        "bottom": 692.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3448,25 +3104,24 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
         "rows": [
           {
-            "top": 403.875,
-            "bottom": 433.875,
+            "top": 471.125,
+            "bottom": 501.125,
             "height": 30
           },
           {
-            "top": 437.875,
-            "bottom": 467.875,
+            "top": 505.125,
+            "bottom": 535.125,
             "height": 30
           },
           {
-            "top": 471.875,
-            "bottom": 501.875,
+            "top": 539.125,
+            "bottom": 569.125,
             "height": 30
           }
         ],
@@ -3486,8 +3141,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 68,
-        "bottom": 691.8125,
+        "top": 129,
+        "bottom": 628.3125,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3498,8 +3153,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3520,8 +3174,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 115,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 581.0625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3532,8 +3186,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3554,8 +3207,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 71,
-        "bottom": 692.0625,
+        "top": 129,
+        "bottom": 625.5625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3566,8 +3219,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": {
@@ -3592,8 +3244,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 100,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 596.0625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": 32,
@@ -3604,8 +3256,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabsне налаштованоeleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3626,8 +3277,8 @@
       "reading": {
         "left": 581,
         "right": 881,
-        "top": 114,
-        "bottom": 691.5625,
+        "top": 129,
+        "bottom": 582.0625,
         "background": "rgb(25, 27, 35)",
         "sideways": false,
         "inputHeight": null,
@@ -3638,8 +3289,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 1,
         "retry": null,
@@ -3649,46 +3299,6 @@
         "summaryFits": true,
         "providerVoiceFits": true,
         "selectedVoiceFits": false
-      }
-    },
-    {
-      "width": 1000,
-      "height": 700,
-      "locale": "uk",
-      "scheme": "dark",
-      "state": "fish-jarvis",
-      "reading": {
-        "left": 581,
-        "right": 881,
-        "top": 86,
-        "bottom": 691.8125,
-        "background": "rgb(25, 27, 35)",
-        "sideways": false,
-        "inputHeight": 32,
-        "inputFont": "12px",
-        "placeholder": "Назва або id голосу",
-        "placeholderColor": "rgb(139, 139, 152)",
-        "textColor": "rgb(232, 232, 236)",
-        "providerRows": [
-          "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
-          "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
-        ],
-        "lockedRows": 0,
-        "retry": null,
-        "rows": [
-          {
-            "top": 650.8125,
-            "bottom": 680.8125,
-            "height": 30
-          }
-        ],
-        "summaryText": "Fish Audio · s2.1-pro · Jarvis",
-        "selectedVoiceText": "Jarvis",
-        "summaryFits": true,
-        "providerVoiceFits": false,
-        "selectedVoiceFits": true
       }
     },
     {
@@ -3712,8 +3322,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,
@@ -3778,8 +3387,7 @@
         "providerRows": [
           "OpenAIне налаштованоgpt-4o-mini-tts · alloy",
           "ElevenLabseleven_v4_turbo",
-          "Sonioxне налаштованоtts-rt-v2 · Adrian",
-          "Fish Audio"
+          "Sonioxне налаштованоtts-rt-v2 · Adrian"
         ],
         "lockedRows": 0,
         "retry": null,

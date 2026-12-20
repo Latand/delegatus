@@ -16,6 +16,7 @@ import { provisionPipelineWorktree, provisionPipelineWorktreeAsync, publishPipel
 import { findPipelineRecord, savePipelines } from "./store";
 import { dependencyInstallFailure, prepareLockedDependencies } from "./lockedDependencies";
 import { realExec, type ExecPort } from "../workflows/provision";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../processIdentity";
 
 function fixture(writable = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "worktree-dependencies-"));
@@ -1501,14 +1502,16 @@ test.skipIf(process.platform === "win32").each(["realExec", "worktreeDependencyE
   const worker = Bun.spawn([process.execPath, "-e", source], { cwd: path.resolve("."), stdin: "ignore", stdout: log, stderr: log });
   const { tryLockFenceExclusive } = await import("../../runtime-host/fenceLock");
   const descriptors: { fd: number; filename: string }[] = [];
-  let installer: number | undefined;
+  // The installer wrapper reports its pid while it waits on the barrier; its
+  // group is signalled only while that recorded leader is still the process.
+  let installer: ProcessIdentity | undefined;
   const bounded = async <T>(promise: Promise<T>): Promise<T> => {
     let timer: ReturnType<typeof setTimeout>;
     try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("installer barrier deadline exceeded")), 20_000); })]); }
     finally { clearTimeout(timer!); }
   };
   try {
-    installer = await bounded(started);
+    installer = captureProcessIdentity(await bounded(started));
     const cacheFile = path.join(f.repoDir, ".git/delegatus-dependencies/v4/owner.lock");
     for (const filename of [controllerFile, cacheFile]) descriptors.push({ filename, fd: fs.openSync(filename, "a+") });
     // Both production executors have started a real child with both owners.
@@ -1535,7 +1538,7 @@ test.skipIf(process.platform === "win32").each(["realExec", "worktreeDependencyE
     expect(fs.existsSync(path.join(f.repoDir, ".git/delegatus-dependencies/v4/building.json"))).toBe(false);
   } finally {
     release(); worker.kill("SIGKILL"); await worker.exited;
-    if (installer) { try { process.kill(-installer, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
+    if (installer && processIdentityStatus(installer) === "alive") { try { process.kill(-installer.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
     descriptors.forEach(target => fs.closeSync(target.fd)); fs.closeSync(log); server.stop(true); f.close();
   }
 }, 60_000);
