@@ -1146,7 +1146,17 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
         "text": { "type": "string", "maxLength": 16000, "default": "" },
         "reply_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
         "kind": { "type": "string", "maxLength": 64 },
-        "service": { "type": "object", "description": "Structured fields of a platform service message; at most 4000 characters as JSON." }
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "actor", "raw_type"],
+          "properties": {
+            "kind": { "enum": ["gift", "unique_gift", "award", "other"] },
+            "actor": { "$ref": "#/$defs/Id" },
+            "raw_type": { "type": "string", "maxLength": 64 }
+          },
+          "description": "A chat service event with relay_service_messages; see Service messages."
+        }
       }
     },
 
@@ -1515,23 +1525,36 @@ What `Input` carries:
 | `request_text` | the requester | An explicit instruction (for example the text after a command), or null. |
 | `invocation` | the relay service | Optional, with the `relay_invocation` feature: whether anybody called the assistant for this request (below). |
 
-**Service messages.** A platform service message (a gift, an award, a member
-joining) travels as an ordinary row. Its `author` is the participant who
-performed it, `text` may be empty or absent, `kind` may name it, and `service`
-carries its structured fields. A service that sends such rows lists
-`relay_service_messages` in `Descriptor.features`; the install then returns it
-in `ClaimRequest.features`. The fields the service drafted are
-`{ "kind": "gift" | "unique_gift" | "award" | "other", "actor": <author key>,
-"recipient"?: <author key>, "title"?: string, "stars"?: integer,
-"raw_type": <platform content type> }`, for example
-`{ "kind": "gift", "actor": "author-key-a", "recipient": "author-key-b",
-"title": "Star", "stars": 50, "raw_type": "gift" }`. The install accepts any
-object up to 4000 characters of JSON and any `kind` up to 64 characters, so
-a new field or kind never refuses a request; an oversized or malformed value
-drops only that field, never the row. The agent sees the row as a
-`service_event` attributed by name to its author and is told it is something
-that participant did, not words they wrote. Nothing in the install classifies
-the event by its text.
+**Service messages.** With the `relay_service_messages` feature (listed in
+`Descriptor.features`, returned in `ClaimRequest.features`, confirmed in
+`request.features`; independent of `requester_context` and
+`relay_reply_targets`), answer requests in supergroups carry chat service
+events as ordinary rows of `input.conversation`. Such a row has
+`kind: "service"`, a generated `text` label of 1 to 96 code points such as
+`"[Gift event]"`, and `service: { "kind", "actor", "raw_type" }`, all three
+required. `actor` is the `author.key` of the visible sender of the event, who
+is also the row's author; the row carries no raw platform ids. An event alone
+never triggers a claim: `respond_to` stays a user's message, and a user's
+direct reply to the event has the event row's id in `reply_to`. `kind` and
+`raw_type` pair as follows:
+
+| `kind` | `raw_type` |
+|---|---|
+| `gift` | `gift` |
+| `unique_gift` | `unique_gift` |
+| `award` | `giveaway_winners`, `giveaway_completed` |
+| `other` | `gift_upgrade_sent`, `boost_added`, `giveaway_created`, `paid_message_price_changed`, `new_chat_members`, `left_chat_member`, `pinned_message`, `new_chat_title`, `new_chat_photo`, `delete_chat_photo`, `message_auto_delete_timer_changed`, `forum_topic_created`, `forum_topic_edited`, `forum_topic_closed`, `forum_topic_reopened`, `general_forum_topic_hidden`, `general_forum_topic_unhidden` |
+
+Example row:
+`{"id":"m_0123456789abcdef01234567","author":{"key":"u_abcdef0123456789abcdef01","name":"Member","self":false},"sent_at":"2026-01-01T00:00:00Z","text":"[Gift event]","reply_to":null,"kind":"service","service":{"kind":"gift","actor":"u_abcdef0123456789abcdef01","raw_type":"gift"}}`.
+
+The install parses `service` strictly to that shape: an extra field, a
+missing one, a `raw_type` outside its `kind`, or an `actor` other than the
+row's `author.key` drops only `service`, never the row or the request; `kind`
+and `text` are kept. The agent sees the row as a `service_event` whose
+`performed_by` is the visible sender's name only, and is told the row is an
+event with a generated label, not words anybody wrote. Nothing in the install
+classifies the event by its text.
 
 **Invocation.** With the `relay_invocation` feature (listed in
 `Descriptor.features`, returned in `ClaimRequest.features`), `Input.invocation`

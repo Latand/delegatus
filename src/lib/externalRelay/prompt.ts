@@ -26,7 +26,7 @@ export function promptConversationMessage(message: ConversationMessage, clock?: 
     : Object.fromEntries(Object.entries(stored).flatMap(([key, value]) => key === "sent_at" ? [[key, value], ["sent_at_local", local]] : [[key, value]])) as typeof stored;
   const rendered = { ...row, ...promptReplyContext({ quote, external_reply_context }) };
   if (row.service) {
-    // A platform event, attributed to the participant who performed it.
+    // A chat event; performed_by names the visible sender (author) only, never anyone the event concerns.
     const { service, ...event } = rendered;
     return { ...event, text: row.text || undefined, service_event: { ...service, performed_by: row.author.name } };
   }
@@ -62,7 +62,7 @@ export function addressingStep(ignore: string | null, invocation?: RelayInvocati
 
 /** Said once when a conversation row carries a service event. */
 export function serviceEventRule(conversation: readonly ConversationMessage[]): string {
-  return conversation.some(message => message.service) ? " A row with service_event is something its author did in the chat (a gift, an award), not words they wrote." : "";
+  return conversation.some(message => message.service) ? " A row with service_event is a chat event (a gift, an award, a member joining), not words anybody wrote: its text is a generated label, and performed_by is the visible sender who triggered it." : "";
 }
 
 /** The answer text is the chat message itself; narration has no place in it. */

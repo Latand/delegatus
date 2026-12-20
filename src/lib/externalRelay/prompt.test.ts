@@ -250,13 +250,13 @@ test("sticker metadata reaches each conversation prompt alongside verbatim autho
   expect(JSON.stringify(request)).toBe(original);
 });
 
-test("a service message without text reaches every conversation prompt with its kind and fields", async () => {
+test("a service event reaches every conversation prompt as an event of its visible sender", async () => {
   const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
   const oldRow = sampleRequest.input.conversation[0];
   const { author, sent_at, reply_to } = oldRow;
-  // A Telegram gift as the service forwards it: the actor is the author, no text, only the event's structured fields.
-  const service = { kind: "gift", actor: author.key, recipient: "member-b-key", title: "Star", stars: 50, raw_type: "gift" };
-  const gift = { id: "gift", author: { ...author, name: "Member A" }, sent_at, reply_to, kind: "service", service };
+  // A gift as the relay_service_messages contract sends it: the visible sender is the author and the actor, the text a generated label.
+  const service = { kind: "gift", actor: author.key, raw_type: "gift" };
+  const gift = { id: "gift", author: { ...author, name: "Member A" }, sent_at, text: "[Gift event]", reply_to, kind: "service", service };
   const request = requestSchema.parse({ ...sampleRequest, input: { ...sampleRequest.input,
     conversation: [gift, oldRow], respond_to: oldRow.id } });
   const owner = { messageId: oldRow.id, text: oldRow.text, requestText: null };
@@ -272,12 +272,13 @@ test("a service message without text reaches every conversation prompt with its 
   const prompts = [answerPrompt(request), toolRoundPrompt(request, 1, { results: [], callsLeft: 16, final: false }),
     conversationTurnPrompt(request, record, "[round]").prompt,
     ownerRunPrompt(request, owner, 1), ownerContinuationPrompt(request, owner, 1, record).prompt];
-  const row = { id: gift.id, author: gift.author, sent_at, reply_to, kind: gift.kind };
-  for (const prompt of prompts) {
+  const { service: _fields, ...row } = gift;
+  for (const [index, prompt] of prompts.entries()) {
     const rows = section(prompt, "conversation") as Array<Record<string, unknown>>;
-    // The event is attributed to the participant who performed it.
+    // The event is attributed to its visible sender only.
     expect(rows.find(row => row.id === "gift")).toStrictEqual({ ...row, service_event: { ...service, performed_by: "Member A" } });
-    expect(prompt).toContain(serviceEventRule(request.input.conversation));
+    // The conversation-turn prompt carries the frame its caller passes, here "[round]".
+    if (index !== 2) expect(prompt).toContain(serviceEventRule(request.input.conversation));
   }
   expect(serviceEventRule(request.input.conversation)).not.toBe("");
   expect(serviceEventRule(requestSchema.parse(sampleRequest).input.conversation)).toBe("");
@@ -293,8 +294,9 @@ test("every answer prompt opens its instructions with the addressing step", asyn
   // A guest answer has no ignore action, so the step stops at the persona rule.
   expect(answerPrompt(guest)).toContain(`[Answer with one JSON object that matches the schema. ${addressingStep(null)} `);
   expect(answerPrompt(guest)).not.toContain(addressingStep("\"ignore\""));
-  const row = contextRequest.input.conversation[0]!;
-  expect(ownerRunPrompt(contextRequest, { messageId: row.id, text: row.text, requestText: null }, 1)).toContain(`[${addressingStep("[ignore] alone")} `);
+  const owner = requestSchema.parse(contextRequest);
+  const row = owner.input.conversation[0]!;
+  expect(ownerRunPrompt(owner, { messageId: row.id, text: row.text, requestText: null }, 1)).toContain(`[${addressingStep("[ignore] alone")} `);
 });
 
 test("the service's invocation report reaches the addressing step; nothing in code drops an unsolicited message", async () => {

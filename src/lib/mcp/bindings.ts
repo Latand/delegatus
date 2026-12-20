@@ -9248,8 +9248,9 @@ export function viewerMcpToolPolicy(
  * receipt, so nothing it reads reaches the guest chat. */
 const OWNER_HANDOFF_SEAT_READS: ReadonlySet<string> = new Set(["get_orchestrator", "list_tasks", "list_pipelines"]);
 function ownerHandoffSeatRead(tool: string, args: McpToolArgs, conversationId: string): boolean {
-  // A trusted requester hands off within its granted project and reads no seats.
-  if (liveOwnerRelayRequest(conversationId)?.tier === "requester") return false;
+  // A trusted requester hands off within its granted project and reads no seats,
+  // including after its grant lapsed: the run's saved tier still names it.
+  if (hasRequesterRelayCustody(conversationId) || liveOwnerRelayRequest(conversationId)?.tier === "requester") return false;
   if (OWNER_HANDOFF_SEAT_READS.has(tool)) return true;
   if (tool !== "conversation_messages") return false;
   const kinds = args.kinds;

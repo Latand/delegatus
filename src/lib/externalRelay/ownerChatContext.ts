@@ -18,10 +18,10 @@ const cut = (text: string) => {
 };
 
 function row(message: Message, ownerKey: string | undefined): Row | null {
-  const said = message.text.trim() || message.media_description?.trim()
-    || (message.media?.length ? `[${[...new Set(message.media.map(media => media.kind))].join(", ")}]` : "")
-    // A service message (a gift, an award) may carry only its kind and fields.
-    || (message.service || message.kind ? `[${message.kind ?? "service"}]${message.service ? ` ${JSON.stringify(message.service)}` : ""}` : "");
+  // A chat event keeps its generated label and its kind; the author is the visible sender.
+  const event = message.service ? `${message.text.trim() || "[service]"} ${JSON.stringify({ kind: message.service.kind, raw_type: message.service.raw_type })}` : "";
+  const said = event || message.text.trim() || message.media_description?.trim()
+    || (message.media?.length ? `[${[...new Set(message.media.map(media => media.kind))].join(", ")}]` : "");
   if (!said) return null;
   const who = message.author.self ? "assistant" : message.author.key === ownerKey ? "owner" : message.author.name;
   return { message_id: message.id, author: who, text: cut(said) };

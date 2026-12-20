@@ -62,28 +62,53 @@ test("sticker rows retain optional details within the service limits", () => {
   expect(future.data?.input.conversation[0]?.kind).toBe("future");
 });
 
-test("a service message with no text keeps its row, its kind and its structured fields", () => {
-  const { text: _text, ...row } = sampleRequest.input.conversation[0];
+test("a service event keeps kind service and its contract fields, one fixture per kind; anything else drops only the field", () => {
+  const base = sampleRequest.input.conversation[0];
   const parse = (message: unknown) => requestSchema.safeParse({
-    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message, sampleRequest.input.conversation[0]] },
+    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message, base] },
   });
-  // The shape the service drafted; any other object within the size limit is kept as sent.
-  const service = { kind: "gift", actor: row.author.key, recipient: "member-b-key", title: "Star", stars: 50, raw_type: "gift" };
-  const gift = { ...row, id: "gift", kind: "service", service };
-  const kept = parse(gift);
-  expect(kept.success).toBe(true);
-  expect(kept.data?.input.conversation[0]).toStrictEqual({ ...gift, text: "" });
-  // An oversized or malformed field set drops only that field, never the row or the request.
-  for (const malformed of [{ type: "gift", note: "x".repeat(4001) }, "gift", ["gift"], null]) {
-    const parsed = parse({ ...gift, service: malformed });
+  const actor = base.author.key;
+  // The relay_service_messages contract: the visible sender is the author and the actor, the text a generated label.
+  const fixtures = {
+    gift: { label: "[Gift event]", raw_type: "gift" },
+    unique_gift: { label: "[Unique gift event]", raw_type: "unique_gift" },
+    award: { label: "[Giveaway winners]", raw_type: "giveaway_winners" },
+    other: { label: "[Member joined]", raw_type: "new_chat_members" },
+  } as const;
+  for (const [kind, { label, raw_type }] of Object.entries(fixtures)) {
+    const row = { ...base, id: `event-${kind}`, text: label, kind: "service", service: { kind, actor, raw_type } };
+    const kept = parse(row);
+    expect(kept.success).toBe(true);
+    expect(kept.data?.input.conversation[0]).toStrictEqual(row);
+  }
+  // A completed giveaway is an award too.
+  expect(parse({ ...base, id: "award-2", text: "[Giveaway completed]", kind: "service",
+    service: { kind: "award", actor, raw_type: "giveaway_completed" } }).data?.input.conversation[0]?.service)
+    .toEqual({ kind: "award", actor, raw_type: "giveaway_completed" });
+  // A row without text keeps its row with empty text.
+  const { text: _text, ...bare } = base;
+  expect(parse({ ...bare, id: "bare", kind: "service", service: { kind: "gift", actor, raw_type: "gift" } }).data?.input.conversation[0])
+    .toMatchObject({ id: "bare", text: "", kind: "service", service: { kind: "gift", actor, raw_type: "gift" } });
+  // Outside the contract: dropped fields (the draft's recipient, title, stars), a raw_type of another kind,
+  // an unknown kind, a missing field, or an actor who is not the visible sender. Only service goes; the row stays.
+  for (const service of [
+    { kind: "gift", actor, raw_type: "gift", recipient: "member-b-key", title: "Star", stars: 50 },
+    { kind: "gift", actor, raw_type: "unique_gift" },
+    { kind: "award", actor, raw_type: "gift" },
+    { kind: "boost", actor, raw_type: "boost_added" },
+    { kind: "other", actor },
+    { kind: "other", actor: "another-member-key", raw_type: "pinned_message" },
+    "gift", null,
+  ]) {
+    const parsed = parse({ ...base, id: "event", text: "[Gift event]", kind: "service", service });
     expect(parsed.success).toBe(true);
-    expect(parsed.data?.input.conversation[0]).toEqual({ ...row, id: "gift", kind: "service", text: "" });
+    expect(parsed.data?.input.conversation[0]).toEqual({ ...base, id: "event", text: "[Gift event]", kind: "service" });
     expect(parsed.data?.input.conversation[0]?.service).toBeUndefined();
   }
   // An overlong kind drops only the kind.
-  const longKind = parse({ ...gift, kind: "k".repeat(65) }).data?.input.conversation[0];
-  expect(longKind).toEqual({ ...row, id: "gift", service, text: "" });
+  const longKind = parse({ ...base, id: "event", kind: "k".repeat(65), service: { kind: "gift", actor, raw_type: "gift" } }).data?.input.conversation[0];
   expect(longKind?.kind).toBeUndefined();
+  expect(longKind?.service).toEqual({ kind: "gift", actor, raw_type: "gift" });
 });
 
 test("reply metadata is optional and each malformed field is discarded independently", () => {
