@@ -2026,6 +2026,8 @@ describe("CodexAppServerHost", () => {
       UV_CACHE_DIR: process.platform === "win32" ? path.join(cacheRoot, "uv", "cache") : path.join(cacheRoot, "uv"),
       PIP_CACHE_DIR: path.join(cacheRoot, "custom-pip"),
       GOMODCACHE: path.join(cacheRoot, "go", "pkg", "mod"),
+      GOCACHE: process.platform === "darwin" ? path.join(cacheRoot, "Library", "Caches", "go-build") : path.join(cacheRoot, "go-build"),
+      GOTOOLCHAIN: "auto",
     };
     const { dev, ino } = fs.statSync(physicalRoot);
     const gate = { [GATE_CHECK_LAUNCH_ROOT_ENV]: root, [GATE_CHECK_ROOT_ENV]: physicalRoot, [GATE_CHECK_ROOT_IDENTITY_ENV]: `${dev}:${ino}` };

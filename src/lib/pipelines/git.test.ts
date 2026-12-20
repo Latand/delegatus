@@ -43,9 +43,9 @@ test("un-pinned publication workers share machine package caches after HOME isol
   const first = pipelinePublicationHookEnv(machine), second = pipelinePublicationHookEnv(machine);
   expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
     PIP_CACHE_DIR: process.platform === "win32" ? path.join("/machine/local", "pip", "Cache") : "/machine/cache/pip",
-    GOMODCACHE: "/machine/go/pkg/mod" });
+    GOMODCACHE: "/machine/go/pkg/mod", GOTOOLCHAIN: "auto" });
   expect(second).toEqual(first);
-  const overrides = { BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", PIP_CACHE_DIR: "/shared/pip", GOMODCACHE: "/shared/go" };
+  const overrides = { BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", PIP_CACHE_DIR: "/shared/pip", GOMODCACHE: "/shared/go", GOCACHE: "/shared/build", GOTOOLCHAIN: "local" };
   expect(pipelinePublicationHookEnv({ ...machine, ...overrides })).toMatchObject(overrides);
 });
 

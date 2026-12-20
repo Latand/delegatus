@@ -762,7 +762,7 @@ test.each([
     expect(first.errors).toBe(0);
     expect(fs.readFileSync(evidence, "utf8")).toBe("retained");
     if (scenario === "released" || scenario === "early-release" || scenario === "intent" || scenario === "vanished") {
-      expect(first.removed).toBe(scenario === "vanished" ? 0 : 1);
+      expect(first.removed, JSON.stringify(first.outcomes)).toBe(scenario === "vanished" ? 0 : 1);
       if (scenario !== "vanished") expect(first.removedBytes).toBeGreaterThanOrEqual(allocation);
       expect(store.bytes()).toBe(0);
       expect(store.has(directory)).toBeFalse();
