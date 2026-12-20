@@ -140,11 +140,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });
@@ -1726,6 +1727,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (error instanceof SpawnChildLimitError) return NextResponse.json({ error: error.message }, { status: 429 });
     if (error instanceof RuntimeImageStorageError) return NextResponse.json({ error: error.message }, { status: 503 });
     if (error instanceof UnknownAccountError || error instanceof UnknownClaudeAccountError) return NextResponse.json({ error: error.message }, { status: 400 });
+    /* An MCP dispatch refused for a changed or busy account before it reserved
+       anything leaves no receipt, and the MCP service never re-dispatches its
+       key, so without a fence recovery reads "execution remains possible" for
+       ever. The fence shares the reservation's lock and receipt check: a launch
+       that already holds the key keeps it, and a later reservation under the
+       key is refused. Other callers replay the same key, so they get none. */
+    if (isAccountAdmissionRetryable(error) && mcpDispatchId && clientAttemptId && !existingAttempt && !launchId) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, 409,
+        `${error.message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
     const accountError = spawnAccountErrorResponse(error);
     if (accountError) return accountError;
     if (receipt?.pane) {

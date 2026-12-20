@@ -348,6 +348,11 @@ export class ComposerSubmissionPayloads {
     });
   }
 
+  /** A remount shares this document's unused claim. A page reload never does. */
+  hasUnconsumedAttempt(ref: ComposerPayloadIdentity): boolean {
+    return this.wireClaims.has(JSON.stringify([ref.conversationId, ref.key]));
+  }
+
   consumeAttempt(ref: ComposerPayloadIdentity): boolean {
     return this.wireClaims.delete(JSON.stringify([ref.conversationId, ref.key]));
   }

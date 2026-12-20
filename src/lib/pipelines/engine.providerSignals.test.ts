@@ -419,6 +419,7 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
         await tickThree();
         assert.equal(effects, 0);
         delivery = false;
+        assert.equal(injectedOutput, false);
         await tickThree();
         if (changed === "late native output") {
           assert.equal(injectedOutput, true);

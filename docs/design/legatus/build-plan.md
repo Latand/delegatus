@@ -616,6 +616,28 @@ it remains the operator's action.
   The same SQLite transaction records the form decision and its log entry.
   Retention caps the log at 2,000 decisions and the read window at 90 days.
   Operator amendments preserve the original Legatus entry.
+- The Legatus screen's «How far Legatus decides alone» block states the
+  switch's mode from `GET /api/operator/settings` (a failed read is
+  «unknown», never «off»). Off: it says so and names the switch
+  (Settings → Roles and workers). On with a running seat: it explains that
+  Legatus answers waiting forms, that an earlier operator answer stands, and
+  what stays with the operator (prototype variants, secrets, app approvals,
+  issue reports, forms of another machine). On with no seat: it says both
+  facts and leaves «Start Legatus» in place. It is closed on arrival in
+  every state; its summary names the mode, so with no seat «Legatus is not
+  running» and «… · on» stand together, and an open body would push the
+  first waiting form out of the fixed-height placeholder. While the
+  issue-report policy of #4739 is on, it names that exception: Legatus may
+  approve a report for Delegatus's own repository once the preview is clear
+  of privacy hints; reports for any other repository stay with the operator.
+  Opened, it counts the log's rows whose author is Legatus (the last 90 days,
+  newest 2,000 rows; the count is the log walked to its end in pages of 100,
+  and a count cut at the log's limit or at the 20-page bound is drawn as
+  «at least N»). The block lists none of the answers: slice 8's «Answered
+  for you» shows them under it. The log is the owner's: a
+  refused read leaves the count out. Stopped agents, redelivery, open
+  questions and the operator's own answers add nothing to the count; an
+  answer the operator changed afterwards still counts.
 
 **Tests.** Prove the default and operator-only switch, each refusal, the
 operator-first race, delivery to the seat and an independently retained log

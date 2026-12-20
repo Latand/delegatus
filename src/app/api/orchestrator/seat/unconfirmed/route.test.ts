@@ -28,7 +28,7 @@ test("the owner acknowledges the reviewed operation and a foreign or stale calle
     beginOrchestratorSeatIntent({ project, clientRequestId: requestId, conversationId, mandate: "Run the fixture", mode: "existing", now: at });
     completeOrchestratorSeatIntent({ project, clientRequestId: requestId, conversationId, path: seatPath, now: at, preparedAuthCredentialBaseline: null });
     const seat = orchestratorSeatFor(project).active!;
-    const delivery = registry.holdDelivery(conversationId, "Review this request", "review-request", "text", [], null, { operationId: "review-request" });
+    const delivery = registry.holdDelivery(conversationId, "Review this request", "review-request", "text", [], null, { operationId: "review-request", origin: { kind: "operator" } });
     registry.recordDeliveryOutcome(delivery.id, "failed", "confirmation timed out", "unverified");
     writeSeatTickState(project, { ...peekSeatTickState(project),
       hostRecoveryAlarm: { reason: "unverified-delivery", conversationId, seatEpoch: seat.seatEpoch, since: at } });
@@ -36,6 +36,19 @@ test("the owner acknowledges the reviewed operation and a foreign or stale calle
     const owner = { host: "127.0.0.1", cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
     const view = await GET(new NextRequest(url, { headers: owner }));
     expect(await view.json()).toMatchObject({ conversationId, seatEpoch: seat.seatEpoch, total: 1, rows: [{ operationId: "review-request" }] });
+    const pending = registry.holdDelivery(conversationId, "Pending", "pending", "text", [], null,
+      { operationId: "pending", origin: { kind: "operator" } });
+    registry.beginDeliveryAttempt(pending.id, pending.generationId!);
+    const relay = registry.holdDelivery(conversationId, "Relay", "relay", "text", [], null,
+      { operationId: "relay", origin: { kind: "agent", role: "builder" } });
+    registry.recordDeliveryOutcome(relay.id, "failed", "timeout", "unverified");
+    const mixed = await (await GET(new NextRequest(url, { headers: owner }))).json();
+    expect(mixed.unconfirmedListed).toBe(2);
+    expect(mixed.rows).toContainEqual(expect.objectContaining({ operationId: "pending", delivery: { state: "accepted" } }));
+    expect(mixed.rows).toContainEqual(expect.objectContaining({ operationId: "review-request", delivery: { state: "unknown" } }));
+    expect(mixed.rows).toContainEqual(expect.objectContaining({ operationId: "relay", sender: expect.objectContaining({ kind: "agent" }) }));
+    registry.recordDeliveryOutcome(pending.id, "delivered");
+    registry.recordDeliveryOutcome(relay.id, "delivered", null, "delivered");
     const post = (seatEpoch: number, headers: Record<string, string>) => POST(new NextRequest(url, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ conversationId, seatEpoch, operationId: "review-request" }),

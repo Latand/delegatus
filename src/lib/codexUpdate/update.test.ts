@@ -7,9 +7,12 @@ import { codexFirstInstallBinary, installedTarget, updateDirectory, waitForCodex
 import { codexProcessesPresent, runUpdateCommand } from "./production";
 import { isTerminalHighSignalEvent } from "@/lib/lifecycle/vocabulary";
 import { runHeadlessCodexOnce } from "@/lib/agent/headless";
+import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 import { headlessFixtureTransport, setHeadlessSpawnForTests } from "@/lib/runtime/agentSignalSandbox";
 import { spawn } from "node:child_process";
 import { procBackend } from "@/lib/proc";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { createCodexUpdateTicker } from "./scheduler";
 
 const roots: string[] = [];
@@ -414,6 +417,11 @@ describe("Codex CLI automatic updates", () => {
     const work = fixture(), started = path.join(work.root, "started"), release = path.join(work.root, "release");
     fs.writeFileSync(work.old, `#!${process.execPath}\nconst fs=require('node:fs');const a=process.argv;fs.writeFileSync(${JSON.stringify(started)},'started');while(!fs.existsSync(${JSON.stringify(release)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);fs.writeFileSync(a[a.indexOf('--output-last-message')+1],'ready');\n`, { mode: 0o700 });
     const previousTransport = headlessFixtureTransport(); setHeadlessSpawnForTests(spawn);
+    // This case grades switch admission. The fixture binary does not speak the
+    // app-server protocol, so the publication shell-policy read gets an empty
+    // policy here, as in the headless launch tests; otherwise that read would run
+    // the fixture itself before admission and touch the "started" marker.
+    const restorePolicyReader = setCodexShellPolicyReaderForTest(() => ({}));
     const launch = () => runHeadlessCodexOnce({ key: `headless-${path.basename(work.root)}`, cwd: path.join(work.root, "cwd"), prompt: "fixture", model: null, effort: null, account: null,
       artifactDir: path.join(work.root, "artifacts"), timeoutMs: 10_000, sandbox: "read-only", runtime: { command: work.binary } });
     let running!: Promise<Awaited<ReturnType<typeof launch>>>;
@@ -436,7 +444,8 @@ describe("Codex CLI automatic updates", () => {
       expect(installedTarget(work.binary)).toBe(work.candidate);
     } finally {
       fs.writeFileSync(release, "go"); setHeadlessSpawnForTests(previousTransport);
-      if (running) await running;
+      if (running) await running.catch(() => undefined);
+      restorePolicyReader();
     }
   });
   test("daily budget and pending candidate survive real process replacement", async () => {
@@ -477,18 +486,25 @@ test("a monitor wrapper is visible through its live Codex descendant", async () 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-monitor-test-")); roots.push(root);
   const engine = path.join(root, "codex"), monitor = path.join(root, "monitor.js"), pidFile = path.join(root, "engine.pid");
   let enginePid: number | undefined;
+  let engineIdentity: ProcessIdentity | undefined;
   fs.writeFileSync(engine, `#!${process.execPath}\nsetInterval(()=>{},1000);\n`, { mode: 0o700 });
   fs.writeFileSync(monitor, `const {spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.argv[2],[],{stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);`);
   const wrapper = spawn(process.execPath, [monitor, engine], { detached: true, stdio: "ignore" });
+  // The wrapper leads its own group; that group is signalled only while the recorded leader is alive.
+  const wrapperIdentity = captureProcessIdentity(wrapper.pid!);
   try {
     const deadline = Date.now() + 5_000;
     while (!fs.existsSync(pidFile) && Date.now() < deadline) await Bun.sleep(5);
     expect(fs.existsSync(pidFile)).toBeTrue();
     await waitForCodexProcess(wrapper, 1_000);
     enginePid = Number(fs.readFileSync(pidFile, "utf8"));
+    engineIdentity = captureProcessIdentity(enginePid);
     expect(procBackend.pidAlive(enginePid) && !procBackend.processExited(enginePid)).toBeTrue();
   } finally {
-    try { process.kill(-wrapper.pid!, "SIGKILL"); } catch { /* the owned process group already exited */ }
+    if (processIdentityStatus(wrapperIdentity) === "alive") {
+      try { process.kill(-wrapperIdentity.pid, "SIGKILL"); } catch { /* the owned process group already exited */ }
+    }
+    if (engineIdentity) signalFixtureIdentity(engineIdentity, "SIGKILL");
     const deadline = Date.now() + 5_000;
     while ((procBackend.pidAlive(wrapper.pid!) && !procBackend.processExited(wrapper.pid!)
       || enginePid !== undefined && procBackend.pidAlive(enginePid) && !procBackend.processExited(enginePid)) && Date.now() < deadline) await Bun.sleep(10);

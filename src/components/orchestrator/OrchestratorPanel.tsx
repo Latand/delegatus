@@ -79,6 +79,7 @@ import { useSeatFile } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
+import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
 import { speedBody } from "@/components/ReasoningControls";
 
 /* The report log beside the chat (#2146). It first opened at a 720 px seat
@@ -432,6 +433,7 @@ export function OrchestratorPanel({
     file,
     surface,
     incumbent,
+    incumbentFresh: !readStale,
     hostLive,
     unboundForMs,
     transcriptMissing,
@@ -866,7 +868,7 @@ export function OrchestratorPanel({
               the rotate draft open it would say the same thing twice, once with
               a retry and once without, so the draft's own block is the one. */}
           {/* Decisions wait and the column is out of sight: one line says so and opens it. */}
-          {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} /> : null}
+          {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} project={legatus ? ALL_DECISIONS : project} /> : null}
           {/* A pending intent no live launch holds, waiting past its bound: named,
               with what clears it and a way to close it, never only a spinner. */}
           {stuckIntent && !rotating ? (

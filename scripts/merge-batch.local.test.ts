@@ -9,6 +9,25 @@ let restoreGateLocks: () => void;
 beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
 afterAll(() => restoreGateLocks());
 
+test("merge-batch refuses a relative lock directory before dispatching a gate", async () => {
+  const f = fixture();
+  const head = f.addPr(12, "a.txt", "a");
+  const dispatched: string[][] = [];
+  const runner: CommandRunner = async (_cwd, args) => { dispatched.push(args); return { code: 0, output: "" }; };
+  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
+  await batch.build(`12@${head}`);
+  dispatched.length = 0;
+  const previous = process.env.LLV_GATE_LOCK_DIR;
+  process.env.LLV_GATE_LOCK_DIR = "locks";
+  try {
+    await expect(batch.bisectSubject({ id: "tsc", args: ["bunx", "tsc"] })).rejects.toThrow("LLV_GATE_LOCK_DIR must be an absolute path");
+    expect(dispatched).toEqual([]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+    else process.env.LLV_GATE_LOCK_DIR = previous;
+  }
+});
+
 test("merger ESLint uses the batch base and retains selected paths through its runner", async () => {
   const f = fixture(); f.seed("example.ts", "export const value = 1;\n");
   const head = f.addPr(12, "example.ts", "export const value = 2;\n");

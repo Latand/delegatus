@@ -39,9 +39,22 @@
  *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
  *                         are still kept and only beyond the list's bound
  *                         (default 0: all of them are no longer kept)
+ *   &alarmDelivery=1      with `alarm=recovered`: the review lists five rows whose
+ *                         operator messages carry their delivery evidence
+ *                         (accepted, unknown, confirmed, lost) beside an agent's
+ *                         row, and counts the two still unconfirmed
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
+ *   &autonomy=            with `legatus=`: the installation switch the «How far Legatus
+ *                         decides alone» block reads (`GET /api/operator/settings`):
+ *                         `on`, `off` or `unread` (the read fails). Absent, the route
+ *                         is not answered, as before
+ *   &issuePolicy=         with `autonomy=on`: the issue-report policy (#4739), `on`,
+ *                         `off` (default) or `unread`
+ *   &answers=N            with `autonomy=`: N synthetic answers in Legatus's own log
+ *                         (`GET /api/legatus/decisions`, 100 to a page; default 7;
+ *                         `denied` answers 403, `unread` fails the read)
  *   &legatusSurface=      one surface of Legatus alone, beside the project's own:
  *                         `dock` the orchestrator dock, `feed` two messages another
  *                         conversation received, from Legatus and from an orchestrator
@@ -53,6 +66,15 @@
  *                         operator's), none, the owner-only refusal,
  *                         a failed read, or `list` with a long card title and an
  *                         older page
+ *   &timer=running|soon|calm|twelve|extended|cancelled|operator-only|none
+ *                         with `legatus=`: the answer timer of every waiting seat form
+ *                         (slice 6), in the seat forms' order: `running` runs 50, 35
+ *                         and 22 minutes (all accent, 22 the nearest), `soon` 14, 9
+ *                         and 4 (warning, then danger: with `forms=4` Legatus's own
+ *                         form is the third and opens at 4), `cancelled` keeps the
+ *                         time left, `operator-only` leaves the answer to the
+ *                         operator, `none` carries no timer; `calm` runs 41 and 52
+ *                         minutes, `twelve` 12, `extended` 35 with 30 added
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -646,11 +668,33 @@ function legatusRead() {
     } } : {}),
     orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote], ...(recoveryAlarm ? { recoveryAlarm } : {}) };
 }
+/* &timer= (slice 6): each waiting seat form's answer timer, on the notice the strip and the
+   chip read and on the form the column draws. */
+const TIMER = params.get("timer");
+const TIMER_MINUTES = [50, 35, 22, 41];
+const timerOf = (notice: PrototypeReviewNotice, at: number) => {
+  const minutes = TIMER === "soon" ? [14, 9, 4, 2][at % 4]! : TIMER === "calm" ? [41, 52][at % 2]! : TIMER === "twelve" ? 12 : TIMER === "extended" ? 35 : TIMER_MINUTES[at % TIMER_MINUTES.length]!;
+  if (TIMER === "running" || TIMER === "soon" || TIMER === "calm" || TIMER === "twelve" || TIMER === "extended") return { state: "running" as const, at: new Date(Date.now() + minutes * 60_000).toISOString() };
+  if (TIMER === "cancelled") return { state: "cancelled" as const, at: new Date(Date.now() + minutes * 60_000).toISOString() };
+  if (TIMER === "operator-only") return { state: "operator-only" as const };
+  return undefined;
+};
+if (LEGATUS_STATE && TIMER && TIMER !== "none") {
+  seatDecisions.filter((notice) => !notice.undelivered).forEach((notice, at) => { const timer = timerOf(notice, at); if (timer) notice.timer = timer; });
+}
+const timerView = (timer: PrototypeReviewNotice["timer"]) => {
+  if (!timer) return {};
+  if (timer.state === "operator-only") return { timer };
+  const left = Math.max(0, Date.parse(timer.at) - Date.now());
+  return { timer: { ...timer, ...(timer.state === "cancelled" ? { remainingMs: left } : {}), extendedMs: TIMER === "extended" ? 30 * 60_000 : 0,
+    basis: say("Релізне вікно закривається сьогодні ввечері.", "The release window closes tonight."),
+    takes: [{ questionId: "choice", label: say("Так", "Yes") }] } };
+};
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
 function legatusDecisions(project: string | null) {
   const question = (title: string) => [{ id: "choice", text: title, options: [{ label: say("Так", "Yes"), recommended: true }, { label: say("Ні", "No") }] }];
   const fromSeats = seatDecisions.filter((notice) => !notice.undelivered).map((notice) => ({
-    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: notice.source ?? { conversationId: null }, variants: [], questions: question(notice.title) }));
+    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: notice.source ?? { conversationId: null }, variants: [], questions: question(notice.title), ...timerView(notice.timer) }));
   const fromTasks = tasks.flatMap((row) => {
     const review = row.prototypeReview as { waitingReviewId?: string | null; title?: string; createdAt?: string } | undefined;
     return review?.waitingReviewId ? [{ id: review.waitingReviewId, title: review.title ?? String(row.text), project: String(row.project), taskId: String(row.id), taskTitle: String(row.text),
@@ -879,6 +923,7 @@ const ALARM = params.get("alarm");
 const ALARM_SEAT = params.get("alarmSeat");
 const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
 const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
+const ALARM_DELIVERY = params.get("alarmDelivery") === "1";
 const fixtureWrites: Array<{ method: string; path: string }> = [];
 (window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
 /* The standing recovery alarm the seat read carries, as the server builds it. */
@@ -912,8 +957,66 @@ function unconfirmedFor(project: string) {
     operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
     text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
   }));
+  if (ALARM_DELIVERY) {
+    /* One operator row per delivery state the server reports, oldest first, around an agent's row. */
+    const states = [
+      { ago: 41 * MIN, delivery: { state: "accepted", wait: "awaiting-turn" }, uk: "Додай у звіт посилання на PR.", en: "Add the PR link to the report." },
+      { ago: 24 * MIN, sender: UNCONFIRMED_SAMPLES[1]!.sender, images: 1, uk: UNCONFIRMED_SAMPLES[1]!.uk, en: UNCONFIRMED_SAMPLES[1]!.en },
+      { ago: 19 * MIN, delivery: { state: "unknown" }, uk: UNCONFIRMED_SAMPLES[0]!.uk, en: UNCONFIRMED_SAMPLES[0]!.en },
+      { ago: 15 * MIN, delivery: { state: "confirmed", proof: "codex-queue" }, uk: UNCONFIRMED_SAMPLES[2]!.uk, en: UNCONFIRMED_SAMPLES[2]!.en },
+      { ago: 9 * MIN, delivery: { state: "lost", proof: "rejected" }, uk: "Запусти рев’ю ще раз.", en: "Run the review again." },
+    ];
+    const listed = states.map((sample, index) => ({
+      operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender ?? { kind: "operator" },
+      text: say(sample.uk, sample.en), images: sample.images ?? 0, settled: true, ...(sample.delivery ? { delivery: sample.delivery } : {}),
+    }));
+    return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total: listed.length, rows: listed, notListed: 0, notKept: 0,
+      unconfirmedListed: listed.filter(row => !row.delivery || row.delivery.state === "unknown").length };
+  }
   const notListed = Math.min(ALARM_BEYOND, total - rows.length);
   return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
+}
+/* ── ?autonomy=on|off|unread (the «How far Legatus decides alone» block) ──
+   Synthetic forms only: the log's rows are generated from a fixed list, newest
+   first, one every 37 minutes, with a cursor in the log's own `at/reviewId`
+   shape, so a count walks the same pages it walks against the server. */
+const AUTONOMY = params.get("autonomy");
+const ISSUE_POLICY = params.get("issuePolicy") ?? "off";
+const ANSWERS_PARAM = params.get("answers") ?? "7";
+const ANSWER_COUNT = /^\d+$/.test(ANSWERS_PARAM) ? Number(ANSWERS_PARAM) : 0;
+const ANSWER_FORMS = [
+  { project: KEYS.shop, uk: "Який кеш обрати для каталогу?", en: "Which cache should the catalog use?", options: [["Redis", "Redis"], ["У пам’яті", "In memory"]] },
+  { project: D, uk: "Злити лейни підряд чи по одному?", en: "Merge the lanes in a row or one at a time?", options: [["По одному", "One at a time"], ["Підряд", "In a row"]] },
+  { project: KEYS.bot, uk: "Повторити невдалу розсилку зараз чи вранці?", en: "Retry the failed broadcast now or in the morning?", options: [["Зараз", "Now"], ["Вранці", "In the morning"]] },
+  /* A question that wraps over several lines wherever it is drawn. */
+  { project: KEYS.shop, uk: "Перенести нічне перевбудовування пошукового індексу каталогу на ранок, коли навантаження нижче, чи лишити його вночі разом із резервними копіями й розсилкою дайджесту?",
+    en: "Move the nightly rebuild of the catalog's search index to the morning, when the load is lower, or keep it at night together with the backups and the digest broadcast?",
+    options: [["На ранок", "To the morning"], ["Лишити вночі", "Keep it at night"]] },
+] as const;
+const answerRow = (index: number) => {
+  const form = ANSWER_FORMS[index % ANSWER_FORMS.length]!;
+  const reviewId = `pr_${(index + 1).toString(16).padStart(32, "0")}`;
+  const pick = (index % 2) as 0 | 1;
+  const [ukLabel, enLabel] = form.options[pick];
+  const chosen = [{ questionId: "q1", question: say(form.uk, form.en), labels: [say(ukLabel, enLabel)] }];
+  /* Every fourth form held a second question. */
+  if (index % 4 === 3) chosen.push({ questionId: "q2", question: say("Чи потрібне ревʼю?", "Is a review needed?"), labels: [say("Так", "Yes")] });
+  return { id: reviewId, reviewId, at: iso((index + 1) * 37 * MIN), project: form.project, taskId: null, subject: say(form.uk, form.en),
+    decidedBy: { kind: "legatus", conversationId: legatusSeat ? idOf(legatusSeat) : "conversation_legatus-fixture" }, chosen };
+};
+function answersPage(limit: number, before: string | null) {
+  const start = before ? Number.parseInt(before.split("/pr_")[1] ?? "", 16) : 0;
+  const end = Math.min(ANSWER_COUNT, start + limit);
+  const rows = Array.from({ length: Math.max(0, end - start) }, (_, offset) => answerRow(start + offset));
+  const last = rows[rows.length - 1];
+  return { decisions: rows, nextBefore: end < ANSWER_COUNT && last ? `${last.at}/${last.reviewId}` : null };
+}
+function settingsRead() {
+  return {
+    ok: true, locale: { value: LANG, source: "chosen", changedAt: iso(86_400) }, timeZone: { value: Intl.DateTimeFormat().resolvedOptions().timeZone, changedAt: iso(86_400) },
+    commitAttribution: null, diskCleaner: null,
+    legatus: AUTONOMY === "on" ? { enabled: true, changedAt: iso(3_600), changedBy: { kind: "operator" } } : null,
+  };
 }
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
@@ -984,6 +1087,18 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {
     return json({ project: LEGATUS_KEY, designated: true, conversationId: idOf(legatusSeat), predecessorConversationId: null, engine: "codex", model: "gpt-6.2-sol", effort: "low", accountId: "main", cwd: null,
       context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
+  }
+  if (LEGATUS_STATE && AUTONOMY && method === "GET") {
+    if (url.pathname === "/api/operator/settings") return AUTONOMY === "unread" ? json({ error: "unavailable" }, 500) : json(settingsRead());
+    if (url.pathname === "/api/operator/settings/issue-report-policy") {
+      return ISSUE_POLICY === "unread" ? json({ error: "unavailable" }, 500)
+        : json({ policy: ISSUE_POLICY === "on" ? { operatorProof: true, enabled: true, changedAt: iso(7_200), changedBy: { kind: "operator" }, revision: "fixture-policy" } : null });
+    }
+    if (url.pathname === "/api/legatus/decisions") {
+      if (ANSWERS_PARAM === "denied") return json({ error: "operator_only" }, 403);
+      if (ANSWERS_PARAM === "unread") return json({ error: "unavailable" }, 500);
+      return json(answersPage(Number(url.searchParams.get("limit") ?? 50), url.searchParams.get("before")));
+    }
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   /* An answer, as the server takes it: the form leaves the waiting list, and the answer is the project's next read. */
