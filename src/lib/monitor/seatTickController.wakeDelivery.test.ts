@@ -284,6 +284,34 @@ test("an original answer racing recovery admission settles even after that recov
   expect(next.sent[0]!.clientMessageId).not.toStartWith("seat-response-");
 });
 
+for (const answered of [false, true]) test(`a queued wake lands beside a fresh worker ask without a spurious dispatch refusal (answered=${answered})`, async () => {
+  const wake = outstandingWake({ preparedAt: new Date(NOW - 5 * MINUTE).toISOString(), dispatch: { state: "returned", token: "queued" } });
+  const rig = harness({ state: { ...OVERDUE, outstandingWake: wake } });
+  const sources = rig.deps.sources!;
+  sources.wakeState = async pending => pending.clientMessageId === wake.clientMessageId ? "landed" : "absent";
+  sources.workerAsks = async () => [{ id: "build", key: "build:decision", label: "Resolve a failed build", sinceMs: NOW - MINUTE }];
+  sources.wakeResponse = async row => {
+    expect(row.clientMessageId).toBe(wake.clientMessageId);
+    return { answered };
+  };
+  const result = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.journal.some(record => record.verdict === "landed")).toBe(true);
+  expect(rig.deps.readState!(PROJECT).outstandingWake).toBeNull();
+  if (!answered) {
+    expect(result).toMatchObject({ verdict: "refused", delivery: null });
+    expect(rig.sent).toHaveLength(0);
+    expect(rig.deps.readState!(PROJECT).wakeResponse?.clientMessageId).toBe(wake.clientMessageId);
+    sources.now = () => NOW + 5 * MINUTE;
+    sources.wakeResponse = async () => ({ answered: true });
+    await runSeatTickCheck(PROJECT, rig.deps);
+  }
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.deps.readState!(PROJECT).lastWakeReasons).toContain("worker-ask");
+  const sentKey = rig.sent[0]!.clientMessageId;
+  expect(sentKey).toBeString();
+  expect(sentKey).toBe(rig.deps.readState!(PROJECT).wakeResponse?.clientMessageId);
+});
+
 test("an authoritative seat quota obligation withholds ordinary agenda delivery", async () => {
   const rig = harness({ pipelines: OPEN_LANE });
   let checked = 0;
@@ -334,6 +362,45 @@ test("a stall on the twelfth of twelve running children is reported within two s
   /* Each check has one seat probe and the unchanged eight-child window. */
   for (const rig of [first, second, third]) expect(rig.liveness).toHaveLength(9);
 });
+
+test("a cold transcript recheck leaves room for all twenty ready outcomes", async () => {
+  const { gatherSeatTickInput } = await import("./seatTickSources");
+  const fixture = childFixture("ready-reserve");
+  fixture.seed({ lastWakeAt: ago(fixture, 1) });
+  const rig = childRig(fixture);
+  const gather = () => gatherSeatTickInput(fixture.project, fixture.row(), DEFAULT_SEAT_TICK_POLICY, rig.deps.sources!);
+  const accounting = new SeatTickAccounting(`${fixture.stateFile}.sqlite`, fixture.project);
+  const spawnChild = (transcript: "rooted" | "missing") =>
+    fixture.spawn({ title: "finished worker", turn: "terminal", terminalAt: ago(fixture, 5), transcript });
+  const ready = Array.from({ length: 20 }, () => spawnChild("rooted"));
+  await gather();
+  // One readable transcript and nineteen rechecks use 39 rows. The last
+  // child needs a second read just as the ready page needs its first row.
+  const cold = [spawnChild("rooted"), ...Array.from({ length: 20 }, () => spawnChild("missing"))];
+  await gather();
+  await gather();
+  const children = accounting.page("child", 41).filter(row => row.kind === "child");
+  const ordered = [...cold, ...ready].map(({ id }) => children.find(c => c.input.conversationId === id)!);
+  accounting.rotateCold(ordered);
+  const deferred = ordered[cold.length - 1]!;
+  const ticket = accounting.pollPage(cold.length).at(-1)!;
+  const projected: string[] = [];
+  const pageChildren = fixture.registry.pageSeatChildren.bind(fixture.registry);
+  fixture.registry.pageSeatChildren = (...args) => {
+    const page = pageChildren(...args);
+    projected.push(...(page?.keys ?? []));
+    return page;
+  };
+  const result = await gather();
+  expect(result.childrenUnavailable).toBeNull();
+  expect(result.children.map(child => child.conversationId).sort()).toEqual(ready.map(child => child.id).sort());
+  expect(projected.length).toBeLessThanOrEqual(60);
+  expect(accounting.pollPage(1)[0]?.key).toBe(ticket.key);
+  projected.length = 0;
+  await gather();
+  expect(projected.slice(0, 2)).toEqual([deferred.rowKey, deferred.rowKey]);
+  expect(accounting.get(ticket.key)).toBeNull();
+}, 30_000);
 
 /* A registry without an indexed lineage projection reads the seat and names
    the children as unindexed; the check does not fail (#1465). */

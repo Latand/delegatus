@@ -155,7 +155,7 @@ test.each(["reclassify", "file-reclassify", "request", "churn", "corrupt", "paus
           if (changing) write(`${newRule} controller revision ${++changes}`);
         });
         await create(pending.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build safely", next: null }] as never);
-        await tickPipelines([], pending.ports);
+        // The provisioning tick also starts the stage (#4460).
         await tickPipelines([], pending.ports);
         const deferred = loadPipelines()[0]!;
         expect(deferred.state).toBe("running");
@@ -282,8 +282,8 @@ test("continuous memory writes defer the launch and the next stable tick sends o
   const h = harness();
   const root = path.join(process.env.LLV_STATE_DIR!, "churn-repo");
   await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build with current privacy", next: null }] as never, { repoDir: root });
-  await tickPipelines([], h.ports);
-  fs.mkdirSync(loadPipelines()[0]!.worktreeDir!, { recursive: true });
+  /* The provisioning tick also starts the stage (#4460), so the writes that
+     race its launch are in place before it. */
   const exec = h.ports.exec;
   let writes = 0;
   let changing = true;

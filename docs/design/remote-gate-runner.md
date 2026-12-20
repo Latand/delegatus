@@ -528,9 +528,13 @@ Reads of this revision, 13:20Z to 13:50Z, read-only in the same way:
 A command goes remote when all of these hold:
 
 1. **Call.** It reaches `scripts/gate-slot.sh` as a top-level call (no
-   inherited slot), `LLV_GATE_RUNNER` is not `off`, and `NODE_ENV` is not
-   `test`. `bun test` sets `NODE_ENV=test`, so a caller with that value is
-   inside a test run and its wrapper calls are fixtures.
+   inherited slot) with `LLV_GATE_RUNNER` other than `off`. Unrecorded
+   calls with `NODE_ENV=test` stay local. For `--record LOG COMMAND`, the
+   recorder uses the test preload's `LLV_TEST_STARTUP_HOME` to identify
+   fixtures because lanes also set `NODE_ENV=test`. Manifest recordings
+   require local supervisor receipts and stay local. The remote start
+   record marks `LOG.gate/running`, and the recorder publishes the client's
+   exit after the stream closes, including exit 75 for a missing verdict.
 2. **Tree.** The tree is the nearest ancestor of the working directory that
    contains `scripts/gate-slot.sh` and `scripts/gate-runner/`, and it is one
    of:
@@ -706,26 +710,49 @@ so a local run carries no extra process. Everything else is the client's job,
    fingerprints, `--require-known-values`, the hook's privacy environment
    (`local-gate.ts:795-799`) and the caller's `LLV_PRIVACY_KNOWN_VALUES_FILE`:
    - in a git work tree, the scratch checkout is a repository whose `HEAD`
-     is the bundle's head and whose index and files are `T`, scanned with
-     `--base <merge-base head origin/main> --check-commits`;
+     is the bundle's head and whose index and files are `T`. The lane's
+     commits are scanned as the pre-push gate scans them for publication,
+     `--base <merge-base head origin/main> --check-commits --added-lines`:
+     every commit's message and identities, the lines each commit adds over
+     its first parent with three lines of context, a binary blob whole, and
+     a merge through its combined diff. What a lane file shares with the
+     merge base is main's, and public. The files `T` changes on top of the
+     head have no commit to read and are scanned whole with `--paths`.
+     During a merge in progress (`MERGE_HEAD` present, as when a pre-commit
+     step runs on the merge commit), the capture records each incoming
+     commit that `origin/main` already holds. A file `T` holds exactly as
+     such a parent is main's published content and is not read again, so
+     only a file that differs from the head and from every such parent (a
+     conflict resolution, an edit made during the merge) is read whole. A
+     merge of a branch main does not hold reads everything `T` changes on
+     top of the head, as before;
    - in a review export, a plain directory holding `T`, scanned with
      `--paths <the files that differ between the bundle's parent and C>`
      (§8.4). No commit message of the lane travels from an export, so there
      is nothing for `--check-commits` to read.
 
-   The bundle also carries what that scan does not read: in a git work tree,
-   every blob of every lane commit, including a version a later commit
-   replaced or deleted. Every blob the bundle carries outside the scanned
-   paths of `T` (`git rev-list --objects` of its tips, minus the mirror's
+   In a git work tree the commit walk reads every blob of every lane commit,
+   including a version a later commit replaced or deleted. Every other blob
+   the bundle carries outside the scanned paths of `T` (`git rev-list
+   --objects` of its tips, minus the lane commits' own objects, the mirror's
    main and the local `origin/main`, which are public) is written under the
    name it travelled with and scanned with `--paths`. So is a list of every
    path name the transmitted commits touch. A finding in any of them runs
    the command here: a private value one commit added and a later one
    deleted never leaves this machine.
 
+   Until 2026-12-18 the lane's changed files were read whole instead. A lane
+   that touched a large file main also carries read all of it, and every
+   earlier version its commits and merges of main had made, again: the
+   tree's own gate reads a whole text file at about 7 ms a line, so a merge
+   of main into a lane that edits the 56,000-line kanban browser test ran
+   past 600 s and the routed steps of its push ended without a verdict. The
+   same merge now scans in about 5 s, against 3.5 s for the pre-push gate
+   (`remoteScanReuse.test.ts` merges main into such a lane).
+
    The answer is cached by object ids only: the kind, `C`, head, the merge
-   base or parent, and a digest of the known values and every other
-   `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
+   base or parent, the public merge parents of a merge in progress, and a
+   digest of the known values and every other `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
    tip and the bundle's prerequisite are left out of the key: what they
    exclude is public, and the phases of one push often fetch main in between.
    One scan runs per key at a time: the first caller claims
@@ -740,15 +767,16 @@ so a local run carries no extra process. Everything else is the client's job,
    gate's other imports, `package.json`, `bun.lock`) and the privacy settings
    digest, at most 32 keys of 50,000 pairs. A later scan under the same key
    passes `--paths` with only the changed files whose blob under that name
-   never passed, and still `--base <merge base> --check-commits`, so every
-   commit's message and identity is read again; the bundle's other blobs are
-   skipped on the same rule. A text verdict depends only on the name, the
+   never passed; in a git work tree that is the files `T` changes on top of
+   the head, and the commit walk still reads every commit again. The
+   bundle's other blobs are skipped on the same rule. A text verdict depends only on the name, the
    bytes, the gate and the known values; media (whose provenance reads other
    files) and vendored files (whose exemptions read the vendor root) are
    always read again. `remoteScanReuse.test.ts` plants a known value through
    the tree's own catalog after a 400-file lane passed and shows a new file,
-   a new commit's message, a file a later commit deletes and an uncommitted
-   edit are each still refused.
+   a new commit's message, a file a later commit deletes, an uncommitted
+   edit and a lane version of a shared file that a merge of main replaced
+   are each still refused.
 
    The scan's budget is the push deadline less a minute, or 15 minutes. A
    caller that ends the command at a deadline of its own is found in the
@@ -1367,7 +1395,7 @@ off Linux, as `scripts/gate-slot.test.ts:101` does.
 | T23 | The client's config lookup (through `machineHome()`) and the shell branch's, run with `HOME` and `XDG_CONFIG_HOME` set to temporary directories | Either resolves under `HOME`, or under anything other than field 6 of `getent passwd <uid>`. |
 | T30 | `scanBudget` with and without a push deadline, an enclosing owned run or `timeout`, and a set budget; then a captured tree whose privacy gate records its pid and holds while a hold file exists, scanned with a 10 s bound, then released and scanned again | The budget is not what is left of the push budget less a minute (at least 30 s), or 15 minutes without one; the held scan is a refusal, is cached, or returns while the gate's process still lives; the released scan is not scanned again and cached. |
 | T31 | Callers read from a synthetic `/proc`: an owned runner's launch record, environment and default; GNU `timeout` durations; the gate's import closure against the gate inputs; which first bytes make a file reusable | An allowance, duration or label is wrong, a path reaches a label, or a gate import is not a gate input. |
-| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; three concurrent captures of one tree | The next commit's scan reads more than the new file or drops `--check-commits`; any planted value passes; the concurrent captures run more than one whole scan. |
+| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; a lane that edits a 1,500-line file main carries and merges main twice, once with the value in a lane version the merge replaced; a merge of main in progress that brings a 1,500-line file and 60 more files, with a conflict resolution and an edit made during the merge, then with the value in each, then without a conflict, and a merge of a branch main does not hold; three concurrent captures of one tree | The commit scan drops `--check-commits` or `--added-lines`, or a committed lane file or main's shared file is read whole; during a merge of main in progress a file equal to main's side is read whole, or the resolution, the edit or the unpublished branch's file is not; any planted value passes; the concurrent captures run more than one whole scan. |
 | T33 | A held scan stopped by TERM to the client's process group, by TERM to the gate alone, and run under `timeout 60` | The stopped command writes `here` or exits other than 143 without a `cancelled` line naming the step and budget; the gate alone ending is a cached refusal or unnamed; under `timeout` the scan does not end first at half of what is left, naming that budget. |
 
 The cases live in `scripts/gate-runner/`: `client.test.ts` holds the fast
@@ -1727,3 +1755,308 @@ one remote dispatch, local fallback, private-tree refusal, lost verdicts
 and cancellation with a held descendant lock. Existing receipt tests cover
 the publication's reuse rules. Cancellation fixtures run the mock SSH session
 in its own scope so it can observe the local transport closing.
+
+### 8.15 Publication checks on the test machine through dg-run (2026-12-16)
+
+The Codex Cloud change of 2026-10-25 retired the SSH runner and had the
+pre-push parent send its admitted half to `gate-slot.sh` with
+`LLV_GATE_RUNNER=off`. That pin outlived the runner's return, so no
+publication check reached a remote machine and each publication spent 20–35
+CPU-minutes here. The SSH client's own path for other commands falls back to
+this machine whenever it cannot run, for example when its privacy scan runs
+out of time (the decision log recorded two such fallbacks on 2026-12-16).
+
+The operator's order of 2026-12-16 sends every compatible phase of the
+publication to the test machine through `dg-run`, with no fallback here. The
+parent still pins its admitted half here. The caller's choice travels in the
+plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `off` keeps
+every step here, as it does for any gate-slot command, and a test run
+(`NODE_ENV=test`) or a non-Linux host sends `off`. Cloud and a direct
+`--admitted` entry carry no envelope and never route.
+
+**Enabling.** The gate runner's configuration file (`LLV_GATE_RUNNER_CONFIG`,
+else `~/.config/delegatus/gate-runner.json` under the passwd home) takes a
+`"dgRun": {"project": "<prefix>"}` key (`true` means the prefix
+`delegatus-gate`). Without the key nothing changes. dg-run is found on the
+caller's `PATH`, else in `~/.local/bin` under the passwd home.
+
+**Where each step runs** (`STEP_PLACES` in `scripts/local-gate.ts`):
+
+| Step | Place | Slot / reason |
+|---|---|---|
+| `types` | test machine | regular slot |
+| `eslint` | test machine | light slot; carries the base |
+| `touched tests` | test machine | light slot for up to three files, else regular; carries the base |
+| `Linux tests` | test machine | the same comparator and base as touched tests; light slot for up to three files, else regular |
+| `Linux backend` | test machine | light slot; the process backend of a Linux host, which the test machine is |
+| `audit retry tests` | test machine | light slot (two files) |
+| `privacy` | here | decides what may leave this machine; reads this checkout's commits |
+| `staged whitespace` | here | reads this checkout's Git index |
+| `publication whitespace` | here | reads the pushed commits in this checkout's object store |
+| `frozen install` | here | installs into this checkout's `node_modules`, which the steps that stay here use |
+| `supply chain` | here | verifies the packages installed in this checkout's `node_modules` |
+| `runtime verdict tests` | test machine | light slot for up to three files; under the Dockerfile's pinned Bun, judged per file against the merge base (§8.16) |
+| `Viewer build` | test machine | regular slot; shares one project with the next four steps and leaves its output in that project's cache for them (§8.16) |
+| `MCP size budgets` | test machine | light slot; restores the build |
+| `Viewer runtime`, `runtime host`, `runtime negative controls` | test machine | regular slot; restore the build; the last one removes it |
+| `native Codex <version>` | test machine | light slot; the job installs that Codex version into its cache (§8.16) |
+| `native Codex shared contracts` | test machine | regular slot; carries the base for its comparator |
+
+A step the plan can produce has an entry in that table; a test enumerates
+the plan's steps and refuses one without a place. No step that stays here
+runs a test file or a build. With dg-run enabled the
+hook prints `pre-push: <step>: runs on the test machine through dg-run (no
+local fallback)` or `pre-push: <step>: stays on this machine: <reason>` for
+each admitted step, so no test file a change selects runs here.
+
+Git login and remote access (fetch, push) and the git hooks stay here
+unchanged, and so does the privacy-publication gate.
+
+**A routed step.** `scripts/dg-run-step.ts` wraps the step's command:
+
+1. **Privacy first.** It captures the working tree (`ship` in
+   `scripts/gate-runner/client.ts`) and runs that client's privacy scan on
+   the capture, with its cache and single flight shared by the three steps
+   (PR 5137). A refusal fails the step with exit 1 and the gate's line, and
+   nothing is listed or sent. An unfinished scan ends without a verdict.
+2. **An isolated copy.** It compares `dg-run --tracked-only --list` with `git
+   ls-files` and refuses to send any untracked path. The copy is a
+   repository whose objects are the capture's and whose index is the scanned
+   tree less the paths dg-run leaves out. Its files are copies of the
+   checkout's, and every one is hashed to prove the copy holds exactly the
+   scanned tree. They are never hard links: the three steps prepare their
+   copies from one checkout at the same time, a new link moves the ctime of
+   the shared inode, and dg-run refuses a file whose ctime moved while it
+   hashed it ("source changed during snapshot"). For eslint and touched tests the copy also carries
+   `.delegatus-gate/base.patch`, a binary diff from the base tree (less the
+   same paths) to that tree. The base is public main content; a step gets it
+   only when its command names the base. Before sending,
+   `dg-run -C <copy> --tracked-only --list` must list exactly those files.
+   dg-run leaves some tracked paths out (directories such as `build/`,
+   `dist/` or `coverage/`, files such as `*.log`, `*.db` or `*.env`, and
+   anything it takes for private material), so the test machine would check
+   a smaller tree than the one scanned. Every left-out path is written into
+   the receipt (`leftOut`) and counted in the hook's receipt line. When one
+   could be an input of the check (`.js`/`.ts` family or `.json` source, a
+   test snapshot, `bun.lock`, a path the command names, lies under, or sits
+   beside), the step ends with `remote-runner-unavailable` naming it and
+   nothing is sent: a check of a different tree is never a pass.
+3. **On the machine** (`-p <prefix>-<branch>-<step>`, `--net --cache
+   node_modules`), the script rebuilds a repository: the shipped files are
+   the head tree and the reversed patch gives the base tree. Both ids must
+   equal the ones computed here. The base becomes `origin/main`, the head
+   its child on a branch. Then `bun install --frozen-lockfile` runs, the base
+   argument of the command is replaced by the rebuilt base, and the
+   unchanged command runs under:
+   - a private HOME, XDG directories, TMPDIR and `LLV_STATE_DIR`;
+   - `LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1`, `LLV_GATE_RUNNER=off` and
+     `NODE_ENV=test`, as the isolated step here has;
+   - a Git identity from the private HOME's configuration (`gate-run`, a
+     no-reply address) and the current time. The fixed identity and epoch
+     date the rebuild commits under stay out of the command's environment:
+     exported, they override the identity a test gives its own commits with
+     `git -c user.email=…`, and 144 cases of
+     `scripts/privacy-publication-gate.test.ts` failed there and passed here;
+   - the step's `NODE_OPTIONS`, `LLV_GATE_TEST_RUNNERS` and
+     `LLV_GATE_COMPARE_BASE`. Without that heap limit the full compile aborts
+     at Node's default heap (exit 134). The Viewer build also gets its
+     production settings (`NODE_ENV=production`, `NEXT_PUBLIC_RUNTIME_UI`,
+     `NEXT_TELEMETRY_DISABLED`, and `LLV_GATE_FULL_TYPES` naming the copy).
+   The comparator runs its owned runners in their portable mode there (the
+   machine has no user systemd manager). That only withholds head
+   checkpoints; the verdict is the same.
+4. **Budgets.** Every launch passes dg-run an explicit `--queue-timeout`
+   (slot and cache wait) and `--timeout` (execution), so dg-run's three-hour
+   queue default never applies. The queue budget comes from the runner's own
+   account of the step's slot class, read with `dg-run -p NAME status` just
+   before the launch: one typical job length (8 minutes regular, 3 light) for
+   every wave of jobs ahead (the queued requests divided by the slots, plus
+   one when the class is full), plus one job length of headroom, at least 10
+   and at most 45 minutes, and 20 when the status names no load. Lane
+   publications and hand pushes get the same budget from the same rule, so a
+   request keeps its place in the runner's first-come queue: on 2026-12-18 a
+   fixed budget of about 400 seconds gave that place up on four of four
+   merge-batch pushes while the regular slots stayed full.
+   While the job waits for a slot the wrapper records the wait in every CPU
+   wait ledger its caller named (`LLV_CPU_WAIT_ROOTS`), exactly as a CPU
+   admission wait is recorded. The step's timer, the hook, its slot
+   supervisor and the publisher all exclude such waits from their execution
+   budgets, so the publication's deadline moves by the queue wait, bounded by
+   the queue budget, and a long queue never shortens the run: the execution
+   timeout is all that is left of the deadline at launch less a finish
+   margin of up to 15 seconds, and the wrapper stops dg-run at that deadline
+   moved by the credited wait. A later step's deadline includes the waits
+   already credited earlier in the plan. Without a ledger the wait cannot be
+   credited, so the queue comes out of the deadline and leaves the step's
+   execution reserve (types 8 minutes, touched tests and Linux tests 6,
+   eslint 2, Linux backend and audit retry tests 1, at most half). Without a
+   deadline execution gets 60 minutes. When less than two seconds are left,
+   nothing is launched. The launch prints both budgets and their sum, which
+   any caller's own timeout around the push must exceed, and a queued job
+   prints a progress line every minute with the time waited, the budget and
+   the runner's last queue position.
+5. **The verdict.** The exit status is the command's own, taken from dg-run's
+   result record and only after the remote side said the command started.
+   The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
+   queued <n>s, exit <n>, status <line>`. The queued seconds come from the
+   receipt's `queue_seconds`.
+6. **No verdict.** A transport failure (125, or a dropped connection with no
+   result record, such as an `interrupted` attempt) reads `dg-run -p NAME
+   status` and retries twice, after 10 and 30 seconds, while the deadline
+   leaves room. A failed rebuild or install, an unfinished scan or a missing
+   dg-run is not retried. Without a verdict the step prints `gate-runner: no
+   verdict: <kind>: <cause>`, with the runner's status in the cause. The
+   kinds are:
+   - `remote-runner-queue-timeout`: dg-run's queue timeout ended the job
+     before it started; the cause is `waited <queue_seconds>s for a slot
+     (queue budget <n>s)`;
+   - `remote-runner-deadline`: the publication deadline left too little to
+     launch, or arrived while the job queued or ran;
+   - `remote-runner-unavailable`: everything else.
+   The hook ends with `gate-runner: no verdict: <kind>: "<step>": <cause>;
+   nothing was judged` and exit 75. The publication retries that as an interruption and parks after its
+   retries, with the cause on the first line. The step never runs here
+   instead.
+
+No gate-slot name, slot, owned-runner unit or cgroup layout changes, and no
+variable is exported beyond the envelope's new field.
+
+Tests: `scripts/local-gate.runner.test.ts` drives the real wrapper and its
+remote script against a stub dg-run on a fixture repository. It covers:
+
+- verdict identity here and on the test machine for a pass, a failure and an
+  owned-process cleanup refusal;
+- the rebuilt base that eslint and touched tests see;
+- four unavailable causes (interrupted, refused transport, failed install,
+  missing dg-run), with their retries and status reads;
+- the budgets: a queue timeout, a job still running at the deadline and a
+  deadline too close to launch, each a named verdict that ends before the
+  deadline, and the budget arithmetic itself (an empty, a full and a deep
+  queue, the ceiling, an unknown depth, and the deadline split with and
+  without a ledger). The wrapper's clock is injected so each launch sits a
+  fixed time before the deadline, and the capture and scan before it take
+  five seconds;
+- a job that queues past the hook's deadline and still runs to its verdict,
+  with progress lines while it waits;
+- a privacy refusal and an unfinished scan, both of which send nothing;
+- a left-out source file under `build/` (no verdict naming it) and a
+  left-out log (listed in the receipt, the check runs);
+- the place of every step the plan can produce, with each local reason;
+- Linux tests on the test machine with the same verdict as here.
+
+None of those cases passes, none of the no-verdict cases is a refusal, and
+none runs the step here.
+
+### 8.16 Runtime and native steps, `remoteOnly`, the commit hook and older lanes (2026-12-17)
+
+On 2026-12-17 the operator ordered that every test runs on the test machine
+and nothing heavy runs here, proven by a process audit during a real
+publication. After §8.15 the runtime and native Codex steps still ran here,
+the configuration's `remoteOnly` key was read by no code, the commit hook
+linted here, and a lane whose base predated §8.15 ran its own old gate, which
+pinned every step here (one lane ran about 170 test files here on
+2026-12-17).
+
+**Runtime and native steps.** `dg-run-step.ts` takes three more options. The
+remote script resolves each one before the command starts, and a failure is
+`setup-failed`, so it has no verdict.
+
+- `--bun VERSION`: the Dockerfile's pinned Bun. The job uses the machine's
+  Bun when it reports that version, else installs `bun@VERSION` with npm into
+  `/cache/delegatus-gate/bun-VERSION`. `/cache` is the project's package
+  cache, which dg-run mounts in every job of the project. The routed command
+  names the pinned Bun by the argument `@DG_RUN_BUN@`. `runtime host` passes
+  it as `--runtime`, and the job puts its directory first on `PATH`.
+- `--codex VERSION`: `@openai/codex@VERSION` is installed the same way, with
+  `--ignore-scripts`. `@DG_RUN_CODEX@` names the musl executable for the
+  machine's architecture.
+- `--build save|use|last:TOKEN`: the Viewer build and the four steps that
+  read it share one project, `<prefix>-<branch>-runtime-build`. dg-run runs
+  the jobs of one project one after another, so the four consumers see the
+  same cache. After a passing build, `save` archives what the build added or
+  changed (Git's untracked and modified paths, less `node_modules`) into
+  `/cache/delegatus-gate/build/TOKEN`. `use` restores it before the command,
+  and `last` restores it and removes it after. The token is new for each gate
+  invocation, so a consumer never reads another publication's build. A
+  consumer that finds no build under its token has no verdict. A save also
+  removes builds older than three hours, left by publications that stopped
+  between the build and its last consumer.
+
+The remote script's own Git identity, fixed dates and `GIT_CONFIG_*`
+settings, which it needs to rebuild the base and the head, are unset before
+the command starts. Until 2026-12-17 they reached the command. Every commit a
+test fixture made then carried the rebuild's address, which the publication
+identity rule refuses, so `src/lib/pipelines/git.test.ts` failed 64 cases
+there and `scripts/privacy-publication-gate.test.ts` 358, on the base and the
+head alike.
+
+The job runs as root inside its container, with no capabilities and no
+way to map another user. The native signal boundary is off for root by
+design, so the two `codexSocketTransport.native.test.ts` cases that drive a
+refusing signal launcher skip there. Every other native engine file passed
+as root on 2026-12-17, and the hosted native runs keep both cases.
+
+No job there has a systemd user manager. The four
+`scripts/verify-viewer-runtime.test.ts` cases that stop the served unit
+through `systemctl --user` or expect the systemd cleanup path skip without
+one, probed as `scripts/owned-runner.ts` probes it. Before that they threw
+before their cleanup and left processes behind, which the owned runner
+refuses. Because the test machine is a different host, a routed run of the
+runtime verdict tests is judged like the Linux tests: the same comparator,
+per file against the merge base, under the pinned Bun. A failure the base
+shares there is pre-existing, and a new one refuses.
+
+No local runtime check tree, completion receipt, pinned Bun or Codex fixture
+is prepared for a routed step, and a routed step takes none of this machine's
+test runner slots. Those slots limit the test processes running here; a
+routed runtime lane that waited on them sat behind the touched-tests
+comparator and spent its publication budget idle. The publication preparer installs neither for
+steps its admitted half will route.
+
+When the publication runs the Viewer's own copy of the gate
+(`LLV_GATE_CANONICAL_TOOLS`), the comparator is named by its absolute path in
+that copy. The test machine receives only the checkout, so a routed command
+names the checkout's own copy of such a file instead.
+
+**`remoteOnly`.** With `"remoteOnly": true` in the configuration file, the
+SSH client (`scripts/gate-runner/client.ts`) never answers "running here" for
+a command shape the runner takes. Several things send that command back: an
+unhealthy runner, a saturated one, a failed capture, an unfinished or refused
+privacy scan, a failed upload or session, or an argument it cannot map. Each
+now ends with `gate-runner: no verdict: remote-runner-unavailable: <reason>;
+remoteOnly keeps it off this machine` and exit 75. `gate-slot.sh` then exits
+75 too. This covers direct `gate-slot.sh` calls, `--record` runs and the
+comparator's top-level call. The decision log records `no-verdict`. Commands
+the runner never takes (installs, builds, other programs), test runs
+(`NODE_ENV=test`) and an explicit `LLV_GATE_RUNNER=off` behave as before.
+
+**The commit hook.** The pre-commit `eslint` step goes through the same
+`dgRunRoute` as pre-push, whatever its file count. The caller's runner choice
+travels in the plan envelope from the hook's parent to its owned child. With
+dg-run configured, the hook prints `pre-commit: eslint: runs on the test
+machine through dg-run (no local fallback)`. Without a remote verdict it
+exits 75 and the commit is not made. Staged whitespace stays here.
+
+**Lanes whose base predates the route.** `scripts/local-gate-capabilities.json`
+carries `"publicationRunnerRoute": 1`. The publisher runs the Viewer's own gate
+(`LLV_GATE_CANONICAL_TOOLS`, the existing mechanism for older candidates)
+for any lane whose checkout lacks the key. This means every lane created
+before this change. The lane's own `scripts/local-gate.ts`, and the
+`LLV_GATE_RUNNER=off` pin in it, then never run at its publication. The
+Viewer's gate plans the lane's tree and routes its steps. On the test
+machine, the comparator is the lane's own copy, which runs in the lane's tree.
+
+A clean merge of `origin/main` before the gate was considered and rejected.
+It changes the head the stages accepted, a conflict needs a producer turn,
+and the stage Git guard refuses a merge in the lane's worktree. Selecting the
+gate by capability changes no commit.
+
+Tests: `scripts/local-gate.runner.test.ts` drives the wrapper's remote script
+against the stub dg-run for the pinned Bun, the Codex executable and the
+build hand-off. Covered: a consumer with no build has no verdict, and a
+failed build saves nothing. It also checks the place and slot of every
+runtime and native step, and that a routed comparator holding every local
+slot never delays a routed runtime lane. `scripts/gate-runner/client.test.ts` covers the
+`remoteOnly` refusal. `scripts/local-gate.lint.test.ts` covers the commit
+hook's route. `src/lib/pipelines/git.test.ts` covers the canonical gate for a
+lane without the capability.

@@ -20,7 +20,7 @@ import { assertCleanerSandboxAvailable } from "./cleanerSandboxProbe";
 import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnvironment";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
-import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { DEPLOY_ADMISSION_BUDGET_MS, STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS, structuredSetupStartedAt } from "./admissionBudget";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
@@ -121,7 +121,7 @@ const ADMISSION_RETRY_MAX_BACKOFF_MS = 2_000;
  * lifetime, then hands cleanup to durable reconciliation. Engine evidence can
  * establish a concrete failure earlier; this bound supplies no causal claim.
  */
-export const STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS = 5 * 60_000;
+export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
 const SETUP_WRITER_RETRY_MS = 2_000;
 const PRE_EXEC_WRITER_RETRY_MS = 5_000;
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
@@ -635,7 +635,7 @@ function reconciledInitialMessage(
    delivered one from the journal, and a claimed one is already uncertain. */
 async function settleInitialMessageReservation(registry: AgentRegistry, launchId: string): Promise<void> {
   const clientMessageId = `spawn_${launchId}`;
-  const reservation = Object.values(registry.readOnlySnapshot().heldDeliveries)
+  const reservation = registryRowsMatching(registry.readOnlySnapshot(), "heldDeliveries", "clientMessageId", clientMessageId)
     .find((delivery) => delivery.clientMessageId === clientMessageId);
   if (reservation && reservation.state !== "delivered") {
     await registry.deliveryWrite({ label: "delivery.settle", operationId: reservation.command.operationId },
@@ -644,8 +644,9 @@ async function settleInitialMessageReservation(registry: AgentRegistry, launchId
 }
 
 async function markInitialMessageTimeout(registry: AgentRegistry, launchId: string, error: StructuredInitialMessageTimeoutError): Promise<void> {
-  const reservation = Object.values(registry.readOnlySnapshot().heldDeliveries)
-    .find((delivery) => delivery.clientMessageId === `spawn_${launchId}`);
+  const clientMessageId = `spawn_${launchId}`;
+  const reservation = registryRowsMatching(registry.readOnlySnapshot(), "heldDeliveries", "clientMessageId", clientMessageId)
+    .find((delivery) => delivery.clientMessageId === clientMessageId);
   if (reservation && reservation.state !== "delivered") {
     await registry.deliveryWrite({ label: "delivery.settle", operationId: reservation.command.operationId },
       () => registry.recordDeliveryOutcome(reservation.id, "delivery-uncertain", error.message));
@@ -2908,8 +2909,9 @@ function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): Mes
 async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: string): Promise<void | "held"> {
   if (!input.prompt.trim() && !input.imageRefs?.length) return;
   if (input.roleMemoryRevision) {
-    const priorHold = Object.values(input.registry.readOnlySnapshot().heldDeliveries).find(delivery =>
-      delivery.clientMessageId === `spawn_${input.receipt.launchId}`
+    const clientMessageId = `spawn_${input.receipt.launchId}`;
+    const priorHold = registryRowsMatching(input.registry.readOnlySnapshot(), "heldDeliveries", "clientMessageId", clientMessageId).find(delivery =>
+      delivery.clientMessageId === clientMessageId
       && delivery.state === "held"
       && !!delivery.command.roleMemoryRevision
       && delivery.command.roleMemoryRevision !== input.roleMemoryRevision);
@@ -3020,7 +3022,7 @@ function processKey(identity: ProcessIdentity): string {
 /** Merge one cleanup observation into another without discarding identities. */
 export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanupEvidence,
   from: Partial<StructuredSetupCleanupEvidence>): void {
-  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld"] as const) {
+  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld", "execAckWithheld"] as const) {
     const incoming = from[field];
     if (!incoming?.length) continue;
     const known = new Set((into[field] ?? []).map(processKey));
@@ -3052,8 +3054,10 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
   }
   const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
     ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
+  const withheldExec = [...(setup?.execAckWithheld ?? []), ...(evidence.execAckWithheld ?? [])];
   mergeStructuredSetupCleanupEvidence(evidence,
-    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
+    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root))
+      && !withheldExec.some(known => known.bootEpoch === root.bootEpoch && sameRecordedProcessIdentity(known, root)))));
 }
 
 /** Replay the original owner's failure write within the foreground budget.
@@ -3742,6 +3746,12 @@ export async function spawnStructuredConversation(
         });
       });
       adoptionClaim = await claimResume();
+      if (!adoptionClaim && claimDecision.refusal === "writer-owned") {
+        // A previous setup may have finished draining since its failure.
+        // Reconcile under its original fences before retrying this claim.
+        await input.registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
+        adoptionClaim = await claimResume();
+      }
       /* Retire the exact orphan custody before retrying a refused claim.
          Terminal rows can still record a live engine (#2790); a nonterminal
          row qualifies only with a proven-dead engine. The termination ladder
@@ -3754,6 +3764,17 @@ export async function spawnStructuredConversation(
       if (!adoptionClaim?.claimOwner
         && await stopTerminalStructuredOrphan(input.registry, resumeKey, dependencies.orphanStop, claimDecision)) {
         assertResumeSurvivorsRetired();
+        adoptionClaim = await claimResume();
+      }
+      /* An earlier resume of this row by this same Viewer whose setup died
+         unstaged can leave its claim behind with no engine and no open
+         launch; nothing would ever release it while this Viewer lives. */
+      if (!adoptionClaim?.claimOwner && claimDecision.refusal === "writer-owned"
+        && await input.registry.deliveryWriteOrBusy({ label: "registry.resume-abandoned-claim" }, () => {
+          input.resumeAdmission?.beforeClaim();
+          return input.registry.releaseAbandonedResumeSetupClaim(resumeKey, processIdentity(), operationId);
+        })) {
+        console.error("[structured spawn] released an abandoned resume setup claim", { key: sessionKeyId(resumeKey), launchId: operationId });
         adoptionClaim = await claimResume();
       }
       if (!adoptionClaim?.claimOwner) {
@@ -3917,6 +3938,9 @@ export async function spawnStructuredConversation(
           setupWaiter = native;
         },
         startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
+        execAckWithheld: (roots: readonly ProcessIdentity[]) => {
+          mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { execAckWithheld: [...roots] });
+        },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
         } }
@@ -4327,7 +4351,20 @@ export async function spawnStructuredConversation(
             || error instanceof StructuredSessionMaterializationError);
         settlingUnstagedFailure = input.receipt.purpose === "launch" && hostStartRequested
           && !key && !adoptionClaim && !nativeSetupPending;
-        if (cleanupError !== null && !transcriptFailureMustSettle && !settlingUnstagedFailure) throw error;
+        if (cleanupError !== null && !transcriptFailureMustSettle && !settlingUnstagedFailure) {
+          if (!key && !nativeSetupPending && adoptionClaim && foregroundAdmissionOwner
+            && input.receipt.purpose === "resume-successor") {
+            // Terminalize this attempt without releasing a possibly live tree.
+            // Reconciliation can release only this exact writer after proof.
+            await input.registry.failStructuredSpawnOffLoop(operationId, failureReason, {
+              releaseSetupOwner: foregroundAdmissionOwner, setupCleanupEvidence,
+              resumeClaimEpoch: adoptionClaim.claimEpoch,
+              recoveryFence: (_file, receipt) => receipt.state === "starting" && !receipt.key
+                && !!receipt.admissionOwner && sameRecordedProcessIdentity(receipt.admissionOwner, foregroundAdmissionOwner),
+            });
+          }
+          throw error;
+        }
         let failedEntry: AgentRegistryEntry | null = null;
         let failedIdentity = resumeIdentity;
         if (key) {

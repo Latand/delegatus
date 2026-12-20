@@ -6,7 +6,7 @@ import type { AgentActivityFacts } from "@/lib/lifecycle/agentActivity";
 import type { OwnerReference, OwnerRole } from "@/lib/lifecycle/owners";
 import type { RuntimeSession } from "@/lib/runtime/contracts";
 import type { Pipeline } from "@/lib/pipelines/types";
-import type { RegistryFile } from "@/lib/agent/registry";
+import type { AgentRegistry, RegistryFile } from "@/lib/agent/registry";
 import { admittedRecords } from "../../../bin/self-update-supervisor.mjs";
 import { pipelineRegistryHealth } from "@/lib/pipelines/store";
 import type { RegistryRecordIssue } from "@/lib/state/registryRecords";
@@ -158,6 +158,7 @@ export type OwnerRead = <T>(reference: OwnerReference, read: () => Promise<T>) =
 export interface QuietPorts {
   /** Fresh registry custody for an operator update about to stop the Viewer. */
   launchSetupBlocker?(): string | null;
+  launchSetupPipeline?: AgentRegistry["launchSetupPipeline"];
   reconcileLaunchSetup?(deadlineAt: number): Promise<void>;
   /** Admission identities, excluding completion and controller activity. */
   admissionStarts?(): readonly string[];

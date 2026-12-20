@@ -8,6 +8,8 @@ import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type CheckoutLinkProgress, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
@@ -1065,7 +1067,9 @@ function initialRootReport(store: AttemptTempStore, options: AttemptTempSweepOpt
     rootBudgetMs: pressure || options.scheduledOnly ? ATTEMPT_TEMP_ROOT_BUDGET_MS : null,
     rootPageLimit: pressure ? null : budget,
     /** Every root the ledger holds for the operator, not only this page's. */
-    blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] } };
+    blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] },
+    /** The deletion plan recorded before this call deleted anything. */
+    plan: { pass: "attempt-temp", run: "" } };
   return { report, budget };
 }
 
@@ -1095,6 +1099,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   const { report, budget } = initialRootReport(store, options, adoption);
   const { pressure, lowSpace, capBytes } = report;
   type Outcome = typeof report.outcomes[number];
+  const plan = new DeletionPlan("attempt-temp", { mode: options.mode ?? "on", now, ...(options.cleaner ? { via: "disk-cleaner" } : {}) });
+  report.plan.run = plan.run;
   const partiallyRead = new Set<string>();
   const recordedAllocation = new Set<string>();
   const outcome = (directory: string, disposition: Outcome["disposition"], bytes: number, reason: string,
@@ -1232,6 +1238,17 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const refused = options.selection.refusal?.(owner)
           ?? { reason: "approved manifest binding or root identity changed", reasonCode: "approved_binding_changed" };
         outcome(owner.directory, "held", bytes, refused.reason, refused.reasonCode); return;
+      }
+      // The protected-path list and the recorded plan come before every proof.
+      const protectedHold = plan.hold(owner.directory);
+      if (protectedHold || !plan.allows(owner.directory)) {
+        if (!options.selection) {
+          try { store.defer(owner.directory, Math.max(owner.checkedAt, now() + EXPIRED_HOLD_RETRY_MS)); }
+          catch (error) { if (!stateDatabaseBusy(error)) throw error; }
+        }
+        if (protectedHold) outcome(owner.directory, "held", bytes, skippedProtectedReason(protectedHold), "skipped_protected");
+        else outcome(owner.directory, "held", bytes, "absent from the recorded deletion plan", "not_planned");
+        return;
       }
       if (!cleaner) store.defer(owner.directory, now() + 60_000);
       requiredExpiry = store.requiredRootExpiry(owner.directory);
@@ -1719,7 +1736,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       let beforeRemoval: number | null = null;
       if (cleaner && options.mode !== "dry-run") cleaner.journal("intent", owner.directory, bytes, cleanerProof());
       const result = await sweepStaleTempDirs({
-        roots: [{ path: path.dirname(owner.directory), via: "" }], onlyDirectories: [owner.directory],
+        roots: [{ path: path.dirname(owner.directory), via: "" }], onlyDirectories: [owner.directory], plan,
         eligible, maxAgeMs: 0, maxRemovals: 1, mode: options.mode, disposable: true, keepRefusedTrash: recoveredTrash,
         ...(cleaner?.overCap ? { idleRequiredMs: cleaner.idleMs } : {}),
         dispatchGuard: dispatchEligible,
@@ -1904,6 +1921,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   };
   if (recoveredIntent && remaining() > 0) {
     const owner = recoveredIntent;
+    plan.admit([owner.directory]);
     const window = Math.min(remaining() * (options.scheduledOnly ? 0.5 : 1), ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS);
     await withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS, () => visit(owner, "root_budget"));
   }
@@ -1911,6 +1929,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   if (options.selection) {
     // Exact input order, bounded to one page. Neither a missing row nor a
     // deferred row admits another directory from the ordinary sweep.
+    plan.admit(options.selection.directories.slice(0, 32));
     for (const directory of options.selection.directories.slice(0, 32)) {
       const owner = store.owner(directory);
       if (!owner) { outcome(directory, "held", 0, "approved root absent from registry", "registry_missing"); continue; }
@@ -1923,7 +1942,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     }
   } else if (!pressure && options.scheduledOnly) {
     let started = false;
-    for (const owner of remaining() > 0 ? store.routineDue(now(), budget) : []) {
+    const page = remaining() > 0 ? store.routineDue(now(), budget) : [];
+    plan.admit(page.map(owner => owner.directory));
+    for (const owner of page) {
       const rootWindow = scheduledRootWindow(owner);
       const window = Math.min(rootWindow, remaining());
       // Keep a root at the head of the continuation when the preceding work
@@ -1938,7 +1959,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
     }
   } else if (!pressure) {
-    for (const owner of store.due(now(), budget)) {
+    const page = store.due(now(), budget);
+    plan.admit(page.map(owner => owner.directory));
+    for (const owner of page) {
       if (remaining() <= 0) { outcome(owner.directory, "deferred", owner.bytes, "run budget exhausted; retry next tick", "tick_budget"); continue; }
       await visit(owner);
     }
@@ -1970,6 +1993,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       }
       pass.visited++;
       store.savePressurePass(pass);
+      // The pressure inventory is fixed at its start; each root enters the
+      // recorded plan as the pass reaches it.
+      plan.admit([owner.directory]);
       const rootWindow = (options.scheduledOnly && !owner.bytes) || AttemptProtectionInventory.exists(owner.directory)
         ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : attemptTempRootWindow(owner.bytes);
       const window = Math.min(rootWindow, remaining());
