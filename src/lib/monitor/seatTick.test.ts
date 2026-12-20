@@ -3003,7 +3003,8 @@ describe("waits routed to the seat", () => {
   });
 
   test("a pause reminder keeps the parked decision visible before crediting its version", () => {
-    const since = new Date(NOW - 90 * MINUTE).toISOString();
+    /* A pause with no resume condition is reminded once it is a day old. */
+    const since = new Date(NOW - 25 * 60 * MINUTE).toISOString();
     const pipeline = lane({ state: "inert", updatedAt: since, pausedBy: "other", pausedAt: since,
       pause: { reason: "awaiting operator", resumeCondition: null } });
     const own = ownLane({ settled: "needs_decision", decisionAttempt: { stageId: "build", attempt: 2 }, updatedAt: since });
