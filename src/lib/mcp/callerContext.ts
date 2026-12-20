@@ -24,6 +24,12 @@ export interface McpHttpCaller {
   nativePeer?: import("@/lib/processIdentity").ProcessIdentity;
   /** Connection identity for authenticated compatibility adapters without agent identity. */
   paginationIdentity?: string;
+  /** The team member who consented to an OAuth grant on the external MCP
+      endpoint (`src/lib/mcp/observer/http.ts`). Set only by that route after
+      it verified the bearer, the grant and the member; never by a header. The
+      call runs with that member's authority: the owner's is installation-wide,
+      another member's is held to their workspaces by `withWorkspaceMcpFence`. */
+  oauthMember?: { memberId: string; grantId: string };
 }
 
 const STORE_KEY = Symbol.for("llv.mcp.httpCaller");
