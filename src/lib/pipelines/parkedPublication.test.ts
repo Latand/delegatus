@@ -1415,16 +1415,6 @@ test.each([
     h.git("commit", "-q", "--amend", "--no-edit");
     const rewritten = h.git("rev-parse", "HEAD");
     const publish = { action: "publish", acceptedSha: rewritten } as const;
-    // A second advertised ref proves the refused object was published even
-    // though the lane delivery branch still points at its parent.
-    const archived = spawnSync("git", ["--git-dir", h.remote, "fetch", h.repo, `${refused}:refs/heads/archive`], { encoding: "utf8" });
-    expect(archived.status).toBe(0);
-    expect(await patchPipeline(h.lane.id, publish, ports)).toMatchObject({ status: 409,
-      error: "the refused commit is already reachable from an advertised remote ref" });
-    expect(h.current().lastPassedCommit).toBe(refused);
-    expect(h.current().delivery!.operation!.id).toBe(operation.id);
-    expect(spawnSync("git", ["--git-dir", h.remote, "update-ref", "-d", "refs/heads/archive"], { encoding: "utf8" }).status).toBe(0);
-    expect(spawnSync("git", ["--git-dir", h.remote, "gc", "--prune=now", "--quiet"], { encoding: "utf8" }).status).toBe(0);
     for (const state of ["running", "paused"] as const) {
       if (state === "paused") expect((await patchPipeline(h.lane.id, { action: "pause", reason: "Reviewing amend" }, ports)).error).toBeUndefined();
       expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({ status: 409, code: "STAGE_CHANGED",
@@ -1447,7 +1437,7 @@ test.each([
     if (producerReply === "blocked") expect(parked.stateDetail).toContain("The refused commit requires an amend.");
     if (!published) {
       // Older records retain only the scanner's textual notice.
-      delete operation.result!.failure!.privacyCommitContentRefused;
+      delete parked.delivery!.operation!.result!.failure!.privacyCommitContentRefused;
       savePipelines([parked]);
     }
     expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: refused }, ports)).toMatchObject({ status: 409 });
@@ -1459,6 +1449,16 @@ test.each([
     expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({
       status: 409, error: expect.stringContaining("use publish with acceptedSha"),
     });
+    // A second advertised ref proves the refused object was published even
+    // though the lane delivery branch still points at its parent.
+    const archived = spawnSync("git", ["--git-dir", h.remote, "fetch", h.repo, `${refused}:refs/heads/archive`], { encoding: "utf8" });
+    expect(archived.status).toBe(0);
+    expect(await patchPipeline(h.lane.id, publish, ports)).toMatchObject({ status: 409,
+      error: "the refused commit is already reachable from an advertised remote ref" });
+    expect(h.current().lastPassedCommit).toBe(refused);
+    expect(h.current().delivery!.operation!.id).toBe(operation.id);
+    expect(spawnSync("git", ["--git-dir", h.remote, "update-ref", "-d", "refs/heads/archive"], { encoding: "utf8" }).status).toBe(0);
+    expect(spawnSync("git", ["--git-dir", h.remote, "gc", "--prune=now", "--quiet"], { encoding: "utf8" }).status).toBe(0);
     const outsider = { kind: "agent", role: "worker", conversationId: "conversation_other" } as const;
     expect(await patchPipeline(h.lane.id, publish, { ...ports, exec: async () => { throw new Error("unauthorized Git read"); } }, outsider))
       .toMatchObject({ status: 403 });
