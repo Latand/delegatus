@@ -89,7 +89,7 @@ test("retry-stage replaces a timed-out repair on an idle resident host without r
   } finally { f.close(); }
 });
 
-test("retry-stage starts a fresh producer after a privacy repair identifies unpublished commit metadata", async () => {
+test.each(["amend", "legacy", "changed tree", "missing receipt"] as const)("retry-stage repairs unpublished commit metadata after a refused first push (%s)", async mode => {
   const f = await refusedFixture("privacy", "accepted");
   try {
     const now = Date.parse(f.h.ports.now()) + 1_000;
@@ -108,18 +108,37 @@ test("retry-stage starts a fresh producer after a privacy repair identifies unpu
     expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
     // The first push was refused. The accepted head is still local.
     expect(current().publishedCommit).toBeNull();
-    const publishedSha = f.accepted;
+    const publishedSha = await f.git(f.remote, "rev-parse", "main");
     expect(current().runs[0]!.attempts[1]!.publicationMetadataRewrite).toEqual({
       stageId: "build", attempt: 1, round: 1, publishedSha,
     });
     expect(current().cursor!.input).toContain("pre-push: privacy");
     expect(current().lastPassedCommit).toBe(f.accepted);
     await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    if (mode === "legacy") {
+      const row = current();
+      row.runs[0]!.attempts[1]!.publicationMetadataRewrite!.publishedSha = f.accepted;
+      savePipelines([row]);
+    }
+    if (mode === "changed tree") {
+      fs.writeFileSync(path.join(f.lane(), "file.txt"), "unreviewed work\n");
+      await f.git(f.lane(), "add", "file.txt");
+    }
     await f.git(f.lane(), "commit", "--amend", "-m", "corrected metadata");
     const corrected = await f.git(f.lane(), "rev-parse", "HEAD");
     expect(corrected).not.toBe(f.accepted);
+    if (mode === "missing receipt") {
+      const launch = current().runs[0]!.attempts[1]!.launchId!;
+      fs.unlinkSync(path.join(stageGitReceiptDirectory(launch), "commits", corrected));
+    }
     fs.writeFileSync(path.join(f.hooks, "pre-push"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     await f.finish(2);
+    if (mode === "changed tree" || mode === "missing receipt") {
+      expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.accepted, publishedCommit: null });
+      expect(current().stateDetail).toContain(mode === "changed tree" ? "preserve the accepted tree and parents" : "no producer creation receipt");
+      expect(await f.git(f.remote, "branch", "--list", current().branch)).toBe("");
+      return;
+    }
     expect(current(), current().stateDetail ?? "").toMatchObject({ state: "completed", lastPassedCommit: corrected, publishedCommit: corrected });
     expect(await f.git(f.remote, "rev-parse", current().delivery!.target.branch)).toBe(corrected);
     expect(await f.git(f.lane(), "show", "-s", "--format=%s", corrected)).toBe("corrected metadata");
