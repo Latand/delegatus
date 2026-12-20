@@ -2321,6 +2321,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       else sessionStorage.removeItem(draftKey(cardId));
     },
     submit: (overrideText) => submitDraft(overrideText),
+    dictationScope: draftKey(cardId),
     imageCapability: structuredSession ? structuredImageCapability ?? null : null,
     /* #1224: this composer delivers a general file by writing it to the
        conversation's inbox and naming its path, so it takes any file. */
