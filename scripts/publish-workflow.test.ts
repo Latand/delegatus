@@ -675,7 +675,7 @@ test("publish verification rejects registry integrity drift", () => {
 type PublicationJob = {
   needs?: string;
   permissions: Record<string, string>;
-  steps: { name?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> }[];
+  steps: { name?: string; uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> }[];
 };
 
 test("npm and GitHub Release independently depend only on immutable tag verification", () => {
