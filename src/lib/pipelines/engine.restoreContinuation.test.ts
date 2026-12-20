@@ -1057,6 +1057,7 @@ test("restore delivery for an open wait reuses its key after five minutes of ref
   const r = await restoredStage();
   try {
     const until = seedOpenHarnessWait(r);
+    r.setCompleted(false);
     const keys: string[] = [];
     let accepting = false;
     r.ports.firstScanCompletedAt = r.cutAt;
