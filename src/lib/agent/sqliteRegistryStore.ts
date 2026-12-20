@@ -1926,6 +1926,8 @@ export class SqliteAgentRegistryStore {
       under test, see `parseRow`). Each collection keeps only recent parses
       (`ParsedRows`); the frozen reader view owns the full hot census. */
   private rowCache = new Map<RowCollection, ParsedRows>();
+  /** Set on a prepared reader that shares its writer store's `rowCache`. */
+  private rowCacheBorrowed = false;
   private cwdIndexesPreparation: Promise<void> | null = null;
   private revisionCache: { signature: string; revision: number } | null = null;
   /** Stamped like the grant record: a complete snapshot is only ever handed
@@ -2770,7 +2772,10 @@ export class SqliteAgentRegistryStore {
       this.preserveIssuedSnapshots();
     } finally {
       this.closed = true;
-      for (const rows of this.rowCache.values()) rows.clear();
+      // A reader closed after an aborted preparation must leave the parses
+      // its writer store still shares; it only drops its own reference.
+      if (!this.rowCacheBorrowed) for (const rows of this.rowCache.values()) rows.clear();
+      this.rowCache = new Map();
       this.localRows.clear();
       this.resetNativeArtifacts();
       this.writerSnapshotCache = null;
@@ -3269,6 +3274,7 @@ export class SqliteAgentRegistryStore {
          with a cache of its own kept a second parse of every hot row next to
          the writer's, and a third while the next reader prepared. */
       reader.rowCache = this.rowCache;
+      reader.rowCacheBorrowed = true;
       // Reuse the bounded frozen-row cache across preparations. Stored values,
       // normalized receipt defaults and decided grants determine equality.
       const priorReader = this.preparedReader;
