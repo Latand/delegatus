@@ -706,7 +706,14 @@ test("npm and GitHub Release independently depend only on immutable tag verifica
     GH_TOKEN: "${{ github.token }}",
     GH_REPO: "${{ github.repository }}",
   });
-  expect(release.steps.some(step => /npm|bun install/.test(step.run ?? ""))).toBe(false);
+  // Package commands in command position; the inventory asset and run title
+  // may name npm without running it.
+  const packageCommand = /(?:^|[;&|(]|\$\()\s*(?:npm|npx|bunx|bun\s+(?:install|add|x)\b|node\s+\S*ci-install\.mjs)/m;
+  for (const command of ["npm ci", "  bun install --frozen-lockfile", "x=$(npx foo)", "node ../workflow-source/scripts/ci-install.mjs"]) {
+    expect(packageCommand.test(command), command).toBe(true);
+  }
+  expect(packageCommand.test('title="Prepare npm inventory $REV"')).toBe(false);
+  expect(release.steps.some(step => packageCommand.test(step.run ?? ""))).toBe(false);
 });
 
 test("the pre-tag inventory workflow packs and uploads the requested integrated SHA", () => {
