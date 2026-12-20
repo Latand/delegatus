@@ -69,7 +69,11 @@ describe("durable cloud attempts", () => {
       { ...reserved, phase: "failed", error: "Cloud unavailable", failures: 3, accountId: "account-a", fallbackEligible: true,
         fallback: { at: reserved.nextPollAt, reason: "Cloud unavailable" } },
       { ...reserved, ...reference, phase: "completed", result: { output: "Built", verdict: { status: "pass", findings: [] } },
-        patch: { digest: "b".repeat(64), tree: "c".repeat(40), applying: true, applied: true } }]) {
+        patch: { digest: "b".repeat(64), tree: "c".repeat(40), applying: true, applied: true } },
+      { ...reserved, ...reference, phase: "failed", error: "Cloud operation timed out", save: { failures: 2, nextAt: reserved.nextPollAt, completed: true } },
+      { ...reserved, ...reference, phase: "failed", error: "Cloud gone", save: { failures: 3, offline: 3, nextAt: reserved.nextPollAt, ended: "offline" } },
+      // Written by an earlier build of this branch; still readable.
+      { ...reserved, ...reference, phase: "polling", patch: { digest: "b".repeat(64), tree: "c".repeat(40), source: "provider-record" } }]) {
       expect(isCloudStageAttempt(JSON.parse(JSON.stringify(value)))).toBe(true);
     }
   });
@@ -78,7 +82,8 @@ describe("durable cloud attempts", () => {
       { phase: "failed" }, { polls: -1 }, { polls: 0.5 }, { headSha: "bad" }, { deadlineAt: "bad" },
       { nextPollAt: "bad" }, { taskId: "id", taskUrl: null }, { model: 3 },
       { ...reference, taskUrl: "http://example.com/task" }, { result: { verdict: "pass" } }, { fallback: { at: "bad", reason: "x" } }, { failures: 4 },
-      { patch: { digest: "bad", tree: "a".repeat(40) } }, { fallbackEligible: "yes" }, { failureConfirmed: "yes" }, { submissionUnresolved: "yes" }]) {
+      { patch: { digest: "bad", tree: "a".repeat(40) } }, { fallbackEligible: "yes" }, { failureConfirmed: "yes" }, { submissionUnresolved: "yes" },
+      { save: { failures: -1, nextAt: reserved.nextPollAt } }, { save: { failures: 1, nextAt: "bad" } }, { save: { failures: 1, nextAt: reserved.nextPollAt, ended: 3 } }, { save: { failures: 1, nextAt: reserved.nextPollAt, completed: "yes" } }, { save: { failures: 1, nextAt: reserved.nextPollAt, offline: 0 } }]) {
       expect(isCloudStageAttempt({ ...reserved, ...change })).toBe(false);
     }
   });

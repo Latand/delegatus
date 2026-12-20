@@ -131,8 +131,10 @@ that launch proof; status must match the persisted execution instance and mount.
 Each operation opens and closes its own socket and native auth client under a
 deadline. Mutating RPCs are sent once. An unanswered launch remains ambiguous;
 the pipeline refuses automatic resubmission. Diff retrieval is available behind
-the interface, with 3,072-byte chunks, canonical base64, a 16 MiB bound and a
-cloud-computed SHA-256 checked before returning any patch. It includes new,
+the interface: the container compresses the patch, which arrives in 6,000-byte
+chunks (inside the 8,192-byte command output cap) as canonical base64, with a
+16 MiB bound on the expanded patch and a cloud-computed SHA-256 checked before
+returning it. It includes new,
 unignored files with intent-to-add and reads all changes relative to the
 accepted head. It launches no follow-up model turn. Writable stages leave their
 changes uncommitted for the lane controller.
@@ -187,6 +189,7 @@ Submission and polls run in bounded controller jobs outside the lane mutation
 lease. Delays grow from two seconds to thirty seconds. A persisted thirty minute
 deadline spans restarts. Ordered input submission uses the remaining stage
 budget; jobs that poll or read results have an additional thirty second deadline.
+The diff export of a finished turn has its own limits (see below).
 The Viewer tick never sleeps waiting for cloud work. This change claims no
 performance gain. The clean accepted head must match the published branch before
 submission and completion. Internal, released or moved lanes fail. A first Cloud stage publishes the
@@ -283,38 +286,52 @@ submission reports `unknown`; a legacy failed submission without explicit
 no-work proof also remains `unknown`. The board labels a retained
 fallback as local after a Cloud failure, including the cause in the stage pane.
 
-## Collecting a finished turn after a restart (#4797)
+## Saving a finished turn's diff (#4797)
 
-The per-task hosted container does not survive a Viewer or host restart. The
-provider answers any command sent to it with `environment_offline`, while the
-thread and its turns stay readable through the account. A finished builder
-turn therefore has two ways to hand over its work:
+A Codex Cloud builder's work exists only in its hosted container until the diff
+is exported, and the container does not outlive the turn for long. The thread
+record cannot replace it: agents edit through shell commands, which the record
+holds as `commandExecution` text, and three live threads held no `fileChange`
+item among 495, 924 and 278 items. Recorded commands are never replayed.
 
-1. **The container** (unchanged, always first). `readDiff` exports every
-   changed path, including shell-made ones, from the checkout the agent used.
-2. **The thread record**, only after the provider's explicit `environment_offline`
-   refusal (`HostedEnvironmentOffline`) proves the container is gone.
-   `readRecordedChanges` lists the turn's `fileChange` items through
-   `thread/items/list` (the same persisted history `readFinalMessage` reads).
-   The app-server protocol has no read for the turn diff itself: `turn/diff/updated`
-   is a live notification and is not stored. `patchFromRecordedChanges` replays
-   the recorded add, delete, update and move entries in order over a private
-   copy of only the touched files at the accepted head, then exports one Git
-   patch. `prepareCloudPatch` still verifies it against the real head, so a
-   hunk that does not apply, an empty record or a path outside the checkout
-   refuses and leaves the lane untouched. The attempt's `cloud.patch.source`
-   reads `provider-record`.
+So the diff is saved as soon as the turn is terminal (completed, failed or
+interrupted). `saveCloudDiff` exports it, `prepareCloudPatch` verifies it against
+the accepted head, and `cloud.patch` records its digest and tree. It is written
+once per task and head. Saving applies and commits nothing.
 
-What the record cannot hold: edits the agent made through the shell (`sed -i`,
-formatters, generators, build output) are not file-change items, so a diff
-rebuilt from the record can be smaller than the container's. Review and the
-lane's checks judge the collected work as usual; the stage read names the
-source as `diffSource`.
+| How the turn's end is reached | Who saves |
+| --- | --- |
+| The running stage polls it | The stage job, before it reads the final message, so a refusal there cannot lose the diff |
+| The stage wait limit passed, the lane is parked for any reason, or it is paused | The held-task watcher, on each controller visit to the lane |
+| Delegatus restarted | Either of the above, from the durable receipt and `cloud.save` |
 
-`readFinalMessage` reads the message from the same record. Its one container
-use is the head check; on an offline container it is skipped and the result
-says `containerUnreachable`. A retry that already holds `cloud.result` does not
-read the message again.
+The watcher serves only the current attempt of a `paused` or `needs_decision`
+lane that still owns its task: not closed, not hidden, not abandoned, with its
+account still in the project pool. It watches until 24 hours after the stage
+wait limit.
+
+**Time limits.** The export's duration grows with the patch: a measured live
+export of 132 KB took 31 s, 28 s of it in 44 sequential reads of 3,072 bytes.
+Compression and larger chunks reduce the reads. Each step (the setup, then every
+chunk) has 3 minutes and the deadline restarts when a chunk arrives; one export
+has a 60 minute ceiling; a container command has 2 minutes.
+
+**Failures.** `cloud.save` keeps the failure count, the next time due, whether
+the turn is known to have completed and, once watching stops, why. An outage or a
+timeout is retried with backoff up to 5 minutes. While a completed turn's export
+is outstanding the lane stays `running` past the stage wait limit, and its state
+detail says so. Watching stops after five consecutive `environment_offline`
+refusals, or five refusals that are not outages. The lane then parks with a refusal that
+names the task.
+
+**Collecting.** `retry-stage` or `resume` uses a saved diff without touching the
+container. `readFinalMessage` reads the thread record; its one container use is
+the head check, which an offline container skips. Applying keeps its existing
+guards. The stage read reports `diffSaved` for a saved, unapplied diff.
+
+A turn whose submission was interrupted before a task id was recorded cannot be
+observed, and Claude Cloud keeps its own export in the session transcript; the
+watcher does not apply to it.
 
 ### Leaving cloud custody
 

@@ -1,173 +1,333 @@
-import { expect, test, loadPipelines, patchPipeline, realProvisioningRepo, fs, path } from "./engine.fixture";
+import { expect, test, patchPipeline, realProvisioningRepo, fs, path } from "./engine.fixture";
+import { spawnSync } from "node:child_process";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
-import { HostedCloudError, HostedEnvironmentOffline } from "./cloudHostedErrors";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
-import type { RecordedFileChange } from "./cloudStage";
-import { create, stage, pass, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
+import { CLOUD_SAVE_WINDOW_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { CONTAINER_TASK, hostedContainer, type ContainerState } from "./fixtures/cloudContainer";
+import { create, stage, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
 
-// #4797: Codex Cloud work that finished before a restart is collected from the
-// provider's record, and a stage moved off the runtime stops polling its task.
+// #4797: a finished Codex Cloud turn keeps its diff, whether or not the lane is
+// still waiting for it. The container edits through the shell only.
 const builder = { ...stage, id: "build", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}}" };
-const recorded: RecordedFileChange[] = [
-  { path: "existing.txt", kind: "update", diff: "@@ -1 +1 @@\n-before\n+after\n" },
-  { path: "new.txt", kind: "add", diff: "created\n" },
-];
-const timedOut = () => new HostedCloudError("Codex Cloud operation timed out", "unavailable");
 
-/** A real lane whose cloud builder finished; `readDiff` fails as `diff` says. */
-async function builderLane(diff: () => Promise<string>, changes?: () => Promise<RecordedFileChange[]>) {
+/** A real lane whose cloud builder was submitted to a real container checkout. */
+async function builderLane(initial: Partial<ContainerState> = {}, edit?: string) {
   const native = await realProvisioningRepo("cloud-collect");
   const { repo, root, git, realExec } = native;
   fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
   await git(repo, "add", "."); await git(repo, "commit", "-m", "base");
-  const origin = path.join(root, "origin.git");
+  const origin = path.join(root, "origin.git"), checkout = path.join(root, "container");
   await git(root, "init", "--bare", "--initial-branch=main", origin);
   await git(repo, "remote", "add", "origin", origin); await git(repo, "push", "origin", "main");
-  const { h, submits, reads } = await fixture();
+  const { h, submits } = await fixture();
   h.ports.exec = realExec;
   const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
   await create(h.ports, [builder] as never, { publication: "remote-branch", repoDir: repo });
   setCodexCloudEnvironmentId(lane().project, "env-fixture");
-  const calls = { finalMessage: 0, diff: 0, recorded: 0 };
-  const client = h.ports.cloudClient!;
-  client.readFinalMessage = async () => { calls.finalMessage++; return { message: pass, model: "gpt-6.1-sol" }; };
-  client.readDiff = async () => { calls.diff++; return diff(); };
-  if (changes) client.readRecordedChanges = async () => { calls.recorded++; return changes(); };
-  await submitted(h);
-  return { ...native, h, submits, reads, calls, client, cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(root, { recursive: true, force: true }); } };
+  const container = hostedContainer(checkout, initial, edit);
+  Object.assign(h.ports.cloudClient!, container.reads, { submit: async (input: (typeof submits)[number]) => {
+    submits.push(input);
+    await git(root, "clone", "-q", origin, checkout);
+    await git(checkout, "checkout", "-q", input.headSha);
+    container.agentEdits();
+    return container.receipt;
+  } });
+  await submitted(h, CONTAINER_TASK);
+  return { ...native, h, submits, container, checkout,
+    cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(root, { recursive: true, force: true }); } };
 }
-async function untilParked(h: Awaited<ReturnType<typeof builderLane>>["h"]) {
-  for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) { await step(h); h.advanceWallClock(5_000); }
+type Lane = Awaited<ReturnType<typeof builderLane>>;
+const stepAfter = async (f: Lane, milliseconds: number) => { f.h.advanceWallClock(milliseconds); await step(f.h); };
+async function untilParked(f: Lane) {
+  for (let i = 0; i < 20 && lane().state !== "needs_decision"; i++) await stepAfter(f, 5_000);
   expect(lane().state).toBe("needs_decision");
 }
-const finish = async (h: Awaited<ReturnType<typeof builderLane>>["h"]) => { for (let i = 0; i < 10 && lane().state === "running"; i++) await step(h); };
+const finish = async (f: Lane) => { for (let i = 0; i < 10 && lane().state === "running"; i++) await stepAfter(f, 5_000); };
+const act = async (f: Lane, request: Parameters<typeof patchPipeline>[1]) =>
+  expect((await patchPipeline(lane().id, request, f.h.ports)).error).toBeUndefined();
 
-test("a finished turn whose hosted container is offline is collected from the provider record and committed", async () => {
-  const f = await builderLane(async () => { throw new HostedEnvironmentOffline(); }, async () => recorded);
-  try {
-    await finish(f.h);
-    expect({ state: lane().state, detail: lane().stateDetail, error: attempt().error }).toMatchObject({ state: "completed" });
-    expect(f.calls).toEqual({ finalMessage: 1, diff: 1, recorded: 1 });
-    expect(attempt().cloud?.patch).toMatchObject({ applied: true, source: "provider-record" });
-    expect(await f.git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("after");
-    expect(await f.git(lane().worktreeDir, "show", "HEAD:new.txt")).toBe("created");
-    expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
-    expect(f.h.spawnInputs).toHaveLength(0);
-    expect(f.submits).toHaveLength(1);
-  } finally { await f.cleanup(); }
-}, 60_000);
+/** Saved, verified and not applied: the lane worktree and head are untouched. */
+async function expectSavedOnly(f: Lane) {
+  const patch = attempt().cloud!.patch!;
+  expect(patch).toMatchObject({ digest: expect.any(String), tree: expect.any(String) });
+  expect(patch.applied).toBeUndefined();
+  expect(patch.applying).toBeUndefined();
+  expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+  expect(await f.git(lane().worktreeDir, "rev-parse", "HEAD")).toBe(lane().lastPassedCommit);
+  expect(f.submits).toHaveLength(1);
+}
+async function expectCommitted(f: Lane) {
+  expect({ state: lane().state, error: attempt().error }).toMatchObject({ state: "completed" });
+  expect(attempt().cloud?.patch).toMatchObject({ applied: true });
+  expect(await f.git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("after");
+  expect(await f.git(lane().worktreeDir, "show", "HEAD:new.txt")).toBe("created");
+  expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+  expect(f.submits).toHaveLength(1);
+}
 
-test("work that finished before a restart is collected by retry-stage without reading the container again", async () => {
-  const f = await builderLane(async () => { throw timedOut(); }, async () => recorded);
+test("a turn that ends after the stage wait limit is saved by the parked lane and collected without its container", async () => {
+  const f = await builderLane({ status: "inProgress" });
   try {
-    // Before the restart the diff read timed out: the result is held, no patch.
-    await untilParked(f.h);
-    expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: expect.any(String), result: { verdict: { status: "pass" } } });
-    expect(attempt().cloud?.patch).toBeUndefined();
-    // After it the container is offline, and the final message must not be read again.
-    const before = f.calls.finalMessage;
-    f.client.readFinalMessage = async () => { throw new HostedEnvironmentOffline(); };
-    f.client.readDiff = async () => { throw new HostedEnvironmentOffline(); };
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-    await finish(f.h);
-    expect({ state: lane().state, error: attempt().error }).toMatchObject({ state: "completed" });
-    expect(before).toBeGreaterThan(0);
+    await stepAfter(f, CLOUD_STAGE_TIMEOUT_MS);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain("remote execution is unresolved");
+    // Still running: watched, nothing exported.
+    await stepAfter(f, 0);
+    expect(f.container.calls.exports).toBe(0);
+    expect(attempt().cloud?.save).toMatchObject({ failures: 0, nextAt: expect.any(String) });
+    f.container.state.status = "completed";
+    await stepAfter(f, 30_000);
+    expect(lane().state).toBe("needs_decision");
+    await expectSavedOnly(f);
+    expect(attempt().cloud?.save).toBeUndefined();
+    const polls = f.container.calls.polls;
+    await stepAfter(f, 60_000);
+    expect(f.container.calls).toMatchObject({ exports: 1, polls });
+    expect(pipelineStageRead(lane(), "build").attempt).toMatchObject({ diffSaved: true });
+
+    f.container.state.offline = true;
+    await act(f, { action: "retry-stage" });
+    await finish(f);
+    await expectCommitted(f);
+    expect(f.container.calls.exports).toBe(1);
     expect(attempt().n).toBe(1);
-    expect(attempt().cloud?.patch).toMatchObject({ applied: true, source: "provider-record" });
-    expect(await f.git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("after");
-    expect(f.submits).toHaveLength(1);
   } finally { await f.cleanup(); }
-}, 60_000);
+}, 120_000);
+
+test("a diff over 2 MB is exported, verified and committed", async () => {
+  // Varied text, so that compression still leaves many reads.
+  const f = await builderLane({}, `python3 -c 'import hashlib,base64; open("large.txt","w").write("".join(base64.b64encode(hashlib.sha256(str(i).encode()).digest()).decode()+chr(10) for i in range(50000)))' && printf 'after\\n' > existing.txt && printf 'created\\n' > new.txt`);
+  try {
+    await finish(f);
+    await expectCommitted(f);
+    expect(fs.statSync(path.join(lane().worktreeDir, "large.txt")).size).toBe(50_000 * 45);
+    expect(f.container.calls.exports).toBe(1);
+    expect(f.container.calls.commands).toBeGreaterThan(200);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a paused lane saves the finished turn without advancing and applies it on resume", async () => {
+  const f = await builderLane({ status: "inProgress" });
+  try {
+    await act(f, { action: "pause" });
+    f.container.state.status = "completed";
+    await stepAfter(f, 5_000);
+    expect(lane().state).toBe("paused");
+    await expectSavedOnly(f);
+    expect(attempt().cloud).toMatchObject({ phase: "polling" });
+    expect(attempt().verdict ?? null).toBeNull();
+
+    f.container.state.offline = true;
+    await act(f, { action: "resume" });
+    await finish(f);
+    await expectCommitted(f);
+    expect(f.container.calls.exports).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a pause that lands during the export keeps the diff and leaves the lane paused", async () => {
+  const f = await builderLane();
+  try {
+    f.container.state.duringExport = async () => { await act(f, { action: "pause" }); };
+    await stepAfter(f, 5_000);
+    expect(lane().state).toBe("paused");
+    await expectSavedOnly(f);
+    await stepAfter(f, 60_000);
+    expect(f.container.calls.exports).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test.each(["failed", "interrupted"] as const)("a %s turn keeps its diff and applies nothing", async status => {
+  const f = await builderLane({ status });
+  try {
+    await untilParked(f);
+    expect(attempt().cloud).toMatchObject({ phase: "failed", failureConfirmed: true });
+    await expectSavedOnly(f);
+    expect(f.container.calls.exports).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a needs_decision verdict keeps the saved diff", async () => {
+  const f = await builderLane({ message: 'Choose.\n\n```json\n{"status":"needs_decision","findings":[]}\n```' });
+  try {
+    await untilParked(f);
+    expect(attempt().cloud).toMatchObject({ phase: "completed", result: { verdict: { status: "needs_decision" } }, patch: { digest: expect.any(String) } });
+    expect(f.container.calls.exports).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
 
 test.each([
-  ["no recorded changes", async () => [], "recorded no file changes"],
-  ["a hunk that no longer matches the head", async () => [{ path: "existing.txt", kind: "update", diff: "@@ -1 +1 @@\n-other\n+after\n" }], "do not apply to the accepted head"],
-  ["an unreadable record", async () => { throw new HostedCloudError("Codex Cloud thread identity mismatch", "invalid"); }, "thread identity mismatch"],
-] as const)("an offline container with %s parks the lane and changes nothing", async (_name, changes, message) => {
-  const f = await builderLane(async () => { throw new HostedEnvironmentOffline(); }, changes as never);
+  ["a final message without a verdict", { message: "I stopped here." }],
+  ["a thread record that cannot be read", { dropItems: true }],
+])("%s does not lose the diff", async (_name, initial) => {
+  const f = await builderLane(initial);
   try {
-    await untilParked(f.h);
-    expect(attempt().error).toContain(message);
+    await untilParked(f);
+    await expectSavedOnly(f);
+    expect(f.container.calls.exports).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a container gone before anything was saved refuses plainly, names the task and stops watching", async () => {
+  const f = await builderLane({ offline: true });
+  try {
+    await untilParked(f);
+    const refusal = `Codex Cloud task ${CONTAINER_TASK}: no diff of the finished turn was saved and its hosted container is offline, so its changes cannot be collected`;
+    expect(attempt().error).toContain(refusal);
     expect(attempt().cloud?.patch).toBeUndefined();
-    expect(attempt().cloud?.result).toMatchObject({ verdict: { status: "pass" } });
+    expect(attempt().cloud?.save).toMatchObject({ offline: 5, ended: expect.stringContaining(refusal) });
+    expect(f.container.calls.exports).toBe(5);
+    const commands = f.container.calls.commands;
+    await stepAfter(f, 600_000);
+    expect(f.container.calls.commands).toBe(commands);
+    // An explicit collect answers with the same refusal.
+    await act(f, { action: "retry-stage" });
+    await untilParked(f);
+    expect(attempt().error).toContain(refusal);
     expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
     expect(await f.git(lane().worktreeDir, "rev-parse", "HEAD")).toBe(lane().lastPassedCommit);
+    expect(f.submits).toHaveLength(1);
     expect(f.h.spawnInputs).toHaveLength(0);
   } finally { await f.cleanup(); }
-}, 60_000);
+}, 120_000);
 
 test.each([
-  ["an unavailable container", () => new HostedCloudError("Codex Cloud transport failed", "unavailable")],
-  ["an unproven registry refusal", () => new HostedCloudError("Codex Cloud environment registry connect returned 409 Conflict", "cloud-limit", true)],
-])("%s never falls back to the provider record", async (_name, error) => {
-  const f = await builderLane(async () => { throw error(); }, async () => recorded);
+  ["the transport drops it", (state: ContainerState, on: boolean) => { state.dropCommands = on; }],
+  ["the container's own command deadline cuts it", (state: ContainerState, on: boolean) => { state.timeoutCommands = on; }],
+])("a finished turn whose export fails because %s keeps the lane running and is saved once", async (_name, outage) => {
+  const f = await builderLane();
   try {
-    await untilParked(f.h);
-    expect(f.calls.recorded).toBe(0);
-    expect(attempt().cloud?.patch).toBeUndefined();
-    expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+    outage(f.container.state, true);
+    for (let i = 0; i < 6; i++) await stepAfter(f, 600_000);
+    // Six failed exports in: the turn did not fail, so the lane is not parked.
+    expect(lane().state).toBe("running");
+    expect(attempt().cloud).toMatchObject({ phase: "polling", result: { verdict: { status: "pass" } }, save: { completed: true } });
+    expect(attempt().cloud!.save!.failures).toBeGreaterThanOrEqual(5);
+    expect(attempt().cloud?.save?.ended).toBeUndefined();
+    expect(attempt().error).toBeNull();
+    expect(lane().stateDetail).toContain("Codex Cloud turn finished; saving its diff");
+    // Nothing is asked of the provider before the backoff elapses.
+    const commands = f.container.calls.commands;
+    await stepAfter(f, 1_000);
+    expect(f.container.calls.commands).toBe(commands);
+    // Well past the stage wait limit, the export succeeds and the stage completes on its own.
+    outage(f.container.state, false);
+    await stepAfter(f, 2 * CLOUD_STAGE_TIMEOUT_MS);
+    await finish(f);
+    await expectCommitted(f);
+    expect(lane().stateDetail ?? "").not.toContain("saving its diff");
   } finally { await f.cleanup(); }
-}, 60_000);
+}, 120_000);
 
-test("a transport without a record read keeps the offline refusal", async () => {
-  const f = await builderLane(async () => { throw new HostedEnvironmentOffline(); });
+test("an export outage that outlasts the window parks with the task named", async () => {
+  const f = await builderLane({ dropCommands: true });
   try {
-    await untilParked(f.h);
-    expect(attempt().error).toContain("environment_offline");
+    await stepAfter(f, 5_000); await stepAfter(f, 5_000);
+    expect(lane().state).toBe("running");
+    await stepAfter(f, CLOUD_SAVE_WINDOW_MS + 2 * CLOUD_STAGE_TIMEOUT_MS);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain(`Codex Cloud task ${CONTAINER_TASK}: no diff of the finished turn was saved`);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+/** One controller pass in a new process, as after a Delegatus restart. */
+function restarted(f: Lane, offline: boolean) {
+  const probe = path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts");
+  const child = spawnSync(process.execPath, [probe, lane().id, "held-container", f.h.ports.now(), f.checkout, offline ? "offline" : "online"],
+    { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
+  expect({ status: child.status, error: child.stderr }).toMatchObject({ status: 0 });
+  return JSON.parse(child.stdout) as { state: string; exports: number };
+}
+
+test("a restart after the wait limit still saves the finished turn", async () => {
+  const f = await builderLane({ status: "inProgress" });
+  try {
+    f.h.advanceWallClock(10 * CLOUD_STAGE_TIMEOUT_MS);
+    expect(restarted(f, false)).toEqual({ state: "needs_decision", exports: 1 });
+    await expectSavedOnly(f);
+    expect(restarted(f, false)).toEqual({ state: "needs_decision", exports: 0 });
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("the offline give-up count survives restarts", async () => {
+  const f = await builderLane({ status: "inProgress" });
+  try {
+    f.h.advanceWallClock(10 * CLOUD_STAGE_TIMEOUT_MS);
+    for (const failures of [1, 2, 3, 4, 5]) {
+      expect(restarted(f, true)).toEqual({ state: "needs_decision", exports: 1 });
+      expect(attempt().cloud?.save).toMatchObject({ failures, offline: failures });
+      f.h.advanceWallClock(600_000);
+    }
+    expect(attempt().cloud?.save?.ended).toContain(CONTAINER_TASK);
+    expect(restarted(f, true)).toEqual({ state: "needs_decision", exports: 0 });
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("timeouts before an offline refusal do not count towards giving up", async () => {
+  const f = await builderLane({ timeoutCommands: true });
+  try {
+    for (let i = 0; i < 5; i++) await stepAfter(f, 600_000);
+    expect(attempt().cloud!.save!.failures).toBeGreaterThanOrEqual(5);
+    f.container.state.offline = true;
+    await stepAfter(f, 600_000);
+    expect(attempt().cloud?.save).toMatchObject({ offline: 1 });
+    expect(attempt().cloud?.save?.ended).toBeUndefined();
+    expect(lane().state).toBe("running");
+    f.container.state.offline = false; f.container.state.timeoutCommands = false;
+    await stepAfter(f, 600_000);
+    await finish(f);
+    await expectCommitted(f);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test.each([
+  ["a lane past the observation window", async (f: Lane) => { f.h.advanceWallClock(CLOUD_SAVE_WINDOW_MS); }],
+  ["an account that left the project", async (f: Lane) => { f.h.ports.allowedAccountIds = () => []; }],
+  ["a closed lane", async (f: Lane) => { await act(f, { action: "close" }); }],
+] as const)("%s is not polled", async (_name, change) => {
+  const f = await builderLane({ status: "inProgress" });
+  try {
+    await stepAfter(f, CLOUD_STAGE_TIMEOUT_MS);
+    expect(lane().state).toBe("needs_decision");
+    await change(f);
+    f.container.state.status = "completed";
+    const polls = f.container.calls.polls;
+    await stepAfter(f, 60_000); await stepAfter(f, 60_000);
+    expect(f.container.calls).toMatchObject({ exports: 0, polls });
     expect(attempt().cloud?.patch).toBeUndefined();
   } finally { await f.cleanup(); }
-}, 60_000);
+}, 120_000);
 
-test("override-stage to local then retry-stage abandons the finished cloud task and starts attempt 2 locally", async () => {
-  const f = await builderLane(async () => { throw timedOut(); }, async () => recorded);
+test("override-stage to local then retry-stage abandons the cloud task and starts attempt 2 locally", async () => {
+  const f = await builderLane({ offline: true });
   try {
-    await untilParked(f.h);
-    const task = attempt().cloud!.taskId, polls = f.reads.length;
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, f.h.ports)).error).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-    await step(f.h); await step(f.h);
+    await untilParked(f);
+    await act(f, { action: "override-stage", stageId: "build", runtime: "local" });
+    await act(f, { action: "retry-stage" });
+    f.container.state.offline = false;
+    const calls = { ...f.container.calls };
+    await stepAfter(f, 600_000); await stepAfter(f, 600_000);
     const [first, second] = lane().runs[0]!.attempts;
     expect(second?.n).toBe(2);
     expect(second?.definition?.runtime).toBe("local");
     expect(second?.cloud).toBeUndefined();
     expect(f.h.spawnInputs).toHaveLength(1);
     // The old task is recorded, kept and never read again.
-    expect(first!.cloud).toMatchObject({ taskId: task, submissionAbandoned: { reason: expect.stringContaining(task!) } });
+    expect(first!.cloud).toMatchObject({ taskId: CONTAINER_TASK, submissionAbandoned: { reason: expect.stringContaining(CONTAINER_TASK) } });
     expect(first!.cloud?.patch).toBeUndefined();
-    expect(f.reads).toHaveLength(polls);
-    expect(f.calls.recorded).toBe(0);
+    expect(f.container.calls).toEqual(calls);
     expect(f.submits).toHaveLength(1);
   } finally { await f.cleanup(); }
-}, 60_000);
-
-test("retry-stage without an override keeps collecting from the original task", async () => {
-  const f = await builderLane(async () => { throw timedOut(); }, async () => recorded);
-  try {
-    await untilParked(f.h);
-    const task = attempt().cloud!.taskId;
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-    await step(f.h);
-    expect(attempt().n).toBe(1);
-    expect(attempt().cloud).toMatchObject({ taskId: task });
-    expect(attempt().cloud?.submissionAbandoned).toBeUndefined();
-    expect(f.h.spawnInputs).toHaveLength(0);
-  } finally { await f.cleanup(); }
-}, 60_000);
+}, 120_000);
 
 test("the stage-scoped read returns the held cloud result and summary before the attempt settles", async () => {
-  const f = await builderLane(async () => { throw timedOut(); }, async () => recorded);
+  const f = await builderLane({ offline: true });
   try {
-    await untilParked(f.h);
+    await untilParked(f);
     expect(attempt().verdict ?? null).toBeNull();
     const read = pipelineStageRead(lane(), "build");
     expect(read.attempt).toMatchObject({ n: 1, state: "failed", verdict: null, summary: expect.stringContaining("All checked."), result: expect.stringContaining("All checked.") });
-    expect(read.attempt).not.toHaveProperty("diffSource");
-    // A finished collection names where its diff came from.
-    f.client.readDiff = async () => { throw new HostedEnvironmentOffline(); };
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-    for (let i = 0; i < 3 && !attempt().cloud?.patch; i++) await step(f.h);
-    expect(pipelineStageRead(lane(), "build").attempt).toMatchObject({ diffSource: "provider-record" });
-    expect(loadPipelines()).toHaveLength(1);
+    expect(read.attempt).not.toHaveProperty("diffSaved");
   } finally { await f.cleanup(); }
-}, 60_000);
+}, 120_000);

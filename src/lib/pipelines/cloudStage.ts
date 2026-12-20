@@ -7,6 +7,20 @@ export const CLOUD_POLL_BASE_MS = 2_000;
 export const CLOUD_POLL_MAX_MS = 30_000;
 /** A Claude session also exports its diff turn by turn, so a writer gets longer. */
 export const CLOUD_WRITER_STAGE_TIMEOUT_MS = 90 * 60_000;
+/** A finished turn's diff travels in small sequential container reads, so its
+ * time grows with its size (#4797). This bounds each step of the export — the
+ * setup, then every chunk — and restarts after each chunk that arrives. */
+export const CLOUD_SAVE_STEP_MS = 3 * 60_000;
+/** Ceiling on one whole export. The largest accepted diff, uncompressible, is
+ * under 2,800 chunks; at the 0.63 s measured per chunk that is half an hour. */
+export const CLOUD_SAVE_MAX_MS = 60 * 60_000;
+/** One command of that export; a large checkout's diff outlasts the 15 seconds of an ordinary command. */
+export const CLOUD_SAVE_COMMAND_MS = 2 * 60_000;
+/** How long after the stage wait limit a held task is still watched for its diff. */
+export const CLOUD_SAVE_WINDOW_MS = 24 * 60 * 60_000;
+export const CLOUD_SAVE_RETRY_MAX_MS = 5 * 60_000;
+/** Consecutive `environment_offline` refusals that prove the container is gone; a slow one gets these tries. */
+export const CLOUD_SAVE_OFFLINE_LIMIT = 5;
 
 export type CloudRuntime = Exclude<PipelineStageRuntime, "local">;
 export function isCloudRuntime(value: unknown): value is CloudRuntime { return value === "codex-cloud" || value === "claude-cloud"; }
@@ -96,9 +110,13 @@ export type CloudStageAttempt = {
   /** Only a terminal failed observation releases custody of a known task. */
   failureConfirmed?: boolean;
   fallback?: { at: string; reason: string };
-  /** `source` is absent for a diff the hosted container exported; `provider-record`
-   * marks one rebuilt from the provider's recorded file changes (#4797). */
-  patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean; source?: "provider-record" };
+  /** The finished turn's diff, verified against `headSha` and written once per task. */
+  patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean };
+  /** Saving that diff, kept apart from the stage's own polling so a pause or a park
+   * does not lose it. `completed` records that the turn finished, so only the
+   * export is outstanding; `offline` counts consecutive offline refusals; `ended`
+   * names why watching stopped without a diff. */
+  save?: { failures: number; nextAt: string; completed?: true; offline?: number; ended?: string };
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
 
@@ -129,10 +147,8 @@ export interface CloudStageClient {
   /** Read the original Claude identity and continue its receipt journal; never creates a session. */
   recoverSubmission?(input: CloudStageSubmitInput): Promise<CloudSubmissionRecovery>;
   poll(input: CloudTaskAccess): Promise<CloudTaskObservation>;
-  /** `containerUnreachable` marks a message read from the provider's thread record
-   * while the task's hosted container was provably offline: the container's own
-   * head check could not run. */
-  readFinalMessage(input: CloudTaskAccess): Promise<{ message: string; model: string; containerUnreachable?: true }>;
+  /** Read from the thread record; it answers after the hosted container is gone. */
+  readFinalMessage(input: CloudTaskAccess): Promise<{ message: string; model: string }>;
   /** Catalog read under this account's subscription, before any work is submitted. */
   hasEnvironment(input: { account: AccountContext; environmentId: string; signal: AbortSignal; assertCurrent: () => void }): Promise<boolean>;
   /** Queue account preparation before execution-capacity selection. Starts no session. */
@@ -140,14 +156,7 @@ export interface CloudStageClient {
   prepareEnvironment?(input: import("@/lib/projects/codexCloudEnvironments").PrepareCloudEnvironmentInput): Promise<import("@/lib/projects/codexCloudEnvironments").CloudEnvironmentPreparation>;
   /** Read-only stages never request/apply a diff. */
   readDiff(input: CloudTaskAccess): Promise<string>;
-  /** The file changes the provider recorded on a finished turn, read through the
-   * account without the task's hosted container. Covers only edits the agent
-   * made through its patch tool; the controller rebuilds a diff from them. */
-  readRecordedChanges?(input: CloudTaskAccess): Promise<RecordedFileChange[]>;
 }
-
-/** One recorded file change, its path relative to the cloud checkout root. */
-export type RecordedFileChange = { path: string; kind: "add" | "delete" | "update"; movePath?: string; diff: string };
 
 export function validCloudThreadReference(value: unknown): value is CloudThreadReference {
   const row = record(value);
@@ -206,8 +215,12 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
     && (row.patch === undefined || /^[a-f0-9]{64}$/.test(String(record(row.patch).digest))
       && /^[a-f0-9]{40}$/.test(String(record(row.patch).tree))
       && (record(row.patch).applied === undefined || typeof record(row.patch).applied === "boolean")
-      && (record(row.patch).applying === undefined || typeof record(row.patch).applying === "boolean")
-      && (record(row.patch).source === undefined || record(row.patch).source === "provider-record"))
+      && (record(row.patch).applying === undefined || typeof record(row.patch).applying === "boolean"))
+    && (row.save === undefined || Number.isSafeInteger(record(row.save).failures) && Number(record(row.save).failures) >= 0
+      && Number.isFinite(Date.parse(String(record(row.save).nextAt)))
+      && (record(row.save).completed === undefined || record(row.save).completed === true)
+      && (record(row.save).offline === undefined || Number.isSafeInteger(record(row.save).offline) && Number(record(row.save).offline) > 0)
+      && (record(row.save).ended === undefined || typeof record(row.save).ended === "string"))
     && (row.result === undefined || typeof result.output === "string"
       && (typeof result.failureReason === "string" || stageVerdictFrom(result.verdict) !== null))
     && (!["polling", "completed"].includes(String(row.phase)) || typeof row.taskId === "string")
@@ -256,6 +269,15 @@ export function cloudTransportError(client: CloudStageClient | undefined, model:
   if (!client) return `${label} transport is not configured; a verified current-cloud transport is required`;
   if (!client.supportsModel(model, reasoningEffort)) return `${label} transport cannot honour the explicit stage model and reasoning effort`;
   return null;
+}
+
+/** A finished turn whose diff is still being exported waits for the export, not the stage. */
+export function cloudWaitLimit(cloud: CloudStageAttempt): number {
+  return Date.parse(cloud.deadlineAt) + (cloud.save?.completed && !cloud.patch ? CLOUD_SAVE_WINDOW_MS : 0);
+}
+
+export function cloudSaveDelay(failures: number): number {
+  return Math.min(CLOUD_SAVE_RETRY_MAX_MS, CLOUD_POLL_BASE_MS * 2 ** Math.min(Math.max(0, failures - 1), 8));
 }
 
 /** Count and due time are durable, so a Viewer restart cannot reset the backoff. */

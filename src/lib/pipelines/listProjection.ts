@@ -240,7 +240,7 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
     summary: clampChars(attempt.report ? attempt.report.summary : output, summaryLimit),
     result: result !== null && result.length > 160 ? clampChars(result, 159) : result,
     ...(held ? { resultUnsettled: true as const } : {}),
-    ...(cloud.patch?.source ? { diffSource: cloud.patch.source } : {}),
+    ...(cloud.patch && !cloud.patch.applied ? { diffSaved: true as const } : {}),
     ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,
