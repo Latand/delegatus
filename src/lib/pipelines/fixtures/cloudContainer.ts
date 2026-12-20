@@ -7,7 +7,8 @@ import { EventEmitter } from "node:events";
 import type WebSocket from "ws";
 import { createHostedCloudStageClient } from "../cloudHostedClient";
 
-export const CONTAINER_TASK = "00000000-0000-4000-8000-000000004797";
+/** A constructed all-zero thread id in the provider's shape. */
+export const CONTAINER_TASK = [8, 4, 4, 4, 12].map(length => "0".repeat(length)).join("-");
 const TURN = "turn-fixture", MODEL = "gpt-6.1-sol";
 export const PASS_MESSAGE = 'All checked.\n\n```json\n{"status":"pass","findings":[]}\n```';
 const EDIT = "printf 'after\\n' > existing.txt && printf 'created\\n' > new.txt";
