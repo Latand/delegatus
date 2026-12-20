@@ -797,6 +797,16 @@ processTest("between-test errors match across private roots without hiding a cha
   expect(compareTests(old, run("GHIJKL", "different")).introduced).toHaveLength(1);
 });
 
+test("engine fixtures waiting on child tests reserve runners alongside their parent", () => {
+  const children = ["cloud.deadline", "launchLease", "mechanicalRecovery", "mechanicalRecovery.launch",
+    "mechanicalRecovery.authority", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  const mixed = [...children, "src/lib/pipelines/engine.settlement.test.ts"];
+  expect(comparisonFileWorkers(children, 4)).toBe(1);
+  expect(comparisonFileWorkers(mixed, 4)).toBe(2);
+  expect(comparisonFileWorkers(mixed, 4, true)).toBe(1);
+});
+
 test("gate harness selections limit nested workers while ordinary head and baseline files retain their parallelism", () => {
   const regular = Array.from({ length: 12 }, (_, n) => "src/example" + n + ".test.ts");
   const nested = ["scripts/local-gate-tests.baseline.test.ts", "scripts/local-gate.binding.test.ts", "scripts/privacy-commit-input.test.ts"];
