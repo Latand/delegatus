@@ -737,6 +737,14 @@ for (const timing of ["before execution", "during Git verification", "after fina
       let work: Promise<void> | undefined;
       try {
         terminalBudgetPark(h);
+        // The last fix has already reached the remote. Its terminal review
+        // refreshes the existing pull request without another push.
+        h.git("push", "origin", `HEAD:${h.lane.delivery!.target.branch}`);
+        h.lane.publishedCommit = h.head;
+        h.lane.delivery!.target.pr = 17;
+        const publication = h.lane.delivery!.operation = { id: "published-fix", epoch: 1, sha: h.head,
+          state: "settled", passedStage: true, requestKey: "pass:build:1",
+          result: { ok: true, remote: "published", sha: h.head } };
         const review = h.lane.runs[1]!.attempts[0]!;
         review.state = "needs_decision"; review.verdict = null; review.completedAt = null;
         review.conversationId = "conversation_fixture_review";
@@ -753,10 +761,21 @@ for (const timing of ["before execution", "during Git verification", "after fina
         delete h.lane.reviewPending;
         h.lane.stateDetail = review.error;
         savePipelines([h.lane]);
+        let body = "";
         const ports = { ...h.ports, remoteActionSupported: () => true, pathForConversation: () => null,
+          exec: async (...args: Parameters<typeof realExec>) => {
+            const [command, argv] = args;
+            if (command === "gh" && argv[0] === "api" && argv[2] === "PATCH") {
+              body = fs.readFileSync(argv.at(-1)!.slice("body=@".length), "utf8");
+              return { code: 0, stdout: "", stderr: "" };
+            }
+            const result = await h.ports.exec(...args);
+            if (command !== "gh" || argv[1] !== "view" || result.code !== 0) return result;
+            return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), body }) };
+          },
           conversationRuntime: () => null, sourcePathAllowed: (file: string) => file === review.agentPath,
           durableTurnEvidence: async () => ({ turn: "terminal" as const, lastRecordAt: Date.parse(review.report!.at),
-            message: { text: review.report!.summary, ts: Date.parse(review.report!.at) } }),
+            message: { text: "late terminal review", ts: Date.parse(review.report!.at) } }),
           conversationRegistered: () => false };
         expect((await patchPipeline(h.lane.id, { action: "skip-stage" }, ports)).error).toBeUndefined();
         const admittedRevision = pipelineRevision(h.current());
@@ -792,20 +811,28 @@ for (const timing of ["before execution", "during Git verification", "after fina
           settled.remoteAction = admittedAction;
           savePipelines([settled]);
         }
-        expect(settled).toMatchObject({ state: "needs_decision", reviewPending: { terminalRecheck: true },
-          remoteAction: { state: "pending" } });
+        expect(settled.remoteAction?.state).toBe("pending");
+        // Settlement and skip share the remote-action lock. While skip holds
+        // it, the verdict is durable and its pull request refresh is queued.
+        if (work) expect(settled.cursor?.state).toBe("committing");
+        else expect(settled.reviewPending?.terminalRecheck).toBe(true);
         expect(settled.runs[1]!.attempts[0]!.verdict).toMatchObject({ status: lateVerdict, findings: ["P1 late review defect"] });
-        const retainedReview = structuredClone(settled.runs[1]!.attempts[0]);
-        const retainedPending = structuredClone(settled.reviewPending);
-        const retainedDetail = settled.stateDetail;
+        const verdict = settled.runs[1]!.attempts[0]!.verdict;
         release();
         if (work) await work;
         else await settlePendingRemoteActions(deferredPorts);
+        expect(h.current().runs[1]!.attempts[0]!.verdict).toEqual(verdict);
+        await tickPipelines([], ports);
+        const parked = h.current();
+        expect(parked).toMatchObject({ state: "needs_decision", closedAt: null, publishedCommit: h.head,
+          reviewPending: { terminalRecheck: true, verdict: lateVerdict, currentHead: h.head },
+          remoteAction: { state: "settled", error: expect.any(String) } });
+        expect(parked.runs[1]!.attempts.map(item => item.verdict)).toEqual([verdict]);
+        const retainedPending = parked.reviewPending;
         await h.tick();
-        expect(h.current()).toMatchObject({ state: "needs_decision", closedAt: null, publishedCommit: null,
-          reviewPending: retainedPending, stateDetail: retainedDetail, remoteAction: { state: "settled", error: expect.any(String) } });
-        expect(h.current().runs[1]!.attempts).toEqual([retainedReview!]);
-        expect(h.current().delivery!.operation).toBeUndefined();
+        expect(h.current().runs[1]!.attempts).toEqual(parked.runs[1]!.attempts);
+        expect(h.current().stateDetail).toBe(parked.stateDetail);
+        expect(h.current().delivery!.operation).toEqual(publication);
         expect(h.current().reviewGrants).toBeUndefined();
         expect(h.pushes()).toBe(0);
         if (timing === "before execution") expect(gitCalls).toBe(0);

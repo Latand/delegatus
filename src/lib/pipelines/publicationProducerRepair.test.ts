@@ -106,8 +106,9 @@ test("retry-stage starts a fresh producer after a privacy repair identifies unpu
     expect(result.error).toBeUndefined();
     expect(current().runs[0]!.attempts).toHaveLength(2);
     expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
-    const publishedSha = current().publishedCommit;
-    if (!publishedSha) throw new Error("expected the refused commit to remain published");
+    // The first push was refused. The accepted head is still local.
+    expect(current().publishedCommit).toBeNull();
+    const publishedSha = f.accepted;
     expect(current().runs[0]!.attempts[1]!.publicationMetadataRewrite).toEqual({
       stageId: "build", attempt: 1, round: 1, publishedSha,
     });
@@ -119,7 +120,7 @@ test("retry-stage starts a fresh producer after a privacy repair identifies unpu
     expect(corrected).not.toBe(f.accepted);
     fs.writeFileSync(path.join(f.hooks, "pre-push"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     await f.finish(2);
-    expect(current()).toMatchObject({ state: "completed", lastPassedCommit: corrected, publishedCommit: corrected });
+    expect(current(), current().stateDetail ?? "").toMatchObject({ state: "completed", lastPassedCommit: corrected, publishedCommit: corrected });
     expect(await f.git(f.remote, "rev-parse", current().delivery!.target.branch)).toBe(corrected);
     expect(await f.git(f.lane(), "show", "-s", "--format=%s", corrected)).toBe("corrected metadata");
   } finally { f.close(); }
