@@ -1,4 +1,4 @@
-import { afterAll, expect, test, harness, create, tickPipelines, loadPipelines, savePipelines, failedReceipt, frozenWallClock, forbiddenSleep, fs, path, defaultPipelinePorts, AgentRegistry, setAgentRegistryForTests, crypto, stageHostChild } from "./engine.fixture";
+import { afterAll, expect, test, harness, provisionBeforeLaunch, create, tickPipelines, loadPipelines, savePipelines, failedReceipt, frozenWallClock, forbiddenSleep, fs, path, defaultPipelinePorts, AgentRegistry, setAgentRegistryForTests, crypto, stageHostChild } from "./engine.fixture";
 import { SEND_LOST_REASON, SEND_UNVERIFIED_REASON } from "@/lib/runtime/sendSettlement";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -8,7 +8,7 @@ import { processIdentityMayRun, processIdentityStatus } from "@/lib/processIdent
 test("a fenced first message relaunches automatically and succeeds", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionBeforeLaunch(h.ports);
   const advance = frozenWallClock(h);
   const spawn = h.ports.spawnAgent;
   let calls = 0;
@@ -182,7 +182,7 @@ test("fenced first-message retries exhaust their persisted bound", async () => {
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", role: { roleId: "architect" }, engine: "codex",
     model: "gpt-6.1-sol", access: "read-only", prompt: "Plan", next: null }] as never);
-  await tickPipelines([], h.ports);
+  await provisionBeforeLaunch(h.ports);
   const advance = frozenWallClock(h);
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "fenced-cap-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"));
@@ -281,7 +281,7 @@ test.each(["spawning", "running", "needs_decision"] as const)("a fenced first-me
 test.each([SEND_UNVERIFIED_REASON, SEND_LOST_REASON])("missing journal proof never resends: %s", async reason => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionBeforeLaunch(h.ports);
   const advance = frozenWallClock(h);
   let calls = 0;
   h.ports.spawnAgent = async (_input, onReserved) => {
@@ -301,7 +301,7 @@ test.each([SEND_UNVERIFIED_REASON, SEND_LOST_REASON])("missing journal proof nev
 test("a safe-looking error without a reserved launch never authorizes a retry", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionBeforeLaunch(h.ports);
   let calls = 0;
   h.ports.spawnAgent = async () => { calls++; throw new Error(SEND_LOST_REASON); };
   await tickPipelines([], h.ports);
@@ -313,7 +313,7 @@ test("a safe-looking error without a reserved launch never authorizes a retry", 
 test.each(["journal-read", "retry-claim", "host-stop"] as const)("new ownership or delivery evidence at %s withdraws a fenced retry", async seam => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionBeforeLaunch(h.ports);
   let calls = 0;
   const receipt = { ...failedReceipt("launch-fenced", "conversation_fenced", SEND_LOST_REASON), staged: true, currentGeneration: true };
   h.ports.spawnAgent = async (_input, onReserved) => {
@@ -375,7 +375,7 @@ test("fenced retry delivers once across controller processes before and after di
   const h = harness();
   h.ports.now = () => "2026-10-20T12:00:00Z";
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionBeforeLaunch(h.ports);
   h.ports.spawnAgent = async (_input, onReserved) => {
     await onReserved({ launchId: "launch-fenced", conversationId: "conversation_fenced" });
     throw new Error(SEND_LOST_REASON);

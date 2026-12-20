@@ -4,12 +4,13 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
-import { create, harness, tickPipelines, loadPipelines, savePipelines, defaultPipelinePorts, AgentRegistry, setAgentRegistryForTests, accountManager } from "./engine.fixture";
+import { create, harness, provisionBeforeLaunch, tickPipelines, loadPipelines, savePipelines, defaultPipelinePorts, AgentRegistry, setAgentRegistryForTests, accountManager } from "./engine.fixture";
 import { RoleMemoryChanged } from "@/lib/memory/privacy";
 import { ROLE_MEMORY_PREPARATION_MESSAGE, ROLE_MEMORY_CHANGED_MESSAGE, roleMemoryCollection, roleMemoryRevisionToken } from "@/lib/memory/roleStore";
 import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
+import { setStructuredDeliveryKick } from "@/lib/runtime/structuredDeliverySignal";
 import { StructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryQueue";
 import type { QueueEntry } from "@/lib/runtime/engineHost";
 import { StructuredInitialMessageTimeoutError, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
@@ -81,6 +82,12 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
   const root = path.join(process.env.LLV_STATE_DIR!, `privacy-${crypto.createHash("sha256").update(scenario).digest("hex").slice(0, 8)}`);
   fs.mkdirSync(root, { recursive: true });
   const homeName = engine === "codex" ? "LLV_CODEX_HOME" : "LLV_CLAUDE_HOME";
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  if (engine === "codex") {
+    const binary = path.join(root, "fixture-codex");
+    fs.writeFileSync(binary, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+    process.env.LLV_CODEX_BINARY = binary;
+  }
   const previousHome = process.env[homeName];
   process.env[homeName] = path.join(root, engine);
   const transcriptRoot = path.join(process.env[homeName]!, engine === "codex" ? "sessions" : "projects");
@@ -293,6 +300,8 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
       return result;
     },
   } as RuntimeHostClient;
+  // This child drives the journal queue explicitly at each handoff boundary.
+  setStructuredDeliveryKick(() => {});
   const runtime = spyOn(clientModule, "runtimeHostClient").mockReturnValue(client);
   const resolve = spyOn(accountManager, "resolveProjectSpawn").mockReturnValue({ kind: "available", account: {
     engine, accountId: "fixture-account", kind: "managed", home: process.env[homeName]!, transcriptRoot, env: { NODE_ENV: "test" },
@@ -310,8 +319,10 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     const host: SpawnedStructuredHost = {
       identity: { threadId: sessionId, sessionId, path: artifact },
       supportsSteer: false,
-      health: async () => ({ status: dead ? "dead" : "idle", sessionKey: sessionId, endpoint: "fixture", pid: process.pid,
-        processStartIdentity: "privacy-fixture", eventCursor: 0, protocolVersion: "fixture", activeTurnRef: null,
+      // This in-process host starts no native engine. Reporting the test PID
+      // would make setup cleanup wait for its own runner to exit.
+      health: async () => ({ status: dead ? "dead" : "idle", sessionKey: sessionId, endpoint: "fixture", pid: null,
+        processStartIdentity: null, eventCursor: 0, protocolVersion: "fixture", activeTurnRef: null,
         pendingAttention: [], activeFlags: [], account: null }),
       onStateChange: () => () => {},
       attach: () => ({ async *[Symbol.asyncIterator]() {} }),
@@ -487,7 +498,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, engine,
       ...(engine === "claude" ? { model: "fable" } : {}), prompt: "Build safely", next: null }] as never, { repoDir: root });
     h.ports.sourcePathAllowed = defaults.sourcePathAllowed;
-    await tickPipelines([], h.ports);
+    await provisionBeforeLaunch(h.ports);
     fs.mkdirSync(loadPipelines()[0]!.worktreeDir!, { recursive: true });
     await tickPipelines([], h.ports);
     expect(changed, loadPipelines()[0]!.stateDetail ?? "").toBe(true);
@@ -777,6 +788,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     expect(sendCommands.at(-1)!.roleMemoryRevision).toBe(roleMemoryRevisionToken());
     expect(roleMemoryRevisionToken()).not.toBe(JSON.parse(originalEffect!).payload.roleMemoryRevision);
   } finally {
+    setStructuredDeliveryKick(null);
     if (termination) { if (termination.exitCode === null) termination.stdin.end(); await termination.exited; }
     for (const clock of preparationClocks) clock.mockRestore();
     recoveryWrite.mockRestore(); admissionRelease.mockRestore(); failure.mockRestore(); deliveryClaim.mockRestore(); spawn.mockRestore(); guard.mockRestore(); resolve.mockRestore(); runtime.mockRestore();
@@ -784,6 +796,8 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     setSystemTime();
     setAgentRegistryForTests(null);
     journal.close();
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
     if (previousHome === undefined) delete process.env[homeName];
     else process.env[homeName] = previousHome;
   }
