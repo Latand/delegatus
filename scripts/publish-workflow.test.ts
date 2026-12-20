@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -60,6 +60,15 @@ test("publication workflows parse and every embedded shell step passes bash -n",
         if (step.run === undefined) continue;
         const result = spawnSync("bash", ["-n"], { input: step.run, encoding: "utf8" });
         expect(result.status, `${file}/${jobName}/${step.name ?? "run"}: ${result.stderr}`).toBe(0);
+        // A job that runs inside the release checkout reaches the workflow
+        // revision's scripts from the workspace root, never from inside it.
+        const workingDirectory = job.defaults?.run?.["working-directory"] ?? ".";
+        for (const [reference] of step.run.matchAll(/(?:\.\.\/)*workflow-source\/scripts\/[\w.-]+/g)) {
+          const resolved = posix.normalize(posix.join(workingDirectory, reference));
+          expect(resolved, `${file}/${jobName}/${step.name ?? "run"} resolves ${reference} from ${workingDirectory}`)
+            .toBe(`workflow-source/scripts/${posix.basename(reference)}`);
+          expect(existsSync(join(import.meta.dir, posix.basename(reference))), `${reference} exists`).toBe(true);
+        }
         shellSteps += 1;
       }
     }
@@ -385,7 +394,7 @@ test("tag pushes and manual recovery checkout the requested immutable release ta
 
 test("publication verifies the immutable tag identity before installing dependencies", () => {
   const verification = workflow.indexOf("name: Verify immutable release tag");
-  const install = workflow.indexOf("node workflow-source/scripts/ci-install.mjs");
+  const install = workflow.indexOf("node ../workflow-source/scripts/ci-install.mjs");
 
   expect(verification).toBeGreaterThan(-1);
   expect(verification).toBeLessThan(install);
