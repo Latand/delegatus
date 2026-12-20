@@ -1,4 +1,4 @@
-import { expect, test, patchPipeline, realProvisioningRepo, fs, path } from "./engine.fixture";
+import { expect, test, patchPipeline, realProvisioningRepo, fs, path, savePipelines, LIMITED_ACCOUNT } from "./engine.fixture";
 import { spawnSync } from "node:child_process";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
@@ -111,6 +111,75 @@ test("a builder still running past thirty minutes is collected by the running st
     await expectCommitted(f);
     expect(f.container.calls.exports).toBe(1);
     expect(attempt().n).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a moved container head cannot supply a snapshot for an offline retry", async () => {
+  const f = await builderLane();
+  try {
+    await f.git(f.checkout, "-c", "user.name=fixture", "-c", "user.email=fixture", "commit", "-am", "unrelated head");
+    await untilParked(f);
+    f.container.state.offline = true;
+    const retry = await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports);
+    await finish(f);
+    expect(attempt().cloud?.patch).toBeUndefined();
+    expect(retry).toMatchObject({ status: 409, error: expect.stringContaining("head changed") });
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain("head changed");
+    expect(f.container.calls.exports).toBe(1);
+    expect(await f.git(lane().worktreeDir, "rev-parse", "HEAD")).toBe(lane().lastPassedCommit);
+    expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a receipt write conflict retries the prepared patch after immediate container loss", async () => {
+  const f = await builderLane();
+  f.h.ports.cloudClient!.readDiff = async input => {
+    const diff = await f.container.reads.readDiff(input);
+    f.container.state.offline = true;
+    injectStateWriteFaultForTests({ site: "commit", collection: "pipelines", times: 1, error: new StateSnapshotChangedError() });
+    return diff;
+  };
+  try {
+    await finish(f);
+    expect(f.container.calls.exports).toBe(1);
+    expect(attempt().n).toBe(1);
+    await expectCommitted(f);
+  } finally { injectStateWriteFaultForTests(null); await f.cleanup(); }
+}, 120_000);
+
+test.each(["online", "offline", "retry", "applying"] as const)("legacy reconstructed receipt requires a complete export (%s)", async mode => {
+  const f = await builderLane();
+  try {
+    // Prepare a real receipt containing only one of the two edits, as a
+    // provider file-change record that omitted a shell edit would do.
+    f.h.ports.cloudClient!.readDiff = async () => "diff --git a/existing.txt b/existing.txt\n--- a/existing.txt\n+++ b/existing.txt\n@@ -1 +1 @@\n-before\n+after\n";
+    await stepAfter(f, 5_000);
+    const stored = lane(), first = stored.runs[0]!.attempts[0]!;
+    expect(first.cloud?.phase).toBe("completed");
+    const partial = Object.assign(first.cloud!.patch!, { source: "provider-record" as const });
+    if (mode === "applying") partial.applying = true;
+    if (mode === "retry") {
+      stored.state = "needs_decision";
+      first.state = "failed";
+      first.completedAt = f.h.ports.now();
+    }
+    savePipelines([stored]);
+    f.h.ports.cloudClient!.readDiff = f.container.reads.readDiff;
+    f.container.state.offline = mode === "offline";
+    if (mode === "retry") await act(f, { action: "retry-stage" });
+    if (mode === "offline" || mode === "applying") {
+      await untilParked(f);
+      expect(attempt().error).toContain("reconcile");
+      expect(attempt().cloud?.patch).toEqual(partial);
+      expect(pipelineStageRead(lane(), "build").attempt).not.toHaveProperty("diffSaved");
+      expect(await f.git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+    } else {
+      await finish(f);
+      expect(f.container.calls.exports).toBe(1);
+      expect(attempt().cloud?.patch?.digest).not.toBe(partial.digest);
+      await expectCommitted(f);
+    }
   } finally { await f.cleanup(); }
 }, 120_000);
 
@@ -359,17 +428,23 @@ test.each([
   } finally { await f.cleanup(); }
 }, 120_000);
 
-test("override-stage to local then retry-stage abandons the cloud task and starts attempt 2 locally", async () => {
+test.each(["available", "removed", "exhausted"])("override-stage to local replaces a cloud-only attempt once (old account %s)", async status => {
   const f = await builderLane({ offline: true });
   try {
     await untilParked(f);
+    const old = attempt().accountId!;
+    f.h.ports.allowedAccountIds = () => status === "removed" ? [LIMITED_ACCOUNT] : [old, LIMITED_ACCOUNT];
+    f.h.ports.accountExhausted = (_engine, id) => status === "exhausted" && id === old;
     await act(f, { action: "override-stage", stageId: "build", runtime: "local" });
     await act(f, { action: "retry-stage" });
     f.container.state.offline = false;
     const calls = { ...f.container.calls };
     await stepAfter(f, 600_000); await stepAfter(f, 600_000);
     const [first, second] = lane().runs[0]!.attempts;
+    expect(lane().runs[0]!.attempts).toHaveLength(2);
     expect(second?.n).toBe(2);
+    expect(second?.accountId).toBe(LIMITED_ACCOUNT);
+    expect(first!.suspension).toBeUndefined();
     expect(second?.definition?.runtime).toBe("local");
     expect(second?.cloud).toBeUndefined();
     expect(f.h.spawnInputs).toHaveLength(1);

@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import WebSocket from "ws";
-import { HostedCloudError, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedRegistryConnectRefusal, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText,
+import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedRegistryConnectRefusal, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
@@ -570,8 +570,23 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       const { turn, environment } = await status(client, input);
       requireCloud(turn.status === "completed" && turn.error == null || turn.status === "failed" || turn.status === "interrupted", "turn is not completed");
       const snapshot = `delegatus-review-${input.thread!.turnId}.patch`;
-      const script = `import gzip,hashlib,json,pathlib,subprocess\np=pathlib.Path(subprocess.check_output(['git','rev-parse','--absolute-git-dir']).decode().strip())/${JSON.stringify(snapshot)}\nsubprocess.run(['git','add','--intent-to-add','--','.'],check=True)\nwith p.open('wb') as f: subprocess.run(['git','diff','--binary','--full-index','--no-ext-diff','--no-textconv',${JSON.stringify(input.headSha)},'--'],stdout=f,check=True)\nb=p.read_bytes()\nassert len(b)<=16777216\nz=gzip.compress(b)\np.write_bytes(z)\nprint(json.dumps({'bytes':len(b),'packed':len(z),'sha256':hashlib.sha256(b).hexdigest()}))`;
+      const script = `import gzip,hashlib,json,pathlib,subprocess
+def verify_head():
+ if subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()!=${JSON.stringify(input.headSha)}:
+  print(json.dumps({'headChanged':True}))
+  raise SystemExit
+verify_head()
+p=pathlib.Path(subprocess.check_output(['git','rev-parse','--absolute-git-dir']).decode().strip())/${JSON.stringify(snapshot)}
+subprocess.run(['git','add','--intent-to-add','--','.'],check=True)
+with p.open('wb') as f: subprocess.run(['git','diff','--binary','--full-index','--no-ext-diff','--no-textconv',${JSON.stringify(input.headSha)},'--'],stdout=f,check=True)
+verify_head()
+b=p.read_bytes()
+assert len(b)<=16777216
+z=gzip.compress(b)
+p.write_bytes(z)
+print(json.dumps({'bytes':len(b),'packed':len(z),'sha256':hashlib.sha256(b).hexdigest()}))`;
       const manifest = row(JSON.parse(await command(client, environment, `python3 -c ${shell(script)}`, CLOUD_SAVE_COMMAND_MS)));
+      if (manifest.headChanged === true) throw new HostedHeadChanged();
       requireCloud(Number.isSafeInteger(manifest.bytes) && Number(manifest.bytes) >= 0 && Number(manifest.bytes) <= MAX_FRAME
         && Number.isSafeInteger(manifest.packed) && Number(manifest.packed) > 0 && Number(manifest.packed) <= MAX_FRAME + 65536
         && /^[a-f0-9]{64}$/.test(String(manifest.sha256)), "diff manifest invalid");

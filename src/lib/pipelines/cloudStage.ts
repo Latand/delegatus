@@ -120,13 +120,13 @@ export type CloudStageAttempt = {
   /** Only a terminal failed observation releases custody of a known task. */
   failureConfirmed?: boolean;
   fallback?: { at: string; reason: string };
-  /** The finished turn's diff, verified against `headSha` and written once per task. */
-  patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean };
+  /** Older provider-record reconstructions can omit shell edits. Keep them as evidence only. */
+  patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean; source?: "provider-record" };
   /** Saving that diff, kept apart from the stage's own polling so a pause or a park
    * does not lose it. `completed` records that the turn finished, so only the
    * export is outstanding; `offline` counts consecutive offline refusals; `ended`
    * names why watching stopped without a diff. */
-  save?: { failures: number; nextAt: string; completed?: true; offline?: number; ended?: string };
+  save?: { failures: number; nextAt: string; completed?: true; offline?: number; headChanged?: true; ended?: string };
   /** The provider's last answer about a Codex task, and when it was read (#4773). */
   observed?: { state: CloudTaskObservation["state"]; at: string };
   result?: ParsedStageVerdict | RejectedStageVerdict;
@@ -226,12 +226,14 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
       && typeof record(row.fallback).at === "string" && Number.isFinite(Date.parse(String(record(row.fallback).at))))
     && (row.patch === undefined || /^[a-f0-9]{64}$/.test(String(record(row.patch).digest))
       && /^[a-f0-9]{40}$/.test(String(record(row.patch).tree))
+      && (record(row.patch).source === undefined || record(row.patch).source === "provider-record")
       && (record(row.patch).applied === undefined || typeof record(row.patch).applied === "boolean")
       && (record(row.patch).applying === undefined || typeof record(row.patch).applying === "boolean"))
     && (row.save === undefined || Number.isSafeInteger(record(row.save).failures) && Number(record(row.save).failures) >= 0
       && Number.isFinite(Date.parse(String(record(row.save).nextAt)))
       && (record(row.save).completed === undefined || record(row.save).completed === true)
       && (record(row.save).offline === undefined || Number.isSafeInteger(record(row.save).offline) && Number(record(row.save).offline) > 0)
+      && (record(row.save).headChanged === undefined || record(row.save).headChanged === true)
       && (record(row.save).ended === undefined || typeof record(row.save).ended === "string"))
     && (row.observed === undefined || ["pending", "completed", "failed"].includes(String(record(row.observed).state))
       && Number.isFinite(Date.parse(String(record(row.observed).at))))
@@ -285,9 +287,13 @@ export function cloudTransportError(client: CloudStageClient | undefined, model:
   return null;
 }
 
+export function hasCloudDiff(cloud: CloudStageAttempt): boolean {
+  return !!cloud.patch && cloud.patch.source === undefined;
+}
+
 /** A finished turn whose diff is still being exported waits for the export, not the stage. */
 export function cloudWaitLimit(cloud: CloudStageAttempt): number {
-  return Date.parse(cloud.deadlineAt) + (cloud.save?.completed && !cloud.patch ? CLOUD_SAVE_WINDOW_MS : 0);
+  return Date.parse(cloud.deadlineAt) + (cloud.save?.completed && !hasCloudDiff(cloud) ? CLOUD_SAVE_WINDOW_MS : 0);
 }
 
 export function cloudSaveDelay(failures: number): number {
