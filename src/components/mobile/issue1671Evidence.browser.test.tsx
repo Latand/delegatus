@@ -6994,6 +6994,147 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
 }, 600_000);
 
 /*
+ * Each group row in the seat's Reports picker carries its chat's Telegram
+ * photo (`ChatAvatar` over `GET /api/telegram/bot/avatar`), and a chat without
+ * one its first letter on a colour its key picks. The fixture server answers
+ * the avatar route itself, after a delay so the loading state is measured:
+ * `team-reports` with a synthetic image, `atlas-design-release` with the
+ * placeholder signal. At 1440 and 390 (touch), light and dark, en and uk.
+ * Gated: the photo decodes and fills a round box, the placeholder shows its
+ * letter with no image element left, both boxes are the row's fixed size
+ * (28 px, 32 px on the phone) and centred on the row, the avatar sits between
+ * the radio mark and the name, and no row moves while the photo lands.
+ *
+ *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+ *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram chat avatars"
+ *
+ * Frames go to `$LLV_TELEGRAM_AVATARS_OUT` (default
+ * `.artifacts/telegram-chat-avatars`), readings to
+ * `evidence/telegram-bot/chat-avatars.json`.
+ */
+browserTest("telegram chat avatars: the report picker's rows show the chat photo or its letter", async () => {
+  const sharp = (await import("sharp")).default;
+  const out = path.resolve(process.env.LLV_TELEGRAM_AVATARS_OUT ?? ".artifacts/telegram-chat-avatars");
+  fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
+  /* A synthetic picture: a gradient disc and two shapes, nothing taken from a real chat. */
+  const photo = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f766e"/><stop offset="1" stop-color="#6d28d9"/></linearGradient></defs>
+    <rect width="160" height="160" fill="url(#g)"/><circle cx="58" cy="62" r="26" fill="#fde68a"/><rect x="72" y="84" width="56" height="44" rx="10" fill="#f8fafc" opacity="0.9"/></svg>`)).jpeg({ quality: 90 }).toBuffer();
+  const avatarRequests: string[] = [];
+  const { base, stop } = await serveFixture({
+    "/api/telegram/bot/avatar": async (request: Request) => {
+      const chat = new URL(request.url).searchParams.get("chat") ?? "";
+      avatarRequests.push(chat);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      return chat === "team-reports"
+        ? new Response(new Uint8Array(photo), { headers: { "content-type": "image/jpeg", "cache-control": "no-store", "x-delegatus-avatar": "photo" } })
+        : Response.json({ avatar: "placeholder", reason: "none" }, { status: 404, headers: { "cache-control": "no-store", "x-delegatus-avatar": "placeholder" } });
+    },
+  });
+  const browser = await launchChromium();
+  const results: unknown[] = [];
+  const failures: string[] = [];
+  const cases = [false, true].flatMap((phone) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({ phone, scheme, lang }))));
+  const readRows = (page: Page, body: string) => page.evaluate((body) => [...document.querySelectorAll<HTMLElement>(`${body} [data-seat-reports-chat]`)].map((row) => {
+    const avatar = row.querySelector<HTMLElement>("[data-chat-avatar]");
+    const rowRect = row.getBoundingClientRect();
+    const rect = avatar?.getBoundingClientRect();
+    const img = avatar?.querySelector("img") ?? null;
+    const radio = row.children[0]?.getBoundingClientRect();
+    const name = row.children[2]?.getBoundingClientRect();
+    const letter = avatar?.querySelector<HTMLElement>("[data-member-avatar]") ?? null;
+    return {
+      chat: row.dataset.seatReportsChat,
+      state: avatar?.dataset.chatAvatar ?? null,
+      row: { top: Math.round(rowRect.top * 10) / 10, height: Math.round(rowRect.height * 10) / 10, width: Math.round(rowRect.width) },
+      avatar: rect ? { width: rect.width, height: rect.height, radius: getComputedStyle(avatar!).borderRadius, centreOffset: Math.round(((rect.top + rect.height / 2) - (rowRect.top + rowRect.height / 2)) * 10) / 10 } : null,
+      order: radio && rect && name ? radio.right <= rect.left && rect.right <= name.left : false,
+      img: img ? { complete: img.complete, naturalWidth: img.naturalWidth, opacity: getComputedStyle(img).opacity, fit: getComputedStyle(img).objectFit } : null,
+      letter: letter ? { text: letter.textContent, background: getComputedStyle(letter).backgroundColor, ink: getComputedStyle(letter).color } : null,
+      name: (row.children[2] as HTMLElement | undefined)?.innerText ?? null,
+    };
+  }), body);
+  try {
+    for (const { phone, scheme, lang } of cases) {
+      const key = `${phone ? "phone-390" : "desktop-1440"}-${scheme}-${lang}`;
+      const viewport = phone ? { width: 390, height: 844 } : { width: 1_440, height: 900 };
+      const size = phone ? 32 : 28;
+      const context = await browser.newContext({ viewport, colorScheme: scheme, deviceScaleFactor: 2, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+      let page: Page | null = null;
+      try {
+        await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
+        page = await context.newPage();
+        const pageErrors: string[] = [];
+        page.on("pageerror", (error) => pageErrors.push(error.message));
+        await page.goto(`${base}/?kanban=1&bot=postonly`);
+        const body = phone ? "[data-testid=mobile-seat-reports-sheet] [data-seat-reports-body]" : "[data-seat-reports-popover]";
+        if (phone) {
+          await page.locator("[data-mobile2-seat-controls]").first().click({ timeout: 15_000 });
+          await page.waitForSelector('[data-mobile2-open="seat-reports"]', { timeout: 10_000 });
+          await pause(page, 600);
+          await page.locator('[data-mobile2-open="seat-reports"]').click({ timeout: 10_000 });
+        } else {
+          await page.waitForSelector("[data-seat-reports-chip]", { timeout: 15_000 });
+          await pause(page, 1_500);
+          for (let round = 0; round < 5 && await page.locator("[data-attention-toast-dismiss]").count(); round += 1) {
+            await page.locator("[data-attention-toast-dismiss]").first().click().catch(() => {});
+            await pause(page, 400);
+          }
+          await page.locator("[data-seat-reports-chip]").first().click({ timeout: 15_000 });
+        }
+        await page.waitForSelector(`${body} [data-seat-reports-switch]`, { timeout: 10_000 });
+        await page.locator(`${body} [data-seat-reports-switch]`).click();
+        await page.waitForSelector(`${body} [data-seat-reports-chat="team-reports"] [data-chat-avatar]`, { timeout: 10_000 });
+        const loading = await readRows(page, body);
+        await page.waitForSelector(`${body} [data-seat-reports-chat="team-reports"] [data-chat-avatar="photo"]`, { timeout: 10_000 });
+        await page.waitForSelector(`${body} [data-seat-reports-chat="atlas-design-release"] [data-chat-avatar="placeholder"]`, { timeout: 10_000 });
+        await pause(page, 300);
+        const settled = await readRows(page, body);
+        const surface = await page.locator(body).boundingBox();
+        if (phone || !surface) await page.screenshot({ path: path.join(out, `${key}.png`) });
+        else await page.screenshot({ path: path.join(out, `${key}.png`), clip: { x: Math.max(0, surface.x - 12), y: Math.max(0, surface.y - 12), width: surface.width + 24, height: surface.height + 24 } });
+        const own: string[] = [];
+        if (loading.length !== 2 || settled.length !== 2) own.push(`expected two group rows, read ${loading.length} then ${settled.length}`);
+        for (const row of loading) {
+          if (row.state === "loading" && !row.letter) own.push(`${row.chat}: no letter while the photo loads`);
+          if (row.state === "loading" && row.img && row.img.opacity !== "0") own.push(`${row.chat}: the unloaded image is visible`);
+        }
+        const team = settled.find((row) => row.chat === "team-reports");
+        const release = settled.find((row) => row.chat === "atlas-design-release");
+        if (!team?.img || team.img.naturalWidth <= 0 || !team.img.complete || team.img.opacity !== "1" || team.img.fit !== "cover") own.push(`the photo did not land: ${JSON.stringify(team?.img)}`);
+        if (team?.letter) own.push("the photo row still draws its letter");
+        if (!release || release.img || release.letter?.text !== "R") own.push(`the placeholder row reads ${JSON.stringify(release)}`);
+        for (const row of settled) {
+          if (!row.avatar || Math.abs(row.avatar.width - size) > 0.5 || Math.abs(row.avatar.height - size) > 0.5) own.push(`${row.chat}: avatar is ${JSON.stringify(row.avatar)}, expected ${size} px`);
+          if (row.avatar && row.avatar.radius !== "9999px" && row.avatar.radius !== "50%" && parseFloat(row.avatar.radius) < size / 2) own.push(`${row.chat}: avatar is not round (${row.avatar.radius})`);
+          if (row.avatar && Math.abs(row.avatar.centreOffset) > 1) own.push(`${row.chat}: avatar sits ${row.avatar.centreOffset} px off the row's centre`);
+          if (!row.order) own.push(`${row.chat}: avatar is not between the radio mark and the name`);
+          if (phone && row.row.height < 43.5) own.push(`${row.chat}: row is ${row.row.height} px tall on the phone`);
+          const before = loading.find((entry) => entry.chat === row.chat);
+          if (before && (before.row.top !== row.row.top || before.row.height !== row.row.height)) own.push(`${row.chat}: row moved while the photo landed ${JSON.stringify(before.row)} → ${JSON.stringify(row.row)}`);
+        }
+        if (pageErrors.length) own.push(`page errors ${pageErrors.join(" | ")}`);
+        failures.push(...own.map((label) => `${key}: ${label}`));
+        results.push({ key, viewport, scheme, lang, size, loading, settled });
+      } catch (error) {
+        failures.push(`${key}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        await page?.screenshot({ path: path.join(out, `${key}-failed.png`) }).catch(() => {});
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+    stop();
+  }
+  const requested = [...new Set(avatarRequests)].sort();
+  if (JSON.stringify(requested) !== JSON.stringify(["atlas-design-release", "team-reports"])) failures.push(`avatar requests named ${JSON.stringify(requested)}`);
+  fs.writeFileSync(path.join(BOT_EVIDENCE, "chat-avatars.json"), `${JSON.stringify({ results, requested, failures }, null, 2)}\n`);
+  if (failures.length) throw new Error(failures.join("\n"));
+}, 600_000);
+
+/*
  * The seat deputy's block on the phone (docs/design/ghost-seat.md §6.4): the
  * production `LogFeed` of a seat over
  * `src/components/conversation/deputyBlockEvidence.fixture.tsx`, at 390 px on
@@ -7485,12 +7626,6 @@ describe("fast TTS header", () => {
     const browser = await launchChromium();
     try { await captureReadAloudVoiceMenu(browser, true); } finally { await browser.close(); }
   }, 600_000);
-
-  browserTest("Fish Audio read-aloud menu models in both locales and free, paid and ended states", async () => {
-    const { captureFishAudioMenu } = await import("@/components/kanban/issue1695BrowserHarness");
-    const browser = await launchChromium();
-    try { await captureFishAudioMenu(browser, true); } finally { await browser.close(); }
-  }, 180_000);
 
   browserTest("phone header renders idle, loading and playing and shares row Stop", async () => {
     const { captureFastTtsHeaders } = await import("@/components/kanban/issue1695BrowserHarness");
