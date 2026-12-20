@@ -123,7 +123,10 @@ and authentication gates; it does not grant new account or operator authority.
 
 Variant 1, «Змійка», is a violet segment with a smooth tail travelling along
 the chip's rounded outline at constant speed, one lap every four seconds.
-SVG path-length animation keeps speed even around the ends. The thumb still
+Short overlapping beads follow the outline with transform-only animations
+(`seatTickSnake.ts`), so the compositor keeps the snake moving while a
+streaming seat conversation holds the main thread, and speed stays even around
+the ends. The thumb still
 shows cadence and the health dot still shows health. The accessible value
 and title name autonomy and its deadline or unlimited duration.
 
